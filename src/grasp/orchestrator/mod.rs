@@ -272,8 +272,18 @@ impl Orchestrator {
             };
             if !self.same_models(&frame) { return Err(fail("DETECTION_UNAVAILABLE", "model changed during grasp")); }
             rescale_frame_to_cam(&mut frame, &self.cam);
-            *after = Some(frame.frame_id);
             last_frame = Instant::now();
+            if after.is_some_and(|a| frame.frame_id <= a) {
+                if last_frame > observe_until {
+                    return Err(fail(
+                        "TARGET_LOST",
+                        format!("No new frame arrived after frame_id {} within {:.1} s", after.unwrap_or(0), self.setup.lost_timeout_s),
+                    ));
+                }
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            *after = Some(frame.frame_id);
             if frame.captured_at < not_before {
                 if last_frame > observe_until {
                     return Err(fail("TARGET_LOST", format!("No frame captured after the motion settled within {:.1} s", self.setup.lost_timeout_s)));
@@ -382,7 +392,11 @@ impl Orchestrator {
         let depth = self.triggered && self.depth_available && self.lens_known
             && (s.height_sources.contains(&HeightSource::Depth) || s.height_record.contains(&HeightSource::Depth)
                 || s.yaw_sources.contains(&YawSource::Depth));
-        let depth_cache = if depth { self.depth_start_frame(planned, &pose0).await } else { DepthCache::default() };
+        let (depth_cache, start_frame_id) = if depth {
+            self.depth_start_frame(planned, &pose0).await
+        } else {
+            (DepthCache::default(), None)
+        };
 
         self.phase("approach", 0.1).await?;
         let target = planned.target;
@@ -416,8 +430,8 @@ impl Orchestrator {
         let predicted = self.cam.project(&pose, &target).map(|p| self.cam.to_norm(p)).unwrap_or(s.grip_pixel_norm);
         let mut tracker = Tracker { label: planned.request.label.clone(), predicted: planned.request.box_norm, gate_px: s.acquire_dist_px };
         tracker.predict_at(predicted);
-        let mut after = None;
-        let mut c = self.centre("centring", 0.3, &mut tracker, aim_px, aim_name, plane, done.at, &mut after, s.max_iterations, true).await?;
+        let mut after = start_frame_id;
+        let (mut c, mut c_since) = self.centre("centring", 0.3, &mut tracker, aim_px, aim_name, plane, done.at, &mut after, s.max_iterations, true).await?;
         // a box cut by the image border at the aim (look-down v5: the point under the jaws is
         // near the bottom edge) has its centre off the target's: centre the box uncut at an aim
         // inside the image; the later steps use those frames, and the `shift` phase moves the
@@ -426,7 +440,7 @@ impl Orchestrator {
         for attempt in 0..BORDER_SHIFTS {
             let Some(inner) = border_free_aim(&c.frames, centred_at, self.cam.size, s.centre_tol_px + 4.0, attempt) else { break };
             tracing::info!("Grasp {}: box cut by the image border at {aim_name}, centring at ({:.0}, {:.0}) px", self.id, inner[0], inner[1]);
-            c = self.centre("centring", 0.3, &mut tracker, inner, "the border-free aim", plane, Instant::now(), &mut after, s.max_iterations, true).await?;
+            (c, c_since) = self.centre("centring", 0.3, &mut tracker, inner, "the border-free aim", plane, Instant::now(), &mut after, s.max_iterations, true).await?;
             centred_at = inner;
         }
         let shifted = centred_at != aim_px;
@@ -449,9 +463,9 @@ impl Orchestrator {
         let last = c.last.clone();
 
         // the overhead depth trigger replaces `after` and `c.last` / `c.frames` with its frame
-        // whenever it runs, also when depth is record-only (only the height selection ignores it)
+        // only when it is strictly newer (`frame_id > *after`) and captured after settle
         let (depth_meas, depth_fresh_width_m, depth_why) = if depth {
-            match self.depth_overhead(&planned.request.label, &mut c, &mut after, &pose0, depth_cache).await {
+            match self.depth_overhead(&planned.request.label, &mut c, c_since, &mut after, &pose0, depth_cache).await {
                 Ok((m, fresh_w)) => (Some(m), fresh_w, "no_measurement"),
                 Err(why) => (None, None, why),
             }

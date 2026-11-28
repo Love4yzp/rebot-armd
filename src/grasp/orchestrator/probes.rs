@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::estimate::{EstimateChain, EstimateEntry, SourceResult};
 use crate::kinematics::{self, Mat3, Pose, Vec3};
@@ -42,10 +42,11 @@ impl Orchestrator {
 
     /// Closed-loop centring: drive the target's median box centre onto `aim_px` (pixel errors
     /// mapped onto the plane z = `plane`), at most `max_iter` corrections, else CENTRING_FAILED.
-    /// `report`: publish `iteration` / `error_px` in the action status.
+    /// Returns `(centred, settled_since)` where `settled_since + settle_delay_s` is the settle
+    /// fence of `centred.pose`. `report`: publish `iteration` / `error_px` in the action status.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn centre(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
-                    since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, Stop> {
+                    since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<(Centred, Instant), Stop> {
         self.centre_counted(phase, progress, tracker, aim_px, aim_name, plane, since, after, max_iter, report)
             .await
             .map_err(|(stop, _)| stop)
@@ -55,7 +56,7 @@ impl Orchestrator {
     /// (never incrementing on early projection failure or rejected `move_arm`).
     #[allow(clippy::too_many_arguments)]
     async fn centre_counted(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
-                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, (Stop, u32)> {
+                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<(Centred, Instant), (Stop, u32)> {
         let s = &self.setup;
         let mut iteration = 0u32;
         let mut last_focus_box = tracker.predicted;
@@ -106,7 +107,7 @@ impl Orchestrator {
             };
             let Some(med) = decision else {
                 let last = frames.last().cloned().expect("at least one matched frame");
-                return Ok(Centred { last, frames, pose, iterations: iteration });
+                return Ok((Centred { last, frames, pose, iterations: iteration }, since));
             };
             if iteration >= max_iter {
                 let err = (med[0] - aim_px[0]).hypot(med[1] - aim_px[1]);
@@ -130,11 +131,13 @@ impl Orchestrator {
         }
     }
 
-    /// Start-frame depth: table samples (`two_height_fk` prior), the matched detection and its
-    /// measurement at the start pose `pose0`.
-    pub(super) async fn depth_start_frame(&self, planned: &PlannedGrasp, pose0: &Pose) -> DepthCache {
+    /// Start-frame depth: table samples (`two_height_fk` prior), the matched detection, its
+    /// measurement at the start pose `pose0`, and the observed `frame_id` (if any) to fence
+    /// subsequent triggered captures against reusing the start frame.
+    pub(super) async fn depth_start_frame(&self, planned: &PlannedGrasp, pose0: &Pose) -> (DepthCache, Option<u64>) {
         let s = &self.setup;
         let mut cache = DepthCache::default();
+        let mut frame_id = None;
         let focus = MaskFocus {
             label: Some(planned.request.label.clone()),
             box_norm: planned.request.box_norm,
@@ -142,6 +145,7 @@ impl Orchestrator {
         };
         // a frame of another model set is no depth frame (the next centring frame fails the grasp)
         if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+            frame_id = Some(frame0.frame_id);
             rescale_frame_to_cam(&mut frame0, &self.cam);
             if let Some(ref d) = frame0.depth {
                 cache.prior = extract_table_obs(&self.cam, pose0, d, s.table_z_m);
@@ -169,95 +173,112 @@ impl Orchestrator {
         } else {
             cache.why = Some("no_depth_frame");
         }
-        cache
+        (cache, frame_id)
     }
 
-    /// Overhead depth trigger at the centred pose: its frame becomes `after`, and its matched
-    /// detection `c.last` (appended to `c.frames`). Returns `(measurement, fresh_overhead_width_m)`
-    /// where `fresh_overhead_width_m` is `Some` ONLY from a fresh overhead calibration or verified
-    /// `two_height_fk` on the overhead detection — never from the cached start-frame measurement.
-    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, Option<f64>), &'static str> {
+    /// Overhead depth trigger at the centred pose: only accepts a fresh frame with a strictly
+    /// newer `frame_id > *after` and `captured_at >= since + settle_delay_s` (the settle fence of
+    /// `c.pose`), preventing stale pre-approach / start-pose frames from replacing `c.last`.
+    /// Returns `(measurement, fresh_overhead_width_m)` where `fresh_overhead_width_m` is `Some`
+    /// ONLY from a fresh overhead calibration or verified `two_height_fk` on the overhead
+    /// detection — never from the cached start-frame measurement.
+    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, since: Instant, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, Option<f64>), &'static str> {
         let s = &self.setup;
         let DepthCache { prior: cached_prior, meas: mut cached_meas, det0: cached_det0, why: cached_why } = cache;
         let mut depth_meas: Option<DepthMeasurement> = None;
         let mut fresh_width_m: Option<f64> = None;
         let mut why = cached_why.unwrap_or("no_depth_frame");
+        let not_before = since + Duration::from_secs_f64(s.settle_delay_s);
         let focus = MaskFocus {
             label: Some(label.to_string()),
             box_norm: c.last.box_norm,
             ttl_ms: 2000,
         };
         if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
-            rescale_frame_to_cam(&mut overhead_frame, &self.cam);
-            *after = Some(overhead_frame.frame_id);
-            if metric_table_contradicts_fk(&self.cam, &c.pose, overhead_frame.depth.as_ref(), s.table_z_m) {
-                tracing::debug!("Overhead table samples contradict FK; invalidating cached start-frame depth measurement");
-                cached_meas = None;
-                why = "table_contradicts_fk";
-            }
-            let tracker = Tracker {
-                label: label.to_string(),
-                predicted: c.last.box_norm,
-                gate_px: s.match_dist_px,
-            };
-            if let Some(overhead_det) = tracker.find(&overhead_frame, s) {
-                c.last = overhead_det.clone();
-                c.frames.push(overhead_det.clone());
-
-                match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), None, s.table_z_m)
-                    .and_then(|cal| measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal)) {
-                    Ok(m) => {
-                        fresh_width_m = m.width_m;
-                        depth_meas = Some(m);
-                    }
-                    Err(w) => why = w,
-                }
-                if depth_meas.is_none() {
-                    if let Some(cm) = cached_meas.clone() {
-                        depth_meas = Some(cm);
-                    }
-                }
-                if fresh_width_m.is_none() {
-                    match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
-                        Ok(cal) if cal.source == "two_height_fk" => {
-                            if let Some(ref det0) = cached_det0 {
-                                match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
-                                    Ok(m1) => match measure_detection_depth_with_cal_why(&self.cam, pose0, det0, &cal) {
-                                        Ok(m0) => {
-                                            if (m0.height_m - m1.height_m).abs() <= (0.20 * m1.height_m).max(0.008) {
-                                                fresh_width_m = m1.width_m;
-                                                if depth_meas.is_none() {
-                                                    depth_meas = Some(m1);
-                                                }
-                                            } else if depth_meas.is_none() {
-                                                tracing::debug!("two_height_fk rejected: height drifted between frames (m0={:.3}, m1={:.3})", m0.height_m, m1.height_m);
-                                                why = "two_height_mismatch";
-                                            }
-                                        }
-                                        Err(w) if depth_meas.is_none() => why = w,
-                                        Err(_) => {}
-                                    },
-                                    Err(w) if depth_meas.is_none() => why = w,
-                                    Err(_) => {}
-                                }
-                            }
-                        }
-                        Ok(cal) => match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
-                            Ok(m) => {
-                                fresh_width_m = m.width_m;
-                                if depth_meas.is_none() {
-                                    depth_meas = Some(m);
-                                }
-                            }
-                            Err(w) if depth_meas.is_none() => why = w,
-                            Err(_) => {}
-                        },
-                        Err(w) if depth_meas.is_none() => why = w,
-                        Err(_) => {}
-                    }
+            let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
+            let is_settled = overhead_frame.captured_at >= not_before;
+            if !is_new_id || !is_settled {
+                tracing::debug!(
+                    "Ignoring stale overhead depth frame id={} (after={:?}, settled={})",
+                    overhead_frame.frame_id,
+                    *after,
+                    is_settled,
+                );
+                if cached_meas.is_none() {
+                    why = "stale_depth_frame";
                 }
             } else {
-                why = "target_lost";
+                rescale_frame_to_cam(&mut overhead_frame, &self.cam);
+                *after = Some(overhead_frame.frame_id);
+                if metric_table_contradicts_fk(&self.cam, &c.pose, overhead_frame.depth.as_ref(), s.table_z_m) {
+                    tracing::debug!("Overhead table samples contradict FK; invalidating cached start-frame depth measurement");
+                    cached_meas = None;
+                    why = "table_contradicts_fk";
+                }
+                let tracker = Tracker {
+                    label: label.to_string(),
+                    predicted: c.last.box_norm,
+                    gate_px: s.match_dist_px,
+                };
+                if let Some(overhead_det) = tracker.find(&overhead_frame, s) {
+                    c.last = overhead_det.clone();
+                    c.frames.push(overhead_det.clone());
+
+                    match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), None, s.table_z_m)
+                        .and_then(|cal| measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal)) {
+                        Ok(m) => {
+                            fresh_width_m = m.width_m;
+                            depth_meas = Some(m);
+                        }
+                        Err(w) => why = w,
+                    }
+                    if depth_meas.is_none() {
+                        if let Some(cm) = cached_meas.clone() {
+                            depth_meas = Some(cm);
+                        }
+                    }
+                    if fresh_width_m.is_none() {
+                        match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
+                            Ok(cal) if cal.source == "two_height_fk" => {
+                                if let Some(ref det0) = cached_det0 {
+                                    match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
+                                        Ok(m1) => match measure_detection_depth_with_cal_why(&self.cam, pose0, det0, &cal) {
+                                            Ok(m0) => {
+                                                if (m0.height_m - m1.height_m).abs() <= (0.20 * m1.height_m).max(0.008) {
+                                                    fresh_width_m = m1.width_m;
+                                                    if depth_meas.is_none() {
+                                                        depth_meas = Some(m1);
+                                                    }
+                                                } else if depth_meas.is_none() {
+                                                    tracing::debug!("two_height_fk rejected: height drifted between frames (m0={:.3}, m1={:.3})", m0.height_m, m1.height_m);
+                                                    why = "two_height_mismatch";
+                                                }
+                                            }
+                                            Err(w) if depth_meas.is_none() => why = w,
+                                            Err(_) => {}
+                                        },
+                                        Err(w) if depth_meas.is_none() => why = w,
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            Ok(cal) => match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
+                                Ok(m) => {
+                                    fresh_width_m = m.width_m;
+                                    if depth_meas.is_none() {
+                                        depth_meas = Some(m);
+                                    }
+                                }
+                                Err(w) if depth_meas.is_none() => why = w,
+                                Err(_) => {}
+                            },
+                            Err(w) if depth_meas.is_none() => why = w,
+                            Err(_) => {}
+                        }
+                    }
+                } else {
+                    why = "target_lost";
+                }
             }
         }
         depth_meas.or(cached_meas).map(|m| (m, fresh_width_m)).ok_or(why)
@@ -594,8 +615,8 @@ impl Orchestrator {
         let mut tracker = Tracker { label: label.to_string(), predicted: c.last.box_norm, gate_px: s.acquire_dist_px };
         if let Some(p) = self.cam.project(&now, &t3) { tracker.predict_at(self.cam.to_norm(p)); }
         match self.centre_counted("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
-            Ok(r) if r.iterations == 0 => Ok(RecentreOutcome::Unmoved { status: "done".into(), iterations: Some(0) }),
-            Ok(r) => Ok(RecentreOutcome::MovedConverged { centred: Box::new(r) }),
+            Ok((r, _)) if r.iterations == 0 => Ok(RecentreOutcome::Unmoved { status: "done".into(), iterations: Some(0) }),
+            Ok((r, _)) => Ok(RecentreOutcome::MovedConverged { centred: Box::new(r) }),
             Err((Stop::Fail(ref code, _), 0)) if code == "TARGET_LOST" => skip("target_lost"),
             Err((Stop::Fail(ref code, _), 0)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
             Err((Stop::Fail(ref code, _), 0)) if code == "CENTRING_FAILED" => {
