@@ -127,6 +127,7 @@ pub(crate) use servo_dispatch::{
     ServoCommandOutcome, ServoCommandSubmitError, ServoCommandWaiter, ServoTargetDispatcher,
 };
 pub use servo_dispatch::{TargetWriterGuard, TargetWriterHandle};
+pub use handle::RtExecutorHandle;
 thread_local! {
     static IN_RT_RELEASE: Cell<bool> = const { Cell::new(false) };
     static ON_RT_CONTROL_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -454,11 +455,6 @@ impl ServoTargetDispatcher {
 
 
 
-/// Cloneable handle to the running synchronous RT executor.
-#[derive(Clone)]
-pub struct RtExecutorHandle {
-    shared: Arc<RtExecutorShared>,
-}
 
 impl RtExecutorHandle {
     pub fn boot(&self) -> BootId { self.shared.boot }
