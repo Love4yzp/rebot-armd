@@ -1045,7 +1045,8 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
             self.disable_dispatched_mask = 0;
         }
         let start_stamp = self.current_stop_stamp();
-        let tx_kind = TxKind::MotorZeroDisable { started_at };
+        let tx_kind = TxKind::DisableRequested { started_at };
+        self.motor_zero_scalar_disable = true;
         let mut sent_any = false;
         let mut wait_evidence = false;
         let mut last_tx_seq = self.rx_seq;
@@ -1158,6 +1159,7 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
                 }
             }
         }
+        self.motor_zero_scalar_disable = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.defer_disable_shadow = false;

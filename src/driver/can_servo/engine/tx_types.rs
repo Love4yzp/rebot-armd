@@ -47,10 +47,6 @@ pub(in crate::driver) enum TxKind {
     /// unconditionally subject in every safety state to send-time K=3 rest-pose evaluation from
     /// fresh (`<= 100 ms`) feedback and the single 1 s request lifetime.
     DisableRequested { started_at: Instant },
-    /// Motor-zero commissioning disable frame (`CMD_DISABLE`, `M3`): exempt from motion TX budget
-    /// and subject to the 1 s request lifetime + scalar `rest_pose_tolerance_rad` K=3 gate only
-    /// (Addendum 1 / decision item 2: motor-zero does not require canonical `RestPoseEnvelope`).
-    MotorZeroDisable { started_at: Instant },
     /// Budgeted MIT expiry recovery disable (`CMD_DISABLE`): subject to BOTH the shared
     /// per-release TX budget (`is_disable_tx_kind` returns `false`) AND Rule A′ (`started_at`).
     MitRecoveryDisable { started_at: Instant },

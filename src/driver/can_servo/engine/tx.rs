@@ -88,7 +88,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         };
         let (wk, mask) = match kind {
             TxKind::DisableRequested { .. }
-            | TxKind::MotorZeroDisable { .. }
             | TxKind::MitRecoveryDisable { .. }
             | TxKind::ClientParkDisable { .. } => {
                 (crate::torque::WriteKind::DisableRequested, scoped_mask)
@@ -318,7 +317,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let skip_stamp_check = matches!(
                 kind,
                 TxKind::DisableRequested { .. }
-                    | TxKind::MotorZeroDisable { .. }
                     | TxKind::MitRecoveryDisable { .. }
                     | TxKind::DisableProtective { .. }
                     | TxKind::DisableProbe
@@ -563,7 +561,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         | TxKind::ModeWrite
                         | TxKind::ClearFault
                         | TxKind::DisableRequested { .. }
-                        | TxKind::MotorZeroDisable { .. }
                         | TxKind::MitRecoveryDisable { .. }
                         | TxKind::ClientParkDisable { .. }
                         | TxKind::DisableProtective { .. } => {
@@ -646,7 +643,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             if self.shadow_staging.is_enabled() {
                 let shadow_info = match kind {
                     TxKind::DisableRequested { .. }
-                    | TxKind::MotorZeroDisable { .. }
                     | TxKind::MitRecoveryDisable { .. }
                     | TxKind::ClientParkDisable { .. } => self
                         .motor_ids

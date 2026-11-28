@@ -88,6 +88,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             control_release_managed: false,
             rest_pose_window: vec![CausalWindow::default(); dof],
             whole_arm_rest_window: WholeArmRestWindow::default(),
+            motor_zero_scalar_disable: false,
             motor_enable_seq: vec![0; dof],
             motor_last_enable_tx: vec![None; dof],
             motor_disarmed_after_enable: vec![false; dof],
@@ -1057,6 +1058,9 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver) rest_pose_window: Vec<CausalWindow>,
     /// Whole-arm K=3 causal confirmation window enforcing the canonical [`RestPoseEnvelope`].
     pub(in crate::driver) whole_arm_rest_window: WholeArmRestWindow,
+    /// True strictly during `commissioning_disable_step` (`MotorZeroDisable`) so send-time
+    /// rest-pose gating evaluates the scalar `rest_pose_tolerance_rad` window only (`M3`).
+    pub(in crate::driver::can_servo) motor_zero_scalar_disable: bool,
     /// `rx_seq` snapshot when `CMD_ENABLE` was transmitted for motor `i`.
     pub(in crate::driver::can_servo) motor_enable_seq: Vec<u64>,
     /// Per-axis `(rx_seq, tx_started)` boundary captured at the most recent `CMD_ENABLE`
