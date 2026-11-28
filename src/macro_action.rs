@@ -111,6 +111,10 @@ pub struct MacroRun {
     /// restricted to active `GripperMotion` children; `BeginMacro`, arm-only children, and
     /// inter-child gaps force `j7_admitted_stamp = None` (PosForce `Hold`).
     pub j7_intent_only: bool,
+    /// Published terminal J7 command committed when a non-grasp gripper child finishes, held
+    /// across inter-child idle ticks until the next child is admitted, the macro ends, or a
+    /// fault / E-stop / lease change occurs.
+    pub j7_handoff_hold: Option<f32>,
 }
 
 impl MacroRun {
@@ -120,7 +124,7 @@ impl MacroRun {
             hold_pending_bus_accept: false, phase: None, phase_start: None,
             deadline: None, timeout_code: crate::safety::BoundedText::empty(),
             children: 0, child: ChildRecord::default(), next_guard: None,
-            j7_intent_only: false }
+            j7_intent_only: false, j7_handoff_hold: None }
     }
 
     /// Sets an owner-enforced whole-macro deadline and timeout failure code.
@@ -141,6 +145,7 @@ impl MacroRun {
         self.children = self.children.saturating_add(1);
         self.child = ChildRecord { seq: next, guard: self.next_guard.take(), ..ChildRecord::default() };
         self.sub = SubState::Running;
+        self.j7_handoff_hold = None;
     }
 
     /// The ticket of the current child (None before the first).
