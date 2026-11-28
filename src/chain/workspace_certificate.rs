@@ -25,8 +25,14 @@ pub const MAX_RT_CERT_SLOTS: usize = k::MAX_STACK_WORKSPACE_SLOTS;
 pub const MAX_CERT_INTRUDING_SLOTS: usize = 32;
 /// RT joint cap (`MAX_CHAIN_JOINTS` = 8).
 pub const MAX_RT_CERT_JOINTS: usize = MAX_CHAIN_JOINTS;
-/// Total RT proof work cap across all candidates per tick: 8 cells × 256 slots × 8 joints.
+/// Total primary RT proof work cap across admission/install, streams, and lead output per release:
+/// 8 cells × 256 slots × 8 joints.
 pub const MAX_RT_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+/// Reserved per-release RT proof work slice dedicated to braking fallback so primary lead/install
+/// candidates cannot starve same-release braking (4 cells × 256 slots × 8 joints).
+pub const MAX_RT_FALLBACK_CERT_WORK: usize = 4 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+/// Total per-release RT proof work cap (`primary + fallback`, 12 max-cap cells).
+pub const MAX_RT_RELEASE_CERT_WORK: usize = MAX_RT_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK;
 /// Off-thread whole-plan Cartesian cell cap (400 segments × 8 + 8 bridge cells).
 pub const MAX_OFF_THREAD_CARTESIAN_CELLS: usize = 3_208;
 /// Fixed segment count for quintic certification (matches 21 uniform knots).
@@ -191,6 +197,59 @@ impl RtCertBudget {
         self.cells_used += 1;
         true
     }
+}
+
+/// Single per-release RT certification budget split into a primary slice (shared across
+/// admission/install, servo/policy streams, lead tracking, and ramp-out) and a fixed reserved
+/// braking-fallback slice so primary candidates cannot starve same-release braking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtReleaseCertBudget {
+    pub primary: RtCertBudget,
+    pub fallback: RtCertBudget,
+}
+
+impl Default for RtReleaseCertBudget {
+    fn default() -> Self {
+        Self::default_rt()
+    }
+}
+
+impl RtReleaseCertBudget {
+    pub const fn default_rt() -> Self {
+        Self {
+            primary: RtCertBudget::new(MAX_RT_CERT_WORK),
+            fallback: RtCertBudget::new(MAX_RT_FALLBACK_CERT_WORK),
+        }
+    }
+
+    pub const fn new(primary_work: usize, fallback_work: usize) -> Self {
+        Self {
+            primary: RtCertBudget::new(primary_work),
+            fallback: RtCertBudget::new(fallback_work),
+        }
+    }
+
+    #[inline]
+    pub const fn total_cells_used(&self) -> usize {
+        self.primary.cells_used + self.fallback.cells_used
+    }
+}
+
+/// Outward-rounded upper bound on `0.5 * ulp_f32(q)` for any `|q| <= abs_q`.
+#[inline]
+fn half_ulp_f32(abs_q: f64) -> f64 {
+    if !abs_q.is_finite() {
+        return f64::INFINITY;
+    }
+    let mut m = abs_q.abs() as f32;
+    if f64::from(m) < abs_q.abs() {
+        m = m.next_up();
+    }
+    if !m.is_finite() {
+        return f64::INFINITY;
+    }
+    let ulp = (f64::from(m.next_up()) - f64::from(m)).abs().next_up();
+    (0.5 * ulp).next_up()
 }
 
 /// Outcome of install-time live-bridge verification against a [`ReturnCertificate`].
@@ -495,11 +554,17 @@ impl<'a> CurveRef<'a> {
                     let dq = qb - qa;
                     let p0 = qa + u_a * dq;
                     let p1 = qa + u_b * dq;
-                    // Cover f32 runtime interpolation rounding (`a[j] + (u as f32) * (b[j] - a[j])`).
+                    // Cover f32 runtime interpolation rounding (`a[j] + (u as f32) * (b[j] - a[j])`)
+                    // across the entire cell [u_a, u_b], not only endpoints.
                     let p0_f32 = f64::from(a[j] + (u_a as f32) * (b[j] - a[j]));
                     let p1_f32 = f64::from(a[j] + (u_b as f32) * (b[j] - a[j]));
-                    let lo = p0.min(p1).min(p0_f32.min(p1_f32)).next_down().next_down();
-                    let hi = p0.max(p1).max(p0_f32.max(p1_f32)).next_up().next_up();
+                    let qmax = p0.abs().max(p1.abs()).max(p0_f32.abs()).max(p1_f32.abs());
+                    let dq_abs = dq.abs();
+                    let e_lin = (((half_ulp_f32(1.0) * dq_abs).next_up() + half_ulp_f32(dq_abs)).next_up()
+                        + half_ulp_f32(qmax))
+                        .next_up();
+                    let lo = (p0.min(p1).min(p0_f32.min(p1_f32)) - e_lin).next_down();
+                    let hi = (p0.max(p1).max(p0_f32.max(p1_f32)) + e_lin).next_up();
                     q_iv[j] = Iv::new(lo, hi);
                     qd_iv[j] = Iv::new(dq.next_down(), dq.next_up());
                 }
@@ -813,6 +878,7 @@ fn cap_keepout_iv(
     travel_rad: f64,
     arc_half: f64,
     qmid_err: f64,
+    exec_pad: f64,
     c_a: f64,
     c_b: f64,
     lo: &[f64; 3],
@@ -821,14 +887,27 @@ fn cap_keepout_iv(
     let c_mid = k::capsule_aabb_clearance(mid_a, mid_b, cap.r, lo, hi);
     let slack = ((travel_rad + 1e-12).next_up() + (1e-12 * travel_rad).next_up()).next_up();
     let mut clr = Iv::new((c_mid - slack).next_down(), (c_mid + slack).next_up());
-    if c_a.is_finite() && c_b.is_finite() && c_mid.is_finite() && arc_half.is_finite() && qmid_err.is_finite() {
-        let cm_iv = Iv::new((c_mid - qmid_err).next_down(), (c_mid + qmid_err).next_up());
+    if c_a.is_finite()
+        && c_b.is_finite()
+        && c_mid.is_finite()
+        && arc_half.is_finite()
+        && qmid_err.is_finite()
+        && exec_pad.is_finite()
+    {
+        let pad = exec_pad.max(0.0);
+        let cm_pad = qmid_err.max(pad);
+        let ca_iv = Iv::new((c_a - pad).next_down(), (c_a + pad).next_up());
+        let cb_iv = Iv::new((c_b - pad).next_down(), (c_b + pad).next_up());
+        let cm_iv = Iv::new((c_mid - cm_pad).next_down(), (c_mid + cm_pad).next_up());
         let arc_iv = Iv::point(arc_half);
-        let lo_l = Iv::point(c_a).add(cm_iv).sub(arc_iv).scale(0.5);
-        let lo_r = cm_iv.add(Iv::point(c_b)).sub(arc_iv).scale(0.5);
-        let hi_l = Iv::point(c_a).add(cm_iv).add(arc_iv).scale(0.5);
-        let hi_r = cm_iv.add(Iv::point(c_b)).add(arc_iv).scale(0.5);
-        let bound_2h = Iv::new(lo_l.lo.min(lo_r.lo), hi_l.hi.max(hi_r.hi));
+        let lo_l = ca_iv.add(cm_iv).sub(arc_iv).scale(0.5);
+        let lo_r = cm_iv.add(cb_iv).sub(arc_iv).scale(0.5);
+        let hi_l = ca_iv.add(cm_iv).add(arc_iv).scale(0.5);
+        let hi_r = cm_iv.add(cb_iv).add(arc_iv).scale(0.5);
+        let bound_2h = Iv::new(
+            (lo_l.lo.min(lo_r.lo) - pad).next_down(),
+            (hi_l.hi.max(hi_r.hi) + pad).next_up(),
+        );
         if let Some(t) = clr.intersect(bound_2h) { clr = t; }
     }
 
@@ -986,15 +1065,23 @@ fn check_slot_on_cell(
     du: f64,
     siv: SlotIv,
     slot_tol: f64,
+    exec_pad: f64,
 ) -> CellSlotVerdict {
     let eps = k::WORKSPACE_EPS;
     // Disabled outer-box / floor slot in `keepout_only` mode (`±inf` policy bound -> `+inf` clearance).
     if m_in <= eps && c_a == f64::INFINITY && c_b == f64::INFINITY && siv.clr.lo == f64::INFINITY {
         return CellSlotVerdict::Proved { m_out: 0.0, req_m_in: 0.0 };
     }
-    if !m_in.is_finite() || !c_a.is_finite() || !c_b.is_finite() || !siv.clr.is_finite() || !du.is_finite() {
+    if !m_in.is_finite()
+        || !c_a.is_finite()
+        || !c_b.is_finite()
+        || !siv.clr.is_finite()
+        || !du.is_finite()
+        || !exec_pad.is_finite()
+    {
         return CellSlotVerdict::Unresolved { d_lo: f64::NAN, d_hi: f64::NAN, allow: eps };
     }
+    let pad2 = (2.0 * exec_pad.max(0.0)).next_up();
     let d_a = (-c_a).max(0.0);
     let d_b = (-c_b).max(0.0);
     let allow_in = if m_in <= eps { eps } else { m_in + slot_tol };
@@ -1004,14 +1091,16 @@ fn check_slot_on_cell(
     if m_in > eps && d_a <= eps && d_b > eps {
         return CellSlotVerdict::Violated { clr: c_b, depth: d_b, allow: eps };
     }
-    // Sound Mean-Value Theorem tightening whenever a smooth directional derivative enclosure holds:
-    // clr(u) in c_a + [0, du]*dclr and clr(u) in c_b - [0, du]*dclr for all u in [u_a, u_b].
+    // Sound Mean-Value Theorem tightening for commanded `q_f32(u) = q(u) + e(u)` (`|clr(q_f32) - clr(q)| <= exec_pad`):
+    // `clr(q_f32(u)) in (c_a ± 2*exec_pad) + [0, du]*dclr` and `(c_b ± 2*exec_pad) - [0, du]*dclr`.
     let mut clr = siv.clr;
     if let Some(dv) = siv.dclr {
         if dv.is_finite() {
             let du_iv = Iv::new(0.0, du.abs().next_up());
-            let mvt_a = Iv::point(c_a).add(du_iv.mul(dv));
-            let mvt_b = Iv::point(c_b).sub(du_iv.mul(dv));
+            let ca_iv = Iv::new((c_a - pad2).next_down(), (c_a + pad2).next_up());
+            let cb_iv = Iv::new((c_b - pad2).next_down(), (c_b + pad2).next_up());
+            let mvt_a = ca_iv.add(du_iv.mul(dv));
+            let mvt_b = cb_iv.sub(du_iv.mul(dv));
             if let Some(t) = clr.intersect(mvt_a) { clr = t; }
             if let Some(t) = clr.intersect(mvt_b) { clr = t; }
         }
@@ -1032,12 +1121,18 @@ fn check_slot_on_cell(
     }
 
     // Case 2: Enters intruding and cell may cross into clearance (`d_lo <= eps`):
-    // require sign-definite positive clearance derivative throughout (1A) to prove zero re-entry.
+    // require sign-definite positive clearance derivative exceeding execution-rounding pad2 (G1)
+    // to prove zero re-entry.
     if d_lo <= eps {
         if let Some(dv) = siv.dclr {
-            if dv.is_finite() && dv.lo > 0.0 {
-                let m_out = m_in.min(d_b.next_down().max(0.0));
-                let req = (d_a - slot_tol).next_up().max(0.0);
+            if dv.is_finite()
+                && dv.lo > 0.0
+                && (dv.lo * du).next_down() > pad2
+                && pad2 <= slot_tol
+                && (d_a + pad2).next_up() <= allow_in
+            {
+                let m_out = m_in.min((d_b - pad2).next_down().max(0.0));
+                let req = ((d_a + pad2).next_up() - slot_tol).next_up().max(0.0);
                 return CellSlotVerdict::Proved { m_out, req_m_in: req };
             }
         }
@@ -1046,24 +1141,27 @@ fn check_slot_on_cell(
 
     // Case 3: Stays strictly intruding (`d_lo > eps`).
     if let Some(dv) = siv.dclr {
-        if dv.is_finite() {
-            // 3a: Smooth monotone withdrawal (`dclr_du >= 0` -> depth non-increasing throughout cell).
-            if dv.lo >= 0.0 && d_a <= allow_in {
-                let m_out = m_in.min(d_b.next_down().max(0.0));
-                let req = (d_a - slot_tol).next_up().max(0.0);
+        if dv.is_finite() && pad2 <= slot_tol {
+            // 3a: Smooth monotone withdrawal (`dclr_du > 0` with derivative margin > pad2).
+            if dv.lo > 0.0
+                && (dv.lo * du).next_down() > pad2
+                && (d_a + pad2).next_up() <= allow_in
+            {
+                let m_out = m_in.min((d_b - pad2).next_down().max(0.0));
+                let req = ((d_a + pad2).next_up() - slot_tol).next_up().max(0.0);
                 return CellSlotVerdict::Proved { m_out, req_m_in: req };
             }
-            // 3b: Smooth monotone deepening (`dclr_du <= 0` -> depth non-decreasing throughout cell):
-            // exact minimum depth on [u_a, u_b] is d_a, exact maximum depth is d_b!
-            if dv.hi <= 0.0 {
-                let m_mono = m_in.min(d_a.next_down().max(0.0));
+            // 3b: Smooth monotone deepening (`dclr_du < 0` with derivative margin > pad2):
+            // padded extrema account for ±pad2 execution rounding around c_a and c_b.
+            if dv.hi < 0.0 && ((-dv.hi) * du).next_down() > pad2 {
+                let m_mono = m_in.min((d_a - pad2).next_down().max(0.0));
                 let allow_mono = m_mono + slot_tol;
-                return if d_b <= allow_mono {
-                    let req = (d_b - slot_tol).next_up().max(0.0);
-                    CellSlotVerdict::Proved { m_out: m_mono, req_m_in: req }
-                } else {
-                    CellSlotVerdict::Violated { clr: c_b, depth: d_b, allow: allow_mono }
-                };
+                if (d_b + pad2).next_up() <= allow_mono {
+                    let req = ((d_b + pad2).next_up() - slot_tol).next_up().max(0.0);
+                    return CellSlotVerdict::Proved { m_out: m_mono, req_m_in: req };
+                } else if d_b > m_in.min(d_a) + slot_tol {
+                    return CellSlotVerdict::Violated { clr: c_b, depth: d_b, allow: m_in.min(d_a) + slot_tol };
+                }
             }
         }
     }
@@ -1120,25 +1218,38 @@ impl WorkspaceEvaluator<'_> {
         let mid_f = self.model.frames_f32(&q_mid[..arm_dof]);
         let mut dq_rad = [0.0f64; MAX_CHAIN_JOINTS];
         let mut dq_mid_cast = [0.0f64; MAX_CHAIN_JOINTS];
+        let mut e_joint = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof {
             let qm = f64::from(q_mid[j]);
             dq_rad[j] = (q_iv[j].hi - qm).abs().next_up().max((qm - q_iv[j].lo).abs().next_up());
             dq_mid_cast[j] = (q_mid_f64[j] - qm).abs().next_up();
+            let qmax_j = q_iv[j].lo.abs().max(q_iv[j].hi.abs());
+            e_joint[j] = match *curve {
+                CurveRef::Quintic { .. } => half_ulp_f32(qmax_j),
+                CurveRef::Linear { a, b, .. } => {
+                    let dq_abs = (f64::from(b[j]) - f64::from(a[j])).abs();
+                    (((half_ulp_f32(1.0) * dq_abs).next_up() + half_ulp_f32(dq_abs)).next_up()
+                        + half_ulp_f32(qmax_j))
+                        .next_up()
+                }
+            };
         }
 
         let mut end_travel_rad = 0.0f64;
         let mut qmid_end_err = 1e-12f64;
+        let mut exec_end_pad = 1e-12f64;
         for j in 0..arm_dof {
             end_travel_rad = (end_travel_rad + (self.end_reach[j] * dq_rad[j]).next_up()).next_up();
             qmid_end_err = (qmid_end_err + (self.end_reach[j] * dq_mid_cast[j]).next_up()).next_up();
+            exec_end_pad = (exec_end_pad + (self.end_reach[j] * e_joint[j]).next_up()).next_up();
         }
         let end_ball_pad = ((end_travel_rad + 1e-12).next_up() + (1e-12 * end_travel_rad).next_up()).next_up();
         let mut first_unresolved: Option<(usize, f64, f64, f64, f64)> = None;
         let any_cell_intruding = Self::any_outside(&m_in[..n]);
 
         let du = (u_b - u_a).abs();
-        let mut apply = |slot: usize, siv: SlotIv| -> Option<CellOutcome> {
-            match check_slot_on_cell(m_in[slot], c_a[slot], c_b[slot], du, siv, self.slot_escape_tol(slot)) {
+        let mut apply = |slot: usize, siv: SlotIv, exec_pad: f64| -> Option<CellOutcome> {
+            match check_slot_on_cell(m_in[slot], c_a[slot], c_b[slot], du, siv, self.slot_escape_tol(slot), exec_pad) {
                 CellSlotVerdict::Proved { m_out: mo, req_m_in } => {
                     m_out[slot] = mo;
                     if let Some(req) = req_out.as_deref_mut() {
@@ -1186,7 +1297,7 @@ impl WorkspaceEvaluator<'_> {
             if !geom_intr {
                 let mut fast_bad: Option<CellOutcome> = None;
                 let mut probe = |slot: usize, clr: Iv| -> bool {
-                    match check_slot_on_cell(m_in[slot], c_a[slot], c_b[slot], du, SlotIv { clr, dclr: None }, self.slot_escape_tol(slot)) {
+                    match check_slot_on_cell(m_in[slot], c_a[slot], c_b[slot], du, SlotIv { clr, dclr: None }, self.slot_escape_tol(slot), exec_end_pad) {
                         CellSlotVerdict::Proved { .. } => true,
                         CellSlotVerdict::Violated { clr, depth, allow } => { fast_bad = Some(CellOutcome::Violated { slot, clr, depth, allow }); false }
                         CellSlotVerdict::Unresolved { .. } => { needs_vel = true; false }
@@ -1209,7 +1320,7 @@ impl WorkspaceEvaluator<'_> {
                 if ok {
                     for s in base..base + self.slots_per_geom {
                         let clr = if c_a[s].is_finite() && c_b[s].is_finite() { 1.0 } else { f64::INFINITY };
-                        let _ = apply(s, SlotIv { clr: Iv::point(clr), dclr: None });
+                        let _ = apply(s, SlotIv { clr: Iv::point(clr), dclr: None }, exec_end_pad);
                     }
                     continue;
                 }
@@ -1258,24 +1369,25 @@ impl WorkspaceEvaluator<'_> {
                     let vpad = (verr[ax] + (1e-12 * verr[ax]).next_up()).next_up();
                     let vball = Iv::new((vm_iv[ax].lo - vpad).next_down(), (vm_iv[ax].hi + vpad).next_up());
                     if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
-                    // Sound MVT tightening directly on each coordinate p[ax](u) around u_mid
-                    // (eliminates isotropic-ball overlap near keepout box corners/edges).
-                    let pm_iv = Iv::new((pm[ax] - qmid_end_err).next_down(), (pm[ax] + qmid_end_err).next_up());
+                    // Sound MVT tightening directly on each coordinate p[ax](q_f32(u)) around u_mid,
+                    // padded by both midpoint cast error and execution rounding `exec_end_pad` (G1).
+                    let pm_pad = (qmid_end_err + exec_end_pad).next_up();
+                    let pm_iv = Iv::new((pm[ax] - pm_pad).next_down(), (pm[ax] + pm_pad).next_up());
                     let mvt_p = pm_iv.add(hdu_iv.mul(v_iv[ax]));
                     if let Some(tight) = p_iv[ax].intersect(mvt_p) { p_iv[ax] = tight; }
                 }
             }
             let inf_siv = SlotIv { clr: Iv::point(f64::INFINITY), dclr: None };
             let floor_siv = if self.floor.is_finite() { SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: Some(v_iv[2]) } } else { inf_siv };
-            if let Some(v) = apply(base, floor_siv) { return v; }
+            if let Some(v) = apply(base, floor_siv, exec_end_pad) { return v; }
             for ax in 0..3 {
                 let lo_siv = if self.box_lo[ax].is_finite() { SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: Some(v_iv[ax]) } } else { inf_siv };
-                if let Some(v) = apply(base + 1 + ax, lo_siv) { return v; }
+                if let Some(v) = apply(base + 1 + ax, lo_siv, exec_end_pad) { return v; }
                 let hi_siv = if self.box_hi[ax].is_finite() { SlotIv { clr: Iv::point(self.box_hi[ax]).sub(p_iv[ax]), dclr: Some(v_iv[ax].neg()) } } else { inf_siv };
-                if let Some(v) = apply(base + 4 + ax, hi_siv) { return v; }
+                if let Some(v) = apply(base + 4 + ax, hi_siv, exec_end_pad) { return v; }
             }
             for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
-                if let Some(v) = apply(base + 7 + bi, point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi)) { return v; }
+                if let Some(v) = apply(base + 7 + bi, point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi), exec_end_pad) { return v; }
             }
         }
 
@@ -1295,9 +1407,11 @@ impl WorkspaceEvaluator<'_> {
             let (mut b_iv, vb_iv) = ivf.transform_frame_point(fr, b_loc, &qd_iv);
             let mut tr_rad = 0.0f64;
             let mut qmid_cap_err = 1e-12f64;
+            let mut exec_cap_pad = 1e-12f64;
             for j in 0..arm_dof {
                 tr_rad = (tr_rad + (self.cap_reaches[ci][j] * dq_rad[j]).next_up()).next_up();
                 qmid_cap_err = (qmid_cap_err + (self.cap_reaches[ci][j] * dq_mid_cast[j]).next_up()).next_up();
+                exec_cap_pad = (exec_cap_pad + (self.cap_reaches[ci][j] * e_joint[j]).next_up()).next_up();
             }
             if let Some(ref mf) = mid_f {
                 let mp = fr.pose(mf);
@@ -1318,17 +1432,17 @@ impl WorkspaceEvaluator<'_> {
             let base = (self.num_end_pts + ci) * self.slots_per_geom;
             if is_base {
                 for s in base..base + self.slots_per_geom {
-                    if let Some(v) = apply(s, SlotIv { clr: Iv::point(0.0), dclr: None }) { return v; }
+                    if let Some(v) = apply(s, SlotIv { clr: Iv::point(0.0), dclr: None }, 0.0) { return v; }
                 }
             } else {
                 let inf_siv = SlotIv { clr: Iv::point(f64::INFINITY), dclr: None };
                 let f_siv = if self.floor.is_finite() { cap_min_face_iv(a_iv[2], b_iv[2], va_iv[2], vb_iv[2], *radius, self.floor) } else { inf_siv };
-                if let Some(v) = apply(base, f_siv) { return v; }
+                if let Some(v) = apply(base, f_siv, exec_cap_pad) { return v; }
                 for ax in 0..3 {
                     let lo_siv = if self.box_lo[ax].is_finite() { cap_min_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_lo[ax]) } else { inf_siv };
-                    if let Some(v) = apply(base + 1 + ax, lo_siv) { return v; }
+                    if let Some(v) = apply(base + 1 + ax, lo_siv, exec_cap_pad) { return v; }
                     let hi_siv = if self.box_hi[ax].is_finite() { cap_max_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_hi[ax]) } else { inf_siv };
-                    if let Some(v) = apply(base + 4 + ax, hi_siv) { return v; }
+                    if let Some(v) = apply(base + 4 + ax, hi_siv, exec_cap_pad) { return v; }
                 }
                 let mut arc_reach = 0.0f64;
                 for j in 0..arm_dof {
@@ -1343,9 +1457,9 @@ impl WorkspaceEvaluator<'_> {
                     let slot = base + 7 + bi;
                     let siv = cap_keepout_iv(
                         &icaps[ci], &mcaps[ci].0, &mcaps[ci].1, tr_rad, arc_half, qmid_cap_err,
-                        c_a[slot], c_b[slot], kb_lo, kb_hi,
+                        exec_cap_pad, c_a[slot], c_b[slot], kb_lo, kb_hi,
                     );
-                    if let Some(v) = apply(slot, siv) { return v; }
+                    if let Some(v) = apply(slot, siv, exec_cap_pad) { return v; }
                 }
             }
         }
@@ -1355,8 +1469,10 @@ impl WorkspaceEvaluator<'_> {
             let rbase = self.num_geoms * self.slots_per_geom;
             let base_z0 = ivf.base_z_axis_joint0();
             let mut reach_travel_rad = 0.0f64;
+            let mut exec_reach_pad = 1e-12f64;
             for j in usize::from(base_z0)..arm_dof {
                 reach_travel_rad = (reach_travel_rad + (self.end_reach[j] * dq_rad[j]).next_up()).next_up();
+                exec_reach_pad = (exec_reach_pad + (self.end_reach[j] * e_joint[j]).next_up()).next_up();
             }
             let reach_ball_pad = ((reach_travel_rad + 1e-12).next_up() + (1e-12 * reach_travel_rad).next_up()).next_up();
             let eval_reach_pt = |local: &[f64; 3], mid_p: Option<[f64; 3]>| -> SlotIv {
@@ -1377,10 +1493,10 @@ impl WorkspaceEvaluator<'_> {
                 siv
             };
             let siv0 = eval_reach_pt(&[0.0; 3], mid_f.as_ref().map(|mf| mf.end.p));
-            if let Some(v) = apply(rbase, siv0) { return v; }
+            if let Some(v) = apply(rbase, siv0, exec_reach_pad) { return v; }
             if self.has_tcp_reach {
                 let siv_t = eval_reach_pt(&self.tcp_offset, mid_f.as_ref().map(|mf| mf.end.transform_point(&self.tcp_offset)));
-                if let Some(v) = apply(rbase + 1, siv_t) { return v; }
+                if let Some(v) = apply(rbase + 1, siv_t, exec_reach_pad) { return v; }
             }
         }
 
@@ -1391,15 +1507,17 @@ impl WorkspaceEvaluator<'_> {
                 return CellOutcome::Unresolved { slot, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
             };
             let mut rel_rad = 0.0f64;
+            let mut exec_self_pad = 1e-12f64;
             for j in 0..arm_dof {
                 rel_rad = (rel_rad + (rel_r[j] * dq_rad[j]).next_up()).next_up();
+                exec_self_pad = (exec_self_pad + (rel_r[j] * e_joint[j]).next_up()).next_up();
             }
             let siv = self_collision_iv(
                 &icaps[ia], &icaps[ib],
                 &mcaps[ia].0, &mcaps[ia].1, &mcaps[ib].0, &mcaps[ib].1,
                 rel_rad, self.self_collision_min_clearance,
             );
-            if let Some(v) = apply(slot, siv) { return v; }
+            if let Some(v) = apply(slot, siv, exec_self_pad) { return v; }
         }
         let _ = n;
         match first_unresolved {
@@ -1948,44 +2066,48 @@ impl WorkspaceEvaluator<'_> {
         }
         let mut q0 = [0.0f32; MAX_CHAIN_JOINTS];
         traj.sample_positions_into(0.0, &mut q0[..dof]);
-        if let Some(m) = Self::valid_distinct_measured(measured, &q0[..dof]) {
+        let distinct_m = Self::valid_distinct_measured(measured, &q0[..dof]);
+        // G4: Charge cell 0 BEFORE any FK evaluation so an exhausted budget fails closed with 0 FK.
+        if n > 0 && !budget.charge_cell(n, arm_dof) {
+            return Err(WorkspaceFailureRt {
+                kind: WorkspaceFailureKindRt::ReturnCertificate {
+                    witness: ReturnWitness {
+                        kind: ReturnWitnessKind::ReturnUnverified,
+                        slot: 0,
+                        segment: 0,
+                        u_lo: 0.0,
+                        u_hi: 1.0,
+                        depth_lo_m: None,
+                        depth_hi_m: None,
+                        allowance_m: None,
+                    },
+                    clr: 0.0,
+                    start_outside: false,
+                },
+                phase,
+            });
+        }
+        let precharged_seg0 = if let Some(m) = distinct_m {
             self.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
             self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
             bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
-            let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
-            if n > 0 && !budget.charge_cell(n, arm_dof) {
-                return Err(WorkspaceFailureRt {
-                    kind: WorkspaceFailureKindRt::ReturnCertificate {
-                        witness: ReturnWitness {
-                            kind: ReturnWitnessKind::ReturnUnverified,
-                            slot: 0,
-                            segment: 0,
-                            u_lo: 0.0,
-                            u_hi: 1.0,
-                            depth_lo_m: None,
-                            depth_hi_m: None,
-                            allowance_m: None,
-                        },
-                        clr: 0.0,
-                        start_outside,
-                    },
-                    phase,
-                });
-            }
             self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
             let curve = CurveRef::Linear { a: m, b: &q0[..dof], dof };
             self.certify_segment_bufs_rt(&curve, 0, budget, phase, bufs, n > 0)?;
             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
+            false
         } else {
             self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
             self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
             bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
-        }
+            n > 0
+        };
         let mut q_next = [0.0f32; MAX_CHAIN_JOINTS];
         let mut t_prev = 0.0f64;
         for seg in 0..QUINTIC_CERT_SEGMENTS {
             let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
-            if n > 0 && !budget.charge_cell(n, arm_dof) {
+            let already_charged = seg == 0 && precharged_seg0;
+            if n > 0 && !already_charged && !budget.charge_cell(n, arm_dof) {
                 return Err(WorkspaceFailureRt {
                     kind: WorkspaceFailureKindRt::ReturnCertificate {
                         witness: ReturnWitness {
@@ -2053,6 +2175,11 @@ impl WorkspaceEvaluator<'_> {
                 phase,
             }));
         }
+        // G4: Charge BEFORE any FK evaluation (endpoint or bridge) so an exhausted budget fails
+        // closed with PlanStale and performs 0 FK evaluations.
+        if n > 0 && !budget.charge_cell(n, arm_dof) {
+            return Err(BridgeVerifyErr::PlanStale);
+        }
         // 1. Evaluate live_measured -> start_depths in scratch_min_d.
         self.eval_into_slice_rt(live_measured, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)
             .map_err(BridgeVerifyErr::WorkspaceViolation)?;
@@ -2067,11 +2194,8 @@ impl WorkspaceEvaluator<'_> {
         self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c1, phase)
             .map_err(BridgeVerifyErr::WorkspaceViolation)?;
 
-        // 3. If live_measured differs from cmd_start, charge cell 0 first and certify the live bridge.
+        // 3. If live_measured differs from cmd_start, certify the live bridge (cell 0 precharged above).
         if Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some() {
-            if n > 0 && !budget.charge_cell(n, arm_dof) {
-                return Err(BridgeVerifyErr::PlanStale);
-            }
             let dof = live_measured.len().min(cmd_start.len()).min(MAX_CHAIN_JOINTS);
             self.eval_into_slice_rt(cmd_start, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
                 .map_err(BridgeVerifyErr::WorkspaceViolation)?;

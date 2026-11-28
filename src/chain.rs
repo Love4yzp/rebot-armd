@@ -16,8 +16,9 @@
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     BridgeVerifyErr, CertCurveKind, ReturnAdvice, ReturnCertificate, ReturnWitness,
-    ReturnWitnessKind, RtCertBudget, MAX_CELLS_PER_SEGMENT, MAX_OFF_THREAD_CARTESIAN_CELLS,
-    MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK,
+    ReturnWitnessKind, RtCertBudget, RtReleaseCertBudget, MAX_CELLS_PER_SEGMENT,
+    MAX_OFF_THREAD_CARTESIAN_CELLS, MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK,
+    MAX_RT_FALLBACK_CERT_WORK, MAX_RT_RELEASE_CERT_WORK,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspace_certificate::workspace_failure_to_detailed_arm_error;
