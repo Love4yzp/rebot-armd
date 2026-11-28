@@ -2322,25 +2322,38 @@ fn j4_no_sim_time_zero_reset_outside_release() {
         )
         .expect("install must succeed");
     };
+    // Inside a release at sim_time_s == 0.0, repeated installs accumulate in release_cert_budget.
+    inner.begin_release_cert_budget();
     run_install(&mut inner);
-    let cells_1 = inner.tracking.last_tick_cert_cells;
+    let cells_1 = inner.release_cert_cells_used();
     assert!(cells_1 > 0, "first install must charge cells");
-    // Clear active trajectory without ticking so `sim_time_s` stays 0.0 for the 2nd install.
     inner.stop_motion();
     run_install(&mut inner);
-    let cells_2 = inner.tracking.last_tick_cert_cells;
+    let cells_2 = inner.release_cert_cells_used();
+    assert_eq!(cells_2, cells_1 * 2, "release budget accumulates across installs in one release");
+    inner.end_release_cert_budget();
+
+    // Outside a release at sim_time_s == 0.0, a standalone install uses default_install_rt()
+    // without resetting or clobbering the closed release_cert_budget keyed on sim_time_s == 0.0.
+    inner.stop_motion();
+    run_install(&mut inner);
     assert_eq!(
+        inner.release_cert_cells_used(),
         cells_2,
-        cells_1 * 2,
-        "J4: outside a release at sim_time_s == 0.0, 2nd RT install must NOT reset budget (cells_1={cells_1}, cells_2={cells_2})"
+        "J4: outside a release at sim_time_s == 0.0, standalone call must NOT reset release_cert_budget"
+    );
+    assert_eq!(
+        inner.tracking.last_tick_cert_cells, cells_1,
+        "J4: standalone call outside a release keeps default slice accounting"
     );
     // Resetting ONLY via the release budget API restores a fresh slice.
     inner.stop_motion();
     inner.begin_release_cert_budget();
+    assert_eq!(inner.release_cert_cells_used(), 0);
     run_install(&mut inner);
     inner.end_release_cert_budget();
     assert_eq!(
-        inner.tracking.last_tick_cert_cells, cells_1,
+        inner.release_cert_cells_used(), cells_1,
         "J4: begin_release_cert_budget() must reset the release budget cleanly"
     );
 }

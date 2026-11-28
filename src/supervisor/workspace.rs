@@ -788,9 +788,16 @@ impl SupervisorInner {
         self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
     }
 
+    /// Total cells recorded in the release-scoped RT certification budget (reset ONLY by
+    /// [`Self::begin_release_cert_budget`]).
+    #[inline]
+    pub fn release_cert_cells_used(&self) -> usize {
+        self.tracking.release_cert_budget.total_cells_used()
+    }
+
     #[inline]
     pub(crate) fn take_install_cert_budget(&mut self) -> crate::chain::RtCertBudget {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.install
         } else {
             crate::chain::RtCertBudget::default_install_rt()
@@ -799,7 +806,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn put_install_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.install = budget;
             self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
         } else {
@@ -809,7 +816,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn take_lead_cert_budget(&mut self) -> crate::chain::RtCertBudget {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.lead
         } else {
             crate::chain::RtCertBudget::default_lead_rt()
@@ -818,7 +825,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn put_lead_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.lead = budget;
             self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
         } else {
@@ -828,7 +835,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn take_fallback_cert_budget(&mut self) -> crate::chain::RtCertBudget {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.fallback
         } else {
             crate::chain::RtCertBudget::default_fallback_rt()
@@ -837,7 +844,7 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn put_fallback_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
-        if self.tracking.release_cert_active || self.rt_executor_owned {
+        if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.fallback = budget;
             self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
         } else {
