@@ -292,4 +292,513 @@ impl SupervisorInner {
             lease_gen,
         }
     }
+
+    /// Single owner-side J7 `PosForce` (`0x307`) emitter invoked strictly ONCE per control tick
+    /// via [`Self::emit_j7_tick_epilogue`] in `tick_control_inner` (shared by BOTH Legacy and RT
+    /// Executor owners).
+    ///
+    /// Runs AFTER whatever arm-write path ran (whether that path succeeded, refused, tripped the
+    /// MIT fence, hit `BuildRefused`, had an invalid caller target, or returned early) and merges
+    /// J7's progress masks and freshness status into `tick_output` without heap allocation.
+    pub(super) fn emit_and_merge_pos_force_j7(
+        drv: &mut dyn ArmDriver,
+        j7_is_hold: bool,
+        intent: crate::driver::PosForceIntent,
+        current_stamp: crate::driver::PosForceIntentStamp,
+        cutoff: Option<EffectiveTxCutoff>,
+        tick_output: &mut TickOutput,
+        allow_output_accepted: &mut bool,
+    ) -> Option<(usize, crate::driver::JointHoldStatus)> {
+        use crate::driver::{ArmDriverError, JointHoldStatus, PosForceEmitOutcome};
+        // Reported `drv.enable_state()` is telemetry only (R10): never suppress J7 hold or
+        // freeze frames based on feedback-claimed enable state.
+        // Single effective TX cutoff with the stop/hold/freeze exception:
+        // - Fresh J7 `Target` motion respects the active action/macro deadline (`drv_action_cutoff`)
+        //   identically to arm motion frames (zero post-deadline target frames on the wire).
+        // - Stop / Hold / Freeze-class J7 frames (`j7_is_hold`, explicit `Hold`/`Stop`, stale
+        //   admission stamp degraded to `Hold`, or stale J7 feedback requiring a FREEZE frame)
+        //   restore the unclipped control-release deadline (`drv_release_cap`) so an action/macro
+        //   deadline ends motion and NEVER suppresses a stop, hold, or freeze.
+        let j7_effective_hold_or_freeze = j7_is_hold
+            || !matches!(intent.kind, crate::driver::PosForceIntentKind::Target { .. })
+            || intent.stamp.is_stale_against(current_stamp)
+            || !drv.pos_force().pos_force_feedback_fresh();
+        let action_cap = cutoff.and_then(|c| c.drv_action_cutoff);
+        if j7_effective_hold_or_freeze {
+            if let Some(c) = cutoff {
+                if c.drv_action_cutoff.is_some() {
+                    drv.set_tx_release_deadline(Some(c.drv_release_cap));
+                }
+            }
+        } else if let Some(cap) = action_cap {
+            let pre_now = drv.clock_now();
+            if matches!(tick_output, TickOutput::ActionDeadlineRefused { .. }) || pre_now >= cap {
+                drv.tx_mut().discard_pending_tx();
+                *allow_output_accepted = false;
+                if !matches!(tick_output, TickOutput::ActionDeadlineRefused { .. }) {
+                    *tick_output = TickOutput::ActionDeadlineRefused {
+                        drv_now: pre_now,
+                        pf_status: crate::driver::PosForceTxStatus::Unobserved,
+                    };
+                }
+                return None;
+            }
+        }
+        let now = drv.clock_now();
+        let max_age = drv.tx().tx_frame_max_age();
+        let emit_res = drv.pos_force_mut().emit_pos_force_j7(intent, current_stamp);
+        if !j7_effective_hold_or_freeze
+            && matches!(
+                emit_res,
+                Ok(PosForceEmitOutcome::Deferred { .. }
+                    | PosForceEmitOutcome::SentHoldInsteadOfTarget { .. })
+                    | Err(ArmDriverError::Transport(
+                        crate::transport::TransportError::Timeout
+                    ))
+            )
+            && action_cap.is_some_and(|cap| drv.clock_now() >= cap)
+        {
+            let refused_now = drv.clock_now();
+            let pf_status = match emit_res {
+                Ok(
+                    PosForceEmitOutcome::Deferred { pf_status, .. }
+                    | PosForceEmitOutcome::SentHoldInsteadOfTarget { pf_status, .. },
+                ) => pf_status,
+                _ => drv.pos_force_mut().take_last_pos_force_tx_status(),
+            };
+            drv.tx_mut().discard_pending_tx();
+            *allow_output_accepted = false;
+            *tick_output = TickOutput::ActionDeadlineRefused {
+                drv_now: refused_now,
+                pf_status,
+            };
+            return None;
+        }
+        let mut hold_status_update: Option<(usize, JointHoldStatus)> = None;
+        match emit_res {
+            Ok(PosForceEmitOutcome::NotApplicable) => {}
+            Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint, pf_status }) => {
+                hold_status_update = Some((joint, JointHoldStatus::UnheldNoFreshFeedback));
+                match tick_output {
+                    TickOutput::None => {
+                        *tick_output = TickOutput::Complete {
+                            is_hold: j7_is_hold,
+                            now,
+                            max_age,
+                            due_mask: 0,
+                            sent_mask: 0,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::ActionDeadlineRefused { pf_status: dst_pf, .. }
+                    | TickOutput::Complete { pf_status: dst_pf, .. }
+                    | TickOutput::Deferred { pf_status: dst_pf, .. }
+                    | TickOutput::Expired { pf_status: dst_pf, .. }
+                    | TickOutput::Error { pf_status: dst_pf, .. } => {
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::EstopInhibited { .. } | TickOutput::LeaseFenced => {}
+                }
+            }
+            Ok(PosForceEmitOutcome::Sent { joint, pf_status, .. }) => {
+                let status = if matches!(pf_status, crate::driver::PosForceTxStatus::Stale { .. }) {
+                    JointHoldStatus::HeldStaleTarget
+                } else {
+                    JointHoldStatus::Held
+                };
+                hold_status_update = Some((joint, status));
+                let pf_bit_hold = if joint.saturating_mul(2) < 64 {
+                    1u64 << (joint * 2)
+                } else {
+                    0
+                };
+                let pf_bit_motion = if joint < 64 { 1u64 << joint } else { 0 };
+                match tick_output {
+                    TickOutput::None => {
+                        *tick_output = TickOutput::Complete {
+                            is_hold: j7_is_hold,
+                            now,
+                            max_age,
+                            due_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            sent_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::ActionDeadlineRefused { pf_status: dst_pf, .. } => {
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Complete { is_hold, due_mask, sent_mask, pf_status: dst_pf, .. } => {
+                        if *is_hold {
+                            *due_mask |= pf_bit_hold;
+                            *sent_mask |= pf_bit_hold;
+                        }
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Deferred { is_hold, due_mask, sent_mask, pf_status: dst_pf, .. } => {
+                        if *is_hold {
+                            *due_mask |= pf_bit_hold;
+                            *sent_mask |= pf_bit_hold;
+                        } else {
+                            *sent_mask |= pf_bit_motion;
+                        }
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Expired { is_hold, due_mask, sent_mask, pf_status: dst_pf, .. } => {
+                        if *is_hold {
+                            *due_mask |= pf_bit_hold;
+                            *sent_mask |= pf_bit_hold;
+                        }
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Error { is_hold, sent_any, due_mask, sent_mask, pf_status: dst_pf, .. } => {
+                        if *is_hold {
+                            *sent_any = true;
+                            *due_mask |= pf_bit_hold;
+                            *sent_mask |= pf_bit_hold;
+                        }
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::EstopInhibited { .. } | TickOutput::LeaseFenced => {}
+                }
+            }
+            Ok(PosForceEmitOutcome::SentHoldInsteadOfTarget { joint, pf_status, .. }) => {
+                // Stationary continuity Hold reached the wire (keeping J7 held), while the
+                // requested J7 motion Target was NOT transmitted: never count the requested
+                // output as accepted; defer it to the next release.
+                let status = if matches!(pf_status, crate::driver::PosForceTxStatus::Stale { .. }) {
+                    JointHoldStatus::HeldStaleTarget
+                } else {
+                    JointHoldStatus::Held
+                };
+                hold_status_update = Some((joint, status));
+                *allow_output_accepted = false;
+                let pf_bit_hold = if joint.saturating_mul(2) < 64 {
+                    1u64 << (joint * 2)
+                } else {
+                    0
+                };
+                match std::mem::replace(tick_output, TickOutput::None) {
+                    TickOutput::None => {
+                        *tick_output = TickOutput::Deferred {
+                            pending: 1,
+                            now,
+                            max_age,
+                            oldest_age: drv.tx().oldest_pending_tx_age(),
+                            due_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            is_hold: j7_is_hold,
+                            sent_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::ActionDeadlineRefused { drv_now, .. } => {
+                        *tick_output = TickOutput::ActionDeadlineRefused { drv_now, pf_status };
+                    }
+                    TickOutput::Complete { is_hold, now, max_age, due_mask, sent_mask, .. } => {
+                        *tick_output = TickOutput::Deferred {
+                            pending: 1,
+                            now,
+                            max_age,
+                            oldest_age: drv.tx().oldest_pending_tx_age(),
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { 0 },
+                            is_hold,
+                            sent_mask: if is_hold {
+                                sent_mask | pf_bit_hold
+                            } else {
+                                drv.tx().last_target_tx_sent_mask()
+                            },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Deferred {
+                        pending,
+                        now,
+                        max_age,
+                        oldest_age,
+                        due_mask,
+                        is_hold,
+                        sent_mask,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Deferred {
+                            pending: pending.saturating_add(1),
+                            now,
+                            max_age,
+                            oldest_age: oldest_age.or_else(|| drv.tx().oldest_pending_tx_age()),
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            is_hold,
+                            sent_mask: if is_hold { sent_mask | pf_bit_hold } else { sent_mask },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Expired {
+                        dropped,
+                        pending,
+                        now,
+                        max_age,
+                        oldest_age,
+                        due_mask,
+                        sent_mask,
+                        is_hold,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Expired {
+                            dropped,
+                            pending: pending.saturating_add(1),
+                            now,
+                            max_age,
+                            oldest_age,
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            sent_mask: if is_hold { sent_mask | pf_bit_hold } else { sent_mask },
+                            is_hold,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Error {
+                        message,
+                        now,
+                        max_age,
+                        is_hold,
+                        sent_any,
+                        due_mask,
+                        sent_mask,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Error {
+                            message,
+                            now,
+                            max_age,
+                            is_hold,
+                            sent_any: sent_any || is_hold,
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            sent_mask: if is_hold { sent_mask | pf_bit_hold } else { sent_mask },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::EstopInhibited { is_hold } => {
+                        *tick_output = TickOutput::EstopInhibited { is_hold };
+                    }
+                    TickOutput::LeaseFenced => {
+                        *tick_output = TickOutput::LeaseFenced;
+                    }
+                }
+            }
+            Ok(PosForceEmitOutcome::Deferred { joint, pf_status }) => {
+                hold_status_update = Some((joint, JointHoldStatus::Queued));
+                let pf_bit_hold = if joint.saturating_mul(2) < 64 {
+                    1u64 << (joint * 2)
+                } else {
+                    0
+                };
+                match std::mem::replace(tick_output, TickOutput::None) {
+                    TickOutput::None => {
+                        *tick_output = TickOutput::Deferred {
+                            pending: 1,
+                            now,
+                            max_age,
+                            oldest_age: drv.tx().oldest_pending_tx_age(),
+                            due_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            is_hold: j7_is_hold,
+                            sent_mask: 0,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::ActionDeadlineRefused { drv_now, .. } => {
+                        *tick_output = TickOutput::ActionDeadlineRefused { drv_now, pf_status };
+                    }
+                    TickOutput::Complete { is_hold, now, max_age, due_mask, sent_mask, .. } => {
+                        *allow_output_accepted = false;
+                        *tick_output = TickOutput::Deferred {
+                            pending: 1,
+                            now,
+                            max_age,
+                            oldest_age: drv.tx().oldest_pending_tx_age(),
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { 0 },
+                            is_hold,
+                            sent_mask: if is_hold { sent_mask } else { drv.tx().last_target_tx_sent_mask() },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Deferred {
+                        pending,
+                        now,
+                        max_age,
+                        oldest_age,
+                        due_mask,
+                        is_hold,
+                        sent_mask,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Deferred {
+                            pending: pending.saturating_add(1),
+                            now,
+                            max_age,
+                            oldest_age: oldest_age.or_else(|| drv.tx().oldest_pending_tx_age()),
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            is_hold,
+                            sent_mask,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Expired {
+                        dropped,
+                        pending,
+                        now,
+                        max_age,
+                        oldest_age,
+                        due_mask,
+                        sent_mask,
+                        is_hold,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Expired {
+                            dropped,
+                            pending: pending.saturating_add(1),
+                            now,
+                            max_age,
+                            oldest_age,
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            sent_mask,
+                            is_hold,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::Error {
+                        message,
+                        now,
+                        max_age,
+                        is_hold,
+                        sent_any,
+                        due_mask,
+                        sent_mask,
+                        ..
+                    } => {
+                        *tick_output = TickOutput::Error {
+                            message,
+                            now,
+                            max_age,
+                            is_hold,
+                            sent_any,
+                            due_mask: if is_hold { due_mask | pf_bit_hold } else { due_mask },
+                            sent_mask,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::EstopInhibited { is_hold } => {
+                        *tick_output = TickOutput::EstopInhibited { is_hold };
+                    }
+                    TickOutput::LeaseFenced => {
+                        *tick_output = TickOutput::LeaseFenced;
+                    }
+                }
+            }
+            Err(ArmDriverError::EstopInhibited) => {
+                if matches!(tick_output, TickOutput::None) {
+                    *tick_output = TickOutput::EstopInhibited { is_hold: j7_is_hold };
+                }
+            }
+            Err(ArmDriverError::LeaseFenced) => {
+                if matches!(tick_output, TickOutput::None) {
+                    *tick_output = TickOutput::LeaseFenced;
+                }
+            }
+            Err(e) => {
+                if let Some(c) = drv.pos_force().gripper_pos_force_info() {
+                    hold_status_update = Some((c.joint, JointHoldStatus::UnheldTxFailed));
+                }
+                let pf_bit_hold = drv
+                    .pos_force().gripper_pos_force_info()
+                    .map_or(0, |c| if c.joint.saturating_mul(2) < 64 { 1u64 << (c.joint * 2) } else { 0 });
+                let pf_status = drv.pos_force_mut().take_last_pos_force_tx_status();
+                match tick_output {
+                    TickOutput::ActionDeadlineRefused { pf_status: dst_pf, .. } => {
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Error { is_hold, due_mask, pf_status: dst_pf, .. }
+                    | TickOutput::Expired { is_hold, due_mask, pf_status: dst_pf, .. } => {
+                        if *is_hold {
+                            *due_mask |= pf_bit_hold;
+                        }
+                        *dst_pf = pf_status;
+                    }
+                    TickOutput::Complete { is_hold, due_mask, sent_mask, .. }
+                    | TickOutput::Deferred { is_hold, due_mask, sent_mask, .. } => {
+                        let was_hold = *is_hold;
+                        let prev_due = *due_mask;
+                        let prev_sent = *sent_mask;
+                        *allow_output_accepted = false;
+                        let mut buf = crate::mit::OutputErrorText::empty();
+                        e.write_bounded(&mut buf);
+                        *tick_output = TickOutput::Error {
+                            message: buf,
+                            now,
+                            max_age,
+                            is_hold: was_hold || j7_is_hold,
+                            sent_any: was_hold && prev_sent != 0,
+                            due_mask: if was_hold || j7_is_hold { prev_due | pf_bit_hold } else { 0 },
+                            sent_mask: if was_hold || j7_is_hold { prev_sent } else { 0 },
+                            pf_status,
+                        };
+                    }
+                    TickOutput::None => {
+                        *allow_output_accepted = false;
+                        let mut buf = crate::mit::OutputErrorText::empty();
+                        e.write_bounded(&mut buf);
+                        *tick_output = TickOutput::Error {
+                            message: buf,
+                            now,
+                            max_age,
+                            is_hold: j7_is_hold,
+                            sent_any: false,
+                            due_mask: if j7_is_hold { pf_bit_hold } else { 0 },
+                            sent_mask: 0,
+                            pf_status,
+                        };
+                    }
+                    TickOutput::EstopInhibited { .. } | TickOutput::LeaseFenced => {}
+                }
+            }
+        }
+        hold_status_update
+    }
+
+    /// Tick-epilogue wrapper invoking [`Self::emit_and_merge_pos_force_j7`] directly on an
+    /// exclusive RT driver (zero locks) or via non-blocking `try_lock()` on a legacy driver.
+    pub(super) fn emit_j7_tick_epilogue(
+        &mut self,
+        j7_is_hold: bool,
+        intent: crate::driver::PosForceIntent,
+        current_stamp: crate::driver::PosForceIntentStamp,
+        tick_output: &mut TickOutput,
+        allow_output_accepted: &mut bool,
+    ) {
+        let cutoff = self.active_tx_cutoff;
+        let Some(d) = self.driver.as_mut() else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let shadow_rt = &mut self.torque_shadow;
+        let Some(hold_update) = d.try_with_mut_recover(|drv| {
+            let out = Self::emit_and_merge_pos_force_j7(
+                drv,
+                j7_is_hold,
+                intent,
+                current_stamp,
+                cutoff,
+                tick_output,
+                allow_output_accepted,
+            );
+            #[cfg(not(target_arch = "wasm32"))]
+            shadow_rt.drain_from_driver(drv);
+            out
+        }) else {
+            return;
+        };
+        if j7_is_hold {
+            if let Some((joint, status)) = hold_update {
+                if joint < self.measured_hold.joint_status.len() {
+                    self.measured_hold.joint_status[joint] = status;
+                }
+            }
+        }
+    }
 }
