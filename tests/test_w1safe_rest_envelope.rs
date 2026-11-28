@@ -1184,8 +1184,11 @@ async fn w1safe_m3_motor_zero_uses_scalar_only_while_mit_timeout_enforces_canoni
 
 #[test]
 fn w1safe_m4_profile_validation_rejects_resting_pose_feedback_max_age_too_small_for_k3() {
-    // 50 Hz (period = 20 ms): min required = 3 * 20 + 10 = 70 ms.
-    for bad_ms in [0u64, 10, 20, 50, 69] {
+    // Formula: max((K-1) * period_ms, 20 ms K=3 min span) + margin <= min(feedback_max_age_ms, 100 ms),
+    // where K = 3 and jitter margin = max(period_ms / 2, 10 ms).
+    //
+    // 50 Hz (period = 20 ms): min required = max(40, 20) + max(10, 10) = 50 ms.
+    for bad_ms in [0u64, 10, 20, 49] {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.control_frequency_hz = 50;
         cfg.resting_pose.as_mut().unwrap().feedback_max_age_ms = bad_ms;
@@ -1193,12 +1196,11 @@ fn w1safe_m4_profile_validation_rejects_resting_pose_feedback_max_age_too_small_
             .validate()
             .expect_err(&format!("50 Hz feedback_max_age_ms={bad_ms} must be rejected"));
         assert!(
-            err.contains("resting_pose.feedback_max_age_ms") && err.contains("70 ms"),
-            "expected clear config error mentioning resting_pose.feedback_max_age_ms and 70 ms, got: {err}"
+            err.contains("resting_pose.feedback_max_age_ms") && err.contains("50 ms"),
+            "expected clear config error mentioning resting_pose.feedback_max_age_ms and 50 ms, got: {err}"
         );
     }
-    // At 50 Hz, 70 ms (exact minimum) and 100 ms (profile default) pass.
-    for ok_ms in [70u64, 100] {
+    for ok_ms in [50u64, 100] {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.control_frequency_hz = 50;
         cfg.resting_pose.as_mut().unwrap().feedback_max_age_ms = ok_ms;
@@ -1206,14 +1208,14 @@ fn w1safe_m4_profile_validation_rejects_resting_pose_feedback_max_age_too_small_
             .unwrap_or_else(|e| panic!("50 Hz feedback_max_age_ms={ok_ms} must pass: {e}"));
     }
 
-    // 200 Hz (period = 5 ms): 3 * 5 + 10 = 25 ms, floored at 30 ms (> 20 ms K=3 min span).
+    // 200 Hz (period = 5 ms): max(10, 20) + max(2, 10) = 30 ms (> 20 ms K=3 span + 10 ms margin).
     let mut cfg_200 = ArmConfig::rebot_dm();
     cfg_200.control_frequency_hz = 200;
     cfg_200.tx_budget_ms = Some(2);
     cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 20;
     let err_200 = cfg_200
         .validate()
-        .expect_err("200 Hz feedback_max_age_ms=20 must be rejected (< 30 ms K=3 floor)");
+        .expect_err("200 Hz feedback_max_age_ms=20 must be rejected (< 30 ms)");
     assert!(
         err_200.contains("resting_pose.feedback_max_age_ms") && err_200.contains("30 ms"),
         "got: {err_200}"
@@ -1221,43 +1223,49 @@ fn w1safe_m4_profile_validation_rejects_resting_pose_feedback_max_age_too_small_
     cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 30;
     cfg_200.validate().expect("200 Hz feedback_max_age_ms=30 must pass");
 
-    // 15 Hz (period = 67 ms, min = 211 ms) and 25 Hz (period = 40 ms, min = 130 ms):
-    // runtime clamps effective resting_pose feedback_max_age to min(profile, 100 ms)
-    // (STOPPED_DISABLE_FEEDBACK_MAX_AGE), so even feedback_max_age_ms = 250 / 130 cannot
-    // satisfy K=3 at runtime and MUST be rejected at validation time (R2-M4)!
+    // Boundary 25 Hz (period = 40 ms): (3-1)*40 + max(20, 10) = 100 ms <= min(100, 100) -> PASS!
+    let mut cfg_25 = ArmConfig::rebot_dm();
+    cfg_25.control_frequency_hz = 25;
+    cfg_25.resting_pose.as_mut().unwrap().feedback_max_age_ms = 100;
+    cfg_25
+        .validate()
+        .expect("25 Hz feedback_max_age_ms=100 (effective 100 ms >= 100 ms) must pass");
+    cfg_25.resting_pose.as_mut().unwrap().feedback_max_age_ms = 99;
+    let err_25_99 = cfg_25
+        .validate()
+        .expect_err("25 Hz feedback_max_age_ms=99 (< 100 ms) must be rejected");
+    assert!(
+        err_25_99.contains("resting_pose.feedback_max_age_ms") && err_25_99.contains("100 ms"),
+        "got: {err_25_99}"
+    );
+
+    // Boundary 20 Hz (period = 50 ms): (3-1)*50 + max(25, 10) = 125 ms > min(250, 100) = 100 ms -> REJECT!
+    let mut cfg_20 = ArmConfig::rebot_dm();
+    cfg_20.control_frequency_hz = 20;
+    cfg_20.resting_pose.as_mut().unwrap().feedback_max_age_ms = 250;
+    let err_20 = cfg_20
+        .validate()
+        .expect_err("20 Hz feedback_max_age_ms=250 (effective 100 ms < 125 ms) must be rejected");
+    assert!(
+        err_20.contains("resting_pose.feedback_max_age_ms")
+            && err_20.contains("100 ms")
+            && err_20.contains("125 ms"),
+        "got: {err_20}"
+    );
+
+    // 15 Hz (period = 67 ms): (3-1)*67 + max(33, 10) = 167 ms > min(250, 100) = 100 ms -> REJECT!
     let mut cfg_15 = ArmConfig::rebot_dm();
     cfg_15.control_frequency_hz = 15;
     cfg_15.resting_pose.as_mut().unwrap().feedback_max_age_ms = 250;
     let err_15 = cfg_15
         .validate()
-        .expect_err("15 Hz feedback_max_age_ms=250 (effective 100 ms < 211 ms) must be rejected");
+        .expect_err("15 Hz feedback_max_age_ms=250 (effective 100 ms < 167 ms) must be rejected");
     assert!(
         err_15.contains("resting_pose.feedback_max_age_ms")
             && err_15.contains("100 ms")
-            && err_15.contains("211 ms"),
+            && err_15.contains("167 ms"),
         "got: {err_15}"
     );
-
-    let mut cfg_25 = ArmConfig::rebot_dm();
-    cfg_25.control_frequency_hz = 25;
-    cfg_25.resting_pose.as_mut().unwrap().feedback_max_age_ms = 130;
-    let err_25 = cfg_25
-        .validate()
-        .expect_err("25 Hz feedback_max_age_ms=130 (effective 100 ms < 130 ms) must be rejected");
-    assert!(
-        err_25.contains("resting_pose.feedback_max_age_ms")
-            && err_25.contains("100 ms")
-            && err_25.contains("130 ms"),
-        "got: {err_25}"
-    );
-
-    // 35 Hz (period = 29 ms, min = 97 ms): effective min(100, 100) = 100 ms >= 97 ms passes.
-    let mut cfg_35 = ArmConfig::rebot_dm();
-    cfg_35.control_frequency_hz = 35;
-    cfg_35.resting_pose.as_mut().unwrap().feedback_max_age_ms = 100;
-    cfg_35
-        .validate()
-        .expect("35 Hz feedback_max_age_ms=100 (effective 100 ms >= 97 ms) must pass");
 
     // Without resting_pose configured, low frequency is not rejected by resting_pose validation.
     let mut cfg_no_rp = ArmConfig::rebot_dm();

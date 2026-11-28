@@ -2476,10 +2476,10 @@ impl ArmConfig {
                 return Err("Invalid resting-pose policy".into());
             }
             let period_ms = 1000u64.div_ceil(u64::from(self.control_frequency_hz.max(1)));
-            let min_age_ms = (period_ms.saturating_mul(3) + 10).max(30);
-            let effective_age_ms = policy.feedback_max_age_ms.min(100);
-            if effective_age_ms < min_age_ms {
-                return Err(format!("resting_pose.feedback_max_age_ms effective runtime age ({effective_age_ms} ms = min({} ms, 100 ms)) must be >= {min_age_ms} ms (3 x {period_ms} ms control period + 10 ms margin, min 30 ms for K=3 window at {} Hz)", policy.feedback_max_age_ms, self.control_frequency_hz));
+            let margin_ms = (period_ms / 2).max(10);
+            let min_age_ms = period_ms.saturating_mul(2).max(20) + margin_ms;
+            if policy.feedback_max_age_ms.min(100) < min_age_ms {
+                return Err(format!("resting_pose.feedback_max_age_ms effective runtime age ({} ms = min({} ms, 100 ms)) must be >= {min_age_ms} ms (max(2 x {period_ms} ms, 20 ms K=3 span) + {margin_ms} ms jitter margin at {} Hz)", policy.feedback_max_age_ms.min(100), policy.feedback_max_age_ms, self.control_frequency_hz));
             }
             if let Some(pos) = &policy.positions {
                 if pos.len() != self.dof || !pos.iter().zip(&self.limits).all(|(p, l)| p.is_finite() && *p >= l.min_position && *p <= l.max_position) { return Err("Invalid resting-pose positions: must match dof, be finite, and stay within joint limits".into()); }
