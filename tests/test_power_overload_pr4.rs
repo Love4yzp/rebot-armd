@@ -734,7 +734,7 @@ fn fake_bus_real_incident_reproduction_both_owners() {
         fx.core.clear_fault().expect("RT clear_fault");
         bus.with(|s| s.tx_log.clear());
         let auth = fx.core.authority(&fx.ctx(fx.now()));
-        broker
+        let req_rearm = broker
             .submit(
                 ClientId(1),
                 2,
@@ -752,11 +752,34 @@ fn fake_bus_real_incident_reproduction_both_owners() {
                 break;
             }
         }
-        assert!(matches!(rearm_out, Some(Outcome::Failed(_))), "expected Failed, got {rearm_out:?}");
-        let rt_msg = fx.core.safety.fault().map(|f| f.message.as_str().to_string()).unwrap_or_default();
+        assert_eq!(
+            rearm_out,
+            Some(Outcome::Failed("MOTOR_TIMEOUT_UNSET")),
+            "expected MOTOR_TIMEOUT_UNSET, got {rearm_out:?}"
+        );
         assert!(
-            rt_msg.contains("joint 1 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"),
-            "RT must report exact J1 TIMEOUT mismatch, got: {rt_msg}"
+            fx.core.safety.fault().is_none(),
+            "zero-frame MOTOR_TIMEOUT_UNSET must not latch a fault"
+        );
+        assert_eq!(*fx.core.safety.state(), SafetyState::Idle);
+        assert_eq!(
+            fx.core.enable_lifecycle(),
+            armd::supervisor::EnableLifecycle::Disarmed
+        );
+        assert!(!fx.core.is_torqued);
+        let witness = broker
+            .take_timeout_unset_witness(req_rearm)
+            .expect("RT MOTOR_TIMEOUT_UNSET must attach request-bound TimeoutUnsetRtWitness");
+        assert_ne!(witness.0.joint_mask & 1, 0, "witness must name J1");
+        assert_eq!(witness.0.expected[0], 2000);
+        assert_eq!(witness.0.observed[0], 0);
+        assert!(
+            witness
+                .0
+                .to_string()
+                .contains("joint 1 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"),
+            "RT witness must report exact J1 TIMEOUT mismatch, got: {}",
+            witness.0
         );
         assert!(!fx.core.safety.state().is_operational());
         assert_eq!(bus.enable_cmd_count(), 0);
