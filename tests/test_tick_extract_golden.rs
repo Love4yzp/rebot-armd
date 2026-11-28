@@ -468,7 +468,7 @@ impl RtHarness {
         let clock = MockClock::new();
         let limits = dm_limits();
         let (bus, mut tx_cons, ctrl) = GoldenScriptedBus::new(&limits, clock.clone(), initial_q);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -952,7 +952,7 @@ fn golden_legacy_fakebus_tx_and_now_fn_count() {
     let clock = MockClock::new();
     let limits = dm_limits();
     let bus = FakeBus::with_clock(&limits, clock.clone());
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     drv.read_joint_states().unwrap();
