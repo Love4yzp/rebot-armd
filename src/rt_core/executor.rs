@@ -98,8 +98,9 @@ use maintenance::{MaintClientInner, MaintWaiter};
 mod estop;
 pub use estop::EstopAck;
 pub(crate) use estop::{EstopRegistry, EstopWait};
-#[cfg(test)]
-use estop::ESTOP_REGISTRY_CAPACITY;
+// Kept reachable at the pre-split path `crate::rt_core::executor::ESTOP_REGISTRY_CAPACITY`.
+#[allow(unused_imports)]
+pub(crate) use estop::ESTOP_REGISTRY_CAPACITY;
 mod hooks;
 pub use hooks::{ExecutorClock, ParkedAlloc, PersistTestHooks, TailAllocProbe};
 mod sinks;
@@ -123,6 +124,9 @@ pub(crate) use lifecycle::{
     LC_OWNER_PROCESS_EXIT_DONE, LC_OWNER_SAFE_HOLD, LC_REQ_COMMIT_SHUTDOWN, LC_REQ_HANDBACK,
     LC_REQ_ORDINARY_STOP, LC_REQ_PROCESS_EXIT,
 };
+// Kept reachable at the pre-split path `crate::rt_core::executor::LC_REQ_NONE`.
+#[allow(unused_imports)]
+pub(crate) use lifecycle::LC_REQ_NONE;
 use lifecycle::{
     join_or_detach_until, ControlExitState, PublishGate, RtExecutorShared, SerialDrainGuard,
     COMMIT_ACCEPTED, COMMIT_REFUSED, COMMIT_TIMED_OUT, DEFAULT_HANDBACK_PUBLISH_GATE_TIMEOUT,
