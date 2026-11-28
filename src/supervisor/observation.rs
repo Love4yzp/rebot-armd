@@ -220,7 +220,7 @@ fn restore_startup_timeout_joints(
                     break;
                 }
                 tracing::warn!(
-                    "Startup TIMEOUT restore failed on {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (leaving untouched; enable will refuse with MOTOR_TIMEOUT_UNSET)",
+                    "Startup TIMEOUT restore failed on {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (write uncertain; enable re-verifies TIMEOUT)",
                     j + 1
                 );
                 report.failed.push((j, msg));

@@ -519,56 +519,167 @@ async fn w1safe_startup_restore_off_rest_envelope_or_enabled_motor_writes_zero_f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_startup_restore_readback_mismatch_or_ack_failure_logs_warn_nonfatal_and_enable_refuses() {
+async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_uncertain_write_enable_verifies() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
     };
-    let (bus, clock) = make_clocked_bus();
-    // J2 ACKs the write with 2000 but ignores it so separate 0x33 readback still returns 0!
-    bus.with(|s| {
-        s.motors[1].ignore_reg_writes = true;
-    });
-    let drv = make_dm_driver(bus.clone(), &cfg);
-    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    sup.try_set_driver(Box::new(drv)).await.unwrap();
-    bus.clear_log();
 
-    let (report, logs) = {
+    // Case 1: Readback mismatch — J2 ACKs the write with 2000 but ignores it so separate 0x33
+    // readback still returns 0 -> WARN logs uncertain write; enable re-verifies and refuses.
+    {
+        let (bus, clock) = make_clocked_bus();
+        bus.with(|s| {
+            s.motors[1].ignore_reg_writes = true;
+        });
+        let drv = make_dm_driver(bus.clone(), &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let (report, logs) = {
+            let mut inner = sup.inner().write().await;
+            with_captured_logs(|| inner.startup_restore_motor_timeout())
+        };
+        assert!(report.skipped_reason.is_none());
+        assert!(
+            report.failed.iter().any(|(j, _)| *j == 1),
+            "J2 readback mismatch must be recorded in report.failed: {report:?}"
+        );
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && (l.contains("joint_2") || l.contains("J2"))
+                && l.contains("write uncertain; enable re-verifies TIMEOUT")),
+            "uncertain write must log 'write uncertain; enable re-verifies TIMEOUT', got:\n{logs}"
+        );
+        assert_no_flash_write(&bus.tx_log());
+        assert_eq!(count_cmd_enables(&bus), 0);
+
+        bus.clear_log();
         let mut inner = sup.inner().write().await;
-        with_captured_logs(|| inner.startup_restore_motor_timeout())
-    };
-    assert!(report.skipped_reason.is_none());
-    assert!(
-        report.failed.iter().any(|(j, _)| *j == 1),
-        "J2 readback mismatch must be recorded in report.failed: {report:?}"
-    );
-    assert!(
-        logs.lines().any(|l| l.contains("WARN") && (l.contains("joint_2") || l.contains("J2"))),
-        "readback mismatch must log WARN naming joint_2/J2, got:\n{logs}"
-    );
-    assert_no_flash_write(&bus.tx_log());
-    assert_eq!(count_cmd_enables(&bus), 0);
-
-    // Non-fatal: daemon continues running, and enable refuses cleanly with MOTOR_TIMEOUT_UNSET naming joint_2.
-    bus.clear_log();
-    let mut inner = sup.inner().write().await;
-    inner.lease_enabled = false;
-    clock.advance(ms(20));
-    bus.with(|s| s.push_all_feedback());
-    inner.tick_control(0.02);
-    let stamp = inner.current_admission_stamp();
-    let adm = inner.check_admission(stamp).unwrap();
-    let err = SupervisorInner::enable_torque(adm).unwrap_err();
-    match err {
-        SafetyError::MotorTimeoutUnset(details) => {
-            assert!(details.joints.contains(&"joint_2".to_string()), "got: {details:?}");
+        inner.lease_enabled = false;
+        clock.advance(ms(20));
+        bus.with(|s| s.push_all_feedback());
+        inner.tick_control(0.02);
+        let stamp = inner.current_admission_stamp();
+        let adm = inner.check_admission(stamp).unwrap();
+        let err = SupervisorInner::enable_torque(adm).unwrap_err();
+        match err {
+            SafetyError::MotorTimeoutUnset(details) => {
+                assert!(details.joints.contains(&"joint_2".to_string()), "got: {details:?}");
+            }
+            other => panic!("expected MotorTimeoutUnset naming joint_2, got: {other:?}"),
         }
-        other => panic!("expected MotorTimeoutUnset naming joint_2, got: {other:?}"),
+        assert_eq!(count_cmd_enables(&bus), 0);
+        assert_eq!(*inner.safety.state(), SafetyState::Idle);
+        assert!(!inner.is_torqued);
     }
-    assert_eq!(count_cmd_enables(&bus), 0);
-    assert_eq!(*inner.safety.state(), SafetyState::Idle);
-    assert!(!inner.is_torqued);
+
+    // Case 2: Lost ACK + motor actually applied 2000 -> WARN logs "write uncertain; enable
+    // re-verifies TIMEOUT", and subsequent enable re-reads TIMEOUT=2000 on preflight and succeeds!
+    {
+        let (bus, clock) = make_clocked_bus();
+        bus.with(|s| {
+            s.motors[1].no_write_ack = true;
+            s.motors[1].ignore_reg_writes = false;
+        });
+        let drv = make_dm_driver(bus.clone(), &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let (report, logs) = {
+            let mut inner = sup.inner().write().await;
+            with_captured_logs(|| inner.startup_restore_motor_timeout())
+        };
+        assert!(report.skipped_reason.is_none());
+        assert!(
+            report.failed.iter().any(|(j, _)| *j == 1),
+            "lost ACK on J2 must be recorded in report.failed: {report:?}"
+        );
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && (l.contains("joint_2") || l.contains("J2"))
+                && l.contains("write uncertain; enable re-verifies TIMEOUT")
+                && !l.contains("enable will refuse")),
+            "lost ACK WARN must say 'write uncertain; enable re-verifies TIMEOUT' (not 'enable will refuse'), got:\n{logs}"
+        );
+        assert_eq!(bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)), 2000);
+        assert_no_flash_write(&bus.tx_log());
+        assert_eq!(count_cmd_enables(&bus), 0);
+
+        // Enable preflight re-reads RID_TIMEOUT from J1..J6, verifies 2000, and arms cleanly.
+        bus.clear_log();
+        let mut inner = sup.inner().write().await;
+        inner.lease_enabled = false;
+        clock.advance(ms(20));
+        bus.with(|s| s.push_all_feedback());
+        inner.tick_control(0.02);
+        let stamp = inner.current_admission_stamp();
+        let adm = inner.check_admission(stamp).unwrap();
+        let st = SupervisorInner::enable_torque(adm)
+            .expect("enable must succeed after verified preflight readback when motor applied 2000");
+        assert_eq!(st, SafetyState::Armed);
+        assert!(inner.is_torqued);
+        assert!(
+            bus.tx_log().iter().any(|f| {
+                f.id == 0x7FF
+                    && f.data[2] == damiao::REG_READ
+                    && f.data[3] == damiao::RID_TIMEOUT
+                    && u16::from_le_bytes([f.data[0], f.data[1]]) == 2
+            }),
+            "enable preflight must re-read J2 RID_TIMEOUT before arming"
+        );
+    }
+
+    // Case 3: Lost ACK + motor did NOT apply (stays 0) -> WARN logs "write uncertain; enable
+    // re-verifies TIMEOUT", and subsequent enable re-reads TIMEOUT=0 and refuses MOTOR_TIMEOUT_UNSET!
+    {
+        let (bus, clock) = make_clocked_bus();
+        bus.with(|s| {
+            s.motors[1].no_write_ack = true;
+            s.motors[1].ignore_reg_writes = true;
+        });
+        let drv = make_dm_driver(bus.clone(), &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let (report, logs) = {
+            let mut inner = sup.inner().write().await;
+            with_captured_logs(|| inner.startup_restore_motor_timeout())
+        };
+        assert!(report.skipped_reason.is_none());
+        assert!(report.failed.iter().any(|(j, _)| *j == 1));
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && (l.contains("joint_2") || l.contains("J2"))
+                && l.contains("write uncertain; enable re-verifies TIMEOUT")
+                && !l.contains("enable will refuse")),
+            "lost ACK WARN must say 'write uncertain; enable re-verifies TIMEOUT', got:\n{logs}"
+        );
+        assert_eq!(bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)), 0);
+
+        bus.clear_log();
+        let mut inner = sup.inner().write().await;
+        inner.lease_enabled = false;
+        clock.advance(ms(20));
+        bus.with(|s| s.push_all_feedback());
+        inner.tick_control(0.02);
+        let stamp = inner.current_admission_stamp();
+        let adm = inner.check_admission(stamp).unwrap();
+        let err = SupervisorInner::enable_torque(adm).unwrap_err();
+        match err {
+            SafetyError::MotorTimeoutUnset(details) => {
+                assert_eq!(details.joints, vec!["joint_2"]);
+                assert_eq!(details.observed.get("joint_2"), Some(&0));
+            }
+            other => panic!("expected MotorTimeoutUnset naming joint_2=0, got: {other:?}"),
+        }
+        assert_eq!(count_cmd_enables(&bus), 0);
+        assert_eq!(*inner.safety.state(), SafetyState::Idle);
+        assert!(!inner.is_torqued);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
