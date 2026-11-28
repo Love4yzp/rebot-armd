@@ -143,7 +143,7 @@ impl Rig {
     async fn new(old: bool) -> Self {
         let mut config = ArmConfig::rebot_dm();
         let home = config.home_positions.clone();
-        let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect());
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect());
         if old {
             config.damiao_ranges = None;
             config.torque_guard = None; // needs damiao_ranges (TMAX per joint)

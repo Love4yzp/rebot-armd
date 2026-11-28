@@ -151,7 +151,7 @@ fn enable_two_joint_driver(
     bus: &ForwardingTestBus,
     clock: &Arc<MockClock>,
 ) -> DamiaoArmDriver<ForwardingTestBus> {
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2]);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
     let mut prog = drv.begin_torque_budgeted(true, 64).unwrap();
     for _ in 0..40 {
         if matches!(prog, TorqueProgress::Done(_)) {
@@ -168,7 +168,7 @@ fn enable_two_joint_driver(
 #[test]
 fn probe_hardware_disarmed_until_forwarding_contract() {
     let (bus, clock) = ForwardingTestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2]);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
 
     // 1. Both motors answer state == 0 -> confirmed disarmed using only 0x7FF refresh frames.
     bus.set_states(0, 0);
@@ -181,7 +181,7 @@ fn probe_hardware_disarmed_until_forwarding_contract() {
     // 2. One motor answers state == 1 -> fast-fail false.
     clock.advance(Duration::from_millis(350));
     bus.set_states(0, 1);
-    let mut drv2 = DamiaoArmDriver::new(bus.clone(), vec![1, 2]);
+    let mut drv2 = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
     let ok_enabled = drv2.probe_hardware_disarmed_until(clock.now() + Duration::from_millis(200));
     assert!(!ok_enabled, "expected false when a motor answers state == 1");
 

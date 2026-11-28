@@ -11,9 +11,24 @@ use crate::protocol::damiao::{self, DamiaoLimits};
 use crate::transport::{CanFrame, CanTransport, TransportError};
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
-    pub fn new(can: C, motor_ids: Vec<u16>) -> Self {
+    /// Production constructor: enable verifies the RAM TIMEOUT register of every motor against
+    /// `expected_timeout_counts` (one entry per motor, explicit 0 allowed). Fails when the list is
+    /// incomplete.
+    pub fn new(
+        can: C,
+        motor_ids: Vec<u16>,
+        expected_timeout_counts: Vec<Option<u32>>,
+    ) -> Result<Self, ArmDriverError> {
+        Self::new_without_timeout_check(can, motor_ids).with_timeout_verification(Some(expected_timeout_counts))
+    }
+
+    /// Constructor WITHOUT the enable-time TIMEOUT check: a motor that lost power (TIMEOUT 0)
+    /// can be enabled. For tests and benches only; production code uses [`Self::new`].
+    #[doc(hidden)]
+    pub fn new_without_timeout_check(can: C, motor_ids: Vec<u16>) -> Self {
         let dof = motor_ids.len();
         let clock = can.clock();
+        let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
         Self {
             can,
             motor_ids,
@@ -53,6 +68,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             mit_expiry_cleared_mask: 0,
             mit_expiry_axes: [MitExpiryAxisState::default(); MAX_MODE_JOINTS],
             last_adverse_feedback_seq: [0; MAX_MODE_JOINTS],
+            last_nondisarm_evidence_seq: vec![0; dof],
+            last_timeout_req_at: [acquired_at; MAX_MODE_JOINTS],
+            enable_timeout_quiet_until: [acquired_at; MAX_MODE_JOINTS],
             release_rx_frames: 0,
             release_rx_limit: crate::rt_core::ops::RX_FRAME_BUDGET,
             release_tx_limit: None,
@@ -60,7 +78,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             last_feedback_decode_offset_ns: vec![None; dof],
             uncertain_readback_probe: [None; MAX_MODE_JOINTS],
             mit_limits_verified: vec![false; dof],
-            expected_timeout_counts: vec![None; dof],
+            expected_timeout_counts: Vec::new(),
             timeout_check_enabled: false,
             timeout_verified: vec![false; dof],
             startup_register_check_pending: false,
@@ -87,6 +105,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             control_release_id: 0,
             control_release_managed: false,
             rest_pose_window: vec![CausalWindow::default(); dof],
+            whole_arm_rest_window: WholeArmRestWindow::default(),
+            motor_zero_scalar_disable: false,
             motor_enable_seq: vec![0; dof],
             motor_last_enable_tx: vec![None; dof],
             motor_disarmed_after_enable: vec![false; dof],
@@ -107,6 +127,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             send_lease_gen: 0,
             abort_flag: None,
             stopped_disable_gate: None,
+            rest_envelope: None,
             estop_state: None,
             rt_no_sleep: false,
             mit_fence_trip: None,
@@ -145,6 +166,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_tx_deadline: None,
             enable_lease_gen: None,
             enable_frames_sent_any: false,
+            last_timeout_unset: None,
             tx_probe: None,
             last_tx_pf_status: PosForceTxStatus::Unobserved,
             pf_fresh_gen: 0,
@@ -883,6 +905,7 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) abort_flag: Option<Arc<AtomicBool>>,
     /// Supervisor-injected stopped-disable gate enforced at send time for `DisableRequested`.
     pub(in crate::driver::can_servo) stopped_disable_gate: Option<StoppedDisableGate>,
+    pub(in crate::driver::can_servo) rest_envelope: Option<RestPoseEnvelope>,
     /// Authoritative packed E-stop state (`ArmDriver::set_estop_state`).
     pub(in crate::driver::can_servo) estop_state: Option<Arc<crate::rt_core::urgent::EstopState>>,
     /// Strict non-sleeping RT mode (`ArmDriver::set_rt_mode`), disables retry sleeps on WouldBlock.
@@ -965,6 +988,12 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// feedback frame (recorded before timestamp filtering so untimestamped adverse frames also
     /// veto disable confirmation).
     pub(in crate::driver::can_servo) last_adverse_feedback_seq: [u64; MAX_MODE_JOINTS],
+    /// Last decoded non-disabled or unusably timestamped feedback, including during RX fences.
+    pub(super) last_nondisarm_evidence_seq: Vec<u64>,
+    /// Last possible TIMEOUT request per axis, starting at acquisition to fence prior traffic.
+    pub(super) last_timeout_req_at: [Instant; MAX_MODE_JOINTS],
+    /// Inclusive stale-reply cutoff saved when an enable TIMEOUT read is submitted.
+    pub(super) enable_timeout_quiet_until: [Instant; MAX_MODE_JOINTS],
     /// Per-release RX frame counter shared across Step 2 RX, transition polls, ModeSwitch, MIT
     /// recovery, and commissioning (one release ledger).
     pub(in crate::driver::can_servo) release_rx_frames: u16,
@@ -984,8 +1013,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) uncertain_readback_probe: [Option<(u64, Instant, Instant, Instant, Option<i128>)>; MAX_MODE_JOINTS],
     /// PMAX / VMAX / TMAX read back from the motor and equal to `limits[i]`.
     pub(in crate::driver::can_servo) mit_limits_verified: Vec<bool>,
-    /// Opt-in expected Damiao `RID_TIMEOUT` counts per joint (`None` = any fresh reply accepted).
-    pub(in crate::driver::can_servo) expected_timeout_counts: Vec<Option<u32>>,
+    /// Expected Damiao `RID_TIMEOUT` counts for each joint when verification is enabled.
+    pub(in crate::driver::can_servo) expected_timeout_counts: Vec<u32>,
     /// True when pre-enable `RID_TIMEOUT` readback verification is enabled (via
     /// [`Self::with_timeout_verification`] or [`Self::with_expected_timeout_counts`]).
     pub(in crate::driver::can_servo) timeout_check_enabled: bool,
@@ -1049,8 +1078,13 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// True once the owner has called `begin_control_release`, preventing receive passes from
     /// advancing `control_release_id` independently.
     pub(in crate::driver::can_servo) control_release_managed: bool,
-    /// Per-motor K=3 causal confirmation window for rest pose (the ONLY strict evidence gate).
+    /// Per-motor K=3 causal confirmation window for rest pose (used when no envelope is set).
     pub(in crate::driver) rest_pose_window: Vec<CausalWindow>,
+    /// Whole-arm K=3 causal confirmation window enforcing the canonical [`RestPoseEnvelope`].
+    pub(in crate::driver) whole_arm_rest_window: WholeArmRestWindow,
+    /// True strictly during `commissioning_disable_step` (`MotorZeroDisable`) so send-time
+    /// rest-pose gating evaluates the scalar `rest_pose_tolerance_rad` window only (`M3`).
+    pub(in crate::driver::can_servo) motor_zero_scalar_disable: bool,
     /// `rx_seq` snapshot when `CMD_ENABLE` was transmitted for motor `i`.
     pub(in crate::driver::can_servo) motor_enable_seq: Vec<u64>,
     /// Per-axis `(rx_seq, tx_started)` boundary captured at the most recent `CMD_ENABLE`
@@ -1181,6 +1215,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_lease_gen: Option<u64>,
     /// True once at least one `CMD_ENABLE` frame has been transmitted in the current enable attempt.
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
+    /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.
+    pub(in crate::driver::can_servo) last_timeout_unset: Option<MotorTimeoutUnsetInfo>,
     /// Active/confirmed CAN transmit probe recorded for clearing `CAN_TX_STALLED` (zero alloc).
     pub(in crate::driver::can_servo) tx_probe: Option<TxProbeState>,
     /// Attempt-scoped J7 position-force freshness status observed in the most recent bounded TX pass.

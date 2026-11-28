@@ -344,7 +344,7 @@ async fn spawn_legacy_rig(
     Arc<AtomicBool>,
     Arc<AtomicU64>,
 ) {
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     bus.with(|s| s.push_all_feedback());
@@ -541,7 +541,7 @@ fn assert_all_holds_bounded_2ms(holds: &[armd::supervisor_lock::HoldRecord], lab
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn positive_control_synchronous_enable_under_write_lock_fails_2ms_bound_and_reports_sleep() {
     let bus = WallClockDelayedBus::new();
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     bus.with(|s| s.push_all_feedback());
@@ -687,7 +687,7 @@ async fn legacy_ws_stop_during_enable_aborts_cleanly_pre_and_post_partial_and_es
             s.motors[1].drop_reg_read = true;
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -875,7 +875,7 @@ async fn legacy_ws_unverified_range_check_recovers_and_mismatch_refuses_with_zer
             s.motors[1].silent = true;
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = dm.read_joint_states();
@@ -934,7 +934,7 @@ async fn legacy_ws_unverified_range_check_recovers_and_mismatch_refuses_with_zer
             s.motors[1].silent = true;
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = dm.read_joint_states();
@@ -1006,7 +1006,7 @@ async fn legacy_ws_unverified_range_check_recovers_and_mismatch_refuses_with_zer
             s.motors[1].silent = true;
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = dm.read_joint_states();
@@ -1115,7 +1115,7 @@ async fn legacy_ws_stalled_ticker_real_deadline_cleans_up_enable_and_detaches_di
     {
         let bus = WallClockDelayedBus::new();
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -1182,7 +1182,7 @@ async fn legacy_ws_stalled_ticker_real_deadline_cleans_up_enable_and_detaches_di
     {
         let bus = WallClockDelayedBus::new();
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -1272,7 +1272,7 @@ async fn legacy_ws_stalled_ticker_real_deadline_cleans_up_enable_and_detaches_di
 async fn legacy_ws_lease_expiry_during_enable_poll_is_fenced() {
     let bus = WallClockDelayedBus::new();
     bus.with(|s| s.push_all_feedback());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     dm.read_joint_states().unwrap();
@@ -1437,7 +1437,7 @@ async fn legacy_ws_real_socket_deadline_cleans_up_enable_and_detaches_dispatched
     {
         let bus = WallClockDelayedBus::new();
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -1491,7 +1491,7 @@ async fn legacy_ws_real_socket_deadline_cleans_up_enable_and_detaches_dispatched
     {
         let bus = WallClockDelayedBus::new();
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -1565,7 +1565,7 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
     // fence MUST abort with ZERO post-expiry `CMD_ENABLE` frames transmitted on the bus.
     let bus = WallClockDelayedBus::new();
     bus.with(|s| s.push_all_feedback());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     dm.read_joint_states().unwrap();

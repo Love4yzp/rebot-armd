@@ -273,7 +273,7 @@ fn safe_hold_ticks_zero_alloc_zero_free_including_rx_thermal_bus_loss_and_j7_emi
     let bus = FakeBus::new(raised, clock.clone());
     bus.with(|s| s.push_all_feedback());
 
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap()
         .with_gripper_pos_force(armd::driver::GripperPosForce {
@@ -380,7 +380,7 @@ async fn executor_energized_handback_and_safe_hold_zero_rt_allocs() {
         let raised = [0.20, -0.20, 0.30, 0.0, 0.0, 0.0, -0.50];
         let bus = FakeBus::new(raised, clock.clone());
         bus.with(|s| s.push_all_feedback());
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -425,7 +425,7 @@ async fn executor_energized_handback_and_safe_hold_zero_rt_allocs() {
         let clock = MockClock::new();
         let bus = FakeBus::new(raised, clock.clone());
         bus.with(|s| s.push_all_feedback());
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         drv.read_joint_states().unwrap();

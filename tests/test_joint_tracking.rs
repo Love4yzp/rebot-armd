@@ -1761,7 +1761,7 @@ fn tracking_damiao_recovery_suspends_compensated_writes() {
         rx_queue: VecDeque::new(),
         tx_log: Vec::new(),
     }));
-    let drv = DamiaoArmDriver::new(FakeDamiaoCan(bus_state.clone()), vec![1, 2, 3, 4, 5, 6, 7])
+    let drv = DamiaoArmDriver::new_without_timeout_check(FakeDamiaoCan(bus_state.clone()), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.to_vec())
         .unwrap();
     let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
@@ -2110,7 +2110,7 @@ fn tracking_gravity_comp_handback_and_mode_switch_hold_loss() {
     // `SupervisorInner::with_driver`); A2/B2 below keep the e4f72b6 behaviour with tracking off.
     // Subcase A: mode write acks, but MIT hold transmit fails -> must reject switch!
     {
-        let mut drv = DamiaoArmDriver::new(make_can(true, false), vec![1]);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(make_can(true, false), vec![1]);
         drv.set_strict_mode_handover(true);
         drv.set_torque(true).unwrap();
         let res = drv.set_joint_modes(&[JointMode::Mit], &[JointTarget::mit(0.2, 0.0, 30.0, 1.0, 0.0)]);
@@ -2121,7 +2121,7 @@ fn tracking_gravity_comp_handback_and_mode_switch_hold_loss() {
 
     // Subcase B: mode write and hold transmit succeed, but flush fails -> must reject switch!
     {
-        let mut drv = DamiaoArmDriver::new(make_can(false, true), vec![1]);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(make_can(false, true), vec![1]);
         drv.set_strict_mode_handover(true);
         drv.set_torque(true).unwrap();
         let res = drv.set_joint_modes(&[JointMode::Mit], &[JointTarget::mit(0.2, 0.0, 30.0, 1.0, 0.0)]);
@@ -2134,7 +2134,7 @@ fn tracking_gravity_comp_handback_and_mode_switch_hold_loss() {
     // even when the hold transmit (A2) or the flush (B2) failed. Checked on a bare driver and
     // through `SupervisorInner::with_driver` with tracking off (none / disabled) and on.
     for (fail_hold, fail_flush) in [(true, false), (false, true)] {
-        let mut drv = DamiaoArmDriver::new(make_can(fail_hold, fail_flush), vec![1]);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(make_can(fail_hold, fail_flush), vec![1]);
         drv.set_torque(true).unwrap();
         let res = drv.set_joint_modes(&[JointMode::Mit], &[JointTarget::mit(0.2, 0.0, 30.0, 1.0, 0.0)]);
         assert!(drv.can_mut().mode_write_seen);
@@ -2947,7 +2947,7 @@ fn damiao_write_modes_preserves_cold_arm_gravity_comp_and_interrupted_rearm() {
     };
 
     // 1. Cold arm (no mode switches issued)
-    let mut drv = DamiaoArmDriver::new(make_healthy_can(), vec![1]);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(make_healthy_can(), vec![1]);
     drv.set_torque(true).expect("cold arm must succeed unchanged");
     assert!(drv.is_enabled());
     assert!(!drv.joint_modes_uncertain());
@@ -3058,7 +3058,7 @@ fn damiao_recovery_tx_failure_not_recorded_as_sent() {
     mock.respond_to_transmit(damiao::build_read_register_frame(1, damiao::RID_CTRL_MODE), ctrl_mode_reply);
     mock.respond_to_transmit(damiao::build_enable_frame(1), fb);
     mock.respond_to_transmit(damiao::build_refresh_frame(1), fb);
-    let mut drv = DamiaoArmDriver::new(FailRecoveryTxCan { inner: mock, fail_pos_vel: false }, vec![1]);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(FailRecoveryTxCan { inner: mock, fail_pos_vel: false }, vec![1]);
     drv.set_torque(true).unwrap();
 
     // Sleep past 45 ms recovery threshold, then make recovery TX on 0x101 fail.
@@ -3174,7 +3174,7 @@ fn tracking_damiao_recovery_preserves_unaffected_moving_joint() {
 
     let q0 = [0.0, -0.5, -0.5, 0.5, 0.0, 0.0, -2.0];
     let bus_state = Arc::new(Mutex::new(MovingRecoveryBus::new(q0)));
-    let damiao_drv = DamiaoArmDriver::new(SharedBus(bus_state.clone()), vec![1, 2, 3, 4, 5, 6, 7]);
+    let damiao_drv = DamiaoArmDriver::new_without_timeout_check(SharedBus(bus_state.clone()), vec![1, 2, 3, 4, 5, 6, 7]);
 
     // Enable tracking on both J1 and J2.
     let mut jt = JointTrackingConfig::rebot_dm();

@@ -5,42 +5,57 @@ use std::time::{Duration, Instant};
 use crate::driver::*;
 use crate::driver::can_servo::*;
 use crate::protocol::damiao;
-use crate::transport::{CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
+use crate::transport::{CanFrame, CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
+
+/// Validate the complete per-axis TIMEOUT policy required by Damiao hardware startup.
+pub fn validate_damiao_timeout_counts(expected: Option<&[Option<u32>]>, dof: usize) -> Result<(), String> {
+    use crate::mit::MAX_TIMEOUT_COUNTS;
+
+    let expected = expected.ok_or_else(|| {
+        "expected_timeout_counts is required for Damiao and must explicitly specify axis 1 and every other axis".to_owned()
+    })?;
+    if expected.len() != dof {
+        let axis = expected.len().min(dof) + 1;
+        let issue = if expected.len() < dof { "missing" } else { "unexpected" };
+        return Err(format!(
+            "expected_timeout_counts needs {dof} entries, got {} ({issue} axis {axis})",
+            expected.len(),
+        ));
+    }
+    for (i, count) in expected.iter().enumerate() {
+        let axis = i + 1;
+        let count = count.ok_or_else(|| {
+            format!("expected_timeout_counts[{i}] for axis {axis} must be an explicit count, including 0 when intended")
+        })?;
+        if count > MAX_TIMEOUT_COUNTS {
+            return Err(format!(
+                "expected_timeout_counts[{i}] for axis {axis} ({count}) must be in 0..={MAX_TIMEOUT_COUNTS}",
+            ));
+        }
+    }
+    Ok(())
+}
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Result of the startup check of the motors' mapping ranges against the configured ones.
     pub fn range_check(&self) -> Option<DriverRangeCheck> { self.range_check.clone() }
 
     /// Enable mandatory startup and post-BusLoss causal `CTRL_MODE` and `TIMEOUT` readback
-    /// verification across all motors. When `expected` is `Some`, each `Some(counts)` entry is
-    /// also matched against the observed raw `RID_TIMEOUT` counts; when `expected` is `None` (or
-    /// an individual axis entry is `None`), fresh causal replies are still required while exact
-    /// count comparison is skipped for that axis.
+    /// verification across all motors, with an explicit expected raw TIMEOUT count for each axis.
     pub fn with_timeout_verification(
         mut self,
         expected: Option<Vec<Option<u32>>>,
     ) -> Result<Self, ArmDriverError> {
-        let list = match expected {
-            Some(list) => {
-                if list.len() != self.motor_ids.len() {
-                    return Err(ArmDriverError::JointCountMismatch {
-                        expected: self.motor_ids.len(),
-                        actual: list.len(),
-                    });
-                }
-                list
-            }
-            None => vec![None; self.motor_ids.len()],
-        };
-        self.expected_timeout_counts = list;
+        validate_damiao_timeout_counts(expected.as_deref(), self.motor_ids.len())
+            .map_err(ArmDriverError::Protocol)?;
+        self.expected_timeout_counts = expected.into_iter().flatten().flatten().collect();
         self.timeout_check_enabled = true;
         self.timeout_verified.fill(false);
         self.startup_register_check_pending = true;
         Ok(self)
     }
 
-    /// Opt-in expected Damiao `RID_TIMEOUT` raw counts per axis (`None` skips value matching
-    /// for that axis while still requiring a fresh causal reply on startup and after BusLoss).
+    /// Enable verification with an explicit expected Damiao `RID_TIMEOUT` raw count per axis.
     pub fn with_expected_timeout_counts(self, expected: Vec<Option<u32>>) -> Result<Self, ArmDriverError> {
         self.with_timeout_verification(Some(expected))
     }
@@ -254,17 +269,28 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Pure RX-only, register-recording queue drain until empty (or bounded frame/time limit).
     /// Never runs `service_refresh_scheduler` or transmits any `0xCC` / recovery frame.
     pub(in crate::driver::can_servo) fn drain_rx_only_record_registers(&mut self) -> Result<bool, ArmDriverError> {
+        self.drain_register_rx(|_, _, _| Ok(()))
+    }
+
+    pub(super) fn drain_register_rx(
+        &mut self,
+        mut inspect: impl FnMut(&Self, &CanFrame, Option<crate::transport::CanRxTime>) -> Result<(), ArmDriverError>,
+    ) -> Result<bool, ArmDriverError> {
         let max_frames = self.remaining_rx_frame_limit();
         let t0 = self.now();
         let mut frames_processed = 0usize;
         let mut rx_drained = false;
-        let mut hit_err: Option<TransportError> = None;
+        let mut hit_err: Option<ArmDriverError> = None;
         self.last_read_drained = false;
         while frames_processed < max_frames && !self.rx_over(t0) {
             let attempt = self.now();
             match self.receive_with_rx_time_timed() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
+                    if let Err(e) = inspect(self, &frame, rx_time) {
+                        hit_err = Some(e);
+                        break;
+                    }
                     self.process_rx_frame(&frame, true, rx_time);
                 }
                 Err(TransportError::Timeout) | Err(TransportError::WouldBlock) => {
@@ -273,14 +299,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     break;
                 }
                 Err(e) => {
-                    hit_err = Some(e);
+                    hit_err = Some(e.into());
                     break;
                 }
             }
         }
         self.account_rx_pass(frames_processed, !rx_drained && hit_err.is_none());
         if let Some(e) = hit_err {
-            return Err(e.into());
+            return Err(e);
         }
         Ok(rx_drained)
     }
@@ -364,17 +390,24 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn identity_of(&mut self, i: usize) -> Result<crate::mit::MotorIdentity, ArmDriverError> {
+        self.identity_with_timeout(i, None)
+    }
+
+    pub(super) fn identity_with_timeout(
+        &mut self, i: usize, attributed_timeout: Option<u32>,
+    ) -> Result<crate::mit::MotorIdentity, ArmDriverError> {
         const RIDS: [u8; 8] = [damiao::RID_ESC_ID, damiao::RID_MST_ID, damiao::RID_SW_VER, damiao::RID_CTRL_MODE,
             damiao::RID_PMAX, damiao::RID_VMAX, damiao::RID_TMAX, damiao::RID_TIMEOUT];
         let start_stamp = self.current_stop_stamp();
-        let v = self.read_registers_fresh(i, &RIDS, start_stamp, true)?;
+        let rids = if attributed_timeout.is_some() { &RIDS[..7] } else { &RIDS[..] };
+        let v = self.read_registers_fresh(i, rids, start_stamp, true)?;
         let reply_id = v[0].1;
         if let Some((_, other)) = v.iter().find(|(_, fid)| *fid != reply_id) {
             return Err(ArmDriverError::HardwareFault(format!("Joint {}: register replies arrived on CAN IDs 0x{reply_id:X} and 0x{other:X}", i + 1)));
         }
         let u = |k: usize| u32::from_le_bytes(v[k].0);
         let f = |k: usize| f32::from_le_bytes(v[k].0);
-        let timeout_raw = u(7);
+        let timeout_raw = attributed_timeout.unwrap_or_else(|| u(7));
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() && i < crate::torque::MAX_CHANNELS {
             let now = self.now();
@@ -820,6 +853,7 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
         }
         let start_stamp = self.current_stop_stamp();
         let tx_kind = TxKind::DisableRequested { started_at };
+        self.motor_zero_scalar_disable = true;
         let mut sent_any = false;
         let mut wait_evidence = false;
         let mut last_tx_seq = self.rx_seq;
@@ -932,6 +966,7 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
                 }
             }
         }
+        self.motor_zero_scalar_disable = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.defer_disable_shadow = false;

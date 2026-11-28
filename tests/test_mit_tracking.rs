@@ -35,7 +35,7 @@ fn clocked_bus() -> FakeBus {
 }
 
 fn driver_on(bus: &FakeBus) -> DamiaoArmDriver<FakeBus> {
-    DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap()
+    DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap()
 }
 
 /// Disabled motors with fresh feedback (state 0), as after power-up and a range check.

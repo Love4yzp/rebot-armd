@@ -34,10 +34,19 @@ TARGET_TRIPLE="riscv64gc-unknown-linux-musl"
 FLAVOR="recamera"
 DRY_RUN=0
 CUSTOM_VERSION=""
+CUSTOM_TARGET_DIR=""
+CUSTOM_STAGING_DIR=""
+CUSTOM_OUTPUT_DEB=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --flavor) FLAVOR="${2:-}"; shift 2 ;;
         --flavor=*) FLAVOR="${1#--flavor=}"; shift ;;
+        --target-dir) [ $# -ge 2 ] && [ -n "${2}" ] || { echo "Error: --target-dir requires a path" >&2; exit 1; }; CUSTOM_TARGET_DIR="$2"; shift 2 ;;
+        --target-dir=*) CUSTOM_TARGET_DIR="${1#--target-dir=}"; shift ;;
+        --staging-dir) [ $# -ge 2 ] && [ -n "${2}" ] || { echo "Error: --staging-dir requires a path" >&2; exit 1; }; CUSTOM_STAGING_DIR="$2"; shift 2 ;;
+        --staging-dir=*) CUSTOM_STAGING_DIR="${1#--staging-dir=}"; shift ;;
+        --output-deb) [ $# -ge 2 ] && [ -n "${2}" ] || { echo "Error: --output-deb requires a path" >&2; exit 1; }; CUSTOM_OUTPUT_DEB="$2"; shift 2 ;;
+        --output-deb=*) CUSTOM_OUTPUT_DEB="${1#--output-deb=}"; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) sed -n '4,24p' "${BASH_SOURCE[0]}"; exit 0 ;;
         -*) echo "Error: unknown option $1" >&2; exit 1 ;;
@@ -48,6 +57,12 @@ case "$FLAVOR" in
     recamera|lite) ;;
     *) echo "Error: --flavor must be recamera or lite (got '${FLAVOR}')" >&2; exit 1 ;;
 esac
+if [ -n "${CUSTOM_STAGING_DIR}" ] && [ "${CUSTOM_STAGING_DIR}" = "/" ]; then
+    echo "Error: refusing --staging-dir=/" >&2; exit 1
+fi
+if [ -n "${CUSTOM_OUTPUT_DEB}" ] && [ "${FLAVOR}" != "recamera" ]; then
+    echo "Error: --output-deb is only valid with --flavor recamera" >&2; exit 1
+fi
 # The recamera deb runs user programs that import the rebot SDK; lite has no SDK.
 if [ "$DRY_RUN" -eq 0 ] && [ "$FLAVOR" = "recamera" ] && { [ -z "${REBOT_SDK_DIR:-}" ] || [ ! -d "${REBOT_SDK_DIR}/rebot" ]; }; then
     echo "Error: the recamera flavor needs the rebot Python SDK: set REBOT_SDK_DIR=<rebot-companion checkout>" >&2
@@ -122,7 +137,7 @@ if [ "$FLAVOR" = "lite" ]; then echo "[1/3] Compiling armd for ${TARGET_TRIPLE} 
 cd "${REPO_ROOT}"
 # One output dir per flavor: a concurrent build of the other flavor cannot replace release/armd
 # between compilation and the copy into the package.
-TARGET_DIR="${REPO_ROOT}/target/deb-${FLAVOR}"
+TARGET_DIR="${CUSTOM_TARGET_DIR:-${REPO_ROOT}/target/deb-${FLAVOR}}"
 CARGO_ARGS=(build --release --target "${TARGET_TRIPLE}" --target-dir "${TARGET_DIR}")
 if [ "$FLAVOR" = "recamera" ]; then
     CARGO_ARGS+=(--features xthead-ncc)
@@ -190,7 +205,7 @@ if [ ! -f "${VISION_BIN}" ]; then
 fi
 
 # 3. Prepare staging directory
-STAGING_DIR="${TARGET_DIR}/deb_staging/rebot-teleop"
+STAGING_DIR="${CUSTOM_STAGING_DIR:-${TARGET_DIR}/deb_staging/rebot-teleop}"
 rm -rf "${STAGING_DIR}"
 mkdir -p "${STAGING_DIR}/DEBIAN"
 mkdir -p "${STAGING_DIR}/etc/init.d"
@@ -341,7 +356,8 @@ chmod 0644 "${STAGING_DIR}/DEBIAN/control"
 # 3. Build deb package with gzip compression & root ownership (opkg/dpkg compliant)
 echo "[4/5] Packaging deb archive with dpkg-deb..."
 DEB_NAME="rebot-teleop_${VERSION}_riscv64.deb"
-OUTPUT_DEB="${DIST_DIR}/${DEB_NAME}"
+OUTPUT_DEB="${CUSTOM_OUTPUT_DEB:-${DIST_DIR}/${DEB_NAME}}"
+mkdir -p "$(dirname "${OUTPUT_DEB}")"
 
 dpkg-deb -Zgzip --root-owner-group --build "${STAGING_DIR}" "${OUTPUT_DEB}"
 

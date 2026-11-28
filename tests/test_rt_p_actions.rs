@@ -4703,7 +4703,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             s.follow_commands = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_tx_budget(TxBudget::default());
@@ -4958,7 +4958,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             s.follow_commands = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_tx_budget(TxBudget::default());
@@ -4976,7 +4976,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             // 10 Hz -> 98ms release cap so a 50ms action deadline is strictly tighter than the
             // release cap (never colliding with line 4912's RX cap) while having 49ms margin
             // against CI CPU jitter before reaching the TX critical section.
-            control_frequency_hz: 10,
+            control_frequency_hz: 10, resting_pose: None,
             ..ArmConfig::rebot_dm()
         };
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(wrapped)));
@@ -5230,7 +5230,7 @@ fn rt_executor_pos_force_gripper_open_and_move_after_closed_stall() {
         ceiling_torque_nm: None,
         torque_reference: None,
     };
-    let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_pos_force(pf_cfg)

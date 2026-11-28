@@ -61,7 +61,7 @@ async fn motor_zero_support_comes_from_the_driver() {
     assert_eq!(t["motor_zero"]["methods"], json!(["software", "motor"]), "the profile has a zero_reference");
     assert_eq!((t["motor_zero"]["motor"].clone(), t["motor_zero"]["software"].clone()), (json!(true), json!(true)));
     // Damiao: supported, persistence not verified on hardware
-    let dm = armd::driver::DamiaoArmDriver::new(armd::transport::MockCanTransport::new(), (1..=7).collect());
+    let dm = armd::driver::DamiaoArmDriver::new_without_timeout_check(armd::transport::MockCanTransport::new(), (1..=7).collect());
     let sup = ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(dm));
     let t = serde_json::to_value(sup.get_schema().await).unwrap()["capabilities"]["calibration_tools"].clone();
     assert_eq!(t["motor_zero"]["persist"], json!("motor_flash"), "{t}");

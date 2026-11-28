@@ -130,7 +130,7 @@ fn rig() -> (SupervisorInner, Arc<Mutex<Shared>>, MockClock) {
         clock: clock.clone(),
     };
     let dof = cfg.dof;
-    let driver = DamiaoArmDriver::new(bus, (1..=dof as u16).collect()).with_joint_limits(limits).unwrap();
+    let driver = DamiaoArmDriver::new_without_timeout_check(bus, (1..=dof as u16).collect()).with_joint_limits(limits).unwrap();
     let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(driver));
     shared.lock().unwrap().requested = Some(inner.estop_state.clone());
     inner.lease_enabled = false;

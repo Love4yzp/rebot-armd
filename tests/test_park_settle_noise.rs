@@ -146,7 +146,7 @@ impl Rig {
         config.lease_timeout_ms = 50;
         let lim = limits();
         let clock = MockClock::new();
-        let mut driver = DamiaoArmDriver::new(
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(
             MockCanTransport::new().with_clock(clock.clone()),
             (1..=7).collect(),
         )

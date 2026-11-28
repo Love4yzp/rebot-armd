@@ -401,7 +401,7 @@ fn addr<T: ?Sized>(r: Option<&T>) -> Option<*const u8> { r.map(|x| x as *const T
 #[test]
 fn extensions_without_joint_values_pass_through_to_the_inner_object() {
     // Damiao has all four: the wrapper hands out the inner driver's own object (pointer equality).
-    let dm = DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect());
+    let dm = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect());
     let inner: Box<dyn ArmDriver> = Box::new(dm);
     let want = [
         addr(inner.tx_ext()),
@@ -504,7 +504,7 @@ fn wrapped_follower_accessor_matrix() {
     let sim = [F, F, T, T, F, F, F, T, T];
     let legacy = [F, F, F, F, F, F, F, T, T];
 
-    let mut dm = ZeroOffsetDriver::new(Box::new(DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect())), &[0.0; 7]);
+    let mut dm = ZeroOffsetDriver::new(Box::new(DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect())), &[0.0; 7]);
     check("ZeroOffset(Damiao)", &mut dm, damiao);
     let mut ft = ZeroOffsetDriver::new(Box::new(FeetechArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6])), &[0.0; 6]);
     check("ZeroOffset(Feetech)", &mut ft, legacy);

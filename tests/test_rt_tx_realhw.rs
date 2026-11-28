@@ -74,7 +74,7 @@ impl DualRig {
             max_frames: tx_budget.max_frames.max(8),
             ..tx_budget
         };
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_tx_budget(enable_budget);
@@ -315,7 +315,7 @@ fn dual_owner_7_motor_jog_and_home_with_realistic_tx_timing_and_budget_compariso
             s.immediate_replies = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_tx_budget(TxBudget {
@@ -365,7 +365,7 @@ fn dual_owner_7_motor_jog_and_home_with_realistic_tx_timing_and_budget_compariso
             s.immediate_replies = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_tx_budget(TxBudget {
@@ -517,7 +517,7 @@ fn dual_owner_7_motor_jog_and_home_with_realistic_tx_timing_and_budget_compariso
             });
             let cfg = base_cfg();
             let home_goal = cfg.home_positions.clone();
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(limits)
                 .unwrap()
                 .with_tx_budget(cfg.damiao_tx_budget());
@@ -662,7 +662,7 @@ fn dual_owner_sustained_deferral_beyond_45ms_latches_single_can_tx_stalled() {
         s.immediate_replies = true;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) });
@@ -1008,7 +1008,7 @@ fn dual_owner_stopped_hold_deferral_escalation_precedence_and_recovery() {
         s.immediate_replies = true;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) });
@@ -1384,7 +1384,7 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     cfg.control_frequency_hz = 1000; // 1 ms period -> period/2 = 0 ms -> rejected
     cfg.tx_budget_ms = Some(1);
     assert!(cfg.validate().is_err(), "1000 Hz profile (period/2 < 1 ms) must be rejected");
-    cfg.control_frequency_hz = 10; // 100 ms period, period/2 = 50 ms, still capped by 45 ms frame max age
+    cfg.control_frequency_hz = 10; cfg.resting_pose = None; // 100 ms period, period/2 = 50 ms, still capped by 45 ms frame max age
     cfg.tx_budget_ms = Some(46);
     assert!(cfg.validate().is_err(), "tx_budget_ms > 45 ms must be rejected");
     cfg.tx_budget_ms = Some(45);
@@ -1428,7 +1428,7 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     assert!(cfg2.validate().is_ok());
 
     cfg2.tx_stall_ticks = None;
-    cfg2.control_frequency_hz = 10; // period 100 ms -> ceil(45/100) + 1 = 2
+    cfg2.control_frequency_hz = 10; cfg2.resting_pose = None; // period 100 ms -> ceil(45/100) + 1 = 2
     cfg2.tx_budget_ms = Some(10);
     assert_eq!(cfg2.min_tx_stall_ticks(), 2);
     assert_eq!(cfg2.resolved_tx_stall_ticks(), 2);
@@ -1806,7 +1806,7 @@ fn dual_owner_can_tx_stalled_clear_requires_tx_probe_and_post_probe_feedback() {
 #[test]
 fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
     let mut check_cfg = base_cfg();
-    check_cfg.control_frequency_hz = 10;
+    check_cfg.control_frequency_hz = 10; check_cfg.resting_pose = None;
     check_cfg.tx_stall_ticks = Some(1);
     assert!(
         check_cfg.validate().is_err(),
@@ -1822,7 +1822,7 @@ fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
         //     Tick 1 deferral (age 0 ms, streak 1 < 2) MUST NOT latch;
         //     Tick 2 sustained deferral MUST latch CAN_TX_STALLED.
         let mut cfg = base_cfg();
-        cfg.control_frequency_hz = 10;
+        cfg.control_frequency_hz = 10; cfg.resting_pose = None;
         cfg.tx_stall_ticks = None;
         let mut rig = DualRig::new(owner, cfg, None);
         rig.bus.with(|s| s.tx_enobufs = true);
@@ -1851,7 +1851,7 @@ fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
         //     period): single deferral recovers cleanly on next tick; two consecutive deferrals
         //     latch CAN_TX_STALLED on exact tick 2 ("2 consecutive ticks").
         let mut cfg_streak = base_cfg();
-        cfg_streak.control_frequency_hz = 10;
+        cfg_streak.control_frequency_hz = 10; cfg_streak.resting_pose = None;
         cfg_streak.tx_stall_ticks = None;
         let mut rig_s = DualRig::new(
             owner,
@@ -1921,7 +1921,7 @@ fn late_release_healthy_deferral_prioritizes_carryover_and_never_false_faults() 
         s.tx_step = Duration::from_micros(400);
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(TxBudget {
@@ -2129,7 +2129,7 @@ async fn legacy_control_tick_with_deadline_uses_scheduled_grid_not_started_plus_
         s.push_all_feedback();
     });
     let cfg = base_cfg();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(cfg.damiao_tx_budget());
@@ -2319,7 +2319,7 @@ fn enable_transition_polling_and_clear_fault_probe_obey_release_margin_cap() {
         s.immediate_replies = true;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     drv.read_joint_states().unwrap();
@@ -2422,7 +2422,7 @@ fn dual_owner_probe_rejects_pre_probe_reply_queued_between_drain_and_write() {
         s.immediate_replies = false;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     drv.read_joint_states().unwrap();
@@ -2540,7 +2540,7 @@ impl DualRig {
             max_frames: tx_budget.max_frames.max(8),
             ..tx_budget
         };
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_gripper_drive(grip)
@@ -3496,7 +3496,7 @@ fn dual_owner_stopped_hold_zero_queued_stale_j7_and_dual_slot_backlog() {
                 s.follow_commands = true;
                 s.push_all_feedback();
             });
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(limits)
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -3785,7 +3785,7 @@ fn pos_force_gravity_comp_and_real_flush_j7_staleness() {
         s.push_all_feedback();
     });
     let grip = armd::driver::gripper_drive_from_profile(&base_cfg()).unwrap();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -4931,7 +4931,7 @@ fn dual_owner_tripped_mit_fence_j7_outage_stop_and_estop_still_send_freeze() {
             ceiling_torque_nm: None,
             torque_reference: None,
         };
-        let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_gripper_pos_force(pf_cfg)
@@ -5625,7 +5625,7 @@ fn dual_owner_single_j7_emitter_covers_all_fenced_and_invalid_target_paths() {
             ceiling_torque_nm: None,
             torque_reference: None,
         };
-        let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_gripper_pos_force(pf_cfg)
@@ -6003,7 +6003,7 @@ fn dual_owner_b1_stop_during_arm_write_degrades_prestamped_j7_target_to_hold() {
             ceiling_torque_nm: None,
             torque_reference: None,
         };
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_gripper_pos_force(pf_cfg)
@@ -6741,7 +6741,7 @@ fn dual_owner_torque_on_first_0x307_is_zero_vel_hold_at_measured_position() {
             });
             let tx_budget = cfg.damiao_tx_budget();
             let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force gripper drive");
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(limits)
                 .unwrap()
                 .with_gripper_drive(grip)

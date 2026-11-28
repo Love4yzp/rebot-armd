@@ -30,7 +30,7 @@ fn b601_limits() -> Vec<DamiaoLimits> {
 fn rig() -> (DamiaoArmDriver<FakeBus>, FakeBus, MockClock) {
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&b601_limits(), clock.clone());
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
     bus.with(|s| s.push_all_feedback());
     d.read_joint_states().unwrap();
     d.check_mapping_ranges();

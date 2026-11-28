@@ -231,6 +231,7 @@ impl SupervisorInner {
                 message,
                 feedback_unavailable,
                 estop_interrupted,
+                timeout_unset,
             } => {
                 slot.release_unstarted(token);
                 Ok(LegacyTorqueStart::ImmediateRejected {
@@ -239,6 +240,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable,
                         estop_interrupted,
+                        timeout_unset,
                     ),
                     epoch_id: this.safety.epoch_id(),
                     safety_state: this.safety.state().clone(),

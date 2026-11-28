@@ -185,7 +185,7 @@ fn build_damiao_driver_with_hook(
     hook: Option<Arc<dyn Fn(&CanFrame) + Send + Sync>>,
 ) -> DamiaoArmDriver<FakeBus> {
     let limits = b601_limits();
-    let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())
@@ -211,7 +211,7 @@ fn build_standalone_mit_recovery_driver<C: CanTransport>(
     rest: &[f32; 7],
 ) -> DamiaoArmDriver<C> {
     let limits = b601_limits();
-    let mut drv = DamiaoArmDriver::new(can, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(can, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let mut tb = TxBudget::default();

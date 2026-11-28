@@ -194,7 +194,7 @@ fn send_chokepoint_table_all_kinds_stop_budget_deadline() {
             for &budget in &[BudgetCase::Available, BudgetCase::Exhausted] {
                 for &deadline_case in &[DeadlineCase::Ok, DeadlineCase::Passed] {
                     let (bus, clock) = TestBus::new();
-                    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1])
+                    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1])
                         .with_limits(limits);
 
                     // Configure stop/E-stop state and resting-pose gate matching J1's fresh
@@ -322,7 +322,7 @@ fn send_chokepoint_enforces_fresh_rollback_stop_stamp_and_drain_deadline() {
     // 1. Latched RollbackHold(0) with STALE feedback (> 100 ms) fails closed in step 4 even
     //    if the caller's build closure would return a frame; fresh feedback allows send.
     let (bus, clock) = TestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
     drv.read_joint_states().unwrap();
     bus.push_feedback(1, 0.35, 1, &limits);
     drv.read_joint_states().unwrap();
@@ -377,7 +377,7 @@ fn send_chokepoint_enforces_fresh_rollback_stop_stamp_and_drain_deadline() {
     //    refuses every non-Disable kind with StopStampChanged (0 TX), while Disable sends.
     for &kind in &all_tx_kinds(Instant::now()) {
         let (bus, clock) = TestBus::new();
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
         let mut rest_positions = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
         rest_positions[0] = 0.0;
         drv.set_stopped_disable_gate(StoppedDisableGate {
@@ -443,7 +443,7 @@ fn send_chokepoint_enforces_fresh_rollback_stop_stamp_and_drain_deadline() {
         clock_hook.advance(Duration::from_millis(60));
         Ok(())
     }));
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2]).with_limits(limits);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]).with_limits(limits);
     drv.joint_modes[0] = Some(DamiaoControlMode::Mit);
     drv.joint_modes[1] = Some(DamiaoControlMode::Mit);
     let mut w = ModeWrite {
@@ -489,7 +489,7 @@ fn send_chokepoint_rechecks_latch_and_pending_after_build() {
         TxKind::RollbackHold(0),
     ] {
         let (bus, _clock) = TestBus::new();
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
         drv.read_joint_states().unwrap();
         bus.push_feedback(1, 0.25, 1, &limits);
         drv.read_joint_states().unwrap();
@@ -526,7 +526,7 @@ fn send_chokepoint_rechecks_latch_and_pending_after_build() {
     //    (`Refresh`, latched `RollbackHold`, `ClearFault`) must refuse with `StopInhibited` and 0 TX.
     for &kind in &[TxKind::Refresh, TxKind::RollbackHold(0), TxKind::ClearFault] {
         let (bus, _clock) = TestBus::new();
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
         drv.read_joint_states().unwrap();
         bus.push_feedback(1, 0.25, 1, &limits);
         drv.read_joint_states().unwrap();
@@ -551,7 +551,7 @@ fn send_chokepoint_rechecks_latch_and_pending_after_build() {
 
     // C. Protective `DisableProtective` still transmits even if both latch and pending flip during `build`.
     let (bus, _clock) = TestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
     let req = Arc::new(AtomicU64::new(0));
     let app = Arc::new(AtomicU64::new(0));
     let latched = Arc::new(AtomicBool::new(false));
@@ -574,7 +574,7 @@ fn send_chokepoint_rechecks_latch_and_pending_after_build() {
     // D. `DisableRequested` on a raised arm refuses if stop flips DURING `build` (Step 5 re-check):
     //    0 CAN frames transmitted.
     let (bus, clock) = TestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
     drv.read_joint_states().unwrap();
     bus.push_feedback(1, 0.50, 1, &limits);
     drv.read_joint_states().unwrap();
@@ -610,7 +610,7 @@ fn send_chokepoint_rechecks_latch_and_pending_after_build() {
 fn send_chokepoint_enforces_rest_pose_and_1s_lifetime_for_disable_requested() {
     let limits = DamiaoLimits::default();
     let (bus, clock) = TestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1]).with_limits(limits);
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]).with_limits(limits);
     let safety_stopped = Arc::new(AtomicBool::new(true));
     drv.set_stopped_disable_gate(StoppedDisableGate {
         safety_stopped: safety_stopped.clone(),
@@ -685,7 +685,7 @@ fn send_chokepoint_enforces_rest_pose_and_1s_lifetime_for_disable_requested() {
     // 5. NO already-off bypass on a raised arm: fresh status 0x0 (disabled), 0xD (watchdog),
     //    0x1 (enabled), and 0x8 (overvoltage) are ALL refused with TorqueOffWouldDrop and 0 TX.
     let (bus2, clock2) = TestBus::new();
-    let mut drv2 = DamiaoArmDriver::new(bus2.clone(), vec![1, 2, 3, 4]).with_limits(limits);
+    let mut drv2 = DamiaoArmDriver::new_without_timeout_check(bus2.clone(), vec![1, 2, 3, 4]).with_limits(limits);
     let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
     arm_joints[0] = 0;
     arm_joints[1] = 1;
@@ -747,7 +747,7 @@ fn send_chokepoint_enforces_rest_pose_and_1s_lifetime_for_disable_requested() {
 fn write_measured_hold_masked_holds_every_joint_even_when_feedback_claims_state_0() {
     let limits = damiao::DamiaoLimits::default();
     let (bus, clock) = TestBus::new();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3])
         .with_joint_limits(vec![limits; 3])
         .unwrap();
     drv.verified_modes.fill(Some(DamiaoControlMode::PosVel));
@@ -1161,7 +1161,7 @@ fn pos_force_boot_fallback_no_output_until_fresh_then_holds_measured_with_cap() 
         ceiling_torque_nm: None,
         torque_reference: None,
     };
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![7])
         .with_limits(limits)
         .with_gripper_pos_force(pf)
         .unwrap();
@@ -1282,7 +1282,7 @@ fn send_without_pos_force_emitter_token_rejects_forged_0x307_frame() {
         ceiling_torque_nm: None,
         torque_reference: None,
     };
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![7])
         .with_limits(limits)
         .with_gripper_pos_force(pf)
         .unwrap();

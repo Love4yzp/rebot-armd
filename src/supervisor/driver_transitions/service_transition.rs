@@ -618,6 +618,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable,
                         estop_interrupted,
+                        timeout_unset,
                     } => {
                         match origin {
                             EnableOrigin::ParkRearm { action_id, .. } => {
@@ -631,6 +632,7 @@ impl SupervisorInner {
                                     message,
                                     feedback_unavailable,
                                     estop_interrupted,
+                                    timeout_unset,
                                 );
                                 self.settle_legacy_ws_failed(token, slot, failure);
                             }
@@ -1049,6 +1051,11 @@ impl SupervisorInner {
                                 self.clear_active_disable_retry_state();
                             }
                             let code = self.disable_step_failed_inner(e, partial_retry.is_some());
+                            if code == "TORQUE_OFF_WOULD_DROP"
+                                && self.last_stopped_torque_off_refusal.is_none()
+                            {
+                                let _ = self.eval_stopped_torque_off_nonblocking();
+                            }
                             let text = if refused && !frames_dispatched {
                                 "Park torque-off refused by rest-pose gate"
                             } else {

@@ -29,7 +29,7 @@ fn feedback(state: u8, mos: u8, rotor: u8) -> CanFrame {
 
 #[test]
 fn capabilities_follow_active_protocol_and_do_not_claim_estimates_as_measurements() {
-    let dm = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]).with_vlim(1.2);
+    let dm = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]).with_vlim(1.2);
     assert_eq!(
         dm.capabilities(),
         DriverCapabilities {
@@ -43,9 +43,9 @@ fn capabilities_follow_active_protocol_and_do_not_claim_estimates_as_measurement
     );
     assert_eq!(dm.max_command_velocity(0), Some(1.2));
     assert_eq!(dm.max_command_velocity(1), None);
-    let dm7 = DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect()).with_vlim(1.5);
+    let dm7 = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect()).with_vlim(1.5);
     assert_eq!(dm7.max_command_velocity(6), Some(1.5), "J7 gripper PosVel must declare command velocity");
-    let mit = DamiaoArmDriver::new(MockCanTransport::new(), vec![1])
+    let mit = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1])
         .with_control_mode(DamiaoControlMode::Mit);
     assert!(mit.capabilities().torque_feedforward);
     assert_eq!(mit.max_command_velocity(0), None);
@@ -94,7 +94,7 @@ fn generic_mocks_do_not_automatically_acknowledge_damiao_enable() {
 
 #[test]
 fn damiao_requires_new_enable_feedback_and_exposes_real_sample_age() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     driver.can_mut().provide_rx_frame(feedback(1, 30, 32));
     assert!(
         driver.set_torque(true).is_err(),
@@ -132,7 +132,7 @@ fn damiao_requires_new_enable_feedback_and_exposes_real_sample_age() {
 
 #[test]
 fn damiao_uses_hotter_mos_or_rotor_temperature() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     driver.can_mut().provide_rx_frame(feedback(1, 40, 75));
     assert_eq!(driver.read_joint_states().unwrap()[0].temperature, 75.0);
     driver.can_mut().provide_rx_frame(feedback(1, 80, 42));
@@ -141,7 +141,7 @@ fn damiao_uses_hotter_mos_or_rotor_temperature() {
 
 #[test]
 fn damiao_disable_needs_feedback_and_failure_does_not_fabricate_disabled_status() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let ctrl_mode_reply = CanFrame::new_standard(
         0x11,
         &[1, 0, damiao::REG_READ, damiao::RID_CTRL_MODE, 2, 0, 0, 0],
@@ -206,7 +206,7 @@ fn damiao_disable_needs_feedback_and_failure_does_not_fabricate_disabled_status(
 
 #[test]
 fn clear_fault_write_does_not_erase_observed_hardware_faults() {
-    let mut dm = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     dm.can_mut().provide_rx_frame(feedback(0xB, 75, 40));
     dm.read_joint_states().unwrap();
     assert!(dm.check_hardware_status().is_err());
@@ -241,7 +241,7 @@ fn clear_fault_write_does_not_erase_observed_hardware_faults() {
 
 #[test]
 fn queued_disabled_feedback_cannot_acknowledge_a_later_disable_command() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     driver.set_stopped_disable_gate(rest_gate_1dof());
     let ctrl_mode_reply = CanFrame::new_standard(
         0x11,
@@ -288,7 +288,7 @@ fn queued_disabled_feedback_cannot_acknowledge_a_later_disable_command() {
 
 #[test]
 fn overloaded_rx_still_sends_disable_but_requires_a_new_feedback_boundary() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let ctrl_mode_reply = CanFrame::new_standard(
         0x11,
         &[1, 0, damiao::REG_READ, damiao::RID_CTRL_MODE, 2, 0, 0, 0],
@@ -343,7 +343,7 @@ fn overloaded_rx_still_sends_disable_but_requires_a_new_feedback_boundary() {
 
 #[test]
 fn genuine_response_to_disable_confirms_disabled_state() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     driver.set_stopped_disable_gate(rest_gate_1dof());
     let ctrl_mode_reply = CanFrame::new_standard(
         0x11,

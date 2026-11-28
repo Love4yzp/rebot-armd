@@ -436,6 +436,22 @@ function formatGcExitOutsideError(response) {
   }
   return t('err.gc_exit_outside_workspace');
 }
+function formatMotorTimeoutUnset(response) {
+  const base = String(response.message || response.error || '').trim();
+  const repair = typeof response.repair === 'string' ? response.repair.trim() : '';
+  const joints = Array.isArray(response.joints) ? response.joints : [];
+  const obs = response.observed && typeof response.observed === 'object' ? response.observed : null;
+  let text = base;
+  if (!text) {
+    text = joints.length
+      ? 'MOTOR_TIMEOUT_UNSET (' + joints.map((j) => (obs && obs[j] !== undefined ? `${j}=${obs[j]}` : j)).join(', ') + ')'
+      : 'MOTOR_TIMEOUT_UNSET';
+  }
+  if (repair && !text.includes(repair)) {
+    text = text.endsWith('.') ? `${text} ${repair}` : `${text}. ${repair}`;
+  }
+  return text;
+}
 function rpcError(response) {
   let message;
   if (response.code === 'HANDOVER_SETTLING') {
@@ -451,6 +467,8 @@ function rpcError(response) {
     message = formatWorkspaceViolation(response) || response.reason || response.message || response.error || t('err.workspace');
   } else if (response.code === 'GC_EXIT_OUTSIDE_WORKSPACE') {
     message = formatGcExitOutsideError(response);
+  } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
+    message = formatMotorTimeoutUnset(response);
   } else {
     message = response.message || response.error || t('err.rejected');
   }
@@ -559,8 +577,11 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     const err = new Error((data && (data.message || data.error)) || ('HTTP ' + res.status));
     err.code = (data && data.code) || String(res.status);
     err.status = res.status;
+    if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
+      err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
+    }
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (!quiet) toast(err.message, 'err', err.code);
+    else if (!quiet) toast(err.message, 'err', err.code, err.code === 'MOTOR_TIMEOUT_UNSET' ? { ms: 10000 } : null);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);

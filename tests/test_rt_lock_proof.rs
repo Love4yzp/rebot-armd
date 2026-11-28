@@ -1127,7 +1127,7 @@ fn production_executor_bus_trace_dynamic_output_inhibited_while_legacy_writer_he
                 s.push_all_feedback();
             });
             let bus = TracingBus::new(fake_bus);
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -2170,7 +2170,7 @@ fn production_executor_driver_lock_positive_control_counts_and_catches_on_armd_c
             .unwrap();
         rt.block_on(async move {
             let (bus, _rx_trace, _ctrl) = LockFreeScriptedBus::new(&dm_limits(), None, true, true);
-            let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -2184,7 +2184,7 @@ fn production_executor_driver_lock_positive_control_counts_and_catches_on_armd_c
             // `driver_lock_attempts` counter so touching the mutex from `armd-control` would block
             // unless DriverLock intercepts, counts, and panics BEFORE touching std::sync::Mutex.
             let (probe_bus, _, _) = LockFreeScriptedBus::new(&dm_limits(), None, true, true);
-            let probe_drv = DamiaoArmDriver::new(probe_bus, vec![1, 2, 3, 4, 5, 6, 7])
+            let probe_drv = DamiaoArmDriver::new_without_timeout_check(probe_bus, vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             let probe_lock = Arc::new(DriverLock::with_counter(
@@ -2292,7 +2292,7 @@ fn production_executor_driver_lock_positive_control_counts_and_catches_on_armd_c
     let make_inner = |exclusive: bool| {
         let clock = MockClock::new();
         let (bus, tx_cons, _ctrl) = LockFreeScriptedBus::new(&dm_limits(), Some(clock), true, true);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -2368,7 +2368,7 @@ fn production_executor_lock_free_transport_zero_locks_and_zero_allocs() {
         rt.block_on(async move {
             let (bus, mut tx_cons, ctrl) =
                 LockFreeScriptedBus::new(&dm_limits(), None, true, true);
-            let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -2544,7 +2544,7 @@ fn legacy_vs_executor_bus_trace_parity_mid_batch_stop_and_partial_tx_carryover()
         let clock = MockClock::new();
         let (bus, mut tx_cons, ctrl) =
             LockFreeScriptedBus::new(&dm_limits(), Some(clock.clone()), true, true);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -2662,7 +2662,7 @@ fn legacy_vs_executor_bus_trace_parity_mid_batch_stop_and_partial_tx_carryover()
         let clock = MockClock::new();
         let (bus, mut tx_cons, ctrl) =
             LockFreeScriptedBus::new(&dm_limits(), Some(clock.clone()), true, true);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         drv.set_tx_budget(TxBudget {
@@ -3909,7 +3909,7 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     s.motors[6].tau = 2.0;
                     s.push_all_feedback();
                 });
-                let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+                let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
                     .with_joint_limits(dm_limits())
                     .unwrap();
                 drv.read_joint_states().unwrap();
@@ -4000,7 +4000,7 @@ fn l3_stopped_hold_never_blocks_on_driver_mutex_and_empty_mask_takes_no_lock() {
                 }
                 s.push_all_feedback();
             });
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -4107,7 +4107,7 @@ fn r11_m4_rt_disable_dispatch_and_polling_never_block_on_driver_mutex() {
                 s.immediate_replies = true;
                 s.push_all_feedback();
             });
-            let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(dm_limits())
                 .unwrap();
             drv.read_joint_states().unwrap();
@@ -4293,7 +4293,7 @@ fn rt_executor_torque_shadow_on_zero_locks_and_diagnostics_readable() {
         cfg.torque_shadow_enabled = true;
         let limits = dm_limits();
         let bus = FakeBus::new(&limits);
-        let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
             .with_joint_limits(limits)
             .unwrap();
         drv.check_mapping_ranges();

@@ -112,6 +112,10 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         self.evaluate_rest_pose_gate()
     }
 
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.evaluate_scalar_rest_pose_gate()
+    }
+
     fn supports_budgeted_disable_await(&self) -> bool {
         true
     }
@@ -470,6 +474,22 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         res
     }
 
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        struct ScalarDisableGuard<'a, C: CanTransport> {
+            drv: &'a mut DamiaoArmDriver<C>,
+            prev: bool,
+        }
+        impl<C: CanTransport> Drop for ScalarDisableGuard<'_, C> {
+            fn drop(&mut self) {
+                self.drv.motor_zero_scalar_disable = self.prev;
+            }
+        }
+        let prev = self.motor_zero_scalar_disable;
+        self.motor_zero_scalar_disable = true;
+        let guard = ScalarDisableGuard { drv: self, prev };
+        guard.drv.disable_torque(DisableKind::DisableRequested { started_at })
+    }
+
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
         if enabled {
             self.begin_enable()
@@ -610,8 +630,13 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
 
     fn enable_frames_dispatched(&self) -> bool {
         self.enable_frames_sent_any
+            || self.motor_energized_mask != 0
             || self.has_any_joint_enabled()
             || self.has_known_partial_enable()
+    }
+
+    fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> {
+        self.last_timeout_unset
     }
 
     fn unconfirmed_disable_joints(&self) -> Vec<usize> {
@@ -907,6 +932,54 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         }
         true
     }
+    fn fresh_joint_states_with_scratch(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        _scratch: &mut Vec<JointState>,
+        out: &mut [JointState],
+    ) -> bool {
+        self.fresh_joint_states_into(joints, max_age, out)
+    }
+    fn fresh_joint_states_into(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        out: &mut [JointState],
+    ) -> bool {
+        if joints.is_empty() || out.len() < joints.len() {
+            return false;
+        }
+        if self.awaiting_rx_boundary || !self.last_read_drained {
+            return false;
+        }
+        let caps = self.capabilities();
+        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
+            let fresh = self
+                .pose_feedback_instant
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|t| self.since(t) <= max_age)
+                && self
+                    .feedback_queue_bound
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|b| self.since(b) <= max_age);
+            if !fresh {
+                return false;
+            }
+            let Some(s) = self.cached_states.get(i) else {
+                return false;
+            };
+            if !joint_state_valid(s, caps) {
+                return false;
+            }
+            *slot = *s;
+        }
+        true
+    }
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
         out.clear();
         out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t).as_millis().min(u64::MAX as u128) as u64)));
@@ -923,7 +996,23 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     fn set_abort_flag(&mut self, flag: Arc<AtomicBool>) { self.abort_flag = Some(flag); }
     fn set_estop_state(&mut self, state: Arc<crate::rt_core::urgent::EstopState>) { self.estop_state = Some(state); }
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) { self.estop_gate = Some(gate); }
-    fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) { self.stopped_disable_gate = Some(gate); }
+    fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
+        self.stopped_disable_gate = Some(gate);
+        self.rest_pose_window.fill(CausalWindow::default());
+        self.whole_arm_rest_window.reset();
+    }
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        self.rest_envelope = Some(envelope);
+        self.whole_arm_rest_window.reset();
+    }
+    fn reconcile_startup_timeout(
+        &mut self,
+        joint: usize,
+        counts: u32,
+        estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        self.reconcile_startup_timeout_impl(joint, counts, estop_ok)
+    }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
     fn mode_switch_ext(&self) -> Option<&dyn ModeSwitchExt> { Some(self) }

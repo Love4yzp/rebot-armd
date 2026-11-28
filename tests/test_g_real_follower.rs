@@ -40,7 +40,7 @@ fn dm_limits() -> Vec<DamiaoLimits> {
 fn build_dm_driver(bus: FakeBus) -> DamiaoArmDriver<FakeBus> {
     let cfg = ArmConfig::rebot_dm();
     let gripper_drive = armd::driver::gripper_drive_from_profile(&cfg).unwrap();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
         .with_tx_budget(cfg.damiao_tx_budget())
         .with_joint_limits(dm_limits())
         .unwrap()

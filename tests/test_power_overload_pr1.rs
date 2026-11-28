@@ -250,7 +250,7 @@ fn b601_limits() -> [DamiaoLimits; 7] {
 fn make_driver(bus: FakeBus, cfg: &ArmConfig) -> DamiaoArmDriver<FakeBus> {
     let limits = b601_limits();
     let drive = gripper_drive_from_profile(cfg).unwrap();
-    let mut d = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(limits.to_vec())
         .unwrap()
         .with_gripper_drive(drive)
@@ -362,7 +362,10 @@ fn pre_enable_timeout_verification_missing_mismatch_stale_and_valid_j7_zero() {
         clock.advance(ms(5));
         bus.push_all_fb();
         let err = drv.set_torque(true).unwrap_err().to_string();
-        assert!(err.contains("joint 7") && err.contains("0") && err.contains("2000"), "got: {err}");
+        assert!(
+            err.contains("joint 7 TIMEOUT readback mismatch: expected 0 counts, observed 2000 counts"),
+            "got: {err}"
+        );
     }
 }
 
@@ -565,7 +568,7 @@ fn synchronized_loss_and_post_bus_loss_timeout_refusal_on_rt_executor() {
 
     bus.with(|s| s.tx_log.clear());
     let auth = fx.core.authority(&fx.ctx(fx.now()));
-    broker
+    let req_id = broker
         .submit(
             ClientId(1),
             2,
@@ -583,20 +586,34 @@ fn synchronized_loss_and_post_bus_loss_timeout_refusal_on_rt_executor() {
             break;
         }
     }
-    assert!(
-        matches!(rearm_out, Some(Outcome::Failed(_))),
-        "RT re-enable must fail on TIMEOUT=0: {rearm_out:?}"
+    assert_eq!(
+        rearm_out,
+        Some(Outcome::Failed("MOTOR_TIMEOUT_UNSET")),
+        "RT re-enable must refuse with zero-frame MOTOR_TIMEOUT_UNSET on TIMEOUT=0: {rearm_out:?}"
     );
-    let rt_cause = fx.core.safety.fault().map(|f| f.message.as_str().to_string()).unwrap_or_default();
+    assert!(
+        fx.core.safety.fault().is_none(),
+        "zero-frame MOTOR_TIMEOUT_UNSET must NOT latch a fault: {:?}",
+        fx.core.safety.fault()
+    );
+    assert_eq!(
+        *fx.core.safety.state(),
+        armd::safety::SafetyState::Idle,
+        "arm must stay Idle on zero-frame MOTOR_TIMEOUT_UNSET"
+    );
+    assert!(
+        !fx.core.is_torqued,
+        "arm must stay disarmed (is_torqued=false) on zero-frame MOTOR_TIMEOUT_UNSET"
+    );
+    let witness = broker
+        .take_timeout_unset_witness(req_id)
+        .expect("broker must carry request-bound TimeoutUnsetRtWitness");
+    let rt_cause = witness.0.to_string();
     assert!(
         rt_cause.contains("joint 1 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"),
-        "RT re-enable must report exact J1 TIMEOUT mismatch, got: {rt_cause}"
+        "RT re-enable witness must report exact J1 TIMEOUT mismatch, got: {rt_cause}"
     );
-    assert!(
-        !fx.core.safety.state().is_operational(),
-        "arm must not become operational when TIMEOUT=0: {:?}",
-        fx.core.safety.state()
-    );
+    assert_eq!(witness.0.joint_mask.count_ones(), 6, "all 6 arm joints J1-J6 must be reported");
     let sent_enable = bus.with(|s| {
         s.tx_log
             .iter()
@@ -738,11 +755,13 @@ fn b2_aborted_enable_preserves_startup_readback_requirement() {
     let _ = drv.read_joint_states();
     let dl = clock.now() + Duration::from_secs(2);
     drv.begin_torque(true).unwrap();
+    // The enable TIMEOUT read waits for the 50 ms quiet interval after the last TIMEOUT request (B1 D5),
+    // so allow up to 200 ms here.
     // Advance poll-by-poll until CTRL_MODE and TIMEOUT readbacks have BOTH passed (i.e. J7
     // pre-enable hold 0x307 or CMD_ENABLE is sent), without pushing post-enable state=1 feedback,
     // then abort BEFORE enable confirms!
     let mut reached_post_readback = false;
-    for _ in 0..10 {
+    for _ in 0..40 {
         clock.advance(ms(5));
         let _ = drv.read_joint_states();
         match drv.poll_torque(dl).unwrap() {
@@ -792,41 +811,38 @@ fn b2_aborted_enable_preserves_startup_readback_requirement() {
 }
 
 #[test]
-fn m1_timeout_verification_mandatory_when_expected_omitted_or_axis_null() {
+fn m1_timeout_verification_rejects_missing_wrong_size_and_null_axis_entries() {
     let cfg = ArmConfig::rebot_dm();
     let limits = b601_limits();
     let drive = gripper_drive_from_profile(&cfg).unwrap();
-    for expected_opt in [None, Some(vec![None; 7])] {
-        let (bus, clock) = FakeBus::new(&limits);
-        bus.with(|s| s.motors[1].answer_timeout = false);
-        let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+
+    let build = |expected: Option<Vec<Option<u32>>>| {
+        DamiaoArmDriver::new_without_timeout_check(FakeBus::new(&limits).0, (1..=7).collect())
             .with_joint_limits(limits.to_vec())
             .unwrap()
             .with_gripper_drive(drive.clone())
             .unwrap()
-            .with_timeout_verification(expected_opt.clone())
-            .unwrap();
-        bus.push_all_fb();
-        let _ = drv.read_joint_states();
-        let dl = clock.now() + Duration::from_secs(2);
-        drv.begin_torque(true).unwrap();
-        let mut err = None;
-        for _ in 0..40 {
-            clock.advance(ms(10));
-            bus.push_all_fb();
-            let _ = drv.read_joint_states();
-            match drv.poll_torque(dl) {
-                Ok(armd::driver::TorqueProgress::Pending { .. }) => {}
-                Ok(armd::driver::TorqueProgress::Done(_)) => panic!("missing J2 TIMEOUT reply must fail even for {expected_opt:?}"),
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        let msg = err.expect("must fail on silent J2 TIMEOUT").to_string();
-        assert!(msg.contains("joint 2 TIMEOUT readback: no fresh reply"), "got: {msg}");
-    }
+            .with_timeout_verification(expected)
+    };
+
+    let missing = build(None).err().expect("missing expected counts must be rejected").to_string();
+    assert!(missing.contains("expected_timeout_counts"), "missing value must name its config key: {missing}");
+    assert!(missing.contains("axis 1"), "missing value must identify the first axis: {missing}");
+
+    let wrong_size = build(Some(vec![Some(2000); 6])).err().expect("wrong expected-count size must be rejected").to_string();
+    assert!(wrong_size.contains("expected_timeout_counts"), "wrong size must name its config key: {wrong_size}");
+    assert!(wrong_size.contains("axis 7"), "wrong size must identify the missing final axis: {wrong_size}");
+
+    let null_axis = build(Some(vec![Some(2000), None, Some(2000), Some(2000), Some(2000), Some(2000), Some(0)]))
+        .err()
+        .expect("null axis expected count must be rejected")
+        .to_string();
+    assert!(null_axis.contains("expected_timeout_counts"), "null entry must name its config key: {null_axis}");
+    assert!(null_axis.contains("axis 2"), "null entry must identify axis 2: {null_axis}");
+
+    // Explicit zero is a real expected value, not an omitted comparison.
+    build(Some(vec![Some(2000), Some(2000), Some(2000), Some(2000), Some(2000), Some(2000), Some(0)]))
+        .expect("explicit J7 zero must be accepted");
 }
 
 #[test]

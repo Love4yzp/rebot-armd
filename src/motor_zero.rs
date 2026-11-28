@@ -308,7 +308,7 @@ async fn run_motor(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps, req: MotorZ
                 let shadow_rt = &mut inner.torque_shadow;
                 let d = inner.driver.as_mut().expect("checked is_some");
                 d.with_mut(|drv| {
-                    let res = drv.disable_torque(crate::driver::DisableKind::DisableRequested { started_at });
+                    let res = drv.disable_torque_motor_zero(started_at);
                     #[cfg(not(target_arch = "wasm32"))]
                     shadow_rt.drain_from_driver(drv);
                     res
@@ -318,7 +318,14 @@ async fn run_motor(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps, req: MotorZ
             inner.flush_torque_shadow();
             disable_res
                 .ok_or_else(|| CalibError::new(500, "INTERNAL", "driver unavailable"))?
-                .map_err(|e| CalibError::new(500, "MOTOR_ZERO_NOT_DISABLED", format!("disable failed: {e}")))?;
+                .map_err(|e| match e {
+                    crate::driver::ArmDriverError::TorqueOffWouldDrop => {
+                        CalibError::new(409, "ARM_NOT_AT_RESTING_POSE", format!("disable failed: {e}"))
+                    }
+                    other => {
+                        CalibError::new(500, "MOTOR_ZERO_NOT_DISABLED", format!("disable failed: {other}"))
+                    }
+                })?;
         }
         Ok((q, reference(inner), Instant::now()))
     }).await?;

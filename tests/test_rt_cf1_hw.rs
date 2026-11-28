@@ -188,7 +188,7 @@ impl HwRig {
             s.push_all_feedback();
         });
 
-        let mut raw_drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         let _ = raw_drv.read_joint_states();
@@ -1608,7 +1608,7 @@ async fn cf1_blocker4_timeout_write_pre_tx_revocation_late_reply_and_duplicate_b
             Arc::new(std::sync::Mutex::new(None));
         let hook_fired_c = Arc::clone(&hook_fired);
         let estop_cell_c = Arc::clone(&estop_cell);
-        let mut raw_drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_before_final_tx_gate_hook(Arc::new(move |frame: &CanFrame| {
@@ -1785,7 +1785,7 @@ async fn cf1_blocker4_timeout_write_pre_tx_revocation_late_reply_and_duplicate_b
         let hook_fired = Arc::new(AtomicBool::new(false));
         let hook_fired_c = Arc::clone(&hook_fired);
         let clock_c = Arc::clone(&exec_clock);
-        let mut raw_drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap()
             .with_before_final_tx_gate_hook(Arc::new(move |frame: &CanFrame| {
@@ -2019,7 +2019,7 @@ async fn spawn_disarmed_idle_50hz_rig(
         s.push_all_feedback();
     });
 
-    let mut raw_drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let _ = raw_drv.read_joint_states();

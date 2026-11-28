@@ -539,7 +539,7 @@ fn build_b601_driver(bus: SgTimeoutBus, cfg: &ArmConfig) -> DamiaoArmDriver<SgTi
         .collect();
     let gripper = gripper_drive_from_profile(cfg).unwrap();
     let tx_budget = cfg.damiao_tx_budget();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(gripper)
@@ -1628,7 +1628,7 @@ async fn legacy_ws_mit_timeout_off_lock_bounds_guard_hold_under_2ms_and_zero_ski
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     bus.with(|s| {

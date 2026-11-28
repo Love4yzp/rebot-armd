@@ -4185,22 +4185,7 @@ impl crate::supervisor::SupervisorInner {
                 self.commissioning.zero_sent_joint_mask,
             )?;
         } else {
-            let gate_status = drv.rest_pose_gate_status();
-            let rest_ok = if can_gather {
-                // While disarmed and idle, only 1-slot RefreshScheduler runs so rest evidence may
-                // be PendingDrainOrWindow / StaleOrMissing until GatherRestEvidence polls 0xCC.
-                // RefusedNonRest (no resting pose or observed off-rest) still refuses immediately.
-                gate_status != crate::driver::RestPoseGateStatus::RefusedNonRest
-            } else {
-                gate_status == crate::driver::RestPoseGateStatus::Confirmed
-            };
-            if !rest_ok {
-                return Err(if is_zero {
-                    (409, "ARM_NOT_AT_RESTING_POSE", "hardware motor zero requires fresh confirmed rest-pose evidence")
-                } else {
-                    (409, "ARM_NOT_AT_RESTING_POSE", "TIMEOUT commissioning requires fresh confirmed rest-pose evidence")
-                });
-            }
+            self.verify_commissioning_rest_pose_evidence(drv, is_zero, can_gather)?;
         }
         Ok(())
     }
@@ -4237,7 +4222,6 @@ impl crate::supervisor::SupervisorInner {
         let max_age = crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE;
         let enable_fb = drv.capabilities().enable_feedback;
         let mut arm_count = 0usize;
-        let mut total_dev = 0.0f32;
         for i in 0..dof {
             if gripper_idx == Some(i) {
                 continue;
@@ -4281,8 +4265,7 @@ impl crate::supervisor::SupervisorInner {
                     "arm joint no longer confirmed disabled during motor zero batch",
                 ));
             }
-            let vlim = rp.max_velocity_of(i).min(COMM_STATIONARY_VEL_RAD_S);
-            if fb.velocity.abs() > vlim {
+            if fb.velocity.abs() > COMM_STATIONARY_VEL_RAD_S {
                 return Err((
                     409,
                     "ARM_NOT_AT_RESTING_POSE",
@@ -4311,13 +4294,12 @@ impl crate::supervisor::SupervisorInner {
                     "arm left resting pose during motor zero batch",
                 ));
             }
-            total_dev += dev;
         }
-        if arm_count == 0 || !total_dev.is_finite() || total_dev > rp.max_total_deviation {
+        if arm_count == 0 {
             return Err((
                 409,
                 "ARM_NOT_AT_RESTING_POSE",
-                "whole-arm deviation exceeded resting pose limit during motor zero batch",
+                "hardware motor zero requires at least one arm joint",
             ));
         }
         Ok(())

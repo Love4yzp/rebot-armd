@@ -25,7 +25,7 @@ fn rig(timeout: u32) -> (DamiaoArmDriver<FakeBus>, FakeBus, MockClock) {
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&b601_limits(), clock.clone());
     bus.with(|s| for (i, m) in s.motors.iter_mut().enumerate() { m.q = 0.1 * i as f32; });
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
     bus.with(|s| s.push_all_feedback());
     d.read_joint_states().unwrap();
     if timeout > 0 { d.commission_motor_timeout(&[J4], timeout).unwrap(); }
@@ -392,7 +392,7 @@ fn mit_immediate_replies_are_accepted() {
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&b601_limits(), clock.clone());
     bus.with(|s| s.immediate_replies = true);
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
     bus.with(|s| s.push_all_feedback());
     d.read_joint_states().unwrap();
     let res = d.commission_motor_timeout(&[J4], 2000).expect("immediate ACK accepted");
@@ -590,7 +590,7 @@ fn mit_staggered_switch_holds_do_not_extend_the_deadline() {
     let clock = MockClock::new();
     let lim = b601_limits();
     let bus = FakeBus::with_clock(&lim[3..5], clock.clone());
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2])
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2])
         .with_joint_limits(lim[3..5].to_vec())
         .unwrap()
         .with_tx_budget(armd::driver::TxBudget {

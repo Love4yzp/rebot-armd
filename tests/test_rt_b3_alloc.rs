@@ -498,7 +498,7 @@ async fn clear_fault_refusals_zero_alloc_unchanged_outcome_and_identical_api_tex
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&dm_limits(), clock.clone());
     bus.with(|s| { s.immediate_replies = true; s.push_all_feedback(); });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(dm_limits()).unwrap();
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(dm_limits()).unwrap();
     seed_standalone_rest_gate(&mut drv, &bus, &clock);
     drv.set_torque(false).unwrap();
     drv.check_mapping_ranges();
@@ -1704,7 +1704,7 @@ fn mit_expiry_recovery_with_thermal_trip_recorded_is_refused_until_cooldown() {
         s.tx_step = Duration::from_micros(50);
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -2426,7 +2426,7 @@ fn clear_check_runs_before_motor_reset_on_legacy_and_executor_paths() {
             s.immediate_replies = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap();
         seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -2579,7 +2579,7 @@ fn mit_expiry_recovery_final_check_uses_post_recovery_feedback() {
             s.tx_step = Duration::from_micros(50);
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap();
         seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -2768,7 +2768,7 @@ fn mit_expiry_recovery_final_check_uses_post_recovery_feedback() {
         };
         cfg.max_temperature = 75.0;
         let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap()
             .with_gripper_drive(grip)
@@ -2873,7 +2873,7 @@ fn clear_evidence_stale_temp_resets_cooldown_expired_lease_clears_and_joint_limi
         s.immediate_replies = true;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -3189,7 +3189,7 @@ fn thermal_cooldown_restarts_across_unobserved_stale_gap_without_tick() {
             for m in &mut s.motors { m.temperature_c = 40; }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -3526,7 +3526,7 @@ fn mit_recovery_no_fence_ack_or_state_change_before_clear_check_passes() {
             s.tx_step = Duration::from_micros(50);
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap();
         seed_standalone_rest_gate(&mut drv, &bus, &clock);
@@ -3867,7 +3867,7 @@ fn mit_recovery_final_read_rejects_cached_feedback_without_post_recovery_rx_seq(
         s.immediate_replies = true;
         s.push_all_feedback();
     });
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     dm.read_joint_states().unwrap();
@@ -4154,7 +4154,7 @@ fn b3_and_b8_ctrl_mode_rejection_and_torque_trip_zero_alloc() {
     {
         let can = MockCanTransport::new();
         let limits = vec![DamiaoLimits::default(); 2];
-        let mut drv = DamiaoArmDriver::new(can, vec![1, 2])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(can, vec![1, 2])
             .with_joint_limits(limits)
             .unwrap()
             .with_expected_timeout_counts(vec![Some(2000), Some(2000)])

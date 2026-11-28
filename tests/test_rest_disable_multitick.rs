@@ -327,7 +327,7 @@ fn build_dm_driver(bus: Sg2002Bus, cfg: &ArmConfig) -> DamiaoArmDriver<Sg2002Bus
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap();
     drv.check_mapping_ranges();

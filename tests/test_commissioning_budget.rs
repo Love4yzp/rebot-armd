@@ -458,7 +458,7 @@ fn max_zero_progress_gap(per_release: &[usize]) -> usize {
 
 fn build_sg2002_driver(bus: Sg2002WallBus) -> DamiaoArmDriver<Sg2002WallBus> {
     let limits = b601_limits();
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     bus.with(|s| {

@@ -362,7 +362,7 @@ async fn simultaneous_estops_with_intervening_clear_and_live_estop_during_delaye
 async fn no_stale_dynamic_frames_after_applied_stop_and_post_stop_frame_transmits() {
     let bus = FakeBus::new(&dm_limits());
     bus.with(|s| { s.immediate_replies = true; s.follow_commands = true; s.push_all_feedback(); });
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(dm_limits()).unwrap();
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(dm_limits()).unwrap();
     dm.read_joint_states().unwrap();
     dm.check_mapping_ranges();
     let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).with_driver(Box::new(dm)));
@@ -4014,7 +4014,7 @@ async fn stop_never_cancels_or_blocks_queued_torque_disable_on_ws_and_rt_broker(
             }
             s.push_all_feedback();
         });
-        let mut drv = armd::driver::DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = armd::driver::DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_lim)
             .unwrap();
         drv.read_joint_states().unwrap();

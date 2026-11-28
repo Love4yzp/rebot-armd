@@ -30,7 +30,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_stop_stamp = None;
         self.enable_tx_deadline = None;
         self.enable_lease_gen = None;
-        self.enable_frames_sent_any = false;
+        // Preserve `self.enable_frames_sent_any` across `enable_failed()` so the supervisor
+        // observes accurate attempt-scoped enable-TX evidence after a failure (reset only at
+        // the start of the next enable attempt or upon confirmed enable/disable).
         if self.startup_register_check_pending {
             if self.timeout_check_enabled {
                 self.timeout_verified.fill(false);
@@ -105,6 +107,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.refresh_scheduler.reset_sweep();
         self.enable_stop_stamp = None;
         self.enable_frames_sent_any = false;
+        self.last_timeout_unset = None;
         self.attempt_verified_modes_mask = 0;
         self.enable_estop_inhibited()?;
         // Fast-path: only if !pending_rearm && is_enabled && feedback_valid && all state == 1
@@ -311,10 +314,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             {
                 mode_mask |= 1u32 << i;
             }
-            if self.timeout_check_enabled
-                && (self.startup_register_check_pending
-                    || !self.timeout_verified.get(i).copied().unwrap_or(false))
-            {
+            // TIMEOUT is RAM-only and lost across any motor power cycle (even while idle/disarmed),
+            // so every non-fast-path enable verifies RID_TIMEOUT freshly across all joints.
+            if self.timeout_check_enabled {
                 timeout_mask |= 1u32 << i;
             }
         }
@@ -325,10 +327,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             return self.send_enable();
         }
         let now = self.now();
-        let mut dl_at = now + REGISTER_REPLY_TIMEOUT;
-        if let Some(auth_dl) = self.enable_tx_deadline {
-            dl_at = dl_at.min(auth_dl);
-        }
         let (stage, remaining_mask, timeout_pending_mask) = if mode_mask != 0 {
             (ReadbackStage::CtrlMode, mode_mask, timeout_mask)
         } else {
@@ -341,9 +339,30 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             timeout_pending_mask,
             log_cleared: false,
             tx_evidence: [None; MAX_MODE_JOINTS],
-            deadline: Deadline { at: dl_at },
+            timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
+            deadline: self.enable_readback_deadline(stage, remaining_mask, now),
         }));
         Ok(TorqueProgress::Pending { wake: now })
+    }
+
+    /// Damiao register replies have no request ID. The quiet period assumes an end-to-end
+    /// bound from host submission through bus delivery to the last possible reply arrival.
+    /// The first eligible drain starts after that inclusive bound.
+    fn timeout_readback_ready_at(&self, mask: u32) -> Option<Instant> {
+        handshake::mask_joints(mask)
+            .filter_map(|j| self.last_timeout_req_at.get(j).copied())
+            .max()
+            .map(|last| last + REGISTER_REPLY_TIMEOUT + Duration::from_nanos(1))
+    }
+
+    fn enable_readback_deadline(&self, stage: ReadbackStage, mask: u32, now: Instant) -> Deadline {
+        let start = if stage == ReadbackStage::Timeout {
+            self.timeout_readback_ready_at(mask).map_or(now, |ready| now.max(ready))
+        } else {
+            now
+        };
+        let end = start + REGISTER_REPLY_TIMEOUT;
+        Deadline { at: self.enable_tx_deadline.map_or(end, |auth| end.min(auth)) }
     }
 
     /// Causal, zero-allocation register-read reply matcher for `DamiaoTorque::Readback`
@@ -378,6 +397,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 continue;
             }
             if rep.rx_seq <= after_tx_seq {
+                continue;
+            }
+            if rid == damiao::RID_TIMEOUT && rep.rx_at <= self.enable_timeout_quiet_until[joint] {
                 continue;
             }
             if rep.rx_at < min_rx_at {
@@ -453,10 +475,27 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     pub(in crate::driver::can_servo) fn poll_readback(&mut self, mut r: ModeReadback) -> Result<TorqueProgress, ArmDriverError> {
         loop {
             self.enable_estop_inhibited()?;
-            let expired_before_read = r.deadline.passed(self.now());
+            let now = self.now();
+            let expired_before_read = r.deadline.passed(now);
+            let waiting_until = if r.stage == ReadbackStage::Timeout {
+                self.timeout_readback_ready_at(r.remaining_mask & !r.sent_mask)
+                    .filter(|&ready| now < ready)
+            } else {
+                None
+            };
             if !expired_before_read {
                 let _ = self.receive_feedback();
                 self.enable_estop_inhibited()?;
+            }
+            // A pass that started before the quiet period expired can observe an early empty
+            // queue. Drain again on a new pass after expiry before any TIMEOUT read is sent.
+            if let Some(ready) = waiting_until.filter(|_| !r.deadline.passed(self.now())) {
+                if self.motor_energized_mask != 0 {
+                    self.service_urgent_enable_watchdog_holds(0, false)?;
+                }
+                let wake = ready.max(self.now()).min(r.deadline.at);
+                self.torque_hs = Some(DamiaoTorque::Readback(r));
+                return Ok(TorqueProgress::Pending { wake });
             }
             if !r.log_cleared
                 && !expired_before_read
@@ -485,6 +524,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         );
                     }
                     let id = self.motor_ids[j];
+                    let quiet_until = self.last_timeout_req_at[j] + REGISTER_REPLY_TIMEOUT;
                     let mut revoked: Option<&'static str> = None;
                     match self.send(
                         TxKind::Handshake,
@@ -497,6 +537,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         |_| Some(damiao::build_read_register_frame(id, rid)),
                     ) {
                         Ok((_, tx_seq, tx_at, tx_offset_ns)) => {
+                            if r.stage == ReadbackStage::Timeout {
+                                self.enable_timeout_quiet_until[j] = quiet_until;
+                            }
                             r.sent_mask |= 1u32 << j;
                             r.tx_evidence[j] = Some((tx_seq, tx_at, tx_offset_ns));
                             sent_any = true;
@@ -625,17 +668,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                         },
                                     );
                                 }
-                                if let Some(expected) = self.expected_timeout_counts.get(j).copied().flatten() {
-                                    if observed != expected {
-                                        self.enable_failed();
-                                        return Err(ArmDriverError::TimeoutReadbackMismatch {
-                                            joint: j,
-                                            expected,
-                                            observed,
-                                        });
-                                    }
+                                let expected = self.expected_timeout_counts[j];
+                                if observed != expected {
+                                    r.timeout_mismatch.record(j, expected, observed);
                                 }
-                                self.timeout_verified[j] = true;
+                                self.timeout_verified[j] = observed == expected;
                                 r.remaining_mask &= !(1u32 << j);
                             }
                         }
@@ -645,10 +682,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     if r.stage == ReadbackStage::CtrlMode && r.timeout_pending_mask != 0 {
                         self.check_enable_tx_authority()?;
                         let now = self.now();
-                        let mut dl_at = now + REGISTER_REPLY_TIMEOUT;
-                        if let Some(auth_dl) = self.enable_tx_deadline {
-                            dl_at = dl_at.min(auth_dl);
-                        }
+                        let deadline = self.enable_readback_deadline(
+                            ReadbackStage::Timeout,
+                            r.timeout_pending_mask,
+                            now,
+                        );
                         r = ModeReadback {
                             stage: ReadbackStage::Timeout,
                             remaining_mask: r.timeout_pending_mask,
@@ -656,9 +694,21 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             timeout_pending_mask: 0,
                             log_cleared: false,
                             tx_evidence: [None; MAX_MODE_JOINTS],
-                            deadline: Deadline { at: dl_at },
+                            timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
+                            deadline,
                         };
                         continue;
+                    }
+                    if r.stage == ReadbackStage::Timeout && !r.timeout_mismatch.is_empty() {
+                        let info = r.timeout_mismatch;
+                        let (joint, expected, observed) = info.first().unwrap_or((0, 0, 0));
+                        self.last_timeout_unset = Some(info);
+                        self.enable_failed();
+                        return Err(ArmDriverError::TimeoutReadbackMismatch {
+                            joint,
+                            expected,
+                            observed,
+                        });
                     }
                     if let Some(pf_j) = self.pos_force.as_ref().map(|p| p.joint) {
                         if self.last_read_drained
@@ -1171,6 +1221,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_tx_deadline = None;
         self.enable_lease_gen = None;
         self.enable_frames_sent_any = false;
+        self.last_timeout_unset = None;
         self.startup_register_check_pending = false;
         self.attempt_verified_modes_mask = 0;
         // confirmed enable with the base modes restored: a new MIT handover arms a new fence

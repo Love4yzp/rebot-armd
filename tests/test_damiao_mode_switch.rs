@@ -37,7 +37,7 @@ fn answer(can: &mut MockCanTransport, id: u16, ranges: [f32; 3], ack_modes: bool
 const DEFAULT_RANGES: [f32; 3] = [12.5, 30.0, 18.0];
 
 fn enabled_driver(ids: &[u16]) -> DamiaoArmDriver<MockCanTransport> {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), ids.to_vec());
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), ids.to_vec());
     for &id in ids {
         let fb = feedback_frame(id as u8, 1, 0.2);
         driver.can_mut().respond_to_transmit(
@@ -193,6 +193,6 @@ fn register_reply_is_not_parsed_as_feedback() {
 
 #[test]
 fn mit_base_mode_driver_does_not_offer_the_switch() {
-    let driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]).with_control_mode(DamiaoControlMode::Mit);
+    let driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]).with_control_mode(DamiaoControlMode::Mit);
     assert!(!driver.supports_mit_mode_switch());
 }
