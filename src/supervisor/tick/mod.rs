@@ -5,6 +5,7 @@
 
 mod gripper;
 mod reconcile;
+mod reference;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OutputAccept {
@@ -13,4 +14,10 @@ pub(super) struct OutputAccept {
     pub(super) gravity_exiting_or_failed: bool,
     pub(super) gravity_driverless_ok: bool,
     pub(super) gravity_handback_ran: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RefStep {
+    pub(super) reference_stepped: bool,
+    pub(super) time_scale: f64,
 }
