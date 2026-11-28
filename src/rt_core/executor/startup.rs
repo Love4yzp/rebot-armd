@@ -452,3 +452,242 @@ pub(crate) fn spawn_executor(
     Ok((RtExecutorHandle { shared }, sinks, ready_payload, startup_gate))
 }
 
+
+pub(super) enum StartupSlot {
+    Pending,
+    Ready(Box<StartupReadyPayload>),
+    Failed(SpawnExecutorError),
+    TimedOut,
+    Taken,
+}
+
+pub(super) enum StartupWaitOutcome {
+    Ready(Box<StartupReadyPayload>),
+    Failed(SpawnExecutorError),
+    TimedOut,
+}
+
+pub(super) const ACT_PENDING: u8 = 0;
+pub(super) const ACT_ACTIVATED: u8 = 1;
+pub(super) const ACT_ABORTED: u8 = 2;
+
+pub(super) struct StartupGateInner {
+    pub(super) deadline: Instant,
+    pub(super) slot: Mutex<StartupSlot>,
+    pub(super) cv: Condvar,
+    pub(super) activation: AtomicU8,
+    pub(super) control_thread: Mutex<Option<Thread>>,
+}
+
+/// Single-authority synchronized startup slot carrying BOTH the readiness decision AND any
+/// staged startup / rollback payload atomically under one mutex/condvar, enforcing ONE
+/// absolute `deadline` under the mutex on every terminal transition (R5 Major 1 & Major 2 / M2).
+#[derive(Clone)]
+pub(crate) struct StartupGate(Arc<StartupGateInner>);
+
+impl StartupGate {
+    pub(super) fn with_deadline(deadline: Instant) -> Self {
+        Self(Arc::new(StartupGateInner {
+            deadline,
+            slot: Mutex::new(StartupSlot::Pending),
+            cv: Condvar::new(),
+            activation: AtomicU8::new(ACT_PENDING),
+            control_thread: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
+    #[inline]
+    pub(super) fn expire_if_past_deadline(&self, g: &mut StartupSlot) {
+        if matches!(*g, StartupSlot::Pending) && Instant::now() >= self.0.deadline {
+            *g = StartupSlot::TimedOut;
+            self.0.cv.notify_all();
+        }
+    }
+
+    pub(super) fn is_timed_out(&self) -> bool {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        matches!(*g, StartupSlot::TimedOut)
+    }
+
+    pub(super) fn try_settle_ready(
+        &self,
+        payload: Box<StartupReadyPayload>,
+    ) -> Result<(), Box<StartupReadyPayload>> {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        if !matches!(*g, StartupSlot::Pending) {
+            return Err(payload);
+        }
+        *self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
+        *g = StartupSlot::Ready(payload);
+        self.0.cv.notify_all();
+        Ok(())
+    }
+
+    /// Attempts to publish `err` as the single startup outcome under the gate deadline.
+    /// If the caller already timed out (or `Instant::now() >= deadline`), returns any rejected
+    /// recoverable `core` BACK to `armd-control` so the worker can keep exclusive ownership in
+    /// SAFE-HOLD (or drop cleanly if confirmed disarmed).
+    pub(super) fn try_settle_failed(&self, err: SpawnExecutorError) -> Option<Box<SupervisorInner>> {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        if !matches!(*g, StartupSlot::Pending) {
+            return match err {
+                SpawnExecutorError::Recoverable { core, .. } => Some(core),
+                SpawnExecutorError::Fatal(_) | SpawnExecutorError::FatalDetachedSafeHold { .. } => {
+                    None
+                }
+            };
+        }
+        *g = StartupSlot::Failed(err);
+        self.0.cv.notify_all();
+        None
+    }
+
+    pub(super) fn wait_until(&self) -> StartupWaitOutcome {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.expire_if_past_deadline(&mut g);
+            if !matches!(*g, StartupSlot::Pending) {
+                break;
+            }
+            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                *g = StartupSlot::TimedOut;
+                return StartupWaitOutcome::TimedOut;
+            }
+            let (next, res) = self
+                .0
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if matches!(*g, StartupSlot::Pending)
+                && (res.timed_out() || Instant::now() >= self.0.deadline)
+            {
+                *g = StartupSlot::TimedOut;
+                return StartupWaitOutcome::TimedOut;
+            }
+        }
+        match std::mem::replace(&mut *g, StartupSlot::Taken) {
+            StartupSlot::Ready(payload) => StartupWaitOutcome::Ready(payload),
+            StartupSlot::Failed(err) => StartupWaitOutcome::Failed(err),
+            StartupSlot::TimedOut | StartupSlot::Pending | StartupSlot::Taken => {
+                StartupWaitOutcome::TimedOut
+            }
+        }
+    }
+
+    /// Caller-side commit barrier: called strictly AFTER hub snapshots, readiness, and
+    /// `OWNER_EXECUTOR` have been installed, releasing `armd-control` to enter Release #1.
+    pub(crate) fn mark_activated(&self) -> bool {
+        let ok = self
+            .0
+            .activation
+            .compare_exchange(
+                ACT_PENDING,
+                ACT_ACTIVATED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if let Some(t) = self
+            .0
+            .control_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            t.unpark();
+        }
+        ok
+    }
+
+    /// Caller-side abort barrier: called if deadline expires before activation completes.
+    pub(crate) fn mark_aborted(&self) {
+        let _ = self.0.activation.compare_exchange(
+            ACT_PENDING,
+            ACT_ABORTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if let Some(t) = self
+            .0
+            .control_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            t.unpark();
+        }
+    }
+
+    /// `armd-control` waits on the activation barrier up to `self.0.deadline` before entering
+    /// Release #1 so readers never observe mixed startup generations.
+    pub(super) fn wait_activation(&self) -> bool {
+        loop {
+            match self.0.activation.load(Ordering::Acquire) {
+                ACT_ACTIVATED => return true,
+                ACT_ABORTED => return false,
+                _ => {}
+            }
+            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = self.0.activation.compare_exchange(
+                    ACT_PENDING,
+                    ACT_ABORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return self.0.activation.load(Ordering::Acquire) == ACT_ACTIVATED;
+            }
+            thread::park_timeout(rem.min(Duration::from_millis(1)));
+        }
+    }
+}
+
+/// Lock-free offload helper for `armd-control`: pushes a heap-owning item into `offload_reclaim_tx`
+/// and never drops/frees it on `armd-control` if the ring is full (B8).
+#[inline]
+pub(super) fn push_offload_no_rt_free(tx: &mut Producer<OffloadReclaim>, item: OffloadReclaim) {
+    if let Err(rtrb::PushError::Full(rejected)) = tx.push(item) {
+        std::mem::forget(rejected);
+    }
+}
+
+/// RAII fallback guard on `armd-control`: if startup exits or unwinds unexpectedly before
+/// settling `StartupGate`, latches shared E-stop BEFORE publishing terminal failure.
+/// Once `settled = true`, `Drop` is strictly lock-free and allocation-free (B8).
+pub(super) struct StartupAbortGuard {
+    pub(super) settled: bool,
+    pub(super) gate: StartupGate,
+    pub(super) estop_state: Arc<crate::rt_core::urgent::EstopState>,
+    pub(super) exited: Arc<AtomicBool>,
+    pub(super) hub: Arc<StateHub>,
+}
+
+impl Drop for StartupAbortGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let still_pending = matches!(
+            *self.gate.0.slot.lock().unwrap_or_else(|e| e.into_inner()),
+            StartupSlot::Pending
+        );
+        if still_pending {
+            self.estop_state.latch();
+            let _ = self.gate.try_settle_failed(SpawnExecutorError::Fatal(
+                "armd-control exited unexpectedly before signaling readiness".into(),
+            ));
+            self.exited.store(true, Ordering::Release);
+            self.hub.wake();
+        }
+    }
+}
+
