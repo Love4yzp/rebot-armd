@@ -1208,20 +1208,20 @@ fn w1safe_m4_profile_validation_rejects_resting_pose_feedback_max_age_too_small_
             .unwrap_or_else(|e| panic!("50 Hz feedback_max_age_ms={ok_ms} must pass: {e}"));
     }
 
-    // 200 Hz (period = 5 ms): max(10, 20) + max(2, 10) = 30 ms (> 20 ms K=3 span + 10 ms margin).
+    // 200 Hz (period = 5 ms): the startup TIMEOUT gate raises the age floor to 40 ms.
     let mut cfg_200 = ArmConfig::rebot_dm();
     cfg_200.control_frequency_hz = 200;
     cfg_200.tx_budget_ms = Some(2);
-    cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 20;
+    cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 39;
     let err_200 = cfg_200
         .validate()
-        .expect_err("200 Hz feedback_max_age_ms=20 must be rejected (< 30 ms)");
+        .expect_err("200 Hz feedback_max_age_ms=39 must be rejected (< 40 ms)");
     assert!(
-        err_200.contains("resting_pose.feedback_max_age_ms") && err_200.contains("30 ms"),
+        err_200.contains("resting_pose.feedback_max_age_ms") && err_200.contains("40 ms"),
         "got: {err_200}"
     );
-    cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 30;
-    cfg_200.validate().expect("200 Hz feedback_max_age_ms=30 must pass");
+    cfg_200.resting_pose.as_mut().unwrap().feedback_max_age_ms = 40;
+    cfg_200.validate().expect("200 Hz feedback_max_age_ms=40 must pass");
 
     // Boundary 25 Hz (period = 40 ms): (3-1)*40 + max(20, 10) = 100 ms <= min(100, 100) -> PASS!
     let mut cfg_25 = ArmConfig::rebot_dm();
