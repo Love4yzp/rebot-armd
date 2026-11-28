@@ -381,6 +381,58 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// across 3 distinct control releases within `rest_pose_tolerance_rad` of `rest_positions[i]`,
     /// preserving causal RX provenance (`pose_feedback_instant`, `feedback_queue_bound`, and
     /// observed empty-queue boundary). J7 (gripper) never blocks a rest-pose disable.
+    /// True when `evaluate_rest_pose_gate()` returned `RefusedNonRest` solely due to a transient
+    /// velocity reading (`JointMoving`) while every arm joint's fresh position, aggregate total
+    /// deviation, and support torque satisfy `RestPoseEnvelope` (e.g., a 1-tick 0.19 mrad 16-bit
+    /// hold-quantization step during `AwaitRestGate`). `WholeArmRestWindow` has already reset on
+    /// the velocity spike so K=3 cannot confirm until 3 consecutive stationary ticks arrive.
+    pub(in crate::driver::can_servo) fn is_transient_velocity_only_violation(&self) -> bool {
+        let Some(env) = self.rest_envelope else {
+            return false;
+        };
+        let caps = self.capabilities();
+        if self.motor_ids.is_empty() || env.check_capabilities(caps).is_err() {
+            return false;
+        }
+        let now = self.now();
+        let arm_joints = env.arm_joint_indices();
+        let mut total_dev = 0.0f32;
+        let mut saw_moving = false;
+        for &i in arm_joints {
+            let (Some(s), Some(t), Some(b)) = (
+                self.cached_states.get(i),
+                self.pose_feedback_instant.get(i).copied().flatten(),
+                self.feedback_queue_bound.get(i).copied().flatten(),
+            ) else {
+                return false;
+            };
+            if now.saturating_duration_since(t) > env.feedback_max_age
+                || now.saturating_duration_since(b) > env.feedback_max_age
+                || !joint_state_valid(s, caps)
+            {
+                return false;
+            }
+            match env.check_joint(i, s, caps, None) {
+                Ok(dev) => total_dev += dev,
+                Err(RestEnvelopeViolation::JointMoving { .. }) => {
+                    let dev = (s.position - env.rest_positions[i]).abs();
+                    if !dev.is_finite() || dev > env.position_tolerances[i] {
+                        return false;
+                    }
+                    if env.support_torque_limits[i].is_finite()
+                        && (!s.torque.is_finite() || s.torque.abs() > env.support_torque_limits[i])
+                    {
+                        return false;
+                    }
+                    total_dev += dev;
+                    saw_moving = true;
+                }
+                Err(_) => return false,
+            }
+        }
+        saw_moving && total_dev.is_finite() && total_dev <= env.max_total_deviation
+    }
+
     pub(in crate::driver::can_servo) fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
         let now = self.now();
         let caps = self.capabilities();

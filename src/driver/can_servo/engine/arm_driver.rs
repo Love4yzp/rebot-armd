@@ -912,6 +912,15 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         }
         true
     }
+    fn fresh_joint_states_with_scratch(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        _scratch: &mut Vec<JointState>,
+        out: &mut [JointState],
+    ) -> bool {
+        self.fresh_joint_states_into(joints, max_age, out)
+    }
     fn fresh_joint_states_into(
         &self,
         joints: &[usize],

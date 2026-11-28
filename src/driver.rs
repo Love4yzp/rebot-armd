@@ -750,7 +750,11 @@ impl RestPoseEnvelope {
     pub fn from_config(config: &crate::model::ArmConfig) -> Self {
         let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
         let mut arm_joints_len = 0usize;
-        for &j in config.arm_joints().iter() {
+        let gripper = config.gripper_index();
+        for j in 0..config.dof {
+            if gripper == Some(j) {
+                continue;
+            }
             if arm_joints_len < arm_joints.len() {
                 arm_joints[arm_joints_len] = j;
                 arm_joints_len += 1;
@@ -1532,6 +1536,41 @@ impl WholeArmRestWindow {
         self.round_offset_ns = None;
     }
 
+    /// Retains only arm joints in `round_seen_mask` whose `last_agree_rx` is at least `min_rx`
+    /// and matches `pose_feedback_instant`, recomputing `round_oldest_rx` / `round_newest_rx`.
+    /// Prevents older queued hold replies (`IgnoredOlder` / stale skew) from discarding already-
+    /// decoded newer joints in the same release before the remaining joints of that batch arrive.
+    fn prune_round_older_than(
+        &mut self,
+        env: &RestPoseEnvelope,
+        pose_feedback_instant: &[Option<Instant>],
+        min_rx: Instant,
+    ) {
+        let mut mask = 0u32;
+        let mut oldest: Option<Instant> = None;
+        let mut newest: Option<Instant> = None;
+        for &j in env.arm_joint_indices() {
+            if j < 32 && (self.round_seen_mask & (1u32 << j)) != 0 {
+                if let (Some(at), Some(cur)) = (
+                    self.last_agree_rx.get(j).copied().flatten(),
+                    pose_feedback_instant.get(j).copied().flatten(),
+                ) {
+                    if at == cur && at >= min_rx {
+                        mask |= 1u32 << j;
+                        oldest = Some(oldest.map_or(at, |o| o.min(at)));
+                        newest = Some(newest.map_or(at, |n| n.max(at)));
+                    }
+                }
+            }
+        }
+        self.round_seen_mask = mask;
+        self.round_oldest_rx = oldest;
+        self.round_newest_rx = newest;
+        if mask == 0 {
+            self.round_offset_ns = None;
+        }
+    }
+
     #[inline]
     pub(crate) fn round_seen_mask(&self) -> u32 {
         self.round_seen_mask
@@ -1540,55 +1579,6 @@ impl WholeArmRestWindow {
     #[inline]
     pub(crate) fn is_confirmed(&self, now: Instant, max_age: Duration) -> bool {
         self.window.is_confirmed(now, max_age)
-    }
-
-    #[inline]
-    pub(crate) fn credited_in_release(&self, release_id: u64) -> bool {
-        self.window.len > 0 && self.window.last_release == release_id
-    }
-
-    /// True when the current release already credited a round, `is_confirmed` is still false,
-    /// AND at least K=3 fresh distinct releases are already present whose span reaches
-    /// `EVIDENCE_WINDOW_MIN_SPAN` if this release's credited timestamp advances to `now`
-    /// (for example when tick-start RX drained the previous tick's hold replies).
-    #[inline]
-    pub(crate) fn can_same_release_probe_confirm(
-        &self,
-        release_id: u64,
-        now: Instant,
-        max_age: Duration,
-    ) -> bool {
-        if !self.credited_in_release(release_id) || self.is_confirmed(now, max_age) {
-            return false;
-        }
-        let len = usize::from(self.window.len);
-        if len < usize::from(EVIDENCE_WINDOW_SAMPLES) {
-            return false;
-        }
-        let Some(last) = self.window.samples[len - 1] else {
-            return false;
-        };
-        if last >= now || now.saturating_duration_since(last) > max_age {
-            return false;
-        }
-        let mut first_fresh_idx = None;
-        for i in 0..len {
-            if let Some(ts) = self.window.samples[i] {
-                if ts <= now && now.saturating_duration_since(ts) <= max_age {
-                    first_fresh_idx = Some(i);
-                    break;
-                }
-            }
-        }
-        let Some(start) = first_fresh_idx else {
-            return false;
-        };
-        let fresh_count = len - start;
-        let Some(first_fresh) = self.window.samples[start] else {
-            return false;
-        };
-        fresh_count >= usize::from(EVIDENCE_WINDOW_SAMPLES)
-            && now.saturating_duration_since(first_fresh) >= EVIDENCE_WINDOW_MIN_SPAN
     }
 
     #[inline]
@@ -1749,7 +1739,10 @@ impl WholeArmRestWindow {
         ) {
             Ok(Some(t)) => t,
             Ok(None) => {
-                self.clear_round();
+                let min_keep = rx_at
+                    .checked_sub(env.feedback_max_age)
+                    .unwrap_or(rx_at);
+                self.prune_round_older_than(env, pose_feedback_instant, min_keep);
                 return WindowRecord::Accepted;
             }
             Err(()) => {
@@ -1760,9 +1753,13 @@ impl WholeArmRestWindow {
         let rec = self
             .window
             .record_agree(oldest_rx, release_id, env.feedback_max_age, decode_offset_ns);
-        self.clear_round();
-        if rec == WindowRecord::OffsetDrifted {
-            self.reset();
+        match rec {
+            WindowRecord::OffsetDrifted => self.reset(),
+            WindowRecord::IgnoredOlder => {
+                let min_keep = self.window.last_rx().unwrap_or(rx_at);
+                self.prune_round_older_than(env, pose_feedback_instant, min_keep);
+            }
+            WindowRecord::Accepted => self.clear_round(),
         }
         rec
     }
@@ -2167,6 +2164,18 @@ pub trait ArmDriver: Send {
         max_age: Duration,
         out: &mut [JointState],
     ) -> bool {
+        let mut scratch = Vec::new();
+        self.fresh_joint_states_with_scratch(joints, max_age, &mut scratch, out)
+    }
+    /// Zero-allocation variant of [`Self::fresh_joint_states_into`] reusing a caller-owned
+    /// preallocated `scratch` buffer when a driver falls back to `read_cached_joint_states_into`.
+    fn fresh_joint_states_with_scratch(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        scratch: &mut Vec<JointState>,
+        out: &mut [JointState],
+    ) -> bool {
         let n = joints.len();
         if n == 0 || n > crate::rt_core::mailbox::MAX_DOF || out.len() < n {
             return false;
@@ -2175,11 +2184,10 @@ pub trait ArmDriver: Send {
         if !self.fresh_joint_positions_into(joints, max_age, &mut pos[..n]) {
             return false;
         }
-        let mut cached = Vec::new();
-        let has_cached = self.read_cached_joint_states_into(&mut cached).is_some();
+        let has_cached = self.read_cached_joint_states_into(scratch).is_some();
         for (k, &j) in joints.iter().enumerate() {
             let mut st = if has_cached {
-                cached.get(j).copied().unwrap_or_default()
+                scratch.get(j).copied().unwrap_or_default()
             } else {
                 JointState::default()
             };

@@ -200,7 +200,17 @@ impl ArmDriver for ZeroOffsetDriver {
         true
     }
     fn fresh_joint_states_into(&self, joints: &[usize], max_age: Duration, out: &mut [JointState]) -> bool {
-        if !self.inner.fresh_joint_states_into(joints, max_age, out) {
+        let mut scratch = Vec::new();
+        self.fresh_joint_states_with_scratch(joints, max_age, &mut scratch, out)
+    }
+    fn fresh_joint_states_with_scratch(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        scratch: &mut Vec<JointState>,
+        out: &mut [JointState],
+    ) -> bool {
+        if !self.inner.fresh_joint_states_with_scratch(joints, max_age, scratch, out) {
             return false;
         }
         for (slot, &i) in out.iter_mut().zip(joints.iter()) {

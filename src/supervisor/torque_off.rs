@@ -307,6 +307,14 @@ impl SupervisorInner {
         config: &crate::model::ArmConfig,
         drv: &dyn crate::driver::ArmDriver,
     ) -> Result<(), StoppedTorqueOffRefusal> {
+        Self::check_stopped_torque_off_with_driver_scratch(config, drv, None)
+    }
+
+    fn check_stopped_torque_off_with_driver_scratch(
+        config: &crate::model::ArmConfig,
+        drv: &dyn crate::driver::ArmDriver,
+        scratch: Option<&mut Vec<JointState>>,
+    ) -> Result<(), StoppedTorqueOffRefusal> {
         let env = RestPoseEnvelope::from_config(config);
         let caps = drv.capabilities();
         env.check_capabilities(caps)
@@ -314,7 +322,15 @@ impl SupervisorInner {
         let arm_joints = env.arm_joint_indices();
         let n = arm_joints.len();
         let mut arm_states = [JointState::default(); crate::rt_core::mailbox::MAX_DOF];
-        let fresh = drv.fresh_joint_states_into(arm_joints, env.feedback_max_age, &mut arm_states[..n]);
+        let fresh = match scratch {
+            Some(buf) => drv.fresh_joint_states_with_scratch(
+                arm_joints,
+                env.feedback_max_age,
+                buf,
+                &mut arm_states[..n],
+            ),
+            None => drv.fresh_joint_states_into(arm_joints, env.feedback_max_age, &mut arm_states[..n]),
+        };
         let status = drv.rest_pose_gate_status();
         if !fresh {
             return Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback);
@@ -347,11 +363,24 @@ impl SupervisorInner {
     /// borrow in `DriverSlot::Exclusive`, non-blocking `try_lock` in `DriverSlot::Legacy`
     /// returning `Err(())` on mutex contention (`DriverTryError::WouldBlock`) instead of blocking.
     pub(crate) fn may_disable_torque_while_stopped_nonblocking(
-        &self,
+        &mut self,
     ) -> Result<Result<(), StoppedTorqueOffRefusal>, ()> {
-        if let Some(d) = self.driver.as_ref() {
-            return match d.try_with_ref(|drv| Self::check_stopped_torque_off_with_driver(&self.config, drv)) {
-                Ok(res) => Ok(res),
+        if self.driver.is_some() {
+            let mut states_buf = std::mem::take(&mut self.scratch.states);
+            let res = self
+                .driver
+                .as_ref()
+                .expect("checked is_some")
+                .try_with_ref(|drv| {
+                    Self::check_stopped_torque_off_with_driver_scratch(
+                        &self.config,
+                        drv,
+                        Some(&mut states_buf),
+                    )
+                });
+            self.scratch.states = states_buf;
+            return match res {
+                Ok(r) => Ok(r),
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(()),
                 Err(crate::supervisor_lock::DriverTryError::Poisoned) => {
                     Ok(Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback))
@@ -419,11 +448,19 @@ impl SupervisorInner {
             return Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback);
         }
         let rest = self.config.resting_positions();
-        let arm_joints = self.config.arm_joints();
-        if arm_joints.is_empty()
-            || arm_joints.len() > crate::rt_core::mailbox::MAX_DOF
-            || rest.len() < self.config.dof
-        {
+        let gripper = self.config.gripper_index();
+        let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
+        let mut arm_len = 0usize;
+        for j in 0..self.config.dof {
+            if gripper == Some(j) {
+                continue;
+            }
+            if arm_len < arm_joints.len() {
+                arm_joints[arm_len] = j;
+                arm_len += 1;
+            }
+        }
+        if arm_len == 0 || rest.len() < self.config.dof {
             return Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback);
         }
         if !self.feedback_numeric_valid
@@ -434,7 +471,7 @@ impl SupervisorInner {
         {
             return Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback);
         }
-        for &i in arm_joints.iter() {
+        for &i in &arm_joints[..arm_len] {
             let pos = self.measured_positions[i];
             let rest_pos = rest[i];
             if !pos.is_finite() || !rest_pos.is_finite() {
@@ -483,15 +520,25 @@ impl SupervisorInner {
                 )
             });
         }
-        if is_zero {
+        if is_zero && self.config.resting_pose.is_some() {
             let tol = self.config.rest_pose_tolerance_rad;
             let rest = self.config.resting_positions();
-            let arm_joints = self.config.arm_joints();
+            let gripper = self.config.gripper_index();
+            let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
+            let mut arm_len = 0usize;
+            for j in 0..self.config.dof {
+                if gripper == Some(j) {
+                    continue;
+                }
+                if arm_len < arm_joints.len() {
+                    arm_joints[arm_len] = j;
+                    arm_len += 1;
+                }
+            }
             let mut arm_pos = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
             if !tol.is_finite()
                 || tol <= 0.0
-                || arm_joints.is_empty()
-                || arm_joints.len() > arm_pos.len()
+                || arm_len == 0
                 || rest.len() < self.config.dof
             {
                 return Err((
@@ -501,12 +548,12 @@ impl SupervisorInner {
                 ));
             }
             let fresh = drv.fresh_joint_positions_into(
-                &arm_joints,
+                &arm_joints[..arm_len],
                 STOPPED_TORQUE_OFF_FEEDBACK_MAX_AGE,
-                &mut arm_pos[..arm_joints.len()],
+                &mut arm_pos[..arm_len],
             );
             if fresh {
-                for (&j, &pos) in arm_joints.iter().zip(arm_pos[..arm_joints.len()].iter()) {
+                for (&j, &pos) in arm_joints[..arm_len].iter().zip(arm_pos[..arm_len].iter()) {
                     let r = rest[j];
                     if !pos.is_finite() || !r.is_finite() || (pos - r).abs() > tol {
                         return Err((

@@ -567,7 +567,7 @@ async fn w1safe_j6_minus_0067_passes_stopped_torque_off_and_mit_timeout_but_refu
         stop_feed.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = feeder.await;
         server.abort();
-        let _ = handle.stop_and_join();
+        handle.stop_and_join();
     }
 }
 
@@ -900,7 +900,7 @@ fn w1safe_missing_capability_fails_closed_and_zero_offset_reprojects_envelope() 
     });
     let mut raw_drv = make_damiao_driver(bus.clone(), &cfg);
     raw_drv.read_joint_states().unwrap();
-    let wrapped = armd::joint_zero::ZeroOffsetDriver::new(Box::new(raw_drv), &vec![0.0; 7]);
+    let wrapped = armd::joint_zero::ZeroOffsetDriver::new(Box::new(raw_drv), &[0.0; 7]);
     let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(wrapped));
     inner.lease_enabled = false;
     for _ in 0..3 {
