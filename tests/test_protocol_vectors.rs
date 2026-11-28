@@ -524,7 +524,7 @@ fn test_damiao_serial_bridge_vectors() {
 fn test_damiao_driver_mock_loopback() {
     let mock_can = MockCanTransport::new();
     let motor_ids = vec![1, 2];
-    let mut driver = DamiaoArmDriver::new(mock_can, motor_ids.clone());
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(mock_can, motor_ids.clone());
 
     // 1. Receive CTRL_MODE readback and enable feedback only after each command is transmitted.
     let mode = damiao::CTRL_MODE_POS_VEL.to_le_bytes();
@@ -890,7 +890,7 @@ fn test_e2e_damiao_over_slcan_mock_serial() {
     mock_serial.set_loopback(false);
 
     let slcan = SlcanTransport::new(mock_serial);
-    let mut arm = DamiaoArmDriver::new(slcan, vec![1]);
+    let mut arm = DamiaoArmDriver::new_without_timeout_check(slcan, vec![1]);
 
     // Configure causal REG_READ(RID_CTRL_MODE) -> POS_VEL reply and post-enable motor 1
     // feedback with state=1 (enabled) for both CMD_ENABLE and the 0x7FF 0xCC refresh probe.

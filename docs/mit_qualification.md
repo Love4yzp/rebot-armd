@@ -131,8 +131,31 @@ so a deferred frame cannot outlive the motor's command-timeout fence.
 
 非围栏输出（`POS_VEL`、`POS_FORCE`、无围栏重力补偿保持与目标）在发生有界发送延后时跨周期顺延，仅在帧龄达到 45 ms 过期或连续延后达到 `tx_stall_ticks >= ceil(45 ms / period) + 1` 个控制周期（例如 50 Hz 为 4、10 Hz 为 2）时锁存 `CAN_TX_STALLED`。带 MIT 截止围栏的输出（`src/driver.rs` 中的 `MitFenceTripReason::TxBudgetExhausted`）是按设计的明确例外：任意发送预算耗尽或背压延后都会立即触发 MIT 截止围栏并清空缓存与待发帧，不跨周期顺延，防止阻抗控制目标越过电机指令超时围栏。
 
-TIMEOUT is RAM only. A power cycle resets it to 0 and the next arm refuses until it is
-commissioned again.
+TIMEOUT (`RID_TIMEOUT`, RID 9) is RAM only. A motor power cycle resets it to `0`.
+
+- **Startup automatic restore (1.6.2):** At `armd` startup on Damiao profiles (`rebot-dm`, including
+  MIT-configured profiles, before `mit_gate` and before the control-loop owner starts), once the CAN
+  bus is mounted, `armd` checks whether all axes are causally confirmed disarmed (`state == 0`),
+  stationary, and within the canonical `resting_pose` envelope (`K = 3` fresh causal samples). When
+  confirmed, `armd` reads J1–J6 `RID_TIMEOUT` over the blocking commissioning path and writes the
+  profile's expected value (`2000` on B601-DM, RAM opcode `0x55`, never EEPROM `0xAA`) **only** to
+  joints reading `0`, verifying the write ACK and a separate `0x33` readback. J7 (gripper) is never
+  written; non-zero mismatched values are never overwritten. Each written joint emits one `INFO` log
+  line; off-rest poses, non-zero mismatches, or write/readback failures emit a non-fatal `WARN` and
+  leave motors untouched.
+- **Zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal:** When any J1–J6 `RID_TIMEOUT` does not match
+  `expected_timeout_counts` at enable time (both legacy and RT executor owners, including
+  `ParkRearm`), `armd` refuses enable before sending any `CMD_ENABLE` frame. The arm stays `Idle` +
+  `Disarmed` with no fault latched, returning `409 MOTOR_TIMEOUT_UNSET` with
+  `{joints, expected, observed, repair}` (and the repair instruction embedded in `message`). On an
+  MIT-configured profile, `mit_gate` checks the MIT joint's `RID_TIMEOUT` against the qualification
+  record before enable, so a mid-run `TIMEOUT` mismatch on an MIT joint surfaces as `MIT_UNQUALIFIED`
+  (also with zero `CMD_ENABLE` frames).
+- **Mid-run power-loss limitation (1.6.2):** There are no automatic TIMEOUT writes on the RT path
+  (`CTRL_MODE` restore still runs on the RT path). If motors lose power while `armd` is already
+  running, place the arm at the resting pose (disarmed, stationary) and either run the TIMEOUT write
+  in the cockpit Calibration page (WS `/api/v1/calibration/mit_timeout`) or restart `armd`
+  (triggering startup restore), then retry `enable`.
 
 ## Recovery after a motor command timeout
 
@@ -162,11 +185,17 @@ Operator session, torque off, load mechanically supported, operator at the power
 1. Read only: WS `/api/v1/calibration/mit_timeout` `{"joints": [4], "dry_run": true}`. Record the
    readback (IDs, sw_ver, CTRL_MODE, ranges, original TIMEOUT; 0 on the B601-DM on 2026-11-22).
 2. Write: `{"joints": [4], "timeout_counts": 2000}`. Before writing, the commissioning precheck
-   confirms torque is off, the arm is stationary, and J1–J6 hold K = 3 causal fresh rest-pose
-   samples (actively polling read-only `0xCC` status frames on J1–J6 while disarmed if the idle
-   1-slot refresh scheduler has not built a confirmed window, failing closed with zero writes on
-   any off-rest or silent axis). armd writes RID 9 with the RAM opcode 0x55 (never 0xAA), checks
-   the acknowledgement value and reply ID, and confirms with a separate 0x33 read.
+   confirms torque is off, the arm is stationary, and J1–J6 hold K = 3 causal fresh samples inside
+   the canonical `resting_pose` envelope (per-joint `position_tolerances`, aggregate
+   `max_total_deviation`, per-joint `max_velocity`, `support_torque_limits`, and capability
+   fail-closed — the same envelope enforced by stopped torque-off `TORQUE_OFF_WOULD_DROP` and the
+   CAN driver disable gates on `DamiaoArmDriver` / `RobStrideArmDriver`; non-CAN drivers retain
+   their conservative `0.05` rad scalar driver guard beneath the supervisor's full `resting_pose`
+   check, while motor-zero paths retain `rest_pose_tolerance_rad`). It actively polls read-only
+   `0xCC` status frames on J1–J6 while disarmed if the idle 1-slot refresh scheduler has not built a
+   confirmed window, failing closed with zero writes on any off-rest or silent axis. armd writes
+   RID 9 with the RAM opcode 0x55 (never 0xAA), checks the acknowledgement value and reply ID, and
+   confirms with a separate 0x33 read.
 3. The count is configurable (1..20000). 2000 counts = 100 ms with the documented unit of
    50 µs per count; on J4 (sw_ver 942747703) the timeout expired 96-98 ms after the last command
    (see [Current status](#current-status)). Other joints and firmware versions are not measured.

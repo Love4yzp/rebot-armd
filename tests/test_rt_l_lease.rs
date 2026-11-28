@@ -1939,12 +1939,12 @@ async fn ws_torque_arm_and_delayed_hardware_confirmation_both_owners() {
     // (b) Executor mode with delayed hardware confirmation: WS `command_ack` MUST wait for
     //     confirmed `Outcome::Completed` terminal (NEVER sent on early Step 3 `Ack`).
     {
-        // Match a 20 Hz (50 ms) executor release period so each release has 48 ms of TX budget
+        // Match a 25 Hz (40 ms) executor release period so each release has 38 ms of TX budget
         // (`period - DAMIAO_TX_RELEASE_PUBLISH_MARGIN`), preventing spurious `BUDGET_EXPIRED`
         // under host CPU contention while keeping `L2MockDriver` sub-release confirmation fast.
         let cfg = ArmConfig {
             lease_timeout_ms: 60_000,
-            control_frequency_hz: 20,
+            control_frequency_hz: 25,
             ..ArmConfig::rebot_dm()
         };
         let ctrl = Arc::new(L2DriverControl::default());
@@ -1954,7 +1954,7 @@ async fn ws_torque_arm_and_delayed_hardware_confirmation_both_owners() {
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         let addr = serve_with_auth(sup.clone(), OperatorAuth::disabled()).await;
         let handle = sup
-            .start_executor(ExecutorConfig::for_tests(Duration::from_millis(50)))
+            .start_executor(ExecutorConfig::for_tests(Duration::from_millis(40)))
             .await
             .unwrap();
         wait_until(Duration::from_secs(10), || sup.hub().latest().is_some()).await;

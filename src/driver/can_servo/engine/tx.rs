@@ -207,7 +207,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             deadline,
             false,
             continuity_bypass,
-            Some(pre_tx_gate),
+            Some(&mut |_| pre_tx_gate()),
             &mut revoked,
             build,
         ) {
@@ -230,7 +230,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         deadline: Option<Deadline>,
         fenced: bool,
         continuity_bypass: ContinuityBypass,
-        mut pre_tx_gate: Option<&mut dyn FnMut() -> Result<(), &'static str>>,
+        mut pre_tx_gate: Option<&mut dyn FnMut(&mut Self) -> Result<(), &'static str>>,
         revoked_out: &mut Option<&'static str>,
         build: impl FnOnce(&Self) -> Option<CanFrame>,
     ) -> Result<(CanFrame, u64, Instant, Option<i128>), TxRefusal> {
@@ -383,7 +383,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 break 'send_body Err(TxRefusal::Deferred);
             }
             if let Some(gate) = pre_tx_gate.as_mut() {
-                if let Err(code) = (gate)() {
+                if let Err(code) = (gate)(self) {
                     *revoked_out = Some(code);
                     break 'send_body Err(TxRefusal::LeaseFenced);
                 }
@@ -395,6 +395,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             //    attempts and every actual transport attempt (Ok / WouldBlock / Err) charges 1.
             let enable_motor_idx = if is_cmd_enable {
                 self.motor_ids.iter().position(|&id| u32::from(id) == frame.id)
+            } else {
+                None
+            };
+            let pre_enable_pf_hold_idx = if self.is_enabling {
+                self.frame_pos_force_joint(&frame)
             } else {
                 None
             };
@@ -475,7 +480,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 break 'send_body Err(TxRefusal::StopStampChanged);
             }
             if let Some(gate) = pre_tx_gate.as_mut() {
-                if let Err(code) = (gate)() {
+                if let Err(code) = (gate)(self) {
                     *revoked_out = Some(code);
                     break 'send_body Err(TxRefusal::LeaseFenced);
                 }
@@ -498,6 +503,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             if res.is_ok() {
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(idx) = enable_motor_idx {
+                    self.enable_frames_sent_any = true;
                     self.motor_post_enable_feedback[idx] = false;
                     self.motor_enable_seq[idx] = self.rx_seq;
                     self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
@@ -519,6 +525,17 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 } else if let Some(idx) = disable_motor_idx {
                     self.motor_post_enable_feedback[idx] = false;
                 } else if let Some(idx) = self.damiao_command_motor_index(&frame) {
+                    if let Some(pf_idx) = pre_enable_pf_hold_idx {
+                        self.enable_frames_sent_any = true;
+                        self.motor_last_enable_tx[pf_idx] = Some((tx_seq_mark, tx_started_mark));
+                        self.motor_disarmed_after_enable[pf_idx] = false;
+                        self.panic_disable_active = false;
+                        self.panic_disable_tx_boundary[pf_idx] = None;
+                        self.panic_disable_confirmed[pf_idx] = false;
+                        if pf_idx < MAX_MODE_JOINTS {
+                            self.motor_energized_mask |= 1u32 << pf_idx;
+                        }
+                    }
                     self.record_ctrl_tx_delivered(idx, tx_started_mark);
                     if let Some(wire_q) = self.extract_wire_target_pos(idx, &frame) {
                         self.record_wire_pos_delivered(idx, tx_started_mark, wire_q);
@@ -556,10 +573,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 crate::diagnostics::tick::record_tx_frame_kind(frame_kind);
             } else if let Err(ref e) = res {
-                // Non-backpressure transport error on CMD_ENABLE has ambiguous wire delivery:
-                // invalidate any cached disarm proof on that axis fail-closed.
+                // Non-backpressure transport error on CMD_ENABLE or J7 pre-enable 0x307 hold has
+                // ambiguous wire delivery: record attempt energization and invalidate any cached
+                // disarm proof on that axis fail-closed.
                 if !e.is_tx_backpressure() {
-                    if let Some(idx) = enable_motor_idx {
+                    if let Some(idx) = enable_motor_idx.or(pre_enable_pf_hold_idx) {
+                        self.enable_frames_sent_any = true;
                         self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
                         self.motor_disarmed_after_enable[idx] = false;
                         self.panic_disable_active = false;
@@ -576,6 +595,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
             let write_done = self.now();
+            // Hard transport errors can leave delivery ambiguous. The quiet interval also
+            // covers those requests, even if the caller retries after an error.
+            if !res.as_ref().is_err_and(|err| err.is_tx_backpressure())
+                && frame.id == 0x7FF && !frame.is_extended && !frame.is_rtr && frame.dlc == 8
+                && matches!(frame.data[2], damiao::REG_READ | damiao::REG_WRITE)
+                && frame.data[3] == damiao::RID_TIMEOUT
+            {
+                let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+                if let Some(joint) = self.motor_ids.iter().position(|&motor_id| motor_id == id) {
+                    if let Some(stamp) = self.last_timeout_req_at.get_mut(joint) {
+                        *stamp = write_done;
+                    }
+                }
+            }
             let write_done_clock = if motion_idx.is_some() && res.is_ok() {
                 Some(self.capture_rx_clock_sample(write_done))
             } else {
@@ -602,6 +635,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             write_done_rx_clock: Some(write_done_rx_clock),
                             write_done_offset_ns,
                         });
+                        if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx))
+                            || self.stopped_disable_gate.as_ref().is_some_and(|g| g.is_arm_joint(idx))
+                        {
+                            self.whole_arm_rest_window.reset();
+                        }
                     }
                     Ok((frame, tx_seq_mark, tx_started_mark, tx_offset_ns_mark))
                 }

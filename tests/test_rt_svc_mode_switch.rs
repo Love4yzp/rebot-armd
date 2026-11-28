@@ -98,7 +98,7 @@ fn configure_damiao_bus(
 
 fn build_damiao_driver(bus: FakeBus, cfg: &ArmConfig, max_frames: usize) -> DamiaoArmDriver<FakeBus> {
     let limits = b601_limits();
-    let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())

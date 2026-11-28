@@ -246,7 +246,7 @@ fn make_booted_carryover_supervisor(
     let bus = FakeBus::new(clock.clone());
     bus.with(configure);
     bus.with(|s| s.push_all_feedback());
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(b601_limits())
         .unwrap();
     // Initial boot feedback read before attaching driver (reproduces startup feedback with 0xD latched in Damiao RAM).
@@ -606,7 +606,7 @@ async fn ws_clear_fault_enforces_operator_auth_and_clears_carried_over_0xd() {
         s.motors[0].fault_state = 0xD;
         s.push_all_feedback();
     });
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(b601_limits())
         .unwrap();
     driver.read_joint_states().unwrap();

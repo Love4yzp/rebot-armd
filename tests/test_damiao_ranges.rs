@@ -38,7 +38,7 @@ fn decode_vectors_for_both_motor_types() {
 
 fn rebot_dm_driver() -> DamiaoArmDriver<MockCanTransport> {
     let limits = ArmConfig::rebot_dm().damiao_ranges.unwrap().iter().map(DamiaoRange::limits).collect();
-    DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect()).with_joint_limits(limits).unwrap()
+    DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect()).with_joint_limits(limits).unwrap()
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn driver_decodes_each_joint_with_its_own_range() {
 #[test]
 fn profile_without_ranges_keeps_the_single_default_range() {
     assert!(ArmConfig::default().damiao_ranges.is_none());
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![2, 5]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![2, 5]);
     assert_eq!(driver.joint_limits(), &[DamiaoLimits::default(); 2]);
     driver.can_mut().provide_rx_frames(&[raw_feedback(2), raw_feedback(5)]);
     let states = driver.read_joint_states().unwrap();
@@ -65,7 +65,7 @@ fn profile_without_ranges_keeps_the_single_default_range() {
 
 #[test]
 fn joint_limits_length_must_match_the_motor_count() {
-    let r = DamiaoArmDriver::new(MockCanTransport::new(), vec![1, 2]).with_joint_limits(vec![lim(J1_J3)]);
+    let r = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1, 2]).with_joint_limits(vec![lim(J1_J3)]);
     assert!(r.is_err());
 }
 
@@ -117,7 +117,7 @@ fn enabled(mut driver: DamiaoArmDriver<MockCanTransport>, ids: &[u16]) -> Damiao
 
 #[test]
 fn mit_range_check_and_encoding_are_per_joint() {
-    let driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![2, 5]).with_joint_limits(vec![lim(J1_J3), lim(J4_J7)]).unwrap();
+    let driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![2, 5]).with_joint_limits(vec![lim(J1_J3), lim(J4_J7)]).unwrap();
     let mut driver = enabled(driver, &[2, 5]);
     answer_ranges(driver.can_mut(), 2, J1_J3);
     answer_ranges(driver.can_mut(), 5, J4_J7);
@@ -133,7 +133,7 @@ fn mit_range_check_and_encoding_are_per_joint() {
 
 #[test]
 fn mit_range_check_rejects_a_joint_reporting_the_other_motor_type() {
-    let driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![2, 5]).with_joint_limits(vec![lim(J1_J3), lim(J4_J7)]).unwrap();
+    let driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![2, 5]).with_joint_limits(vec![lim(J1_J3), lim(J4_J7)]).unwrap();
     let mut driver = enabled(driver, &[2, 5]);
     answer_ranges(driver.can_mut(), 2, J1_J3);
     answer_ranges(driver.can_mut(), 5, J1_J3);

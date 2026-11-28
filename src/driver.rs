@@ -19,7 +19,7 @@ pub use bus_servo::FashionStarArmDriver;
 pub use bus_servo::FeetechArmDriver;
 pub(crate) mod can_servo;
 pub use can_servo::{
-    gripper_drive_from_profile, DamiaoArmDriver, DamiaoControlMode, GripperDrive,
+    gripper_drive_from_profile, validate_damiao_timeout_counts, DamiaoArmDriver, DamiaoControlMode, GripperDrive,
     GripperPosForce, GripperPosForceInfo, MotorCurrentCap, RobStrideArmDriver,
 };
 pub(crate) use can_servo::{PosForceSendToken, OPTIONAL_WORK_RELEASE_MARGIN};
@@ -231,6 +231,197 @@ impl std::fmt::Display for MitFenceTripReason {
             Self::PreflightRejected => {
                 f.write_str("target batch rejected at preflight")
             }
+        }
+    }
+}
+
+/// Repair guidance attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
+pub const MOTOR_TIMEOUT_UNSET_REPAIR_HINT: &str =
+    "At the rest pose, run the TIMEOUT write in the cockpit Calibration page (WS /api/v1/calibration/mit_timeout) or restart the service.";
+
+/// Fixed-size, `Copy` details for a zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal (0 allocs on RT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MotorTimeoutUnsetInfo {
+    /// Bitmask of 0-based joint indices whose `RID_TIMEOUT` did not match configured `expected`.
+    pub joint_mask: u32,
+    /// Per-joint expected TIMEOUT counts (valid for indices set in `joint_mask`).
+    pub expected: [u32; crate::rt_core::mailbox::MAX_DOF],
+    /// Per-joint observed TIMEOUT counts (valid for indices set in `joint_mask`).
+    pub observed: [u32; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl MotorTimeoutUnsetInfo {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            joint_mask: 0,
+            expected: [0; crate::rt_core::mailbox::MAX_DOF],
+            observed: [0; crate::rt_core::mailbox::MAX_DOF],
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, joint: usize, expected: u32, observed: u32) {
+        if joint < crate::rt_core::mailbox::MAX_DOF {
+            self.joint_mask |= 1u32 << joint;
+            self.expected[joint] = expected;
+            self.observed[joint] = observed;
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.joint_mask == 0
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<(usize, u32, u32)> {
+        if self.joint_mask == 0 {
+            return None;
+        }
+        let j = self.joint_mask.trailing_zeros() as usize;
+        if j < crate::rt_core::mailbox::MAX_DOF {
+            Some((j, self.expected[j], self.observed[j]))
+        } else {
+            None
+        }
+    }
+
+    pub fn write_summary(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let mut mask = self.joint_mask;
+        let mut first = true;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if j >= crate::rt_core::mailbox::MAX_DOF {
+                break;
+            }
+            if !first {
+                f.write_str("; ")?;
+            }
+            first = false;
+            write!(
+                f,
+                "joint {} TIMEOUT readback mismatch: expected {} counts, observed {} counts",
+                j + 1,
+                self.expected[j],
+                self.observed[j]
+            )?;
+        }
+        if first {
+            f.write_str("motor TIMEOUT readback mismatch")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for MotorTimeoutUnsetInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_summary(f)
+    }
+}
+
+/// Owned, wire-formatted details for a zero-frame `MOTOR_TIMEOUT_UNSET` refusal (off-RT only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotorTimeoutUnsetDetails {
+    pub joints: Vec<String>,
+    pub expected: std::collections::BTreeMap<String, u32>,
+    pub observed: std::collections::BTreeMap<String, u32>,
+    pub repair: String,
+    pub message: String,
+}
+
+/// Advisory observations from a submitted startup RAM TIMEOUT write.
+#[derive(Debug)]
+pub struct StartupTimeoutSubmission {
+    pub motor_id: u16,
+    pub before: Option<u32>,
+    pub ack: Option<u32>,
+    pub readback: Option<u32>,
+    /// A transport or stop error interrupted the advisory exchanges after submission.
+    pub interrupted: Option<ArmDriverError>,
+}
+
+/// Outcome of one startup reconciliation before ownership handoff.
+#[derive(Debug)]
+pub enum StartupTimeoutOutcome {
+    AlreadyMatches,
+    Written(StartupTimeoutSubmission),
+    DeliveryUncertain { motor_id: u16, error: ArmDriverError },
+}
+
+/// One arm joint for which the driver submitted a startup RAM TIMEOUT write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupTimeoutJointWrite {
+    pub joint: usize,
+    pub joint_name: String,
+    pub motor_id: u16,
+    pub counts: u32,
+    pub before: Option<u32>,
+    pub ack: Option<u32>,
+    pub readback: Option<u32>,
+}
+
+/// Outcome of startup Damiao RAM `RID_TIMEOUT` reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StartupTimeoutRestoreReport {
+    /// Submitted RAM `0x55` writes with advisory observations. Enable re-verifies TIMEOUT.
+    pub written: Vec<StartupTimeoutJointWrite>,
+    /// Submitted overwrites of an advisory nonzero mismatch, as (joint, requested, observed).
+    pub overwritten: Vec<(usize, u32, u32)>,
+    /// Writes attempted with an ambiguous delivery error, as (joint, error).
+    pub uncertain: Vec<(usize, String)>,
+    /// Arm joints where a pre-send failure or post-submit interruption stopped reconciliation.
+    pub failed: Vec<(usize, String)>,
+    /// Present when startup restore was skipped before any register write.
+    pub skipped_reason: Option<String>,
+    /// True when startup causally confirmed all axes physically disarmed (`state == 0`).
+    pub disarmed_confirmed: bool,
+}
+
+impl std::fmt::Display for MotorTimeoutUnsetDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl MotorTimeoutUnsetInfo {
+    pub fn into_details(self, joint_names: &[String]) -> MotorTimeoutUnsetDetails {
+        let mut joints = Vec::new();
+        let mut expected = std::collections::BTreeMap::new();
+        let mut observed = std::collections::BTreeMap::new();
+        let mut mask = self.joint_mask;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if j >= crate::rt_core::mailbox::MAX_DOF {
+                break;
+            }
+            let name = joint_names
+                .get(j)
+                .cloned()
+                .unwrap_or_else(|| format!("J{}", j + 1));
+            expected.insert(name.clone(), self.expected[j]);
+            observed.insert(name.clone(), self.observed[j]);
+            joints.push(name);
+        }
+        let summary = self.to_string();
+        let named = if joints.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = joints
+                .iter()
+                .map(|name| format!("{name}={}", observed[name]))
+                .collect();
+            format!(" ({})", items.join(", "))
+        };
+        let message = format!("{summary}{named}. {MOTOR_TIMEOUT_UNSET_REPAIR_HINT}");
+        MotorTimeoutUnsetDetails {
+            joints,
+            expected,
+            observed,
+            repair: MOTOR_TIMEOUT_UNSET_REPAIR_HINT.to_string(),
+            message,
         }
     }
 }
@@ -530,6 +721,317 @@ pub enum DisableKind {
     DisableProtective {
         reason: DisableProtectiveReason,
     },
+}
+
+/// Zero-allocation violation returned by [`RestPoseEnvelope`] checks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RestEnvelopeViolation {
+    NoRestingPoseConfigured,
+    InvalidOrMissingFeedback,
+    MissingVelocityFeedback,
+    MissingTorqueFeedback,
+    MissingLoadFeedback,
+    JointOutsideTolerance {
+        joint: usize,
+        position: f32,
+        rest: f32,
+        tolerance: f32,
+    },
+    TotalDeviationExceeded {
+        total: f32,
+        max_total: f32,
+    },
+    JointMoving {
+        joint: usize,
+        velocity: f32,
+        max_velocity: f32,
+    },
+    SupportTorqueExceeded {
+        joint: usize,
+        torque: f32,
+        max_torque: f32,
+    },
+    SupportLoadExceeded {
+        joint: usize,
+        load: f32,
+        max_load: f32,
+    },
+}
+
+/// Canonical zero-allocation rest-pose envelope derived from `ArmConfig::resting_pose`
+/// (per-joint `position_tolerances`, aggregate `max_total_deviation`, per-joint `max_velocity`,
+/// `support_torque_limits`, `support_load_limits`, and capability fail-closed checks).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RestPoseEnvelope {
+    pub has_resting_pose: bool,
+    pub policy_valid: bool,
+    pub arm_joints: [usize; crate::rt_core::mailbox::MAX_DOF],
+    pub arm_joints_len: usize,
+    pub rest_positions: [f32; crate::rt_core::mailbox::MAX_DOF],
+    pub position_tolerances: [f32; crate::rt_core::mailbox::MAX_DOF],
+    pub max_total_deviation: f32,
+    pub max_velocities: [f32; crate::rt_core::mailbox::MAX_DOF],
+    /// Per-joint support torque ceiling (N·m); `f32::INFINITY` means no limit on that joint.
+    pub support_torque_limits: [f32; crate::rt_core::mailbox::MAX_DOF],
+    pub has_support_torque_limits: bool,
+    /// Per-joint support load ceiling (normalized fraction); `f32::INFINITY` means no limit.
+    pub support_load_limits: [f32; crate::rt_core::mailbox::MAX_DOF],
+    pub has_support_load_limits: bool,
+    pub feedback_max_age: Duration,
+}
+
+impl RestPoseEnvelope {
+    pub fn from_config(config: &crate::model::ArmConfig) -> Self {
+        let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
+        let mut arm_joints_len = 0usize;
+        let gripper = config.gripper_index();
+        for j in 0..config.dof {
+            if gripper == Some(j) {
+                continue;
+            }
+            if arm_joints_len < arm_joints.len() {
+                arm_joints[arm_joints_len] = j;
+                arm_joints_len += 1;
+            }
+        }
+        let mut rest_positions = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        let rest = config.resting_positions();
+        for (i, &v) in rest.iter().enumerate().take(rest_positions.len()) {
+            rest_positions[i] = v;
+        }
+        let Some(rp) = config.resting_pose.as_ref() else {
+            return Self {
+                has_resting_pose: false,
+                policy_valid: false,
+                arm_joints,
+                arm_joints_len,
+                rest_positions,
+                position_tolerances: [0.0; crate::rt_core::mailbox::MAX_DOF],
+                max_total_deviation: 0.0,
+                max_velocities: [0.0; crate::rt_core::mailbox::MAX_DOF],
+                support_torque_limits: [f32::INFINITY; crate::rt_core::mailbox::MAX_DOF],
+                has_support_torque_limits: false,
+                support_load_limits: [f32::INFINITY; crate::rt_core::mailbox::MAX_DOF],
+                has_support_load_limits: false,
+                feedback_max_age: STOPPED_DISABLE_FEEDBACK_MAX_AGE,
+            };
+        };
+        let mut policy_valid = arm_joints_len > 0
+            && rest.len() >= config.dof
+            && rp.max_total_deviation.is_finite()
+            && rp.max_total_deviation > 0.0;
+        let mut position_tolerances = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        let mut max_velocities = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        for &j in &arm_joints[..arm_joints_len] {
+            if j >= crate::rt_core::mailbox::MAX_DOF || !rest_positions[j].is_finite() {
+                policy_valid = false;
+                continue;
+            }
+            let tol = rp.position_tolerances.get(j).copied().unwrap_or(f32::NAN);
+            if !tol.is_finite() || tol <= 0.0 {
+                policy_valid = false;
+            } else {
+                position_tolerances[j] = tol;
+            }
+            let vmax = rp.max_velocity_of(j);
+            if !vmax.is_finite() || vmax <= 0.0 {
+                policy_valid = false;
+            } else {
+                max_velocities[j] = vmax;
+            }
+        }
+        let mut support_torque_limits = [f32::INFINITY; crate::rt_core::mailbox::MAX_DOF];
+        let mut has_support_torque_limits = false;
+        for &(j, lim) in &rp.support_torque_limits {
+            has_support_torque_limits = true;
+            if j >= crate::rt_core::mailbox::MAX_DOF || !lim.is_finite() || lim < 0.0 {
+                policy_valid = false;
+            } else {
+                support_torque_limits[j] = support_torque_limits[j].min(lim);
+            }
+        }
+        let mut support_load_limits = [f32::INFINITY; crate::rt_core::mailbox::MAX_DOF];
+        let mut has_support_load_limits = false;
+        for &(j, lim) in &rp.support_load_limits {
+            has_support_load_limits = true;
+            if j >= crate::rt_core::mailbox::MAX_DOF || !lim.is_finite() || lim < 0.0 {
+                policy_valid = false;
+            } else {
+                support_load_limits[j] = support_load_limits[j].min(lim);
+            }
+        }
+        let feedback_max_age = if rp.feedback_max_age_ms == 0 {
+            STOPPED_DISABLE_FEEDBACK_MAX_AGE
+        } else {
+            Duration::from_millis(rp.feedback_max_age_ms).min(STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+        };
+        Self {
+            has_resting_pose: true,
+            policy_valid,
+            arm_joints,
+            arm_joints_len,
+            rest_positions,
+            position_tolerances,
+            max_total_deviation: rp.max_total_deviation,
+            max_velocities,
+            support_torque_limits,
+            has_support_torque_limits,
+            support_load_limits,
+            has_support_load_limits,
+            feedback_max_age,
+        }
+    }
+
+    #[inline]
+    pub fn arm_joint_indices(&self) -> &[usize] {
+        &self.arm_joints[..self.arm_joints_len]
+    }
+
+    #[inline]
+    pub fn arm_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for &j in self.arm_joint_indices() {
+            if j < 32 {
+                mask |= 1u32 << j;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    pub fn is_arm_joint(&self, joint: usize) -> bool {
+        self.arm_joints[..self.arm_joints_len].contains(&joint)
+    }
+
+    /// Returns a copy with `rest_positions[i]` shifted into motor coordinates (`rest + offset`).
+    pub fn with_motor_offsets(&self, offsets: &[f32]) -> Self {
+        let mut out = *self;
+        for (i, slot) in out.rest_positions.iter_mut().enumerate() {
+            let o = offsets.get(i).copied().unwrap_or(0.0);
+            if o != 0.0 {
+                *slot += o;
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn check_capabilities(&self, caps: DriverCapabilities) -> Result<(), RestEnvelopeViolation> {
+        if !self.has_resting_pose {
+            return Err(RestEnvelopeViolation::NoRestingPoseConfigured);
+        }
+        if !self.policy_valid || self.arm_joints_len == 0 {
+            return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+        }
+        if !caps.velocity_feedback {
+            return Err(RestEnvelopeViolation::MissingVelocityFeedback);
+        }
+        if self.has_support_torque_limits && !caps.torque_feedback {
+            return Err(RestEnvelopeViolation::MissingTorqueFeedback);
+        }
+        if self.has_support_load_limits && !caps.load_feedback {
+            return Err(RestEnvelopeViolation::MissingLoadFeedback);
+        }
+        Ok(())
+    }
+
+    /// Evaluates one arm joint against per-joint tolerance, velocity limit, support torque limit,
+    /// and support load limit, returning its absolute position deviation on success.
+    #[inline]
+    pub fn check_joint(
+        &self,
+        joint: usize,
+        state: &JointState,
+        caps: DriverCapabilities,
+        load: Option<f32>,
+    ) -> Result<f32, RestEnvelopeViolation> {
+        self.check_capabilities(caps)?;
+        if joint >= crate::rt_core::mailbox::MAX_DOF {
+            return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+        }
+        let rest = self.rest_positions[joint];
+        let tol = self.position_tolerances[joint];
+        if !state.position.is_finite() || !rest.is_finite() || !tol.is_finite() || tol <= 0.0 {
+            return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+        }
+        let dev = (state.position - rest).abs();
+        if !dev.is_finite() || dev > tol {
+            return Err(RestEnvelopeViolation::JointOutsideTolerance {
+                joint,
+                position: state.position,
+                rest,
+                tolerance: tol,
+            });
+        }
+        let vmax = self.max_velocities[joint];
+        if !state.velocity.is_finite() || !vmax.is_finite() || vmax <= 0.0 {
+            return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+        }
+        if state.velocity.abs() > vmax {
+            return Err(RestEnvelopeViolation::JointMoving {
+                joint,
+                velocity: state.velocity,
+                max_velocity: vmax,
+            });
+        }
+        let tlim = self.support_torque_limits[joint];
+        if tlim.is_finite() {
+            if !state.torque.is_finite() {
+                return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+            }
+            if state.torque.abs() > tlim {
+                return Err(RestEnvelopeViolation::SupportTorqueExceeded {
+                    joint,
+                    torque: state.torque,
+                    max_torque: tlim,
+                });
+            }
+        }
+        let llim = self.support_load_limits[joint];
+        if llim.is_finite() {
+            let Some(ld) = load else {
+                return Err(RestEnvelopeViolation::MissingLoadFeedback);
+            };
+            if !ld.is_finite() {
+                return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+            }
+            if ld.abs() > llim {
+                return Err(RestEnvelopeViolation::SupportLoadExceeded {
+                    joint,
+                    load: ld,
+                    max_load: llim,
+                });
+            }
+        }
+        Ok(dev)
+    }
+
+    /// Evaluates a whole-arm sample (`arm_states[k]` matches `arm_joint_indices()[k]`), checking
+    /// capabilities, per-joint position/velocity/torque/load, and aggregate `max_total_deviation`.
+    pub fn check_arm_sample(
+        &self,
+        arm_states: &[JointState],
+        caps: DriverCapabilities,
+        arm_loads: Option<&[f32]>,
+    ) -> Result<(), RestEnvelopeViolation> {
+        self.check_capabilities(caps)?;
+        if arm_states.len() < self.arm_joints_len {
+            return Err(RestEnvelopeViolation::InvalidOrMissingFeedback);
+        }
+        let mut total_dev = 0.0f32;
+        for (pos_idx, &joint) in self.arm_joint_indices().iter().enumerate() {
+            let load = arm_loads.and_then(|l| l.get(pos_idx).copied());
+            let dev = self.check_joint(joint, &arm_states[pos_idx], caps, load)?;
+            total_dev += dev;
+        }
+        if !total_dev.is_finite() || total_dev > self.max_total_deviation {
+            return Err(RestEnvelopeViolation::TotalDeviationExceeded {
+                total: total_dev,
+                max_total: self.max_total_deviation,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Driver-side stopped-disable policy injected by the supervisor so every driver transmit
@@ -858,7 +1360,7 @@ pub enum RestPoseGateStatus {
 
 /// Result of feeding one agreeing rest-pose sample into [`CausalWindow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowRecord {
+pub(in crate::driver) enum WindowRecord {
     Accepted,
     IgnoredOlder,
     OffsetDrifted,
@@ -1021,6 +1523,279 @@ impl CausalWindow {
         };
         fresh_count >= usize::from(EVIDENCE_WINDOW_SAMPLES)
             && last.saturating_duration_since(first_fresh) >= EVIDENCE_WINDOW_MIN_SPAN
+    }
+}
+
+/// Whole-arm K=3 causal confirmation window shared by CAN drivers (`DamiaoArmDriver`,
+/// `RobStrideArmDriver`). Supports both simultaneous and staggered multi-release updates while
+/// requiring every arm joint to agree on the full [`RestPoseEnvelope`] (including aggregate
+/// `max_total_deviation`, per-joint velocity, and support torque) within `env.feedback_max_age`
+/// inter-axis skew before crediting a round toward K=3. Zero heap allocations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WholeArmRestWindow {
+    window: CausalWindow,
+    round_seen_mask: u32,
+    round_oldest_rx: Option<Instant>,
+    round_newest_rx: Option<Instant>,
+    round_offset_ns: Option<i128>,
+    last_agree_rx: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl Default for WholeArmRestWindow {
+    fn default() -> Self {
+        Self {
+            window: CausalWindow::default(),
+            round_seen_mask: 0,
+            round_oldest_rx: None,
+            round_newest_rx: None,
+            round_offset_ns: None,
+            last_agree_rx: [None; crate::rt_core::mailbox::MAX_DOF],
+        }
+    }
+}
+
+impl WholeArmRestWindow {
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.window.reset();
+        self.clear_round();
+        self.last_agree_rx = [None; crate::rt_core::mailbox::MAX_DOF];
+    }
+
+    #[inline]
+    fn clear_round(&mut self) {
+        self.round_seen_mask = 0;
+        self.round_oldest_rx = None;
+        self.round_newest_rx = None;
+        self.round_offset_ns = None;
+    }
+
+    /// Retains only arm joints in `round_seen_mask` whose `last_agree_rx` is at least `min_rx`
+    /// and matches `pose_feedback_instant`, recomputing `round_oldest_rx` / `round_newest_rx`.
+    /// Prevents older queued hold replies (`IgnoredOlder` / stale skew) from discarding already-
+    /// decoded newer joints in the same release before the remaining joints of that batch arrive.
+    fn prune_round_older_than(
+        &mut self,
+        env: &RestPoseEnvelope,
+        pose_feedback_instant: &[Option<Instant>],
+        min_rx: Instant,
+    ) {
+        let mut mask = 0u32;
+        let mut oldest: Option<Instant> = None;
+        let mut newest: Option<Instant> = None;
+        for &j in env.arm_joint_indices() {
+            if j < 32 && (self.round_seen_mask & (1u32 << j)) != 0 {
+                if let (Some(at), Some(cur)) = (
+                    self.last_agree_rx.get(j).copied().flatten(),
+                    pose_feedback_instant.get(j).copied().flatten(),
+                ) {
+                    if at == cur && at >= min_rx {
+                        mask |= 1u32 << j;
+                        oldest = Some(oldest.map_or(at, |o| o.min(at)));
+                        newest = Some(newest.map_or(at, |n| n.max(at)));
+                    }
+                }
+            }
+        }
+        self.round_seen_mask = mask;
+        self.round_oldest_rx = oldest;
+        self.round_newest_rx = newest;
+        if mask == 0 {
+            self.round_offset_ns = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn round_seen_mask(&self) -> u32 {
+        self.round_seen_mask
+    }
+
+    #[inline]
+    pub(crate) fn is_confirmed(&self, now: Instant, max_age: Duration) -> bool {
+        self.window.is_confirmed(now, max_age)
+    }
+
+    #[inline]
+    fn offset_drifted(anchor: Option<i128>, cur: Option<i128>) -> bool {
+        match (anchor, cur) {
+            (Some(a), Some(c)) => (c - a).abs() > MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        }
+    }
+
+    fn eval_whole_arm_snapshot(
+        &self,
+        env: &RestPoseEnvelope,
+        cached_states: &[JointState],
+        pose_feedback_instant: &[Option<Instant>],
+        feedback_queue_bound: &[Option<Instant>],
+        caps: DriverCapabilities,
+    ) -> Result<Option<Instant>, ()> {
+        let arm_joints = env.arm_joint_indices();
+        let mut states = [JointState::default(); crate::rt_core::mailbox::MAX_DOF];
+        let mut min_rx: Option<Instant> = None;
+        let mut max_rx: Option<Instant> = None;
+        for (k, &j) in arm_joints.iter().enumerate() {
+            let (Some(s), Some(t), Some(agree_t), Some(_qb)) = (
+                cached_states.get(j),
+                pose_feedback_instant.get(j).copied().flatten(),
+                self.last_agree_rx.get(j).copied().flatten(),
+                feedback_queue_bound.get(j).copied().flatten(),
+            ) else {
+                return Ok(None);
+            };
+            if agree_t != t {
+                return Ok(None);
+            }
+            if !joint_state_valid(s, caps) {
+                return Err(());
+            }
+            states[k] = *s;
+            min_rx = Some(min_rx.map_or(t, |m| m.min(t)));
+            max_rx = Some(max_rx.map_or(t, |m| m.max(t)));
+        }
+        let (Some(oldest_rx), Some(newest_rx)) = (min_rx, max_rx) else {
+            return Ok(None);
+        };
+        if newest_rx.saturating_duration_since(oldest_rx) > env.feedback_max_age {
+            return Ok(None);
+        }
+        for &j in arm_joints {
+            if !feedback_queue_bound
+                .get(j)
+                .copied()
+                .flatten()
+                .is_some_and(|qb| newest_rx.saturating_duration_since(qb) <= env.feedback_max_age)
+            {
+                return Ok(None);
+            }
+        }
+        if env
+            .check_arm_sample(&states[..arm_joints.len()], caps, None)
+            .is_err()
+        {
+            return Err(());
+        }
+        Ok(Some(oldest_rx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::driver) fn observe_arm_sample(
+        &mut self,
+        joint: usize,
+        rx_at: Instant,
+        release_id: u64,
+        decode_offset_ns: Option<i128>,
+        env: &RestPoseEnvelope,
+        cached_states: &[JointState],
+        pose_feedback_instant: &[Option<Instant>],
+        feedback_queue_bound: &[Option<Instant>],
+        caps: DriverCapabilities,
+    ) -> WindowRecord {
+        let Some(st) = cached_states.get(joint) else {
+            self.reset();
+            return WindowRecord::Accepted;
+        };
+        if env.check_joint(joint, st, caps, None).is_err() {
+            self.reset();
+            return WindowRecord::Accepted;
+        }
+        if (self.round_seen_mask != 0 && Self::offset_drifted(self.round_offset_ns, decode_offset_ns))
+            || (self.window.len > 0 && Self::offset_drifted(self.window.anchor_offset_ns, decode_offset_ns))
+        {
+            self.reset();
+            return WindowRecord::OffsetDrifted;
+        }
+        if joint < self.last_agree_rx.len() {
+            self.last_agree_rx[joint] = Some(rx_at);
+        }
+        // If this control release already credited a round, do NOT bleed the remaining frames of
+        // the same release into `round_seen_mask` for the next round; instead keep checking the
+        // whole-arm envelope and advance this release's credited timestamp if `oldest_rx` moved.
+        if self.window.len > 0 && release_id == self.window.last_release {
+            match self.eval_whole_arm_snapshot(
+                env,
+                cached_states,
+                pose_feedback_instant,
+                feedback_queue_bound,
+                caps,
+            ) {
+                Ok(Some(oldest_rx)) => {
+                    let rec = self.window.record_agree(
+                        oldest_rx,
+                        release_id,
+                        env.feedback_max_age,
+                        decode_offset_ns,
+                    );
+                    if rec == WindowRecord::OffsetDrifted {
+                        self.reset();
+                    }
+                    return rec;
+                }
+                Ok(None) => return WindowRecord::Accepted,
+                Err(()) => {
+                    self.reset();
+                    return WindowRecord::Accepted;
+                }
+            }
+        }
+        if self.round_seen_mask == 0 {
+            self.round_oldest_rx = Some(rx_at);
+            self.round_newest_rx = Some(rx_at);
+            self.round_offset_ns = decode_offset_ns;
+        } else {
+            let oldest = self.round_oldest_rx.map_or(rx_at, |o| o.min(rx_at));
+            let newest = self.round_newest_rx.map_or(rx_at, |n| n.max(rx_at));
+            if newest.saturating_duration_since(oldest) > env.feedback_max_age {
+                self.round_seen_mask = 0;
+                self.round_oldest_rx = Some(rx_at);
+                self.round_newest_rx = Some(rx_at);
+                self.round_offset_ns = decode_offset_ns;
+            } else {
+                self.round_oldest_rx = Some(oldest);
+                self.round_newest_rx = Some(newest);
+            }
+        }
+        if joint < 32 {
+            self.round_seen_mask |= 1u32 << joint;
+        }
+        let arm_mask = env.arm_mask();
+        if arm_mask == 0 || (self.round_seen_mask & arm_mask) != arm_mask {
+            return WindowRecord::Accepted;
+        }
+        let oldest_rx = match self.eval_whole_arm_snapshot(
+            env,
+            cached_states,
+            pose_feedback_instant,
+            feedback_queue_bound,
+            caps,
+        ) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                let min_keep = rx_at
+                    .checked_sub(env.feedback_max_age)
+                    .unwrap_or(rx_at);
+                self.prune_round_older_than(env, pose_feedback_instant, min_keep);
+                return WindowRecord::Accepted;
+            }
+            Err(()) => {
+                self.reset();
+                return WindowRecord::Accepted;
+            }
+        };
+        let rec = self
+            .window
+            .record_agree(oldest_rx, release_id, env.feedback_max_age, decode_offset_ns);
+        match rec {
+            WindowRecord::OffsetDrifted => self.reset(),
+            WindowRecord::IgnoredOlder => {
+                let min_keep = self.window.last_rx().unwrap_or(rx_at);
+                self.prune_round_older_than(env, pose_feedback_instant, min_keep);
+            }
+            WindowRecord::Accepted => self.clear_round(),
+        }
+        rec
     }
 }
 
@@ -1323,6 +2098,14 @@ pub trait ArmDriver: Send {
         RestPoseGateStatus::Confirmed
     }
 
+    /// Scalar `rest_pose_tolerance_rad` (default 0.05 rad) K=3 rest-pose gate status for
+    /// motor-zero commissioning paths (`M3`: motor-zero uses scalar tolerance only, never
+    /// the canonical `resting_pose` envelope). Non-CAN drivers already evaluate the scalar in
+    /// [`Self::rest_pose_gate_status`].
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.rest_pose_gate_status()
+    }
+
     /// True when `begin_disable_torque_budgeted` + `poll_torque_budgeted` can hold a stopped
     /// disable request pending while an exhausted RX drain or incomplete K=3 rest-pose window
     /// completes within the 1 s request lifetime (L1).
@@ -1413,6 +2196,47 @@ pub trait ArmDriver: Send {
         _out: &mut [f32],
     ) -> bool {
         false
+    }
+    /// Read fresh [`JointState`]s (position, velocity, torque, temperature) for `joints` from the
+    /// same driver feedback snapshot checked against `max_age`. Zero heap allocations when
+    /// overridden (or when `read_cached_joint_states_into` returns `None`).
+    fn fresh_joint_states_into(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        out: &mut [JointState],
+    ) -> bool {
+        let mut scratch = Vec::new();
+        self.fresh_joint_states_with_scratch(joints, max_age, &mut scratch, out)
+    }
+    /// Zero-allocation variant of [`Self::fresh_joint_states_into`] reusing a caller-owned
+    /// preallocated `scratch` buffer when a driver falls back to `read_cached_joint_states_into`.
+    fn fresh_joint_states_with_scratch(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        scratch: &mut Vec<JointState>,
+        out: &mut [JointState],
+    ) -> bool {
+        let n = joints.len();
+        if n == 0 || n > crate::rt_core::mailbox::MAX_DOF || out.len() < n {
+            return false;
+        }
+        let mut pos = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        if !self.fresh_joint_positions_into(joints, max_age, &mut pos[..n]) {
+            return false;
+        }
+        let has_cached = self.read_cached_joint_states_into(scratch).is_some();
+        for (k, &j) in joints.iter().enumerate() {
+            let mut st = if has_cached {
+                scratch.get(j).copied().unwrap_or_default()
+            } else {
+                JointState::default()
+            };
+            st.position = pos[k];
+            out[k] = st;
+        }
+        true
     }
     /// [`Self::feedback_ages`] as whole milliseconds (the observation's `feedback_age_ms`).
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
@@ -1619,6 +2443,14 @@ pub trait ArmDriver: Send {
         self.set_torque(false)
     }
 
+    /// Disable torque specifically for hardware motor-zero commissioning (`R2-M3`): enforces
+    /// the 1 s request lifetime + scalar `rest_pose_tolerance_rad` K=3 gate only (never the
+    /// canonical `RestPoseEnvelope`), matching RT `MotorZeroDisable`. Non-CAN drivers already
+    /// enforce the scalar in [`Self::disable_torque`].
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        self.disable_torque(DisableKind::DisableRequested { started_at })
+    }
+
     /// Start a torque transition without waiting for its confirmation. `Pending { wake }`: serve
     /// it with [`ArmDriver::poll_torque`] no later than `wake` (absolute, driver clock) until it
     /// returns `Done`; nothing else may be sent to the arm meanwhile except a disable, which
@@ -1760,6 +2592,23 @@ pub trait ArmDriver: Send {
         self.has_any_joint_enabled() || self.has_known_partial_enable()
     }
 
+    /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded by the most recent enable
+    /// preflight (`None` when the attempt did not fail on TIMEOUT mismatch).
+    fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> {
+        None
+    }
+
+    /// Compare one advisory TIMEOUT read to the profile and gate any needed RAM write on
+    /// fresh whole-arm rest and disarm evidence. After submission, ACK and readback are advisory.
+    fn reconcile_startup_timeout(
+        &mut self,
+        _joint: usize,
+        _counts: u32,
+        _estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        Err(ArmDriverError::ProtocolStatic("startup TIMEOUT restore not supported by this driver"))
+    }
+
     /// Aborts a pending non-protective disable handshake ONLY if no disable frame has been
     /// transmitted yet (`!disable_frames_dispatched()`). Returns `true` when aborted or idle,
     /// and `false` when disable frames have already been dispatched or the disable is protective
@@ -1859,6 +2708,11 @@ pub trait ArmDriver: Send {
     /// Inject the supervisor's stopped-disable policy so the driver's transmit choke point
     /// enforces Rule A′ at send time for `DisableRequested` frames while stopped.
     fn set_stopped_disable_gate(&mut self, _gate: StoppedDisableGate) {}
+
+    /// Inject the canonical [`RestPoseEnvelope`] derived from `ArmConfig::resting_pose` (C1:
+    /// enforced directly in `DamiaoArmDriver` and `RobStrideArmDriver`; non-CAN drivers keep
+    /// conservative scalar checks beneath the supervisor's full envelope check).
+    fn set_rest_envelope(&mut self, _envelope: RestPoseEnvelope) {}
 
     /// Set the gripper joint index if the arm model defines a gripper
     fn set_gripper_index(&mut self, _index: Option<usize>) {}

@@ -272,7 +272,7 @@ async fn setup_sup(
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let _ = dm.read_joint_states();

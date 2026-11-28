@@ -292,7 +292,7 @@ fn make_energized_dm_supervisor(
         s.follow_targets = follow_targets;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap()
         .with_gripper_pos_force(armd::driver::GripperPosForce {
@@ -514,7 +514,7 @@ async fn legacy_control_panic_enters_safe_hold_holds_measured_pose_and_exits_on_
     let raised = [0.35, -0.25, 0.45, 0.15, -0.15, 0.05, -0.90];
     let bus = FakeBus::new(&dm_limits(), raised, None);
     bus.with(|s| s.push_all_feedback());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     dm.read_joint_states().unwrap();
@@ -535,7 +535,7 @@ async fn legacy_control_panic_enters_safe_hold_holds_measured_pose_and_exits_on_
     // Re-create cleanly with panic armed AFTER enable_torque:
     let bus2 = FakeBus::new(&dm_limits(), raised, None);
     bus2.with(|s| s.push_all_feedback());
-    let mut dm2 = DamiaoArmDriver::new(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm2 = DamiaoArmDriver::new_without_timeout_check(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     dm2.read_joint_states().unwrap();
@@ -1086,7 +1086,7 @@ async fn stalled_handback_retains_exclusive_driver_in_safe_hold_never_publishes_
     let raised = [0.25, -0.25, 0.35, 0.0, 0.0, 0.0, -0.30];
     let bus = FakeBus::new(&dm_limits(), raised, None);
     bus.with(|s| s.push_all_feedback());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     dm.read_joint_states().unwrap();
@@ -1300,7 +1300,7 @@ async fn safe_hold_and_handback_emit_and_flush_torque_shadow() {
         );
         // B1: While detached SAFE-HOLD holds the arm, try_set_driver must be refused before I/O.
         let dummy_bus = FakeBus::new(&dm_limits(), raised, None);
-        let dummy_drv = DamiaoArmDriver::new(dummy_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let dummy_drv = DamiaoArmDriver::new_without_timeout_check(dummy_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         assert!(
@@ -1380,7 +1380,7 @@ async fn review_blockers_b3_b7_b8_b10_enforced() {
         bus.with(|s| s.tx_log.clear());
 
         let incoming_bus = FakeBus::new(&dm_limits(), raised, None);
-        let incoming_drv = DamiaoArmDriver::new(incoming_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let incoming_drv = DamiaoArmDriver::new_without_timeout_check(incoming_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let err = sup
@@ -1519,7 +1519,7 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
         let clock = MockClock::new();
         let limits = dm_limits();
         let bus = FakeBus::new(&limits, [0.0; 7], Some(clock.clone()));
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         bus.with(|s| s.push_all_feedback());
@@ -1575,7 +1575,7 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
         let bus_hook = bus_pre.clone();
         let injected_pre_tx = Arc::new(AtomicBool::new(false));
         let injected_c = Arc::clone(&injected_pre_tx);
-        let mut drv_pre = DamiaoArmDriver::new(bus_pre.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv_pre = DamiaoArmDriver::new_without_timeout_check(bus_pre.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap()
             .with_before_final_tx_gate_hook(Arc::new(move |frame: &CanFrame| {
@@ -1738,7 +1738,7 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
         let limits = dm_limits();
         let bus = FakeBus::new(&limits, [0.4, -0.3, 0.2, 0.1, -0.2, 0.3, 0.0], None);
         let dropped = Arc::new(AtomicBool::new(false));
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         bus.with(|s| s.push_all_feedback());
@@ -1805,7 +1805,7 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
         let clock_th = MockClock::new();
         let bus_th = FakeBus::new(&dm_limits(), [0.0; 7], Some(clock_th.clone()));
         bus_th.with(|s| s.push_all_feedback());
-        let mut drv_th = DamiaoArmDriver::new(bus_th.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv_th = DamiaoArmDriver::new_without_timeout_check(bus_th.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = drv_th.read_joint_states().unwrap();
@@ -2104,7 +2104,7 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
         let raised = [0.35, -0.25, 0.45, 0.15, -0.15, 0.05, -0.90];
         let bus = FakeBus::new(&dm_limits(), raised, None);
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -2303,7 +2303,7 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
         let raised = [0.35, -0.25, 0.45, 0.15, -0.15, 0.05, -0.90];
         let bus = FakeBus::new(&dm_limits(), raised, None);
         bus.with(|s| s.push_all_feedback());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -2495,7 +2495,7 @@ fn make_watched_energized_sup(q_init: [f32; 7]) -> (Arc<ArmSupervisor>, FakeBus,
     let limits = dm_limits();
     let bus = FakeBus::new(&limits, q_init, None);
     let dropped = Arc::new(AtomicBool::new(false));
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     bus.with(|s| s.push_all_feedback());

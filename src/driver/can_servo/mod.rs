@@ -7,6 +7,7 @@ mod mit;
 mod modes;
 mod registers;
 mod robstride;
+mod startup_timeout;
 mod torque;
 
 pub use engine::DamiaoArmDriver;
@@ -15,6 +16,7 @@ pub use gripper_j7::{
     MotorCurrentCap,
 };
 pub use modes::DamiaoControlMode;
+pub use registers::validate_damiao_timeout_counts;
 pub use robstride::RobStrideArmDriver;
 
 pub(crate) use engine::tx_types::OPTIONAL_WORK_RELEASE_MARGIN;

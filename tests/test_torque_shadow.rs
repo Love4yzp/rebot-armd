@@ -284,7 +284,7 @@ fn build_dm_driver(bus: FakeCan, cfg: &ArmConfig) -> DamiaoArmDriver<FakeCan> {
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap();
     drv.check_mapping_ranges();
@@ -2126,7 +2126,7 @@ async fn r1_review_regressions_comparator_remount_unknown_queue_and_disabled_all
             .iter()
             .map(|r| r.limits())
             .collect();
-        let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
             .with_joint_limits(limits)
             .unwrap();
         drv.set_shadow_enabled(true);

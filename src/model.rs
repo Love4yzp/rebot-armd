@@ -1607,9 +1607,8 @@ pub struct ArmConfig {
     /// POS_VEL base mode without being reported (profiles from before this field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damiao_gripper: Option<DamiaoGripperDrive>,
-    /// Opt-in expected Damiao `RID_TIMEOUT` register value per axis (raw counts, e.g. 2000 for
-    /// J1–J6 and 0 for position-force J7). Absent by default: pre-enable still requires fresh
-    /// causal `TIMEOUT` replies on startup and after BusLoss without enforcing specific values.
+    /// Expected Damiao `RID_TIMEOUT` register value per axis in raw counts. Required for
+    /// rebot-dm startup, including an explicit 0 for an axis that expects TIMEOUT disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_timeout_counts: Option<Vec<Option<u32>>>,
     /// Optional per-joint control-mode declarations with typed limits (length `dof`, each entry
@@ -2463,8 +2462,7 @@ impl ArmConfig {
         if let Some(d) = &self.vision_detectors { d.validate()?; }
         if let Some(policy) = &self.resting_pose {
             if policy.position_tolerances.len() < self.resting_arm_joints() {
-                return Err(format!("resting_pose.position_tolerances needs a value for each of the {} arm joints",
-                                   self.resting_arm_joints()));
+                return Err(format!("resting_pose.position_tolerances needs a value for each of the {} arm joints", self.resting_arm_joints()));
             }
             if policy.position_tolerances.is_empty() || policy.position_tolerances.len() > self.dof
                 || policy.position_tolerances.iter().any(|v| !v.is_finite() || *v <= 0.0)
@@ -2472,17 +2470,18 @@ impl ArmConfig {
                 || !policy.max_velocity.is_finite() || policy.max_velocity <= 0.0
                 || policy.joint_max_velocities.len() > self.dof
                 || policy.joint_max_velocities.iter().any(|v| !v.is_finite() || *v <= 0.0)
-                || policy.feedback_max_age_ms == 0
                 || policy.support_torque_limits.iter().any(|(i, t)| *i >= self.dof || !t.is_finite() || *t < 0.0)
                 || policy.support_load_limits.iter().any(|(i, l)| *i >= self.dof || !l.is_finite() || *l < 0.0) {
                 return Err("Invalid resting-pose policy".into());
             }
+            let period_ms = 1000u64.div_ceil(u64::from(self.control_frequency_hz.max(1)));
+            let margin_ms = (period_ms / 2).max(10);
+            let min_age_ms = (period_ms.saturating_mul(2).max(20) + margin_ms).max(40);
+            if policy.feedback_max_age_ms.min(100) < min_age_ms {
+                return Err(format!("resting_pose.feedback_max_age_ms effective runtime age ({} ms = min({} ms, 100 ms)) must be >= {min_age_ms} ms (40 ms floor and max(2 x {period_ms} ms, 20 ms K=3 span) + {margin_ms} ms jitter margin at {} Hz)", policy.feedback_max_age_ms.min(100), policy.feedback_max_age_ms, self.control_frequency_hz));
+            }
             if let Some(pos) = &policy.positions {
-                if pos.len() != self.dof
-                    || !pos.iter().zip(&self.limits).all(|(p, l)| p.is_finite() && *p >= l.min_position && *p <= l.max_position)
-                {
-                    return Err("Invalid resting-pose positions: must match dof, be finite, and stay within joint limits".into());
-                }
+                if pos.len() != self.dof || !pos.iter().zip(&self.limits).all(|(p, l)| p.is_finite() && *p >= l.min_position && *p <= l.max_position) { return Err("Invalid resting-pose positions: must match dof, be finite, and stay within joint limits".into()); }
             }
         }
         #[cfg(not(target_arch = "wasm32"))]

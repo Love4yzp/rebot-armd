@@ -994,7 +994,7 @@ async fn legacy_mit_moving_park_off_lock_exclusion_and_executor_mit_gate() {
     // 6b. Legacy MIT moving-park: single-action exclusion across WaitingMitHandback AND ReadyForPlan.
     let limits: Vec<DamiaoLimits> = ArmConfig::rebot_dm().damiao_ranges.unwrap().iter().map(|r| r.limits()).collect();
     let bus = FakeBus::with_clock(&limits, armd::transport::MockClock::new());
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits.clone()).unwrap();
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits.clone()).unwrap();
     bus.with(|s| { s.motors[3].set_reg_u32(damiao::RID_TIMEOUT, 2000); s.push_all_feedback(); });
     drv.read_joint_states().unwrap();
     let mut inner = SupervisorInner::new(mit_config_j4()).with_driver(Box::new(drv));
@@ -1581,7 +1581,7 @@ async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_
     {
         let limits: Vec<DamiaoLimits> = ArmConfig::rebot_dm().damiao_ranges.unwrap().iter().map(|r| r.limits()).collect();
         let bus = FakeBus::with_clock(&limits, armd::transport::MockClock::new());
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits.clone()).unwrap();
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits.clone()).unwrap();
         bus.with(|s| { s.motors[3].set_reg_u32(damiao::RID_TIMEOUT, 2000); s.push_all_feedback(); });
         drv.read_joint_states().unwrap();
         let mut inner = SupervisorInner::new(mit_config_j4()).with_driver(Box::new(drv));
@@ -1804,7 +1804,7 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
             stops: stops.clone(),
             disable_tx_count: disable_tx.clone(),
         };
-        let mut drv = DamiaoArmDriver::new(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
         drv.set_estop_gate(EstopGate::new(req_estop, app_estop).with_stops(stops.clone()));
         let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
         arm_joints[0] = 0;
@@ -1912,7 +1912,7 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
             stops: stops.clone(),
             disable_tx_count: disable_tx.clone(),
         };
-        let drv = DamiaoArmDriver::new(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
+        let drv = DamiaoArmDriver::new_without_timeout_check(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
         let mut inner = SupervisorInner::new(parkable_2dof_config()).with_driver(Box::new(drv));
         inner.attach_stop_requests(stops.clone());
         bus.with(|s| s.push_all_feedback());
@@ -1968,7 +1968,7 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
             stops: stops.clone(),
             disable_tx_count: disable_tx.clone(),
         };
-        let drv = DamiaoArmDriver::new(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
+        let drv = DamiaoArmDriver::new_without_timeout_check(can, vec![1, 2]).with_joint_limits(limits.clone()).unwrap();
         let mut inner = SupervisorInner::new(parkable_2dof_config()).with_driver(Box::new(drv));
         inner.attach_stop_requests(stops.clone());
         bus.with(|s| s.push_all_feedback());

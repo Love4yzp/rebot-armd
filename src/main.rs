@@ -373,6 +373,31 @@ fn resolve_follower_config(follower: &str, config_path: Option<&str>) -> Result<
     resolve_follower_config_with_path(follower, config_path).map(|(cfg, _)| cfg)
 }
 
+#[test]
+fn rebot_dm_startup_requires_explicit_timeout_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.json");
+    let mut profile = serde_json::to_value(ArmConfig::rebot_dm()).unwrap();
+    let mut resolve = |expected, axis| {
+        if let Some(expected) = expected {
+            profile["expected_timeout_counts"] = expected;
+        } else {
+            profile.as_object_mut().unwrap().remove("expected_timeout_counts");
+        }
+        std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let err = resolve_follower_config("rebot-dm", path.to_str()).unwrap_err();
+        assert!(err.contains("expected_timeout_counts") && err.contains(axis), "{err}");
+    };
+    resolve(None, "axis 1");
+    // A short list is rejected by the generic profile validation first.
+    resolve(Some(serde_json::json!([2000, 2000, 2000, 2000, 2000, 2000])), "7 entries");
+    resolve(Some(serde_json::json!([2000, 2000, 2000, 2000, 2000, 2000, null])), "axis 7");
+    assert_eq!(
+        resolve_follower_config("rebot-dm", None).unwrap().expected_timeout_counts.unwrap()[6],
+        Some(0),
+    );
+}
+
 fn resolve_follower_config_with_path(
     follower: &str,
     config_path: Option<&str>,
@@ -422,6 +447,10 @@ fn resolve_follower_config_with_path(
             config.dof,
             expected_dof.unwrap()
         ));
+    }
+    // After the DOF check: the count list is validated against the profile DOF.
+    if follower == "rebot-dm" {
+        armd::driver::validate_damiao_timeout_counts(config.expected_timeout_counts.as_deref(), config.dof)?;
     }
     config.validate_step1_driver_parity(follower)?;
     Ok((config, loaded_profile_path))
@@ -1231,16 +1260,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let port = resolved_hw_device.as_deref().unwrap_or("can0");
                 let can = armd::transport::SocketCanTransport::open(port)?;
                 if follower == "rebot-dm" {
-                    let mut driver = armd::driver::DamiaoArmDriver::new(can, (1..=7).collect())
-                        .with_tx_budget(damiao_tx_budget);
+                    // Strict constructor: enable verifies TIMEOUT on every motor (profile validated above).
+                    let mut driver = armd::driver::DamiaoArmDriver::new(
+                        can,
+                        (1..=7).collect(),
+                        expected_timeout_counts.clone().unwrap_or_default(),
+                    )?
+                    .with_tx_budget(damiao_tx_budget);
                     if let Some(limits) = damiao_limits {
                         driver = driver.with_joint_limits(limits)?;
                     }
                     driver = driver.with_gripper_drive(gripper_drive)?;
-                    driver = driver.with_timeout_verification(expected_timeout_counts)?;
                     // Read-only register check before anything can enable the motors.
                     driver.check_mapping_ranges();
-                    supervisor.set_driver(Box::new(driver)).await;
+                    supervisor
+                        .try_set_driver(Box::new(driver))
+                        .await
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                 } else {
                     supervisor
                         .set_driver(Box::new(armd::driver::RobStrideArmDriver::new(
@@ -1301,6 +1337,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gripper_calib_path = armd::gripper_calib::path_from_env();
     if !pending_calib_commit {
         armd::gripper_calib::load_into(&supervisor, &gripper_calib_path).await;
+        if follower == "rebot-dm" {
+            let _ = supervisor.startup_restore_motor_timeout().await;
+        }
     } else {
         armd::gripper_calib::cleanup_staged_artifacts(&gripper_calib_path);
     }

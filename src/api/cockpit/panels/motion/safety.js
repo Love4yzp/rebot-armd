@@ -173,7 +173,11 @@ async function disableTorque({ fallback = true } = {}) {
         if (S.obs?.positions?.length > GRIP && S.grip == null) S.grip = gripFrac(S.obs.positions[GRIP]);
         api('/api/v1/torque', { enable: true }, { quiet: true, directLease: true })
           .then(() => toast(t('toast.enabled'), 'ok'))
-          .catch((err) => { if (!isCancelledErr(err)) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code); });
+          .catch((err) => {
+            if (isCancelledErr(err)) return;
+            const opts = err.code === 'MOTOR_TIMEOUT_UNSET' ? { ms: 10000 } : null;
+            toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code, opts);
+          });
       }
       setTimeout(() => { inflight = false; }, 300);
     }, 600);
