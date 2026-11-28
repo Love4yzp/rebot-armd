@@ -527,3 +527,592 @@ fn exit_drain_returns_persist_payloads_without_mutating_live_state() {
     assert_eq!(drained, 2, "expected returned Fail payload reply and disconnect buffer reply");
     assert!(probe_dropped_on.lock().unwrap().is_some());
 }
+
+#[test]
+fn drain_retired_states_conserves_hold_error_counts_and_retries_immediately_on_overflow() {
+    let mut core = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+    core.lease_enabled = false;
+    {
+        let stamp = core.current_admission_stamp();
+        let admitted = core.check_admission(stamp).unwrap();
+        SupervisorInner::enable_torque(admitted).unwrap();
+    }
+    core.rt_executor_owned = true;
+    core.safety.set_off_thread_reclaim(true);
+
+    let (_, maint_req_rx) = RingBuffer::<MaintRequest>::new(2);
+    let (maint_rep_tx, _) = RingBuffer::<MaintReply>::new(2);
+    let (estop_ack_tx, _) = RingBuffer::<EstopAck>::new(2);
+    let (reclaim_state_tx, _) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (reclaim_stop_tx, _) = RingBuffer::<RetiredStopPayloads>::new(2);
+    let (reclaim_traj_tx, _) = RingBuffer::<crate::motion::ActiveTrajectory>::new(2);
+    let (reclaim_macro_tx, mut reclaim_macro_rx) = RingBuffer::<crate::macro_action::MacroRun>::new(2);
+    #[cfg(feature = "policy-runtime")]
+    let (reclaim_policy_tx, _) = RingBuffer::<crate::policy_runtime::PolicyRun>::new(2);
+    let (_, reclaim_return_rx) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (mut safety_log_tx, mut safety_log_rx) = RingBuffer::<SafetyLogEvent>::new(2);
+    let (persist_job_tx, _) = RingBuffer::<PendingZeroCheckPersist>::new(2);
+    let (_, persist_cmd_rx) = RingBuffer::<PersistCmd>::new(2);
+    let (persist_rep_tx, _) = RingBuffer::<PersistReply>::new(2);
+    let (_, watchdog_plan_rx) = RingBuffer::<WatchdogParkPlan>::new(4);
+    let (offload_reclaim_tx, _) = RingBuffer::<OffloadReclaim>::new(OFFLOAD_RECLAIM_CAPACITY);
+
+    // Pre-fill downstream `safety_log_tx` (cap 2) with 2 unrelated events.
+    safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+    safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+
+    let (_, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
+    let mut state = ControlState {
+        shutdown_committed: false,
+        control_stop: Arc::new(AtomicBool::new(false)),
+        lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
+        stop_requests,
+        estop_ack_tx,
+        estop_overflow_gen: Arc::new(AtomicU64::new(0)),
+        reclaim_state_tx,
+        reclaim_stop_tx,
+        reclaim_traj_tx,
+        reclaim_macro_tx,
+        #[cfg(feature = "policy-runtime")]
+        reclaim_policy_tx,
+        reclaim_return_rx,
+        safety_log_tx,
+        shutdown_hold_error: Arc::new(Mutex::new(None)),
+        stats: Arc::new(ExecutorStats::default()),
+        maint_req_rx,
+        maint_rep_tx,
+        pending_maint_reply: None,
+        persist_job_tx,
+        persist_cmd_rx,
+        persist_rep_tx,
+        pending_persist_reply: None,
+        retained_persist_job: None,
+        watchdog_plan_rx,
+        last_woken_watchdog_park: None,
+        offload_reclaim_tx,
+        persist_wake: thread::current(),
+        persist_granted: None,
+        persist_awaiting_publish: None,
+        persist_official_untouched: Arc::new(AtomicBool::new(false)),
+        publish_timed_out_action: Arc::new(AtomicU64::new(0)),
+        next_persist_req: 1,
+        disconnect_code_buf: None,
+        disconnect_msg_buf: None,
+        sat_msg_buf: None,
+        hooks: PersistTestHooks::default(),
+    };
+
+    let t0 = Instant::now();
+    // 1. Hold error at t0 queues into inline ring, then `drain_retired_states` hits full
+    //    downstream `safety_log_tx`: count conserved (1), NOT dropped, throttle rolled back!
+    core.log_stopped_hold_output_failed_throttled(t0, false, "tx err #1");
+    assert_eq!(core.hold_tx_error_suppressed(), 0);
+    assert_eq!(core.last_hold_tx_error_log, Some(t0));
+    state.drain_retired_states(&mut core, t0);
+    assert_eq!(core.hold_tx_error_suppressed(), 1, "rejected event must fold back into suppressed counter");
+    assert_eq!(core.safety_log_ring_dropped, 0, "hold error must not be dropped on downstream full");
+    assert_eq!(core.last_hold_tx_error_log, None, "throttle timestamp must roll back when sink rejects");
+
+    // 2. Consumer drains `safety_log_rx` just 20 ms later -> next hold error at t0 + 20 ms
+    //    MUST deliver immediately (NOT wait 1 s!) with exact `suppressed == 1` (1 + 1 = 2)!
+    assert!(matches!(safety_log_rx.pop(), Ok(SafetyLogEvent::GravityCompRampComplete)));
+    assert!(matches!(safety_log_rx.pop(), Ok(SafetyLogEvent::GravityCompRampComplete)));
+    let t1 = t0 + Duration::from_millis(20);
+    core.log_stopped_hold_output_failed_throttled(t1, false, "tx err #2");
+    state.drain_retired_states(&mut core, t1);
+    match safety_log_rx.pop().expect("immediate delivery after consumer drain") {
+        SafetyLogEvent::StoppedHoldOutputFailed { partial, suppressed, message, logged_at } => {
+            assert!(!partial);
+            assert_eq!(suppressed, 1, "must carry exact 1 prior rejected occurrence");
+            assert_eq!(message.as_str(), "tx err #2");
+            assert_eq!(logged_at, t1);
+        }
+        other => panic!("unexpected log event: {other:?}"),
+    }
+    assert_eq!(core.hold_tx_error_suppressed(), 0);
+    assert_eq!(core.last_hold_tx_error_delivered, Some(t1));
+
+    // 3. Subsequent error 20 ms later (within 1 s of delivered t1) IS throttled cleanly.
+    let t2 = t1 + Duration::from_millis(20);
+    core.log_stopped_hold_output_failed_throttled(t2, false, "tx err #3");
+    state.drain_retired_states(&mut core, t2);
+    assert!(safety_log_rx.pop().is_err(), "error within 1 s of delivered event must stay throttled");
+    assert_eq!(core.hold_tx_error_suppressed(), 1);
+
+    // 4. Delayed recovery (R2 Major 1): past 1 s (t3 = t1 + 1050 ms), downstream ring is full
+    //    -> rejected (total 2). Consumer drains much later at t4 = t3 + 1200 ms with NO
+    //    intervening hold error -> retry delivers with diagnostic `logged_at == t3`, AND
+    //    starts the new 1 s throttle window at acceptance time `t4` so a new error 20 ms later
+    //    at `t4 + 20 ms` IS throttled (no back-to-back burst!).
+    state.safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+    state.safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+    let t3 = t1 + Duration::from_millis(1050);
+    core.log_stopped_hold_output_failed_throttled(t3, true, "tx err #4");
+    state.drain_retired_states(&mut core, t3);
+    assert_eq!(core.hold_tx_error_suppressed(), 2);
+    assert_eq!(core.last_hold_tx_error_log, Some(t1), "rolled back to last delivered t1");
+    assert!(safety_log_rx.pop().is_ok());
+    assert!(safety_log_rx.pop().is_ok());
+    let t4 = t3 + Duration::from_millis(1200);
+    state.drain_retired_states(&mut core, t4);
+    match safety_log_rx.pop().expect("retained retry must flush as soon as downstream ring drains") {
+        SafetyLogEvent::StoppedHoldOutputFailed { partial, suppressed, message, logged_at } => {
+            assert!(partial);
+            assert_eq!(suppressed, 1, "1 emitted + 1 suppressed == 2 exact occurrences (t2 + t3)");
+            assert_eq!(message.as_str(), "tx err #4");
+            assert_eq!(logged_at, t3, "event retains original occurrence timestamp for diagnostics");
+        }
+        other => panic!("unexpected log event: {other:?}"),
+    }
+    assert_eq!(core.hold_tx_error_suppressed(), 0);
+    assert_eq!(core.last_hold_tx_error_log, Some(t4), "throttle window must start at retry acceptance t4");
+    assert_eq!(core.last_hold_tx_error_delivered, Some(t4));
+    // New error 20 ms after retry acceptance (`t4 + 20 ms`) MUST be throttled!
+    let t5 = t4 + Duration::from_millis(20);
+    core.log_stopped_hold_output_failed_throttled(t5, false, "tx err #5");
+    state.drain_retired_states(&mut core, t5);
+    assert!(safety_log_rx.pop().is_err(), "error 20 ms after delayed retry acceptance must be throttled");
+    assert_eq!(core.hold_tx_error_suppressed(), 1);
+
+    // 5. Production macro reclaim forwarding: fill downstream `reclaim_macro_tx` (cap 2) +
+    //    local `retired_macro_runs` (cap 8) -> admission backpressures -> drain downstream ->
+    //    forwarding frees local slots -> admission resumes!
+    for _ in 0..10 {
+        let ep = core.safety.epoch_id();
+        let stamp = core.current_admission_stamp();
+        let admitted = core.check_admission(stamp).unwrap();
+        let _ = SupervisorInner::begin_sequence_action(admitted, None, ep).expect("admit macro");
+        core.request_macro_stop();
+        state.drain_retired_states(&mut core, t5);
+    }
+    assert!(!core.can_admit_macro_run(), "2 in reclaim_macro_tx + 8 in retired_macro_runs == saturated");
+    let ep = core.safety.epoch_id();
+    {
+        let stamp = core.current_admission_stamp();
+        let admitted = core.check_admission(stamp).unwrap();
+        assert!(
+            SupervisorInner::begin_sequence_action(admitted, None, ep).is_err(),
+            "admission must backpressure when full"
+        );
+    }
+    // Off-thread consumer drains `reclaim_macro_rx` -> next drain forwards -> admission resumes!
+    assert!(reclaim_macro_rx.pop().is_ok());
+    assert!(reclaim_macro_rx.pop().is_ok());
+    state.drain_retired_states(&mut core, t5);
+    assert!(core.can_admit_macro_run());
+    {
+        let stamp = core.current_admission_stamp();
+        let admitted = core.check_admission(stamp).unwrap();
+        assert!(SupervisorInner::begin_sequence_action(admitted, None, ep).is_ok());
+    }
+
+    // 6. R3 Major 4 (single-sink throttle enforcement): even if an extra
+    //    `StoppedHoldOutputFailed` enters the inline ring within 1 s of the last accepted
+    //    delivery (`t4`), `forward_deferred_safety_logs` enforces `window_ready` at the single
+    //    push site so two events are NEVER accepted within one driver-clock second!
+    let t6 = t4 + Duration::from_millis(500);
+    let mut msg = crate::safety::BoundedText::<160>::empty();
+    msg.push_str("tx err #6");
+    assert!(core.safety.log_stopped_hold_output_failed(false, 0, msg, t6));
+    state.drain_retired_states(&mut core, t6);
+    assert!(
+        safety_log_rx.pop().is_err(),
+        "single-sink gate must never accept a second hold error within 1 s of delivered t4"
+    );
+    assert_eq!(core.hold_tx_error_suppressed(), 2, "t5 (1) + t6 (1) must be conserved");
+
+    // 7. R3 Major 5 (lossless shutdown when downstream `safety_log_tx` remains full):
+    //    fill `safety_log_tx` to capacity and advance past 1 s, run final drain + shutdown
+    //    handoff -> exact pending aggregate (2 occurrences => suppressed == 1) transfers to
+    //    `shutdown_hold_error` so `OffThreadSinks` emits it without losing any count!
+    state.safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+    state.safety_log_tx.push(SafetyLogEvent::GravityCompRampComplete).unwrap();
+    let t7 = t4 + Duration::from_millis(1200);
+    state.drain_retired_states(&mut core, t7);
+    assert_eq!(core.hold_tx_error_suppressed(), 2, "full ring keeps exact count pending");
+    state.flush_pending_hold_error_for_shutdown(&mut core);
+    assert_eq!(core.hold_tx_error_suppressed(), 0);
+    let shutdown_ev = state
+        .shutdown_hold_error
+        .lock()
+        .unwrap()
+        .take()
+        .expect("shutdown handoff must capture pending hold error when ring is full");
+    match shutdown_ev {
+        SafetyLogEvent::StoppedHoldOutputFailed { partial, suppressed, message, logged_at } => {
+            assert!(!partial);
+            assert_eq!(suppressed, 1, "1 emitted + 1 suppressed == 2 exact pending occurrences");
+            assert_eq!(message.as_str(), "tx err #6");
+            assert_eq!(logged_at, t6);
+        }
+        other => panic!("unexpected shutdown handoff event: {other:?}"),
+    }
+
+    // 8. Round 4 non-blocking teardown handoff: when `shutdown_hold_error` is contended,
+    //    `flush_pending_hold_error_for_shutdown` MUST NOT block `armd-control`; it uses
+    //    `try_lock()` and records a counted drop on both `core.safety_log_ring_dropped` and
+    //    `state.stats.safety_log_dropped`.
+    let t8 = t7 + Duration::from_millis(1200);
+    let mut msg8 = crate::safety::BoundedText::<160>::empty();
+    msg8.push_str("tx err #8");
+    assert!(core.safety.log_stopped_hold_output_failed(false, 0, msg8, t8));
+    state.drain_retired_states(&mut core, t8);
+    assert_eq!(core.hold_tx_error_suppressed(), 1);
+    let ring_dropped_before = core.safety_log_ring_dropped;
+    let stats_dropped_before = state.stats.safety_log_dropped.load(Ordering::Relaxed);
+    {
+        let lock = Arc::clone(&state.shutdown_hold_error);
+        let _held = lock.lock().unwrap();
+        state.flush_pending_hold_error_for_shutdown(&mut core);
+    }
+    assert_eq!(core.hold_tx_error_suppressed(), 0);
+    assert_eq!(core.safety_log_ring_dropped, ring_dropped_before + 1);
+    assert_eq!(
+        state.stats.safety_log_dropped.load(Ordering::Relaxed),
+        stats_dropped_before + 1
+    );
+    assert!(state.shutdown_hold_error.lock().unwrap().is_none());
+}
+
+#[test]
+fn saturated_estop_and_reclaim_rings_retain_retired_fault_and_offload_on_drain_or_exit() {
+    let mut core = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+    core.safety.set_off_thread_reclaim(true);
+    // Consume 1 slot from `fault_arc_pool` so `drain_retired_states` wants to replenish it,
+    // then clear back to `Idle` and drain the retired arc off-thread.
+    core.safety.trigger_fault(crate::safety::FaultReason::ThermalTrip {
+        joint_idx: 0,
+        temperature: 95.0,
+        limit: 85.0,
+    });
+    let _ = core.safety.clear_fault_bounded().unwrap();
+    while let Some(a) = core.safety.pop_retired_state_arc() { drop(a); }
+    assert!(core.safety.fault_arc_pool_len() < FAULT_ARC_POOL_CAPACITY);
+
+    let (mut estop_ack_tx, mut estop_ack_rx) = RingBuffer::<EstopAck>::new(2);
+    let (mut reclaim_state_tx, mut reclaim_state_rx) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (reclaim_stop_tx, _reclaim_stop_rx) = RingBuffer::<RetiredStopPayloads>::new(2);
+    let (reclaim_traj_tx, mut reclaim_traj_rx) =
+        RingBuffer::<crate::motion::ActiveTrajectory>::new(2);
+    let (reclaim_macro_tx, _reclaim_macro_rx) =
+        RingBuffer::<crate::macro_action::MacroRun>::new(2);
+    #[cfg(feature = "policy-runtime")]
+    let (reclaim_policy_tx, _reclaim_policy_rx) =
+        RingBuffer::<crate::policy_runtime::PolicyRun>::new(2);
+    let (mut reclaim_return_tx, reclaim_return_rx) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (safety_log_tx, _safety_log_rx) = RingBuffer::<SafetyLogEvent>::new(2);
+    let (_, maint_req_rx) = RingBuffer::<MaintRequest>::new(2);
+    let (maint_rep_tx, _) = RingBuffer::<MaintReply>::new(2);
+    let (persist_job_tx, _) = RingBuffer::<PendingZeroCheckPersist>::new(2);
+    let (_, persist_cmd_rx) = RingBuffer::<PersistCmd>::new(2);
+    let (persist_rep_tx, _) = RingBuffer::<PersistReply>::new(PERSIST_REP_CAPACITY);
+    let (offload_reclaim_tx, mut offload_reclaim_rx) =
+        RingBuffer::<OffloadReclaim>::new(OFFLOAD_RECLAIM_CAPACITY);
+
+    // Fill both `estop_ack_tx` and `reclaim_state_tx` to 100% capacity.
+    for g in 1..=2 {
+        estop_ack_tx
+            .push(EstopAck { first_gen: g, last_gen: g, state: Arc::new(SafetyState::EStop), epoch: g })
+            .unwrap();
+        reclaim_state_tx.push(Arc::new(SafetyState::Idle)).unwrap();
+    }
+    assert!(estop_ack_tx.is_full());
+    assert!(reclaim_state_tx.is_full());
+
+    let estop_overflow_gen = Arc::new(AtomicU64::new(0));
+    let (_, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
+    let mut state = ControlState {
+        shutdown_committed: false,
+        control_stop: Arc::new(AtomicBool::new(false)),
+        lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
+        stop_requests,
+        estop_ack_tx,
+        estop_overflow_gen: estop_overflow_gen.clone(),
+        reclaim_state_tx,
+        reclaim_stop_tx,
+        reclaim_traj_tx,
+        reclaim_macro_tx,
+        #[cfg(feature = "policy-runtime")]
+        reclaim_policy_tx,
+        reclaim_return_rx,
+        safety_log_tx,
+        shutdown_hold_error: Arc::new(Mutex::new(None)),
+        stats: Arc::new(ExecutorStats::default()),
+        maint_req_rx,
+        maint_rep_tx,
+        pending_maint_reply: None,
+        persist_job_tx,
+        persist_cmd_rx,
+        persist_rep_tx,
+        watchdog_plan_rx: RingBuffer::<WatchdogParkPlan>::new(2).1,
+        last_woken_watchdog_park: None,
+        pending_persist_reply: None,
+        retained_persist_job: None,
+        offload_reclaim_tx,
+        persist_wake: thread::current(),
+        persist_granted: None,
+        persist_awaiting_publish: None,
+        persist_official_untouched: Arc::new(AtomicBool::new(false)),
+        publish_timed_out_action: Arc::new(AtomicU64::new(0)),
+        next_persist_req: 0,
+        disconnect_code_buf: None,
+        disconnect_msg_buf: None,
+        sat_msg_buf: None,
+        hooks: PersistTestHooks::default(),
+    };
+
+    // Queue two retired sole-ref Fault acks (not equal to `core.safety.state()`, which is Idle).
+    let fault_a = Arc::new(SafetyState::Fault(crate::safety::FaultReason::Other("sole-a".into())));
+    let weak_a = Arc::downgrade(&fault_a);
+    let fault_b = Arc::new(SafetyState::Fault(crate::safety::FaultReason::Other("sole-b".into())));
+    let weak_b = Arc::downgrade(&fault_b);
+    core.pending_estop_acks.push_back(EstopAck { first_gen: 10, last_gen: 10, state: fault_a, epoch: 10 });
+    core.pending_estop_acks.push_back(EstopAck { first_gen: 11, last_gen: 11, state: fault_b, epoch: 11 });
+
+    // Both rings full: overflow watermark advances, neither sole-ref Fault is dropped on RT.
+    state.emit_estop_ack_if_advanced(&mut core);
+    assert_eq!(estop_overflow_gen.load(Ordering::Acquire), 10);
+    assert_eq!(core.pending_estop_acks.len(), 2);
+    assert!(weak_a.upgrade().is_some(), "sole-ref fault_a must not drop while both rings are full");
+    assert!(weak_b.upgrade().is_some(), "sole-ref fault_b must not drop while both rings are full");
+
+    // Free 1 slot in `reclaim_state_rx`: fault_a moves to `reclaim_state_tx`, fault_b stays queued.
+    let _ = reclaim_state_rx.pop().unwrap();
+    state.emit_estop_ack_if_advanced(&mut core);
+    assert_eq!(core.pending_estop_acks.len(), 1);
+    assert_eq!(estop_overflow_gen.load(Ordering::Acquire), 11);
+    assert!(weak_a.upgrade().is_some(), "fault_a must stay alive in reclaim_state_tx");
+    assert!(weak_b.upgrade().is_some(), "fault_b must stay alive in pending_estop_acks");
+
+    // With `reclaim_state_tx` full, `fault_arc_pool` below capacity, and `formatted_fault_arc_pool`
+    // full, push a uniquely-owned (`strong_count == 1, weak_count == 0`), empty, pre-sized
+    // `Other` slot so `return_fault_arc` passes the ownership check and rejects strictly on the
+    // full target variant pool — verifying it stays queued while `reclaim_state_tx` is full
+    // and forwards the exact `Arc` pointer to `reclaim_state_rx` once a slot opens.
+    assert_eq!(core.safety.formatted_fault_arc_pool_len(), FORMATTED_FAULT_ARC_POOL_CAPACITY);
+    let rejected_ret = Arc::new(SafetyState::Fault(crate::safety::FaultReason::Other(
+        String::with_capacity(crate::safety::SAFETY_LOG_TEXT_CAPACITY),
+    )));
+    let rejected_ptr = Arc::as_ptr(&rejected_ret);
+    reclaim_return_tx.push(rejected_ret).unwrap();
+    state.drain_retired_states(&mut core, Instant::now());
+    assert_eq!(reclaim_return_tx.slots(), 1, "rejected return must stay queued while reclaim_state_tx is full");
+
+    // Free 1 slot in `reclaim_state_rx`: `drain_retired_states` pops the rejected return and
+    // forwards the exact same `Arc` into `reclaim_state_tx` (not dropped on RT).
+    let _ = reclaim_state_rx.pop().unwrap();
+    state.drain_retired_states(&mut core, Instant::now());
+    assert_eq!(reclaim_return_tx.slots(), 2, "rejected return popped once reclaim_state_tx had a free slot");
+
+    // Clean-exit drain while both rings remain full moves fault_b into lock-free `offload_reclaim_tx`.
+    state.drain_estop_and_retired_stopped(&mut core, Instant::now());
+    assert!(core.pending_estop_acks.is_empty());
+    assert!(weak_b.upgrade().is_some(), "fault_b must stay alive until off-thread drain");
+
+    // Off-thread drain observes the exact forwarded `rejected_ptr` and drops all arcs cleanly.
+    let mut saw_rejected_ptr = false;
+    while let Ok(a) = estop_ack_rx.pop() { drop(a); }
+    while let Ok(a) = reclaim_state_rx.pop() {
+        if Arc::as_ptr(&a) == rejected_ptr {
+            saw_rejected_ptr = true;
+        }
+        drop(a);
+    }
+    while let Ok(t) = reclaim_traj_rx.pop() { drop(t); }
+    while let Ok(item) = offload_reclaim_rx.pop() { drop(item); }
+    assert!(saw_rejected_ptr, "variant-rejected return Arc must reach outbound reclaim_state_rx");
+    assert!(weak_a.upgrade().is_none(), "fault_a dropped off-thread");
+    assert!(weak_b.upgrade().is_none(), "fault_b dropped off-thread");
+}
+
+#[test]
+fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
+    let mut core = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+    let (mut maint_req_tx, maint_req_rx) = RingBuffer::<MaintRequest>::new(2);
+    let (mut maint_rep_tx, mut maint_rep_rx) = RingBuffer::<MaintReply>::new(2);
+    let (estop_ack_tx, _) = RingBuffer::<EstopAck>::new(2);
+    let (reclaim_state_tx, _) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (reclaim_stop_tx, _) = RingBuffer::<RetiredStopPayloads>::new(2);
+    let (reclaim_traj_tx, _) = RingBuffer::<crate::motion::ActiveTrajectory>::new(2);
+    let (reclaim_macro_tx, _) = RingBuffer::<crate::macro_action::MacroRun>::new(2);
+    #[cfg(feature = "policy-runtime")]
+    let (reclaim_policy_tx, _) = RingBuffer::<crate::policy_runtime::PolicyRun>::new(2);
+    let (_reclaim_return_tx, reclaim_return_rx) = RingBuffer::<Arc<SafetyState>>::new(2);
+    let (safety_log_tx, _safety_log_rx) = RingBuffer::<SafetyLogEvent>::new(2);
+    let (persist_job_tx, _) = RingBuffer::<PendingZeroCheckPersist>::new(2);
+    let (mut persist_cmd_tx, persist_cmd_rx) = RingBuffer::<PersistCmd>::new(2);
+    let (mut persist_rep_tx, mut persist_rep_rx) = RingBuffer::<PersistReply>::new(PERSIST_REP_CAPACITY);
+    let (mut offload_reclaim_tx, mut offload_reclaim_rx) = RingBuffer::<OffloadReclaim>::new(2);
+
+    // Fill `maint_rep_tx` to full (2/2), `persist_rep_tx` to slots() == 1 (7/8),
+    // and `offload_reclaim_tx` to full (2/2) to exercise retained-job fallback.
+    for id in 1..=2 {
+        maint_rep_tx
+            .push(MaintReply {
+                id,
+                result: MaintenanceResult::ProbeReturned,
+                returned_offsets: None,
+                returned_probe: None,
+                returned_driver_config_error: None,
+                returned_pending: None,
+                returned_samples: None,
+                returned_baseline: None,
+            })
+            .unwrap();
+    }
+    for _ in 0..(PERSIST_REP_CAPACITY - 1) {
+        persist_rep_tx.push(PersistReply::Done {
+            _returned_policy: None, _returned_jaw: None, _returned_code: None,
+            _returned_msg: None, _returned_warning: None, _returned_probe: None,
+        }).unwrap();
+    }
+    assert_eq!(persist_rep_tx.slots(), 1);
+    for _ in 0..2 {
+        offload_reclaim_tx.push(OffloadReclaim::Buf(String::new())).unwrap();
+    }
+    assert!(offload_reclaim_tx.is_full());
+
+    let maint_probe_dropped = Arc::new(AtomicBool::new(false));
+    let persist_probe_dropped = Arc::new(AtomicBool::new(false));
+    let rejected_probe_dropped = Arc::new(AtomicBool::new(false));
+    struct FlagDrop(Arc<AtomicBool>);
+    impl Drop for FlagDrop { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
+
+    maint_req_tx.push(MaintRequest {
+        id: 99,
+        op: MaintenanceOp::ProbeOwnedPayload { payload: Box::new(FlagDrop(maint_probe_dropped.clone())) },
+    }).unwrap();
+    persist_cmd_tx.push(PersistCmd::Reserve {
+        action_id: 1,
+        base_revision: 0,
+        lease_owner: None,
+        connection_id: 0,
+        estop_epoch: 1,
+        stop_gen: 0,
+        deadline: Instant::now() + Duration::from_secs(5),
+        new_policy: crate::model::GripperPolicy::rebot_dm(),
+        jaw_opening: None,
+        probe: Some(Box::new(FlagDrop(persist_probe_dropped.clone()))),
+        code_buf: String::with_capacity(32),
+        msg_buf: String::with_capacity(64),
+    }).unwrap();
+
+    let (engine, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
+    let ctx = engine.ctx(Instant::now());
+    let mut state = ControlState {
+        shutdown_committed: false,
+        control_stop: Arc::new(AtomicBool::new(false)),
+        lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
+        stop_requests,
+        estop_ack_tx,
+        estop_overflow_gen: Arc::new(AtomicU64::new(0)),
+        reclaim_state_tx,
+        reclaim_stop_tx,
+        reclaim_traj_tx,
+        reclaim_macro_tx,
+        #[cfg(feature = "policy-runtime")]
+        reclaim_policy_tx,
+        reclaim_return_rx,
+        safety_log_tx,
+        shutdown_hold_error: Arc::new(Mutex::new(None)),
+        stats: Arc::new(ExecutorStats::default()),
+        maint_req_rx,
+        maint_rep_tx,
+        pending_maint_reply: None,
+        persist_job_tx,
+        persist_cmd_rx,
+        persist_rep_tx,
+        watchdog_plan_rx: RingBuffer::<WatchdogParkPlan>::new(2).1,
+        last_woken_watchdog_park: None,
+        pending_persist_reply: None,
+        retained_persist_job: None,
+        offload_reclaim_tx,
+        persist_wake: thread::current(),
+        persist_granted: None,
+        persist_awaiting_publish: None,
+        persist_official_untouched: Arc::new(AtomicBool::new(false)),
+        publish_timed_out_action: Arc::new(AtomicU64::new(0)),
+        next_persist_req: 0,
+        disconnect_code_buf: Some(String::with_capacity(64)),
+        disconnect_msg_buf: Some(String::with_capacity(160)),
+        sat_msg_buf: Some(String::with_capacity(160)),
+        hooks: PersistTestHooks::default(),
+    };
+
+    // Under saturation: neither maint nor persist pops or drops its payload.
+    let mut flags = 0u32;
+    let mut req_id = 0u64;
+    let maint_now = Instant::now();
+    let mut maint_budget = crate::rt_core::budget::ReleaseBudget::for_release(
+        1,
+        maint_now,
+        maint_now + Duration::from_millis(20),
+    );
+    state.service_one_maintenance(&mut core, &ctx, &mut maint_budget, 1, &mut flags, &mut req_id);
+    state.service_persistence(&mut core, &ctx);
+    assert!(!maint_probe_dropped.load(Ordering::SeqCst), "maint payload must not drop under full reply ring");
+    assert!(!persist_probe_dropped.load(Ordering::SeqCst), "persist payload must not drop when slots() < 2");
+
+    // Saturated persist job rejection NEVER writes an unsolicited PersistReply onto `persist_rep_tx`:
+    // when `offload_reclaim_tx` is also full, it retains the job until a slot opens.
+    let sample_job = PendingZeroCheckPersist {
+        action_id: 7,
+        offset_rad: 0.01,
+        base_revision: 0,
+        connection_id: 0,
+        lease_owner: None,
+        estop_epoch: 1,
+        stop_gen: 0,
+        deadline: Instant::now() + Duration::from_secs(5),
+        ctx: Box::new(crate::supervisor::ZeroCheckPersistContext {
+            path: std::path::PathBuf::from("/tmp/armd-unused-test.json"),
+            jaw_opening: None,
+            stale: None,
+            tool_id: "stock".into(),
+            tool_config_digest: String::new(),
+            active_tool_is_stock: true,
+            base_gripper_policy: Some(crate::model::GripperPolicy::rebot_dm()),
+            gripper_limit: None,
+            operator_auth: None,
+            sat_msg_buf: String::with_capacity(64),
+        }),
+    };
+    state.reject_saturated_persist_job(
+        &mut core,
+        sample_job,
+        Some(Box::new(FlagDrop(rejected_probe_dropped.clone()))),
+    );
+    assert_eq!(state.persist_rep_tx.slots(), 1, "rejected persist job must never touch persist_rep_tx");
+    assert!(state.retained_persist_job.is_some(), "full offload_reclaim_tx must retain rejected job");
+    assert!(!rejected_probe_dropped.load(Ordering::SeqCst), "rejected job probe must not drop on RT");
+
+    // Draining offload_reclaim_rx lets flush_retained_persist hand off the rejected job off-thread.
+    while let Ok(item) = offload_reclaim_rx.pop() { drop(item); }
+    state.flush_retained_persist(&core);
+    assert!(state.retained_persist_job.is_none());
+    assert!(!rejected_probe_dropped.load(Ordering::SeqCst), "rejected job probe must remain alive until off-thread drain");
+    while let Ok(item) = offload_reclaim_rx.pop() { drop(item); }
+    assert!(rejected_probe_dropped.load(Ordering::SeqCst), "rejected job probe must drop off-thread");
+
+    // Swap in a full-sized offload ring and fill the last slot of `persist_rep_tx` so exit drain
+    // spills into `offload_reclaim_tx` without dropping anything on RT.
+    let (full_offload_tx, mut full_offload_rx) =
+        RingBuffer::<OffloadReclaim>::new(OFFLOAD_RECLAIM_CAPACITY);
+    state.offload_reclaim_tx = full_offload_tx;
+    state.persist_rep_tx.push(PersistReply::Done {
+        _returned_policy: None, _returned_jaw: None, _returned_code: None,
+        _returned_msg: None, _returned_warning: None, _returned_probe: None,
+    }).unwrap();
+    assert!(state.persist_rep_tx.is_full());
+    state.drain_maintenance_stopped();
+    state.drain_persistence_stopped(&core);
+    assert!(!maint_probe_dropped.load(Ordering::SeqCst), "maint payload must stay alive in offload_reclaim_tx");
+    assert!(!persist_probe_dropped.load(Ordering::SeqCst), "persist payload must stay alive in offload_reclaim_tx");
+
+    // Off-thread drain drops everything cleanly.
+    while let Ok(r) = maint_rep_rx.pop() { drop(r); }
+    while let Ok(r) = persist_rep_rx.pop() { drop(r); }
+    while let Ok(item) = full_offload_rx.pop() { drop(item); }
+    assert!(maint_probe_dropped.load(Ordering::SeqCst));
+    assert!(persist_probe_dropped.load(Ordering::SeqCst));
+}
