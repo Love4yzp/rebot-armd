@@ -4033,12 +4033,16 @@ fn tracking_park_rejection_fallback_keeps_park_workspace_and_depths() {
 fn tracking_braking_fallback_sweeps_measured_segment_when_moving() {
     // Review 5 #1: also a braking step of a single f32 ULP (far below any tolerance) must be
     // swept from the measurement; only a bitwise-unchanged target is exempt.
+    // (a) Non-Park: keeps the original Fault + 0-frame assertions.
+    // (b) Park (pending_normal_unload = true): W2-WS non-latching Armed torqued hold,
+    //     no moving braking frame emitted, and blocking witness preserved.
     for one_ulp in [false, true] {
-        braking_fallback_lagged_arm_case(one_ulp);
+        braking_fallback_lagged_arm_case(one_ulp, false);
+        braking_fallback_lagged_arm_case(one_ulp, true);
     }
 }
 
-fn braking_fallback_lagged_arm_case(one_ulp: bool) {
+fn braking_fallback_lagged_arm_case(one_ulp: bool, park_origin: bool) {
     let mut jt = JointTrackingConfig::rebot_dm();
     jt.enabled = true;
     jt.joints[0].lag_s = 0.68;
@@ -4050,29 +4054,20 @@ fn braking_fallback_lagged_arm_case(one_ulp: bool) {
     let p_box = cfg.arm_model.fk_f32(&q_box).unwrap().p;
     let (mut inner, drv) = rig_at(cfg, &q0, vec![0.0; 7]);
     drv.with(|s| s.pinned[0] = Some(q0[0])); // the arm lags at q0
-
-    // Issued J1 0.008 rad ahead of measured, still moving toward the park reference; the
-    // box sits between measured (q0) and issued, not between issued and the braking step.
     let mut pq = q0.to_vec();
     pq[0] += 0.008;
     let mut pv = vec![0.0; 7];
     pv[0] = if one_ulp {
-        // Smallest prior velocity whose braking step (same f32 arithmetic as the fallback)
-        // moves J1 by exactly one ULP.
         let lim = inner.active_tracking_limits(DT, 1.0)[0].clone();
         let dv = lim.max_acceleration * DT as f32;
         let mut v = dv;
         loop {
             let q = pq[0] + (v - dv).max(0.0) * DT as f32;
-            if q.to_bits() == pq[0].to_bits() + 1 {
-                break v;
-            }
+            if q.to_bits() == pq[0].to_bits() + 1 { break v; }
             assert!(q.to_bits() <= pq[0].to_bits(), "overshot one ULP");
             v = f32::from_bits(v.to_bits() + 1);
         }
-    } else {
-        0.2
-    };
+    } else { 0.2 };
     inner.tracking.record_issued(pq.clone(), pv);
     let half = 0.0008_f32;
     let ws = inner.config.workspace.as_mut().unwrap();
@@ -4082,23 +4077,23 @@ fn braking_fallback_lagged_arm_case(one_ulp: bool) {
         max_m: [p_box[0] as f32 + half, p_box[1] as f32 + half, p_box[2] as f32 + half],
     });
     inner.workspace_revision += 1;
-    inner.pending_normal_unload = true;
+    inner.pending_normal_unload = park_origin;
     inner.commanded_positions[0] = q0[0] + 0.012;
     inner.target_positions = inner.commanded_positions.clone();
-
     let idx0 = drv.with(|s| s.written.len());
     let obs = inner.tick(DT);
-    assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "one_ulp={one_ulp}: rejection must fault: {:?}", obs.safety_state);
-    assert_eq!(
-        drv.with(|s| s.written.len()),
-        idx0,
-        "one_ulp={one_ulp}: no braking frame may cross the keep-out from the measured pose"
-    );
-    for _ in 0..3 {
-        inner.tick(DT);
+    if !park_origin {
+        assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "one_ulp={one_ulp}: rejection must fault: {:?}", obs.safety_state);
+        assert_eq!(drv.with(|s| s.written.len()), idx0, "one_ulp={one_ulp}: no braking frame may cross the keep-out from the measured pose");
+    } else {
+        assert!(matches!(obs.safety_state, SafetyState::Armed), "one_ulp={one_ulp}: Park workspace-blocked brake must stay Armed: {:?}", obs.safety_state);
+        assert!(obs.is_torqued, "one_ulp={one_ulp}: Park hold must keep torque on");
+        let wv = inner.workspace_violation.as_ref().expect("one_ulp={one_ulp}: Park hold must preserve blocking witness");
+        assert!(wv.constraint_id.is_some(), "one_ulp={one_ulp}: witness must include constraint_id: {wv:?}");
     }
+    for _ in 0..3 { inner.tick(DT); }
     for (k, f) in drv.with(|s| s.written[idx0..].to_vec()).iter().enumerate() {
-        assert_eq!(f[0].position.to_bits(), pq[0].to_bits(), "one_ulp={one_ulp}: fault hold frame {k} must repeat the last issued J1");
+        assert_eq!(f[0].position.to_bits(), pq[0].to_bits(), "one_ulp={one_ulp} park={park_origin}: hold frame {k} must repeat the last issued J1");
     }
 }
 
