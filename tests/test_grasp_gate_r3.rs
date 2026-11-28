@@ -492,8 +492,11 @@ async fn k1_http_source_latency_moves_captured_at_past_fence_while_policy_captur
     let app = Router::new().route(
         "/api/trigger",
         post(|| async {
-            // Simulate 80 ms HTTP response latency for a frame captured 10 ms before the server
-            // serialized the response (i.e. before the settle fence placed 20 ms after request start).
+            // Simulate 80 ms HTTP round-trip delay with reported age_ms = 10 ms: the client cannot
+            // tell whether the 80 ms happened before capture or in response transit, so receipt-age
+            // `captured_at` (`received - 10 ms`, ~t+70 ms) lands after the t+20 ms settle fence,
+            // while conservative `policy_captured_at` (`received - (age_ms + rtt)`, ~t-10 ms)
+            // stays before the fence.
             tokio::time::sleep(Duration::from_millis(80)).await;
             Json(json!({
                 "frame_id": 42,
@@ -529,8 +532,8 @@ async fn k1_http_source_latency_moves_captured_at_past_fence_while_policy_captur
 }
 
 // ============================================================================
-// K2 + K3: Short-stop snap restriction, J7 limit clamping, terminal command,
-//          retained force, and next-child admission
+// K2 + K3: Unified idle-hold terminal command (short stop + in-limit/out-of-limit
+//          overshoot), J7 limit clamping, retained force, and next-child admission
 // ============================================================================
 
 fn step_gripper_to_done(
@@ -681,14 +684,15 @@ fn commit_next_joint_child(
 }
 
 #[test]
-fn k2_overshoot_beyond_j7_limit_does_not_snap_and_holds_clamped_without_servo_no_brake() {
+fn k2_non_grasp_terminal_command_matches_idle_hold_across_short_stop_and_overshoot() {
     let cfg = ArmConfig::rebot_dm();
     let policy = cfg.gripper_policy.clone().unwrap();
     let limit = cfg.limits[6].clone();
     assert!((limit.min_position - (-5.75)).abs() < 1e-5);
+    assert!((limit.max_position - 0.10).abs() < 1e-5);
     assert!((policy.open_rad - (-5.70)).abs() < 1e-5);
 
-    // (1) Unit check: open overshoot -5.82 vs -5.70 (limit -5.75) MUST NOT snap to -5.82.
+    // (1) Out-of-limit open overshoot (-5.82 vs -5.70, limit -5.75): lead 0.12 > 0.02 -> clamp to -5.75.
     {
         let req = GripperRequest {
             command: GripperCommand::Open,
@@ -703,14 +707,14 @@ fn k2_overshoot_beyond_j7_limit_does_not_snap_and_holds_clamped_without_servo_no
             step_gripper_to_done(&mut motion, 0.0, |q| if q <= -5.65 { -5.82 } else { q });
         assert_eq!(holding, None);
         assert!(
-            (cmd[6] - (-5.70)).abs() < 1e-4,
-            "overshoot -5.82 vs -5.70 must NOT snap command past target/limit; got {}",
+            (cmd[6] - (-5.75)).abs() < 1e-4,
+            "out-of-limit open overshoot -5.82 vs -5.70 must publish clamped idle hold -5.75; got {}",
             cmd[6]
         );
         assert_eq!(vel[6], 0.0);
     }
 
-    // (2) Unit check: in-limit overshoot (-5.73 vs -5.70) also MUST NOT snap.
+    // (2) In-limit open overshoot (-5.73 vs -5.70, limit -5.75): lead 0.03 > 0.02 -> publish -5.73.
     {
         let req = GripperRequest {
             command: GripperCommand::Open,
@@ -724,15 +728,36 @@ fn k2_overshoot_beyond_j7_limit_does_not_snap_and_holds_clamped_without_servo_no
         let (cmd, vel, _, _) =
             step_gripper_to_done(&mut motion, 0.0, |q| if q <= -5.65 { -5.73 } else { q });
         assert!(
-            (cmd[6] - (-5.70)).abs() < 1e-4,
-            "in-limit overshoot -5.73 vs -5.70 must NOT snap; got {}",
+            (cmd[6] - (-5.73)).abs() < 1e-4,
+            "in-limit open overshoot -5.73 vs -5.70 must publish idle hold -5.73; got {}",
             cmd[6]
         );
         assert_eq!(vel[6], 0.0);
     }
 
-    // (3) Unit check: short stop starting outside limit (-5.80 -> target -5.60, measured -5.78)
-    //     MUST clamp the snapped command to J7 limit (-5.75).
+    // (3) Small overshoot within GRIPPER_END_LEAD_RAD (-5.71 vs -5.70): lead 0.01 <= 0.02 -> keep -5.70.
+    {
+        let req = GripperRequest {
+            command: GripperCommand::Open,
+            fraction: None,
+            grasp: false,
+            speed: 2.0,
+            timeout_s: None,
+            tag: None,
+        };
+        let mut motion = GripperMotion::new(req, policy.clone(), limit.clone(), 0.0, 6);
+        let (cmd, vel, _, _) =
+            step_gripper_to_done(&mut motion, 0.0, |q| if q <= -5.65 { -5.71 } else { q });
+        assert!(
+            (cmd[6] - (-5.70)).abs() < 1e-4,
+            "overshoot within GRIPPER_END_LEAD_RAD (-5.71 vs -5.70) must keep target -5.70; got {}",
+            cmd[6]
+        );
+        assert_eq!(vel[6], 0.0);
+    }
+
+    // (4) Fractional Move (pre-open): short stop outside limit (-5.80 -> -5.60, measured -5.78)
+    //     clamps to J7 limit (-5.75), and mid-stroke in-limit overshoot (-2.88 vs -2.85) publishes -2.88.
     {
         let mut lim_custom = limit.clone();
         lim_custom.min_position = -5.75;
@@ -748,76 +773,44 @@ fn k2_overshoot_beyond_j7_limit_does_not_snap_and_holds_clamped_without_servo_no
         let (cmd, vel, _, _) = step_gripper_to_done(&mut motion, -5.60, |_| -5.78);
         assert!(
             (cmd[6] - (-5.75)).abs() < 1e-4,
-            "snapped short-stop command must be clamped to J7 limit -5.75; got {}",
+            "clamped fractional Move terminal command must respect J7 limit -5.75; got {}",
             cmd[6]
         );
         assert_eq!(vel[6], 0.0);
-    }
-}
 
-#[test]
-fn k2_overshoot_sim_holds_clamped_without_servo_no_brake() {
-    // Sim supervisor check: overshoot -5.82 vs -5.70 (limit -5.75) -> no snap at completion,
-    // clamped hold (-5.75) on subsequent ticks, 0 faults (NO SERVO_NO_BRAKE).
-    let mut inner = make_sim_inner(0.0);
-    let (parent_id, ctx) = begin_grasp_macro(&mut inner);
-    let ticket = install_gripper_child(
-        &mut inner,
-        parent_id,
-        &ctx,
-        1,
-        GripperCommandKind::Open,
-        None,
-        false,
-    );
-    let mut done_cmd_j7 = None;
-    for _ in 0..800 {
-        if inner.commanded_positions[6] <= -5.65 {
-            inner.measured_positions[6] = -5.82;
-            inner.measured_velocities[6] = 0.0;
-        }
-        inner.tick(DT);
-        assert_eq!(
-            inner.safety.fault_code(),
-            None,
-            "unexpected fault during overshoot open: {:?}",
-            inner.safety.fault_code()
-        );
-        if matches!(inner.macro_child_state(ticket), Some(SubState::Done(_))) {
-            done_cmd_j7 = Some(inner.commanded_positions[6]);
-            break;
-        }
-    }
-    let done_j7 = done_cmd_j7.expect("open child must finish");
-    // Subsequent idle ticks with stable -5.82 feedback: hold_gripper_at_measured clamps to -5.75
-    // and idle braking MUST NOT latch SERVO_NO_BRAKE.
-    for tick_i in 0..15 {
-        inner.measured_positions[6] = -5.82;
-        inner.measured_velocities[6] = 0.0;
-        inner.tick(DT);
-        assert_eq!(
-            inner.safety.fault_code(),
-            None,
-            "idle tick {tick_i} after -5.82 overshoot must not fault (SERVO_NO_BRAKE): {:?}",
-            inner.safety.fault_code()
-        );
+        let req_mid = GripperRequest {
+            command: GripperCommand::Move,
+            fraction: Some(0.5), // target = -2.85
+            grasp: false,
+            speed: 2.0,
+            timeout_s: None,
+            tag: None,
+        };
+        let mut motion_mid = GripperMotion::new(req_mid, policy.clone(), limit.clone(), 0.0, 6);
+        let (cmd_mid, vel_mid, _, _) =
+            step_gripper_to_done(&mut motion_mid, 0.0, |q| if q <= -2.80 { -2.88 } else { q });
         assert!(
-            (inner.commanded_positions[6] - (-5.75)).abs() < 1e-4,
-            "post-overshoot hold must clamp to J7 min limit -5.75; got {}",
-            inner.commanded_positions[6]
+            (cmd_mid[6] - (-2.88)).abs() < 1e-4,
+            "fractional Move in-limit overshoot (-2.88 vs -2.85) must publish -2.88; got {}",
+            cmd_mid[6]
         );
+        assert_eq!(vel_mid[6], 0.0);
     }
-    assert!(
-        (done_j7 - (-5.70)).abs() < 1e-4,
-        "overshoot completion must leave command at target -5.70 (no snap), got {done_j7}"
-    );
 }
 
 #[test]
-fn k2_k3_terminal_motion_short_open_short_non_grasp_close_and_grasp_close_retained_force() {
-    // Case 1: Short open stop (-5.61 vs -5.70) -> snaps terminal command to -5.61, 0 velocity,
-    //         stable across post-completion idle ticks, next child admitted WITHOUT PLAN_STALE.
-    {
+fn k2_sim_open_short_and_overshoot_no_idle_rewrite_admits_next_child_without_fault() {
+    // Against open target -5.70 (J7 min limit -5.75):
+    //   -5.61 (short stop)          -> terminal -5.61
+    //   -5.73 (in-limit overshoot)  -> terminal -5.73
+    //   -5.82 (out-of-limit over)   -> terminal -5.75 (clamped)
+    // In every case: no rewrite on subsequent idle ticks, next child admitted (no PLAN_STALE),
+    // and no SERVO_NO_BRAKE fault.
+    for (label, meas_final, expected_cmd) in [
+        ("short_stop_-5.61", -5.61_f32, -5.61_f32),
+        ("in_limit_overshoot_-5.73", -5.73_f32, -5.73_f32),
+        ("out_of_limit_overshoot_-5.82", -5.82_f32, -5.75_f32),
+    ] {
         let mut inner = make_sim_inner(0.0);
         let (parent_id, ctx) = begin_grasp_macro(&mut inner);
         let ticket = install_gripper_child(
@@ -831,51 +824,77 @@ fn k2_k3_terminal_motion_short_open_short_non_grasp_close_and_grasp_close_retain
         );
         let mut done = false;
         for _ in 0..800 {
-            if inner.measured_positions[6] < -5.61 {
-                inner.measured_positions[6] = -5.61;
+            if meas_final > -5.70 {
+                if inner.measured_positions[6] < meas_final {
+                    inner.measured_positions[6] = meas_final;
+                    inner.measured_velocities[6] = 0.0;
+                }
+            } else if inner.commanded_positions[6] <= -5.65 {
+                inner.measured_positions[6] = meas_final;
                 inner.measured_velocities[6] = 0.0;
             }
             inner.tick(DT);
-            assert_eq!(inner.safety.fault_code(), None);
+            assert_eq!(
+                inner.safety.fault_code(),
+                None,
+                "{label}: unexpected fault during open: {:?}",
+                inner.safety.fault_code()
+            );
             if matches!(inner.macro_child_state(ticket), Some(SubState::Done(_))) {
                 done = true;
                 break;
             }
         }
-        assert!(done, "short open child must complete");
+        assert!(done, "{label}: open child must complete");
         assert!(
-            (inner.commanded_positions[6] - (-5.61)).abs() < 1e-4,
-            "short open stop must snap terminal command to measured -5.61; got {}",
+            (inner.commanded_positions[6] - expected_cmd).abs() < 1e-4,
+            "{label}: expected terminal command {expected_cmd:.3}, got {}",
             inner.commanded_positions[6]
         );
-        assert_eq!(inner.commanded_velocities[6], 0.0);
+        assert_eq!(inner.commanded_velocities[6], 0.0, "{label}: terminal velocity must be 0");
 
-        // Snapshot immediately upon completion, then run idle ticks (simulating planner/worker
-        // round-trip across RT ticks before child 2 commits).
         let snap_after_open = inner.commanded_positions.clone();
-        for _ in 0..5 {
-            inner.measured_positions[6] = -5.61;
+        for tick_i in 0..5 {
+            inner.measured_positions[6] = meas_final;
             inner.measured_velocities[6] = 0.0;
             inner.tick(DT);
-            assert_eq!(inner.safety.fault_code(), None);
-            assert!(
-                (inner.commanded_positions[6] - (-5.61)).abs() < 1e-5,
-                "idle tick must not rewrite already-snapped J7 command"
+            assert_eq!(
+                inner.safety.fault_code(),
+                None,
+                "{label}: idle tick {tick_i} must not fault (no SERVO_NO_BRAKE): {:?}",
+                inner.safety.fault_code()
+            );
+            assert_eq!(
+                inner.commanded_positions[6].to_bits(),
+                snap_after_open[6].to_bits(),
+                "{label}: idle tick {tick_i} rewrote J7 command from {} to {}",
+                snap_after_open[6],
+                inner.commanded_positions[6]
             );
         }
+
         let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap_after_open, 0.05);
         assert_eq!(
             next,
             Ok(ActionId(parent_id)),
-            "next child after short open stop must be admitted without PLAN_STALE: {next:?}"
+            "{label}: next child must be admitted without PLAN_STALE: {next:?}"
         );
-        assert_eq!(inner.safety.fault_code(), None);
+        assert_eq!(inner.safety.fault_code(), None, "{label}: fault after child admission");
     }
+}
 
-    // Case 2: Short non-grasp Close (-5.70 -> 0.0, stopping short at -0.09) -> command = measured
-    //         (-0.09, no closing preload), next child admitted without PLAN_STALE; overshoot (+0.05)
-    //         does NOT snap at completion.
-    {
+#[test]
+fn k2_k3_terminal_motion_non_grasp_close_fractional_move_and_grasp_close_retained_force() {
+    // Case 1: Non-grasp Close (-5.70 -> 0.0, limit max +0.10):
+    //   - short stop -0.09 -> -0.09
+    //   - in-limit overshoot +0.05 -> +0.05
+    //   - out-of-limit overshoot +0.15 -> +0.10 (clamped)
+    //   Each: no rewrite across next 3+ idle ticks, next child admitted without PLAN_STALE, 0 faults.
+    for (label, meas_final, expected_cmd) in [
+        ("non_grasp_close_short_-0.09", -0.09_f32, -0.09_f32),
+        ("non_grasp_close_in_limit_+0.05", 0.05_f32, 0.05_f32),
+        ("non_grasp_close_out_limit_+0.15", 0.15_f32, 0.10_f32),
+    ] {
         let mut inner = make_sim_inner(-5.70);
         let (parent_id, ctx) = begin_grasp_macro(&mut inner);
         let ticket = install_gripper_child(
@@ -889,8 +908,70 @@ fn k2_k3_terminal_motion_short_open_short_non_grasp_close_and_grasp_close_retain
         );
         let mut done = false;
         for _ in 0..800 {
-            if inner.measured_positions[6] > -0.09 {
-                inner.measured_positions[6] = -0.09;
+            if meas_final < 0.0 {
+                if inner.measured_positions[6] > meas_final {
+                    inner.measured_positions[6] = meas_final;
+                    inner.measured_velocities[6] = 0.0;
+                }
+            } else if inner.commanded_positions[6] >= -0.05 {
+                inner.measured_positions[6] = meas_final;
+                inner.measured_velocities[6] = 0.0;
+            }
+            inner.tick(DT);
+            assert_eq!(inner.safety.fault_code(), None, "{label}: fault during close");
+            if matches!(inner.macro_child_state(ticket), Some(SubState::Done(_))) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "{label}: non-grasp close must complete");
+        assert!(
+            (inner.commanded_positions[6] - expected_cmd).abs() < 1e-4,
+            "{label}: expected terminal command {expected_cmd:.3}, got {}",
+            inner.commanded_positions[6]
+        );
+        assert_eq!(inner.commanded_velocities[6], 0.0);
+        let snap = inner.commanded_positions.clone();
+        for tick_i in 0..5 {
+            inner.measured_positions[6] = meas_final;
+            inner.measured_velocities[6] = 0.0;
+            inner.tick(DT);
+            assert_eq!(inner.safety.fault_code(), None, "{label}: fault on idle tick {tick_i}");
+            assert_eq!(
+                inner.commanded_positions[6].to_bits(),
+                snap[6].to_bits(),
+                "{label}: idle tick {tick_i} rewrote J7 from {} to {}",
+                snap[6],
+                inner.commanded_positions[6]
+            );
+        }
+        let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap, 0.05);
+        assert_eq!(
+            next,
+            Ok(ActionId(parent_id)),
+            "{label}: next child must be admitted without PLAN_STALE: {next:?}"
+        );
+        assert_eq!(inner.safety.fault_code(), None);
+    }
+
+    // Case 2: Fractional Move (pre-open to fraction 0.5 -> target -2.85):
+    //   in-limit overshoot -2.88 -> terminal -2.88, no idle rewrite, next child admitted.
+    {
+        let mut inner = make_sim_inner(0.0);
+        let (parent_id, ctx) = begin_grasp_macro(&mut inner);
+        let ticket = install_gripper_child(
+            &mut inner,
+            parent_id,
+            &ctx,
+            1,
+            GripperCommandKind::Move,
+            Some(0.5),
+            false,
+        );
+        let mut done = false;
+        for _ in 0..800 {
+            if inner.commanded_positions[6] <= -2.80 {
+                inner.measured_positions[6] = -2.88;
                 inner.measured_velocities[6] = 0.0;
             }
             inner.tick(DT);
@@ -900,53 +981,34 @@ fn k2_k3_terminal_motion_short_open_short_non_grasp_close_and_grasp_close_retain
                 break;
             }
         }
-        assert!(done, "short non-grasp close must complete");
+        assert!(done, "fractional Move pre-open must complete");
         assert!(
-            (inner.commanded_positions[6] - (-0.09)).abs() < 1e-4,
-            "short non-grasp close must set terminal command = measured (-0.09, no preload); got {}",
+            (inner.commanded_positions[6] - (-2.88)).abs() < 1e-4,
+            "fractional Move overshoot -2.88 vs -2.85 must publish -2.88; got {}",
             inner.commanded_positions[6]
         );
         assert_eq!(inner.commanded_velocities[6], 0.0);
-        let snap_after_close = inner.commanded_positions.clone();
-        for _ in 0..5 {
-            inner.measured_positions[6] = -0.09;
+        let snap = inner.commanded_positions.clone();
+        for tick_i in 0..5 {
+            inner.measured_positions[6] = -2.88;
             inner.measured_velocities[6] = 0.0;
             inner.tick(DT);
             assert_eq!(inner.safety.fault_code(), None);
-            assert!((inner.commanded_positions[6] - (-0.09)).abs() < 1e-5);
+            assert_eq!(
+                inner.commanded_positions[6].to_bits(),
+                snap[6].to_bits(),
+                "pre-open idle tick {tick_i} rewrote J7 from {} to {}",
+                snap[6],
+                inner.commanded_positions[6]
+            );
         }
-        let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap_after_close, 0.05);
+        let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap, 0.05);
         assert_eq!(
             next,
             Ok(ActionId(parent_id)),
-            "next child after short non-grasp close must be admitted without PLAN_STALE: {next:?}"
+            "next child after fractional Move pre-open must be admitted without PLAN_STALE: {next:?}"
         );
-
-        // Non-grasp close overshoot (+0.05 vs 0.0) must NOT snap on completion.
-        let cfg = ArmConfig::rebot_dm();
-        let req = GripperRequest {
-            command: GripperCommand::Close,
-            fraction: None,
-            grasp: false,
-            speed: 2.0,
-            timeout_s: None,
-            tag: None,
-        };
-        let mut motion = GripperMotion::new(
-            req,
-            cfg.gripper_policy.unwrap(),
-            cfg.limits[6].clone(),
-            -5.70,
-            6,
-        );
-        let (cmd, vel, _, _) =
-            step_gripper_to_done(&mut motion, -5.70, |q| if q >= -0.05 { 0.05 } else { q });
-        assert!(
-            cmd[6].abs() < 1e-4,
-            "non-grasp close overshoot (+0.05 vs 0.0) must NOT snap; got {}",
-            cmd[6]
-        );
-        assert_eq!(vel[6], 0.0);
+        assert_eq!(inner.safety.fault_code(), None);
     }
 
     // Case 3: Grasp Close (grasp=true, object at -1.5 with torque 0.3 N·m) -> untouched squeeze/hold
