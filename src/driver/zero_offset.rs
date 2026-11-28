@@ -282,6 +282,15 @@ impl ArmDriver for ZeroOffsetDriver {
     fn prepare_safe_hold(&mut self) { self.inner.prepare_safe_hold() }
     fn enable_frames_dispatched(&self) -> bool { self.inner.enable_frames_dispatched() }
     fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> { self.inner.last_timeout_unset() }
+    fn commission_startup_timeout_zero_only(
+        &mut self,
+        joint: usize,
+        counts: u32,
+        gather_done_at: Instant,
+        estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<crate::mit::TimeoutCommissioning, crate::mit::TimeoutBatchError> {
+        self.inner.commission_startup_timeout_zero_only(joint, counts, gather_done_at, estop_ok)
+    }
     fn abort_pending_disable(&mut self) -> bool { self.inner.abort_pending_disable() }
     fn unconfirmed_disable_joints(&self) -> Vec<usize> { self.inner.unconfirmed_disable_joints() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }

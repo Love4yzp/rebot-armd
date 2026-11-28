@@ -66,7 +66,7 @@ fn gather_startup_rest_and_disarm_proof(
     config: &ArmConfig,
     drv: &mut dyn ArmDriver,
     arm_joints: &[usize],
-) -> Result<(), (bool, String)> {
+) -> Result<Instant, (bool, String)> {
     let disarm_dl = Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW;
     if !drv.probe_hardware_disarmed_until(disarm_dl) {
         return Err((
@@ -106,7 +106,7 @@ fn gather_startup_rest_and_disarm_proof(
     if let Err(refusal) = SupervisorInner::check_stopped_torque_off_with_driver(config, drv) {
         return Err((true, refusal.into_safety_error(&config.joint_names).to_string()));
     }
-    Ok(())
+    Ok(drv.clock_now())
 }
 
 fn restore_startup_timeout_joints(
@@ -114,6 +114,7 @@ fn restore_startup_timeout_joints(
     drv: &mut dyn ArmDriver,
     targets: &[(usize, u32)],
     arm_joints: &[usize],
+    gather_done_at: Instant,
     estop_active: &dyn Fn() -> bool,
     report: &mut crate::driver::StartupTimeoutRestoreReport,
 ) {
@@ -128,7 +129,6 @@ fn restore_startup_timeout_joints(
             return;
         }
     };
-    let all_joints: Vec<usize> = (0..config.dof).collect();
     let mut to_restore: Vec<(usize, u32, u16)> = Vec::new();
     for (&(j, exp), id) in targets.iter().zip(identities.iter()) {
         let jname = config.joint_names.get(j).cloned().unwrap_or_else(|| format!("J{}", j + 1));
@@ -153,41 +153,36 @@ fn restore_startup_timeout_joints(
             report.failed.push((j, msg));
             break;
         }
-        if !drv.is_hardware_disarmed_confirmed()
-            || SupervisorInner::check_stopped_torque_off_with_driver(config, drv).is_err()
-        {
-            poll_startup_joints_once(drv, &all_joints);
-        }
-        if !drv.is_hardware_disarmed_confirmed() {
-            let msg = "hardware disarm proof lost before TIMEOUT write".to_string();
-            tracing::warn!("Startup TIMEOUT restore stopped before {jname} (J{}): {msg}", j + 1);
-            report.failed.push((j, msg));
-            break;
-        }
-        if let Err(refusal) = SupervisorInner::check_stopped_torque_off_with_driver(config, drv) {
-            let msg = refusal.into_safety_error(&config.joint_names).to_string();
-            tracing::warn!("Startup TIMEOUT restore stopped before {jname} (J{}): {msg}", j + 1);
-            report.failed.push((j, msg));
-            break;
-        }
-        match drv.commissioning_mut().commission_motor_timeout(&[j], exp) {
-            Ok(mut applied) => {
-                if let Some(c) = applied.pop() {
-                    tracing::info!(
-                        "Startup TIMEOUT restore: {jname} (J{}, CAN ID 0x{motor_id:X}): TIMEOUT {} -> {} counts (RAM, verified by 0x33 readback)",
-                        j + 1, c.before.timeout_raw, c.readback.timeout_raw
-                    );
-                    report.restored.push(crate::driver::StartupTimeoutJointRestore {
-                        joint: j,
-                        joint_name: jname,
-                        motor_id,
-                        before: c.before.timeout_raw,
-                        after: c.readback.timeout_raw,
-                    });
-                }
+        match drv.commission_startup_timeout_zero_only(j, exp, gather_done_at, &mut || {
+            if estop_active() {
+                Err(crate::driver::ArmDriverError::EstopInhibited)
+            } else {
+                Ok(())
+            }
+        }) {
+            Ok(c) => {
+                tracing::info!(
+                    "Startup TIMEOUT restore: {jname} (J{}, CAN ID 0x{motor_id:X}): TIMEOUT {} -> {} counts (RAM, verified by 0x33 readback)",
+                    j + 1, c.before.timeout_raw, c.readback.timeout_raw
+                );
+                report.restored.push(crate::driver::StartupTimeoutJointRestore {
+                    joint: j,
+                    joint_name: jname,
+                    motor_id,
+                    before: c.before.timeout_raw,
+                    after: c.readback.timeout_raw,
+                });
             }
             Err(batch_err) => {
                 let msg = batch_err.error.to_string();
+                if batch_err.uncertain.is_empty() {
+                    tracing::warn!(
+                        "Startup TIMEOUT restore stopped before {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (leaving untouched; enable will refuse with MOTOR_TIMEOUT_UNSET)",
+                        j + 1
+                    );
+                    report.failed.push((j, msg));
+                    break;
+                }
                 tracing::warn!(
                     "Startup TIMEOUT restore failed on {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (leaving untouched; enable will refuse with MOTOR_TIMEOUT_UNSET)",
                     j + 1
@@ -244,8 +239,11 @@ impl SupervisorInner {
             if drv.commissioning_ext().is_none() {
                 return;
             }
-            match gather_startup_rest_and_disarm_proof(&config, drv, &arm_joints) {
-                Ok(()) => disarmed_confirmed = true,
+            let gather_done_at = match gather_startup_rest_and_disarm_proof(&config, drv, &arm_joints) {
+                Ok(ts) => {
+                    disarmed_confirmed = true;
+                    ts
+                }
                 Err((disarmed, reason)) => {
                     disarmed_confirmed = disarmed;
                     tracing::warn!(
@@ -254,12 +252,13 @@ impl SupervisorInner {
                     report.skipped_reason = Some(reason);
                     return;
                 }
-            }
+            };
             restore_startup_timeout_joints(
                 &config,
                 drv,
                 &targets,
                 &arm_joints,
+                gather_done_at,
                 &|| self.estop_pending() || self.e_stop_latched.load(Ordering::SeqCst),
                 &mut report,
             );

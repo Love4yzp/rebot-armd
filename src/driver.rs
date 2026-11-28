@@ -2548,6 +2548,24 @@ pub trait ArmDriver: Send {
         None
     }
 
+    /// Startup-only zero-to-expected RAM `RID_TIMEOUT` write for a single joint: re-verifies
+    /// whole-arm disarm (all axes `state == 0` on fresh feedback strictly newer than
+    /// `gather_done_at`), stationary, canonical `RestPoseEnvelope`, E-stop/stop stamp, and that
+    /// the target joint's latest `RID_TIMEOUT` readback is still `0` immediately before emitting
+    /// `0x55`. Any precondition change emits zero write frames and returns `uncertain: []`.
+    fn commission_startup_timeout_zero_only(
+        &mut self,
+        joint: usize,
+        _counts: u32,
+        _gather_done_at: Instant,
+        _estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<crate::mit::TimeoutCommissioning, crate::mit::TimeoutBatchError> {
+        Err(crate::mit::TimeoutBatchError {
+            not_attempted: vec![joint],
+            ..ArmDriverError::Protocol("startup TIMEOUT restore not supported by this driver".into()).into()
+        })
+    }
+
     /// Aborts a pending non-protective disable handshake ONLY if no disable frame has been
     /// transmitted yet (`!disable_frames_dispatched()`). Returns `true` when aborted or idle,
     /// and `false` when disable frames have already been dispatched or the disable is protective

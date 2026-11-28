@@ -605,3 +605,196 @@ async fn w1safe_startup_restore_mit_configured_profile_restores_before_mit_gate_
     assert_eq!(st, SafetyState::Armed);
     assert!(inner.is_torqued && inner.mit_gate_error.is_none());
 }
+
+/// Thin `CanTransport` wrapper around `FakeBus` that invokes `on_after_tx` AFTER `FakeBus::transmit`
+/// drops its mutex, allowing deterministic mid-transaction state mutations (e.g. during
+/// `identity_of` or between J1 and J2 writes) without mutex re-entrancy.
+#[derive(Clone)]
+struct InterceptBus {
+    inner: FakeBus,
+    on_after_tx: Arc<Mutex<Box<dyn FnMut(&armd::transport::CanFrame, &FakeBus) + Send>>>,
+}
+
+impl InterceptBus {
+    fn new<F>(inner: FakeBus, on_after_tx: F) -> Self
+    where
+        F: FnMut(&armd::transport::CanFrame, &FakeBus) + Send + 'static,
+    {
+        Self {
+            inner,
+            on_after_tx: Arc::new(Mutex::new(Box::new(on_after_tx))),
+        }
+    }
+}
+
+impl armd::transport::CanTransport for InterceptBus {
+    fn clock(&self) -> Option<Arc<dyn armd::transport::DriverClock>> {
+        self.inner.clock()
+    }
+    fn supports_bounded_flush(&self) -> bool {
+        self.inner.supports_bounded_flush()
+    }
+    fn supports_nonblocking_rt(&self) -> bool {
+        self.inner.supports_nonblocking_rt()
+    }
+    fn transmit(&mut self, frame: &armd::transport::CanFrame) -> Result<(), armd::transport::TransportError> {
+        let res = self.inner.transmit(frame);
+        if res.is_ok() {
+            (self.on_after_tx.lock().unwrap())(frame, &self.inner);
+        }
+        res
+    }
+    fn receive(&mut self) -> Result<armd::transport::CanFrame, armd::transport::TransportError> {
+        self.inner.receive()
+    }
+    fn receive_timestamped(
+        &mut self,
+    ) -> Result<(armd::transport::CanFrame, Option<std::time::Instant>), armd::transport::TransportError> {
+        self.inner.receive_timestamped()
+    }
+    fn flush(&mut self) -> Result<(), armd::transport::TransportError> {
+        self.inner.flush()
+    }
+    fn flush_is_noop(&self) -> bool {
+        self.inner.flush_is_noop()
+    }
+}
+
+fn make_intercept_dm_driver(bus: InterceptBus, cfg: &ArmConfig) -> DamiaoArmDriver<InterceptBus> {
+    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+        .with_joint_limits(b601_limits())
+        .unwrap()
+        .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())
+        .unwrap()
+        .with_timeout_verification(cfg.expected_timeout_counts.clone())
+        .unwrap();
+    let rc = drv.check_mapping_ranges();
+    assert_eq!(rc.status, RangeCheckStatus::Passed);
+    drv
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zero_immediately_before_each_0x55() {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 600_000,
+        ..ArmConfig::rebot_dm()
+    };
+
+    // Subcase 1..4: mutate state AFTER initial gather + scan, right during J1's pre-write
+    // identity read (2nd time RID_TIMEOUT is read from J1), so any pre-call check already passed!
+    // Every subcase must emit ZERO 0x55 frames, stop the restore loop (not touching J2..J6),
+    // and emit a WARN log.
+    let pre_j1_cases: &[(&str, fn(&mut mit_support::FakeBusState, &ArmConfig))] = &[
+        ("enabled_mid_identity", |s, _cfg| {
+            s.motors[2].enabled = true; // J3 flips to state=1 during J1 identity_of
+        }),
+        ("moved_off_rest_mid_identity", |s, cfg| {
+            s.motors[1].q = cfg.home_positions[1] + 0.25; // J2 moves off rest during J1 identity_of
+        }),
+        ("moving_velocity_mid_identity", |s, _cfg| {
+            s.motors[0].v = 0.05; // J1 starts moving during J1 identity_of
+        }),
+        ("feedback_muted_after_gather", |s, _cfg| {
+            // J3 stops answering 0xCC polls (cached gather feedback is still < 100 ms old!)
+            s.motors[2].no_feedback = true;
+        }),
+    ];
+
+    for (label, mutate) in pre_j1_cases {
+        let (bus, _clock) = make_clocked_bus();
+        let cfg_clone = cfg.clone();
+        let mut j1_timeout_reads = 0usize;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+            if frame.id == 0x7FF
+                && frame.data[2] == damiao::REG_READ
+                && frame.data[3] == damiao::RID_TIMEOUT
+                && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
+            {
+                j1_timeout_reads += 1;
+                // Read #1 = initial scan in restore_startup_timeout_joints;
+                // Read #2 = identity_of(0) inside the per-joint write call, right before 0x55!
+                if j1_timeout_reads == 2 {
+                    inner.with(|s| mutate(s, &cfg_clone));
+                }
+            }
+        });
+        let drv = make_intercept_dm_driver(ibus, &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let (report, logs) = {
+            let mut inner = sup.inner().write().await;
+            with_captured_logs(|| inner.startup_restore_motor_timeout())
+        };
+        assert!(
+            count_timeout_writes(&bus).is_empty(),
+            "[{label}] must send 0 TIMEOUT 0x55 frames when state changed before send, got: {:?}",
+            count_timeout_writes(&bus)
+        );
+        assert!(
+            report.restored.is_empty(),
+            "[{label}] must restore 0 joints, got: {report:?}"
+        );
+        assert_eq!(
+            report.failed.len(),
+            1,
+            "[{label}] must stop restore after J1 without attempting J2..J6, got: {:?}",
+            report.failed
+        );
+        assert_eq!(report.failed[0].0, 0);
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")),
+            "[{label}] must emit a WARN log, got:\n{logs}"
+        );
+    }
+
+    // Subcase 5: J2's RID_TIMEOUT changes from 0 to non-zero (500) between the initial scan and
+    // J2's write (triggered right when J1's 0x55 is sent). J1 succeeds, J2 is NOT overwritten
+    // (stays 500, 0x55 NOT sent for J2), and restore STOPS before J3..J6!
+    let (bus, _clock) = make_clocked_bus();
+    let mut fired = false;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+        if !fired
+            && frame.id == 0x7FF
+            && frame.data[2] == damiao::REG_WRITE
+            && frame.data[3] == damiao::RID_TIMEOUT
+            && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
+        {
+            fired = true;
+            inner.with(|s| s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 500));
+        }
+    });
+    let drv = make_intercept_dm_driver(ibus, &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    bus.clear_log();
+
+    let (report, logs) = {
+        let mut inner = sup.inner().write().await;
+        with_captured_logs(|| inner.startup_restore_motor_timeout())
+    };
+    assert_eq!(
+        count_timeout_writes(&bus),
+        vec![(1, 2000)],
+        "only J1 may be written; J2 (now non-zero 500) and J3..J6 must receive 0 writes"
+    );
+    assert_eq!(report.restored.len(), 1);
+    assert_eq!(report.restored[0].joint, 0);
+    assert_eq!(
+        bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)),
+        500,
+        "J2 non-zero TIMEOUT=500 must never be overwritten"
+    );
+    assert_eq!(
+        bus.with(|s| s.motors[2].reg_u32(damiao::RID_TIMEOUT)),
+        0,
+        "restore must stop on J2 change without touching J3..J6"
+    );
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.failed[0].0, 1);
+    assert!(
+        logs.lines().any(|l| l.contains("WARN")),
+        "must emit a WARN log when J2 TIMEOUT changed to non-zero, got:\n{logs}"
+    );
+}
