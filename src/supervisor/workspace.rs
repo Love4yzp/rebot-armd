@@ -771,20 +771,13 @@ impl SupervisorInner {
         }
     }
 
-    /// Zero-allocation RT quintic sweep returning static error codes on both acceptance and
-    /// refusal; preserves the structured refusal witness (`constraint_id`, `geometry_id`,
-    /// `violation_phase`, `reason`) in the preallocated `self.workspace_violation` buffer and
-    /// fails closed without allocating on oversized/undersized inputs on RT.
-    /// Shared per-tick RT certificate budget (F6): resets once per control tick (`sim_time_s`),
-    /// so every certificate check within the same tick shares one `MAX_RT_CERT_WORK` cap.
-    /// Resets the single per-release RT certification budget (`primary + reserved fallback`) at the
-    /// `ControlLoop` release boundary so admission/install, streams, and output share one budget
-    /// without per-helper `default_rt()` allocations or `sim_time_s` reset drift.
+    /// Resets the single per-release RT certification budget (`install + lead + fallback`) at the
+    /// `ControlLoop` release boundary so install, streams/lead, and braking fallback draw from
+    /// independent slices of one release budget without any `sim_time_s`-keyed reset.
     #[inline]
     pub fn begin_release_cert_budget(&mut self) {
         self.tracking.release_cert_budget = crate::chain::RtReleaseCertBudget::default_rt();
         self.tracking.release_cert_active = true;
-        self.tracking.release_cert_sim_bits = None;
         self.tracking.last_tick_cert_cells = 0;
     }
 
@@ -796,44 +789,60 @@ impl SupervisorInner {
     }
 
     #[inline]
-    fn ensure_release_cert_budget(&mut self) {
-        if self.tracking.release_cert_active {
-            return;
-        }
-        if self.sim_time_s == 0.0 {
-            self.tracking.release_cert_budget = crate::chain::RtReleaseCertBudget::default_rt();
-            self.tracking.release_cert_sim_bits = None;
-            return;
-        }
-        let key = self.sim_time_s.to_bits();
-        if self.tracking.release_cert_sim_bits != Some(key) {
-            self.tracking.release_cert_sim_bits = Some(key);
-            self.tracking.release_cert_budget = crate::chain::RtReleaseCertBudget::default_rt();
+    pub(crate) fn take_install_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.install
+        } else {
+            crate::chain::RtCertBudget::default_install_rt()
         }
     }
 
     #[inline]
-    pub(crate) fn take_primary_cert_budget(&mut self) -> crate::chain::RtCertBudget {
-        self.ensure_release_cert_budget();
-        self.tracking.release_cert_budget.primary
+    pub(crate) fn put_install_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.install = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
     }
 
     #[inline]
-    pub(crate) fn put_primary_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
-        self.tracking.release_cert_budget.primary = budget;
-        self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+    pub(crate) fn take_lead_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.lead
+        } else {
+            crate::chain::RtCertBudget::default_lead_rt()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_lead_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.lead = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
     }
 
     #[inline]
     pub(crate) fn take_fallback_cert_budget(&mut self) -> crate::chain::RtCertBudget {
-        self.ensure_release_cert_budget();
-        self.tracking.release_cert_budget.fallback
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.fallback
+        } else {
+            crate::chain::RtCertBudget::default_fallback_rt()
+        }
     }
 
     #[inline]
     pub(crate) fn put_fallback_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
-        self.tracking.release_cert_budget.fallback = budget;
-        self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        if self.tracking.release_cert_active || self.rt_executor_owned {
+            self.tracking.release_cert_budget.fallback = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
     }
 
     #[inline]
@@ -955,7 +964,7 @@ impl SupervisorInner {
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
-        let mut budget = self.take_primary_cert_budget();
+        let mut budget = self.take_install_cert_budget();
         let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
@@ -987,7 +996,7 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
-        self.put_primary_cert_budget(budget);
+        self.put_install_cert_budget(budget);
         match (result, detail_slot) {
             (Ok(()), Some(spare)) => {
                 if self.workspace_violation_spare.is_none() { self.workspace_violation_spare = Some(spare); }
@@ -1034,7 +1043,7 @@ impl SupervisorInner {
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
-        let mut budget = self.take_primary_cert_budget();
+        let mut budget = self.take_install_cert_budget();
         let ws_rev = self.workspace_revision;
         let auth_epoch = self.safety.epoch_id();
         let rt_owned = self.rt_executor_owned;
@@ -1073,7 +1082,7 @@ impl SupervisorInner {
             out
         })();
         self.ws_eval_bufs = bufs;
-        self.put_primary_cert_budget(budget);
+        self.put_install_cert_budget(budget);
         match (result, detail_slot) {
             (Ok(()), Some(spare)) | (Err(MeasuredStartFenceErr::PlanStale), Some(spare)) => {
                 if self.workspace_violation_spare.is_none() { self.workspace_violation_spare = Some(spare); }

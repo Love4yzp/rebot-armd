@@ -25,14 +25,24 @@ pub const MAX_RT_CERT_SLOTS: usize = k::MAX_STACK_WORKSPACE_SLOTS;
 pub const MAX_CERT_INTRUDING_SLOTS: usize = 32;
 /// RT joint cap (`MAX_CHAIN_JOINTS` = 8).
 pub const MAX_RT_CERT_JOINTS: usize = MAX_CHAIN_JOINTS;
-/// Total primary RT proof work cap across admission/install, streams, and lead output per release:
-/// 8 cells × 256 slots × 8 joints.
+/// Default single-segment / non-RT proof work cap: 8 cells × 256 slots × 8 joints.
 pub const MAX_RT_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Reserved per-release RT proof work slice dedicated to braking fallback so primary lead/install
-/// candidates cannot starve same-release braking (4 cells × 256 slots × 8 joints).
-pub const MAX_RT_FALLBACK_CERT_WORK: usize = 4 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Total per-release RT proof work cap (`primary + fallback`, 12 max-cap cells).
-pub const MAX_RT_RELEASE_CERT_WORK: usize = MAX_RT_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK;
+/// Dedicated per-release RT proof work slice for once-per-move install certification
+/// (`certify_quintic_inline_rt` / `verify_live_bridge_for_certificate_rt`):
+/// 8 max-cap cells (16,384 work; fits a full 20-segment quintic at 110 slots × 7 joints = 15,400).
+pub const MAX_RT_INSTALL_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+/// Dedicated per-release RT proof work slice for per-tick stream / lead / ramp-out certification
+/// (separate from install and braking fallback so installs cannot starve the first lead step):
+/// 2 max-cap cells (4,096 work; fits 5 cells at 110×7 and 2 full cells at 256×8 while keeping the
+/// composite worst-case release comfortably under the 5 ms SG2002 budget).
+pub const MAX_RT_LEAD_CERT_WORK: usize = 2 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+/// Reserved per-release RT proof work slice dedicated to braking fallback so install and lead
+/// candidates cannot starve same-release braking (2 max-cap cells = 4,096 work; total release
+/// work remains 12 max-cap cells = 24,576).
+pub const MAX_RT_FALLBACK_CERT_WORK: usize = 2 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+/// Total per-release RT proof work cap (`install + lead + fallback`).
+pub const MAX_RT_RELEASE_CERT_WORK: usize =
+    MAX_RT_INSTALL_CERT_WORK + MAX_RT_LEAD_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK;
 /// Off-thread whole-plan Cartesian cell cap (400 segments × 8 + 8 bridge cells).
 pub const MAX_OFF_THREAD_CARTESIAN_CELLS: usize = 3_208;
 /// Fixed segment count for quintic certification (matches 21 uniform knots).
@@ -181,6 +191,18 @@ impl RtCertBudget {
         Self::new(MAX_RT_CERT_WORK)
     }
 
+    pub const fn default_install_rt() -> Self {
+        Self::new(MAX_RT_INSTALL_CERT_WORK)
+    }
+
+    pub const fn default_lead_rt() -> Self {
+        Self::new(MAX_RT_LEAD_CERT_WORK)
+    }
+
+    pub const fn default_fallback_rt() -> Self {
+        Self::new(MAX_RT_FALLBACK_CERT_WORK)
+    }
+
     #[inline]
     pub fn can_charge(&self, slots: usize, arm_dof: usize) -> bool {
         let cost = slots.saturating_mul(arm_dof.max(1));
@@ -199,12 +221,15 @@ impl RtCertBudget {
     }
 }
 
-/// Single per-release RT certification budget split into a primary slice (shared across
-/// admission/install, servo/policy streams, lead tracking, and ramp-out) and a fixed reserved
-/// braking-fallback slice so primary candidates cannot starve same-release braking.
+/// Single per-release RT certification budget split into three independent slices:
+/// - `install`: once-per-move inline quintic & live-bridge admission checks,
+/// - `lead`: per-tick servo/policy stream, tracking lead, and ramp-out checks,
+/// - `fallback`: reserved braking-fallback slice so install/lead cannot starve braking.
+/// Per-release total work = `install + lead + fallback`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtReleaseCertBudget {
-    pub primary: RtCertBudget,
+    pub install: RtCertBudget,
+    pub lead: RtCertBudget,
     pub fallback: RtCertBudget,
 }
 
@@ -217,21 +242,23 @@ impl Default for RtReleaseCertBudget {
 impl RtReleaseCertBudget {
     pub const fn default_rt() -> Self {
         Self {
-            primary: RtCertBudget::new(MAX_RT_CERT_WORK),
-            fallback: RtCertBudget::new(MAX_RT_FALLBACK_CERT_WORK),
+            install: RtCertBudget::default_install_rt(),
+            lead: RtCertBudget::default_lead_rt(),
+            fallback: RtCertBudget::default_fallback_rt(),
         }
     }
 
-    pub const fn new(primary_work: usize, fallback_work: usize) -> Self {
+    pub const fn new(install_work: usize, lead_work: usize, fallback_work: usize) -> Self {
         Self {
-            primary: RtCertBudget::new(primary_work),
+            install: RtCertBudget::new(install_work),
+            lead: RtCertBudget::new(lead_work),
             fallback: RtCertBudget::new(fallback_work),
         }
     }
 
     #[inline]
     pub const fn total_cells_used(&self) -> usize {
-        self.primary.cells_used + self.fallback.cells_used
+        self.install.cells_used + self.lead.cells_used + self.fallback.cells_used
     }
 }
 
@@ -2152,6 +2179,49 @@ impl WorkspaceEvaluator<'_> {
         self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c0, phase)
     }
 
+    /// Evaluates one pose into `bufs.scratch_c0` with zero heap allocations.
+    pub fn eval_into_bufs_rt(
+        &self,
+        q: &[f32],
+        phase: &'static str,
+        bufs: &mut EvalBufs,
+    ) -> Result<(), WorkspaceFailureRt> {
+        self.eval_into_slice_rt(q, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)
+    }
+
+    /// Runs the legacy inside-start adaptive linear sweep using preallocated scratch in `bufs`
+    /// with zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_linear_step_bufs_rt(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        c_a: &[f64],
+        min_depths: &mut [f64],
+        remaining_budget: &mut usize,
+        max_budget: usize,
+        phase: &'static str,
+        bufs: &mut EvalBufs,
+    ) -> Result<(), WorkspaceFailureRt> {
+        self.sweep_linear_step_rt(
+            a,
+            b,
+            c_a,
+            min_depths,
+            remaining_budget,
+            max_budget,
+            phase,
+            phase,
+            &mut bufs.scratch_c1,
+            &mut bufs.scratch_cm,
+            &mut bufs.sweep_slab,
+            &mut bufs.sweep_stack,
+            &mut bufs.sweep_free,
+            &mut bufs.geom_bounds,
+            &mut bufs.world_caps,
+        )
+    }
+
     /// Zero-allocation install-time verification of the live `live_measured -> cmd_start` bridge
     /// against `cert`'s binding tuple (`curve`, `workspace_revision`, `authority_epoch`, `dof`)
     /// and entry slot history, followed by exact terminal progress check against `live_measured`
@@ -2190,9 +2260,11 @@ impl WorkspaceEvaluator<'_> {
                 phase,
             }));
         }
-        // G4: Charge BEFORE any FK evaluation (endpoint or bridge) so an exhausted budget fails
-        // closed with PlanStale and performs 0 FK evaluations.
-        if n > 0 && !budget.charge_cell(n, arm_dof) {
+        // J4 + G4: When `live_measured == cmd_start`, there is no bridge segment to certify so
+        // charge nothing (0 cells). Only when a distinct live bridge exists do we charge cell 0
+        // BEFORE any FK evaluation so an exhausted budget fails closed with PlanStale and 0 FKs.
+        let distinct_bridge = Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some();
+        if distinct_bridge && n > 0 && !budget.charge_cell(n, arm_dof) {
             return Err(BridgeVerifyErr::PlanStale);
         }
         // 1. Evaluate live_measured -> start_depths in scratch_min_d.
@@ -2210,7 +2282,7 @@ impl WorkspaceEvaluator<'_> {
             .map_err(BridgeVerifyErr::WorkspaceViolation)?;
 
         // 3. If live_measured differs from cmd_start, certify the live bridge (cell 0 precharged above).
-        if Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some() {
+        if distinct_bridge {
             let dof = live_measured.len().min(cmd_start.len()).min(MAX_CHAIN_JOINTS);
             self.eval_into_slice_rt(cmd_start, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
                 .map_err(BridgeVerifyErr::WorkspaceViolation)?;

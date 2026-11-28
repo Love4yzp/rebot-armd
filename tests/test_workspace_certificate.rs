@@ -1202,7 +1202,7 @@ fn f4_gt32_intruding_slots_refused_at_prepare_with_witness() {
 fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
     use armd::chain::{
         BridgeVerifyErr, CertCurveKind, EvalBufs, RtCertBudget, WorkspaceEvaluator,
-        MAX_RT_CERT_WORK,
+        MAX_RT_FALLBACK_CERT_WORK,
     };
     use armd::trajectory::TrajectoryPlanner;
 
@@ -1320,10 +1320,10 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
         inner.tracking.fallback_ramp = Some(ramp);
 
         let _obs = inner.tick(0.02);
-        let max_cells_in_budget = MAX_RT_CERT_WORK / (256 * cfg.arm_model.arm_dof());
+        let max_cells_in_budget = MAX_RT_FALLBACK_CERT_WORK / (256 * cfg.arm_model.arm_dof());
         assert!(
             inner.tracking.last_tick_cert_cells > 0 && inner.tracking.last_tick_cert_cells <= max_cells_in_budget,
-            "F6: shared per-tick budget must cap total cells across all fallback candidates & segments to <= {max_cells_in_budget}, got {}",
+            "F6: fallback slice budget must cap total cells across all fallback candidates & segments to <= {max_cells_in_budget}, got {}",
             inner.tracking.last_tick_cert_cells
         );
     }
@@ -1739,15 +1739,18 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
         let traj_ok = TrajectoryPlanner::plan(&q0, &zeros, &q_up, &zeros, Some(0.4), &cfg.limits).unwrap();
         let cert = eval.certify_quintic_from_measured(Some(&q0), &traj_ok, 1, 1, "g4").unwrap();
 
-        // With 0 remaining budget, even a violating endpoint `q_deeper` must return PlanStale BEFORE FK!
+        // With 0 remaining budget and a distinct live bridge (`q_drifted != q0`), even a violating
+        // endpoint `q_deeper` must return PlanStale BEFORE FK!
+        let mut q_drifted = q0;
+        q_drifted[0] += 0.005;
         let mut b0 = RtCertBudget::new(0);
         let bridge_res = eval.verify_live_bridge_for_certificate_rt(
-            &cert, CertCurveKind::Quintic, &q0, &q0, &q_deeper, 1, 1, 7, &mut b0, "g4", &mut bufs,
+            &cert, CertCurveKind::Quintic, &q_drifted, &q0, &q_deeper, 1, 1, 7, &mut b0, "g4", &mut bufs,
         );
         assert_eq!(
             bridge_res,
             Err(BridgeVerifyErr::PlanStale),
-            "G4: verify_live_bridge_for_certificate_rt with 0 budget must fail closed PlanStale BEFORE endpoint FK, got {bridge_res:?}"
+            "G4: verify_live_bridge_for_certificate_rt with 0 budget and distinct bridge must fail closed PlanStale BEFORE endpoint FK, got {bridge_res:?}"
         );
         assert_eq!(b0.cells_used, 0);
 
@@ -2073,5 +2076,272 @@ fn j1_linear_two_rounding_pad_and_accepted_monotone_shortcut_near_threshold() {
         assert!(res.is_ok(), "J1 Case 3b monotone deepening within tol must accept: {res:?}");
         assert_eq!(bud.cells_used, 1, "J1 Case 3b monotone shortcut must prove in 1 cell");
     }
+}
+
+/// J4(a): Install certificate gets its own slice separate from the per-tick lead slice:
+/// a 20-segment quintic install + the first lead step in ONE release at 110 slots × 7 joints
+/// (`20 × 110 × 7 = 15,400` install work + `2 × 110 × 7 = 1,540` lead work = `16,940 > 16,384`)
+/// MUST succeed with zero `ReturnUnverified` from budget sharing.
+#[test]
+fn j4_install_and_lead_separate_slices_110slots_7dof_same_release() {
+    use armd::chain::{ChainJointSpec, ChainSpec, KinematicChain};
+    use armd::rt_core::requests::actions::{
+        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
+    };
+    use armd::tracking::JointTrackingJoint;
+
+    // Build a 7-DOF URDF arm (`arm_dof == 7`, `dof == 7`, `gripper_joint = None`).
+    let mut xml = String::from(r#"<robot name="j4_7dof"><link name="base_link"/>"#);
+    let axes = ["0 0 1", "0 1 0", "0 1 0", "0 1 0", "1 0 0", "0 1 0", "0 0 1"];
+    let xyzs = ["0 0 0.08", "0 0 0.06", "0.14 0 0.02", "0.12 0 0.01", "0.09 0 0", "0.07 0 0", "0.05 0 0"];
+    let mut spec_joints = Vec::new();
+    for j in 0..7 {
+        let parent = if j == 0 { "base_link".to_string() } else { format!("link_{j}") };
+        let child = format!("link_{}", j + 1);
+        let jname = format!("j{}", j + 1);
+        xml.push_str(&format!(
+            r#"<link name="{child}"/><joint name="{jname}" type="revolute"><parent link="{parent}"/><child link="{child}"/><origin xyz="{}" rpy="0 0 0"/><axis xyz="{}"/><limit lower="-3.14" upper="3.14" effort="10" velocity="3"/></joint>"#,
+            xyzs[j], axes[j]
+        ));
+        spec_joints.push(ChainJointSpec { urdf_joint: jname, sign: 1.0, offset_rad: 0.0 });
+    }
+    xml.push_str("</robot>");
+    let spec = ChainSpec {
+        base_link: "base_link".into(),
+        tip_link: "link_7".into(),
+        tip_rpy_rad: [0.0; 3],
+        canonical_end_frame: false,
+        joints: spec_joints,
+    };
+    let model = ArmModel::Chain(Arc::new(
+        KinematicChain::from_urdf_str(&xml, &spec).expect("valid 7-DOF URDF"),
+    ));
+    assert_eq!(model.arm_dof(), 7);
+
+    let q0: [f32; 7] = [0.0, 0.30, 0.25, 0.15, 0.0, 0.10, 0.0];
+    let p0 = model.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let up_sign = if model.fk_f32(&q_probe).unwrap().p[2] > p0[2] { 1.0f32 } else { -1.0f32 };
+    let mut q_goal = q0;
+    q_goal[1] += up_sign * 0.08;
+    assert!(model.fk_f32(&q_goal).unwrap().p[2] > p0[2] + 0.015, "goal must move upward");
+
+    let mut cfg = base_cfg();
+    cfg.kinematics = Some(armd::model::KinematicsModel::Urdf);
+    cfg.gravity_model = None;
+    cfg.gravity_comp = None;
+    cfg.model_offsets_rad = None;
+    cfg.gripper_policy = None;
+    cfg.resting_pose = None;
+    cfg.chain = Some(spec);
+    cfg.arm_model = model;
+    cfg.dof = 7;
+    cfg.gripper_joint = None;
+    let mut jt = JointTrackingConfig::rebot_dm();
+    jt.enabled = true;
+    jt.joints.push(JointTrackingJoint::default()); // 7 arm joints
+    for j in &mut jt.joints {
+        j.strategy = TrackingStrategy::Position;
+    }
+    jt.joints[1].strategy = TrackingStrategy::PositionLead;
+    jt.joints[1].lag_s = 0.68;
+    jt.joints[1].max_lead_rad = 0.03;
+    cfg.joint_tracking = Some(jt);
+
+    // 10 end geometries (end_origin + 9 check points) × 11 slots/geom (7 box/floor + 4 keepouts) = 110 slots exact!
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.max_reach_m = None;
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.floor_z_m = (p0[2] + 0.005) as f32; // start 5 mm below floor_z so both install and lead run certificate
+    ws.box_min_m = [-2.0, -2.0, -2.0];
+    ws.box_max_m = [2.0, 2.0, 2.0];
+    ws.check_points_end_m = (1..=9).map(|i| [(i as f32) * 0.001, 0.0, 0.0]).collect();
+    ws.keepout_boxes = (0..4)
+        .map(|bi| {
+            let b = 2.0 + (bi as f32) * 0.15;
+            KeepoutBox { name: format!("j4_ko_{bi}"), min_m: [b, b, b], max_m: [b + 0.05, b + 0.05, b + 0.05] }
+        })
+        .collect();
+    {
+        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+        assert_eq!(ev.total_slots, 110, "J4 test must have exact 110 slots");
+    }
+
+    let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+    let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
+    inner.lease_enabled = false;
+    inner.rt_executor_owned = true;
+    let s0 = inner.current_admission_stamp();
+    inner.check_admission(s0).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+    inner.commanded_positions = q0.to_vec();
+    inner.measured_positions = q0.to_vec();
+    inner.target_positions = q0.to_vec();
+    inner.prewarm_rt_buffers();
+    inner.tracking.record_issued(q0.to_vec(), vec![0.0; 7]);
+
+    let mut start_arr = [0.0f32; 8];
+    let mut tgt_arr = [0.0f32; 8];
+    let mut vel_arr = [1.0f32; 8];
+    start_arr[..7].copy_from_slice(&q0);
+    tgt_arr[..7].copy_from_slice(&q_goal);
+    for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
+
+    // ONE single release: install (20 segments × 110 × 7 = 15,400 work) + first lead step (2 × 110 × 7 = 1,540 work).
+    inner.begin_release_cert_budget();
+    let s1 = inner.current_admission_stamp();
+    let snap = ActionSnapshot::from_inner(&inner, s1, Instant::now() + Duration::from_secs(5));
+    let ctx = OwnerCheckCtx::for_legacy(&inner);
+    let inst = install_move_joint(
+        &mut inner,
+        &snap.stamp,
+        &ctx,
+        JointInstallPayload::Rt {
+            kind: PreparedActionKind::MoveToJoint,
+            dof: 7,
+            start: start_arr,
+            v0: [0.0; 8],
+            target: tgt_arr,
+            duration_s: 0.4,
+            max_velocity: vel_arr,
+            power_scale: None,
+            settle: false,
+            approach_then: None,
+            checked_joints: None,
+        },
+    );
+    assert!(inst.is_ok(), "J4: 20-seg quintic install at 110x7 must succeed: {inst:?}");
+    inner.tick_control(0.02);
+    inner.end_release_cert_budget();
+
+    assert!(
+        matches!(*inner.safety.state(), SafetyState::Armed | SafetyState::Moving),
+        "J4: first lead step in same release after 110x7 install must NOT fault/ReturnUnverified: state={:?} fault={:?} ws={:?}",
+        inner.safety.state(),
+        inner.safety.fault(),
+        inner.workspace_violation
+    );
+    assert!(inner.safety.fault().is_none(), "J4: no fault expected: {:?}", inner.safety.fault());
+    assert!(
+        inner.workspace_violation.is_none(),
+        "J4: no workspace_violation expected: {:?}",
+        inner.workspace_violation
+    );
+}
+
+/// J4(b): `verify_live_bridge_for_certificate_rt` charges 0 cells when `live_measured == cmd_start`.
+#[test]
+fn j4_bridge_same_pose_zero_charge() {
+    use armd::chain::{CertCurveKind, EvalBufs, RtCertBudget, WorkspaceEvaluator};
+    use armd::trajectory::TrajectoryPlanner;
+
+    let q0 = INSPECT;
+    let mut q_goal = q0;
+    q_goal[0] += 0.05;
+    let cfg = base_cfg();
+    let ws = cfg.workspace.as_ref().unwrap();
+    let mut bufs = EvalBufs::default();
+    bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+    let eval = WorkspaceEvaluator::new_with_tcp_in(
+        &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut bufs,
+    );
+    let zeros = [0.0f32; 7];
+    let traj = TrajectoryPlanner::plan(&q0, &zeros, &q_goal, &zeros, Some(0.5), &cfg.limits).unwrap();
+    let cert = eval.certify_quintic_from_measured(Some(&q0), &traj, 1, 1, "j4_same").unwrap();
+
+    let mut b = RtCertBudget::default_rt();
+    let work_before = b.remaining_work;
+    eval.verify_live_bridge_for_certificate_rt(
+        &cert, CertCurveKind::Quintic, &q0, &q0, &q_goal, 1, 1, 7, &mut b, "j4_same", &mut bufs,
+    )
+    .expect("same-pose bridge must succeed");
+    eval.recycle(&mut bufs);
+    assert_eq!(b.cells_used, 0, "J4: same-pose bridge (measured == cmd_start) must charge 0 cells");
+    assert_eq!(b.remaining_work, work_before, "J4: same-pose bridge must not deduct remaining_work");
+}
+
+/// J4(c): Outside a release at `sim_time_s == 0.0`, repeated RT installs do NOT reset the budget
+/// keyed on `sim_time_s == 0.0` (reset uses the release budget API only).
+#[test]
+fn j4_no_sim_time_zero_reset_outside_release() {
+    use armd::rt_core::requests::actions::{
+        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
+    };
+
+    let q0 = INSPECT;
+    let mut q_goal = q0;
+    q_goal[0] += 0.05;
+    let mut cfg = base_cfg();
+    // Compact workspace so two 20-segment installs both fit inside one install slice when accumulated.
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.keepout_boxes.clear();
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+    let mut inner = SupervisorInner::new(cfg.clone());
+    inner.lease_enabled = false;
+    inner.rt_executor_owned = true;
+    let s0 = inner.current_admission_stamp();
+    inner.check_admission(s0).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+    inner.commanded_positions = q0.to_vec();
+    inner.measured_positions = q0.to_vec();
+    inner.target_positions = q0.to_vec();
+    inner.prewarm_rt_buffers();
+    // NOTE: Do NOT call `tick()` or `begin_release_cert_budget()`: `sim_time_s == 0.0`!
+    let mut start_arr = [0.0f32; 8];
+    let mut tgt_arr = [0.0f32; 8];
+    let mut vel_arr = [1.0f32; 8];
+    start_arr[..7].copy_from_slice(&q0);
+    tgt_arr[..7].copy_from_slice(&q_goal);
+    for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
+
+    let run_install = |inner: &mut SupervisorInner| {
+        let s = inner.current_admission_stamp();
+        let snap = ActionSnapshot::from_inner(inner, s, Instant::now() + Duration::from_secs(5));
+        let ctx = OwnerCheckCtx::for_legacy(inner);
+        install_move_joint(
+            inner,
+            &snap.stamp,
+            &ctx,
+            JointInstallPayload::Rt {
+                kind: PreparedActionKind::MoveToJoint,
+                dof: 7,
+                start: start_arr,
+                v0: [0.0; 8],
+                target: tgt_arr,
+                duration_s: 0.4,
+                max_velocity: vel_arr,
+                power_scale: None,
+                settle: false,
+                approach_then: None,
+                checked_joints: None,
+            },
+        )
+        .expect("install must succeed");
+    };
+    run_install(&mut inner);
+    let cells_1 = inner.tracking.last_tick_cert_cells;
+    assert!(cells_1 > 0, "first install must charge cells");
+    // Clear active trajectory without ticking so `sim_time_s` stays 0.0 for the 2nd install.
+    inner.stop_motion();
+    run_install(&mut inner);
+    let cells_2 = inner.tracking.last_tick_cert_cells;
+    assert_eq!(
+        cells_2,
+        cells_1 * 2,
+        "J4: outside a release at sim_time_s == 0.0, 2nd RT install must NOT reset budget (cells_1={cells_1}, cells_2={cells_2})"
+    );
+    // Resetting ONLY via the release budget API restores a fresh slice.
+    inner.stop_motion();
+    inner.begin_release_cert_budget();
+    run_install(&mut inner);
+    inner.end_release_cert_budget();
+    assert_eq!(
+        inner.tracking.last_tick_cert_cells, cells_1,
+        "J4: begin_release_cert_budget() must reset the release budget cleanly"
+    );
 }
 

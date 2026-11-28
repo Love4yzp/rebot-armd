@@ -318,10 +318,9 @@ pub struct TrackingRuntime {
     /// Total workspace sweep evaluations consumed on the most recent tick across
     /// primary evaluation and any rejection fallback.
     pub last_tick_sweep_evals: usize,
-    /// Single per-release RT certificate budget (primary + reserved fallback slice), reset at the
-    /// `ControlLoop` release boundary (or per distinct `sim_time_s` tick in legacy mode).
+    /// Single per-release RT certificate budget (`install + lead + fallback`), reset at the
+    /// `ControlLoop` release boundary (`begin_release_cert_budget` / `end_release_cert_budget`).
     pub(crate) release_cert_active: bool,
-    pub(crate) release_cert_sim_bits: Option<u64>,
     pub(crate) release_cert_budget: crate::chain::RtReleaseCertBudget,
     /// Total RT certificate cells consumed on the most recent release/tick across all checks.
     pub last_tick_cert_cells: usize,
@@ -1716,14 +1715,14 @@ impl crate::supervisor::SupervisorInner {
         if self.config.joint_tracking.is_none() {
             return Err(TrackingRejectRt::joint_limit_str("joint tracking config missing"));
         }
-        let mut cert_budget = self.take_primary_cert_budget();
+        let mut cert_budget = self.take_lead_cert_budget();
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let jt = self.config.joint_tracking.as_ref().unwrap();
         let res = self.compute_position_lead_output_inline_with_bufs(
             dt, jt, zero_lead, active_limits, budget, &mut cert_budget, &mut bufs,
         );
         self.ws_eval_bufs = bufs;
-        self.put_primary_cert_budget(cert_budget);
+        self.put_lead_cert_budget(cert_budget);
         res
     }
 
@@ -2347,7 +2346,7 @@ impl crate::supervisor::SupervisorInner {
         }
 
         let budget_start = *budget;
-        let mut cert_budget = self.take_primary_cert_budget();
+        let mut cert_budget = self.take_lead_cert_budget();
         let mut committed_ws_min_d = None;
         let mut committed_keepout_min_d = None;
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
@@ -2420,7 +2419,7 @@ impl crate::supervisor::SupervisorInner {
             inner_res
         })();
         self.ws_eval_bufs = bufs;
-        self.put_primary_cert_budget(cert_budget);
+        self.put_lead_cert_budget(cert_budget);
         ws_res?;
         let mut v_out = [0.0_f32; MAX_DOF];
         for i in 0..dof {

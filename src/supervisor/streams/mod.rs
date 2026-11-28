@@ -333,7 +333,7 @@ impl SupervisorInner {
         phase: &'static str,
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut budget = self.take_primary_cert_budget();
+        let mut budget = self.take_lead_cert_budget();
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -417,7 +417,7 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
-        self.put_primary_cert_budget(budget);
+        self.put_lead_cert_budget(budget);
         result.map(|updated| updated.then_some(updated_len))
     }
 

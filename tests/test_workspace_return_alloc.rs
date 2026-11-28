@@ -183,7 +183,9 @@ fn rt_workspace_return_acceptance_and_refusal_zero_alloc() {
     let (ok1, a1, fr1) = counted(|| {
         let r = inner.consume_target(&f_step1, &ctx(now));
         for k in 0..20 {
+            inner.begin_release_cert_budget();
             inner.tick_control(0.02);
+            inner.end_release_cert_budget();
             inner.fill_observation(0.04 + 0.02 * k as f64, &mut obs);
         }
         r
