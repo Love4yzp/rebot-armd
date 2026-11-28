@@ -474,6 +474,22 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         res
     }
 
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        struct ScalarDisableGuard<'a, C: CanTransport> {
+            drv: &'a mut DamiaoArmDriver<C>,
+            prev: bool,
+        }
+        impl<C: CanTransport> Drop for ScalarDisableGuard<'_, C> {
+            fn drop(&mut self) {
+                self.drv.motor_zero_scalar_disable = self.prev;
+            }
+        }
+        let prev = self.motor_zero_scalar_disable;
+        self.motor_zero_scalar_disable = true;
+        let guard = ScalarDisableGuard { drv: self, prev };
+        guard.drv.disable_torque(DisableKind::DisableRequested { started_at })
+    }
+
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
         if enabled {
             self.begin_enable()

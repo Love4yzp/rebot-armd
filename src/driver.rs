@@ -2420,6 +2420,14 @@ pub trait ArmDriver: Send {
         self.set_torque(false)
     }
 
+    /// Disable torque specifically for hardware motor-zero commissioning (`R2-M3`): enforces
+    /// the 1 s request lifetime + scalar `rest_pose_tolerance_rad` K=3 gate only (never the
+    /// canonical `RestPoseEnvelope`), matching RT `MotorZeroDisable`. Non-CAN drivers already
+    /// enforce the scalar in [`Self::disable_torque`].
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        self.disable_torque(DisableKind::DisableRequested { started_at })
+    }
+
     /// Start a torque transition without waiting for its confirmation. `Pending { wake }`: serve
     /// it with [`ArmDriver::poll_torque`] no later than `wake` (absolute, driver clock) until it
     /// returns `Done`; nothing else may be sent to the arm meanwhile except a disable, which

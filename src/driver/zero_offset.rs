@@ -238,6 +238,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn has_hardware_fault(&self) -> bool { self.inner.has_hardware_fault() }
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> { self.inner.set_torque(enabled) }
     fn disable_torque(&mut self, kind: DisableKind) -> Result<(), ArmDriverError> { self.inner.disable_torque(kind) }
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        self.inner.disable_torque_motor_zero(started_at)
+    }
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> { self.inner.begin_torque(enabled) }
     fn begin_disable_torque(&mut self, kind: DisableKind) -> Result<TorqueProgress, ArmDriverError> {
         self.inner.begin_disable_torque(kind)

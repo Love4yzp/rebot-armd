@@ -556,6 +556,18 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
     }
 
+    /// Active disable rest-pose gate: evaluates the scalar `rest_pose_tolerance_rad` K=3 window
+    /// during motor-zero disable (`motor_zero_scalar_disable`), and the canonical `RestPoseEnvelope`
+    /// otherwise (`R2-M3`).
+    #[inline]
+    pub(in crate::driver::can_servo) fn evaluate_active_disable_rest_gate(&self) -> RestPoseGateStatus {
+        if self.motor_zero_scalar_disable {
+            self.evaluate_scalar_rest_pose_gate()
+        } else {
+            self.evaluate_rest_pose_gate()
+        }
+    }
+
     /// Zero-allocation evaluation of fresh rest-pose compliance on arm joints that have NOT YET
     /// been dispatched a `CMD_DISABLE` frame during an active multi-tick `DisableRequested`
     /// sequence whose initial K=3 rest evidence was already established before the first disable.

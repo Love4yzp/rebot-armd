@@ -72,7 +72,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 return Err(ArmDriverError::DisableRequestExpired);
             }
             if !self.disable_rest_established {
-                match self.evaluate_rest_pose_gate() {
+                match self.evaluate_active_disable_rest_gate() {
                     RestPoseGateStatus::Confirmed => {
                         self.disable_rest_established = true;
                     }
@@ -506,7 +506,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let mut probe_mask = 0u32;
         let mut probe_count = 0usize;
         let dof = self.motor_ids.len().min(handshake::MAX_MASK_JOINTS);
-        if let Some(env) = self.rest_envelope {
+        if let Some(env) = self.rest_envelope.filter(|_| !self.motor_zero_scalar_disable) {
             if !self.whole_arm_rest_window.is_confirmed(now, env.feedback_max_age) {
                 let seen = self.whole_arm_rest_window.round_seen_mask();
                 for &i in env.arm_joint_indices() {
@@ -626,7 +626,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if self.disable_lease_gen.is_some_and(|g| self.is_lease_fenced(g)) {
             return Err(ArmDriverError::LeaseFenced);
         }
-        match self.evaluate_rest_pose_gate() {
+        match self.evaluate_active_disable_rest_gate() {
             RestPoseGateStatus::Confirmed => {
                 let prev = self.awaiting_rx_boundary;
                 return self.send_disable_frames(
@@ -639,7 +639,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     started_in_estop,
                 );
             }
-            RestPoseGateStatus::RefusedNonRest if !self.is_transient_velocity_only_violation() => {
+            RestPoseGateStatus::RefusedNonRest
+                if self.motor_zero_scalar_disable || !self.is_transient_velocity_only_violation() =>
+            {
                 return Err(ArmDriverError::TorqueOffWouldDrop);
             }
             RestPoseGateStatus::RefusedNonRest
@@ -655,7 +657,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             if client_park {
                 self.strict_stop_check(expected_stamp)?;
             }
-            match self.evaluate_rest_pose_gate() {
+            match self.evaluate_active_disable_rest_gate() {
                 RestPoseGateStatus::Confirmed => {
                     let prev = self.awaiting_rx_boundary;
                     return self.send_disable_frames(
@@ -669,7 +671,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     );
                 }
                 RestPoseGateStatus::RefusedNonRest
-                    if !self.is_transient_velocity_only_violation() =>
+                    if self.motor_zero_scalar_disable || !self.is_transient_velocity_only_violation() =>
                 {
                     return Err(ArmDriverError::TorqueOffWouldDrop);
                 }
@@ -1298,7 +1300,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             }
             if wait_evidence {
                 if self.probe_unconfirmed_rest_windows(expiry, &mut next_probe_at)
-                    && self.evaluate_rest_pose_gate() == RestPoseGateStatus::RefusedNonRest
+                    && self.evaluate_active_disable_rest_gate() == RestPoseGateStatus::RefusedNonRest
                 {
                     self.disable_rest_established = false;
                     return Err(ArmDriverError::TorqueOffWouldDrop);
@@ -1312,7 +1314,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
                 let target_wake = if !self.last_read_drained || self.awaiting_rx_boundary {
                     after + Duration::from_millis(20)
-                } else if self.evaluate_rest_pose_gate() == RestPoseGateStatus::Confirmed {
+                } else if self.evaluate_active_disable_rest_gate() == RestPoseGateStatus::Confirmed {
                     after
                 } else {
                     next_probe_at

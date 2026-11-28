@@ -40,6 +40,8 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     pub(in crate::driver) rest_pose_window: Vec<CausalWindow>,
     /// Whole-arm K=3 causal confirmation window enforcing the canonical [`RestPoseEnvelope`].
     pub(in crate::driver) whole_arm_rest_window: WholeArmRestWindow,
+    /// True strictly during `disable_torque_motor_zero` (`R2-M3`).
+    motor_zero_scalar_disable: bool,
     /// True once the most recent RX receive/drain pass reached an empty queue (`Timeout`/`WouldBlock`).
     last_read_drained: bool,
     /// True while a pre-disable RX drain did not complete (zero budget without drained state, or
@@ -80,6 +82,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             control_release_managed: false,
             rest_pose_window: vec![CausalWindow::default(); dof],
             whole_arm_rest_window: WholeArmRestWindow::default(),
+            motor_zero_scalar_disable: false,
             last_read_drained: false,
             awaiting_rx_boundary: false,
             fault_flags: vec![0; dof],
@@ -258,7 +261,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if self.since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
             return Err(ArmDriverError::DisableRequestExpired);
         }
-        if self.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed {
+        let gate_status = if self.motor_zero_scalar_disable {
+            self.evaluate_scalar_rest_pose_gate()
+        } else {
+            self.evaluate_rest_pose_gate()
+        };
+        if gate_status != RestPoseGateStatus::Confirmed {
             return Err(ArmDriverError::TorqueOffWouldDrop);
         }
         Ok(())
@@ -1069,6 +1077,14 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn disable_torque(&mut self, kind: DisableKind) -> Result<(), ArmDriverError> {
         self.disable_torque_with_drain(kind, None)
+    }
+
+    fn disable_torque_motor_zero(&mut self, started_at: Instant) -> Result<(), ArmDriverError> {
+        let prev = self.motor_zero_scalar_disable;
+        self.motor_zero_scalar_disable = true;
+        let res = self.disable_torque_with_drain(DisableKind::DisableRequested { started_at }, None);
+        self.motor_zero_scalar_disable = prev;
+        res
     }
 
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
