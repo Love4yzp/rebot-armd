@@ -349,6 +349,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         matches!(
             kind,
             TxKind::DisableRequested { .. }
+                | TxKind::MotorZeroDisable { .. }
                 | TxKind::ClientParkDisable { .. }
                 | TxKind::DisableProtective { .. }
                 | TxKind::DisableProbe
@@ -491,6 +492,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 RestPoseGateStatus::Confirmed
             };
         }
+        self.evaluate_scalar_rest_pose_gate()
+    }
+
+    /// Scalar-only (`stopped_disable_gate` / `rest_pose_tolerance_rad`) K=3 rest-pose gate used
+    /// by motor-zero commissioning paths (`M3`, independent of `RestPoseEnvelope`).
+    pub(in crate::driver::can_servo) fn evaluate_scalar_rest_pose_gate(&self) -> RestPoseGateStatus {
+        let now = self.now();
+        let caps = self.capabilities();
+        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         let Some(ref gate) = self.stopped_disable_gate else {
             return RestPoseGateStatus::RefusedNonRest;
         };
@@ -730,6 +740,24 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
     }
 
+    /// Evaluates the scalar-only (`rest_pose_tolerance_rad`) K=3 rest-pose gate and 1 s lifetime
+    /// for `MotorZeroDisable` commissioning (`M3`, independent of canonical `RestPoseEnvelope`).
+    pub(in crate::driver::can_servo) fn check_motor_zero_disable_requested(
+        &self,
+        started_at: Instant,
+    ) -> Result<(), TxRefusal> {
+        if self.now().saturating_duration_since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
+            return Err(TxRefusal::DisableRequestExpired);
+        }
+        match self.evaluate_scalar_rest_pose_gate() {
+            RestPoseGateStatus::Confirmed => Ok(()),
+            RestPoseGateStatus::PendingDrainOrWindow | RestPoseGateStatus::StaleOrMissing => {
+                Err(TxRefusal::DisableWaitEvidence)
+            }
+            RestPoseGateStatus::RefusedNonRest => Err(TxRefusal::TorqueOffWouldDrop),
+        }
+    }
+
     #[inline]
     pub(in crate::driver::can_servo) fn stop_gate_for_kind(&self, kind: TxKind) -> Result<bool, TxRefusal> {
         let pending = self.is_stop_pending();
@@ -738,6 +766,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             TxKind::DisableRequested { started_at }
             | TxKind::MitRecoveryDisable { started_at } => {
                 self.check_stopped_disable_requested(started_at)?;
+            }
+            TxKind::MotorZeroDisable { started_at } => {
+                self.check_motor_zero_disable_requested(started_at)?;
             }
             TxKind::ClientParkDisable { started_at } => {
                 if pending || latched {

@@ -4222,7 +4222,6 @@ impl crate::supervisor::SupervisorInner {
         let max_age = crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE;
         let enable_fb = drv.capabilities().enable_feedback;
         let mut arm_count = 0usize;
-        let mut total_dev = 0.0f32;
         for i in 0..dof {
             if gripper_idx == Some(i) {
                 continue;
@@ -4266,8 +4265,7 @@ impl crate::supervisor::SupervisorInner {
                     "arm joint no longer confirmed disabled during motor zero batch",
                 ));
             }
-            let vlim = rp.max_velocity_of(i).min(COMM_STATIONARY_VEL_RAD_S);
-            if fb.velocity.abs() > vlim {
+            if fb.velocity.abs() > COMM_STATIONARY_VEL_RAD_S {
                 return Err((
                     409,
                     "ARM_NOT_AT_RESTING_POSE",
@@ -4296,13 +4294,12 @@ impl crate::supervisor::SupervisorInner {
                     "arm left resting pose during motor zero batch",
                 ));
             }
-            total_dev += dev;
         }
-        if arm_count == 0 || !total_dev.is_finite() || total_dev > rp.max_total_deviation {
+        if arm_count == 0 {
             return Err((
                 409,
                 "ARM_NOT_AT_RESTING_POSE",
-                "whole-arm deviation exceeded resting pose limit during motor zero batch",
+                "hardware motor zero requires at least one arm joint",
             ));
         }
         Ok(())

@@ -508,24 +508,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let dof = self.motor_ids.len().min(handshake::MAX_MASK_JOINTS);
         if let Some(env) = self.rest_envelope {
             if !self.whole_arm_rest_window.is_confirmed(now, env.feedback_max_age) {
+                let seen = self.whole_arm_rest_window.round_seen_mask();
                 for &i in env.arm_joint_indices() {
-                    if i < dof
-                        && !self
-                            .rest_pose_window
-                            .get(i)
-                            .is_some_and(|w| w.is_confirmed(now, env.feedback_max_age))
-                    {
+                    if i < dof && (seen == 0 || (seen & (1u32 << i)) == 0) {
                         probe_mask |= 1u32 << i;
                         probe_count += 1;
-                    }
-                }
-                if probe_count == 0 {
-                    let seen = self.whole_arm_rest_window.round_seen_mask();
-                    for &i in env.arm_joint_indices() {
-                        if i < dof && (seen == 0 || (seen & (1u32 << i)) == 0) {
-                            probe_mask |= 1u32 << i;
-                            probe_count += 1;
-                        }
                     }
                 }
             }

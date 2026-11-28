@@ -2064,6 +2064,14 @@ pub trait ArmDriver: Send {
         RestPoseGateStatus::Confirmed
     }
 
+    /// Scalar `rest_pose_tolerance_rad` (default 0.05 rad) K=3 rest-pose gate status for
+    /// motor-zero commissioning paths (`M3`: motor-zero uses scalar tolerance only, never
+    /// the canonical `resting_pose` envelope). Non-CAN drivers already evaluate the scalar in
+    /// [`Self::rest_pose_gate_status`].
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.rest_pose_gate_status()
+    }
+
     /// True when `begin_disable_torque_budgeted` + `poll_torque_budgeted` can hold a stopped
     /// disable request pending while an exhausted RX drain or incomplete K=3 rest-pose window
     /// completes within the 1 s request lifetime (L1).

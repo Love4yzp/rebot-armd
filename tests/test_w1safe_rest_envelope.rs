@@ -1054,3 +1054,130 @@ fn w1safe_multi_tick_disable_continuation_enforces_full_envelope() {
         "multi-tick disable continuation must enforce velocity envelope on remaining joints, got: {second:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1safe_m3_motor_zero_uses_scalar_only_while_mit_timeout_enforces_canonical_envelope() {
+    let cfg = ArmConfig::rebot_dm();
+    let home = cfg.home_positions.clone();
+    let bus = DmBus::wall_clock();
+    // Every arm joint is +0.045 rad (within 0.05 rad scalar!), while aggregate deviation is
+    // 6 * 0.045 = 0.27 > 0.22 max_total_deviation AND J2 torque 3.0 > 2.333 support limit:
+    // - Canonical resting_pose envelope (mit_timeout / stopped torque-off) MUST REFUSE.
+    // - Motor-zero (both single-joint initial admission and multi-joint [1, 2] mid-batch) MUST SUCCEED
+    //   using the 0.05 rad scalar ONLY (Addendum 1 / decision item 2).
+    bus.with(|s| {
+        for i in 0..6 {
+            s.motors[i].q = home[i] + 0.045;
+            s.motors[i].v = 0.0;
+            s.motors[i].timeout_counts = 0;
+        }
+        s.motors[1].tau = 3.0;
+        s.push_all_fb();
+    });
+    let drv = make_damiao_driver(bus.clone(), &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(ms(20)))
+        .await
+        .expect("start RT executor");
+
+    let stop_feed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_bus = bus.clone();
+    let feed_stop = Arc::clone(&stop_feed);
+    let feeder = tokio::spawn(async move {
+        while !feed_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            feed_bus.push_all_fb();
+            tokio::time::sleep(ms(10)).await;
+        }
+    });
+    tokio::time::sleep(ms(80)).await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let calib_path = tmp_dir.path().join("calibration.json");
+    let setup_path = tmp_dir.path().join("grasp_setup.json");
+    let det_up = armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap();
+    let grasp_deps = armd::grasp::GraspDeps::http(det_up.clone(), Some(setup_path.clone()));
+    let cal_deps =
+        armd::calibration::CalibrationDeps::new(calib_path, Some(setup_path), det_up.clone());
+    let app = armd::api::create_router_calibration(
+        sup.clone(),
+        det_up,
+        grasp_deps,
+        armd::diagnostics::DiagnosticsState::global(),
+        cal_deps,
+        OperatorAuth::disabled(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        json!({"type": "acquire_lease", "client_id": "w1-m3", "force": false, "seq": 1})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let lease_msg = ws_next_non_state(&mut ws).await;
+    assert_eq!(lease_msg["type"], "lease_granted", "lease failed: {lease_msg}");
+    let gen = lease_msg["generation"].as_u64().unwrap();
+    let epoch = lease_msg["epoch_id"].as_u64().unwrap_or(1);
+
+    // 1. WS mit_timeout MUST be refused by the canonical envelope (total_dev 0.27 > 0.22, J2 tau > 2.333).
+    ws.send(Message::Text(
+        json!({
+            "type": "command",
+            "request_id": 1,
+            "generation": gen,
+            "epoch_id": epoch,
+            "path": armd::mit::TIMEOUT_PATH,
+            "body": { "joints": [1], "timeout_counts": 2000, "dry_run": false }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let t_reply = ws_next_non_state(&mut ws).await;
+    assert_eq!(
+        t_reply["type"], "command_reject",
+        "WS mit_timeout must enforce canonical resting_pose envelope, got: {t_reply}"
+    );
+    assert_eq!(t_reply["code"], "ARM_NOT_AT_RESTING_POSE", "{t_reply}");
+
+    // 2. WS motor_zero on [1, 2] MUST SUCCEED because every joint is within 0.05 rad scalar!
+    ws.send(Message::Text(
+        json!({
+            "type": "command",
+            "request_id": 2,
+            "generation": gen,
+            "epoch_id": epoch,
+            "path": armd::motor_zero::PATH,
+            "body": { "joints": [1, 2], "method": "motor", "force": true, "dry_run": false }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mz_reply = ws_next_non_state(&mut ws).await;
+    assert_eq!(
+        mz_reply["type"], "command_ack",
+        "motor_zero at +0.045 rad/joint (within 0.05 scalar) must succeed without requiring canonical envelope, got: {mz_reply}"
+    );
+    assert_eq!(
+        bus.set_zero_count(),
+        2,
+        "both J1 and J2 CMD_SET_ZERO frames must be emitted"
+    );
+
+    stop_feed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = feeder.await;
+    server.abort();
+    handle.stop_and_join();
+}

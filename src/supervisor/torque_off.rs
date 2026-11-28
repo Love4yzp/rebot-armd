@@ -486,16 +486,22 @@ impl SupervisorInner {
     }
 
     /// Zero-allocation rest-pose gate shared by WS `mit_timeout` and `motor_zero` commissioning:
-    /// - Both enforce the driver's canonical `RestPoseEnvelope` K=3 gate (`rest_pose_gate_status`).
-    /// - `motor_zero` (`is_zero == true`) additionally preserves the tighter `0.05 rad` scalar
-    ///   `config.rest_pose_tolerance_rad` guard before any irreversible `CMD_SET_ZERO` write.
+    /// - `mit_timeout` (`is_zero == false`) enforces the driver's canonical `RestPoseEnvelope`
+    ///   K=3 gate (`rest_pose_gate_status`).
+    /// - `motor_zero` (`is_zero == true`) uses the scalar `rest_pose_tolerance_rad` (default
+    ///   `0.05` rad) K=3 gate (`scalar_rest_pose_gate_status`) ONLY, never requiring the canonical
+    ///   `resting_pose` envelope (Addendum 1 / decision item 2 / R1-M3).
     pub(crate) fn verify_commissioning_rest_pose_evidence(
         &self,
         drv: &dyn crate::driver::ArmDriver,
         is_zero: bool,
         can_gather: bool,
     ) -> Result<(), (u16, &'static str, &'static str)> {
-        let gate_status = drv.rest_pose_gate_status();
+        let gate_status = if is_zero {
+            drv.scalar_rest_pose_gate_status()
+        } else {
+            drv.rest_pose_gate_status()
+        };
         let rest_ok = if can_gather {
             gate_status != crate::driver::RestPoseGateStatus::RefusedNonRest
         } else {

@@ -1045,7 +1045,7 @@ impl<C: CanTransport> CommissioningExt for DamiaoArmDriver<C> {
             self.disable_dispatched_mask = 0;
         }
         let start_stamp = self.current_stop_stamp();
-        let tx_kind = TxKind::DisableRequested { started_at };
+        let tx_kind = TxKind::MotorZeroDisable { started_at };
         let mut sent_any = false;
         let mut wait_evidence = false;
         let mut last_tx_seq = self.rx_seq;

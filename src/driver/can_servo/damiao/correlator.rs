@@ -806,23 +806,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                             write_done_offset_ns: cur_off,
                                         });
                                     }
-                                    if env.check_joint(idx, &self.cached_states[idx], caps, None).is_ok() {
-                                        let _ = self.rest_pose_window[idx].record_agree(
-                                            rx_at,
-                                            release_id,
-                                            env.feedback_max_age,
-                                            decode_offset_ns,
-                                        );
-                                    } else {
-                                        self.rest_pose_window[idx].record_disagree();
-                                    }
                                 } else {
                                     self.whole_arm_rest_window.reset();
-                                    self.rest_pose_window[idx].record_disagree();
                                 }
                             }
-                        } else if let Some(ref gate) = self.stopped_disable_gate {
-                            // Direct driver-only unit tests without an injected RestPoseEnvelope.
+                        }
+                        // M3: Keep per-joint scalar `rest_pose_window` independently tracking
+                        // `stopped_disable_gate` (`rest_pose_tolerance_rad`) so motor-zero
+                        // admission uses scalar tolerance only without requiring `RestPoseEnvelope`.
+                        if let Some(ref gate) = self.stopped_disable_gate {
                             if gate.is_arm_joint(idx) {
                                 if !self.awaiting_rx_boundary
                                     && queue_bound.is_some()

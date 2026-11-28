@@ -179,6 +179,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.rest_pose_gate_status()
     }
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.inner.scalar_rest_pose_gate_status()
+    }
     fn supports_budgeted_disable_await(&self) -> bool {
         self.inner.supports_budgeted_disable_await()
     }

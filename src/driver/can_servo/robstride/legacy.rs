@@ -193,6 +193,13 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 RestPoseGateStatus::Confirmed
             };
         }
+        self.evaluate_scalar_rest_pose_gate()
+    }
+
+    fn evaluate_scalar_rest_pose_gate(&self) -> RestPoseGateStatus {
+        let now = self.now();
+        let caps = self.capabilities();
+        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         let Some(ref gate) = self.stopped_disable_gate else {
             return RestPoseGateStatus::RefusedNonRest;
         };
@@ -506,22 +513,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                                         write_done_offset_ns: cur_off,
                                                     });
                                                 }
-                                                if env.check_joint(idx, &self.cached_states[idx], caps, None).is_ok() {
-                                                    let _ = self.rest_pose_window[idx].record_agree(
-                                                        rx_at,
-                                                        release_id,
-                                                        env.feedback_max_age,
-                                                        decode_offset_ns,
-                                                    );
-                                                } else {
-                                                    self.rest_pose_window[idx].record_disagree();
-                                                }
                                             } else {
                                                 self.whole_arm_rest_window.reset();
-                                                self.rest_pose_window[idx].record_disagree();
                                             }
                                         }
-                                    } else if let Some(ref gate) = self.stopped_disable_gate {
+                                    }
+                                    if let Some(ref gate) = self.stopped_disable_gate {
                                         if gate.is_arm_joint(idx) {
                                             if !self.awaiting_rx_boundary
                                                 && self.rx_empty_instant.is_some()
@@ -701,6 +698,10 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.evaluate_rest_pose_gate()
+    }
+
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.evaluate_scalar_rest_pose_gate()
     }
 
     fn begin_control_release(&mut self, release_seq: u64) {
@@ -1005,12 +1006,12 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
         self.stopped_disable_gate = Some(gate);
+        self.rest_pose_window.fill(CausalWindow::default());
         self.whole_arm_rest_window.reset();
     }
 
     fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
         self.rest_envelope = Some(envelope);
-        self.rest_pose_window.fill(CausalWindow::default());
         self.whole_arm_rest_window.reset();
     }
 

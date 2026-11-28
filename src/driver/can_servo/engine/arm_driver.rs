@@ -112,6 +112,10 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         self.evaluate_rest_pose_gate()
     }
 
+    fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
+        self.evaluate_scalar_rest_pose_gate()
+    }
+
     fn supports_budgeted_disable_await(&self) -> bool {
         true
     }
@@ -978,11 +982,11 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) { self.estop_gate = Some(gate); }
     fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
         self.stopped_disable_gate = Some(gate);
+        self.rest_pose_window.fill(CausalWindow::default());
         self.whole_arm_rest_window.reset();
     }
     fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
         self.rest_envelope = Some(envelope);
-        self.rest_pose_window.fill(CausalWindow::default());
         self.whole_arm_rest_window.reset();
     }
     fn commission_startup_timeout_zero_only(
