@@ -433,6 +433,11 @@ impl Orchestrator {
             max_w_cap,
         )?;
         if let Some(fit) = pass.fit() {
+            let evidence = if gripper_uncalibrated {
+                crate::grasp_select::admission::UNVERIFIED_GRIPPER_UNCALIBRATED
+            } else {
+                fit.evidence
+            };
             tracing::info!(
                 "Grasp {}: live jaw gate ({stage}) PASS span={} [{:.3}, {:.3}] m views={} evidence={} cut=[{:.4}, {:.4}] m reserve={:.4} m min_open={:.4} m open={:.4} m",
                 self.id,
@@ -440,7 +445,7 @@ impl Orchestrator {
                 span.lo_z,
                 span.hi_z,
                 pass.views_used(),
-                fit.evidence,
+                evidence,
                 fit.lo_m,
                 fit.hi_m,
                 fit.reserve_m,
@@ -753,6 +758,15 @@ impl Orchestrator {
             a.width_estimates = width_entries;
             if let Some(w) = measured_width_m { a.grasp_width_m = Some(w as f32); }
         }).await;
+        // Unknown-lens branch restores exact v1.6.1 scalar-cap TOO_WIDE refusal (mod.rs:567-572).
+        if !self.lens_known {
+            if let Some(w) = measured_width_m {
+                let max_w = self.max_grasp_width().await;
+                if max_w > 0.0 && w > max_w {
+                    return Err(fail("TOO_WIDE", format!("Object width {w:.3} m exceeds max_grasp_width_m {:.3} m", max_w)));
+                }
+            }
+        }
 
         if let Some(turn) = turn {
             self.move_arm_in(GoalFrame::Tcp, "align", GoalSpec::Relative { frame: RelFrame::Tool, d: [0.0; 3], dyaw: 0.0, dpitch: 0.0, droll: turn, level: false, auto_yaw: None }, s.approach_speed_mps).await?;
