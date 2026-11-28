@@ -407,19 +407,20 @@ async fn unverified_jog_half_displacement_advice_and_witness_alone_both_owners()
     let y_pos_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe_y).unwrap().p[1] > p0[1] { 1.0f32 } else { -1.0f32 };
 
     let mut q_full = q_start;
-    q_full[0] = q_start[0] + y_pos_sign * 0.08;
-    q_full[1] = q_start[1] + x_pos_sign * 0.04;
+    q_full[0] = q_start[0] + y_pos_sign * 0.20;
+    q_full[1] = q_start[1] + x_pos_sign * 0.14;
     let q_half: [f32; 7] = std::array::from_fn(|i| q_start[i] + 0.5 * (q_full[i] - q_start[i]));
     let p_half = ArmModel::REBOT_DEV_ARM.fk_f32(&q_half).unwrap().p;
     let p_full = ArmModel::REBOT_DEV_ARM.fk_f32(&q_full).unwrap().p;
     let dx = p_full[0] - p0[0];
     let dy = p_full[1] - p0[1];
     assert!(dx > 0.002 && dy > dx + 0.002, "expected monotone (+X,+Y) with dy > dx: dx={dx} dy={dy}");
-    // Place the (+X, +Y) box corner right on the path at ~90% of (p_full - p0) so:
-    // - at p0: g_x = -0.9*dx > g_y = -0.9*dy (+X face dominates strictly),
-    // - at p_half: g_x = p_half.x - box_max_x < 0 and still strictly > g_y (clean +X partial return!),
-    // - near 90% of q_full: g_x and g_y cross zero simultaneously at the (+X, +Y) corner -> return_unverified!
-    let p_corner = ArmModel::REBOT_DEV_ARM.fk_f32(&std::array::from_fn::<f32, 7, _>(|i| q_start[i] + 0.90 * (q_full[i] - q_start[i]))).unwrap().p;
+    // Place the (+X, +Y) box corner right on the path at ~55% of (p_full - p0) (at peak quintic
+    // speed) so:
+    // - at p0: g_x > g_y (+X face dominates strictly),
+    // - at p_half (50%): g_x < 0 and still strictly > g_y (clean +X partial return!),
+    // - near 55% of q_full: g_x and g_y cross zero simultaneously at the (+X, +Y) corner -> return_unverified!
+    let p_corner = ArmModel::REBOT_DEV_ARM.fk_f32(&std::array::from_fn::<f32, 7, _>(|i| q_start[i] + 0.55 * (q_full[i] - q_start[i]))).unwrap().p;
     assert!(p_half[0] < p_corner[0] - 0.0005 && p_half[0] > p0[0] + 0.0005);
     ws.keepout_boxes.push(KeepoutBox {
         name: "corner_fixture".into(),

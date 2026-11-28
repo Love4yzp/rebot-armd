@@ -758,20 +758,45 @@ fn cap_max_face_iv(a: Iv, b: Iv, va: Iv, vb: Iv, r: f64, bound: f64) -> SlotIv {
     SlotIv { clr, dclr }
 }
 
-/// Capsule `[a, b]` vs keepout AABB `[lo, hi]`: combines midpoint Lipschitz bound with AABB-hull
-/// separation; provides smooth derivative ONLY when the entire segment lies strictly in one
-/// single-face corridor (unique endpoint & face, no feature switch/corner).
+/// Sound upper bound on Euclidean norm `||v||_2` for an interval 3-vector `v`.
+#[inline]
+fn iv3_norm_hi(v: &Iv3) -> f64 {
+    let mx = v[0].lo.abs().max(v[0].hi.abs());
+    let my = v[1].lo.abs().max(v[1].hi.abs());
+    let mz = v[2].lo.abs().max(v[2].hi.abs());
+    let sq = ((mx * mx).next_up() + (my * my).next_up()).next_up();
+    let sq = (sq + (mz * mz).next_up()).next_up();
+    sq.sqrt().next_up()
+}
+
+/// Capsule `[a, b]` vs keepout AABB `[lo, hi]`: combines midpoint Lipschitz bound, 2-half
+/// triangle-inequality tightening (`c_a, c_mid, c_b` with exact arc-length upper bound `arc_half`),
+/// and AABB-hull separation; provides smooth derivative ONLY when the entire segment lies strictly
+/// in one single-face corridor (unique endpoint & face, no feature switch/corner).
+#[allow(clippy::too_many_arguments)]
 fn cap_keepout_iv(
     cap: &IvCap,
     mid_a: &[f64; 3],
     mid_b: &[f64; 3],
     travel_half: f64,
+    arc_half: f64,
+    c_a: f64,
+    c_b: f64,
     lo: &[f64; 3],
     hi: &[f64; 3],
 ) -> SlotIv {
     let c_mid = k::capsule_aabb_clearance(mid_a, mid_b, cap.r, lo, hi);
     let slack = (travel_half + 1e-12).next_up();
     let mut clr = Iv::new((c_mid - slack).next_down(), (c_mid + slack).next_up());
+    if c_a.is_finite() && c_b.is_finite() && c_mid.is_finite() && arc_half.is_finite() {
+        let qmid_pad = 2e-6f64;
+        let lo_l = (0.5 * (c_a + (c_mid - qmid_pad) - arc_half)).next_down();
+        let lo_r = (0.5 * ((c_mid - qmid_pad) + c_b - arc_half)).next_down();
+        let hi_l = (0.5 * (c_a + (c_mid + qmid_pad) + arc_half)).next_up();
+        let hi_r = (0.5 * ((c_mid + qmid_pad) + c_b + arc_half)).next_up();
+        let bound_2h = Iv::new(lo_l.min(lo_r), hi_l.max(hi_r));
+        if let Some(t) = clr.intersect(bound_2h) { clr = t; }
+    }
 
     // Sound AABB-hull lower bound on distance from any point on seg to [lo, hi].
     let seg_box = iv3_hull(&cap.a, &cap.b);
@@ -923,6 +948,10 @@ fn check_slot_on_cell(
     slot_tol: f64,
 ) -> CellSlotVerdict {
     let eps = k::WORKSPACE_EPS;
+    // Disabled outer-box / floor slot in `keepout_only` mode (`±inf` policy bound -> `+inf` clearance).
+    if m_in <= eps && c_a == f64::INFINITY && c_b == f64::INFINITY && siv.clr.lo == f64::INFINITY {
+        return CellSlotVerdict::Proved { m_out: 0.0, req_m_in: 0.0 };
+    }
     if !m_in.is_finite() || !c_a.is_finite() || !c_b.is_finite() || !siv.clr.is_finite() || !du.is_finite() {
         return CellSlotVerdict::Unresolved { d_lo: f64::NAN, d_hi: f64::NAN, allow: eps };
     }
@@ -1080,39 +1109,20 @@ impl WorkspaceEvaluator<'_> {
         };
 
         // 1. End-link points (end_origin, check_points_end_m, camera_mount).
-        // Precompute midpoint Jacobian Lipschitz bounds `dJ_bound[j]` only when any slot is intruding
-        // (clear slots prove via Case 1 without directional derivatives, saving ~3-5x work on large workspaces).
+        // Lazily compute midpoint Jacobian Lipschitz bounds `dJ_bound[j]` + `v_iv` ONLY when a
+        // geometry is intruding OR a clear geometry's raw interval box is unresolved near a wall
+        // (keeps 3-5x speedup on large clear workspaces AND full MVT tightening near boundaries).
+        let mut dj_ready = false;
         let mut g_axis = [0.0f64; MAX_CHAIN_JOINTS];
         let mut dj_bound = [0.0f64; MAX_CHAIN_JOINTS];
         let mut qd_mid = [0.0f64; MAX_CHAIN_JOINTS];
         let mut qd_max = [0.0f64; MAX_CHAIN_JOINTS];
         let mut dqd_half = [0.0f64; MAX_CHAIN_JOINTS];
-        if any_cell_intruding {
-            if let Some(ref mf) = mid_f {
-                for j in 0..arm_dof {
-                    g_axis[j] = k::norm(&mf.axes[j]).next_up();
-                    qd_mid[j] = 0.5 * (qd_iv[j].lo + qd_iv[j].hi);
-                    qd_max[j] = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
-                    dqd_half[j] = qd_iv[j].half_width();
-                }
-                for j in 0..arm_dof {
-                    let mut sum_le = 0.0f64;
-                    for k_idx in 0..=j { sum_le += g_axis[k_idx] * dq_half[k_idx]; }
-                    let mut sum_gt = 0.0f64;
-                    for k_idx in (j + 1)..arm_dof { sum_gt += self.end_reach[k_idx] * dq_half[k_idx]; }
-                    dj_bound[j] = (self.end_reach[j] * sum_le + g_axis[j] * sum_gt).next_up();
-                }
-            }
-        }
         for (gi, local) in self.end_locals.iter().enumerate() {
             let base = gi * self.slots_per_geom;
             let geom_intr = any_cell_intruding
                 && m_in[base..base + self.slots_per_geom].iter().any(|&d| d > k::WORKSPACE_EPS);
-            let (mut p_iv, mut v_iv) = if geom_intr {
-                ivf.transform_frame_point(FrameRef::End, local, &qd_iv)
-            } else {
-                (iv3_add(&ivf.end_p, &iv_mat_vec_const(&ivf.end_r, local)), [Iv::zero(); 3])
-            };
+            let mut p_iv = iv3_add(&ivf.end_p, &iv_mat_vec_const(&ivf.end_r, local));
             if let Some(ref mf) = mid_f {
                 let pm = mf.end.transform_point(local);
                 let pad = (end_travel_half + 1e-12).next_up();
@@ -1120,37 +1130,97 @@ impl WorkspaceEvaluator<'_> {
                     let ball = Iv::new((pm[ax] - pad).next_down(), (pm[ax] + pad).next_up());
                     if let Some(tight) = p_iv[ax].intersect(ball) { p_iv[ax] = tight; }
                 }
-                if geom_intr {
-                    let mut vm = [0.0f64; 3];
-                    let mut verr = [1e-12f64; 3];
-                    for j in 0..arm_dof {
-                        let r_m = k::sub(&pm, &mf.origins[j]);
-                        let jj = k::cross(&mf.axes[j], &r_m);
-                        let dj_term = (dj_bound[j] * qd_max[j]).next_up();
-                        for ax in 0..3 {
-                            vm[ax] += jj[ax] * qd_mid[j];
-                            verr[ax] += dj_term + (jj[ax].abs() * dqd_half[j]).next_up();
-                        }
+            }
+            let mut needs_vel = geom_intr;
+            if !geom_intr {
+                let mut fast_bad: Option<CellOutcome> = None;
+                let mut probe = |slot: usize, clr: Iv| -> bool {
+                    match check_slot_on_cell(m_in[slot], c_a[slot], c_b[slot], du, SlotIv { clr, dclr: None }, self.slot_escape_tol(slot)) {
+                        CellSlotVerdict::Proved { .. } => true,
+                        CellSlotVerdict::Violated { clr, depth, allow } => { fast_bad = Some(CellOutcome::Violated { slot, clr, depth, allow }); false }
+                        CellSlotVerdict::Unresolved { .. } => { needs_vel = true; false }
                     }
+                };
+                let mut ok = !self.floor.is_finite() || probe(base, p_iv[2].sub(Iv::point(self.floor)));
+                if ok {
                     for ax in 0..3 {
-                        let vpad = (verr[ax] * (1.0 + 1e-12)).next_up();
-                        let vball = Iv::new((vm[ax] - vpad).next_down(), (vm[ax] + vpad).next_up());
-                        if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
+                        if self.box_lo[ax].is_finite() && !probe(base + 1 + ax, p_iv[ax].sub(Iv::point(self.box_lo[ax]))) { ok = false; break; }
+                        if self.box_hi[ax].is_finite() && !probe(base + 4 + ax, Iv::point(self.box_hi[ax]).sub(p_iv[ax])) { ok = false; break; }
+                    }
+                }
+                if ok {
+                    for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
+                        let siv = point_keepout_iv(&p_iv, &[Iv::zero(); 3], kb_lo, kb_hi);
+                        if !probe(base + 7 + bi, siv.clr) { ok = false; break; }
+                    }
+                }
+                if let Some(v) = fast_bad { return v; }
+                if ok {
+                    for s in base..base + self.slots_per_geom {
+                        let clr = if c_a[s].is_finite() && c_b[s].is_finite() { 1.0 } else { f64::INFINITY };
+                        let _ = apply(s, SlotIv { clr: Iv::point(clr), dclr: None });
+                    }
+                    continue;
+                }
+            }
+            if !needs_vel { continue; }
+            if !dj_ready {
+                dj_ready = true;
+                if let Some(ref mf) = mid_f {
+                    for j in 0..arm_dof {
+                        g_axis[j] = k::norm(&mf.axes[j]).next_up();
+                        qd_mid[j] = 0.5 * (qd_iv[j].lo + qd_iv[j].hi);
+                        qd_max[j] = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
+                        dqd_half[j] = qd_iv[j].half_width();
+                    }
+                    for j in 0..arm_dof {
+                        let mut sum_le = 0.0f64;
+                        for k_idx in 0..=j { sum_le += g_axis[k_idx] * dq_half[k_idx]; }
+                        let mut sum_gt = 0.0f64;
+                        for k_idx in (j + 1)..arm_dof { sum_gt += self.end_reach[k_idx] * dq_half[k_idx]; }
+                        dj_bound[j] = (self.end_reach[j] * sum_le + g_axis[j] * sum_gt).next_up();
                     }
                 }
             }
-            let dv_opt = |ax: usize, neg: bool| -> Option<Iv> {
-                geom_intr.then(|| if neg { v_iv[ax].neg() } else { v_iv[ax] })
-            };
-            if let Some(v) = apply(base, SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: dv_opt(2, false) }) { return v; }
+            let (_, mut v_iv) = ivf.transform_frame_point(FrameRef::End, local, &qd_iv);
+            if let Some(ref mf) = mid_f {
+                let pm = mf.end.transform_point(local);
+                let mut vm = [0.0f64; 3];
+                let mut verr = [1e-12f64; 3];
+                for j in 0..arm_dof {
+                    let r_m = k::sub(&pm, &mf.origins[j]);
+                    let jj = k::cross(&mf.axes[j], &r_m);
+                    let dj_term = (dj_bound[j] * qd_max[j]).next_up();
+                    for ax in 0..3 {
+                        vm[ax] += jj[ax] * qd_mid[j];
+                        verr[ax] += dj_term + (jj[ax].abs() * dqd_half[j]).next_up();
+                    }
+                }
+                let half_du = (0.5 * du).next_up();
+                let hdu_iv = Iv::new(-half_du, half_du);
+                let qmid_pad = 2e-6f64;
+                for ax in 0..3 {
+                    let vpad = (verr[ax] * (1.0 + 1e-12)).next_up();
+                    let vball = Iv::new((vm[ax] - vpad).next_down(), (vm[ax] + vpad).next_up());
+                    if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
+                    // Sound MVT tightening directly on each coordinate p[ax](u) around u_mid
+                    // (eliminates isotropic-ball overlap near keepout box corners/edges).
+                    let pm_iv = Iv::new((pm[ax] - qmid_pad).next_down(), (pm[ax] + qmid_pad).next_up());
+                    let mvt_p = pm_iv.add(hdu_iv.mul(v_iv[ax]));
+                    if let Some(tight) = p_iv[ax].intersect(mvt_p) { p_iv[ax] = tight; }
+                }
+            }
+            let inf_siv = SlotIv { clr: Iv::point(f64::INFINITY), dclr: None };
+            let floor_siv = if self.floor.is_finite() { SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: Some(v_iv[2]) } } else { inf_siv };
+            if let Some(v) = apply(base, floor_siv) { return v; }
             for ax in 0..3 {
-                if let Some(v) = apply(base + 1 + ax, SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: dv_opt(ax, false) }) { return v; }
-                if let Some(v) = apply(base + 4 + ax, SlotIv { clr: Iv::point(self.box_hi[ax]).sub(p_iv[ax]), dclr: dv_opt(ax, true) }) { return v; }
+                let lo_siv = if self.box_lo[ax].is_finite() { SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: Some(v_iv[ax]) } } else { inf_siv };
+                if let Some(v) = apply(base + 1 + ax, lo_siv) { return v; }
+                let hi_siv = if self.box_hi[ax].is_finite() { SlotIv { clr: Iv::point(self.box_hi[ax]).sub(p_iv[ax]), dclr: Some(v_iv[ax].neg()) } } else { inf_siv };
+                if let Some(v) = apply(base + 4 + ax, hi_siv) { return v; }
             }
             for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
-                let mut siv = point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi);
-                if !geom_intr { siv.dclr = None; }
-                if let Some(v) = apply(base + 7 + bi, siv) { return v; }
+                if let Some(v) = apply(base + 7 + bi, point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi)) { return v; }
             }
         }
 
@@ -1192,14 +1262,30 @@ impl WorkspaceEvaluator<'_> {
                     if let Some(v) = apply(s, SlotIv { clr: Iv::point(0.0), dclr: None }) { return v; }
                 }
             } else {
-                if let Some(v) = apply(base, cap_min_face_iv(a_iv[2], b_iv[2], va_iv[2], vb_iv[2], *radius, self.floor)) { return v; }
+                let inf_siv = SlotIv { clr: Iv::point(f64::INFINITY), dclr: None };
+                let f_siv = if self.floor.is_finite() { cap_min_face_iv(a_iv[2], b_iv[2], va_iv[2], vb_iv[2], *radius, self.floor) } else { inf_siv };
+                if let Some(v) = apply(base, f_siv) { return v; }
                 for ax in 0..3 {
-                    if let Some(v) = apply(base + 1 + ax, cap_min_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_lo[ax])) { return v; }
-                    if let Some(v) = apply(base + 4 + ax, cap_max_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_hi[ax])) { return v; }
+                    let lo_siv = if self.box_lo[ax].is_finite() { cap_min_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_lo[ax]) } else { inf_siv };
+                    if let Some(v) = apply(base + 1 + ax, lo_siv) { return v; }
+                    let hi_siv = if self.box_hi[ax].is_finite() { cap_max_face_iv(a_iv[ax], b_iv[ax], va_iv[ax], vb_iv[ax], *radius, self.box_hi[ax]) } else { inf_siv };
+                    if let Some(v) = apply(base + 4 + ax, hi_siv) { return v; }
                 }
+                let mut arc_reach = 0.0f64;
+                for j in 0..arm_dof {
+                    let qdm = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
+                    arc_reach += (self.cap_reaches[ci][j] * qdm).next_up();
+                }
+                let arc_half_reach = (0.5 * du * arc_reach).next_up();
+                let arc_half_vel = (0.5 * du * iv3_norm_hi(&va_iv).max(iv3_norm_hi(&vb_iv))).next_up();
+                let arc_half = (arc_half_reach.min(arc_half_vel) + 1e-12).next_up();
                 for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
-                    let siv = cap_keepout_iv(&icaps[ci], &mcaps[ci].0, &mcaps[ci].1, tr_half, kb_lo, kb_hi);
-                    if let Some(v) = apply(base + 7 + bi, siv) { return v; }
+                    let slot = base + 7 + bi;
+                    let siv = cap_keepout_iv(
+                        &icaps[ci], &mcaps[ci].0, &mcaps[ci].1, tr_half, arc_half,
+                        c_a[slot], c_b[slot], kb_lo, kb_hi,
+                    );
+                    if let Some(v) = apply(slot, siv) { return v; }
                 }
             }
         }
@@ -2051,22 +2137,9 @@ pub(crate) fn format_return_witness_reason(
     w: &ReturnWitness,
     _start_outside: bool,
 ) -> String {
-    match w.kind {
-        ReturnWitnessKind::ReturnUnverified => {
-            format!(
-                "return path unverified near {cid} on {gid} (seg {} u=[{:.3},{:.3}])",
-                w.segment, w.u_lo, w.u_hi
-            )
-        }
-        ReturnWitnessKind::Violation => {
-            let depth = w.depth_hi_m.unwrap_or(0.0);
-            let allow = w.allowance_m.unwrap_or(k::WORKSPACE_EPS);
-            format!(
-                "{gid} violates {cid} (depth {:.4} m exceeds allowance {:.4} m at seg {} u=[{:.3},{:.3}])",
-                depth, allow, w.segment, w.u_lo, w.u_hi
-            )
-        }
-    }
+    let mut out = String::new();
+    write_return_witness_reason_rt(&mut out, cid, gid, w);
+    out
 }
 
 pub(crate) fn write_return_witness_reason_rt(
@@ -2077,18 +2150,26 @@ pub(crate) fn write_return_witness_reason_rt(
 ) {
     match rw.kind {
         ReturnWitnessKind::ReturnUnverified => {
-            let _ = write!(
-                w,
-                "return path unverified near {cid} on {gid} (seg {} u=[{:.3},{:.3}])",
-                rw.segment, rw.u_lo, rw.u_hi
-            );
+            let _ = write!(w, "return path unverified near ");
+            if let Some(name) = cid.strip_prefix("keepout:") {
+                let _ = write!(w, "keepout '{name}'");
+            } else {
+                let _ = write!(w, "{cid}");
+            }
+            let _ = write!(w, " on {gid} (seg {} u=[{:.3},{:.3}])", rw.segment, rw.u_lo, rw.u_hi);
         }
         ReturnWitnessKind::Violation => {
             let depth = rw.depth_hi_m.unwrap_or(0.0);
             let allow = rw.allowance_m.unwrap_or(k::WORKSPACE_EPS);
+            let _ = write!(w, "{gid} violates ");
+            if let Some(name) = cid.strip_prefix("keepout:") {
+                let _ = write!(w, "keepout '{name}'");
+            } else {
+                let _ = write!(w, "{cid}");
+            }
             let _ = write!(
                 w,
-                "{gid} violates {cid} (depth {depth:.4} m exceeds allowance {allow:.4} m at seg {} u=[{:.3},{:.3}])",
+                " (depth {depth:.4} m exceeds allowance {allow:.4} m at seg {} u=[{:.3},{:.3}])",
                 rw.segment, rw.u_lo, rw.u_hi
             );
         }

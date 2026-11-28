@@ -1992,6 +1992,13 @@ impl PreparedCartesianAction {
             approach_then, lock_j7_hold: false,
         });
         slot.return_cert = self.return_cert;
+        slot.approach_cert = self.resolved.approach_leg.as_ref().and_then(|_| {
+            self.return_cert.as_ref().map(|c| {
+                let mut a = [0.0f32; MAX_DOF];
+                a[..path.dof].copy_from_slice(&path.last_slice()[..path.dof]);
+                (c.workspace_revision, a)
+            })
+        });
         slot.static_restricted = self.input.static_restricted;
         Ok(slot)
     }
@@ -2036,28 +2043,26 @@ impl PreparedJointAction {
         let v0_n = self.prepared_quintic.v0.len().min(dof);
         v0[..v0_n].copy_from_slice(&self.prepared_quintic.v0[..v0_n]);
         target[..dof].copy_from_slice(&self.prepared_quintic.target);
-        for (i, l) in self.limits.iter().enumerate() {
-            max_velocity[i] = l.max_velocity;
-        }
+        for (i, l) in self.limits.iter().enumerate() { max_velocity[i] = l.max_velocity; }
         let duration_s = self.prepared_quintic.traj.duration;
         let power_scale = self.prepared_quintic.power_scale;
         let approach_then = self.approach_leg.as_ref().map(|l| l.staged);
         let mut slot = PlanSlot::default();
         slot.set(Primitive::Action(StagedAction::Joint {
-            child,
-            kind: self.kind,
-            dof: dof as u8,
-            start,
-            v0,
-            target,
-            duration_s,
-            max_velocity,
-            power_scale,
-            settle: self.settle,
-            approach_then,
+            child, kind: self.kind, dof: dof as u8, start, v0, target, duration_s,
+            max_velocity, power_scale, settle: self.settle, approach_then,
             checked_joints: self.checked_joints.map(|s| s.mask),
         }));
         slot.static_restricted = self.prepared_quintic.static_restricted;
+        slot.return_cert = self.prepared_quintic.return_cert;
+        slot.measured_start = (self.prepared_quintic.measured.len() == dof).then(|| {
+            let mut m = [0.0f32; MAX_DOF];
+            m[..dof].copy_from_slice(&self.prepared_quintic.measured);
+            m
+        });
+        slot.approach_cert = self.approach_leg.as_ref().and_then(|_| {
+            self.prepared_quintic.return_cert.as_ref().map(|c| (c.workspace_revision, target))
+        });
         Ok(slot)
     }
 }
@@ -3150,18 +3155,9 @@ pub fn prepare_child_joint_slot_scoped(
     mv[..dof].copy_from_slice(max_velocity);
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Joint {
-        child: Some(child),
-        kind: PreparedActionKind::MoveToPose,
-        dof: dof as u8,
-        start: s,
-        v0: [0.0; MAX_DOF],
-        target: t,
-        duration_s,
-        max_velocity: mv,
-        power_scale,
-        settle: true,
-        approach_then: None,
-        checked_joints: checked_joints.map(|c| c.mask),
+        child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8,
+        start: s, v0: [0.0; MAX_DOF], target: t, duration_s, max_velocity: mv, power_scale,
+        settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
     }));
     Ok(slot)
 }
@@ -3515,6 +3511,7 @@ fn validate_approach_leg_rt(
     leg_start: &[f32],
     leg: StagedQuinticLeg,
     scope: Option<crate::model::PlanningScope>,
+    approach_cert: Option<(u64, [f32; MAX_DOF])>,
 ) -> Result<(crate::trajectory::MultiJointQuinticTrajectory, StagedQuinticLeg), CommitRefusal> {
     if !leg.duration_s.is_finite()
         || leg.duration_s <= 0.0
@@ -3538,7 +3535,16 @@ fn validate_approach_leg_rt(
     if let Some(sc) = scope {
         motion::check_quintic_planning_limits_rt(&seg, &inner.config.limits, sc)?;
     }
-    inner.check_workspace_quintic_inline_rt(&seg, false).map_err(CommitRefusal::code)?;
+    if inner.workspace_policy().is_some() {
+        if let Some((rev, cert_start)) = approach_cert {
+            let start_ok = (0..dof).all(|i| (leg_start[i] - cert_start[i]).abs() <= 1e-6);
+            if rev != inner.workspace_revision || !start_ok {
+                return Err(CommitRefusal::code("PLAN_STALE"));
+            }
+        } else {
+            inner.check_workspace_quintic_inline_rt(&seg, false).map_err(CommitRefusal::code)?;
+        }
+    }
     // O(1) endpoint fence (full curve was certified off-thread; shared tick also checks every step).
     inner
         .check_static_load_endpoint_inline(&leg_start[..dof], &leg.target[..dof])
@@ -3586,6 +3592,7 @@ fn install_move_cartesian_slot_rt(
             &last_buf[..dof],
             leg,
             arm_scope,
+            slot.approach_cert,
         )?),
         None => None,
     };
@@ -3836,32 +3843,11 @@ pub fn install_move_joint(
             Ok((id, duration))
         }
         JointInstallPayload::Rt {
-            kind,
-            dof,
-            start,
-            v0,
-            target,
-            duration_s,
-            max_velocity,
-            power_scale,
-            settle,
-            approach_then,
-            checked_joints,
+            kind, dof, start, v0, target, duration_s, max_velocity,
+            power_scale, settle, approach_then, checked_joints,
         } => install_move_joint_rt(
-            inner,
-            stamp,
-            ctx,
-            kind,
-            dof,
-            &start,
-            &v0,
-            &target,
-            duration_s,
-            max_velocity,
-            power_scale,
-            settle,
-            approach_then,
-            checked_joints,
+            inner, stamp, ctx, kind, dof, &start, None, &v0, &target,
+            duration_s, max_velocity, power_scale, settle, approach_then, checked_joints, None, None,
         )
         .map_err(|r| commit_refusal_to_arm_error(inner, r)),
     }
@@ -3894,6 +3880,7 @@ fn install_move_joint_rt(
     kind: PreparedActionKind,
     dof: usize,
     start: &[f32; MAX_DOF],
+    measured_start: Option<&[f32; MAX_DOF]>,
     staged_v0: &[f32; MAX_DOF],
     target: &[f32; MAX_DOF],
     duration_s: f64,
@@ -3902,6 +3889,8 @@ fn install_move_joint_rt(
     settle: bool,
     approach_then: Option<StagedQuinticLeg>,
     checked_joints: Option<u16>,
+    return_cert: Option<&crate::chain::ReturnCertificate>,
+    approach_cert: Option<(u64, [f32; MAX_DOF])>,
 ) -> Result<InstalledAction, CommitRefusal> {
     if dof == 0 || dof > MAX_DOF || !duration_s.is_finite() || duration_s <= 0.0 {
         return Err(CommitRefusal::code("INVALID_COMMAND"));
@@ -3979,7 +3968,28 @@ fn install_move_joint_rt(
     if let Some(sc) = scope {
         motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
     }
-    inner.check_workspace_quintic_inline_rt(&traj, true).map_err(CommitRefusal::code)?;
+    if inner.workspace_policy().is_some() {
+        if let Some(cert) = return_cert {
+            let arm_n = inner.config.arm_dof().min(dof);
+            let unchanged = (0..arm_n).all(|i| {
+                (tgt[i] - target[i]).abs() <= 1e-6
+                    && (start_vel[i] - staged_v0[i]).abs() <= 1e-3
+                    && (post_q[i] - start[i]).abs() <= 1e-4
+            });
+            if !unchanged || cert.workspace_revision != inner.workspace_revision {
+                return Err(CommitRefusal::code("PLAN_STALE"));
+            }
+            let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
+            inner
+                .check_measured_start_bridge_rt(Some(cert), cert_meas, &post_q[..dof], &tgt[..dof], "sweep")
+                .map_err(|e| match e {
+                    crate::supervisor::MeasuredStartFenceErr::PlanStale => CommitRefusal::code("PLAN_STALE"),
+                    crate::supervisor::MeasuredStartFenceErr::WorkspaceViolation => CommitRefusal::code("WORKSPACE_VIOLATION"),
+                })?;
+        } else {
+            inner.check_workspace_quintic_inline_rt(&traj, true).map_err(CommitRefusal::code)?;
+        }
+    }
     let then_traj = match approach_then {
         Some(leg) => Some(validate_approach_leg_rt(
             inner,
@@ -3988,6 +3998,7 @@ fn install_move_joint_rt(
             &tgt[..dof],
             leg,
             scope,
+            approach_cert,
         )?),
         None => None,
     };
@@ -5370,6 +5381,7 @@ fn install_macro_child_slot_rt(
                     &last_buf[..dof],
                     leg,
                     arm_scope,
+                    slot.approach_cert,
                 )?),
                 None => None,
             };
@@ -5890,32 +5902,13 @@ pub fn commit_action(
                     has_measured_start.then_some(&measured_start), slot, duration_s, power_scale, approach_then,
                 )?,
                 StagedAction::Joint {
-                    dof,
-                    start,
-                    v0,
-                    target,
-                    duration_s,
-                    max_velocity,
-                    power_scale,
-                    settle,
-                    approach_then,
-                    checked_joints,
-                    ..
+                    dof, start, v0, target, duration_s, max_velocity, power_scale, settle,
+                    approach_then, checked_joints, ..
                 } => install_move_joint_rt(
-                    inner,
-                    &stamp,
-                    &owner_ctx,
-                    kind,
-                    usize::from(dof),
-                    &start,
-                    &v0,
-                    &target,
-                    duration_s,
-                    max_velocity,
-                    power_scale,
-                    settle,
-                    approach_then,
-                    checked_joints,
+                    inner, &stamp, &owner_ctx, kind, usize::from(dof), &start,
+                    slot.measured_start.as_ref(), &v0, &target, duration_s, max_velocity,
+                    power_scale, settle, approach_then, checked_joints,
+                    slot.return_cert.as_ref(), slot.approach_cert,
                 )?,
                 StagedAction::Gripper {
                     dof,

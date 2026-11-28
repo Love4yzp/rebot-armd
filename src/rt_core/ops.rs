@@ -219,6 +219,8 @@ pub struct PlanSlot {
     #[cfg(not(target_arch = "wasm32"))]
     pub replay_approach: Option<crate::replay::PreparedReplayApproach>,
     pub return_cert: Option<crate::chain::ReturnCertificate>,
+    pub measured_start: Option<[f32; MAX_DOF]>,
+    pub approach_cert: Option<(u64, [f32; MAX_DOF])>,
     pub static_restricted: bool,
 }
 
@@ -229,13 +231,10 @@ impl Default for PlanSlot {
 impl PlanSlot {
     pub fn with_path_capacity(n: usize) -> Self {
         Self {
-            primitive: Primitive::None,
-            path: PreparedPath::with_capacity(n),
-            motion: None,
+            primitive: Primitive::None, path: PreparedPath::with_capacity(n), motion: None,
             #[cfg(not(target_arch = "wasm32"))]
             replay_approach: None,
-            return_cert: None,
-            static_restricted: false,
+            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false,
         }
     }
 
@@ -247,8 +246,7 @@ impl PlanSlot {
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = None; }
-        self.return_cert = None;
-        self.static_restricted = false;
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
     }
 
     pub fn copy_from(&mut self, other: &PlanSlot) -> Result<(), &'static str> {
@@ -256,15 +254,13 @@ impl PlanSlot {
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = None; }
-        self.return_cert = None;
-        self.static_restricted = false;
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
         self.path.copy_from(&other.path)?;
-        self.primitive = other.primitive;
-        self.motion = other.motion;
+        (self.primitive, self.motion) = (other.primitive, other.motion);
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = other.replay_approach; }
-        self.return_cert = other.return_cert;
-        self.static_restricted = other.static_restricted;
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) =
+            (other.return_cert, other.measured_start, other.approach_cert, other.static_restricted);
         Ok(())
     }
 }
