@@ -752,11 +752,13 @@ fn b2_aborted_enable_preserves_startup_readback_requirement() {
     let _ = drv.read_joint_states();
     let dl = clock.now() + Duration::from_secs(2);
     drv.begin_torque(true).unwrap();
+    // The enable TIMEOUT read waits for the 50 ms quiet interval after the last TIMEOUT request (B1 D5),
+    // so allow up to 200 ms here.
     // Advance poll-by-poll until CTRL_MODE and TIMEOUT readbacks have BOTH passed (i.e. J7
     // pre-enable hold 0x307 or CMD_ENABLE is sent), without pushing post-enable state=1 feedback,
     // then abort BEFORE enable confirms!
     let mut reached_post_readback = false;
-    for _ in 0..10 {
+    for _ in 0..40 {
         clock.advance(ms(5));
         let _ = drv.read_joint_states();
         match drv.poll_torque(dl).unwrap() {

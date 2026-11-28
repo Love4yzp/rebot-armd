@@ -595,6 +595,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
             let write_done = self.now();
+            // Hard transport errors can leave delivery ambiguous. The quiet interval also
+            // covers those requests, even if the caller retries after an error.
+            if !res.as_ref().is_err_and(|err| err.is_tx_backpressure())
+                && frame.id == 0x7FF && !frame.is_extended && !frame.is_rtr && frame.dlc == 8
+                && matches!(frame.data[2], damiao::REG_READ | damiao::REG_WRITE)
+                && frame.data[3] == damiao::RID_TIMEOUT
+            {
+                let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+                if let Some(joint) = self.motor_ids.iter().position(|&motor_id| motor_id == id) {
+                    if let Some(stamp) = self.last_timeout_req_at.get_mut(joint) {
+                        *stamp = write_done;
+                    }
+                }
+            }
             let write_done_clock = if motion_idx.is_some() && res.is_ok() {
                 Some(self.capture_rx_clock_sample(write_done))
             } else {

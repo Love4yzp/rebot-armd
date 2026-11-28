@@ -327,10 +327,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             return self.send_enable();
         }
         let now = self.now();
-        let mut dl_at = now + REGISTER_REPLY_TIMEOUT;
-        if let Some(auth_dl) = self.enable_tx_deadline {
-            dl_at = dl_at.min(auth_dl);
-        }
         let (stage, remaining_mask, timeout_pending_mask) = if mode_mask != 0 {
             (ReadbackStage::CtrlMode, mode_mask, timeout_mask)
         } else {
@@ -344,9 +340,29 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             log_cleared: false,
             tx_evidence: [None; MAX_MODE_JOINTS],
             timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
-            deadline: Deadline { at: dl_at },
+            deadline: self.enable_readback_deadline(stage, remaining_mask, now),
         }));
         Ok(TorqueProgress::Pending { wake: now })
+    }
+
+    /// Damiao register replies have no request ID. The quiet period assumes an end-to-end
+    /// bound from host submission through bus delivery to the last possible reply arrival.
+    /// The first eligible drain starts after that inclusive bound.
+    fn timeout_readback_ready_at(&self, mask: u32) -> Option<Instant> {
+        handshake::mask_joints(mask)
+            .filter_map(|j| self.last_timeout_req_at.get(j).copied())
+            .max()
+            .map(|last| last + REGISTER_REPLY_TIMEOUT + Duration::from_nanos(1))
+    }
+
+    fn enable_readback_deadline(&self, stage: ReadbackStage, mask: u32, now: Instant) -> Deadline {
+        let start = if stage == ReadbackStage::Timeout {
+            self.timeout_readback_ready_at(mask).map_or(now, |ready| now.max(ready))
+        } else {
+            now
+        };
+        let end = start + REGISTER_REPLY_TIMEOUT;
+        Deadline { at: self.enable_tx_deadline.map_or(end, |auth| end.min(auth)) }
     }
 
     /// Causal, zero-allocation register-read reply matcher for `DamiaoTorque::Readback`
@@ -381,6 +397,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 continue;
             }
             if rep.rx_seq <= after_tx_seq {
+                continue;
+            }
+            if rid == damiao::RID_TIMEOUT && rep.rx_at <= self.enable_timeout_quiet_until[joint] {
                 continue;
             }
             if rep.rx_at < min_rx_at {
@@ -456,10 +475,27 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     pub(in crate::driver::can_servo) fn poll_readback(&mut self, mut r: ModeReadback) -> Result<TorqueProgress, ArmDriverError> {
         loop {
             self.enable_estop_inhibited()?;
-            let expired_before_read = r.deadline.passed(self.now());
+            let now = self.now();
+            let expired_before_read = r.deadline.passed(now);
+            let waiting_until = if r.stage == ReadbackStage::Timeout {
+                self.timeout_readback_ready_at(r.remaining_mask & !r.sent_mask)
+                    .filter(|&ready| now < ready)
+            } else {
+                None
+            };
             if !expired_before_read {
                 let _ = self.receive_feedback();
                 self.enable_estop_inhibited()?;
+            }
+            // A pass that started before the quiet period expired can observe an early empty
+            // queue. Drain again on a new pass after expiry before any TIMEOUT read is sent.
+            if let Some(ready) = waiting_until.filter(|_| !r.deadline.passed(self.now())) {
+                if self.motor_energized_mask != 0 {
+                    self.service_urgent_enable_watchdog_holds(0, false)?;
+                }
+                let wake = ready.max(self.now()).min(r.deadline.at);
+                self.torque_hs = Some(DamiaoTorque::Readback(r));
+                return Ok(TorqueProgress::Pending { wake });
             }
             if !r.log_cleared
                 && !expired_before_read
@@ -488,6 +524,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         );
                     }
                     let id = self.motor_ids[j];
+                    let quiet_until = self.last_timeout_req_at[j] + REGISTER_REPLY_TIMEOUT;
                     let mut revoked: Option<&'static str> = None;
                     match self.send(
                         TxKind::Handshake,
@@ -500,6 +537,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         |_| Some(damiao::build_read_register_frame(id, rid)),
                     ) {
                         Ok((_, tx_seq, tx_at, tx_offset_ns)) => {
+                            if r.stage == ReadbackStage::Timeout {
+                                self.enable_timeout_quiet_until[j] = quiet_until;
+                            }
                             r.sent_mask |= 1u32 << j;
                             r.tx_evidence[j] = Some((tx_seq, tx_at, tx_offset_ns));
                             sent_any = true;
@@ -647,10 +687,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     if r.stage == ReadbackStage::CtrlMode && r.timeout_pending_mask != 0 {
                         self.check_enable_tx_authority()?;
                         let now = self.now();
-                        let mut dl_at = now + REGISTER_REPLY_TIMEOUT;
-                        if let Some(auth_dl) = self.enable_tx_deadline {
-                            dl_at = dl_at.min(auth_dl);
-                        }
+                        let deadline = self.enable_readback_deadline(
+                            ReadbackStage::Timeout,
+                            r.timeout_pending_mask,
+                            now,
+                        );
                         r = ModeReadback {
                             stage: ReadbackStage::Timeout,
                             remaining_mask: r.timeout_pending_mask,
@@ -659,7 +700,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             log_cleared: false,
                             tx_evidence: [None; MAX_MODE_JOINTS],
                             timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
-                            deadline: Deadline { at: dl_at },
+                            deadline,
                         };
                         continue;
                     }
