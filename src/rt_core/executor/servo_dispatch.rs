@@ -783,3 +783,78 @@ impl ServoTargetDispatcher {
         matching
     }
 }
+
+/// Low-level mutex view onto the executor's [`TargetWriter`] (preserving compatibility for raw
+/// mailbox tests without stealing outcomes owned by [`ServoTargetDispatcher`]).
+pub struct TargetWriterHandle {
+    pub(super) dispatcher: Arc<ServoTargetDispatcher>,
+    pub(super) hub: Arc<StateHub>,
+}
+
+/// Guard returned by [`TargetWriterHandle::lock`].
+pub struct TargetWriterGuard<'a> {
+    pub(super) inner: std::sync::MutexGuard<'a, ServoTargetDispatcherInner>,
+    pub(super) hub: &'a StateHub,
+}
+
+impl TargetWriterHandle {
+    pub fn lock(&self) -> std::sync::LockResult<TargetWriterGuard<'_>> {
+        match self.dispatcher.inner.lock() {
+            Ok(inner) => Ok(TargetWriterGuard { inner, hub: &self.hub }),
+            Err(poisoned) => Err(std::sync::PoisonError::new(TargetWriterGuard {
+                inner: poisoned.into_inner(),
+                hub: &self.hub,
+            })),
+        }
+    }
+}
+
+impl TargetWriterGuard<'_> {
+    pub fn submit(&mut self, frame: super::mailbox::TargetFrame) -> super::mailbox::Submitted {
+        let coalesced_before = self.inner.port.coalesced();
+        let prev_key = self.inner.last_inflight_key;
+        let sub = self.inner.port.writer_mut().submit(frame);
+        if matches!(
+            sub,
+            super::mailbox::Submitted::Accepted | super::mailbox::Submitted::Coalesced { .. }
+        ) {
+            self.inner.last_inflight_key = Some((frame.stream, frame.seq));
+            if self.inner.port.coalesced() > coalesced_before {
+                let mut resolved = Vec::new();
+                self.inner.note_coalesced_locked(prev_key, &mut resolved);
+                for (tx, outcome) in resolved {
+                    let _ = tx.send(outcome);
+                }
+            }
+        }
+        sub
+    }
+
+    pub fn outcomes(&mut self, mut each: impl FnMut(super::mailbox::TargetOutcome)) -> usize {
+        let mut resolved_cmds = Vec::new();
+        let mut stream_refusals = Vec::new();
+        self.inner
+            .pop_outcomes_locked(self.hub, &mut resolved_cmds, &mut stream_refusals);
+        let mut n = 0;
+        while let Some(o) = self.inner.unclaimed_outcomes.pop_front() {
+            each(o);
+            n += 1;
+        }
+        for (tx, outcome) in resolved_cmds {
+            let _ = tx.send(outcome);
+        }
+        if !stream_refusals.is_empty() {
+            ServoTargetDispatcher::deliver_drained(self.hub, (Vec::new(), stream_refusals));
+        }
+        n
+    }
+
+    pub fn close_stream(&mut self, stream: super::mailbox::StreamId) {
+        self.inner.port.writer_mut().close_stream(stream);
+    }
+
+    pub fn coalesced(&self) -> u64 {
+        self.inner.port.coalesced()
+    }
+}
+
