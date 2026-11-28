@@ -1547,6 +1547,50 @@ impl WholeArmRestWindow {
         self.window.len > 0 && self.window.last_release == release_id
     }
 
+    /// True when the current release already credited a round, `is_confirmed` is still false,
+    /// AND at least K=3 fresh distinct releases are already present whose span reaches
+    /// `EVIDENCE_WINDOW_MIN_SPAN` if this release's credited timestamp advances to `now`
+    /// (for example when tick-start RX drained the previous tick's hold replies).
+    #[inline]
+    pub(crate) fn can_same_release_probe_confirm(
+        &self,
+        release_id: u64,
+        now: Instant,
+        max_age: Duration,
+    ) -> bool {
+        if !self.credited_in_release(release_id) || self.is_confirmed(now, max_age) {
+            return false;
+        }
+        let len = usize::from(self.window.len);
+        if len < usize::from(EVIDENCE_WINDOW_SAMPLES) {
+            return false;
+        }
+        let Some(last) = self.window.samples[len - 1] else {
+            return false;
+        };
+        if last >= now || now.saturating_duration_since(last) > max_age {
+            return false;
+        }
+        let mut first_fresh_idx = None;
+        for i in 0..len {
+            if let Some(ts) = self.window.samples[i] {
+                if ts <= now && now.saturating_duration_since(ts) <= max_age {
+                    first_fresh_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(start) = first_fresh_idx else {
+            return false;
+        };
+        let fresh_count = len - start;
+        let Some(first_fresh) = self.window.samples[start] else {
+            return false;
+        };
+        fresh_count >= usize::from(EVIDENCE_WINDOW_SAMPLES)
+            && now.saturating_duration_since(first_fresh) >= EVIDENCE_WINDOW_MIN_SPAN
+    }
+
     #[inline]
     fn offset_drifted(anchor: Option<i128>, cur: Option<i128>) -> bool {
         match (anchor, cur) {
