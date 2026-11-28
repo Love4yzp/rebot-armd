@@ -7,40 +7,55 @@ use crate::driver::can_servo::*;
 use crate::protocol::damiao;
 use crate::transport::{CanFrame, CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
 
+/// Validate the complete per-axis TIMEOUT policy required by Damiao hardware startup.
+pub fn validate_damiao_timeout_counts(expected: Option<&[Option<u32>]>, dof: usize) -> Result<(), String> {
+    use crate::mit::MAX_TIMEOUT_COUNTS;
+
+    let expected = expected.ok_or_else(|| {
+        "expected_timeout_counts is required for Damiao and must explicitly specify axis 1 and every other axis".to_owned()
+    })?;
+    if expected.len() != dof {
+        let axis = expected.len().min(dof) + 1;
+        let issue = if expected.len() < dof { "missing" } else { "unexpected" };
+        return Err(format!(
+            "expected_timeout_counts needs {dof} entries, got {} ({issue} axis {axis})",
+            expected.len(),
+        ));
+    }
+    for (i, count) in expected.iter().enumerate() {
+        let axis = i + 1;
+        let count = count.ok_or_else(|| {
+            format!("expected_timeout_counts[{i}] for axis {axis} must be an explicit count, including 0 when intended")
+        })?;
+        if count > MAX_TIMEOUT_COUNTS {
+            return Err(format!(
+                "expected_timeout_counts[{i}] for axis {axis} ({count}) must be in 0..={MAX_TIMEOUT_COUNTS}",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Result of the startup check of the motors' mapping ranges against the configured ones.
     pub fn range_check(&self) -> Option<DriverRangeCheck> { self.range_check.clone() }
 
     /// Enable mandatory startup and post-BusLoss causal `CTRL_MODE` and `TIMEOUT` readback
-    /// verification across all motors. When `expected` is `Some`, each `Some(counts)` entry is
-    /// also matched against the observed raw `RID_TIMEOUT` counts; when `expected` is `None` (or
-    /// an individual axis entry is `None`), fresh causal replies are still required while exact
-    /// count comparison is skipped for that axis.
+    /// verification across all motors, with an explicit expected raw TIMEOUT count for each axis.
     pub fn with_timeout_verification(
         mut self,
         expected: Option<Vec<Option<u32>>>,
     ) -> Result<Self, ArmDriverError> {
-        let list = match expected {
-            Some(list) => {
-                if list.len() != self.motor_ids.len() {
-                    return Err(ArmDriverError::JointCountMismatch {
-                        expected: self.motor_ids.len(),
-                        actual: list.len(),
-                    });
-                }
-                list
-            }
-            None => vec![None; self.motor_ids.len()],
-        };
-        self.expected_timeout_counts = list;
+        validate_damiao_timeout_counts(expected.as_deref(), self.motor_ids.len())
+            .map_err(ArmDriverError::Protocol)?;
+        self.expected_timeout_counts = expected.into_iter().flatten().flatten().collect();
         self.timeout_check_enabled = true;
         self.timeout_verified.fill(false);
         self.startup_register_check_pending = true;
         Ok(self)
     }
 
-    /// Opt-in expected Damiao `RID_TIMEOUT` raw counts per axis (`None` skips value matching
-    /// for that axis while still requiring a fresh causal reply on startup and after BusLoss).
+    /// Enable verification with an explicit expected Damiao `RID_TIMEOUT` raw count per axis.
     pub fn with_expected_timeout_counts(self, expected: Vec<Option<u32>>) -> Result<Self, ArmDriverError> {
         self.with_timeout_verification(Some(expected))
     }

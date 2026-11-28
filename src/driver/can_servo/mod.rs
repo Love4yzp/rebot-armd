@@ -16,6 +16,7 @@ pub use gripper_j7::{
     MotorCurrentCap,
 };
 pub use modes::DamiaoControlMode;
+pub use registers::validate_damiao_timeout_counts;
 pub use robstride::RobStrideArmDriver;
 
 pub(crate) use engine::tx_types::OPTIONAL_WORK_RELEASE_MARGIN;

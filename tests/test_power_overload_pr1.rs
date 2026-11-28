@@ -362,7 +362,10 @@ fn pre_enable_timeout_verification_missing_mismatch_stale_and_valid_j7_zero() {
         clock.advance(ms(5));
         bus.push_all_fb();
         let err = drv.set_torque(true).unwrap_err().to_string();
-        assert!(err.contains("joint 7") && err.contains("0") && err.contains("2000"), "got: {err}");
+        assert!(
+            err.contains("joint 7 TIMEOUT readback mismatch: expected 0 counts, observed 2000 counts"),
+            "got: {err}"
+        );
     }
 }
 
@@ -808,41 +811,38 @@ fn b2_aborted_enable_preserves_startup_readback_requirement() {
 }
 
 #[test]
-fn m1_timeout_verification_mandatory_when_expected_omitted_or_axis_null() {
+fn m1_timeout_verification_rejects_missing_wrong_size_and_null_axis_entries() {
     let cfg = ArmConfig::rebot_dm();
     let limits = b601_limits();
     let drive = gripper_drive_from_profile(&cfg).unwrap();
-    for expected_opt in [None, Some(vec![None; 7])] {
-        let (bus, clock) = FakeBus::new(&limits);
-        bus.with(|s| s.motors[1].answer_timeout = false);
-        let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+
+    let build = |expected: Option<Vec<Option<u32>>>| {
+        DamiaoArmDriver::new(FakeBus::new(&limits).0, (1..=7).collect())
             .with_joint_limits(limits.to_vec())
             .unwrap()
             .with_gripper_drive(drive.clone())
             .unwrap()
-            .with_timeout_verification(expected_opt.clone())
-            .unwrap();
-        bus.push_all_fb();
-        let _ = drv.read_joint_states();
-        let dl = clock.now() + Duration::from_secs(2);
-        drv.begin_torque(true).unwrap();
-        let mut err = None;
-        for _ in 0..40 {
-            clock.advance(ms(10));
-            bus.push_all_fb();
-            let _ = drv.read_joint_states();
-            match drv.poll_torque(dl) {
-                Ok(armd::driver::TorqueProgress::Pending { .. }) => {}
-                Ok(armd::driver::TorqueProgress::Done(_)) => panic!("missing J2 TIMEOUT reply must fail even for {expected_opt:?}"),
-                Err(e) => {
-                    err = Some(e);
-                    break;
-                }
-            }
-        }
-        let msg = err.expect("must fail on silent J2 TIMEOUT").to_string();
-        assert!(msg.contains("joint 2 TIMEOUT readback: no fresh reply"), "got: {msg}");
-    }
+            .with_timeout_verification(expected)
+    };
+
+    let missing = build(None).err().expect("missing expected counts must be rejected").to_string();
+    assert!(missing.contains("expected_timeout_counts"), "missing value must name its config key: {missing}");
+    assert!(missing.contains("axis 1"), "missing value must identify the first axis: {missing}");
+
+    let wrong_size = build(Some(vec![Some(2000); 6])).err().expect("wrong expected-count size must be rejected").to_string();
+    assert!(wrong_size.contains("expected_timeout_counts"), "wrong size must name its config key: {wrong_size}");
+    assert!(wrong_size.contains("axis 7"), "wrong size must identify the missing final axis: {wrong_size}");
+
+    let null_axis = build(Some(vec![Some(2000), None, Some(2000), Some(2000), Some(2000), Some(2000), Some(0)]))
+        .err()
+        .expect("null axis expected count must be rejected")
+        .to_string();
+    assert!(null_axis.contains("expected_timeout_counts"), "null entry must name its config key: {null_axis}");
+    assert!(null_axis.contains("axis 2"), "null entry must identify axis 2: {null_axis}");
+
+    // Explicit zero is a real expected value, not an omitted comparison.
+    build(Some(vec![Some(2000), Some(2000), Some(2000), Some(2000), Some(2000), Some(2000), Some(0)]))
+        .expect("explicit J7 zero must be accepted");
 }
 
 #[test]

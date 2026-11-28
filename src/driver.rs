@@ -19,7 +19,7 @@ pub use bus_servo::FashionStarArmDriver;
 pub use bus_servo::FeetechArmDriver;
 pub(crate) mod can_servo;
 pub use can_servo::{
-    gripper_drive_from_profile, DamiaoArmDriver, DamiaoControlMode, GripperDrive,
+    gripper_drive_from_profile, validate_damiao_timeout_counts, DamiaoArmDriver, DamiaoControlMode, GripperDrive,
     GripperPosForce, GripperPosForceInfo, MotorCurrentCap, RobStrideArmDriver,
 };
 pub(crate) use can_servo::{PosForceSendToken, OPTIONAL_WORK_RELEASE_MARGIN};

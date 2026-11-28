@@ -1607,9 +1607,8 @@ pub struct ArmConfig {
     /// POS_VEL base mode without being reported (profiles from before this field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub damiao_gripper: Option<DamiaoGripperDrive>,
-    /// Opt-in expected Damiao `RID_TIMEOUT` register value per axis (raw counts, e.g. 2000 for
-    /// J1–J6 and 0 for position-force J7). Absent by default: pre-enable still requires fresh
-    /// causal `TIMEOUT` replies on startup and after BusLoss without enforcing specific values.
+    /// Expected Damiao `RID_TIMEOUT` register value per axis in raw counts. Required for
+    /// rebot-dm startup, including an explicit 0 for an axis that expects TIMEOUT disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_timeout_counts: Option<Vec<Option<u32>>>,
     /// Optional per-joint control-mode declarations with typed limits (length `dof`, each entry

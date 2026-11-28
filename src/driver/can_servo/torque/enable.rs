@@ -668,16 +668,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                         },
                                     );
                                 }
-                                if let Some(expected) = self.expected_timeout_counts.get(j).copied().flatten() {
-                                    if observed != expected {
-                                        r.timeout_mismatch.record(j, expected, observed);
-                                        self.timeout_verified[j] = false;
-                                    } else {
-                                        self.timeout_verified[j] = true;
-                                    }
-                                } else {
-                                    self.timeout_verified[j] = true;
+                                let expected = self.expected_timeout_counts[j];
+                                if observed != expected {
+                                    r.timeout_mismatch.record(j, expected, observed);
                                 }
+                                self.timeout_verified[j] = observed == expected;
                                 r.remaining_mask &= !(1u32 << j);
                             }
                         }

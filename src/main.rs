@@ -373,6 +373,31 @@ fn resolve_follower_config(follower: &str, config_path: Option<&str>) -> Result<
     resolve_follower_config_with_path(follower, config_path).map(|(cfg, _)| cfg)
 }
 
+#[test]
+fn rebot_dm_startup_requires_explicit_timeout_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.json");
+    let mut profile = serde_json::to_value(ArmConfig::rebot_dm()).unwrap();
+    let mut resolve = |expected, axis| {
+        if let Some(expected) = expected {
+            profile["expected_timeout_counts"] = expected;
+        } else {
+            profile.as_object_mut().unwrap().remove("expected_timeout_counts");
+        }
+        std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let err = resolve_follower_config("rebot-dm", path.to_str()).unwrap_err();
+        assert!(err.contains("expected_timeout_counts") && err.contains(axis), "{err}");
+    };
+    resolve(None, "axis 1");
+    // A short list is rejected by the generic profile validation first.
+    resolve(Some(serde_json::json!([2000, 2000, 2000, 2000, 2000, 2000])), "7 entries");
+    resolve(Some(serde_json::json!([2000, 2000, 2000, 2000, 2000, 2000, null])), "axis 7");
+    assert_eq!(
+        resolve_follower_config("rebot-dm", None).unwrap().expected_timeout_counts.unwrap()[6],
+        Some(0),
+    );
+}
+
 fn resolve_follower_config_with_path(
     follower: &str,
     config_path: Option<&str>,
@@ -422,6 +447,10 @@ fn resolve_follower_config_with_path(
             config.dof,
             expected_dof.unwrap()
         ));
+    }
+    // After the DOF check: the count list is validated against the profile DOF.
+    if follower == "rebot-dm" {
+        armd::driver::validate_damiao_timeout_counts(config.expected_timeout_counts.as_deref(), config.dof)?;
     }
     config.validate_step1_driver_parity(follower)?;
     Ok((config, loaded_profile_path))

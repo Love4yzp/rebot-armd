@@ -64,7 +64,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             last_feedback_decode_offset_ns: vec![None; dof],
             uncertain_readback_probe: [None; MAX_MODE_JOINTS],
             mit_limits_verified: vec![false; dof],
-            expected_timeout_counts: vec![None; dof],
+            expected_timeout_counts: Vec::new(),
             timeout_check_enabled: false,
             timeout_verified: vec![false; dof],
             startup_register_check_pending: false,
@@ -999,8 +999,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) uncertain_readback_probe: [Option<(u64, Instant, Instant, Instant, Option<i128>)>; MAX_MODE_JOINTS],
     /// PMAX / VMAX / TMAX read back from the motor and equal to `limits[i]`.
     pub(in crate::driver::can_servo) mit_limits_verified: Vec<bool>,
-    /// Opt-in expected Damiao `RID_TIMEOUT` counts per joint (`None` = any fresh reply accepted).
-    pub(in crate::driver::can_servo) expected_timeout_counts: Vec<Option<u32>>,
+    /// Expected Damiao `RID_TIMEOUT` counts for each joint when verification is enabled.
+    pub(in crate::driver::can_servo) expected_timeout_counts: Vec<u32>,
     /// True when pre-enable `RID_TIMEOUT` readback verification is enabled (via
     /// [`Self::with_timeout_verification`] or [`Self::with_expected_timeout_counts`]).
     pub(in crate::driver::can_servo) timeout_check_enabled: bool,
