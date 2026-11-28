@@ -30,9 +30,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             );
             return false;
         }
-        if self.is_hardware_disarmed_confirmed() {
-            return true;
-        }
+        // R2-M1: Always require a fresh read-only 0xCC status poll answered AFTER the request
+        // (never short-circuit from cached `is_hardware_disarmed_confirmed()` of a now-silent axis).
         if !self.poll_tx_allowed() {
             tracing::warn!(
                 "Shutdown disarm proof refused: read-only 0xCC polling inhibited by active/unacknowledged MIT deadline fence"

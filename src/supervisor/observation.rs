@@ -62,38 +62,11 @@ fn poll_startup_joints_once(drv: &mut dyn ArmDriver, joints: &[usize]) {
     let _ = drv.read_joint_states();
 }
 
-/// Re-verifies at the end of startup TIMEOUT restore that every axis still answers fresh
-/// read-only `0xCC` status polls with `state == 0` and causal disarm confirmation intact (`M1`).
-fn reverify_startup_disarm_proof(config: &ArmConfig, drv: &mut dyn ArmDriver) -> bool {
-    if !drv.is_hardware_disarmed_confirmed() || drv.enable_state() != EnableState::Disabled {
-        return false;
-    }
-    let dof = config.dof;
-    let all_joints: Vec<usize> = (0..dof).collect();
-    let before_seqs = drv.feedback_seqs_snapshot();
-    if before_seqs.len() < dof {
-        return false;
-    }
-    poll_startup_joints_once(drv, &all_joints);
-    for _ in 0..4 {
-        let after_seqs = drv.feedback_seqs_snapshot();
-        if after_seqs.len() >= dof && (0..dof).all(|k| after_seqs[k] > before_seqs[k]) {
-            break;
-        }
-        pause_driver_clock(drv, Duration::from_millis(2));
-        let _ = drv.read_joint_states();
-    }
-    let after_seqs = drv.feedback_seqs_snapshot();
-    let ages = drv.feedback_ages_snapshot();
-    let statuses = drv.motor_status_snapshot();
-    let all_fresh_zero = after_seqs.len() >= dof
-        && ages.len() >= dof
-        && (0..dof).all(|k| {
-            after_seqs[k] > before_seqs[k]
-                && ages[k].is_some_and(|a| a <= crate::driver::ZERO_FEEDBACK_MAX_AGE)
-                && statuses.as_ref().is_none_or(|st| st.get(k).copied() == Some(0))
-        });
-    all_fresh_zero
+/// Re-verifies at the end of startup TIMEOUT restore that every axis still answers a fresh
+/// post-restore read-only `0xCC` status poll with `state == 0` and causal disarm proof (`M1`).
+fn reverify_startup_disarm_proof(drv: &mut dyn ArmDriver) -> bool {
+    let dl = Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW;
+    drv.probe_hardware_disarmed_until(dl)
         && drv.is_hardware_disarmed_confirmed()
         && drv.enable_state() == EnableState::Disabled
 }
@@ -308,7 +281,7 @@ impl SupervisorInner {
                 && !self.estop_pending()
                 && !self.e_stop_latched.load(Ordering::SeqCst)
                 && !self.safety.state().is_stopped()
-                && reverify_startup_disarm_proof(&config, drv);
+                && reverify_startup_disarm_proof(drv);
             if let Ok(states) = drv.read_joint_states() {
                 let loads = drv.joint_loads_snapshot();
                 let caps = drv.capabilities();

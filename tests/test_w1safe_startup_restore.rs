@@ -983,6 +983,52 @@ async fn w1safe_m1_disarm_proof_not_recorded_when_lost_during_restore_so_shutdow
         assert!(!report.disarmed_confirmed, "must not claim disarm confirmed after J3 went silent mid-restore: {report:?}");
         assert_eq!(inner.torque_intent, TorqueIntent::On);
         assert!(!inner.shutdown_ready());
+        // R2-M1: request_shutdown() MUST send a fresh 0xCC status poll answered AFTER the
+        // request — it MUST NOT return true from J3's cached (< 250 ms) disabled feedback!
+        bus.clear_log();
+        assert!(
+            !inner.request_shutdown_until(std::time::Instant::now() + ms(60)),
+            "request_shutdown() must refuse when silent J3 does not answer a fresh post-request 0xCC poll"
+        );
+        assert!(
+            bus.tx_log().iter().any(|f| f.id == 0x7FF && f.data[2] == 0xCC),
+            "request_shutdown() must transmit fresh 0xCC status polls"
+        );
+    }
+
+    // Case B2 (R2-M1 direct): even without startup restore, if every axis had fresh (< 50 ms)
+    // cached state=0 feedback and J3 then goes silent BEFORE request_shutdown(), shutdown MUST
+    // send fresh 0xCC polls and refuse instead of returning true from cached feedback.
+    {
+        let (bus, clock) = make_clocked_bus();
+        let drv = make_dm_driver(bus.clone(), &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        let mut inner = sup.inner().write().await;
+        clock.advance(ms(10));
+        bus.with(|s| s.push_all_feedback());
+        inner.tick_control(0.02);
+        assert!(
+            inner
+                .driver
+                .as_ref()
+                .unwrap()
+                .with_ref(|d| d.is_hardware_disarmed_confirmed())
+                .unwrap(),
+            "precondition: cached disarm proof is currently true from recent feedback"
+        );
+        // Now J3 goes silent before shutdown is requested (cached feedback is still only 20 ms old).
+        bus.with(|s| s.motors[2].no_feedback = true);
+        clock.advance(ms(20));
+        bus.clear_log();
+        assert!(
+            !inner.request_shutdown_until(std::time::Instant::now() + ms(60)),
+            "shutdown probe must not return true from cached feedback of silent J3"
+        );
+        assert!(
+            bus.tx_log().iter().any(|f| f.id == 0x7FF && f.data[2] == 0xCC),
+            "shutdown probe must send fresh 0xCC status polls after the request"
+        );
     }
 
     // Case C: J3 flips to physically enabled (state=1) AFTER the final (J6) 0x55 write!
