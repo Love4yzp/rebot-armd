@@ -820,6 +820,7 @@ pub fn map_torque_code_to_api_error(
             "Torque transition was not confirmed by fresh hardware feedback".to_string(),
             "FEEDBACK_UNCONFIRMED".to_string(),
         ),
+        "MOTOR_TIMEOUT_UNSET" => ApiError::motor_timeout_unset(None, &[]),
         "ENABLE_FAILED" => ApiError(
             StatusCode::CONFLICT,
             "Hardware torque enable failed".to_string(),

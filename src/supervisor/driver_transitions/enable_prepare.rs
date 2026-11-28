@@ -35,9 +35,12 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable,
                     estop_interrupted,
+                    timeout_unset,
                     ..
                 } => {
-                    break Err(if feedback_unavailable {
+                    break Err(if let Some(info) = timeout_unset {
+                        SafetyError::motor_timeout_unset(info, &self.config.joint_names)
+                    } else if feedback_unavailable {
                         SafetyError::FeedbackUnavailable
                     } else if estop_interrupted {
                         SafetyError::EStopActive
@@ -301,6 +304,7 @@ impl SupervisorInner {
             message,
             feedback_unavailable: false,
             estop_interrupted: false,
+            timeout_unset: None,
         })
     }
 
@@ -626,6 +630,7 @@ impl SupervisorInner {
                 message,
                 feedback_unavailable: true,
                 estop_interrupted: false,
+                timeout_unset: None,
             };
         };
         self.owner_driver_snapshot = snap;
@@ -655,6 +660,22 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: false,
+                    timeout_unset: None,
+                }
+            }
+            Err(crate::driver::ArmDriverError::MotorTimeoutUnset(info)) => {
+                let (clean, message) =
+                    self.enter_zero_frame_timeout_unset_refusal(info, was_torqued, budgeted);
+                EnableStepOutcome::Failed {
+                    rt_code: if clean {
+                        "MOTOR_TIMEOUT_UNSET"
+                    } else {
+                        "ENABLE_FAILED"
+                    },
+                    message,
+                    feedback_unavailable: false,
+                    estop_interrupted: false,
+                    timeout_unset: clean.then_some(info),
                 }
             }
             Err(e) => {
@@ -668,6 +689,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted,
+                    timeout_unset: None,
                 }
             }
         }
@@ -776,6 +798,7 @@ impl SupervisorInner {
             message: crate::safety::BoundedText::new("enable cancellation drained"),
             feedback_unavailable: false,
             estop_interrupted: false,
+            timeout_unset: None,
         }
     }
 

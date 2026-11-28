@@ -465,6 +465,13 @@ impl ArmSupervisor {
                                 epoch_id,
                             }
                         }
+                        LegacyTorqueFailure::MotorTimeoutUnset(info) => TorqueWsOutcome::Rejected {
+                            error: crate::api::rest::ApiError::motor_timeout_unset(
+                                Some(info),
+                                joint_names,
+                            ),
+                            epoch_id,
+                        },
                         LegacyTorqueFailure::EnableFailed {
                             detail,
                             feedback_unavailable,
@@ -644,11 +651,7 @@ impl ArmSupervisor {
                             &[],
                         ));
                     }
-                    let joint_names = if !enabled {
-                        inner.config.joint_names.clone()
-                    } else {
-                        Vec::new()
-                    };
+                    let joint_names = inner.config.joint_names.clone();
                     let tick_seq_counter = Arc::clone(&inner.control_release_seq_atomic);
                     let last_tick_seq = tick_seq_counter.load(Ordering::Acquire);
                     let res = if enabled {
@@ -1052,16 +1055,32 @@ impl ArmSupervisor {
                                 .map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
                             return Ok(TorqueWsOutcome::EpochMismatch { epoch_id });
                         }
-                        Reply::Refused { code, .. } => {
+                        Reply::Refused { request, code, .. } => {
                             let post = self.hub.latest();
                             let epoch_id = post
                                 .as_ref()
                                 .map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
-                            return Ok(TorqueWsOutcome::Rejected {
-                                error: map_torque_code_to_api_error(code, st),
-                                epoch_id,
-                            });
+                            let error = if code == "MOTOR_TIMEOUT_UNSET" {
+                                let witness = handle
+                                    .broker()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
+                                    .map(|w| w.0);
+                                let joint_names = self
+                                    .hub
+                                    .prep_env()
+                                    .map(|e| e.config.joint_names.clone())
+                                    .unwrap_or_default();
+                                crate::api::rest::ApiError::motor_timeout_unset(
+                                    witness,
+                                    &joint_names,
+                                )
+                            } else {
+                                map_torque_code_to_api_error(code, st)
+                            };
+                            return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         Reply::Terminal {
                             outcome: Outcome::Completed,
@@ -1075,7 +1094,9 @@ impl ArmSupervisor {
                                 control_mode_gravity_comp: post.owner.gravity_comp_active,
                             });
                         }
-                        Reply::Terminal { outcome, .. } => {
+                        Reply::Terminal {
+                            request, outcome, ..
+                        } => {
                             let code = match outcome {
                                 Outcome::Failed(c) | Outcome::Cancelled(c) => c,
                                 Outcome::Stopped => "STOPPED",
@@ -1093,10 +1114,26 @@ impl ArmSupervisor {
                                 return Ok(TorqueWsOutcome::EpochMismatch { epoch_id });
                             }
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
-                            return Ok(TorqueWsOutcome::Rejected {
-                                error: map_torque_code_to_api_error(code, st),
-                                epoch_id,
-                            });
+                            let error = if code == "MOTOR_TIMEOUT_UNSET" {
+                                let witness = handle
+                                    .broker()
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
+                                    .map(|w| w.0);
+                                let joint_names = self
+                                    .hub
+                                    .prep_env()
+                                    .map(|e| e.config.joint_names.clone())
+                                    .unwrap_or_default();
+                                crate::api::rest::ApiError::motor_timeout_unset(
+                                    witness,
+                                    &joint_names,
+                                )
+                            } else {
+                                map_torque_code_to_api_error(code, st)
+                            };
+                            return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         _ => {
                             return Err(ArmError::Internal(

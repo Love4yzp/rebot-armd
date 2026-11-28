@@ -396,6 +396,9 @@ pub enum SafetyError {
 
     #[error("Admission stamp has already been consumed or carries an invalid request id")]
     StampAlreadyConsumed,
+
+    #[error("{0}")]
+    MotorTimeoutUnset(Box<crate::driver::MotorTimeoutUnsetDetails>),
 }
 
 fn format_workspace_violation(point: usize, limit: &str, value: f32, bound: f32, detail: &crate::kinematics::WorkspaceViolationDetail) -> String {
@@ -403,6 +406,10 @@ fn format_workspace_violation(point: usize, limit: &str, value: f32, bound: f32,
 }
 
 impl SafetyError {
+    pub fn motor_timeout_unset(info: crate::driver::MotorTimeoutUnsetInfo, joint_names: &[String]) -> Self {
+        Self::MotorTimeoutUnset(Box::new(info.into_details(joint_names)))
+    }
+
     pub fn from_workspace(f: crate::chain::WorkspaceFailure) -> Self {
         Self::WorkspaceViolation {
             point: f.point,
@@ -1610,6 +1617,8 @@ pub struct SafetyManager {
     /// Atomic stopped-state signal (`state.is_stopped() || has_latched_fault()`) shared with
     /// hardware drivers so their transmit choke point enforces Rule A′ without locks.
     stopped_flag: Arc<AtomicBool>,
+    /// Fixed-size zero-alloc slot for the latest zero-frame `MOTOR_TIMEOUT_UNSET` refusal (B1).
+    pending_timeout_unset: Option<crate::driver::MotorTimeoutUnsetInfo>,
 }
 
 impl Clone for SafetyManager {
@@ -1667,6 +1676,7 @@ impl Clone for SafetyManager {
             stopped_flag: Arc::new(AtomicBool::new(
                 self.state_arc.is_stopped() || self.latched_fault_kinds != 0,
             )),
+            pending_timeout_unset: self.pending_timeout_unset,
         }
     }
 }
@@ -1730,6 +1740,7 @@ impl Default for SafetyManager {
             latched_fault_details: vec![None; FaultKind::COUNT].into_boxed_slice(),
             synchronized_bus_loss: None,
             stopped_flag: Arc::new(AtomicBool::new(false)),
+            pending_timeout_unset: None,
         }
     }
 }
@@ -1744,6 +1755,11 @@ impl SafetyManager {
     pub fn stopped_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stopped_flag)
     }
+
+    #[inline]
+    pub fn record_timeout_unset(&mut self, info: crate::driver::MotorTimeoutUnsetInfo) { self.pending_timeout_unset = Some(info); }
+    #[inline]
+    pub fn take_timeout_unset(&mut self) -> Option<crate::driver::MotorTimeoutUnsetInfo> { self.pending_timeout_unset.take() }
 
     #[inline]
     fn sync_stopped_flag(&self) {
@@ -2942,20 +2958,18 @@ impl SafetyManager {
         }
 
         // 4. Soft limit check and finite check
-        for (&target, limit) in target_positions.iter().zip(limits.iter()) {
-            if !target.is_finite() {
-                return Err(SafetyError::InvalidValue);
-            }
-            if target < limit.min_position || target > limit.max_position {
+        Self::check_positions_within_limits(target_positions, limits)
+    }
+
+    fn check_positions_within_limits(positions: &[f32], limits: &[JointLimit]) -> Result<(), SafetyError> {
+        for (&p, limit) in positions.iter().zip(limits.iter()) {
+            if !p.is_finite() { return Err(SafetyError::InvalidValue); }
+            if p < limit.min_position || p > limit.max_position {
                 return Err(SafetyError::SoftLimitExceeded {
-                    joint: limit.name.clone(),
-                    value: target,
-                    min: limit.min_position,
-                    max: limit.max_position,
+                    joint: limit.name.clone(), value: p, min: limit.min_position, max: limit.max_position,
                 });
             }
         }
-
         Ok(())
     }
 
@@ -3000,36 +3014,17 @@ impl SafetyManager {
         torques: &[f32],
         limits: &[JointLimit],
     ) -> Result<(), SafetyError> {
-        for (&p, limit) in positions.iter().zip(limits.iter()) {
-            if !p.is_finite() {
-                return Err(SafetyError::InvalidValue);
-            }
-            if p < limit.min_position || p > limit.max_position {
-                return Err(SafetyError::SoftLimitExceeded {
-                    joint: limit.name.clone(),
-                    value: p,
-                    min: limit.min_position,
-                    max: limit.max_position,
-                });
-            }
-        }
+        Self::check_positions_within_limits(positions, limits)?;
         for (&v, limit) in velocities.iter().zip(limits.iter()) {
-            if !v.is_finite() {
-                return Err(SafetyError::InvalidValue);
-            }
+            if !v.is_finite() { return Err(SafetyError::InvalidValue); }
             if v.abs() > limit.max_velocity {
                 return Err(SafetyError::SoftLimitExceeded {
-                    joint: limit.name.clone(),
-                    value: v,
-                    min: -limit.max_velocity,
-                    max: limit.max_velocity,
+                    joint: limit.name.clone(), value: v, min: -limit.max_velocity, max: limit.max_velocity,
                 });
             }
         }
         for &tau in torques {
-            if !tau.is_finite() {
-                return Err(SafetyError::InvalidValue);
-            }
+            if !tau.is_finite() { return Err(SafetyError::InvalidValue); }
         }
         Ok(())
     }

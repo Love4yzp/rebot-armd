@@ -398,6 +398,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             } else {
                 None
             };
+            let pre_enable_pf_hold_idx = if self.is_enabling {
+                self.frame_pos_force_joint(&frame)
+            } else {
+                None
+            };
             let disable_motor_idx = if is_cmd_disable {
                 self.motor_ids.iter().position(|&id| u32::from(id) == frame.id)
             } else {
@@ -498,6 +503,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             if res.is_ok() {
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(idx) = enable_motor_idx {
+                    self.enable_frames_sent_any = true;
                     self.motor_post_enable_feedback[idx] = false;
                     self.motor_enable_seq[idx] = self.rx_seq;
                     self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
@@ -519,6 +525,17 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 } else if let Some(idx) = disable_motor_idx {
                     self.motor_post_enable_feedback[idx] = false;
                 } else if let Some(idx) = self.damiao_command_motor_index(&frame) {
+                    if let Some(pf_idx) = pre_enable_pf_hold_idx {
+                        self.enable_frames_sent_any = true;
+                        self.motor_last_enable_tx[pf_idx] = Some((tx_seq_mark, tx_started_mark));
+                        self.motor_disarmed_after_enable[pf_idx] = false;
+                        self.panic_disable_active = false;
+                        self.panic_disable_tx_boundary[pf_idx] = None;
+                        self.panic_disable_confirmed[pf_idx] = false;
+                        if pf_idx < MAX_MODE_JOINTS {
+                            self.motor_energized_mask |= 1u32 << pf_idx;
+                        }
+                    }
                     self.record_ctrl_tx_delivered(idx, tx_started_mark);
                     if let Some(wire_q) = self.extract_wire_target_pos(idx, &frame) {
                         self.record_wire_pos_delivered(idx, tx_started_mark, wire_q);
@@ -556,10 +573,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 crate::diagnostics::tick::record_tx_frame_kind(frame_kind);
             } else if let Err(ref e) = res {
-                // Non-backpressure transport error on CMD_ENABLE has ambiguous wire delivery:
-                // invalidate any cached disarm proof on that axis fail-closed.
+                // Non-backpressure transport error on CMD_ENABLE or J7 pre-enable 0x307 hold has
+                // ambiguous wire delivery: record attempt energization and invalidate any cached
+                // disarm proof on that axis fail-closed.
                 if !e.is_tx_backpressure() {
-                    if let Some(idx) = enable_motor_idx {
+                    if let Some(idx) = enable_motor_idx.or(pre_enable_pf_hold_idx) {
+                        self.enable_frames_sent_any = true;
                         self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));
                         self.motor_disarmed_after_enable[idx] = false;
                         self.panic_disable_active = false;

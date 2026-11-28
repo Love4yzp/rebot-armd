@@ -463,6 +463,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.disable_rest_established = false;
             self.disable_tx_deadline = None;
             self.disable_lease_gen = None;
+            if self.is_hardware_disarmed_confirmed() {
+                self.enable_frames_sent_any = false;
+            }
             return Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
         }
         let now = self.now();
@@ -1082,6 +1085,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.disable_rest_established = false;
             self.disable_tx_deadline = None;
             self.disable_lease_gen = None;
+            if self.is_hardware_disarmed_confirmed() {
+                self.enable_frames_sent_any = false;
+            }
             // Blocker 1: Protective disables (`Thermal` / `ProcessExit`) NEVER report
             // `TorqueOutcome::Confirmed` solely from accepted TX repeats without fresh
             // post-enable causal `state == 0` confirmation on every axis. Ordinary rest-gated
@@ -1326,6 +1332,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.disable_rest_established = false;
             self.disable_tx_deadline = None;
             self.disable_lease_gen = None;
+            if self.is_hardware_disarmed_confirmed() {
+                self.enable_frames_sent_any = false;
+            }
             // Blocker 1: Protective disables (`Thermal` / `ProcessExit`) NEVER report
             // `TorqueOutcome::Confirmed` solely from accepted TX repeats without fresh
             // post-enable causal `state == 0` confirmation on every axis. Ordinary rest-gated

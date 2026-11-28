@@ -363,7 +363,7 @@ pub const TERMINAL_CODES: &[&str] = &[
     "FOLLOWING_ERROR", "CONTROL_DEADLINE", "INVALID_TELEMETRY", "DRIVER_WRITE_FAILED", "CAN_TX_STALLED", "J7_FEEDBACK_STALE", "HARDWARE_FAULT", "ENABLE_FAILED",
     "SERVO_NO_BRAKE", "HANDOVER_UNSETTLED", "GRAVITY_COMP_FAILED", "COLLISION", "COLLISION_HOLD", "BLOCKED_HOLD", "WORKSPACE_HOLD",
     "TORQUE_LIMIT", "TRACKING_STALL", "SAFETY_ERROR", "SAFETY_REJECTED", "SOFT_LIMIT_EXCEEDED", "FEEDBACK_UNAVAILABLE",
-    "FEEDBACK_UNCONFIRMED", "FEEDBACK_STALE", "INVALID_FEEDBACK", "UNLOAD_FAILED", "TORQUE_OFF_WOULD_DROP", "ARM_NOT_AT_RESTING_POSE", "DRIVER_BUSY",
+    "FEEDBACK_UNCONFIRMED", "FEEDBACK_STALE", "INVALID_FEEDBACK", "UNLOAD_FAILED", "TORQUE_OFF_WOULD_DROP", "ARM_NOT_AT_RESTING_POSE", "DRIVER_BUSY", "MOTOR_TIMEOUT_UNSET",
     // motion and action failures
     "IK_UNREACHABLE", "IK_BRANCH_FLIP", "WORKSPACE_VIOLATION", "INVALID_COMMAND", "INVALID_TARGET", "JUMP_LIMIT", "STEP_LIMIT",
     "SERVO_INFEASIBLE", "SERVO_TARGET_DISCARDED", "STALE_INPUT", "MOTION_TIMEOUT", "GRIPPER_TIMEOUT", "GRASP_TIMEOUT",
@@ -1111,6 +1111,9 @@ pub trait CoreOps {
         _prev: Option<super::broker::WorkspaceViolationRtWitness>,
         _code: Option<&'static str>,
     ) -> Option<super::broker::WorkspaceViolationRtWitness> { None }
+    /// Takes any zero-allocation `MOTOR_TIMEOUT_UNSET` witness recorded on the owner core during
+    /// a zero-frame enable refusal so `ReleaseEngine` can bind it to the failing `RequestId`.
+    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> { None }
     /// Commits one policy lifecycle broker command (`ReserveLoad`, `BeginPolicy`, `EndPolicy`).
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
     fn commit_policy(
@@ -2296,6 +2299,9 @@ impl CoreOps for SupervisorInner {
         }
         fresh
     }
+    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> {
+        self.safety.take_timeout_unset().map(super::broker::TimeoutUnsetRtWitness)
+    }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
     fn commit_policy(
@@ -2931,18 +2937,10 @@ impl ReleaseEngine {
             let ts = core.now_timestamp();
             core.publish(ts, publish_generation);
             if let Some((t, outcome)) = ended_transition {
-                self.intake.terminal(t, outcome);
+                self.emit_terminal_with_witness(core, t, outcome, None);
             }
-            if self.flush_urgent_stop_replies() {
-                self.urgent_replies_flushed = true;
-            }
-            if self.flush_lifecycle_replies() {
-                self.lifecycle_replies_flushed = true;
-            }
-            let _ = self.flush_servo_closes(core);
-        if core.flush_policy_close_watermark() != 0 {
-            self.servo_closes_flushed = true;
-        }
+            self.flush_urgent_and_lifecycle_replies();
+            self.flush_servo_and_policy_closes(core);
             return report;
         }
         // 3. Urgent recheck + at most one ordinary command (replies deferred until strictly AFTER Step 6 publish)
@@ -2950,6 +2948,7 @@ impl ReleaseEngine {
         let ctx = self.checkpoint(core, Checkpoint::BeforeCommit, &mut now_fn, &mut report);
         let mut superseded_and_ack: Option<(Installed, Outcome, u32, super::broker::Reply)> = None;
         let mut deferred_step3_reply: Option<super::broker::Reply> = None;
+        let mut deferred_timeout_unset: Option<(RequestId, super::broker::TimeoutUnsetRtWitness)> = None;
         let mut deferred_eviction: Option<(super::requests::lease::ConnectionHandle, u64)> = None;
         let mut retire_after_take: Option<super::broker::PlanHandle> = None;
         let mut transition_installed_this_release = false;
@@ -3128,12 +3127,20 @@ impl ReleaseEngine {
                             }
                         }
                         Err(refusal) => {
+                            if refusal.code == "MOTOR_TIMEOUT_UNSET" {
+                                if let Some(w) = core.take_timeout_unset_witness() {
+                                    deferred_timeout_unset = Some((d.stamp.request, w));
+                                }
+                            }
                             deferred_step3_reply = Some(t.refuse_deferred_with_ws(refusal.code, refusal.detail, ws_witness));
                             Err(refusal.code)
                         }
                     }));
                 }
             }
+        }
+        if let Some((req, w)) = deferred_timeout_unset {
+            self.intake.push_timeout_unset_witness(req, w);
         }
         if let Some(cp) = retire_after_take {
             self.intake.retire_plan(cp);
@@ -3197,59 +3204,64 @@ impl ReleaseEngine {
                 if let Some(ack_reply) = deferred_step3_reply.take() {
                     self.intake.emit_reply(ack_reply);
                 }
-                self.intake.terminal(t, outcome);
+                self.emit_terminal_with_witness(core, t, outcome, None);
             } else if let Some((t, outcome)) = finished_transition {
-                self.intake.terminal(t, outcome);
+                self.emit_terminal_with_witness(core, t, outcome, None);
             }
         } else if let Some((t, outcome)) = finished_transition.or(aborted_transition) {
-            self.intake.terminal(t, outcome);
+            self.emit_terminal_with_witness(core, t, outcome, None);
         }
-        if self.flush_urgent_stop_replies() {
-            self.urgent_replies_flushed = true;
-        }
-        if self.flush_lifecycle_replies() {
-            self.lifecycle_replies_flushed = true;
-        }
+        self.flush_urgent_and_lifecycle_replies();
         if let Some((old, outcome, children, ack_reply)) = superseded_and_ack {
             self.intake.terminal_with_children(old, outcome, children);
             self.intake.emit_reply(ack_reply);
         }
-        if let Some(reply) = deferred_step3_reply {
-            self.intake.emit_reply(reply);
-        }
-        if let Some(outcome) = deferred_target_outcome {
-            self.targets.report(outcome);
-        }
+        if let Some(reply) = deferred_step3_reply { self.intake.emit_reply(reply); }
+        if let Some(outcome) = deferred_target_outcome { self.targets.report(outcome); }
         if let Some(eviction) = deferred_eviction {
-            if let Some(tx) = self.eviction_tx.as_mut() {
-                let _ = tx.push(eviction);
-            }
+            if let Some(tx) = self.eviction_tx.as_mut() { let _ = tx.push(eviction); }
         }
-        let _ = self.flush_servo_closes(core);
-        if core.flush_policy_close_watermark() != 0 {
-            self.servo_closes_flushed = true;
-        }
+        self.flush_servo_and_policy_closes(core);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ActiveSlot::Macro { parent, child_plan }) = self.active.as_mut() {
             if child_plan.is_some() && !core.macro_child_running(parent.action()) {
-                if let Some(cp) = child_plan.take() {
-                    self.intake.retire_plan(cp);
-                }
+                if let Some(cp) = child_plan.take() { self.intake.retire_plan(cp); }
             }
         }
         if let Some(action) = self.active() {
             if let Some(outcome) = core.action_outcome(action) {
-                let slot = self.active.take().expect("active above");
-                let (installed, child_plan) = slot.into_parts();
-                if let Some(cp) = child_plan {
-                    self.intake.retire_plan(cp);
-                }
-                let children = core.action_children(action);
-                self.intake.terminal_with_children(installed, outcome, children);
-                report.ended = Some((action, outcome));
+                self.finish_active_ended(core, action, outcome, &mut report);
             }
         }
         report
+    }
+
+    fn emit_terminal_with_witness<O: CoreOps>(&mut self, core: &mut O, i: Installed, outcome: Outcome, children: Option<u32>) {
+        if outcome == Outcome::Failed("MOTOR_TIMEOUT_UNSET") {
+            if let Some(w) = core.take_timeout_unset_witness() { self.intake.push_timeout_unset_witness(i.request(), w); }
+        }
+        match children {
+            Some(c) => self.intake.terminal_with_children(i, outcome, c),
+            None => self.intake.terminal(i, outcome),
+        }
+    }
+
+    fn finish_active_ended<O: CoreOps>(&mut self, core: &mut O, action: ActionId, outcome: Outcome, report: &mut ReleaseReport) {
+        let (installed, child_plan) = self.active.take().expect("active above").into_parts();
+        if let Some(cp) = child_plan { self.intake.retire_plan(cp); }
+        let children = core.action_children(action);
+        self.emit_terminal_with_witness(core, installed, outcome, Some(children));
+        report.ended = Some((action, outcome));
+    }
+
+    fn flush_urgent_and_lifecycle_replies(&mut self) {
+        if self.flush_urgent_stop_replies() { self.urgent_replies_flushed = true; }
+        if self.flush_lifecycle_replies() { self.lifecycle_replies_flushed = true; }
+    }
+
+    fn flush_servo_and_policy_closes<O: CoreOps>(&mut self, core: &mut O) {
+        let _ = self.flush_servo_closes(core);
+        if core.flush_policy_close_watermark() != 0 { self.servo_closes_flushed = true; }
     }
 
     /// Runs one sub-release transition wake on `core` (no full feedback poll, no output step).
@@ -3324,28 +3336,13 @@ impl ReleaseEngine {
             let ts = core.now_timestamp();
             core.publish(ts, publish_generation);
             if let Some((t, outcome)) = finished {
-                self.intake.terminal(t, outcome);
+                self.emit_terminal_with_witness(core, t, outcome, None);
             }
             if let Some((action, outcome)) = active_ended {
-                let old_slot = self.active.take().expect("active above");
-                let (installed, child_plan) = old_slot.into_parts();
-                if let Some(cp) = child_plan {
-                    self.intake.retire_plan(cp);
-                }
-                let children = core.action_children(action);
-                self.intake.terminal_with_children(installed, outcome, children);
-                report.ended = Some((action, outcome));
+                self.finish_active_ended(core, action, outcome, report);
             }
-            if self.flush_urgent_stop_replies() {
-                self.urgent_replies_flushed = true;
-            }
-            if self.flush_lifecycle_replies() {
-                self.lifecycle_replies_flushed = true;
-            }
-            let _ = self.flush_servo_closes(core);
-            if core.flush_policy_close_watermark() != 0 {
-                self.servo_closes_flushed = true;
-            }
+            self.flush_urgent_and_lifecycle_replies();
+            self.flush_servo_and_policy_closes(core);
             return true;
         }
         if self.has_pending_urgent_stop_replies() && self.flush_urgent_stop_replies() {

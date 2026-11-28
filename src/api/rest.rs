@@ -205,6 +205,37 @@ impl ApiError {
             None,
         )
     }
+
+    /// Builds a consistent `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply (`safety_state: "Idle"`,
+    /// top-level/details `{joints, expected, observed, repair}`) for both REST and WS paths.
+    pub fn motor_timeout_unset(
+        info: Option<crate::driver::MotorTimeoutUnsetInfo>,
+        joint_names: &[String],
+    ) -> Self {
+        match info {
+            Some(info) => {
+                let err = crate::safety::SafetyError::motor_timeout_unset(info, joint_names);
+                ArmError::Safety(err).into()
+            }
+            None => ApiError {
+                status: StatusCode::CONFLICT,
+                error: "MOTOR_TIMEOUT_UNSET".to_string(),
+                message: "Motor TIMEOUT readback mismatch; enable refused with zero enable frames"
+                    .to_string(),
+                code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
+                safety_state: Some("Idle".to_string()),
+                details: Some(Box::new(serde_json::json!({
+                    "joints": [],
+                    "expected": {},
+                    "observed": {},
+                    "repair": crate::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
+                }))),
+                workspace_violation: None,
+                current_revision: None,
+                retry_after_s: None,
+            },
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -375,6 +406,22 @@ impl From<ArmError> for ApiError {
                 crate::safety::SafetyError::StampAlreadyConsumed => {
                     ApiError(StatusCode::CONFLICT, safety_err.to_string(), "STAMP_REUSED".to_string())
                 }
+                crate::safety::SafetyError::MotorTimeoutUnset(details) => ApiError {
+                    status: StatusCode::CONFLICT,
+                    error: "MOTOR_TIMEOUT_UNSET".to_string(),
+                    message: details.message,
+                    code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
+                    safety_state: Some("Idle".to_string()),
+                    details: Some(Box::new(serde_json::json!({
+                        "joints": details.joints,
+                        "expected": details.expected,
+                        "observed": details.observed,
+                        "repair": details.repair,
+                    }))),
+                    workspace_violation: None,
+                    current_revision: None,
+                    retry_after_s: None,
+                },
                 _ => ApiError(StatusCode::BAD_REQUEST, safety_err.to_string(), "SAFETY_ERROR".to_string()),
             },
             ArmError::Trajectory(traj_err) => {

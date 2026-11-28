@@ -235,6 +235,138 @@ impl std::fmt::Display for MitFenceTripReason {
     }
 }
 
+/// Repair guidance attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
+pub const MOTOR_TIMEOUT_UNSET_REPAIR_HINT: &str =
+    "Move the arm to its resting pose (disarmed, stationary) and run WS /api/v1/calibration/mit_timeout (cockpit or SDK), or restart armd to restore TIMEOUT at startup.";
+
+/// Fixed-size, `Copy` details for a zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal (0 allocs on RT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MotorTimeoutUnsetInfo {
+    /// Bitmask of 0-based joint indices whose `RID_TIMEOUT` did not match configured `expected`.
+    pub joint_mask: u32,
+    /// Per-joint expected TIMEOUT counts (valid for indices set in `joint_mask`).
+    pub expected: [u32; crate::rt_core::mailbox::MAX_DOF],
+    /// Per-joint observed TIMEOUT counts (valid for indices set in `joint_mask`).
+    pub observed: [u32; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl MotorTimeoutUnsetInfo {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            joint_mask: 0,
+            expected: [0; crate::rt_core::mailbox::MAX_DOF],
+            observed: [0; crate::rt_core::mailbox::MAX_DOF],
+        }
+    }
+
+    #[inline]
+    pub fn record(&mut self, joint: usize, expected: u32, observed: u32) {
+        if joint < crate::rt_core::mailbox::MAX_DOF && joint < 32 {
+            self.joint_mask |= 1u32 << joint;
+            self.expected[joint] = expected;
+            self.observed[joint] = observed;
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.joint_mask == 0
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<(usize, u32, u32)> {
+        if self.joint_mask == 0 {
+            return None;
+        }
+        let j = self.joint_mask.trailing_zeros() as usize;
+        if j < crate::rt_core::mailbox::MAX_DOF {
+            Some((j, self.expected[j], self.observed[j]))
+        } else {
+            None
+        }
+    }
+
+    pub fn write_summary(&self, f: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let mut mask = self.joint_mask;
+        let mut first = true;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if j >= crate::rt_core::mailbox::MAX_DOF {
+                break;
+            }
+            if !first {
+                f.write_str("; ")?;
+            }
+            first = false;
+            write!(
+                f,
+                "joint {} TIMEOUT readback mismatch: expected {} counts, observed {} counts",
+                j + 1,
+                self.expected[j],
+                self.observed[j]
+            )?;
+        }
+        if first {
+            f.write_str("motor TIMEOUT readback mismatch")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for MotorTimeoutUnsetInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_summary(f)
+    }
+}
+
+/// Owned, wire-formatted details for a zero-frame `MOTOR_TIMEOUT_UNSET` refusal (off-RT only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotorTimeoutUnsetDetails {
+    pub joints: Vec<String>,
+    pub expected: std::collections::BTreeMap<String, u32>,
+    pub observed: std::collections::BTreeMap<String, u32>,
+    pub repair: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for MotorTimeoutUnsetDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl MotorTimeoutUnsetInfo {
+    pub fn into_details(self, joint_names: &[String]) -> MotorTimeoutUnsetDetails {
+        let mut joints = Vec::new();
+        let mut expected = std::collections::BTreeMap::new();
+        let mut observed = std::collections::BTreeMap::new();
+        let mut mask = self.joint_mask;
+        while mask != 0 {
+            let j = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if j >= crate::rt_core::mailbox::MAX_DOF {
+                break;
+            }
+            let name = joint_names
+                .get(j)
+                .cloned()
+                .unwrap_or_else(|| format!("J{}", j + 1));
+            expected.insert(name.clone(), self.expected[j]);
+            observed.insert(name.clone(), self.observed[j]);
+            joints.push(name);
+        }
+        MotorTimeoutUnsetDetails {
+            joints,
+            expected,
+            observed,
+            repair: MOTOR_TIMEOUT_UNSET_REPAIR_HINT.to_string(),
+            message: self.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ArmDriverError {
     #[error("Transport error: {0}")]
@@ -323,6 +455,9 @@ pub enum ArmDriverError {
 
     #[error("joint {} TIMEOUT readback mismatch: expected {expected} counts, observed {observed} counts", joint + 1)]
     TimeoutReadbackMismatch { joint: usize, expected: u32, observed: u32 },
+
+    #[error("{0}")]
+    MotorTimeoutUnset(MotorTimeoutUnsetInfo),
 
     #[error("joint {} TIMEOUT readback: no fresh reply within {timeout_ms} ms", joint + 1)]
     TimeoutReadbackMissing { joint: usize, timeout_ms: u64 },

@@ -618,6 +618,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable,
                         estop_interrupted,
+                        timeout_unset,
                     } => {
                         match origin {
                             EnableOrigin::ParkRearm { action_id, .. } => {
@@ -631,6 +632,7 @@ impl SupervisorInner {
                                     message,
                                     feedback_unavailable,
                                     estop_interrupted,
+                                    timeout_unset,
                                 );
                                 self.settle_legacy_ws_failed(token, slot, failure);
                             }

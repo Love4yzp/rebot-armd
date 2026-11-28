@@ -30,7 +30,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_stop_stamp = None;
         self.enable_tx_deadline = None;
         self.enable_lease_gen = None;
-        self.enable_frames_sent_any = false;
+        // Preserve `self.enable_frames_sent_any` across `enable_failed()` so the supervisor
+        // observes accurate attempt-scoped enable-TX evidence after a failure (reset only at
+        // the start of the next enable attempt or upon confirmed enable/disable).
         if self.startup_register_check_pending {
             if self.timeout_check_enabled {
                 self.timeout_verified.fill(false);
@@ -311,10 +313,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             {
                 mode_mask |= 1u32 << i;
             }
-            if self.timeout_check_enabled
-                && (self.startup_register_check_pending
-                    || !self.timeout_verified.get(i).copied().unwrap_or(false))
-            {
+            // TIMEOUT is RAM-only and lost across any motor power cycle (even while idle/disarmed),
+            // so every non-fast-path enable verifies RID_TIMEOUT freshly across all joints.
+            if self.timeout_check_enabled {
                 timeout_mask |= 1u32 << i;
             }
         }
@@ -341,6 +342,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             timeout_pending_mask,
             log_cleared: false,
             tx_evidence: [None; MAX_MODE_JOINTS],
+            timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
             deadline: Deadline { at: dl_at },
         }));
         Ok(TorqueProgress::Pending { wake: now })
@@ -627,15 +629,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                 }
                                 if let Some(expected) = self.expected_timeout_counts.get(j).copied().flatten() {
                                     if observed != expected {
-                                        self.enable_failed();
-                                        return Err(ArmDriverError::TimeoutReadbackMismatch {
-                                            joint: j,
-                                            expected,
-                                            observed,
-                                        });
+                                        r.timeout_mismatch.record(j, expected, observed);
+                                        self.timeout_verified[j] = false;
+                                    } else {
+                                        self.timeout_verified[j] = true;
                                     }
+                                } else {
+                                    self.timeout_verified[j] = true;
                                 }
-                                self.timeout_verified[j] = true;
                                 r.remaining_mask &= !(1u32 << j);
                             }
                         }
@@ -656,9 +657,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             timeout_pending_mask: 0,
                             log_cleared: false,
                             tx_evidence: [None; MAX_MODE_JOINTS],
+                            timeout_mismatch: MotorTimeoutUnsetInfo::empty(),
                             deadline: Deadline { at: dl_at },
                         };
                         continue;
+                    }
+                    if r.stage == ReadbackStage::Timeout && !r.timeout_mismatch.is_empty() {
+                        let info = r.timeout_mismatch;
+                        self.enable_failed();
+                        return Err(ArmDriverError::MotorTimeoutUnset(info));
                     }
                     if let Some(pf_j) = self.pos_force.as_ref().map(|p| p.joint) {
                         if self.last_read_drained

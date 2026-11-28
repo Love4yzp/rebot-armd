@@ -610,6 +610,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
 
     fn enable_frames_dispatched(&self) -> bool {
         self.enable_frames_sent_any
+            || self.motor_energized_mask != 0
             || self.has_any_joint_enabled()
             || self.has_known_partial_enable()
     }

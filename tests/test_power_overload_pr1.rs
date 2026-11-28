@@ -565,7 +565,7 @@ fn synchronized_loss_and_post_bus_loss_timeout_refusal_on_rt_executor() {
 
     bus.with(|s| s.tx_log.clear());
     let auth = fx.core.authority(&fx.ctx(fx.now()));
-    broker
+    let req_id = broker
         .submit(
             ClientId(1),
             2,
@@ -583,20 +583,34 @@ fn synchronized_loss_and_post_bus_loss_timeout_refusal_on_rt_executor() {
             break;
         }
     }
-    assert!(
-        matches!(rearm_out, Some(Outcome::Failed(_))),
-        "RT re-enable must fail on TIMEOUT=0: {rearm_out:?}"
+    assert_eq!(
+        rearm_out,
+        Some(Outcome::Failed("MOTOR_TIMEOUT_UNSET")),
+        "RT re-enable must refuse with zero-frame MOTOR_TIMEOUT_UNSET on TIMEOUT=0: {rearm_out:?}"
     );
-    let rt_cause = fx.core.safety.fault().map(|f| f.message.as_str().to_string()).unwrap_or_default();
+    assert!(
+        fx.core.safety.fault().is_none(),
+        "zero-frame MOTOR_TIMEOUT_UNSET must NOT latch a fault: {:?}",
+        fx.core.safety.fault()
+    );
+    assert_eq!(
+        *fx.core.safety.state(),
+        armd::safety::SafetyState::Idle,
+        "arm must stay Idle on zero-frame MOTOR_TIMEOUT_UNSET"
+    );
+    assert!(
+        !fx.core.is_torqued,
+        "arm must stay disarmed (is_torqued=false) on zero-frame MOTOR_TIMEOUT_UNSET"
+    );
+    let witness = broker
+        .take_timeout_unset_witness(req_id)
+        .expect("broker must carry request-bound TimeoutUnsetRtWitness");
+    let rt_cause = witness.0.to_string();
     assert!(
         rt_cause.contains("joint 1 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"),
-        "RT re-enable must report exact J1 TIMEOUT mismatch, got: {rt_cause}"
+        "RT re-enable witness must report exact J1 TIMEOUT mismatch, got: {rt_cause}"
     );
-    assert!(
-        !fx.core.safety.state().is_operational(),
-        "arm must not become operational when TIMEOUT=0: {:?}",
-        fx.core.safety.state()
-    );
+    assert_eq!(witness.0.joint_mask.count_ones(), 6, "all 6 arm joints J1-J6 must be reported");
     let sent_enable = bus.with(|s| {
         s.tx_log
             .iter()

@@ -734,6 +734,7 @@ pub(crate) const LEGACY_TORQUE_SLOTS: usize = 4;
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum LegacyTorqueFailure {
     TorqueOffWouldDrop(crate::supervisor::StoppedTorqueOffRefusal),
+    MotorTimeoutUnset(crate::driver::MotorTimeoutUnsetInfo),
     EnableFailed {
         detail: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
         feedback_unavailable: bool,
@@ -1054,6 +1055,7 @@ enum EnableStepOutcome {
         message: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
         feedback_unavailable: bool,
         estop_interrupted: bool,
+        timeout_unset: Option<crate::driver::MotorTimeoutUnsetInfo>,
     },
 }
 
@@ -1081,6 +1083,7 @@ fn enable_driver_err_code(e: &crate::driver::ArmDriverError) -> &'static str {
     } else {
         match e {
             E::TorqueOffWouldDrop | E::DisableRequestExpired => "TORQUE_OFF_WOULD_DROP",
+            E::MotorTimeoutUnset(_) => "MOTOR_TIMEOUT_UNSET",
             E::LeaseFenced | E::EnableAuthorityExpired => "LEASE_LOST",
             E::Transport(_) => "DRIVER_WRITE_FAILED",
             _ => "ENABLE_FAILED",
@@ -1299,13 +1302,87 @@ impl SupervisorInner {
         self.settle_legacy_ws_failed(token, slot, failure);
     }
 
+    /// Zero-frame `MOTOR_TIMEOUT_UNSET` refusal path (W1-SAFE item 1, zero heap allocations on RT):
+    /// refuses enable cleanly (`Idle + Disarmed`, `is_torqued = false`, `torque_intent = Off`,
+    /// zero fault latch, zero `FailedHold`) ONLY when live E-stop/fault is inactive AND the driver
+    /// proves zero energizing frames were dispatched (`!enable_frames_dispatched()`) AND all axes
+    /// have fresh causal disabled confirmation (`is_hardware_disarmed_confirmed()`).
+    /// Fails closed into [`Self::enter_failed_hold`] otherwise.
+    pub(super) fn enter_zero_frame_timeout_unset_refusal(
+        &mut self,
+        info: crate::driver::MotorTimeoutUnsetInfo,
+        was_torqued: bool,
+        nonblocking_lock: bool,
+    ) -> (
+        bool,
+        crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
+    ) {
+        if self.estop_pending()
+            || self.e_stop_latched.load(Ordering::SeqCst)
+            || self.safety.state().is_stopped()
+        {
+            let msg = self.enter_failed_hold(was_torqued, |buf| {
+                let _ = info.write_summary(buf);
+            });
+            return (false, msg);
+        }
+        let mut confirmed_zero_frame_disarmed = false;
+        if let Some(mut d) = self.driver.take() {
+            let check = |drv: &mut dyn crate::driver::ArmDriver| {
+                let ok = !drv.enable_frames_dispatched() && drv.is_hardware_disarmed_confirmed();
+                if ok {
+                    drv.abort_enable();
+                    self.refresh_owner_driver_snapshot_from_ref(&*drv);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.torque_shadow.drain_from_driver(drv);
+                }
+                ok
+            };
+            let res = if nonblocking_lock {
+                d.try_with_mut(check).unwrap_or(false)
+            } else {
+                d.with_mut(check).unwrap_or(false)
+            };
+            confirmed_zero_frame_disarmed = res;
+            self.driver = Some(d);
+        }
+        if !confirmed_zero_frame_disarmed {
+            let msg = self.enter_failed_hold(was_torqued, |buf| {
+                let _ = info.write_summary(buf);
+            });
+            return (false, msg);
+        }
+        self.enable_lifecycle = EnableLifecycle::Disarmed;
+        self.is_torqued = false;
+        self.torque_intent = TorqueIntent::Off;
+        self.pending_rearm = false;
+        self.measured_hold.clear();
+        self.safety.record_timeout_unset(info);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.torque_shadow.enqueue(
+            crate::torque::shadow::ShadowInputKind::EnableCancelledPreTx {
+                live_op_id: self.shadow_enable_op_id,
+                live_intent: self.shadow_live_intent(),
+                live_is_torqued: self.is_torqued,
+                live_stopped: self.safety.state().is_stopped(),
+            },
+        );
+        let mut msg =
+            crate::safety::BoundedText::<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
+        let _ = info.write_summary(&mut msg);
+        (true, msg)
+    }
+
     fn classify_legacy_enable_failure(
         rt_code: &'static str,
         detail: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
         feedback_unavailable: bool,
         estop_interrupted: bool,
+        timeout_unset: Option<crate::driver::MotorTimeoutUnsetInfo>,
     ) -> LegacyTorqueFailure {
-        if feedback_unavailable {
+        if let Some(info) = timeout_unset {
+            LegacyTorqueFailure::MotorTimeoutUnset(info)
+        } else if feedback_unavailable {
             LegacyTorqueFailure::FeedbackUnavailable
         } else if estop_interrupted || rt_code == "ESTOP_ACTIVE" {
             LegacyTorqueFailure::EStopActive

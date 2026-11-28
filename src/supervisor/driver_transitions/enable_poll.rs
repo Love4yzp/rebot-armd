@@ -48,6 +48,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable: false,
                         estop_interrupted: estop,
+                        timeout_unset: None,
                     },
                     None,
                 );
@@ -78,6 +79,7 @@ impl SupervisorInner {
                         }),
                         feedback_unavailable: false,
                         estop_interrupted: estop,
+                        timeout_unset: None,
                     },
                     None,
                 );
@@ -97,6 +99,7 @@ impl SupervisorInner {
                         message: crate::safety::BoundedText::new("park rearm cancelled by stop"),
                         feedback_unavailable: false,
                         estop_interrupted: false,
+                        timeout_unset: None,
                     },
                     None,
                 );
@@ -118,6 +121,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 },
                 None,
             );
@@ -139,6 +143,7 @@ impl SupervisorInner {
                             message,
                             feedback_unavailable: false,
                             estop_interrupted: false,
+                            timeout_unset: None,
                         },
                         None,
                     );
@@ -281,6 +286,7 @@ impl SupervisorInner {
                                 message,
                                 feedback_unavailable: true,
                                 estop_interrupted: false,
+                                timeout_unset: None,
                             },
                             None,
                         );
@@ -345,6 +351,7 @@ impl SupervisorInner {
                                 message,
                                 feedback_unavailable: false,
                                 estop_interrupted: false,
+                                timeout_unset: None,
                             },
                             rx,
                         )
@@ -386,6 +393,7 @@ impl SupervisorInner {
                                             }),
                                             feedback_unavailable: false,
                                             estop_interrupted: estop,
+                                            timeout_unset: None,
                                         },
                                         rx,
                                     );
@@ -409,6 +417,29 @@ impl SupervisorInner {
                         let live_estop = self.estop_pending()
                             || self.e_stop_latched.load(Ordering::SeqCst)
                             || matches!(self.safety.state(), SafetyState::EStop);
+                        if !live_estop {
+                            if let crate::driver::ArmDriverError::MotorTimeoutUnset(info) = e {
+                                let (clean, message) = self.enter_zero_frame_timeout_unset_refusal(
+                                    info,
+                                    reducer.was_torqued,
+                                    budget.is_some() || reducer.budgeted,
+                                );
+                                return (
+                                    EnableStepOutcome::Failed {
+                                        rt_code: if clean {
+                                            "MOTOR_TIMEOUT_UNSET"
+                                        } else {
+                                            "ENABLE_FAILED"
+                                        },
+                                        message,
+                                        feedback_unavailable: false,
+                                        estop_interrupted: false,
+                                        timeout_unset: clean.then_some(info),
+                                    },
+                                    rx,
+                                );
+                            }
+                        }
                         let estop_interrupted =
                             crate::driver::is_estop_inhibited(&e) || live_estop;
                         if live_estop {
@@ -423,6 +454,7 @@ impl SupervisorInner {
                                 message,
                                 feedback_unavailable: false,
                                 estop_interrupted,
+                                timeout_unset: None,
                             },
                             rx,
                         )
@@ -459,6 +491,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 };
             }
         }
@@ -482,6 +515,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: true,
+                    timeout_unset: None,
                 };
             }
             if Instant::now() >= deadline {
@@ -493,6 +527,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: false,
+                    timeout_unset: None,
                 };
             }
             if self.urgent_stop_unapplied() || self.current_stop_gen() != stop_gen {
@@ -511,6 +546,7 @@ impl SupervisorInner {
                     }),
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 };
             }
         }
@@ -529,6 +565,7 @@ impl SupervisorInner {
                 message,
                 feedback_unavailable: false,
                 estop_interrupted: estop,
+                timeout_unset: None,
             };
         }
 
@@ -666,6 +703,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: true,
                     estop_interrupted: false,
+                    timeout_unset: None,
                 };
             }
         } else if let Some(failed) = self.check_enable_thermal_trip(was_torqued, true) {
@@ -692,6 +730,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: true,
+                    timeout_unset: None,
                 };
             }
             if Instant::now() >= deadline {
@@ -703,6 +742,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: false,
+                    timeout_unset: None,
                 };
             }
             if self.urgent_stop_unapplied() || self.current_stop_gen() != stop_gen {
@@ -721,6 +761,7 @@ impl SupervisorInner {
                     }),
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 };
             }
         }
@@ -736,6 +777,7 @@ impl SupervisorInner {
                     message: crate::safety::BoundedText::new("park rearm cancelled by stop"),
                     feedback_unavailable: false,
                     estop_interrupted: false,
+                    timeout_unset: None,
                 };
             }
         }
@@ -809,6 +851,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 };
             }
         }
@@ -832,6 +875,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: true,
+                    timeout_unset: None,
                 };
             }
             if Instant::now() >= deadline {
@@ -843,6 +887,7 @@ impl SupervisorInner {
                     message,
                     feedback_unavailable: false,
                     estop_interrupted: false,
+                    timeout_unset: None,
                 };
             }
             if self.urgent_stop_unapplied() || self.current_stop_gen() != stop_gen {
@@ -861,6 +906,7 @@ impl SupervisorInner {
                     }),
                     feedback_unavailable: false,
                     estop_interrupted: estop,
+                    timeout_unset: None,
                 };
             }
         }
@@ -879,6 +925,7 @@ impl SupervisorInner {
                 message,
                 feedback_unavailable: false,
                 estop_interrupted: estop,
+                timeout_unset: None,
             };
         }
         let armed_now = budget.map_or_else(Instant::now, |b| b.now);
@@ -924,6 +971,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable: false,
                         estop_interrupted,
+                        timeout_unset: None,
                     }
                 }
             }
@@ -970,6 +1018,7 @@ impl SupervisorInner {
                         message,
                         feedback_unavailable: false,
                         estop_interrupted,
+                        timeout_unset: None,
                     }
                 }
             }

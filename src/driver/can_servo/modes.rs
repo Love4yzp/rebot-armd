@@ -1055,6 +1055,7 @@ pub(in crate::driver::can_servo) struct ModeReadback {
     pub(in crate::driver::can_servo) timeout_pending_mask: u32,
     pub(in crate::driver::can_servo) log_cleared: bool,
     pub(in crate::driver::can_servo) tx_evidence: [Option<(u64, Instant, Option<i128>)>; MAX_MODE_JOINTS],
+    pub(in crate::driver::can_servo) timeout_mismatch: crate::driver::MotorTimeoutUnsetInfo,
     pub(in crate::driver::can_servo) deadline: Deadline,
 }
 
