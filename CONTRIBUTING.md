@@ -101,22 +101,28 @@ scripts/release_qual.sh local --rc rc1
 ```
 
 - **Worktree lock**: acquires a nonblocking `flock` in the worktree's git admin directory
-  (`release_qual_local.lock`) before preflight, independent of `--evidence-root` / `--evidence-dir`.
-  If process-group cleanup after a kill/timeout cannot be verified, a `release_qual_local.dirty`
-  marker blocks subsequent runs until manually checked and removed.
+  (`release_qual_local.lock`) before preflight, independent of `--evidence-root` / `--evidence-dir`,
+  and writes an in-progress marker (`release_qual_local.active`) recording `run_id` and gate PGIDs
+  as they start. The marker is removed only on a verified clean finish; if the supervisor is killed
+  (`SIGKILL` / closed terminal) or process-group cleanup fails, the remaining marker refuses
+  subsequent runs until manually inspected and removed.
 - **Cleanliness & isolation**: requires a clean worktree (no modified or untracked files) and builds
   all 11 fixed gates plus `build_vision.sh` / `build_deb.sh` from a detached private checkout of the
   admitted commit. SSCMA must be at the `kits/recamera-b601dm/vision/sscma.lock` commit with clean
   top-level status (`--ignore-submodules=all`, because spark's `sscma-rebot-vision` checkout has an
-  uninitialized submodule alternate) and is cloned to a run-local snapshot before compilation.
-- **Allowlisted environment**: children receive an explicit allowlist; `CARGO_ENCODED_RUSTFLAGS`,
-  caller `RUSTFLAGS`, `ARMD_REPLAY_BIN`, `ONLY_OWNER_HONESTY`, `REBOT_VISION_PUBLISH_PREBUILT`,
-  caller `REBOT_VISION_BIN`, and ambient `ARMD_BIN` never pass.
+  uninitialized submodule alternate) and is cloned to a run-local snapshot before compilation. Docker
+  mode requires the local daemon socket (`/var/run/docker.sock`) and refuses if `DOCKER_HOST` is set.
+- **Allowlisted environment**: every child subprocess (`git`, `docker`, `dpkg-deb`, `objcopy`,
+  builders, and test gates) receives an explicit allowlist; `GIT_*`, `DOCKER_*`,
+  `CARGO_ENCODED_RUSTFLAGS`, caller `RUSTFLAGS`, `ARMD_REPLAY_BIN`, `ONLY_OWNER_HONESTY`,
+  `REBOT_VISION_PUBLISH_PREBUILT`, caller `REBOT_VISION_BIN`, and ambient `ARMD_BIN` never pass.
 - **Artifacts & stamps**: creates a fresh atomic evidence directory with isolated `cargo`, `vision`,
   `staging`, and `.deb` output paths. Embeds the commit SHA and run ID into `armd` and `rebot-vision`
   (`.rebot.qual` ELF section) and `DEBIAN/control` (`X-Rebot-Qual-Commit`, `X-Rebot-Qual-Run-Id`),
   verifies all stamps after extraction, checks packaged binary SHA-256 against compiler outputs with
-  full-hex validation, and requires `ws_replay` `diffs=0` plus all 9 Playwright scenarios.
+  full-hex validation, and validates completion markers on every fixed gate (cargo `Finished`,
+  nextest summary + `junit.xml`, every `REPLAY_SUMMARY` line `diffs=0`, Node final `PASS:` lines,
+  and all 9 Playwright scenarios).
 - **Process lifecycle**: each gate runs sequentially in its own session (`setsid`) with a monotonic
   deadline (`--gate-timeout`, `--grace-seconds`). No cgroups are used (local dev tool); a descendant
   that deliberately calls `setsid`/`setpgid` to leave its process group is not covered. `summary.json`
