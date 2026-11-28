@@ -422,4 +422,3 @@ pub(super) fn run_executor_safe_hold(
         mark_control_exited(exited, control_exited_cv, hub);
     }
 }
-

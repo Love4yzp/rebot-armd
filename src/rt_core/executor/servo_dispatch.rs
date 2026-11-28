@@ -857,4 +857,3 @@ impl TargetWriterGuard<'_> {
         self.inner.port.coalesced()
     }
 }
-

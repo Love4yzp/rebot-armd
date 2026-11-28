@@ -192,4 +192,3 @@ pub struct PersistTestHooks {
     /// `armd-control` release tail so tests verify `PERSIST_FAILED` + zero-alloc context discard.
     pub fail_zero_check_stream_push_once: Option<Arc<AtomicBool>>,
 }
-

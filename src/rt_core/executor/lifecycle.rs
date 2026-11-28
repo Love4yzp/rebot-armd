@@ -720,4 +720,3 @@ impl Drop for RtExecutorShared {
         self.teardown_and_join();
     }
 }
-

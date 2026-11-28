@@ -242,4 +242,3 @@ impl EstopRegistry {
         self.drain_with_hook(|| {});
     }
 }
-

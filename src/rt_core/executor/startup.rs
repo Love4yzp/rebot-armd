@@ -690,4 +690,3 @@ impl Drop for StartupAbortGuard {
         }
     }
 }
-

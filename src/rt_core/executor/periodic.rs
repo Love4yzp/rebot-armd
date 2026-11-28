@@ -586,4 +586,3 @@ pub fn run_periodic_with_deadline_and_clock(
     };
     stats.finalize_loop_exit(exit_skips);
 }
-

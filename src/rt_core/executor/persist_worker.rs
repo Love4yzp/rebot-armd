@@ -1035,4 +1035,3 @@ impl super::requests::config::CommonCommitWorker for ExecutorPersistBackend<'_> 
         super::requests::config::ZeroCheckCommitStop::WorkerDisconnected
     }
 }
-
