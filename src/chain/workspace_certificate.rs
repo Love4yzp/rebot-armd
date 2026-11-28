@@ -225,6 +225,7 @@ impl RtCertBudget {
 /// - `install`: once-per-move inline quintic & live-bridge admission checks,
 /// - `lead`: per-tick servo/policy stream, tracking lead, and ramp-out checks,
 /// - `fallback`: reserved braking-fallback slice so install/lead cannot starve braking.
+///
 /// Per-release total work = `install + lead + fallback`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtReleaseCertBudget {
