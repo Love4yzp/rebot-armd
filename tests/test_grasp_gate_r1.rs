@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use armd::chain::ArmModel;
 use armd::grasp::{
     self, BoxFuture, CamModel, DepthFrameInfo, Detection, DetectionFrame, DetectionSource,
-    GraspSetup, HeightSource, MaskFocus, PreOpen,
+    GraspSetup, HeightSource, MaskFocus, PreOpen, YawSource,
 };
 use armd::kinematics::{self, Pose, Vec3};
 use armd::model::CameraMount;
@@ -520,6 +520,22 @@ impl DetectionSource for NoSource {
     fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> { Box::pin(async { Ok(None) }) }
 }
 
+async fn init_sup(cfg: ArmConfig, setup: GraspSetup, q0: [f64; 6]) -> Arc<ArmSupervisor> {
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
+    let mut inner = sup.inner().write().await;
+    inner.lease_enabled = false;
+    let stamp = inner.current_admission_stamp();
+    let admitted = inner.check_admission(stamp).unwrap();
+    armd::SupervisorInner::enable_torque(admitted).unwrap();
+    inner.commanded_positions = q7.clone();
+    inner.measured_positions = q7.clone();
+    inner.target_positions = q7;
+    inner.set_grasp_setup(setup);
+    drop(inner);
+    sup
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m3_unknown_lens_pre_open_keeps_161_scalar_reserve_floor_with_deferred_admission() {
     let cfg = ArmConfig::rebot_dm();
@@ -539,19 +555,7 @@ async fn m3_unknown_lens_pre_open_keeps_161_scalar_reserve_floor_with_deferred_a
 
     // Confirm admission is deferred with unverified:no_lens_centre and read its hard_error_m.
     let hard_error_m = {
-        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-        let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
-        {
-            let mut inner = sup.inner().write().await;
-            inner.lease_enabled = false;
-            let stamp = inner.current_admission_stamp();
-            let admitted = inner.check_admission(stamp).unwrap();
-            armd::SupervisorInner::enable_torque(admitted).unwrap();
-            inner.commanded_positions = q7.clone();
-            inner.measured_positions = q7.clone();
-            inner.target_positions = q7;
-            inner.set_grasp_setup(setup.clone());
-        }
+        let sup = init_sup(cfg.clone(), setup.clone(), q0).await;
         let body = json!({"label": "cup", "box_norm": wide_start_box, "frame_id": 1, "dry_run": true});
         let dry = grasp::dry_run_task(&sup, &NoSource, &body).await.fields();
         assert_eq!(dry["reachable"], json!(true), "{dry:?}");
@@ -595,4 +599,214 @@ async fn m3_unknown_lens_pre_open_keeps_161_scalar_reserve_floor_with_deferred_a
         (pre_open_m - expected_161).abs() < 1e-4,
         "unknown-lens pre_open_m {pre_open_m:.6} m must match 1.6.1 scalar reserve floor {expected_161:.6} m (w={w:.6}, hard_error={hard_error_m:.6})"
     );
+}
+
+// ============================================================================
+// m1: J6-turned settled-axis live gate + live insertion keep-out assertions
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1_j6_turned_settled_axis_refuses_long_side_and_passes_short_side() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.camera_mount = CameraMount { offset_m: Some([-0.06, 0.0, 0.0]), ..CameraMount::default() };
+    let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
+
+    // (a) R3 Fable M2 (J6-turned negative): object is 68 mm along base X and 28 mm along base Y.
+    // Admission along initial jaw axis Y sees 28 mm and PASSES, then align_j6 with depth yaw
+    // turns J6 by ~90 deg onto base X (68 mm) -> live gate MUST evaluate the settled post-turn
+    // closing axis and refuse OPENING (catching any reuse of pre-turn admission geometry).
+    {
+        let setup = GraspSetup {
+            settle_delay_s: 0.01,
+            approach_speed_mps: 0.14,
+            descend_speed_mps: 0.12,
+            post_lift_settle_ms: 20,
+            align_j6: true,
+            yaw_sources: vec![YawSource::Depth],
+            height_probe_m: 0.0,
+            height_priors: [("cup".to_string(), 0.04)].into_iter().collect(),
+            height_sources: vec![HeightSource::Prior],
+            ..GraspSetup::default()
+        };
+        let mut cam = R1CamCfg::box_obj([0.30, 0.0], [0.034, 0.014], 0.04);
+        // Confirm pre-turn admission passes as checked along initial jaw axis Y (~28 mm < 35 mm).
+        let cam_model = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
+        let start_det = R1Camera::new(Arc::new(ArmSupervisor::new(cfg.clone())), cam_model, cam.clone())
+            .build_frame(&cfg.arm_model.fk(&q0), false)
+            .detections
+            .pop()
+            .unwrap();
+        let sup_adm = init_sup(cfg.clone(), setup.clone(), q0).await;
+        let dry = grasp::dry_run_task(
+            &sup_adm,
+            &NoSource,
+            &json!({"label": "cup", "box_norm": start_det.box_norm, "frame_id": 1, "dry_run": true}),
+        )
+        .await
+        .fields();
+        assert_eq!(dry["reachable"], json!(true), "{dry:?}");
+        assert_eq!(dry["jaw"]["status"], json!("checked"), "pre-turn admission must pass checked: {:?}", dry["jaw"]);
+        assert!(
+            dry["jaw"]["width_m"].as_f64().is_some_and(|w| w < 0.038),
+            "pre-turn admission must see short side (~28 mm): {:?}",
+            dry["jaw"]
+        );
+        // Report long side along image x (0 deg = base Y, the initial jaw axis) so J6 turns
+        // ~90 deg and jaws close along base X (68 mm).
+        cam.depth_angle = Some((0.0, 0.95));
+        let run = run_r1_sim(cfg.clone(), setup, q0, cam, false, false, true, |_, _, _| {}, None, None).await;
+        assert_eq!(run.fault_count, 0);
+        assert_eq!(run.status.align.as_deref(), Some("turned:depth"), "J6 must turn: {:?}", run.status);
+        assert!(
+            run.status.align_turn_rad.is_some_and(|t| (t.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.2),
+            "expected ~pi/2 J6 turn, got {:?}",
+            run.status.align_turn_rad
+        );
+        assert_eq!(
+            (run.status.state.as_str(), run.status.code.as_deref()),
+            ("failed", Some("OPENING")),
+            "post-turn settled axis across 68 mm long side must refuse OPENING: {:?}",
+            run.status
+        );
+        assert!(!run.phases.iter().any(|p| p == "close"), "{:?}", run.phases);
+    }
+
+    // (b) Positive J6-turned case: object is 28 mm along base X and 68 mm along base Y.
+    // Initial jaw axis Y sees 68 mm (would refuse OPENING); align_j6 turns J6 by ~90 deg onto
+    // base X (28 mm) -> live gate evaluates the settled post-turn axis and PASSES cleanly.
+    {
+        let setup = GraspSetup {
+            settle_delay_s: 0.01,
+            approach_speed_mps: 0.14,
+            descend_speed_mps: 0.12,
+            post_lift_settle_ms: 20,
+            align_j6: true,
+            height_probe_m: 0.0,
+            height_priors: [("cup".to_string(), 0.04)].into_iter().collect(),
+            height_sources: vec![HeightSource::Prior],
+            ..GraspSetup::default()
+        };
+        let cam = R1CamCfg::box_obj([0.30, 0.0], [0.014, 0.034], 0.04);
+        let run = run_r1_sim(cfg, setup, q0, cam, false, false, true, |_, _, _| {}, None, None).await;
+        assert_eq!(run.fault_count, 0);
+        assert_eq!(run.status.align.as_deref(), Some("turned:box"), "J6 must turn to short side: {:?}", run.status);
+        assert!(
+            run.status.align_turn_rad.is_some_and(|t| (t.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.2),
+            "expected ~pi/2 J6 turn, got {:?}",
+            run.status.align_turn_rad
+        );
+        assert_eq!((run.status.state.as_str(), run.status.holding), ("done", Some(true)), "{:?}", run.status);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1_keepout_blocks_preflight_insertion_phase_and_live_descent() {
+    let mut cfg_base = ArmConfig::rebot_dm();
+    cfg_base.camera_mount = CameraMount { offset_m: Some([-0.06, 0.0, 0.0]), ..CameraMount::default() };
+    let setup = GraspSetup {
+        settle_delay_s: 0.01,
+        approach_speed_mps: 0.14,
+        descend_speed_mps: 0.12,
+        post_lift_settle_ms: 20,
+        align_j6: false,
+        height_probe_m: 0.0,
+        height_priors: [("cup".to_string(), 0.04)].into_iter().collect(),
+        height_sources: vec![HeightSource::Prior],
+        ..GraspSetup::default()
+    };
+    let q0 = solve_look_down(&cfg_base, [0.30, 0.0, 0.24]);
+
+    // (a) Preflight keep-out directly on the nominal insertion path: asserts WORKSPACE_VIOLATION
+    // and failing_phase / best_refusal.phase == "insertion" on both dry-run and live grasp::start.
+    {
+        let mut cfg = cfg_base.clone();
+        cfg.workspace.as_mut().expect("workspace").keepout_boxes.push(armd::model::KeepoutBox {
+            name: "desk_guard".into(),
+            min_m: [0.27, -0.03, 0.05],
+            max_m: [0.33, 0.03, 0.09],
+        });
+        let sup = init_sup(cfg, setup.clone(), q0).await;
+        let ad_body = json!({
+            "label": "cup",
+            "box_norm": [0.45, 0.45, 0.55, 0.55],
+            "dry_run": true,
+            "strategy": "adaptive",
+            "evidence": {"payload_kg": 4.0}
+        });
+        let ad_dry = grasp::dry_run_task(&sup, &NoSource, &ad_body).await.fields();
+        assert_eq!((&ad_dry["reachable"], &ad_dry["code"], &ad_dry["failing_phase"]), (&json!(false), &json!("WORKSPACE_VIOLATION"), &json!("insertion")), "{ad_dry:?}");
+        assert_eq!((&ad_dry["best_refusal"]["phase"], &ad_dry["best_refusal"]["code"]), (&json!("insertion"), &json!("WORKSPACE_VIOLATION")), "{ad_dry:?}");
+
+        let live_ad_body = json!({
+            "label": "cup",
+            "box_norm": [0.45, 0.45, 0.55, 0.55],
+            "strategy": "adaptive",
+            "evidence": {"payload_kg": 4.0}
+        });
+        let err = grasp::start(&sup, sup.capture_admission_stamp(), Arc::new(NoSource), &live_ad_body)
+            .await
+            .expect_err("adaptive grasp::start must refuse insertion keep-out");
+        assert_eq!(err.code.as_deref(), Some("WORKSPACE_VIOLATION"), "{err:?}");
+        let details = err.details.as_deref().expect("detailed refusal fields");
+        assert_eq!((&details["failing_phase"], &details["best_refusal"]["phase"]), (&json!("insertion"), &json!("insertion")), "{details:?}");
+    }
+
+    // (b) Live insertion keep-out execution (both legacy and adaptive -top): keep-out box sits off
+    // the initial tap ray (y in [0.025, 0.065], z in [0.04, 0.09]) so admission passes; visual
+    // servoing centres over the live object at y = +0.040, live jaw gate PASSES, and live descend
+    // (Orchestrator::descend -> insert) refuses WORKSPACE_VIOLATION in phase "descend" before close.
+    let cam_model = CamModel::assumed(&cfg_base.arm_model, &setup, &cfg_base.camera_mount);
+    let start_pose = cfg_base.arm_model.fk(&q0);
+    let nominal_tap_box = R1Camera::new(
+        Arc::new(ArmSupervisor::new(cfg_base.clone())),
+        cam_model,
+        R1CamCfg::box_obj([0.30, 0.0], [0.015, 0.015], 0.04),
+    )
+    .build_frame(&start_pose, false)
+    .detections
+    .pop()
+    .unwrap()
+    .box_norm;
+
+    for (tag, is_adaptive) in [("legacy", false), ("adaptive-top", true)] {
+        let mut cfg = cfg_base.clone();
+        cfg.workspace.as_mut().expect("workspace").keepout_boxes.push(armd::model::KeepoutBox {
+            name: "live_insertion_guard".into(),
+            min_m: [0.27, 0.035, 0.04],
+            max_m: [0.33, 0.075, 0.09],
+        });
+        let cam = R1CamCfg::box_obj([0.30, 0.042], [0.015, 0.015], 0.04);
+        let run = run_r1_sim(
+            cfg,
+            setup.clone(),
+            q0,
+            cam,
+            false,
+            false,
+            true,
+            |body, _, _| {
+                body["box_norm"] = json!(nominal_tap_box);
+                if is_adaptive {
+                    body["strategy"] = json!("adaptive");
+                    body["evidence"] = json!({"payload_kg": 4.0});
+                }
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(run.fault_count, 0, "{tag} faults");
+        assert!(
+            run.phases.iter().any(|p| p == "descend"),
+            "{tag}: live gate must pass and enter descend before keep-out refusal: {:?}",
+            run.phases
+        );
+        assert_eq!(
+            (run.status.state.as_str(), run.status.code.as_deref(), run.status.phase.as_deref()),
+            ("failed", Some("WORKSPACE_VIOLATION"), Some("descend")),
+            "{tag}: live insertion must fail WORKSPACE_VIOLATION in phase descend: {:?}",
+            run.status
+        );
+        assert!(!run.phases.iter().any(|p| p == "close"), "{tag}: must not close after keep-out: {:?}", run.phases);
+    }
 }
