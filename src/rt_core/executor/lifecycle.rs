@@ -356,3 +356,368 @@ impl LifecycleControl {
     }
 }
 
+
+/// Explicit RT thread join-lifetime state (distinguishes running vs joined vs detached so a
+/// detached control thread is NEVER mistaken for a completed join on subsequent teardown).
+pub(super) const RT_STATE_RUNNING: u8 = 0;
+pub(super) const RT_STATE_JOINED: u8 = 1;
+pub(super) const RT_STATE_DETACHED: u8 = 2;
+
+pub(super) struct SerialDrainGuard<'a> {
+    pub(super) dispatcher: &'a BrokerDispatcher,
+    pub(super) released: bool,
+}
+
+impl SerialDrainGuard<'_> {
+    pub(super) fn finish(mut self) {
+        // Keep `self.released == false` until `run_deferred_and_release_gate()` completes so a
+        // panic inside a deferred-shutdown callback still triggers unwind recovery in `Drop`.
+        self.dispatcher.run_deferred_and_release_gate();
+        self.released = true;
+    }
+}
+
+impl Drop for SerialDrainGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            // Unwinding after a callback panic (possibly inside deferred normal shutdown):
+            // finish any remaining deferred retirement strictly WITHOUT invoking callbacks,
+            // then guarantee the gate is released so no future drainer or teardown can wedge.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Some((rt_joined, _)) =
+                    self.dispatcher.drain_gate.try_release_or_take_deferred()
+                {
+                    self.dispatcher.finalize_stopped_under_gate(rt_joined, false);
+                }
+            }));
+            if self.dispatcher.drain_gate.is_owned_by_current_thread() {
+                self.dispatcher.drain_gate.release_on_unwind();
+            }
+        }
+    }
+}
+
+/// Synchronized completion state for `armd-control`:
+/// - `dropping` becomes `true` under the mutex only after the final `teardown_disable.requested`
+///   checkpoint immediately before `drop(core)`.
+/// - `exited` becomes `true` strictly AFTER `drop(core)` completes on `armd-control`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ControlExitState;
+
+/// Default off-RT timeout for handback to wait on [`PublishGate`] when an official gripper
+/// calibration rename + dir-fsync is already in flight on `armd-persist`.
+///
+/// If the filesystem is stuck beyond this bound, handback logs an error, proceeds with ownership
+/// transfer, and starts Legacy with `ConfigDomain::GripperCalibration` marked unconfirmed
+/// (`HoldState::Reconciling` + `durability_confirmed = Some(false)`).
+pub(super) const DEFAULT_HANDBACK_PUBLISH_GATE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Small off-RT publish gate serializing `armd-persist`'s `check stop -> rename -> dir fsync`
+/// critical section against handback ownership transfer (never acquired on `armd-control`).
+pub(super) struct PublishGate {
+    pub(super) in_flight: Mutex<bool>,
+    pub(super) cv: Condvar,
+}
+
+pub(super) struct PublishGateGuard<'a> {
+    pub(super) gate: &'a PublishGate,
+}
+
+impl Drop for PublishGateGuard<'_> {
+    fn drop(&mut self) {
+        let mut in_flight = self.gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *in_flight = false;
+        self.gate.cv.notify_all();
+    }
+}
+
+impl PublishGate {
+    pub(super) fn new() -> Self {
+        Self {
+            in_flight: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn enter(&self) -> PublishGateGuard<'_> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_flight {
+            in_flight = self.cv.wait(in_flight).unwrap_or_else(|e| e.into_inner());
+        }
+        *in_flight = true;
+        PublishGateGuard { gate: self }
+    }
+
+    pub(super) fn try_acquire_until(&self, deadline: Instant) -> Option<PublishGateGuard<'_>> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        while *in_flight {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (guard, wait_res) = self
+                .cv
+                .wait_timeout(in_flight, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            in_flight = guard;
+            if wait_res.timed_out() && *in_flight {
+                return None;
+            }
+        }
+        *in_flight = true;
+        Some(PublishGateGuard { gate: self })
+    }
+}
+
+pub(super) struct RtExecutorShared {
+    pub(super) boot: BootId,
+    pub(super) broker: Arc<Mutex<Broker<PlanSlot>>>,
+    pub(super) reply_router: Arc<Mutex<ActionReplyRouter>>,
+    pub(super) target_writer: TargetWriterHandle,
+    pub(super) servo_dispatcher: Arc<ServoTargetDispatcher>,
+    pub(super) stop_requests: StopRequests,
+    pub(super) estop_state: Arc<crate::rt_core::urgent::EstopState>,
+    pub(super) stats: Arc<ExecutorStats>,
+    pub(super) maint_client: Arc<MaintClient>,
+    pub(super) urgent_stop_client: Arc<UrgentStopClient>,
+    pub(super) conn_lifecycle_client: Arc<super::requests::lease::ConnLifecycleClient>,
+    pub(super) broker_dispatcher: Arc<BrokerDispatcher>,
+    pub(super) hub: Arc<StateHub>,
+    pub(super) tick_stats: Arc<crate::diagnostics::tick::LockFreeTickStats>,
+    pub(super) sinks: Arc<OffThreadSinks>,
+    pub(super) executor_thread_id: ThreadId,
+    pub(super) control_stop: Arc<AtomicBool>,
+    pub(super) persist_stop: Arc<AtomicBool>,
+    pub(super) publish_gate: Arc<PublishGate>,
+    pub(super) handback_publish_gate_timeout: Duration,
+    pub(super) exited: Arc<AtomicBool>,
+    pub(super) control_rt_state: std::sync::atomic::AtomicU8,
+    pub(super) _control_exited_cv: Arc<(Mutex<ControlExitState>, Condvar)>,
+    pub(super) persist_worker_exited: Arc<AtomicBool>,
+    pub(super) persist_exited_cv: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) shutdown_confirmed: Arc<AtomicBool>,
+    pub(super) teardown_disable: Arc<TeardownDisable>,
+    pub(super) teardown_disable_timeout: Duration,
+    pub(super) lifecycle: Arc<LifecycleControl>,
+    pub(super) internal_fault_lane: Arc<crate::panic_coord::InternalFaultLane>,
+    pub(super) persist_thread: Mutex<Option<JoinHandle<()>>>,
+    pub(super) control_thread: Mutex<Option<JoinHandle<()>>>,
+    pub(super) control_thread_handle: Thread,
+    pub(super) monitor_thread: Mutex<Option<JoinHandle<()>>>,
+    pub(super) persist_park_thread: Thread,
+    pub(super) clock: Option<Arc<dyn ExecutorClock>>,
+    pub(super) baseline_identity: BaselineIdentity,
+    pub(super) zero_check_contexts: Arc<Mutex<ZeroCheckContextStore>>,
+}
+
+/// Wakes a worker thread if possible, waits up to `deadline` for `jh.is_finished()` to become
+/// true, joins ONLY if finished within `deadline`, and detaches (`drop(jh)`) on expiry so
+/// worker teardown never overshoots the shared absolute deadline (R5 Major 4 / M3).
+pub(super) fn join_or_detach_until(jh: JoinHandle<()>, deadline: Instant, label: &'static str) -> bool {
+    jh.thread().unpark();
+    while !jh.is_finished() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            tracing::warn!(
+                "Teardown: detaching unfinished `{label}` thread at shared deadline expiry"
+            );
+            drop(jh);
+            return false;
+        }
+        thread::sleep(rem.min(Duration::from_millis(1)));
+    }
+    let _ = jh.join();
+    true
+}
+
+impl RtExecutorShared {
+    /// Unified single-deadline teardown across ordinary stop, `Drop`, committed shutdown,
+    /// handback cleanup, and deliberate `ProcessExit` emergency disable.
+    ///
+    /// Governing DRV-F1 invariants:
+    /// 1. The lifecycle obligation (`req_kind`) is recorded BEFORE signaling `control_stop`.
+    /// 2. ONE absolute `deadline` governs control, monitor, and persistence waits (no fixed
+    ///    `+25ms`/`+50ms` extensions, no unbounded monitor join).
+    /// 3. Ordinary stop / `Drop` NEVER forces `DisableProtective` away from rest: if the owner
+    ///    is energized or its enable state is unknown, `armd-control` transitions into SAFE-HOLD
+    ///    (`LC_OWNER_SAFE_HOLD`) and the caller detaches without destroying the driver or
+    ///    granting another writer.
+    pub(super) fn teardown_and_join_until(&self, deadline: Instant, req_kind: u8) {
+        // 1. Record the lifecycle obligation BEFORE signaling `control_stop` (fixes R5 Blocker 1).
+        self.lifecycle.set_teardown_deadline(deadline);
+        self.lifecycle.raise_request(req_kind);
+        if req_kind == LC_REQ_PROCESS_EXIT {
+            self.teardown_disable.requested.store(true, Ordering::Release);
+            self.lifecycle.safe_hold.request_process_exit_disable(deadline);
+            self.control_thread_handle.unpark();
+        }
+
+        // Non-blockingly ask persistence to wind down, but never wait for it before stopping
+        // `armd-control`.
+        self.persist_stop.store(true, Ordering::Release);
+        self.persist_park_thread.unpark();
+        self.maint_client.close();
+        self.urgent_stop_client.close();
+        self.conn_lifecycle_client.close();
+        self.stats.signal_stop(&self.control_stop);
+        if let Some(clock) = self.clock.as_ref() {
+            clock.wake();
+        }
+
+        // 2. Wait for `armd-control` within the ONE shared `deadline`:
+        //    - If `ProcessExit`, wait for disable outcome and exit up to `deadline`.
+        //    - Otherwise, stop waiting as soon as `armd-control` either exits cleanly OR
+        //      acknowledges entering `LC_OWNER_SAFE_HOLD` (energized/unknown driver kept alive).
+        let is_process_exit = req_kind == LC_REQ_PROCESS_EXIT;
+        if is_process_exit {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                let _ = self.teardown_disable.wait_outcome(rem);
+            }
+        }
+        let mut entered_safe_hold = false;
+        let mut retained_after_process_exit = false;
+        let mut finished = false;
+        while !finished {
+            let owner_st = self.lifecycle.owner_state();
+            if !is_process_exit && owner_st == LC_OWNER_SAFE_HOLD {
+                entered_safe_hold = true;
+                break;
+            }
+            if self.exited.load(Ordering::Acquire) {
+                finished = true;
+                break;
+            }
+            if is_process_exit && owner_st == LC_OWNER_PROCESS_EXIT_DONE {
+                retained_after_process_exit = true;
+                break;
+            }
+            if is_process_exit && self.teardown_disable.timed_out.load(Ordering::Acquire) {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(rem.min(Duration::from_millis(1)));
+        }
+
+        if let Some(jh) = self.control_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if finished && !entered_safe_hold && !retained_after_process_exit {
+                let joined = join_or_detach_until(jh, deadline, "armd-control");
+                self.control_rt_state.store(
+                    if joined {
+                        RT_STATE_JOINED
+                    } else {
+                        RT_STATE_DETACHED
+                    },
+                    Ordering::Release,
+                );
+            } else if entered_safe_hold || retained_after_process_exit {
+                // `armd-control` retained exclusive ownership of an energized/unconfirmed driver in
+                // SAFE-HOLD: detach the handle without destroying the driver, issuing unauthorized
+                // torque-off, or falsely marking `exited` while SAFE-HOLD is live (DRV-F1 B5).
+                self.control_rt_state.store(RT_STATE_DETACHED, Ordering::Release);
+                tracing::warn!(
+                    "Teardown: detaching `armd-control` in SAFE-HOLD (energized/unconfirmed driver remains exclusively held)"
+                );
+                drop(jh);
+            } else {
+                // Stalled release at deadline expiry: fence commands/E-stop, NEVER force
+                // `DisableProtective` on ordinary teardown (only ProcessExit requests disable).
+                if !self.shutdown_confirmed.load(Ordering::Acquire)
+                    && !self.lifecycle.commit_accepted()
+                {
+                    self.estop_state.request_and_latch();
+                    self.internal_fault_lane.latch_control_safe_hold_fence();
+                }
+                self.control_rt_state.store(RT_STATE_DETACHED, Ordering::Release);
+                self.exited.store(true, Ordering::Release);
+                tracing::error!(
+                    "Teardown: detaching stalled RT executor thread (`armd-control`) at shared deadline expiry"
+                );
+                drop(jh);
+            }
+        }
+        let rt_joined = self.control_rt_state.load(Ordering::Acquire) == RT_STATE_JOINED;
+
+        // 3. Monitor thread: wake first, join ONLY if `is_finished()` within the SAME `deadline`.
+        if let Some(jh) = self.monitor_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = join_or_detach_until(jh, deadline, "armd-rt-monitor");
+        }
+
+        // 4. Persistence thread: wake first, join ONLY if `is_finished()` within the SAME `deadline`.
+        if let Some(jh) = self.persist_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            stop_and_join_persist_bounded(
+                &self.persist_stop,
+                &self.persist_park_thread,
+                &self.persist_exited_cv,
+                jh,
+                deadline,
+            );
+        }
+
+        // Final off-thread drain and reclamation (single finalization owner for broker/router):
+        // 1. Close maintenance/stop/lifecycle clients first so any recorder coordinator still
+        //    awaiting an RT stop reply wakes immediately and drops its `SequenceCommitGuard`.
+        // 2. On normal teardown (`!is_process_exit`) with time remaining before `deadline`, wait
+        //    strictly within `deadline` for any RT-committed sequence repeat to finish local
+        //    publication. If it completes in time, normal finalization drains and delivers every
+        //    terminal and originating WS reply before retiring the router; if disk publication
+        //    stalls past `deadline`, fall into the bounded emergency branch so the public shutdown
+        //    deadline is never violated and no incomplete terminal is emitted.
+        self.maint_client.finish_stopped();
+        self.urgent_stop_client.finish_stopped();
+        self.conn_lifecycle_client.finish_stopped();
+        let commit_idle = if !is_process_exit && Instant::now() < deadline {
+            self.broker_dispatcher.wait_sequence_commit_until(deadline)
+        } else {
+            true
+        };
+        let emergency_bound = if is_process_exit {
+            Some(deadline.saturating_duration_since(Instant::now()))
+        } else if !commit_idle || Instant::now() >= deadline {
+            Some(Duration::ZERO)
+        } else {
+            None
+        };
+        self.broker_dispatcher
+            .finish_stopped_inner(emergency_bound, rt_joined);
+        if !is_process_exit || Instant::now() < deadline {
+            self.sinks
+                .flush_and_report_shutdown_without_broker(&self.tick_stats);
+            self.servo_dispatcher.finish_stopped(&self.hub);
+            if let Some(ring) = self.hub.record_ring() {
+                ring.drain();
+            }
+            let _ = self.hub.latest();
+        }
+        self.zero_check_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_and_clear();
+    }
+
+    pub(super) fn default_teardown_deadline(&self) -> Instant {
+        Instant::now() + self.teardown_disable_timeout + Duration::from_millis(100)
+    }
+
+    pub(super) fn teardown_and_join(&self) {
+        let dl = self.default_teardown_deadline();
+        let kind = if self.shutdown_confirmed.load(Ordering::Acquire)
+            || self.lifecycle.commit_accepted()
+        {
+            LC_REQ_COMMIT_SHUTDOWN
+        } else {
+            LC_REQ_ORDINARY_STOP
+        };
+        self.teardown_and_join_until(dl, kind);
+    }
+}
+
+impl Drop for RtExecutorShared {
+    fn drop(&mut self) {
+        self.teardown_and_join();
+    }
+}
+
