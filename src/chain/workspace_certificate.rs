@@ -283,15 +283,13 @@ impl RtWorkspaceCaps {
         let bridge_cells = Self::bridge_cells_for_slots(total_slots);
         // Fable §2 FK-equivalent slices at 0.161 µs/(slot·dof): lead 1800 µs, fallback 900 µs.
         let denom = 161usize.saturating_mul(work);
-        let lead_f_5ms = if denom > 0 { 1_800_000 / denom } else { 0 };
-        let fallback_f_5ms = if denom > 0 { 900_000 / denom } else { 0 };
+        let lead_f_5ms = match 1_800_000usize.checked_div(denom) { Some(v) => v, None => 0 };
+        let fallback_f_5ms = match 900_000usize.checked_div(denom) { Some(v) => v, None => 0 };
         let lead_cert_cells = lead_f_5ms / RT_CERT_CELL_FK_EQUIV;
         let fallback_cert_cells = fallback_f_5ms / RT_CERT_CELL_FK_EQUIV;
         // V3: keep 64 FKs at <= 135 slots and cap total work at 64 * 135 * 6 = 51,840.
-        let scaled = if work > 0 { MAX_RT_SWEEP_PARITY_WORK / work } else { 64 };
-        let parity_sweep_fks = if total_slots <= 135 {
-            64
-        } else if scaled > 64 {
+        let scaled = match MAX_RT_SWEEP_PARITY_WORK.checked_div(work) { Some(v) => v, None => 64 };
+        let parity_sweep_fks = if total_slots <= 135 || scaled > 64 {
             64
         } else if scaled < 6 {
             6

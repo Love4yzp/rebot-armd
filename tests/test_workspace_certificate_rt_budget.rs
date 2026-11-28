@@ -567,7 +567,7 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
             cfg.joint_names = (1..=8).map(|i| format!("j{i}")).collect();
             cfg.gripper_joint = None;
             cfg.limits = (1..=8)
-                .map(|i| armd::model::JointLimit::new(&format!("j{i}"), -3.14, 3.14, 3.0, 15.0))
+                .map(|i| armd::model::JointLimit::new(format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
                 .collect();
             cfg.home_positions = vec![0.0; 8];
             let ws = cfg.workspace.as_mut().unwrap();

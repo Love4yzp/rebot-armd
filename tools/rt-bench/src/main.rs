@@ -611,7 +611,7 @@ fn build_256x8_fixture() -> Fixture {
         self_collision_pairs: Vec::new(),
     };
     let limits: Vec<JointLimit> = (1..=8)
-        .map(|i| JointLimit::new(&format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
+        .map(|i| JointLimit::new(format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
         .collect();
     let (q_goal, cert, cert_id) = prepare_cert_for_fixture(&model, &ws, &cam, &q_b, &q_goal, &limits);
     Fixture {

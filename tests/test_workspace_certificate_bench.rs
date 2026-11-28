@@ -734,7 +734,7 @@ fn rt_cert_cap_benchmark_composite_release_worst_case_zero_alloc() {
             self_collision_pairs: Vec::new(),
         };
         let limits: Vec<JointLimit> = (1..=8)
-            .map(|i| JointLimit::new(&format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
+            .map(|i| JointLimit::new(format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
             .collect();
         run_composite_release_bench(
             "max_256x8",
