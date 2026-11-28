@@ -2448,7 +2448,7 @@ fn start_motion_wrapper_enforces_stamp_and_no_motion_entry_point_resamples() {
         source_scan::audit_supervisor_admission_stamps(manifest_dir, &required_signatures);
     assert!(audited_files >= 25, "expected >= 25 audited production files, got {audited_files}");
     assert_eq!(checked_sigs, 32, "all 32 Admitted motion-start signatures must be verified");
-    assert!(test_only_n >= 5, "all split test-only supervisor/driver modules must be verified");
+    assert!(test_only_n >= 6, "all split test-only supervisor/driver/executor modules must be verified");
 }
 
 // 17. Item 2 (E-stop intake): off-reader auth, bounded O(1) registry, and urgent replies flushed

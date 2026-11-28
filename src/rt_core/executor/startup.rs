@@ -1,0 +1,692 @@
+//! Executor startup orchestration, readiness gate, and abort guard.
+
+use super::*;
+
+/// Privately staged executor startup snapshots transferred across [`StartupGate`] and committed
+/// atomically with `OWNER_EXECUTOR` outside the gate mutex (R5 Major 2 / M2).
+pub(crate) struct StartupReadyPayload {
+    pub(crate) tid: ThreadId,
+    pub(crate) staged_motion_cfg: Arc<super::requests::motion::MotionConfigSnapshot>,
+    pub(crate) staged_prep_env: Arc<super::requests::actions::ActionPrepEnv>,
+    pub(crate) staged_schema: (u64, Arc<crate::model::ObservationSchema>),
+    pub(crate) staged_obs_template: Box<ArmObservation>,
+    pub(crate) staged_front_obs: ArmObservation,
+    pub(crate) staged_sched: crate::diagnostics::tick::ControlThreadSched,
+    pub(crate) staged_readiness: Option<sched::RtReadiness>,
+}
+
+/// Typed startup error preserving `503 UNSUPPORTED_RT_DRIVER` and untouched Legacy core rollback
+/// vs fatal `OWNER_FAILED` / detached SAFE-HOLD transitions.
+pub(crate) enum SpawnExecutorError {
+    Recoverable {
+        core: Box<SupervisorInner>,
+        unsupported_reason: Option<&'static str>,
+        msg: String,
+    },
+    Fatal(String),
+    FatalDetachedSafeHold {
+        msg: String,
+        safe_hold: Arc<super::safe_hold::SafeHoldControl>,
+        control_stop: Arc<AtomicBool>,
+    },
+}
+
+/// Spawns the synchronous RT executor (`armd-control`) and dedicated persistence worker (`armd-persist`).
+pub(crate) fn spawn_executor(
+    core: SupervisorInner,
+    cfg: ExecutorConfig,
+    initial_generation: u64,
+    config_write_mutex: Arc<tokio::sync::Mutex<()>>,
+    published_config: Arc<super::requests::config::PublishedConfigHub>,
+    estop_reg: Arc<Mutex<EstopRegistry>>,
+    tick_stats: Arc<crate::diagnostics::tick::LockFreeTickStats>,
+    control_sched: Arc<Mutex<Option<crate::diagnostics::tick::ControlThreadSched>>>,
+    control_period_us: Arc<AtomicU64>,
+    internal_fault_lane: Arc<crate::panic_coord::InternalFaultLane>,
+    hooks: PersistTestHooks,
+) -> Result<(RtExecutorHandle, Arc<OffThreadSinks>, Box<StartupReadyPayload>, StartupGate), SpawnExecutorError> {
+    let hub = core.core.hub().clone();
+    let estop_state = core.estop_state.clone();
+    let baseline_identity = BaselineIdentity {
+        tool_id: core.config.active_tool.id.clone(),
+        tool_config_digest: core.config.active_tool.config_digest.clone(),
+        follower: core.follower.clone(),
+        path: core.gripper_baseline_path.clone(),
+    };
+    let (mut engine, broker, target_writer, stop_requests) = ReleaseEngine::new(cfg.boot, cfg.capacities);
+    let closed_bitset = broker.closed_bitset();
+    // Box `core` once off-control so energized SPSC handback performs zero heap allocations
+    // on `armd-control`.
+    let mut core = Box::new(core);
+    // Defer mutating `core`'s boot ID, `StopRequests`, driver E-stop gate, closed-connection
+    // bitset, and `ActionPrepEnv` until inside `armd-control`'s `catch_unwind` startup transaction
+    // so: (a) recoverable spawn/init failure returns `core` cleanly with Legacy routing intact,
+    // and (b) any driver panic during gate/capability setup is caught on `armd-control` and
+    // transitions cleanly to `OWNER_FAILED` instead of unwinding past the moved core on the caller.
+
+    let (diag_tx, diag_rx) = RingBuffer::<TickSample>::new(DIAG_RING_CAPACITY);
+    let (diag_amend_tx, diag_amend_rx) = RingBuffer::<DiagAmend>::new(DIAG_RING_CAPACITY);
+    let (maint_req_tx, maint_req_rx) = RingBuffer::<MaintRequest>::new(MAINT_QUEUE_CAPACITY);
+    let (maint_rep_tx, maint_rep_rx) = RingBuffer::<MaintReply>::new(MAINT_QUEUE_CAPACITY);
+    let (estop_ack_tx, estop_ack_rx) = RingBuffer::<EstopAck>::new(ESTOP_ACK_CAPACITY);
+    let (reclaim_state_tx, reclaim_state_rx) = RingBuffer::<Arc<SafetyState>>::new(RECLAIM_STATE_CAPACITY);
+    let (reclaim_stop_tx, reclaim_stop_rx) = RingBuffer::<RetiredStopPayloads>::new(URGENT_STOP_CAPACITY);
+    let (reclaim_traj_tx, reclaim_traj_rx) =
+        RingBuffer::<crate::motion::ActiveTrajectory>::new(RECLAIM_TRAJ_CAPACITY);
+    let (reclaim_macro_tx, reclaim_macro_rx) = RingBuffer::<crate::macro_action::MacroRun>::new(8);
+    #[cfg(feature = "policy-runtime")]
+    let (reclaim_policy_tx, reclaim_policy_rx) = RingBuffer::<crate::policy_runtime::PolicyRun>::new(8);
+    let (reclaim_return_tx, reclaim_return_rx) = RingBuffer::<Arc<SafetyState>>::new(
+        FAULT_ARC_POOL_CAPACITY + FORMATTED_FAULT_ARC_POOL_CAPACITY + JOINT_LIMIT_ARC_POOL_CAPACITY,
+    );
+    let (safety_log_tx, safety_log_rx) = RingBuffer::<SafetyLogEvent>::new(SAFETY_LOG_CAPACITY);
+    let (persist_job_tx, persist_job_rx) = RingBuffer::<PendingZeroCheckPersist>::new(4);
+    let (persist_cmd_tx, persist_cmd_rx) = RingBuffer::<PersistCmd>::new(2);
+    let (persist_rep_tx, persist_rep_rx) = RingBuffer::<PersistReply>::new(PERSIST_REP_CAPACITY);
+    let (watchdog_plan_tx, watchdog_plan_rx) = RingBuffer::<WatchdogParkPlan>::new(2);
+    let (offload_reclaim_tx, offload_reclaim_rx) =
+        RingBuffer::<OffloadReclaim>::new(OFFLOAD_RECLAIM_CAPACITY);
+
+    let estop_overflow_gen = Arc::new(AtomicU64::new(0));
+    let control_stop = Arc::new(AtomicBool::new(false));
+    let persist_stop = Arc::new(AtomicBool::new(false));
+    let persist_official_untouched = Arc::new(AtomicBool::new(false));
+    let publish_timed_out_action = Arc::new(AtomicU64::new(0));
+    let publish_gate = Arc::new(PublishGate::new());
+    let handback_publish_gate_timeout = hooks
+        .handback_publish_gate_timeout
+        .unwrap_or(DEFAULT_HANDBACK_PUBLISH_GATE_TIMEOUT);
+    let exited = Arc::new(AtomicBool::new(false));
+    let (urgent_stop_client, urgent_stop_intake) =
+        urgent_stop_channel(URGENT_STOP_CAPACITY, exited.clone());
+    engine.attach_urgent_stops(urgent_stop_intake);
+    let urgent_stop_client = Arc::new(urgent_stop_client);
+    let (conn_lifecycle_client, conn_lifecycle_intake) =
+        super::requests::lease::conn_lifecycle_channel(exited.clone());
+    conn_lifecycle_client.seed_live_connections(core.live_connection_ids());
+    engine.attach_conn_lifecycle(conn_lifecycle_intake);
+    let (eviction_tx, eviction_rx) =
+        RingBuffer::<(super::requests::lease::ConnectionHandle, u64)>::new(32);
+    engine.attach_eviction_tx(eviction_tx);
+    let (servo_close_tx, servo_close_rx) = RingBuffer::<u64>::new(64);
+    engine.attach_servo_close_tx(servo_close_tx);
+    let atomic_fenced_lease_gen = core.atomic_fenced_lease_gen.clone();
+    #[cfg(feature = "policy-runtime")]
+    let atomic_closed_policy_action_id = core.atomic_closed_policy_action_id.clone();
+    let servo_dispatcher = Arc::new(ServoTargetDispatcher::new(
+        target_writer,
+        core.core.id(),
+        cfg.boot,
+        exited.clone(),
+        Arc::clone(&atomic_fenced_lease_gen),
+        #[cfg(feature = "policy-runtime")]
+        atomic_closed_policy_action_id,
+    ));
+    let target_writer_handle = TargetWriterHandle {
+        dispatcher: Arc::clone(&servo_dispatcher),
+        hub: Arc::clone(&hub),
+    };
+    let conn_lifecycle_client = Arc::new(conn_lifecycle_client);
+    let broker = Arc::new(Mutex::new(broker));
+    let reply_router = Arc::new(Mutex::new(ActionReplyRouter::new(cfg.capacities.replies)));
+    let session_terminal_rx = core.sessions.attach_terminal_channel();
+    let (rec_stream_tx, rec_stream_rx) =
+        super::stream::channel::<super::recorder::RecorderSample>(
+            super::recorder::RECORDER_STREAM_CAPACITY,
+        );
+    core.rt_recorder.attach_producer(rec_stream_tx);
+    let recorder_shared = core.rt_recorder.shared();
+    let recorder_assembly = Arc::new(super::recorder::RecorderAssembly::new(rec_stream_rx));
+    let (zero_check_stream_tx, zero_check_stream_rx) =
+        super::stream::channel::<crate::supervisor::ZeroCheckStreamEvent>(16);
+    core.zero_check_stream_tx = Some(zero_check_stream_tx);
+    let zero_check_contexts = Arc::new(Mutex::new(ZeroCheckContextStore::new()));
+    let broker_dispatcher = Arc::new(BrokerDispatcher::new(
+        Arc::clone(&broker),
+        Arc::clone(&conn_lifecycle_client),
+        Arc::clone(&reply_router),
+        Arc::clone(&hub),
+        core.terminal_capture_drain_handles(),
+        session_terminal_rx,
+        Arc::clone(&zero_check_contexts),
+        exited.clone(),
+    ));
+    let control_exited_cv = Arc::new((Mutex::new(ControlExitState), Condvar::new()));
+    let persist_worker_exited = Arc::new(AtomicBool::new(false));
+    let persist_exited_cv = Arc::new((Mutex::new(false), Condvar::new()));
+    let teardown_disable = Arc::new(TeardownDisable::default());
+    let safe_hold_ctrl = Arc::new(super::safe_hold::SafeHoldControl::new());
+    let lifecycle = Arc::new(LifecycleControl::new(Arc::clone(&safe_hold_ctrl)));
+    let stats = Arc::new(ExecutorStats::default());
+
+    let shutdown_hold_error = Arc::new(Mutex::new(None));
+    let persist_rep_rx = Arc::new(Mutex::new(persist_rep_rx));
+    let maint_client = Arc::new(MaintClient::new(
+        maint_req_tx,
+        maint_rep_rx,
+        exited.clone(),
+        Arc::clone(&hub),
+    ));
+    let sinks = Arc::new(OffThreadSinks {
+        diag_rx: Mutex::new((diag_rx, diag_amend_rx)),
+        estop_reg: estop_reg.clone(),
+        reclaim_state_rx: Mutex::new(reclaim_state_rx),
+        reclaim_stop_rx: Mutex::new(reclaim_stop_rx),
+        reclaim_traj_rx: Mutex::new(reclaim_traj_rx),
+        reclaim_macro_rx: Mutex::new(reclaim_macro_rx),
+        #[cfg(feature = "policy-runtime")]
+        reclaim_policy_rx: Mutex::new(reclaim_policy_rx),
+        reclaim_return_tx: Mutex::new(reclaim_return_tx),
+        safety_log_rx: Mutex::new((safety_log_rx, 0, 0)),
+        shutdown_hold_error: shutdown_hold_error.clone(),
+        stats: stats.clone(),
+        persist_rep_rx: persist_rep_rx.clone(),
+        persist_worker_exited: persist_worker_exited.clone(),
+        maint_client: maint_client.clone(),
+        urgent_stop_client: urgent_stop_client.clone(),
+        conn_lifecycle_client: conn_lifecycle_client.clone(),
+        broker_dispatcher: broker_dispatcher.clone(),
+        eviction_rx: Mutex::new(eviction_rx),
+        servo_close_rx: Mutex::new(servo_close_rx),
+        atomic_fenced_lease_gen,
+        servo_dispatcher: Arc::clone(&servo_dispatcher),
+        hub: Arc::clone(&hub),
+        offload_reclaim_rx: Mutex::new(offload_reclaim_rx),
+        recorder_assembly,
+        recorder_shared,
+        zero_check_contexts: Arc::clone(&zero_check_contexts),
+    });
+
+    let startup_bound = hooks
+        .panic_disable_timeout
+        .unwrap_or(crate::supervisor::PANIC_DISABLE_TIMEOUT);
+    let startup_deadline = Instant::now() + startup_bound;
+
+    // Spawn dedicated persistence worker first so its thread handle can be woken on job push.
+    let persist_terminal_capture = core.terminal_capture_channel();
+    let persist_thread = match spawn_persist_worker(
+        persist_job_rx,
+        zero_check_stream_rx,
+        Arc::clone(&zero_check_contexts),
+        persist_cmd_tx,
+        persist_rep_rx.clone(),
+        watchdog_plan_tx,
+        config_write_mutex,
+        Arc::clone(&published_config),
+        persist_stop.clone(),
+        persist_official_untouched.clone(),
+        Arc::clone(&publish_timed_out_action),
+        Arc::clone(&publish_gate),
+        exited.clone(),
+        persist_worker_exited.clone(),
+        persist_exited_cv.clone(),
+        hub.clone(),
+        persist_terminal_capture,
+        hooks.clone(),
+    ) {
+        Ok(jh) => jh,
+        Err(e) => {
+            core.zero_check_stream_tx = None;
+            return Err(SpawnExecutorError::Recoverable {
+                core,
+                unsupported_reason: None,
+                msg: format!("failed to spawn armd-persist: {e}"),
+            });
+        }
+    };
+    let persist_park_thread = persist_thread.thread().clone();
+
+    let startup_gate = StartupGate::with_deadline(startup_deadline);
+    let (core_tx, core_rx) = mpsc::sync_channel::<Box<SupervisorInner>>(1);
+    let estop_state_caller = Arc::clone(&estop_state);
+    let control_thread = {
+        let cfg_clone = cfg.clone();
+        let control_stop = control_stop.clone();
+        let exited = exited.clone();
+        let control_exited_cv = control_exited_cv.clone();
+        let teardown_disable = teardown_disable.clone();
+        let lifecycle_ctrl = Arc::clone(&lifecycle);
+        let internal_fault_lane_ctrl = Arc::clone(&internal_fault_lane);
+        let stats = stats.clone();
+        let estop_overflow_gen = estop_overflow_gen.clone();
+        let hub_clone = hub.clone();
+        let persist_wake = persist_park_thread.clone();
+        let persist_official_untouched_ctrl = persist_official_untouched.clone();
+        let publish_timed_out_action_ctrl = Arc::clone(&publish_timed_out_action);
+        let hooks = hooks.clone();
+        let stop_requests_ctrl = stop_requests.clone();
+        let closed_bitset_ctrl = Arc::clone(&closed_bitset);
+        let startup_gate_ctrl = startup_gate.clone();
+        let spawn_res = if hooks.fail_control_spawn {
+            Err(std::io::Error::other("simulated armd-control spawn failure"))
+        } else {
+            thread::Builder::new().name("armd-control".into()).spawn(move || {
+                let _control_thread_guard = ControlThreadGuard::enter();
+                let _lock_counter_guard =
+                    super::rt_gate::bind_executor_lock_counter(Arc::clone(&stats));
+                let _panic_scope = crate::panic_coord::ControlPanicScope::enter();
+                let Ok(core) = core_rx.recv() else {
+                    return;
+                };
+                control_thread_main(
+                    core,
+                    engine,
+                    cfg_clone,
+                    initial_generation,
+                    stop_requests_ctrl,
+                    closed_bitset_ctrl,
+                    startup_gate_ctrl,
+                    control_stop,
+                    exited,
+                    control_exited_cv,
+                    teardown_disable,
+                    lifecycle_ctrl,
+                    internal_fault_lane_ctrl,
+                    stats,
+                    control_sched,
+                    control_period_us,
+                    diag_tx,
+                    diag_amend_tx,
+                    maint_req_rx,
+                    maint_rep_tx,
+                    estop_ack_tx,
+                    estop_overflow_gen,
+                    reclaim_state_tx,
+                    reclaim_stop_tx,
+                    reclaim_traj_tx,
+                    reclaim_macro_tx,
+                    #[cfg(feature = "policy-runtime")]
+                    reclaim_policy_tx,
+                    reclaim_return_rx,
+                    safety_log_tx,
+                    shutdown_hold_error,
+                    persist_job_tx,
+                    persist_cmd_rx,
+                    persist_rep_tx,
+                    watchdog_plan_rx,
+                    offload_reclaim_tx,
+                    persist_wake,
+                    persist_official_untouched_ctrl,
+                    publish_timed_out_action_ctrl,
+                    estop_state,
+                    hub_clone,
+                    hooks,
+                );
+            })
+        };
+        match spawn_res {
+            Ok(jh) => jh,
+            Err(e) => {
+                stop_and_join_persist_bounded(
+                    &persist_stop,
+                    &persist_park_thread,
+                    &persist_exited_cv,
+                    persist_thread,
+                    startup_deadline,
+                );
+                core.zero_check_stream_tx = None;
+                return Err(SpawnExecutorError::Recoverable {
+                    core,
+                    unsupported_reason: None,
+                    msg: format!("failed to spawn armd-control: {e}"),
+                });
+            }
+        }
+    };
+    if let Err(mpsc::SendError(mut core)) = core_tx.send(core) {
+        stop_and_join_persist_bounded(
+            &persist_stop,
+            &persist_park_thread,
+            &persist_exited_cv,
+            persist_thread,
+            startup_deadline,
+        );
+        let _ = join_or_detach_until(control_thread, startup_deadline, "armd-control");
+        core.zero_check_stream_tx = None;
+        return Err(SpawnExecutorError::Recoverable {
+            core,
+            unsupported_reason: None,
+            msg: "armd-control exited before receiving core ownership".into(),
+        });
+    }
+
+    let ready_payload = match startup_gate.wait_until() {
+        StartupWaitOutcome::Ready(payload) => payload,
+        StartupWaitOutcome::Failed(err) => {
+            stop_and_join_persist_bounded(
+                &persist_stop,
+                &persist_park_thread,
+                &persist_exited_cv,
+                persist_thread,
+                startup_deadline,
+            );
+            let joined = join_or_detach_until(control_thread, startup_deadline, "armd-control");
+            if !joined {
+                estop_state_caller.request_and_latch();
+                internal_fault_lane.latch_control_safe_hold_fence();
+                if let SpawnExecutorError::Fatal(msg) = err {
+                    return Err(SpawnExecutorError::FatalDetachedSafeHold {
+                        msg,
+                        safe_hold: Arc::clone(&lifecycle.safe_hold),
+                        control_stop: Arc::clone(&control_stop),
+                    });
+                }
+            }
+            return Err(err);
+        }
+        StartupWaitOutcome::TimedOut => {
+            // Driver stalled during preflight or startup init: latch E-stop + command fence,
+            // detach `armd-control` (late worker sees `TimedOut` and enters SAFE-HOLD if
+            // energized/unknown without probe-and-disable), and clean up persistence under the
+            // SAME `startup_deadline` (no fresh +50ms cushion). Return `FatalDetachedSafeHold`
+            // so `ArmSupervisor` keeps an authoritative process-exit endpoint for the detached
+            // writer.
+            estop_state_caller.request_and_latch();
+            internal_fault_lane.latch_control_safe_hold_fence();
+            exited.store(true, Ordering::Release);
+            stop_and_join_persist_bounded(
+                &persist_stop,
+                &persist_park_thread,
+                &persist_exited_cv,
+                persist_thread,
+                startup_deadline,
+            );
+            drop(control_thread);
+            return Err(SpawnExecutorError::FatalDetachedSafeHold {
+                msg: "RT executor startup timed out".into(),
+                safe_hold: safe_hold_ctrl,
+                control_stop,
+            });
+        }
+    };
+    let executor_thread_id = ready_payload.tid;
+
+    // Attach executor ack consumer to EstopRegistry atomically before returning handle.
+    estop_reg
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .attach_executor(estop_ack_rx, estop_overflow_gen, exited.clone());
+
+    let monitor_thread = stats.spawn_monitor(control_stop.clone()).ok();
+
+    let shared = Arc::new(RtExecutorShared {
+        boot: cfg.boot,
+        broker,
+        reply_router,
+        target_writer: target_writer_handle,
+        servo_dispatcher,
+        stop_requests,
+        estop_state: estop_state_caller,
+        stats,
+        maint_client,
+        urgent_stop_client,
+        conn_lifecycle_client,
+        broker_dispatcher,
+        hub,
+        tick_stats,
+        sinks: sinks.clone(),
+        executor_thread_id,
+        control_stop,
+        persist_stop,
+        publish_gate,
+        handback_publish_gate_timeout,
+        exited,
+        control_rt_state: std::sync::atomic::AtomicU8::new(RT_STATE_RUNNING),
+        _control_exited_cv: control_exited_cv,
+        persist_worker_exited,
+        persist_exited_cv,
+        shutdown_confirmed: Arc::new(AtomicBool::new(false)),
+        teardown_disable,
+        teardown_disable_timeout: startup_bound,
+        lifecycle,
+        internal_fault_lane,
+        persist_thread: Mutex::new(Some(persist_thread)),
+        control_thread_handle: control_thread.thread().clone(),
+        control_thread: Mutex::new(Some(control_thread)),
+        monitor_thread: Mutex::new(monitor_thread),
+        persist_park_thread,
+        clock: hooks.clock.clone(),
+        baseline_identity,
+        zero_check_contexts,
+    });
+    Ok((RtExecutorHandle { shared }, sinks, ready_payload, startup_gate))
+}
+
+
+pub(super) enum StartupSlot {
+    Pending,
+    Ready(Box<StartupReadyPayload>),
+    Failed(SpawnExecutorError),
+    TimedOut,
+    Taken,
+}
+
+pub(super) enum StartupWaitOutcome {
+    Ready(Box<StartupReadyPayload>),
+    Failed(SpawnExecutorError),
+    TimedOut,
+}
+
+pub(super) const ACT_PENDING: u8 = 0;
+pub(super) const ACT_ACTIVATED: u8 = 1;
+pub(super) const ACT_ABORTED: u8 = 2;
+
+pub(super) struct StartupGateInner {
+    pub(super) deadline: Instant,
+    pub(super) slot: Mutex<StartupSlot>,
+    pub(super) cv: Condvar,
+    pub(super) activation: AtomicU8,
+    pub(super) control_thread: Mutex<Option<Thread>>,
+}
+
+/// Single-authority synchronized startup slot carrying BOTH the readiness decision AND any
+/// staged startup / rollback payload atomically under one mutex/condvar, enforcing ONE
+/// absolute `deadline` under the mutex on every terminal transition (R5 Major 1 & Major 2 / M2).
+#[derive(Clone)]
+pub(crate) struct StartupGate(Arc<StartupGateInner>);
+
+impl StartupGate {
+    pub(super) fn with_deadline(deadline: Instant) -> Self {
+        Self(Arc::new(StartupGateInner {
+            deadline,
+            slot: Mutex::new(StartupSlot::Pending),
+            cv: Condvar::new(),
+            activation: AtomicU8::new(ACT_PENDING),
+            control_thread: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.0.deadline
+    }
+
+    #[inline]
+    pub(super) fn expire_if_past_deadline(&self, g: &mut StartupSlot) {
+        if matches!(*g, StartupSlot::Pending) && Instant::now() >= self.0.deadline {
+            *g = StartupSlot::TimedOut;
+            self.0.cv.notify_all();
+        }
+    }
+
+    pub(super) fn is_timed_out(&self) -> bool {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        matches!(*g, StartupSlot::TimedOut)
+    }
+
+    pub(super) fn try_settle_ready(
+        &self,
+        payload: Box<StartupReadyPayload>,
+    ) -> Result<(), Box<StartupReadyPayload>> {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        if !matches!(*g, StartupSlot::Pending) {
+            return Err(payload);
+        }
+        *self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
+        *g = StartupSlot::Ready(payload);
+        self.0.cv.notify_all();
+        Ok(())
+    }
+
+    /// Attempts to publish `err` as the single startup outcome under the gate deadline.
+    /// If the caller already timed out (or `Instant::now() >= deadline`), returns any rejected
+    /// recoverable `core` BACK to `armd-control` so the worker can keep exclusive ownership in
+    /// SAFE-HOLD (or drop cleanly if confirmed disarmed).
+    pub(super) fn try_settle_failed(&self, err: SpawnExecutorError) -> Option<Box<SupervisorInner>> {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut g);
+        if !matches!(*g, StartupSlot::Pending) {
+            return match err {
+                SpawnExecutorError::Recoverable { core, .. } => Some(core),
+                SpawnExecutorError::Fatal(_) | SpawnExecutorError::FatalDetachedSafeHold { .. } => {
+                    None
+                }
+            };
+        }
+        *g = StartupSlot::Failed(err);
+        self.0.cv.notify_all();
+        None
+    }
+
+    pub(super) fn wait_until(&self) -> StartupWaitOutcome {
+        let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.expire_if_past_deadline(&mut g);
+            if !matches!(*g, StartupSlot::Pending) {
+                break;
+            }
+            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                *g = StartupSlot::TimedOut;
+                return StartupWaitOutcome::TimedOut;
+            }
+            let (next, res) = self
+                .0
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if matches!(*g, StartupSlot::Pending)
+                && (res.timed_out() || Instant::now() >= self.0.deadline)
+            {
+                *g = StartupSlot::TimedOut;
+                return StartupWaitOutcome::TimedOut;
+            }
+        }
+        match std::mem::replace(&mut *g, StartupSlot::Taken) {
+            StartupSlot::Ready(payload) => StartupWaitOutcome::Ready(payload),
+            StartupSlot::Failed(err) => StartupWaitOutcome::Failed(err),
+            StartupSlot::TimedOut | StartupSlot::Pending | StartupSlot::Taken => {
+                StartupWaitOutcome::TimedOut
+            }
+        }
+    }
+
+    /// Caller-side commit barrier: called strictly AFTER hub snapshots, readiness, and
+    /// `OWNER_EXECUTOR` have been installed, releasing `armd-control` to enter Release #1.
+    pub(crate) fn mark_activated(&self) -> bool {
+        let ok = self
+            .0
+            .activation
+            .compare_exchange(
+                ACT_PENDING,
+                ACT_ACTIVATED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if let Some(t) = self
+            .0
+            .control_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            t.unpark();
+        }
+        ok
+    }
+
+    /// Caller-side abort barrier: called if deadline expires before activation completes.
+    pub(crate) fn mark_aborted(&self) {
+        let _ = self.0.activation.compare_exchange(
+            ACT_PENDING,
+            ACT_ABORTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if let Some(t) = self
+            .0
+            .control_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            t.unpark();
+        }
+    }
+
+    /// `armd-control` waits on the activation barrier up to `self.0.deadline` before entering
+    /// Release #1 so readers never observe mixed startup generations.
+    pub(super) fn wait_activation(&self) -> bool {
+        loop {
+            match self.0.activation.load(Ordering::Acquire) {
+                ACT_ACTIVATED => return true,
+                ACT_ABORTED => return false,
+                _ => {}
+            }
+            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = self.0.activation.compare_exchange(
+                    ACT_PENDING,
+                    ACT_ABORTED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return self.0.activation.load(Ordering::Acquire) == ACT_ACTIVATED;
+            }
+            thread::park_timeout(rem.min(Duration::from_millis(1)));
+        }
+    }
+}
+
+/// Lock-free offload helper for `armd-control`: pushes a heap-owning item into `offload_reclaim_tx`
+/// and never drops/frees it on `armd-control` if the ring is full (B8).
+#[inline]
+pub(super) fn push_offload_no_rt_free(tx: &mut Producer<OffloadReclaim>, item: OffloadReclaim) {
+    if let Err(rtrb::PushError::Full(rejected)) = tx.push(item) {
+        std::mem::forget(rejected);
+    }
+}
+
+/// RAII fallback guard on `armd-control`: if startup exits or unwinds unexpectedly before
+/// settling `StartupGate`, latches shared E-stop BEFORE publishing terminal failure.
+/// Once `settled = true`, `Drop` is strictly lock-free and allocation-free (B8).
+pub(super) struct StartupAbortGuard {
+    pub(super) settled: bool,
+    pub(super) gate: StartupGate,
+    pub(super) estop_state: Arc<crate::rt_core::urgent::EstopState>,
+    pub(super) exited: Arc<AtomicBool>,
+    pub(super) hub: Arc<StateHub>,
+}
+
+impl Drop for StartupAbortGuard {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let still_pending = matches!(
+            *self.gate.0.slot.lock().unwrap_or_else(|e| e.into_inner()),
+            StartupSlot::Pending
+        );
+        if still_pending {
+            self.estop_state.latch();
+            let _ = self.gate.try_settle_failed(SpawnExecutorError::Fatal(
+                "armd-control exited unexpectedly before signaling readiness".into(),
+            ));
+            self.exited.store(true, Ordering::Release);
+            self.hub.wake();
+        }
+    }
+}

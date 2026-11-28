@@ -15,6 +15,7 @@ supervisor_actions	src/supervisor/actions
 supervisor_streams	src/supervisor/streams
 driver_transitions	src/supervisor/driver_transitions
 executor	src/rt_core/executor.rs
+executor	src/rt_core/executor
 safe_hold	src/rt_core/safe_hold.rs
 grasp	src/grasp.rs
 place	src/place.rs
