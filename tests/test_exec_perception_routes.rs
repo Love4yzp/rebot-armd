@@ -1631,10 +1631,12 @@ impl DetectionSource for DualGraspSim {
                 depth_width_px: None,
                 contour_norm: None,
             };
+            // Gate evidence needs an upstream frame timestamp (W1-GRASP H2).
+            let now = Instant::now();
             Ok(Some(DetectionFrame {
                 frame_id: fid,
-                captured_at: Instant::now(),
-                policy_captured_at: None,
+                captured_at: now,
+                policy_captured_at: Some(now),
                 image_size_px: cam.size,
                 detections: vec![det],
                 depth,
