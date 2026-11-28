@@ -237,6 +237,7 @@ impl Orchestrator {
         let observe_until = started.max(not_before) + Duration::from_secs_f64(self.setup.lost_timeout_s);
         let mut last_frame = Instant::now();
         let mut unmatched = 0u32;
+        let mut saw_untrusted_ts = false;
         loop {
             self.check().await?;
             let source = self.source.clone();
@@ -263,6 +264,15 @@ impl Orchestrator {
             let mut frame = match next {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
+                    if saw_untrusted_ts && Instant::now() > observe_until {
+                        return Err(fail(
+                            "NO_WIDTH_EVIDENCE",
+                            format!(
+                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                                self.setup.lost_timeout_s
+                            ),
+                        ));
+                    }
                     if last_frame.elapsed().as_secs_f64() > self.setup.lost_timeout_s.max(3.0) {
                         return Err(fail("TARGET_LOST", "No detection frames arrived"));
                     }
@@ -275,6 +285,15 @@ impl Orchestrator {
             last_frame = Instant::now();
             if after.is_some_and(|a| frame.frame_id <= a) {
                 if last_frame > observe_until {
+                    if saw_untrusted_ts {
+                        return Err(fail(
+                            "NO_WIDTH_EVIDENCE",
+                            format!(
+                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                                self.setup.lost_timeout_s
+                            ),
+                        ));
+                    }
                     return Err(fail(
                         "TARGET_LOST",
                         format!("No new frame arrived after frame_id {} within {:.1} s", after.unwrap_or(0), self.setup.lost_timeout_s),
@@ -284,6 +303,21 @@ impl Orchestrator {
                 continue;
             }
             *after = Some(frame.frame_id);
+            // Gate evidence requires an upstream frame timestamp (`policy_captured_at.is_some()`,
+            // derived from valid upstream `age_ms`): a receipt-time fallback cannot prove settle.
+            if self.lens_known && frame.policy_captured_at.is_none() {
+                saw_untrusted_ts = true;
+                if last_frame > observe_until {
+                    return Err(fail(
+                        "NO_WIDTH_EVIDENCE",
+                        format!(
+                            "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                            self.setup.lost_timeout_s
+                        ),
+                    ));
+                }
+                continue;
+            }
             if frame.captured_at < not_before {
                 if last_frame > observe_until {
                     return Err(fail("TARGET_LOST", format!("No frame captured after the motion settled within {:.1} s", self.setup.lost_timeout_s)));

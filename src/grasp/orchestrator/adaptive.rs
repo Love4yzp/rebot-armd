@@ -289,12 +289,18 @@ impl Orchestrator {
         let started = Instant::now();
         let observe_until = (since + Duration::from_secs_f64(vision_budget_s)).min(self.deadline);
         let mut unmatched = 0u32;
-        let mut stream_barrier_id: Option<u64> = None;
+        let mut saw_untrusted_ts = false;
 
         loop {
             self.check().await?;
             let now_pre = Instant::now();
             if now_pre > observe_until {
+                if saw_untrusted_ts {
+                    return Err(fail(
+                        "NO_WIDTH_EVIDENCE",
+                        format!("[{phase}] no frame with valid upstream timestamp (age_ms) within {vision_budget_s:.2} s"),
+                    ));
+                }
                 return Err(fail(
                     "TARGET_LOST",
                     format!("[{phase}] vision revalidation budget ({vision_budget_s:.2} s) exceeded"),
@@ -340,6 +346,12 @@ impl Orchestrator {
                     }
                 } => {
                     self.check().await?;
+                    if saw_untrusted_ts {
+                        return Err(fail(
+                            "NO_WIDTH_EVIDENCE",
+                            format!("[{phase}] no frame with valid upstream timestamp (age_ms) within {vision_budget_s:.2} s"),
+                        ));
+                    }
                     return Err(fail(
                         "TARGET_LOST",
                         format!("[{phase}] no fresh detection frame within vision budget ({vision_budget_s:.2} s)"),
@@ -350,6 +362,12 @@ impl Orchestrator {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
                     if Instant::now() > observe_until {
+                        if saw_untrusted_ts {
+                            return Err(fail(
+                                "NO_WIDTH_EVIDENCE",
+                                format!("[{phase}] no frame with valid upstream timestamp (age_ms) within {vision_budget_s:.2} s"),
+                            ));
+                        }
                         return Err(fail(
                             "TARGET_LOST",
                             format!("[{phase}] no fresh detection frames arrived within {vision_budget_s:.2} s"),
@@ -366,6 +384,12 @@ impl Orchestrator {
             };
             let now = Instant::now();
             if now > observe_until {
+                if saw_untrusted_ts {
+                    return Err(fail(
+                        "NO_WIDTH_EVIDENCE",
+                        format!("[{phase}] no frame with valid upstream timestamp (age_ms) within {vision_budget_s:.2} s"),
+                    ));
+                }
                 return Err(fail(
                     "TARGET_LOST",
                     format!("[{phase}] detection frame arrived past vision budget ({vision_budget_s:.2} s)"),
@@ -411,7 +435,18 @@ impl Orchestrator {
             }
             *after = Some(frame.frame_id);
 
-            // Freshness check: must be captured at or after settle deadline.
+            // Freshness check: gate evidence requires an upstream frame timestamp (`age_ms`,
+            // recorded in `policy_captured_at`) and capture at or after the settle deadline.
+            if frame.policy_captured_at.is_none() {
+                saw_untrusted_ts = true;
+                if now > observe_until {
+                    return Err(fail(
+                        "NO_WIDTH_EVIDENCE",
+                        format!("[{phase}] no frame with valid upstream timestamp (age_ms) within {vision_budget_s:.2} s"),
+                    ));
+                }
+                continue;
+            }
             let stale_time = frame.captured_at < not_before
                 || frame.policy_captured_at.is_some_and(|pt| pt < not_before);
             if stale_time {
@@ -422,36 +457,6 @@ impl Orchestrator {
                     ));
                 }
                 continue;
-            }
-            // In continuous stream mode without upstream `age_ms` (`policy_captured_at == None`),
-            // only arm the post-settle barrier AFTER `not_before` has elapsed and require a
-            // strictly newer frame past that barrier so pre-settle queued frames cannot pass.
-            if !self.triggered && frame.policy_captured_at.is_none() {
-                if now < not_before {
-                    continue;
-                }
-                match stream_barrier_id {
-                    None => {
-                        stream_barrier_id = Some(frame.frame_id);
-                        if now > observe_until {
-                            return Err(fail(
-                                "TARGET_LOST",
-                                format!("[{phase}] no post-settle stream frame arrived within {vision_budget_s:.2} s"),
-                            ));
-                        }
-                        continue;
-                    }
-                    Some(b_id) if frame.frame_id <= b_id => {
-                        if now > observe_until {
-                            return Err(fail(
-                                "TARGET_LOST",
-                                format!("[{phase}] stream frame did not advance past settle barrier within {vision_budget_s:.2} s"),
-                            ));
-                        }
-                        continue;
-                    }
-                    Some(_) => {}
-                }
             }
 
             // Collect same-label candidates within `acquire_dist_px` of expected projection.

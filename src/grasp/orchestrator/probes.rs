@@ -196,16 +196,18 @@ impl Orchestrator {
         };
         if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
-            let is_settled = overhead_frame.captured_at >= not_before;
+            let has_upstream_ts = overhead_frame.policy_captured_at.is_some();
+            let is_settled = has_upstream_ts && overhead_frame.captured_at >= not_before;
             if !is_new_id || !is_settled {
                 tracing::debug!(
-                    "Ignoring stale overhead depth frame id={} (after={:?}, settled={})",
+                    "Ignoring stale/untrusted overhead depth frame id={} (after={:?}, upstream_ts={}, settled={})",
                     overhead_frame.frame_id,
                     *after,
+                    has_upstream_ts,
                     is_settled,
                 );
                 if cached_meas.is_none() {
-                    why = "stale_depth_frame";
+                    why = if has_upstream_ts { "stale_depth_frame" } else { "untrusted_timestamp" };
                 }
             } else {
                 rescale_frame_to_cam(&mut overhead_frame, &self.cam);
