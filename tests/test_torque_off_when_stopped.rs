@@ -3179,7 +3179,7 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
     ];
     let assert_disable_protective = |src_files: &[(String, String)]| {
         let (corpus, test_only) = source_scan::build_production_corpus(src_files);
-        assert!(source_scan::assert_split_test_only_files(&test_only, "src/") >= 5);
+        assert!(source_scan::assert_split_test_only_files(&test_only, "src/") >= 6);
         for (rel, full) in src_files {
             if test_only.contains(rel) {
                 continue;
