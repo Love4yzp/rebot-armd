@@ -1242,8 +1242,10 @@ async fn executor_ws_command_reply_carries_inline_workspace_witness() {
     let en = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(en["type"], "command_ack", "enable: {en}");
     tokio::time::sleep(Duration::from_millis(60)).await;
-    // First WS connection on a fresh ArmSupervisor always gets ConnectionHandle::from_ws_id(1) == "connection:1".
-    let conn_id = "connection:1".to_string();
+    // Query this supervisor's own monotonic WS connection handle so parallel single-process tests
+    // never collide on `"connection:1"`.
+    let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup)
+        .expect("active WS connection id for supervisor");
 
     for (case_label, path_mode, live_q, expected_phase, expected_reason_substr) in [
         ("joint_deepened", "joint", q_meas_deeper_refusal, "sweep", "this move would go"),
@@ -1766,7 +1768,8 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
         assert_eq!(en["type"], "command_ack", "enable: {en}");
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        let conn_id = "connection:1".to_string();
+        let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup)
+            .expect("active WS connection id for supervisor");
         struct PauseGuard(String);
         impl Drop for PauseGuard {
             fn drop(&mut self) {

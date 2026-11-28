@@ -105,6 +105,14 @@ static TEST_WS_WORKER_BEFORE_LOCK_UNPAUSE: LazyLock<tokio::sync::Notify> =
 static TEST_WS_BLOCKING_PLAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TEST_WS_BLOCKING_PLAN_STATE: LazyLock<(Mutex<HashMap<String, usize>>, std::sync::Condvar)> =
     LazyLock::new(|| (Mutex::new(HashMap::new()), std::sync::Condvar::new()));
+static TEST_WS_CONN_BY_SUP: LazyLock<Mutex<HashMap<usize, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Test hook: active WS connection handle (`"connection:N"`) registered for `sup`, so parallel
+/// single-process tests can key blocking-plan pause hooks without colliding on `"connection:1"`.
+pub fn test_ws_connection_id_for_supervisor(sup: &Arc<ArmSupervisor>) -> Option<String> {
+    TEST_WS_CONN_BY_SUP.lock().unwrap_or_else(|e| e.into_inner()).get(&(Arc::as_ptr(sup) as usize)).cloned()
+}
 
 /// Test hook: pause or unpause `spawn_blocking` planners for a specific connection ID so tests
 /// can disconnect deterministically mid-planning and then release a late blocking result.
@@ -112,47 +120,25 @@ pub fn set_test_ws_blocking_plan_paused(connection_id: &str, paused: bool) {
     let (lock, cvar) = &*TEST_WS_BLOCKING_PLAN_STATE;
     {
         let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if paused {
-            map.entry(connection_id.to_owned()).or_insert(0);
-        } else {
-            map.remove(connection_id);
-        }
+        if paused { map.entry(connection_id.to_owned()).or_insert(0); } else { map.remove(connection_id); }
         TEST_WS_BLOCKING_PLAN_ACTIVE.store(!map.is_empty(), Ordering::Release);
     }
-    if !paused {
-        cvar.notify_all();
-    }
+    if !paused { cvar.notify_all(); }
 }
 
 /// Test hook: number of `spawn_blocking` planner threads currently paused for `connection_id`.
 pub fn test_ws_blocking_plan_blocked_count(connection_id: &str) -> usize {
-    TEST_WS_BLOCKING_PLAN_STATE
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(connection_id)
-        .copied()
-        .unwrap_or(0)
+    TEST_WS_BLOCKING_PLAN_STATE.0.lock().unwrap_or_else(|e| e.into_inner()).get(connection_id).copied().unwrap_or(0)
 }
 
 fn maybe_pause_blocking_plan(connection_id: &str) {
-    if !TEST_WS_BLOCKING_PLAN_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
+    if !TEST_WS_BLOCKING_PLAN_ACTIVE.load(Ordering::Acquire) { return; }
     let (lock, cvar) = &*TEST_WS_BLOCKING_PLAN_STATE;
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !map.contains_key(connection_id) {
-        return;
-    }
-    if let Some(c) = map.get_mut(connection_id) {
-        *c += 1;
-    }
-    while map.contains_key(connection_id) {
-        map = cvar.wait(map).unwrap_or_else(|e| e.into_inner());
-    }
-    if let Some(c) = map.get_mut(connection_id) {
-        *c = c.saturating_sub(1);
-    }
+    if !map.contains_key(connection_id) { return; }
+    if let Some(c) = map.get_mut(connection_id) { *c += 1; }
+    while map.contains_key(connection_id) { map = cvar.wait(map).unwrap_or_else(|e| e.into_inner()); }
+    if let Some(c) = map.get_mut(connection_id) { *c = c.saturating_sub(1); }
 }
 
 fn sleep_cancellable_ms(delay_ms: u64, cancel: &AtomicBool) -> bool {
@@ -1955,6 +1941,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     };
     let conn_id = conn_handle.id();
     let connection = conn_handle.as_str().to_owned();
+    TEST_WS_CONN_BY_SUP.lock().unwrap_or_else(|e| e.into_inner()).insert(Arc::as_ptr(&supervisor) as usize, connection.clone());
     let connection_generation = Arc::new(AtomicU64::new(0));
 
     struct WsSlotGuard {
@@ -1965,10 +1952,14 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     }
     impl Drop for WsSlotGuard {
         fn drop(&mut self) {
+            let mut by_sup = TEST_WS_CONN_BY_SUP.lock().unwrap_or_else(|e| e.into_inner());
+            if by_sup.get(&(Arc::as_ptr(&self.supervisor) as usize)).is_some_and(|c| c == self.conn.as_str()) {
+                by_sup.remove(&(Arc::as_ptr(&self.supervisor) as usize));
+            }
+            drop(by_sup);
             if !self.disarmed {
                 let closing_gen = self.generation.swap(0, Ordering::SeqCst);
-                self.supervisor
-                    .fence_ws_connection_immediate(self.conn, closing_gen);
+                self.supervisor.fence_ws_connection_immediate(self.conn, closing_gen);
                 self.supervisor.finish_ws_connection_detached(self.conn);
             }
         }
