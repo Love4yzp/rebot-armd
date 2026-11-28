@@ -3057,10 +3057,10 @@ impl GripperMotion {
             }
         } else if self.request.command != GripperCommand::Seek && still && ((m_g - self.target).abs() < SETTLE_POS_RAD as f32
             || (cmd_at_target && (m_g - self.target).abs() < GRIPPER_STOP_SHORT_RAD)) {
-            // Terminal command matches the next idle tick's hold (shared lead/clamp rule).
-            if let Some(hold) = positions.get(idx).and_then(|&q| crate::supervisor::SupervisorInner::gripper_idle_hold_position(q, m_g, Some(&self.limit))) { positions[idx] = hold; }
-            if idx < velocities.len() { velocities[idx] = 0.0; }
-            self.finish_learning(m_g, None); done(None, Some((self.policy.closed_rad - m_g) * self.close_dir()))
+            // the jaw stopped close to the target: the real gripper opens to about -5.61 against a
+            // -5.70 command (mechanical stop / POS_VEL offset); stopping farther away is a jam -> timeout
+            self.finish_learning(m_g, None);
+            done(None, Some((self.policy.closed_rad - m_g) * self.close_dir()))
         } else { StepStatus::Running };
         StepOut { positions, velocities, status, progress: progress_of(m_g), clear_gripper_stall: clear }
     }

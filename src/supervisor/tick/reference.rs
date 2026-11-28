@@ -5,19 +5,6 @@ use super::super::*;
 use super::RefStep;
 
 impl SupervisorInner {
-    /// J7 terminal hold command for a settled non-grasp gripper move: when `commanded` and finite
-    /// `measured` differ by more than `GRIPPER_END_LEAD_RAD`, returns `Some(measured)` clamped to
-    /// `limit`; otherwise `None` (keep `commanded` unchanged).
-    pub(crate) fn gripper_idle_hold_position(
-        commanded: f32,
-        measured: f32,
-        limit: Option<&crate::model::JointLimit>,
-    ) -> Option<f32> {
-        let lead = (commanded - measured).abs();
-        (measured.is_finite() && lead.is_finite() && lead > GRIPPER_END_LEAD_RAD)
-            .then(|| limit.map_or(measured, |l| measured.clamp(l.min_position, l.max_position)))
-    }
-
     pub(in crate::supervisor) fn tick_step_reference(
         &mut self,
         servo_dt: f64,
@@ -74,24 +61,14 @@ impl SupervisorInner {
         if self.macro_run.as_ref().is_some_and(|m| m.j7_intent_only) && !grip_active {
             self.j7_admitted_stamp = None;
         }
-        let handoff = self.check_macro_j7_handoff_hold();
-        let macro_child_owns_j7 = self.active_trajectory.as_ref().is_some_and(|a| {
-            self.macro_run.as_ref().is_some_and(|m| Some(m.id) == a.action_id && self.macro_alive(m.id))
-        });
         let lead = self.config.gripper_index()
             .and_then(|g| Some((self.commanded_positions.get(g)? - self.measured_positions.get(g)?).abs()))
             .filter(|l| l.is_finite()).unwrap_or(0.0);
         let ended = self.gripper_ref_prev && !grip_active;
-        let can_hold = !self.e_stop_latched.load(Ordering::SeqCst) || feedback_fresh;
-        let idle_lead_hold = !handoff.is_active()
-            && !macro_child_owns_j7
-            && lead > GRIPPER_END_LEAD_RAD
-            && ((ended && !self.gripper_ref_holding)
-                || (handoff.was_released() && self.active_trajectory.is_none() && self.servo_target.is_none()));
-        if can_hold
-            && ((ended && !self.gripper_ref_done)
-                || idle_lead_hold
-                || (grip_active && !self.safety.state().is_operational()))
+        if ((ended && !self.gripper_ref_done)
+            || (ended && !self.gripper_ref_holding && lead > GRIPPER_END_LEAD_RAD)
+            || (grip_active && !self.safety.state().is_operational()))
+            && (!self.e_stop_latched.load(Ordering::SeqCst) || feedback_fresh)
         {
             self.hold_gripper_at_measured();
         }
@@ -231,15 +208,11 @@ impl SupervisorInner {
             Some((action_id, Stepped::Action(out))) => {
                 reference_stepped = true;
                 self.servo_stream_active = false;
-                let non_grasp_done = matches!(&out.status, StepStatus::Done { holding, .. } if *holding != Some(true));
                 if let StepStatus::Done { holding, .. } = &out.status {
                     self.gripper_ref_done = true;
                     self.gripper_ref_holding = *holding == Some(true);
                 }
                 *deferred_done = self.apply_action_step(action_id, out);
-                if non_grasp_done {
-                    self.commit_macro_j7_handoff_hold(action_id);
-                }
             }
             Some((action_id, Stepped::Arm(mut out))) => {
                 reference_stepped = true;

@@ -5,74 +5,7 @@ use super::super::*;
 #[allow(unused_imports)]
 use crate::macro_action::{ChildTicket, ContactGuard, ContactWatch};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::supervisor) enum J7HandoffHold {
-    None,
-    Active,
-    Released,
-}
-
-impl J7HandoffHold {
-    pub(in crate::supervisor) fn is_active(self) -> bool {
-        matches!(self, Self::Active)
-    }
-
-    pub(in crate::supervisor) fn was_released(self) -> bool {
-        matches!(self, Self::Released)
-    }
-}
-
 impl SupervisorInner {
-    /// Commits the published terminal J7 command of a non-grasp gripper child as the running
-    /// macro's handoff hold until the next child is admitted, the macro ends, or a fault /
-    /// E-stop / lease change occurs.
-    pub(in crate::supervisor) fn commit_macro_j7_handoff_hold(&mut self, action_id: Option<u64>) {
-        let Some(id) = action_id else { return; };
-        if !self.safety.state().is_operational()
-            || self.e_stop_latched.load(Ordering::SeqCst)
-            || self.active_lease.as_ref().map(|l| l.generation) != self.action_lease_generation
-        {
-            return;
-        }
-        let Some(g) = self.config.gripper_index() else { return; };
-        let Some(&hold) = self.commanded_positions.get(g).filter(|q| q.is_finite()) else { return; };
-        if !self.macro_alive(id) { return; }
-        if let Some(m) = self.macro_run.as_mut().filter(|m| m.id == id) {
-            m.j7_handoff_hold = Some(hold);
-        }
-    }
-
-    /// Evaluates the committed J7 handoff hold on the running macro. Returns `Active` while
-    /// the macro stays alive, operational, not E-stopped, on the same lease, and idle between
-    /// children; otherwise releases any held value and returns `Released` (or `None` if unset).
-    pub(in crate::supervisor) fn check_macro_j7_handoff_hold(&mut self) -> J7HandoffHold {
-        let Some(id) = self.macro_run.as_ref().map(|m| m.id) else {
-            return J7HandoffHold::None;
-        };
-        let lease_ok = self.active_lease.as_ref().map(|l| l.generation) == self.action_lease_generation;
-        let env_ok = self.safety.state().is_operational()
-            && !self.e_stop_latched.load(Ordering::SeqCst)
-            && lease_ok
-            && self.active_trajectory.is_none()
-            && self.servo_target.is_none();
-        let alive = self.macro_alive(id);
-        let pending_sub = self.pending_deferred_done.as_ref().is_some_and(|d| {
-            matches!(d.target, DeferredCompletionTarget::MacroSub { action_id, .. } if action_id == id)
-        });
-        let Some(m) = self.macro_run.as_mut() else {
-            return J7HandoffHold::None;
-        };
-        let Some(hold) = m.j7_handoff_hold else {
-            return J7HandoffHold::None;
-        };
-        let sub_ok = matches!(m.sub, SubState::Done(_)) || (m.sub == SubState::Running && pending_sub);
-        if env_ok && alive && sub_ok && hold.is_finite() {
-            J7HandoffHold::Active
-        } else {
-            m.j7_handoff_hold = None;
-            J7HandoffHold::Released
-        }
-    }
     /// Begin a macro action (`grasp`, `place`) after its first motion was planned from
     /// `input`. Its orchestrator drives it from now on. Returns its id.
     pub fn begin_macro(admitted: Admitted<'_>, kind: &str, input: &PlanInput, tag: Option<String>) -> Result<u64, ArmError> {
@@ -455,7 +388,6 @@ impl SupervisorInner {
             )
         });
         m.child.deadline = None;
-        m.j7_handoff_hold = None;
         m.sub = SubState::Failed { code, message };
         true
     }
@@ -1130,7 +1062,6 @@ impl SupervisorInner {
         if state == "done" { self.set_action_phase(id, "done", 1.0, None, None); }
         let rt_owned = self.rt_executor_owned;
         if let Some(m) = self.macro_run.as_mut().filter(|m| m.id == id) {
-            m.j7_handoff_hold = None;
             if let (Some(prev_phase), Some(phase_start)) = (m.phase.take(), m.phase_start.take()) {
                 if !rt_owned {
                     let ms = Instant::now().duration_since(phase_start).as_millis() as u32;
@@ -1181,7 +1112,6 @@ impl SupervisorInner {
             self.is_rt_owner() && self.driver.is_some() && (quiesced_any || prev_hold_pending);
         if let Some(m) = self.macro_run.as_mut().filter(|m| m.id == id) {
             m.finishing = true;
-            m.j7_handoff_hold = None;
             if needs_bus_accept {
                 m.hold_pending_bus_accept = true;
             }
