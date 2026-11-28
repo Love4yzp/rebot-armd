@@ -1658,7 +1658,16 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
         };
         cfg.camera_mount.offset_m = Some([0.0, -0.05, 0.02]);
         cfg.camera_mount.tilt_deg = 0.0;
+        // Start from a clean look-down pose directly above a reachable table point [0.30, 0.0].
+        let inspect6 = [0.0_f64, -1.167, -1.565, 1.435, 0.0, 0.0];
+        let r0 = grasp::look_down(&cfg.arm_model.fk(&inspect6).r);
+        let start_pose = kinematics::Pose::new(r0, [0.30, 0.0, 0.25]);
+        // Calibrate grip_pixel_norm to the object top point directly under the TCP at approach
+        // height (matches tests/test_grasp.rs `calibrate_grip` and DualGraspSim's table z=0,
+        // object_h=0.05; default [0.5, 0.5] + 50 mm lateral lens offset places the box off-TCP).
         if let Some(ref mut g) = cfg.grasp {
+            g.table_z_m = 0.0;
+            g.approach_height_m = 0.20;
             g.approach_speed_mps = 0.14;
             g.descend_speed_mps = 0.12;
             g.settle_delay_s = 0.01;
@@ -1669,6 +1678,12 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
             g.height_sources = vec![grasp::HeightSource::Depth];
             g.width_sources = vec![grasp::WidthSource::Mask];
             g.yaw_sources = vec![grasp::YawSource::Mask, grasp::YawSource::Box];
+            let tmp_cam = CamModel::assumed(&cfg.arm_model, g, &cfg.camera_mount);
+            let app_pose = kinematics::Pose::new(r0, [0.30, 0.0, g.table_z_m + g.approach_height_m]);
+            let grip_px = tmp_cam
+                .project(&app_pose, &[0.30, 0.0, 0.05])
+                .expect("object top under TCP visible at approach height");
+            g.grip_pixel_norm = tmp_cam.to_norm(grip_px);
         }
         // Mock gripper close detects holding cleanly when closing against a virtual object.
         if let Some(ref mut pol) = cfg.gripper_policy {
@@ -1681,11 +1696,6 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
         }
         let setup = cfg.grasp.clone().unwrap();
         let cam = CamModel::assumed(&cfg.arm_model, &setup, &cfg.camera_mount);
-
-        // Start from a clean look-down pose directly above a reachable table point [0.30, 0.0].
-        let inspect6 = [0.0_f64, -1.167, -1.565, 1.435, 0.0, 0.0];
-        let r0 = grasp::look_down(&cfg.arm_model.fk(&inspect6).r);
-        let start_pose = kinematics::Pose::new(r0, [0.30, 0.0, 0.25]);
         let lo = [-3.1, -2.05, -2.6, -3.1, -2.05, -6.2];
         let hi = [3.1, 2.05, 2.6, 3.1, 2.05, 6.2];
         let mut start_q6 = inspect6;
@@ -1715,7 +1725,7 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
             inner.measured_positions = start_q.to_vec();
             inner.target_positions = start_q.to_vec();
             let pose0 = inner.config.arm_model.fk_f32(&start_q).unwrap();
-            let pt = cam.plane_point(&pose0, cam.to_px(setup.grip_pixel_norm), 0.0).unwrap();
+            let pt = cam.plane_point(&pose0, [cam.cx, cam.cy], 0.0).unwrap();
             [pt[0], pt[1]]
         };
         let sim = Arc::new(DualGraspSim {

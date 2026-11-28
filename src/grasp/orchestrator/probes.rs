@@ -45,7 +45,17 @@ impl Orchestrator {
     /// `report`: publish `iteration` / `error_px` in the action status.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn centre(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
-                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, Stop> {
+                    since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, Stop> {
+        self.centre_counted(phase, progress, tracker, aim_px, aim_name, plane, since, after, max_iter, report)
+            .await
+            .map_err(|(stop, _)| stop)
+    }
+
+    /// [`Self::centre`] returning the exact count of executed horizontal correction moves on error
+    /// (never incrementing on early projection failure or rejected `move_arm`).
+    #[allow(clippy::too_many_arguments)]
+    async fn centre_counted(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
+                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, (Stop, u32)> {
         let s = &self.setup;
         let mut iteration = 0u32;
         let mut last_focus_box = tracker.predicted;
@@ -56,7 +66,10 @@ impl Orchestrator {
             let mut frames = Vec::new();
             let mut consecutive = 0u32;
             let decision = loop {
-                let d = self.fresh_match(tracker, since, after).await?;
+                let d = match self.fresh_match(tracker, since, after).await {
+                    Ok(d) => d,
+                    Err(e) => return Err((e, iteration)),
+                };
                 tracker.gate_px = s.match_dist_px;
                 tracker.predicted = d.box_norm;
                 if self.triggered {
@@ -97,11 +110,10 @@ impl Orchestrator {
             };
             if iteration >= max_iter {
                 let err = (med[0] - aim_px[0]).hypot(med[1] - aim_px[1]);
-                return Err(fail("CENTRING_FAILED", format!("Target still {err:.0} px from {aim_name} after {iteration} corrections")));
+                return Err((fail("CENTRING_FAILED", format!("Target still {err:.0} px from {aim_name} after {iteration} corrections")), iteration));
             }
-            iteration += 1;
             let (Some(pt), Some(pg)) = (self.cam.plane_point(&pose, med, plane), self.cam.plane_point(&pose, aim_px, plane)) else {
-                return Err(fail("CENTRING_FAILED", "Pixel error cannot be mapped onto the table plane"));
+                return Err((fail("CENTRING_FAILED", "Pixel error cannot be mapped onto the table plane"), iteration));
             };
             let mut step = [(pt[0] - pg[0]) * s.servo_gain, (pt[1] - pg[1]) * s.servo_gain, 0.0];
             let len = step[0].hypot(step[1]);
@@ -109,7 +121,11 @@ impl Orchestrator {
             // predict where the target lands after the step (same rough model)
             let moved = Pose::new(pose.r, kinematics::add(&pose.p, &step));
             if let Some(p) = self.cam.project(&moved, &pt) { tracker.predict_at(self.cam.to_norm(p)); }
-            let done = self.move_arm(phase, GoalSpec::Relative { frame: RelFrame::Base, d: step, dyaw: 0.0, dpitch: 0.0, droll: 0.0, level: false, auto_yaw: None }, s.approach_speed_mps).await?;
+            let done = match self.move_arm(phase, GoalSpec::Relative { frame: RelFrame::Base, d: step, dyaw: 0.0, dpitch: 0.0, droll: 0.0, level: false, auto_yaw: None }, s.approach_speed_mps).await {
+                Ok(d) => d,
+                Err(e) => return Err((e, iteration)),
+            };
+            iteration += 1;
             since = done.at;
         }
     }
@@ -157,12 +173,14 @@ impl Orchestrator {
     }
 
     /// Overhead depth trigger at the centred pose: its frame becomes `after`, and its matched
-    /// detection `c.last` (appended to `c.frames`). Returns the overhead measurement, else the
-    /// start-frame one, else why there is none (the last failed attempt).
-    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<DepthMeasurement, &'static str> {
+    /// detection `c.last` (appended to `c.frames`). Returns `(measurement, from_start_cache)`
+    /// where `from_start_cache` is true when no fresh overhead depth succeeded and the start-frame
+    /// measurement was reused (never allowed to decide width or gate).
+    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, bool), &'static str> {
         let s = &self.setup;
         let DepthCache { prior: cached_prior, meas: mut cached_meas, det0: cached_det0, why: cached_why } = cache;
         let mut depth_meas: Option<DepthMeasurement> = None;
+        let mut from_start_cache = false;
         let mut why = cached_why.unwrap_or("no_depth_frame");
         let focus = MaskFocus {
             label: Some(label.to_string()),
@@ -192,7 +210,10 @@ impl Orchestrator {
                     Err(w) => why = w,
                 }
                 if depth_meas.is_none() {
-                    depth_meas = cached_meas.clone();
+                    if let Some(cm) = cached_meas.clone() {
+                        depth_meas = Some(cm);
+                        from_start_cache = true;
+                    }
                 }
                 if depth_meas.is_none() {
                     match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
@@ -225,7 +246,13 @@ impl Orchestrator {
                 why = "target_lost";
             }
         }
-        depth_meas.or(cached_meas).ok_or(why)
+        if depth_meas.is_none() {
+            if let Some(cm) = cached_meas {
+                depth_meas = Some(cm);
+                from_start_cache = true;
+            }
+        }
+        depth_meas.map(|m| (m, from_start_cache)).ok_or(why)
     }
 
     /// Height source `depth` (entry name `depth:<anchor>`); `ran`: the depth capture ran.
@@ -530,11 +557,12 @@ impl Orchestrator {
     /// Look-down mid-height re-centre: descend to `recentre_height_m`, then centre the target
     /// on the grip pixel for that height: the model's projection of the point under the TCP on
     /// the plane z = `plane`, plus the calibration offset (`grip_pixel_norm` minus the model's
-    /// projection of that point at the centring pose). Returns the `recentre` status and the
-    /// corrections; target lost, table clearance or an unusable aim skip it (the descent goes on).
-    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<(String, Option<u32>), Stop> {
+    /// projection of that point at the centring pose). Returns [`RecentreOutcome`]: zero
+    /// horizontal moves preserve the prior [`super::gate::JawGatePass`]; any executed horizontal
+    /// move invalidates it and requires either a converged view for re-gating or a hard stop.
+    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<RecentreOutcome, Stop> {
         let s = &self.setup;
-        let skip = |r: &str| Ok((format!("skipped:{r}"), None));
+        let skip = |r: &str| Ok(RecentreOutcome::Unmoved { status: format!("skipped:{r}"), iterations: None });
         if s.recentre_height_m <= 0.0 { return skip("disabled"); }
         if !self.lens_known { return skip("no_lens_centre"); }
         let pose = self.pose().await;
@@ -557,19 +585,33 @@ impl Orchestrator {
         self.phase("recentre", 0.7).await?;
         let mut tracker = Tracker { label: label.to_string(), predicted: c.last.box_norm, gate_px: s.acquire_dist_px };
         if let Some(p) = self.cam.project(&now, &t3) { tracker.predict_at(self.cam.to_norm(p)); }
-        match self.centre("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
-            Ok(r) => Ok(("done".into(), Some(r.iterations))),
-            Err(Stop::Fail(code, _)) if code == "TARGET_LOST" => skip("target_lost"),
-            Err(Stop::Fail(code, _)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
-            Err(Stop::Fail(code, _)) if code == "CENTRING_FAILED" => Ok(("unconverged".into(), Some(s.recentre_max_iterations))),
-            Err(e) => Err(e),
+        match self.centre_counted("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
+            Ok(r) if r.iterations == 0 => Ok(RecentreOutcome::Unmoved { status: "done".into(), iterations: Some(0) }),
+            Ok(r) => Ok(RecentreOutcome::MovedConverged { centred: r }),
+            Err((Stop::Fail(ref code, _), 0)) if code == "TARGET_LOST" => skip("target_lost"),
+            Err((Stop::Fail(ref code, _), 0)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
+            Err((Stop::Fail(ref code, _), 0)) if code == "CENTRING_FAILED" => {
+                Ok(RecentreOutcome::Unmoved { status: "unconverged".into(), iterations: Some(0) })
+            }
+            Err((stop @ Stop::Fail(_, _), moved)) if moved > 0 => {
+                let code = match &stop { Stop::Fail(c, _) => c.as_str(), Stop::Cancelled => "" };
+                let status = match code {
+                    "TARGET_LOST" => "failed:target_lost",
+                    "WORKSPACE_VIOLATION" => "failed:table_clearance",
+                    "CENTRING_FAILED" => "unconverged",
+                    _ => return Err(stop),
+                };
+                Ok(RecentreOutcome::MovedFailed { status: status.into(), iterations: Some(moved), stop })
+            }
+            Err((e, _)) => Err(e),
         }
     }
 
     /// Straight down to `close_h` above the table: the [`Insertion`] along -z that ends at the
-    /// close height, run by [`insert`](Self::insert). With the same-side approach
-    /// (`grasp_final`) it ends with the short segment, never rising towards the target from below.
-    pub(super) async fn descend(&self, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
+    /// close height, run by [`insert`](Self::insert). Requires a sealed [`super::gate::JawGatePass`]
+    /// minted by `gate.rs`. With the same-side approach (`grasp_final`) it ends with the short
+    /// segment, never rising towards the target from below.
+    pub(super) async fn descend(&self, _gate: &super::gate::JawGatePass, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
         let s = &self.setup;
         let p = self.tcp_pose().await.p;
         self.insert(Insertion { goal_tcp: [p[0], p[1], s.table_z_m + close_h], speed_mps: s.descend_speed_mps, approach }).await
@@ -977,10 +1019,16 @@ pub fn parallax_distance(u_neg: &[f64], u_pos: &[f64], fx: f64, baseline_m: f64)
     Ok(d)
 }
 
+/// Outcome of mid-height [`Orchestrator::recentre`].
+pub(super) enum RecentreOutcome {
+    Unmoved { status: String, iterations: Option<u32> },
+    MovedConverged { centred: Centred },
+    MovedFailed { status: String, iterations: Option<u32>, stop: Stop },
+}
+
 /// Extra geometric evidence retained from `probe_up` even when `scale_height` rejects a point
 /// height estimate due to frame-size noise or small scale change.
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // Wired into live gate in next commit.
 pub(super) struct ProbeEvidence {
     pub high_view: Option<super::gate::View>,
     /// Conservative `[h_min, h_max]` top-height bounds above `table_z_m` (m); `h_min` may be `-inf`.
