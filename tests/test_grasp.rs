@@ -2786,22 +2786,32 @@ async fn record_only_too_tall_prior_is_ignored() {
 }
 
 /// The depth_tall_object_fails_when_the_probe_cannot_measure scene with depth record-only: the
-/// too-tall depth height does not end the grasp; the probe cannot measure, the grasp goes on at
-/// grasp_height_m. The width check is the same as with depth deciding.
+/// too-tall depth height does not veto the grasp, vertical probe skips on `border`, and height
+/// falls back to `setup`; with known lens centre and only a border-clipped view, the live jaw gate
+/// refuses blind descent (`NO_WIDTH_EVIDENCE`).
 #[tokio::test]
 async fn record_only_too_tall_depth_falls_back_to_the_setup_height() {
-    // Non-clipped tilted view skips vertical probe (`camera_not_vertical`) while record-only depth sees OBJECT_TOO_TALL.
+    let setup = GraspSetup { camera_tilt_deg: 0.0, approach_height_m: 0.10, height_probe_m: 0.04, ..GraspSetup::default() };
+    let a = run_to_end(&depth_rig(setup, metric_depth(), None, Some(0.09)).await).await;
+    println!("record-only tall depth: {} {:?}, {:?} {:?}, estimates {:?}", a.state, a.code, a.height_source, a.height_reason, a.height_estimates);
+    assert_eq!(a.height_source.as_deref(), Some("setup"));
+    assert_eq!(a.height_reason.as_deref(), Some("border"), "{a:?}");
+    let e = estimates(&a);
+    assert_eq!((e.len(), e[0].0.as_str(), e[0].2, e[0].3, e[0].4.as_deref()), (2, "depth:metric_table", false, true, Some("OBJECT_TOO_TALL")), "{e:?}");
+    assert_eq!(e[1], ("probe".to_string(), None, false, false, Some("border".to_string())));
+    assert_eq!(a.depth_anchor.as_deref(), Some("metric_table"));
+    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")), "{a:?}");
+}
+
+#[tokio::test]
+async fn record_only_too_tall_depth_unclipped_completes_and_enforces_width() {
     let setup = GraspSetup { camera_tilt_deg: -15.0, image_size_px: [640.0, 480.0], acquire_camera_down: grasp::AcquireCameraDown::Off, approach_height_m: 0.10, grasp_height_m: 0.025, height_probe_m: 0.04, ..GraspSetup::default() };
     let a = run_to_end(&depth_rig(setup.clone(), metric_depth(), None, Some(0.082)).await).await;
-    println!("record-only tall depth: {} {:?}, {:?} {:?}, estimates {:?}", a.state, a.code, a.height_source, a.height_reason, a.height_estimates);
-    assert_eq!(a.state, "done", "{a:?}");
-    assert_eq!(a.height_source.as_deref(), Some("setup"));
-    assert_eq!(a.height_reason.as_deref(), Some("camera_not_vertical"), "{a:?}");
+    assert_eq!((a.state.as_str(), a.height_source.as_deref(), a.height_reason.as_deref()), ("done", Some("setup"), Some("camera_not_vertical")), "{a:?}");
     let e = estimates(&a);
     assert_eq!((e.len(), e[0].0.as_str(), e[0].2, e[0].3, e[0].4.as_deref()), (2, "depth:metric_table", false, true, Some("OBJECT_TOO_TALL")), "{e:?}");
     assert_eq!(e[1], ("probe".to_string(), None, false, false, Some("camera_not_vertical".to_string())));
     assert_eq!(a.depth_anchor.as_deref(), Some("metric_table"));
-
     let narrow = GraspSetup { max_grasp_width_m: 0.02, ..setup };
     let a = run_to_end(&depth_rig(narrow, metric_depth(), Some(250.0), Some(0.082)).await).await;
     assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("TOO_WIDE")), "{a:?}");
