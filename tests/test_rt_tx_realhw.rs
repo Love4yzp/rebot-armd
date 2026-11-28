@@ -1384,7 +1384,7 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     cfg.control_frequency_hz = 1000; // 1 ms period -> period/2 = 0 ms -> rejected
     cfg.tx_budget_ms = Some(1);
     assert!(cfg.validate().is_err(), "1000 Hz profile (period/2 < 1 ms) must be rejected");
-    cfg.control_frequency_hz = 10; // 100 ms period, period/2 = 50 ms, still capped by 45 ms frame max age
+    cfg.control_frequency_hz = 10; cfg.resting_pose = None; // 100 ms period, period/2 = 50 ms, still capped by 45 ms frame max age
     cfg.tx_budget_ms = Some(46);
     assert!(cfg.validate().is_err(), "tx_budget_ms > 45 ms must be rejected");
     cfg.tx_budget_ms = Some(45);
@@ -1428,7 +1428,7 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     assert!(cfg2.validate().is_ok());
 
     cfg2.tx_stall_ticks = None;
-    cfg2.control_frequency_hz = 10; // period 100 ms -> ceil(45/100) + 1 = 2
+    cfg2.control_frequency_hz = 10; cfg2.resting_pose = None; // period 100 ms -> ceil(45/100) + 1 = 2
     cfg2.tx_budget_ms = Some(10);
     assert_eq!(cfg2.min_tx_stall_ticks(), 2);
     assert_eq!(cfg2.resolved_tx_stall_ticks(), 2);
@@ -1806,7 +1806,7 @@ fn dual_owner_can_tx_stalled_clear_requires_tx_probe_and_post_probe_feedback() {
 #[test]
 fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
     let mut check_cfg = base_cfg();
-    check_cfg.control_frequency_hz = 10;
+    check_cfg.control_frequency_hz = 10; check_cfg.resting_pose = None;
     check_cfg.tx_stall_ticks = Some(1);
     assert!(
         check_cfg.validate().is_err(),
@@ -1822,7 +1822,7 @@ fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
         //     Tick 1 deferral (age 0 ms, streak 1 < 2) MUST NOT latch;
         //     Tick 2 sustained deferral MUST latch CAN_TX_STALLED.
         let mut cfg = base_cfg();
-        cfg.control_frequency_hz = 10;
+        cfg.control_frequency_hz = 10; cfg.resting_pose = None;
         cfg.tx_stall_ticks = None;
         let mut rig = DualRig::new(owner, cfg, None);
         rig.bus.with(|s| s.tx_enobufs = true);
@@ -1851,7 +1851,7 @@ fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
         //     period): single deferral recovers cleanly on next tick; two consecutive deferrals
         //     latch CAN_TX_STALLED on exact tick 2 ("2 consecutive ticks").
         let mut cfg_streak = base_cfg();
-        cfg_streak.control_frequency_hz = 10;
+        cfg_streak.control_frequency_hz = 10; cfg_streak.resting_pose = None;
         cfg_streak.tx_stall_ticks = None;
         let mut rig_s = DualRig::new(
             owner,

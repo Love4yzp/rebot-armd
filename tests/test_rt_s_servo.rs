@@ -190,7 +190,7 @@ async fn buffered_target_across_disconnect_and_preemption_then_replacement_owner
         // one-shot 60 ms release pause so ws3's `preempt_lease_ws` hits the fresh snapshot
         // immediately and queues `LeasePreempt` into the EXACT same paused release as ws2's
         // buffered servo frame.
-        control_frequency_hz: 20,
+        control_frequency_hz: 20, resting_pose: None,
         ..ArmConfig::rebot_dm()
     };
     let (sup, bus) = make_fakebus_supervisor(cfg, false);

@@ -4976,7 +4976,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             // 10 Hz -> 98ms release cap so a 50ms action deadline is strictly tighter than the
             // release cap (never colliding with line 4912's RX cap) while having 49ms margin
             // against CI CPU jitter before reaching the TX critical section.
-            control_frequency_hz: 10,
+            control_frequency_hz: 10, resting_pose: None,
             ..ArmConfig::rebot_dm()
         };
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(wrapped)));
