@@ -1881,3 +1881,197 @@ fn j3_park_brake_blocked_by_workspace_faults_161_even_when_stationary() {
     assert!(!inner.pending_normal_unload, "J3: unload must be cancelled");
 }
 
+/// J1: Linear hull `e_lin` counts both f32 roundings of `a + u*(b - a)` (subtraction `b - a` AND
+/// multiplication `u * (b - a)`), AND exercises the ACCEPTED monotone shortcut branches (Case 2
+/// boundary crossing, Case 3a withdrawal, Case 3b deepening within tol) near the `pad2` threshold.
+#[test]
+fn j1_linear_two_rounding_pad_and_accepted_monotone_shortcut_near_threshold() {
+    use armd::chain::{
+        ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, ReturnWitnessKind, RtCertBudget,
+        WorkspaceEvaluator, WorkspaceFailureKindRt,
+    };
+    use armd::model::{CameraMount, WorkspacePolicy};
+
+    // 1-DOF Z-axis revolute arm with tip at [1.0, 0.0, 0.0] (`end_reach[0] == 1.0`).
+    let urdf = r#"<robot name="j1_1dof">
+        <link name="base_link"/>
+        <link name="link_1"/>
+        <joint name="j1" type="revolute">
+            <parent link="base_link"/><child link="link_1"/>
+            <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 0 1"/>
+            <limit lower="-3.14" upper="3.14" effort="10" velocity="3"/>
+        </joint>
+    </robot>"#;
+    let spec = ChainSpec {
+        base_link: "base_link".into(),
+        tip_link: "link_1".into(),
+        tip_rpy_rad: [0.0; 3],
+        canonical_end_frame: false,
+        joints: vec![ChainJointSpec { urdf_joint: "j1".into(), sign: 1.0, offset_rad: 0.0 }],
+    };
+    let model = ArmModel::Chain(Arc::new(
+        KinematicChain::from_urdf_str(urdf, &spec).expect("valid 1-DOF URDF"),
+    ));
+    let tip_local = [1.0_f64, 0.0, 0.0];
+    let cam = CameraMount::default();
+
+    // (A) Regression for the missing second rounding of `b - a` in `e_lin`:
+    // q_a = -1.5, q_b = -0.5 -> dq = 1.0, |q_a| = 1.5 >= 1.0 on every subcell touching u = 0.
+    // half_ulp_f32(1.0) = half_ulp_f32(1.5) = 2^-24 ≈ 5.960464e-8.
+    // Old 1-rounding e_lin = 3 * 2^-24 -> pad2_old ≈ 3.576e-7.
+    // New 2-rounding e_lin = 4 * 2^-24 -> pad2_new ≈ 4.768e-7.
+    // Margin `allow_in - d_a = 4.1e-7` lies strictly between `pad2_old` and `pad2_new`:
+    // MUST be REFUSED after J1 (was falsely accepted in 1 cell on a26639e2)!
+    {
+        let q_a: [f32; 1] = [-1.5];
+        let q_b: [f32; 1] = [-0.5];
+        let y_a = model.fk_f32(&q_a).unwrap().transform_point(&tip_local)[1];
+        let y_b = model.fk_f32(&q_b).unwrap().transform_point(&tip_local)[1];
+        assert!(y_b > y_a + 0.4, "expected monotone +Y withdrawal: y_a={y_a} y_b={y_b}");
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_b + 0.05) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[1.0, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "j1_two_round").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        let tip_y_slot = eval.slots_per_geom + 2;
+        let d_a = (-c0.as_slice()[tip_y_slot]).max(0.0);
+        let tol = eval.slot_escape_tol(tip_y_slot);
+        md.as_mut_slice()[tip_y_slot] = d_a - tol + 4.1e-7;
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "j1_two_round", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(
+            matches!(
+                res,
+                Err(ref f) if matches!(
+                    f.kind,
+                    WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
+                        if witness.kind == ReturnWitnessKind::ReturnUnverified
+                )
+            ),
+            "J1: margin 4.1e-7 < 2-rounding pad2 (~4.77e-7) MUST NOT be accepted (cells_used={}): {res:?}",
+            bud.cells_used
+        );
+    }
+
+    // (B) Accepted monotone shortcut branches near the `pad2` threshold (single-cell proof):
+    // 1) Case 2 (boundary crossing): `dv.lo * du` just above `pad2_new`, crossing `d_a > eps > d_b`.
+    {
+        let q_a: [f32; 1] = [-1.5];
+        let q_b: [f32; 1] = [(-1.5_f64 + 3.0e-6) as f32];
+        let y_a = model.fk_f32(&q_a).unwrap().transform_point(&tip_local)[1];
+        let y_b = model.fk_f32(&q_b).unwrap().transform_point(&tip_local)[1];
+        let dy = y_b - y_a;
+        assert!(dy > 1.5e-7 && dy < 3.0e-7, "Case 2 near-threshold dy={dy:e}");
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_a + WORKSPACE_EPS + 0.5 * dy) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[1.0, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "j1_acc_case2").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "j1_acc_case2", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(res.is_ok(), "J1 Case 2 near-threshold monotone exit must accept: {res:?}");
+        assert_eq!(bud.cells_used, 1, "J1 Case 2 monotone shortcut must prove in 1 cell");
+    }
+
+    // 2) Case 3a (strictly intruding monotone withdrawal): margin `6.0e-7` just above `pad2_new ≈ 4.77e-7`.
+    {
+        let q_a: [f32; 1] = [-1.5];
+        let q_b: [f32; 1] = [-0.5];
+        let y_b = model.fk_f32(&q_b).unwrap().transform_point(&tip_local)[1];
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_b + 0.05) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[1.0, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "j1_acc_case3a").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        let tip_y_slot = eval.slots_per_geom + 2;
+        let d_a = (-c0.as_slice()[tip_y_slot]).max(0.0);
+        let tol = eval.slot_escape_tol(tip_y_slot);
+        md.as_mut_slice()[tip_y_slot] = d_a - tol + 6.0e-7;
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "j1_acc_case3a", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(res.is_ok(), "J1 Case 3a just above 2-rounding pad2 must accept: {res:?}");
+        assert_eq!(bud.cells_used, 1, "J1 Case 3a monotone shortcut must prove in 1 cell");
+    }
+
+    // 3) Case 3b (monotone deepening within tolerance): small deepening `(-dv.hi)*du > pad2_new`,
+    //    `d_b + pad2_new <= m_mono + tol`, proved in 1 cell.
+    {
+        let q_a: [f32; 1] = [-1.5];
+        let q_b: [f32; 1] = [(-1.5_f64 - 5.0e-6) as f32];
+        let y_a = model.fk_f32(&q_a).unwrap().transform_point(&tip_local)[1];
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_a + 0.05) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[1.0, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "j1_acc_case3b").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "j1_acc_case3b", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(res.is_ok(), "J1 Case 3b monotone deepening within tol must accept: {res:?}");
+        assert_eq!(bud.cells_used, 1, "J1 Case 3b monotone shortcut must prove in 1 cell");
+    }
+}
+

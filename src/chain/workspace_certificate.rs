@@ -252,6 +252,21 @@ fn half_ulp_f32(abs_q: f64) -> f64 {
     (0.5 * ulp).next_up()
 }
 
+/// Outward-rounded upper bound on the `f32` linear-interpolation rounding error
+/// `|fl_f32(a + fl_f32(u) * fl_f32(b - a)) - (a + u * (b - a))|` for `u in [0, 1]` (J1):
+/// counts BOTH the `f32` subtraction rounding `e_sub = 0.5*ulp_f32(|b - a|)` AND the
+/// subsequent `f32` multiplication rounding `e_mul = 0.5*ulp_f32(|b - a| + e_sub)`, plus
+/// the `u` cast (`0.5*ulp_f32(1) * (|b - a| + e_sub)`) and final addition (`0.5*ulp_f32(qmax)`).
+#[inline]
+fn linear_exec_err_f32(dq_abs: f64, qmax: f64) -> f64 {
+    let e_sub = half_ulp_f32(dq_abs);
+    let dq_hi = (dq_abs + e_sub).next_up();
+    let e_u = (half_ulp_f32(1.0) * dq_hi).next_up();
+    let e_mul = half_ulp_f32(dq_hi);
+    let e_add = half_ulp_f32(qmax);
+    (((e_sub + e_u).next_up() + e_mul).next_up() + e_add).next_up()
+}
+
 /// Outcome of install-time live-bridge verification against a [`ReturnCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BridgeVerifyErr {
@@ -560,9 +575,7 @@ impl<'a> CurveRef<'a> {
                     let p1_f32 = f64::from(a[j] + (u_b as f32) * (b[j] - a[j]));
                     let qmax = p0.abs().max(p1.abs()).max(p0_f32.abs()).max(p1_f32.abs());
                     let dq_abs = dq.abs();
-                    let e_lin = (((half_ulp_f32(1.0) * dq_abs).next_up() + half_ulp_f32(dq_abs)).next_up()
-                        + half_ulp_f32(qmax))
-                        .next_up();
+                    let e_lin = linear_exec_err_f32(dq_abs, qmax);
                     let lo = (p0.min(p1).min(p0_f32.min(p1_f32)) - e_lin).next_down();
                     let hi = (p0.max(p1).max(p0_f32.max(p1_f32)) + e_lin).next_up();
                     q_iv[j] = Iv::new(lo, hi);
@@ -1085,6 +1098,10 @@ fn check_slot_on_cell(
     let d_a = (-c_a).max(0.0);
     let d_b = (-c_b).max(0.0);
     let allow_in = if m_in <= eps { eps } else { m_in + slot_tol };
+    // J2: `Violated` verdicts below (and in Case 3b) are intentionally checked unpadded against
+    // the exact `f32` commanded endpoint `c_b`: since J3 removed the non-latching Park workspace
+    // hold, `Violated` and `ReturnUnverified` both take the same conservative refusal / fault path
+    // and never relax safety into a hold.
     if d_b > allow_in {
         return CellSlotVerdict::Violated { clr: c_b, depth: d_b, allow: allow_in };
     }
@@ -1228,9 +1245,7 @@ impl WorkspaceEvaluator<'_> {
                 CurveRef::Quintic { .. } => half_ulp_f32(qmax_j),
                 CurveRef::Linear { a, b, .. } => {
                     let dq_abs = (f64::from(b[j]) - f64::from(a[j])).abs();
-                    (((half_ulp_f32(1.0) * dq_abs).next_up() + half_ulp_f32(dq_abs)).next_up()
-                        + half_ulp_f32(qmax_j))
-                        .next_up()
+                    linear_exec_err_f32(dq_abs, qmax_j)
                 }
             };
         }
