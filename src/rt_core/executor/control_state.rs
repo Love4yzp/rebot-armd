@@ -186,4 +186,626 @@ impl Drop for WholeReleaseAllocGuard<'_> {
 }
 
 impl ControlState {
+
+    pub(super) fn emit_estop_ack_if_advanced(&mut self, core: &mut SupervisorInner) {
+        let mut woke = false;
+        while let Some(front) = core.pending_estop_acks.front() {
+            if !self.estop_ack_tx.is_full() {
+                let ack = core.pending_estop_acks.pop_front().expect("checked front");
+                let _ = self.estop_ack_tx.push(ack);
+                woke = true;
+            } else if is_owner_retained_state(front, core) {
+                let ack = core.pending_estop_acks.pop_front().expect("checked front");
+                self.estop_overflow_gen.fetch_max(ack.last_gen, Ordering::Release);
+                // Safe: `core.safety` retains a live strong ref on this thread (`is_owner_retained_state`).
+                drop(ack);
+                woke = true;
+            } else if !self.reclaim_state_tx.is_full() {
+                let ack = core.pending_estop_acks.pop_front().expect("checked front");
+                self.estop_overflow_gen.fetch_max(ack.last_gen, Ordering::Release);
+                let _ = self.reclaim_state_tx.push(ack.state);
+                woke = true;
+            } else {
+                // Both `estop_ack_tx` and `reclaim_state_tx` are full and `front.state` is a
+                // retired Fault that may own the final strong reference: record the overflow
+                // watermark and leave it in bounded `core.pending_estop_acks` until a ring drains.
+                self.estop_overflow_gen.fetch_max(front.last_gen, Ordering::Release);
+                woke = true;
+                break;
+            }
+        }
+        if core.estop_ack_overflow_gen > 0 {
+            let ov = std::mem::replace(&mut core.estop_ack_overflow_gen, 0);
+            self.estop_overflow_gen.fetch_max(ov, Ordering::Release);
+            woke = true;
+        }
+        if woke {
+            core.core.hub().wake();
+        }
+    }
+
+    /// Clean-exit E-stop drain: moves any remaining pending E-stop acks / retired fault arcs /
+    /// retired stop payloads / retired trajectories / retired macro runs into their reclaim rings
+    /// or lock-free `offload_reclaim_tx` so nothing drops on RT.
+    pub(super) fn drain_estop_and_retired_stopped(&mut self, core: &mut SupervisorInner, now: Instant) {
+        self.emit_estop_ack_if_advanced(core);
+        while let Some(ack) = core.pending_estop_acks.pop_front() {
+            self.estop_overflow_gen.fetch_max(ack.last_gen, Ordering::Release);
+            if let Err(rtrb::PushError::Full(state)) = self.reclaim_state_tx.push(ack.state) {
+                push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::SafetyState(state));
+            }
+        }
+        self.drain_retired_states(core, now);
+        while let Some(arc) = core.safety.pop_retired_state_arc() {
+            if let Err(rtrb::PushError::Full(state)) = self.reclaim_state_tx.push(arc) {
+                push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::SafetyState(state));
+            }
+        }
+        while let Some(retired) = core.pending_retired_stops.pop_front() {
+            if let Err(rtrb::PushError::Full(retired)) = self.reclaim_stop_tx.push(retired) {
+                push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::RetiredStop(retired));
+            }
+        }
+        while let Some(traj) = core.pop_retired_trajectory() {
+            if let Err(rtrb::PushError::Full(traj)) = self.reclaim_traj_tx.push(traj) {
+                push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::ActiveTrajectory(traj));
+            }
+        }
+        while let Some(run) = core.pop_retired_macro_run() {
+            if let Err(rtrb::PushError::Full(run)) = self.reclaim_macro_tx.push(run) {
+                push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::MacroRun(run));
+            }
+        }
+        #[cfg(feature = "policy-runtime")]
+        while let Some(run) = core.pop_retired_policy_run() {
+            if let Err(rtrb::PushError::Full(run)) = self.reclaim_policy_tx.push(run) {
+                let _ = self.offload_reclaim_tx.push(OffloadReclaim::PolicyRun(run));
+            }
+        }
+        while let Some(ctx) = core.pop_retired_zero_check_ctx() {
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::ZeroCheckCtx(ctx));
+        }
+        while let Some(ctx_id) = core.pop_retired_zero_check_ctx_id() {
+            let _ = self
+                .offload_reclaim_tx
+                .push(OffloadReclaim::DiscardZeroCheckCtx(ctx_id));
+        }
+        if std::mem::replace(&mut core.zero_check_stream_pushed, false) {
+            self.persist_wake.unpark();
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(run) = core.pop_retired_gravity_comp() else {
+                break;
+            };
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::GravityCompRun(run));
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(pol) = core.pop_retired_gravity_comp_policy() else {
+                break;
+            };
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::GravityCompPolicy(pol));
+        }
+    }
+
+    /// Moves retired fault `Arc<SafetyState>` snapshots, retired heap motion payloads, retired
+    /// `ActiveTrajectory` / `MacroRun` instances, and deferred [`SafetyLogEvent`]s off
+    /// `armd-control` into bounded SPSC rings, and replenishes clean recycled fault slots without
+    /// allocating or dropping on `armd-control`.
+    pub(super) fn drain_retired_states(&mut self, core: &mut SupervisorInner, now: Instant) {
+        let mut drained = false;
+        while !self.reclaim_state_tx.is_full()
+            && (core.safety.fault_arc_pool_len() < FAULT_ARC_POOL_CAPACITY
+                || core.safety.formatted_fault_arc_pool_len() < FORMATTED_FAULT_ARC_POOL_CAPACITY
+                || core.safety.joint_limit_arc_pool_len() < JOINT_LIMIT_ARC_POOL_CAPACITY)
+        {
+            let Ok(arc) = self.reclaim_return_rx.pop() else {
+                break;
+            };
+            if let Err(unusable) = core.safety.return_fault_arc(arc) {
+                let _ = self.reclaim_state_tx.push(unusable);
+                drained = true;
+            }
+        }
+        while !self.reclaim_state_tx.is_full() {
+            let Some(arc) = core.safety.pop_retired_state_arc() else {
+                break;
+            };
+            let _ = self.reclaim_state_tx.push(arc);
+            drained = true;
+        }
+        while !self.reclaim_stop_tx.is_full() {
+            let Some(retired) = core.pending_retired_stops.pop_front() else {
+                break;
+            };
+            let _ = self.reclaim_stop_tx.push(retired);
+            drained = true;
+        }
+        while !self.reclaim_traj_tx.is_full() {
+            let Some(traj) = core.pop_retired_trajectory() else {
+                break;
+            };
+            let _ = self.reclaim_traj_tx.push(traj);
+            drained = true;
+        }
+        while !self.reclaim_macro_tx.is_full() {
+            let Some(run) = core.pop_retired_macro_run() else {
+                break;
+            };
+            let _ = self.reclaim_macro_tx.push(run);
+            drained = true;
+        }
+        #[cfg(feature = "policy-runtime")]
+        while !self.reclaim_policy_tx.is_full() {
+            let Some(run) = core.pop_retired_policy_run() else {
+                break;
+            };
+            let _ = self.reclaim_policy_tx.push(run);
+            drained = true;
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(ctx) = core.pop_retired_zero_check_ctx() else {
+                break;
+            };
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::ZeroCheckCtx(ctx));
+            drained = true;
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(ctx_id) = core.pop_retired_zero_check_ctx_id() else {
+                break;
+            };
+            let _ = self
+                .offload_reclaim_tx
+                .push(OffloadReclaim::DiscardZeroCheckCtx(ctx_id));
+            drained = true;
+        }
+        if std::mem::replace(&mut core.zero_check_stream_pushed, false) {
+            self.persist_wake.unpark();
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(run) = core.pop_retired_gravity_comp() else {
+                break;
+            };
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::GravityCompRun(run));
+            drained = true;
+        }
+        while !self.offload_reclaim_tx.is_full() {
+            let Some(pol) = core.pop_retired_gravity_comp_policy() else {
+                break;
+            };
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::GravityCompPolicy(pol));
+            drained = true;
+        }
+        let lost_inline = core.safety.advance_log_dropped_forwarded();
+        if lost_inline > 0 {
+            self.stats.safety_log_dropped.fetch_add(lost_inline, Ordering::Relaxed);
+            drained = true;
+        }
+        if forward_deferred_safety_logs(core, &mut self.safety_log_tx, &self.stats, now) {
+            drained = true;
+        }
+        if drained {
+            core.core.hub().wake();
+        }
+    }
+
+    /// Teardown-only handoff (never called on RT ticks): transfers any retained `"Stopped hold
+    /// output failed"` aggregate that could not fit into a full `safety_log_tx` ring to
+    /// `OffThreadSinks` without ever blocking `armd-control` on a mutex (`try_lock` with a
+    /// counted drop on contention).
+    pub(super) fn flush_pending_hold_error_for_shutdown(&mut self, core: &mut SupervisorInner) {
+        if let Some(ev) = core.take_pending_hold_tx_error_for_shutdown() {
+            let mut slot = match self.shutdown_hold_error.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    core.safety_log_ring_dropped = core.safety_log_ring_dropped.saturating_add(1);
+                    self.stats.safety_log_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            };
+            *slot = Some(match slot.take() {
+                None => ev,
+                Some(SafetyLogEvent::StoppedHoldOutputFailed { suppressed: prev_sup, .. }) => {
+                    match ev {
+                        SafetyLogEvent::StoppedHoldOutputFailed {
+                            partial,
+                            suppressed,
+                            message,
+                            logged_at,
+                        } => SafetyLogEvent::StoppedHoldOutputFailed {
+                            partial,
+                            suppressed: suppressed.saturating_add(1).saturating_add(prev_sup),
+                            message,
+                            logged_at,
+                        },
+                        other => other,
+                    }
+                }
+                Some(_) => ev,
+            });
+            core.core.hub().wake();
+        }
+    }
+
+    /// On panic before publication: retire unpublished `pending_estop_acks` state `Arc`s
+    /// off-thread WITHOUT emitting `EstopAck` (waiters receive `503 EXECUTOR_STOPPED` while
+    /// `e_stop_latched` remains true).
+    pub(super) fn retire_unpublished_estop_acks(&mut self, core: &mut SupervisorInner) {
+        let mut drained = false;
+        while let Some(ack) = core.pending_estop_acks.pop_front() {
+            if let Err(rtrb::PushError::Full(state)) = self.reclaim_state_tx.push(ack.state) {
+                let _ = self.offload_reclaim_tx.push(OffloadReclaim::SafetyState(state));
+            }
+            drained = true;
+        }
+        core.estop_ack_overflow_gen = 0;
+        if drained {
+            core.core.hub().wake();
+        }
+    }
+
+    pub(super) fn service_watchdog_park_plan(&mut self, core: &mut SupervisorInner) {
+        use super::requests::motion as req;
+        const MAX_DRIFT_RETRIES: u8 = 5;
+        let Ok(wp) = self.watchdog_plan_rx.pop() else { return; };
+        if !core.watchdog_park_pending.is_some_and(|p| p.generation == wp.generation && p.attempt == wp.attempt) {
+            return;
+        }
+        match wp.plan {
+            Ok(slot) => match req::install_watchdog_park(core, wp.generation, &slot, None) {
+                Ok(_) | Err(req::MotionInstallError::ContinuationMismatch) => {}
+                Err(req::MotionInstallError::StartDrifted) => {
+                    if let Some(p) = core.watchdog_park_pending.as_mut().filter(|p| p.generation == wp.generation) {
+                        if p.attempt.saturating_add(1) < MAX_DRIFT_RETRIES {
+                            p.attempt = p.attempt.saturating_add(1);
+                            return;
+                        }
+                    }
+                    req::fail_watchdog_park_plan(
+                        core,
+                        wp.generation,
+                        crate::safety::BoundedText::new("watchdog park drifted repeatedly"),
+                    );
+                }
+                Err(e) => {
+                    req::fail_watchdog_park_plan(core, wp.generation, crate::safety::BoundedText::new(e.code()));
+                }
+            },
+            Err(reason) => req::fail_watchdog_park_plan(core, wp.generation, reason),
+        }
+    }
+
+    pub(super) fn service_one_maintenance(
+        &mut self,
+        core: &mut SupervisorInner,
+        ctx: &super::ops::CommitCtx,
+        release_budget: &mut super::budget::ReleaseBudget,
+        step_num: u64,
+        release_flags: &mut u32,
+        maint_req_id: &mut u64,
+    ) {
+        if self.pending_maint_reply.is_some() || self.maint_rep_tx.is_full() {
+            return;
+        }
+        let Ok(req) = self.maint_req_rx.pop() else { return; };
+        *maint_req_id = req.id;
+        let mut returned_offsets = None;
+        let mut returned_probe = None;
+        let mut returned_pending = None;
+        let mut returned_samples = None;
+        let mut returned_baseline = None;
+        let result = match req.op {
+            MaintenanceOp::RequestShutdown { deadline } => {
+                // Reserve a small reply margin so a silent-axis probe returns `false` cleanly
+                // before `call_async_until` times out on `deadline`.
+                let now = Instant::now();
+                let rem = deadline.saturating_duration_since(now);
+                let probe_deadline = if rem > Duration::from_millis(20) {
+                    deadline - Duration::from_millis(10)
+                } else {
+                    deadline
+                };
+                let confirmed = core.request_shutdown_until(probe_deadline);
+                self.shutdown_committed = confirmed;
+                MaintenanceResult::ShutdownRequested(confirmed)
+            }
+            MaintenanceOp::CommitShutdown { token } => {
+                if let Some(hook) = self.hooks.on_commit_shutdown.as_ref() {
+                    hook();
+                }
+                let commit_dl = self.lifecycle.commit_deadline().unwrap_or_else(|| {
+                    Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW
+                });
+                let now = Instant::now();
+                let rem = commit_dl.saturating_duration_since(now);
+                let probe_deadline = if rem > Duration::from_millis(20) {
+                    commit_dl - Duration::from_millis(10)
+                } else {
+                    commit_dl
+                };
+                let valid = self.lifecycle.arbitrate_commit_shutdown(token, || {
+                    self.shutdown_committed && core.commit_shutdown_until(probe_deadline)
+                });
+                if valid {
+                    core.revoke_sessions_on_stop("shutdown");
+                    self.control_stop.store(true, Ordering::Release);
+                } else if !self.lifecycle.commit_accepted() {
+                    self.shutdown_committed = false;
+                }
+                MaintenanceResult::ShutdownCommitted(valid)
+            }
+            MaintenanceOp::ShutdownReady => MaintenanceResult::ShutdownReady(core.shutdown_ready()),
+            MaintenanceOp::PlanningSnapshot => {
+                MaintenanceResult::PlanningSnapshot(core.planning_snapshot(ctx))
+            }
+            MaintenanceOp::Observation => MaintenanceResult::Observation(Box::new(core.current_observation())),
+            MaintenanceOp::ClearFault { expected_epoch } => {
+                self.shutdown_committed = false;
+                let clock_hook = self.hooks.clock.clone();
+                let mut live_now = || clock_hook.as_ref().map_or_else(Instant::now, |c| c.now());
+                let res = core.clear_fault_executor_bounded_for_release_with_budget(
+                    ctx.now,
+                    release_budget,
+                    expected_epoch,
+                    &mut live_now,
+                );
+                if res.is_ok() {
+                    *release_flags |= RELEASE_FLAG_CLEAR_OK;
+                } else {
+                    *release_flags |= RELEASE_FLAG_CLEAR_REFUSED;
+                }
+                self.stats.last_clear_release_seq.store(step_num, Ordering::Release);
+                MaintenanceResult::FaultCleared(res)
+            }
+            MaintenanceOp::LeaseClearFault {
+                connection,
+                lease_generation,
+                supplied_epoch,
+                request_id_valid,
+                body_error,
+                mit_recovery,
+                mit_recovery_started_at,
+                auth_policy,
+                operator,
+            } => {
+                let clock_hook = self.hooks.clock.clone();
+                let mut live_now = || clock_hook.as_ref().map_or_else(Instant::now, |c| c.now());
+                let out = super::requests::lease::install_lease_clear_fault_rt_with_budget(
+                    core,
+                    connection,
+                    lease_generation,
+                    supplied_epoch,
+                    request_id_valid,
+                    body_error,
+                    mit_recovery,
+                    mit_recovery_started_at,
+                    auth_policy,
+                    operator,
+                    ctx.now,
+                    release_budget,
+                    &mut live_now,
+                );
+                if matches!(out, super::requests::lease::LeaseClearFaultOutcome::Cleared { .. }) {
+                    self.shutdown_committed = false;
+                    *release_flags |= RELEASE_FLAG_CLEAR_OK;
+                } else {
+                    *release_flags |= RELEASE_FLAG_CLEAR_REFUSED;
+                }
+                self.stats.last_clear_release_seq.store(step_num, Ordering::Release);
+                MaintenanceResult::LeaseFaultCleared(out)
+            }
+            MaintenanceOp::LeaseTorquePreflight {
+                connection,
+                lease_generation,
+                supplied_epoch,
+                request_id_valid,
+                body_error,
+                auth_policy,
+                operator,
+            } => {
+                let res = super::requests::lease::check_torque_owner_preflight(
+                    core,
+                    connection,
+                    lease_generation,
+                    supplied_epoch,
+                    request_id_valid,
+                    body_error,
+                    auth_policy,
+                    operator,
+                    ctx.now,
+                );
+                MaintenanceResult::LeaseTorquePreflight(res)
+            }
+            MaintenanceOp::SetJointZeroOffsets { offsets } => {
+                returned_offsets = Some(offsets);
+                MaintenanceResult::JointZeroOffsetsSet(Err(
+                    "EXECUTOR_UNSUPPORTED: set_joint_zero_offsets is not available while the RT executor owns the arm; use the legacy owner",
+                ))
+            }
+            MaintenanceOp::SetMotorZero { .. } => MaintenanceResult::MotorZeroSet(Err(
+                "EXECUTOR_UNSUPPORTED: set_motor_zero is not available while the RT executor owns the arm; use the legacy owner",
+            )),
+            MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples, clear_dirty } => {
+                let moves = if core.gripper_baseline_pending.is_empty() {
+                    returned_pending = Some(fresh_pending);
+                    Vec::new()
+                } else {
+                    std::mem::replace(&mut core.gripper_baseline_pending, fresh_pending)
+                };
+                // Replenish preallocated `MoveSamples` spares without RT allocation or deallocation.
+                while core.move_samples_spares.len() < core.move_samples_spares.capacity() {
+                    let Some(s) = fresh_samples.pop() else { break; };
+                    core.move_samples_spares.push(s);
+                }
+                returned_samples = Some(fresh_samples);
+                let tool = &core.config.active_tool;
+                let stroke = core
+                    .config
+                    .gripper_policy
+                    .as_ref()
+                    .map(|p| (p.closed_rad.min(p.open_rad), p.closed_rad.max(p.open_rad)));
+                let current = core
+                    .gripper_baseline
+                    .as_ref()
+                    .filter(|b| {
+                        b.belongs_to(&tool.id, &tool.config_digest, core.follower.as_deref())
+                            && stroke.is_some_and(|(lo, hi)| {
+                                (b.lo_rad - lo).abs() < 1e-3 && (b.hi_rad - hi).abs() < 1e-3
+                            })
+                    })
+                    .map(crate::gripper_baseline::FreeTorqueBaseline::data_snapshot);
+                let dirty = core.gripper_baseline_dirty;
+                // Only clear `dirty` here when draining an idle dirty flush (`moves.is_empty()`)
+                // with a matching baseline to persist; non-empty `moves` clear `dirty` atomically
+                // in `StoreBaseline` so transient maintenance/policy errors never drop dirty state.
+                if moves.is_empty() && dirty && clear_dirty && current.is_some() {
+                    core.gripper_baseline_dirty = false;
+                }
+                let policy = core.config.gripper_policy.as_ref().map(|p| {
+                    (
+                        p.closed_rad,
+                        p.open_rad,
+                        crate::gripper_calib::initial_max_nm(core),
+                        crate::gripper_calib::calibration_initial_max_nm(core),
+                    )
+                });
+                MaintenanceResult::BaselineTaken(BaselineTakeReply {
+                    moves,
+                    current,
+                    policy,
+                    generation: core.gripper_baseline_generation,
+                    dirty,
+                })
+            }
+            MaintenanceOp::StoreBaseline { baseline, expected_generation, mark_dirty } => {
+                if core.gripper_baseline_generation == expected_generation {
+                    returned_baseline = core.gripper_baseline.replace(baseline);
+                    core.gripper_baseline_generation += 1;
+                    core.gripper_baseline_dirty = mark_dirty;
+                    MaintenanceResult::BaselineStored(true)
+                } else {
+                    returned_baseline = Some(baseline);
+                    MaintenanceResult::BaselineStored(false)
+                }
+            }
+            MaintenanceOp::MarkBaselineDirty => {
+                core.gripper_baseline_dirty = true;
+                MaintenanceResult::BaselineDirtyMarked
+            }
+            MaintenanceOp::Config(mut ex) => {
+                super::requests::config::handle_config_exchange(core, ctx, &mut ex);
+                MaintenanceResult::Config(ex)
+            }
+            MaintenanceOp::RecorderStart {
+                op_id,
+                max_frames,
+                bound_action_id,
+            } => MaintenanceResult::RecorderStarted(core.admit_rt_recorder_session(
+                op_id,
+                max_frames,
+                bound_action_id,
+                ctx.now,
+            )),
+            MaintenanceOp::RecorderStop {
+                op_id,
+                session_id,
+                save,
+                reason,
+                require_alive_action_id,
+            } => MaintenanceResult::RecorderStopped(core.stop_rt_recorder_session(
+                op_id,
+                session_id,
+                save,
+                reason,
+                require_alive_action_id,
+                ctx.now,
+            )),
+            MaintenanceOp::ProbeOwnedPayload { payload } => {
+                returned_probe = Some(payload);
+                MaintenanceResult::ProbeReturned
+            }
+        };
+        let returned_driver_config_error = core.retired_driver_config_error.take();
+        self.pending_maint_reply = Some(MaintReply {
+            id: req.id,
+            result,
+            returned_offsets,
+            returned_probe,
+            returned_driver_config_error,
+            returned_pending,
+            returned_samples,
+            returned_baseline,
+        });
+    }
+
+    pub(super) fn flush_pending_maint_reply(&mut self, core: &SupervisorInner) {
+        if let Some(reply) = self.pending_maint_reply.take() {
+            match self.maint_rep_tx.push(reply) {
+                Ok(()) => core.core.hub().wake(),
+                Err(rtrb::PushError::Full(reply)) => {
+                    self.pending_maint_reply = Some(reply);
+                }
+            }
+        }
+    }
+
+    pub(super) fn push_maint_reply_or_offload(&mut self, reply: MaintReply) {
+        if let Err(rtrb::PushError::Full(reply)) = self.maint_rep_tx.push(reply) {
+            let _ = self.offload_reclaim_tx.push(OffloadReclaim::MaintReply(reply));
+        }
+    }
+
+    pub(super) fn drain_maintenance_stopped(&mut self) {
+        if let Some(reply) = self.pending_maint_reply.take() {
+            let (result, returned_pending) = match reply.result {
+                MaintenanceResult::BaselineTaken(taken) if !taken.moves.is_empty() => {
+                    (MaintenanceResult::Stopped, Some(taken.moves))
+                }
+                MaintenanceResult::Config(ex) | MaintenanceResult::StoppedWithConfig(ex) => {
+                    (MaintenanceResult::StoppedWithConfig(ex), reply.returned_pending)
+                }
+                _ => (MaintenanceResult::Stopped, reply.returned_pending),
+            };
+            self.push_maint_reply_or_offload(MaintReply {
+                id: reply.id,
+                result,
+                returned_offsets: reply.returned_offsets,
+                returned_probe: reply.returned_probe,
+                returned_driver_config_error: reply.returned_driver_config_error,
+                returned_pending,
+                returned_samples: reply.returned_samples,
+                returned_baseline: reply.returned_baseline,
+            });
+        }
+        while let Ok(req) = self.maint_req_rx.pop() {
+            let (result, returned_offsets, returned_probe, returned_pending, returned_samples, returned_baseline) = match req.op {
+                MaintenanceOp::SetJointZeroOffsets { offsets, .. } => {
+                    (MaintenanceResult::Stopped, Some(offsets), None, None, None, None)
+                }
+                MaintenanceOp::ProbeOwnedPayload { payload } => {
+                    (MaintenanceResult::Stopped, None, Some(payload), None, None, None)
+                }
+                MaintenanceOp::TakeBaselinePending { fresh_pending, fresh_samples, .. } => {
+                    (MaintenanceResult::Stopped, None, None, Some(fresh_pending), Some(fresh_samples), None)
+                }
+                MaintenanceOp::StoreBaseline { baseline, .. } => {
+                    (MaintenanceResult::Stopped, None, None, None, None, Some(baseline))
+                }
+                MaintenanceOp::Config(ex) => {
+                    (MaintenanceResult::StoppedWithConfig(ex), None, None, None, None, None)
+                }
+                _ => (MaintenanceResult::Stopped, None, None, None, None, None),
+            };
+            self.push_maint_reply_or_offload(MaintReply {
+                id: req.id,
+                result,
+                returned_offsets,
+                returned_probe,
+                returned_driver_config_error: None,
+                returned_pending,
+                returned_samples,
+                returned_baseline,
+            });
+        }
+    }
 }
