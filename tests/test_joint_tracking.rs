@@ -3960,22 +3960,15 @@ fn tracking_rejection_fallback_brakes_over_ticks_within_acceleration() {
         let idx0 = drv.with(|s| s.written.len());
         let obs = inner.tick(DT);
         assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "infeasible fallback must latch a fault");
-        assert_eq!(
-            drv.with(|s| s.written.len()),
-            idx0,
-            "no frame may be sent when no braking step satisfies the limits"
-        );
-        for _ in 0..5 {
-            inner.tick(DT);
-        }
+        assert_eq!(obs.workspace_violation.as_ref().and_then(|d| d.constraint_id.as_deref()), Some("floor_z"), "J6: floor witness must be the rejection cause: {:?}", obs.workspace_violation);
+        assert!(obs.fault.as_ref().is_some_and(|f| f.message.contains("floor")), "J6: fault must identify floor: {:?}", obs.fault);
+        assert_eq!(drv.with(|s| s.written.len()), idx0, "no frame may be sent when no braking step satisfies the limits");
+        for _ in 0..5 { inner.tick(DT); }
         let frames = drv.with(|s| s.written[idx0..].to_vec());
         assert!(!frames.is_empty(), "the fault hold keeps writing frames");
         for (k, f) in frames.iter().enumerate() {
-            assert_eq!(
-                f[0].position.to_bits(),
-                prev[0].to_bits(),
-                "fault hold frame {k} must repeat the last issued J1 output, not step to measured"
-            );
+            assert_eq!(f[0].position.to_bits(), prev[0].to_bits(), "fault hold frame {k} must repeat last issued J1");
+            assert_eq!(f[1].position.to_bits(), prev[1].to_bits(), "fault hold frame {k} must repeat last issued J2");
         }
     }
 }
@@ -4090,14 +4083,10 @@ fn braking_fallback_lagged_arm_case(one_ulp: bool) {
     let idx0 = drv.with(|s| s.written.len());
     let obs = inner.tick(DT);
     assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "one_ulp={one_ulp}: rejection must fault: {:?}", obs.safety_state);
-    assert_eq!(
-        drv.with(|s| s.written.len()),
-        idx0,
-        "one_ulp={one_ulp}: no braking frame may cross the keep-out from the measured pose"
-    );
+    assert_eq!(drv.with(|s| s.written.len()), idx0, "one_ulp={one_ulp}: no braking frame may cross keep-out from measured");
     for _ in 0..3 { inner.tick(DT); }
     for (k, f) in drv.with(|s| s.written[idx0..].to_vec()).iter().enumerate() {
-        assert_eq!(f[0].position.to_bits(), pq[0].to_bits(), "one_ulp={one_ulp}: fault hold frame {k} must repeat the last issued J1");
+        assert_eq!(f[0].position.to_bits(), pq[0].to_bits(), "one_ulp={one_ulp}: fault hold frame {k} must repeat last issued J1");
     }
 }
 
