@@ -274,11 +274,13 @@ fn asymmetric_cut_tangential_miss_disjoint_views_clipped_and_degenerate_axis() {
 }
 
 #[test]
-fn non_convex_banana_contour_cuts_exact_chord_and_detects_asymmetric_reserve() {
+fn non_convex_banana_contour_uses_projected_hull_and_detects_asymmetric_reserve() {
     let (cam, pose) = vertical_cam();
     let exact_span = HeightSpan { lo_z: 0.035, hi_z: 0.035, source: "exact" };
-    // Curved banana: arc radius 0.12 m, ±35 deg, 34 mm thick; centre of curvature at (0.30, -0.115)
-    // so at x=0.30 the waist is shifted toward +y while tips bow toward -y (box centre offset).
+    // Curved banana: arc radius 0.12 m, ±25 deg, 34 mm thick; centre of curvature at (0.30, -0.105).
+    // At x = 0.30 the chord is [-0.002, +0.032], while the bowed tips reach
+    // y_min = -0.105 + 0.103 * cos(25 deg) = -0.011650 m; the projected polygon hull spans
+    // [-0.011650, +0.032] m along closing axis u = [0, 1].
     let rc = 0.12;
     let half_ang = 25f64.to_radians();
     let w = 0.034;
@@ -303,12 +305,54 @@ fn non_convex_banana_contour_cuts_exact_chord_and_detects_asymmetric_reserve() {
     det.contour_norm = Some(Ok(contour_norm));
     let view = View::from_frames(&det, std::slice::from_ref(&det), pose, cam.size, "centred").unwrap();
 
-    // At x = 0.30, y = 0.0: banana spans y in [-0.105 + 0.103, -0.105 + 0.137] = [-0.002, +0.032] (exact 34 mm!)
+    let expected_lo = -0.105 + (rc - w / 2.0) * half_ang.cos();
+    let expected_hi = -0.105 + (rc + w / 2.0);
     let cut = jaw_cut(&cam, std::slice::from_ref(&view), exact_span, [0.30, 0.0], [0.0, 1.0]).unwrap();
     assert_eq!(cut.evidence, "contour");
-    assert!((cut.lo_m - (-0.002)).abs() < 0.001, "expected lo ~ -0.002, got {}", cut.lo_m);
-    assert!((cut.hi_m - 0.032).abs() < 0.001, "expected hi ~ +0.032, got {}", cut.hi_m);
+    assert!((cut.lo_m - expected_lo).abs() < 0.001, "expected hull lo ~ {expected_lo:.6}, got {}", cut.lo_m);
+    assert!((cut.hi_m - expected_hi).abs() < 0.001, "expected hull hi ~ {expected_hi:.6}, got {}", cut.hi_m);
+    assert!(cut.lo_m < -0.008, "hull must include bowed tips (not just the -0.002 waist chord): {}", cut.lo_m);
     // With 85 mm opening & 12 mm hard_error: reserve_pos = 42.5 - 32 - 12 = -1.5 mm < 3 mm -> OPENING
     let err = evaluate_gate(&cam, &[view], exact_span, [0.30, 0.0], [0.0, 1.0], 0.012, 0.085, Some(0.075)).unwrap_err();
     assert_eq!(stop_code(err), "OPENING");
+}
+
+#[test]
+fn lobed_contour_beside_tcp_line_is_caught_by_hull_gate() {
+    let (cam, pose) = vertical_cam();
+    let span = HeightSpan { lo_z: 0.030, hi_z: 0.050, source: "scale" };
+    // T-shaped contour centred on TCP (0.30, 0.0), closing axis u = [0, 1]:
+    // - Narrow waist right on the TCP closing line x = 0.30: y in [-0.010, +0.010] (only 20 mm!)
+    // - Wide lobe beside the TCP line at x in [0.306, 0.320]: y in [-0.040, +0.040] (80 mm!)
+    // A chord-only gate along x = 0.30 sees [-0.010, +0.010] and wrongly passes; the projected
+    // polygon hull over [span.lo_z, span.hi_z] catches the 80 mm lobe and refuses TOO_WIDE/OPENING.
+    let world = vec![
+        [0.294, -0.010],
+        [0.306, -0.010],
+        [0.306, -0.040],
+        [0.320, -0.040],
+        [0.320, 0.040],
+        [0.306, 0.040],
+        [0.306, 0.010],
+        [0.294, 0.010],
+    ];
+    let contour_norm: Vec<[f64; 2]> = world
+        .iter()
+        .map(|p| cam.to_norm(cam.project(&pose, &[p[0], p[1], 0.040]).unwrap()))
+        .collect();
+    let mut b = [1.0f64, 1.0, 0.0, 0.0];
+    for p in &contour_norm {
+        b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+    }
+    let mut det = det_from_box(b);
+    det.contour_norm = Some(Ok(contour_norm));
+    let view = View::from_frames(&det, std::slice::from_ref(&det), pose, cam.size, "centred").unwrap();
+
+    let cut = jaw_cut(&cam, std::slice::from_ref(&view), span, [0.30, 0.0], [0.0, 1.0]).unwrap();
+    assert_eq!(cut.evidence, "contour");
+    assert!(cut.lo_m <= -0.038, "lobe on -u side must appear in hull lo_m, got {}", cut.lo_m);
+    assert!(cut.hi_m >= 0.038, "lobe on +u side must appear in hull hi_m, got {}", cut.hi_m);
+    let err = evaluate_gate(&cam, &[view], span, [0.30, 0.0], [0.0, 1.0], 0.010, 0.085, Some(0.075)).unwrap_err();
+    let code = stop_code(err);
+    assert!(matches!(code.as_str(), "TOO_WIDE" | "OPENING"), "lobe must be refused, got {code}");
 }

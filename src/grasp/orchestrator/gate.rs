@@ -307,62 +307,24 @@ fn view_hull(
     tcp_xy: V2,
     u: V2,
     v: V2,
-) -> Result<Option<ViewHull>, Stop> {
+) -> Option<ViewHull> {
     if !valid_box(&view.det.box_norm) || touches_border(&view.det.box_norm, cam.size) {
-        return Ok(None);
+        return None;
     }
-    if let Some(Ok(pts)) = view.det.contour_norm.as_ref() {
-        if pts.len() >= 3 && pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
-            let px: Vec<V2> = pts.iter().map(|p| cam.to_px(*p)).collect();
-            if let (Some(mut lo), Some(mut hi)) = (
-                project_poly(cam, &view.pose, &px, span.lo_z),
-                project_poly(cam, &view.pose, &px, span.hi_z),
-            ) {
-                g::ensure_ccw(&mut lo);
-                g::ensure_ccw(&mut hi);
-                if g::signed_area(&lo) >= 1e-8 && g::signed_area(&hi) >= 1e-8 {
-                    let (v_lo_a, v_hi_a) = g::extent_along(&lo, tcp_xy, v);
-                    let (v_lo_b, v_hi_b) = g::extent_along(&hi, tcp_xy, v);
-                    let v_lo = v_lo_a.min(v_lo_b);
-                    let v_hi = v_hi_a.max(v_hi_b);
-                    let mut u_lo = f64::INFINITY;
-                    let mut u_hi = f64::NEG_INFINITY;
-                    let mut hit = false;
-                    let mut eat = |poly: &[V2]| {
-                        let ivs = g::inside_intervals(poly, tcp_xy, u);
-                        if let (Some(first), Some(last)) = (ivs.first(), ivs.last()) {
-                            u_lo = u_lo.min(first.0.t);
-                            u_hi = u_hi.max(last.1.t);
-                            hit = true;
-                        }
-                    };
-                    eat(&lo);
-                    eat(&hi);
-                    if span.hi_z > span.lo_z + SPAN_EPS_M {
-                        let z_mid = 0.5 * (span.lo_z + span.hi_z);
-                        if let Some(mut mid) = project_poly(cam, &view.pose, &px, z_mid) {
-                            g::ensure_ccw(&mut mid);
-                            eat(&mid);
-                        }
-                    }
-                    if !hit {
-                        return Err(fail(
-                            "TARGET_DISPLACED",
-                            format!("closing line through TCP misses live contour in view '{}'", view.label),
-                        ));
-                    }
-                    return Ok(Some(ViewHull { u_lo, u_hi, v_lo, v_hi, kind: PolyKind::Contour }));
-                }
-            }
-        }
-    }
-    let quad_hull = |corners_norm: &[V2], kind: PolyKind| -> Option<ViewHull> {
-        if !corners_norm.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+    let poly_hull = |pts_norm: &[V2], kind: PolyKind, require_area: bool| -> Option<ViewHull> {
+        if pts_norm.len() < 3 || !pts_norm.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
             return None;
         }
-        let px: Vec<V2> = corners_norm.iter().map(|p| cam.to_px(*p)).collect();
-        let lo = project_poly(cam, &view.pose, &px, span.lo_z)?;
-        let hi = project_poly(cam, &view.pose, &px, span.hi_z)?;
+        let px: Vec<V2> = pts_norm.iter().map(|p| cam.to_px(*p)).collect();
+        let mut lo = project_poly(cam, &view.pose, &px, span.lo_z)?;
+        let mut hi = project_poly(cam, &view.pose, &px, span.hi_z)?;
+        if require_area {
+            g::ensure_ccw(&mut lo);
+            g::ensure_ccw(&mut hi);
+            if g::signed_area(&lo) < 1e-8 || g::signed_area(&hi) < 1e-8 {
+                return None;
+            }
+        }
         let (u_lo_a, u_hi_a) = g::extent_along(&lo, tcp_xy, u);
         let (u_lo_b, u_hi_b) = g::extent_along(&hi, tcp_xy, u);
         let (v_lo_a, v_hi_a) = g::extent_along(&lo, tcp_xy, v);
@@ -375,14 +337,19 @@ fn view_hull(
             kind,
         })
     };
+    if let Some(Ok(pts)) = view.det.contour_norm.as_ref() {
+        if let Some(h) = poly_hull(pts, PolyKind::Contour, true) {
+            return Some(h);
+        }
+    }
     if let Some(obb) = view.obb_corners_norm.as_ref() {
-        if let Some(h) = quad_hull(obb, PolyKind::Obb) {
-            return Ok(Some(h));
+        if let Some(h) = poly_hull(obb, PolyKind::Obb, false) {
+            return Some(h);
         }
     }
     let b = view.det.box_norm;
     let box_corners = [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]];
-    Ok(quad_hull(&box_corners, PolyKind::Box))
+    poly_hull(&box_corners, PolyKind::Box, false)
 }
 
 fn jaw_cut_counted(
@@ -416,7 +383,7 @@ fn jaw_cut_counted(
     let mut used = 0usize;
 
     for view in views {
-        let Some(h) = view_hull(cam, view, span, tcp_xy, u_hat, v_hat)? else {
+        let Some(h) = view_hull(cam, view, span, tcp_xy, u_hat, v_hat) else {
             continue;
         };
         u_lo = u_lo.max(h.u_lo);
