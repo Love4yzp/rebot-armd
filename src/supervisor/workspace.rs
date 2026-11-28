@@ -775,6 +775,214 @@ impl SupervisorInner {
     /// refusal; preserves the structured refusal witness (`constraint_id`, `geometry_id`,
     /// `violation_phase`, `reason`) in the preallocated `self.workspace_violation` buffer and
     /// fails closed without allocating on oversized/undersized inputs on RT.
+    /// Shared per-tick RT certificate budget (F6): resets once per control tick (`sim_time_s`),
+    /// so every certificate check within the same tick shares one `MAX_RT_CERT_WORK` cap.
+    #[inline]
+    pub(crate) fn take_tick_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        let key = self.sim_time_s.to_bits();
+        if self.tracking.tick_cert_sim_bits != Some(key) {
+            self.tracking.tick_cert_sim_bits = Some(key);
+            self.tracking.tick_cert_budget = crate::chain::RtCertBudget::default_rt();
+        }
+        self.tracking.tick_cert_budget
+    }
+
+    #[inline]
+    pub(crate) fn put_tick_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        self.tracking.tick_cert_budget = budget;
+        self.tracking.last_tick_cert_cells = budget.cells_used;
+    }
+
+    #[inline]
+    pub(crate) fn rt_unverified_failure(
+        phase: &'static str,
+        start_outside: bool,
+    ) -> crate::chain::WorkspaceFailureRt {
+        crate::chain::WorkspaceFailureRt {
+            kind: crate::chain::WorkspaceFailureKindRt::ReturnCertificate {
+                witness: crate::chain::ReturnWitness {
+                    kind: crate::chain::ReturnWitnessKind::ReturnUnverified,
+                    slot: 0,
+                    segment: 0,
+                    u_lo: 0.0,
+                    u_hi: 1.0,
+                    depth_lo_m: None,
+                    depth_hi_m: None,
+                    allowance_m: None,
+                },
+                clr: 0.0,
+                start_outside,
+            },
+            phase,
+        }
+    }
+
+    /// Runs continuous RT certificate (`certify_linear_step_bufs_rt`) when starting outside the
+    /// workspace (F10 + F6), failing closed with `ReturnUnverified` if `n > MAX_RT_CERT_SLOTS` (F2);
+    /// uses legacy `sweep_linear_step_rt` when strictly inside.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_step_cert_or_sweep(
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        a: &[f32],
+        b: &[f32],
+        sweep_budget: &mut usize,
+        cert_budget: &mut crate::chain::RtCertBudget,
+        phase: &'static str,
+        bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        if crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]) {
+            if n > crate::chain::MAX_RT_CERT_SLOTS {
+                return Err(Self::rt_unverified_failure(phase, true));
+            }
+            return eval.certify_linear_step_bufs_rt(a, b, 0, cert_budget, phase, bufs);
+        }
+        eval.sweep_linear_step_rt(
+            a,
+            b,
+            &bufs.scratch_c0,
+            &mut bufs.scratch_cand_min_d,
+            sweep_budget,
+            crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK,
+            phase,
+            phase,
+            &mut bufs.scratch_c1,
+            &mut bufs.scratch_cm,
+            &mut bufs.sweep_slab,
+            &mut bufs.sweep_stack,
+            &mut bufs.sweep_free,
+            &mut bufs.geom_bounds,
+            &mut bufs.world_caps,
+        )
+    }
+
+    /// Runs RT certificate FIRST when starting outside (failing closed `ReturnUnverified` for
+    /// `n > MAX_RT_CERT_SLOTS`, F2) and also enforces legacy `sweep_linear_step_rt` for lead ramp-out
+    /// so `test_joint_tracking` constant-Z floor-budget semantics stay intact.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_ramp_out_cert_and_sweep(
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        a: &[f32],
+        b: &[f32],
+        sweep_budget: &mut usize,
+        cert_budget: &mut crate::chain::RtCertBudget,
+        phase: &'static str,
+        bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        let start_out = crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]);
+        let mut md_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
+        let mut c0_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
+        if start_out {
+            if n > crate::chain::MAX_RT_CERT_SLOTS {
+                return Err(Self::rt_unverified_failure(phase, true));
+            }
+            md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
+            eval.certify_linear_step_rt(a, b, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, phase, bufs)?;
+            bufs.scratch_c0[..n].copy_from_slice(&c0_copy[..n]);
+        }
+        eval.sweep_linear_step_rt(
+            a,
+            b,
+            &bufs.scratch_c0,
+            &mut bufs.scratch_cand_min_d,
+            sweep_budget,
+            crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK,
+            phase,
+            phase,
+            &mut bufs.scratch_c1,
+            &mut bufs.scratch_cm,
+            &mut bufs.sweep_slab,
+            &mut bufs.sweep_stack,
+            &mut bufs.sweep_free,
+            &mut bufs.geom_bounds,
+            &mut bufs.world_caps,
+        )?;
+        if start_out {
+            bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]);
+        }
+        Ok(())
+    }
+
+    /// F3c: Enforce the existing 1500 ms settle deadline during an active confirmed Park hold,
+    /// and clear Park hold state once any new trajectory or servo target begins.
+    pub(crate) fn check_park_hold_settle_rt(&mut self) -> Result<(), crate::tracking::TrackingRejectRt> {
+        if self.active_trajectory.is_some() || self.servo_target.is_some() {
+            self.tracking.clear_park_hold();
+            return Ok(());
+        }
+        if !self.tracking.park_hold_active || self.tracking.park_hold_settled {
+            return Ok(());
+        }
+        let vel_ok = self.measured_velocities.len() == self.config.dof
+            && self.measured_velocities.iter().all(|v| v.is_finite() && v.abs() <= 0.05);
+        if self.is_fully_settled_armed_hold() && vel_ok {
+            self.tracking.park_hold_settled = true;
+            return Ok(());
+        }
+        if self
+            .tracking
+            .park_hold_since
+            .is_some_and(|t| t.elapsed() > std::time::Duration::from_millis(1500))
+        {
+            self.tracking.clear_park_hold();
+            return Err(crate::tracking::TrackingRejectRt::joint_limit_str(
+                "Park hold arm did not settle before deadline",
+            ));
+        }
+        Ok(())
+    }
+
+    /// F3c: Keep measured-pose workspace check active during a confirmed Park hold; reject (and
+    /// latch fault) if live `measured_positions` intrudes deeper into any constraint than at hold
+    /// entry by more than `WORKSPACE_EPS`.
+    pub(crate) fn check_park_hold_measured_rt(
+        &self,
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        bufs: &mut crate::chain::EvalBufs,
+        phase: &'static str,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
+        let have_entry = self.tracking.park_hold_meas_depths_rev == self.workspace_revision
+            && self.tracking.park_hold_meas_depths_len == n
+            && n <= crate::chain::MAX_RT_CERT_SLOTS;
+        for s in 0..n {
+            let clr = bufs.scratch_c0[s];
+            if !clr.is_finite() {
+                return Err(crate::chain::WorkspaceFailureRt {
+                    kind: crate::chain::WorkspaceFailureKindRt::Invalid("non-finite measured clearance during Park hold"),
+                    phase,
+                });
+            }
+            let d_meas = (-clr).max(0.0);
+            let d_entry = if have_entry { self.tracking.park_hold_meas_depths.0[s] } else { 0.0 };
+            if d_meas > d_entry + crate::kinematics::WORKSPACE_EPS {
+                return Err(crate::chain::WorkspaceFailureRt {
+                    kind: crate::chain::WorkspaceFailureKindRt::Constraint {
+                        slot: s,
+                        clr,
+                        depth: d_meas,
+                        min_d: d_entry,
+                        start_outside: d_entry > crate::kinematics::WORKSPACE_EPS,
+                        conservative_bound: false,
+                    },
+                    phase,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Test hook clearing both `workspace_violation` and `workspace_violation_spare` to verify F7
+    /// (zero RT allocations even when both refusal detail buffers are absent).
+    #[doc(hidden)]
+    pub fn clear_workspace_violation_buffers_for_test(&mut self) {
+        self.workspace_violation = None;
+        self.workspace_violation_spare = None;
+    }
+
     /// Returns a mutable reference to the refusal detail buffer without allocating on RT when both
     /// `workspace_violation` and `workspace_violation_spare` are absent (F7: fixed buffers only).
     #[inline]
@@ -821,6 +1029,7 @@ impl SupervisorInner {
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
+        let mut budget = crate::chain::RtCertBudget::default_rt();
         let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
@@ -839,7 +1048,6 @@ impl SupervisorInner {
             )
             .with_escape_tol(crate::kinematics::WORKSPACE_EPS);
             let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let mut budget = crate::chain::RtCertBudget::default_rt();
             let checked = match eval.certify_quintic_inline_rt(meas, traj, &mut budget, "sweep", &mut bufs) {
                 Ok(()) => Ok(()),
                 Err(f) => {
@@ -899,6 +1107,7 @@ impl SupervisorInner {
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
+        let mut budget = crate::chain::RtCertBudget::default_rt();
         let ws_rev = self.workspace_revision;
         let auth_epoch = self.safety.epoch_id();
         let rt_owned = self.rt_executor_owned;
@@ -920,7 +1129,6 @@ impl SupervisorInner {
             let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
                 &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
             );
-            let mut budget = crate::chain::RtCertBudget::default_rt();
             let out = match eval.verify_live_bridge_for_certificate_rt(
                 cert, expected_curve, &self.measured_positions, cmd_start, endpoint,
                 ws_rev, auth_epoch, dof, &mut budget, phase, &mut bufs,
@@ -1195,7 +1403,7 @@ impl SupervisorInner {
         self.note_motion_limit(MotionLimitReason::Workspace, None);
         self.tracking.park_workspace_refusal_origin = true;
         self.tracking.park_workspace_refusal_action_id = park_action_id;
-        self.tracking.park_hold_active = false;
+        self.tracking.clear_park_hold();
     }
 
     /// Non-latching torqued hold when an operator Park that already entered the 1.6.1
@@ -1313,45 +1521,128 @@ impl SupervisorInner {
             out = self.write_output_scratch_with_limits(dt, &ramp.limits);
             if matches!(out, TickOutput::Complete { .. }) {
                 hold_confirmed = true;
-                if let Some(v) = self.tracking.last_issued_positions.as_mut() {
-                    crate::rt_core::scratch::copy_into(v, &hold_q[..dof]);
-                }
-                if let Some(v) = self.tracking.last_issued_velocities.as_mut() {
-                    v.fill(0.0);
-                }
             }
+        }
+
+        // F3c: Record full-workspace measured depths at hold entry (for subsequent multi-tick
+        // measured-drift checks) and sync full-workspace `ws_min_depths` to `hold_q` (0 RT allocs).
+        let mut entry_meas_len = 0usize;
+        if hold_confirmed {
+            let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
+            let ws_rev = self.workspace_revision;
+            let eval_n: Option<usize> = if let Some((ws, cam)) = self.workspace_policy() {
+                if !self.rt_executor_owned
+                    || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false)
+                {
+                    if !self.rt_executor_owned {
+                        bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
+                    }
+                    let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
+                        &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
+                    );
+                    let n = eval.total_slots;
+                    let ok = n <= crate::chain::MAX_RT_CERT_SLOTS
+                        && eval
+                            .eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "park")
+                            .is_ok()
+                        && bufs.scratch_c0[..n].iter().all(|c| c.is_finite())
+                        && eval
+                            .eval_into_slice_rt(&hold_q[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, "park")
+                            .is_ok()
+                        && bufs.scratch_c1[..n].iter().all(|c| c.is_finite());
+                    if ok {
+                        eval.init_min_depths_slice(&bufs.scratch_c1, &mut bufs.scratch_cand_min_d);
+                    }
+                    eval.recycle(&mut bufs);
+                    ok.then_some(n)
+                } else {
+                    None
+                }
+            } else {
+                Some(0)
+            };
+            if let Some(n) = eval_n {
+                if n > 0 {
+                    for s in 0..n {
+                        self.tracking.park_hold_meas_depths.0[s] = (-bufs.scratch_c0[s]).max(0.0);
+                    }
+                    self.tracking.park_hold_meas_depths_rev = ws_rev;
+                    self.tracking.park_hold_meas_depths_len = n;
+                    entry_meas_len = n;
+                    let mut updated = false;
+                    if let Some((cur_rev, dst)) = self.tracking.ws_min_depths.as_mut() {
+                        if dst.as_slice().len() == n {
+                            *cur_rev = ws_rev;
+                            dst.as_mut_slice().copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+                            updated = true;
+                        }
+                    }
+                    if !updated {
+                        let mut sb = crate::kinematics::SlotBuf::zeros(n);
+                        sb.copy_from_slice_in_place(&bufs.scratch_cand_min_d[..n]);
+                        self.tracking.ws_min_depths = Some((ws_rev, sb));
+                    }
+                }
+            } else {
+                hold_confirmed = false;
+            }
+            self.ws_eval_bufs = bufs;
         }
 
         let park_act_id = self.tracking.park_workspace_refusal_action_id;
         self.tracking.recycle_fallback_ramp(ramp);
         self.tracking.fallback_ramp = None;
         self.tracking.park_workspace_refusal_origin = false;
-        self.tracking.holding_fallback_pose = true;
-        self.tracking.park_hold_active = true;
 
-        if !hold_confirmed {
-            const SUFFIX: &str = "; hold could not be confirmed";
-            let rt_owned = self.rt_executor_owned;
-            let append_capped = |opt: &mut Option<String>| {
-                if let Some(s) = opt.as_mut() {
-                    if !s.contains("hold could not be confirmed")
-                        && (!rt_owned || s.capacity().saturating_sub(s.len()) >= SUFFIX.len())
-                    {
-                        s.push_str(SUFFIX);
-                    }
-                }
-            };
-            if let Some(d) = self.workspace_violation.as_mut() {
-                append_capped(&mut d.reason);
+        if hold_confirmed {
+            if let Some(v) = self.tracking.last_issued_positions.as_mut() {
+                crate::rt_core::scratch::copy_into(v, &hold_q[..dof]);
             }
-            if let Some(a) = self.last_action.as_mut().filter(|a| {
-                a.kind == "park" && park_act_id.is_none_or(|id| a.id == id)
-            }) {
-                append_capped(&mut a.reason);
-                append_capped(&mut a.message);
+            if let Some(v) = self.tracking.last_issued_velocities.as_mut() {
+                v.fill(0.0);
             }
+            self.tracking.holding_fallback_pose = true;
+            self.tracking.park_hold_active = true;
+            self.tracking.park_hold_since = Some(std::time::Instant::now());
+            self.tracking.park_hold_settled = false;
+            self.tracking.park_hold_meas_depths_len = entry_meas_len;
+            return out;
         }
-        out
+
+        // F3b: Unconfirmed hold MUST fault immediately (as 1.6.1), emitting no replacement frame,
+        // retaining torque, invalidating tracking, and reporting hold-unconfirmed.
+        const SUFFIX: &str = "; hold could not be confirmed";
+        let rt_owned = self.rt_executor_owned;
+        let append_capped = |opt: &mut Option<String>| {
+            if let Some(s) = opt.as_mut() {
+                if !s.contains("hold could not be confirmed")
+                    && (!rt_owned || s.capacity().saturating_sub(s.len()) >= SUFFIX.len())
+                {
+                    s.push_str(SUFFIX);
+                }
+            }
+        };
+        if let Some(d) = self.workspace_violation.as_mut() {
+            append_capped(&mut d.reason);
+        }
+        if let Some(a) = self.last_action.as_mut().filter(|a| {
+            a.kind == "park" && park_act_id.is_none_or(|id| a.id == id)
+        }) {
+            append_capped(&mut a.reason);
+            append_capped(&mut a.message);
+        }
+        self.tracking.invalidate();
+        self.tracking.holding_fallback_pose = true;
+        self.safety.latch(
+            crate::safety::FaultKind::Other,
+            crate::safety::FaultDetail::formatted(FaultCode::ServoNoBrake, |buf| {
+                let _ = core::fmt::Write::write_str(
+                    buf,
+                    "Joint tracking fallback cannot brake within the limits: Park hold could not be confirmed",
+                );
+            }),
+        );
+        TickOutput::None
     }
 
     pub(super) fn measured_workspace_violation_bounded(

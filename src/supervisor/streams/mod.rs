@@ -333,6 +333,7 @@ impl SupervisorInner {
         phase: &'static str,
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
+        let mut budget = self.take_tick_cert_budget();
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -366,7 +367,6 @@ impl SupervisorInner {
                         phase,
                     });
                 }
-                let mut budget = crate::chain::RtCertBudget::default_rt();
                 match &self.servo_ws_min_depths {
                     Some((rev, min_d))
                         if *rev == self.workspace_revision && min_d.as_slice().len() == n =>
@@ -386,6 +386,11 @@ impl SupervisorInner {
                         ) {
                             eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
                             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
+                            if n > crate::chain::MAX_RT_CERT_SLOTS
+                                && crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
+                            {
+                                return Err(Self::rt_unverified_failure(phase, true));
+                            }
                             eval.certify_linear_step_bufs_rt(m, &self.commanded_positions, 0, &mut budget, phase, &mut bufs)?;
                             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                         } else {
@@ -399,6 +404,11 @@ impl SupervisorInner {
                         }
                     }
                 }
+                if n > crate::chain::MAX_RT_CERT_SLOTS
+                    && crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
+                {
+                    return Err(Self::rt_unverified_failure(phase, true));
+                }
                 eval.certify_linear_step_bufs_rt(&self.commanded_positions, next, 0, &mut budget, phase, &mut bufs)?;
                 updated_len = n;
                 Ok(true)
@@ -407,6 +417,7 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
+        self.put_tick_cert_budget(budget);
         result.map(|updated| updated.then_some(updated_len))
     }
 
@@ -1324,10 +1335,14 @@ impl SupervisorInner {
                 }
                 self.tracking.park_workspace_refusal_origin = false;
                 let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
+                let mut detail_slot = why
+                    .workspace_failure()
+                    .and_then(|_| self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take()));
+                let rt_owned = self.rt_executor_owned;
                 let mut formatted = crate::safety::BoundedText::<384>::empty();
                 {
                     let eval = self.workspace_policy().and_then(|(ws, cam)| {
-                        (!self.rt_executor_owned
+                        (!rt_owned
                             || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, ramp.keepout_only))
                         .then(|| {
                             crate::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
@@ -1341,11 +1356,23 @@ impl SupervisorInner {
                         })
                     });
                     why.write_with_evaluator(&mut formatted, eval.as_ref());
+                    if let Some(ws_f) = why.workspace_failure() {
+                        if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                            if let Some(ev) = eval.as_ref() {
+                                ev.write_failure_detail_rt(&ws_f, d);
+                            } else {
+                                crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&ws_f, d);
+                            }
+                        }
+                    }
                     if let Some(ev) = eval {
                         ev.recycle(&mut bufs);
                     }
                 }
                 self.ws_eval_bufs = bufs;
+                if let Some(d) = detail_slot {
+                    self.workspace_violation = Some(d);
+                }
                 if !self.safety.deferred_logging() {
                     tracing::error!(
                         "Joint tracking fallback cannot brake within the limits ({}): no frame sent",
