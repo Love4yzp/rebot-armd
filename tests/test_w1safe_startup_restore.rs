@@ -1098,7 +1098,8 @@ fn is_timeout_frame(frame: &CanFrame, joint: u16, op: u8) -> bool {
 
 fn single_target_config() -> ArmConfig {
     let mut cfg = ArmConfig::rebot_dm();
-    cfg.expected_timeout_counts.as_mut().unwrap()[1..].fill(None);
+    // R-B: every Damiao axis has an explicit expected count; zero is intentional for J2..J7.
+    cfg.expected_timeout_counts.as_mut().unwrap()[1..].fill(Some(0));
     cfg
 }
 
@@ -1134,29 +1135,32 @@ async fn w1safe_b1_missing_and_ambiguous_advisory_reads_still_attempt_one_ram_wr
 
 #[tokio::test]
 async fn w1safe_b1_t5_lost_write_with_stale_ack_and_readback_remains_advisory() {
-    let cfg = single_target_config();
+    let cfg = ArmConfig::rebot_dm();
     let (bus, clock) = make_clocked_bus();
-    let mut reads = 0;
+    bus.with(|s| {
+        for joint in &mut s.motors[1..6] {
+            joint.set_reg_u32(damiao::RID_TIMEOUT, 2000);
+        }
+    });
+    let mut stale_from_write = None;
     let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
         if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
             bus.with(|s| {
                 assert!(s.tx_lost);
                 s.tx_lost = false;
-                let stale = CanFrame::new_standard(
-                    s.motors[0].reply_id,
-                    &[1, 0, damiao::REG_WRITE, damiao::RID_TIMEOUT, 0xD0, 0x07, 0, 0],
-                ).unwrap();
+                let mut stale = *frame;
+                stale.id = u32::from(s.motors[0].reply_id);
                 s.push_rx_at(stale, s.now());
+                stale_from_write = Some(stale);
             });
         } else if is_timeout_frame(frame, 1, damiao::REG_READ) {
-            reads += 1;
-            if reads == 2 {
-                bus.with(|s| {
-                    let mut stale = s.rx.pop_back().unwrap();
-                    stale.data[4..].copy_from_slice(&2000u32.to_le_bytes());
-                    s.push_rx_at(stale, s.now());
-                });
-            }
+            let Some(mut stale) = stale_from_write.take() else { return };
+            bus.with(|s| {
+                let current = s.rx.pop_back().unwrap();
+                assert_eq!(current.data[4..], 0u32.to_le_bytes());
+                stale.data[2] = damiao::REG_READ;
+                s.push_rx_at(stale, s.now());
+            });
         }
     });
     let sup = ArmSupervisor::new(cfg.clone());
@@ -1236,20 +1240,35 @@ async fn w1safe_b1_t1_adverse_j7_at_transmit_vetoes_cached_disabled_feedback() {
 
 #[tokio::test]
 async fn w1safe_b1_t2_queued_old_j7_sample_cannot_satisfy_silent_round() {
-    let cfg = single_target_config();
+    let cfg = ArmConfig::rebot_dm();
     let (bus, _) = make_clocked_bus();
+    bus.with(|s| {
+        for joint in &mut s.motors[1..6] {
+            joint.set_reg_u32(damiao::RID_TIMEOUT, 2000);
+        }
+    });
     let mut gathering = false;
     let mut rounds = 0;
+    let next_poll_answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answered = next_poll_answered.clone();
     let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
         gathering |= is_timeout_frame(frame, 1, damiao::REG_READ);
         if gathering && frame.id == 0x7FF && frame.data[..3] == [7, 0, 0xCC] {
             rounds += 1;
             if rounds == 1 {
                 bus.with(|s| {
+                    // Preserve a queued old J7 sample across the round-1 pause.
                     let now = s.now().unwrap();
                     s.delayed.push((now + ms(3), s.motors[6].feedback_frame()));
-                    s.motors[6].no_feedback = true;
                 });
+            } else if rounds == 2 {
+                bus.with(|s| {
+                    assert_eq!(s.rx.pop_back(), Some(s.motors[6].feedback_frame()));
+                });
+            } else if rounds == 3 {
+                // The fixed gather aborts in round 2. Its next poll is disarm verification.
+                assert!(bus.with(|s| s.rx.back() == Some(&s.motors[6].feedback_frame())));
+                answered.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     });
@@ -1259,8 +1278,38 @@ async fn w1safe_b1_t2_queued_old_j7_sample_cannot_satisfy_silent_round() {
     let report = sup.inner().write().await.startup_restore_motor_timeout();
     assert!(count_timeout_writes(&bus).is_empty(), "{report:?}");
     assert_eq!(report.failed[0].0, 0);
+    assert!(next_poll_answered.load(std::sync::atomic::Ordering::Relaxed));
 }
 
+#[test]
+fn w1safe_b1_m1_feedback_cutoff_refuses_write_after_final_estop_gap() {
+    let cfg = single_target_config();
+    let (bus, clock) = make_clocked_bus();
+    let cutoff_gap = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_seen = cutoff_gap.clone();
+    let mut drv = make_dm_driver(bus.clone(), &cfg);
+    drv.set_tx_budget(armd::driver::TxBudget { max_duration: ms(200), ..drv.tx_budget() });
+    drv.set_rest_envelope(armd::driver::RestPoseEnvelope::from_config(&cfg));
+    drv = drv.with_before_final_tx_gate_hook(Arc::new(move |frame| {
+        if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
+            hook_seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }));
+
+    let mut advanced = false;
+    let mut estop_ok = || {
+        if cutoff_gap.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            advanced = true;
+            clock.advance(ms(120));
+            bus.with(|s| s.push_all_feedback());
+        }
+        Ok(())
+    };
+    let result = drv.reconcile_startup_timeout(0, 2000, &mut estop_ok);
+    assert!(advanced, "final gate must run before the evidence expires");
+    assert!(matches!(result, Err(ArmDriverError::Transport(armd::transport::TransportError::Timeout))), "{result:?}");
+    assert!(count_timeout_writes(&bus).is_empty());
+}
 #[tokio::test]
 async fn w1safe_b1_backpressure_requires_fresh_gather() {
     let cfg = single_target_config();
@@ -1338,6 +1387,7 @@ async fn w1safe_b1_t4_delayed_zero_still_reconciles_actual_nonzero() {
     assert_eq!(count_timeout_writes(&bus), [(1, 2000)], "{report:?}");
     assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 2000);
     assert_eq!(report.written[0].before, Some(0));
+    // The real old value is unknowable to the driver because it only received the stale zero.
     assert!(report.overwritten.is_empty(), "only the stale zero was observed");
     assert!(!logs.contains("verified"), "{logs}");
 }
