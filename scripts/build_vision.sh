@@ -35,6 +35,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC_DIR="${REPO_ROOT}/kits/recamera-b601dm/vision"
 OUT_DIR="${REPO_ROOT}/target/vision-riscv"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out-dir)
+            [ $# -ge 2 ] && [ -n "${2}" ] || { echo "Error: --out-dir requires a non-empty path" >&2; exit 1; }
+            OUT_DIR="$2"; shift 2 ;;
+        --out-dir=*)
+            OUT_DIR="${1#--out-dir=}"
+            [ -n "${OUT_DIR}" ] || { echo "Error: --out-dir requires a non-empty path" >&2; exit 1; }
+            shift ;;
+        -h|--help) sed -n '4,32p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        *) echo "Error: unknown option $1" >&2; exit 1 ;;
+    esac
+done
 UNPINNED="-DREBOT_VISION_ALLOW_UNPINNED=$([ "${REBOT_VISION_ALLOW_UNPINNED:-0}" = 1 ] && echo ON || echo OFF)"
 
 # Output layout: every build fills its own generation directory, and one rename of the
