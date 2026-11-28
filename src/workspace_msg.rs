@@ -210,6 +210,30 @@ impl WorkspaceFailure {
     }
 }
 
+/// Decodes optional [`crate::chain::ReturnWitness`] from a [`WorkspaceRefusalRt`] (`kind` 4 or 5).
+pub fn decode_return_witness(r: &WorkspaceRefusalRt) -> Option<crate::chain::ReturnWitness> {
+    let kind = match r.kind {
+        4 => crate::chain::ReturnWitnessKind::Violation,
+        5 => crate::chain::ReturnWitnessKind::ReturnUnverified,
+        _ => return None,
+    };
+    let u_lo = f64::from(f32::from_bits(r.value_bits as u32));
+    let u_hi = f64::from(f32::from_bits((r.value_bits >> 32) as u32));
+    let depth_lo = f64::from_bits(r.prev_depth_bits);
+    let depth_hi = f64::from_bits(r.depth_bits);
+    let allow = f64::from_bits(r.bound_bits);
+    Some(crate::chain::ReturnWitness {
+        kind,
+        slot: (r.max_budget & 0xFFFF) as u16,
+        segment: ((r.max_budget >> 16) & 0xFFFF) as u16,
+        u_lo,
+        u_hi,
+        depth_lo_m: depth_lo.is_finite().then_some(depth_lo),
+        depth_hi_m: depth_hi.is_finite().then_some(depth_hi),
+        allowance_m: allow.is_finite().then_some(allow),
+    })
+}
+
 /// Decodes a zero-alloc [`WorkspaceRefusalRt`] mailbox payload off the RT thread into
 /// `(constraint_id, geometry_id, reason)` using [`WorkspaceFailure::write_witness`].
 pub fn decode_workspace_refusal(r: &WorkspaceRefusalRt) -> (String, String, String) {
@@ -253,6 +277,12 @@ pub fn decode_workspace_refusal(r: &WorkspaceRefusalRt) -> (String, String, Stri
             });
             ("sweep_budget".into(), gid, reason)
         }
+        4 | 5 => {
+            if let Some(w) = decode_return_witness(r) {
+                crate::chain::workspace_certificate::write_return_witness_reason_rt(&mut reason, &cid, &gid, &w);
+            }
+            (cid, gid, reason)
+        }
         _ => {
             let msg = if r.geom_kind == 255 { n2 } else { n1 };
             WorkspaceFailure::write_witness(&mut reason, WorkspaceWitness::Invalid { reason: msg });
@@ -268,6 +298,12 @@ pub fn attach_workspace_refusal_fields(reply: &mut serde_json::Value, detail: cr
     let (cid, gid, reason) = decode_workspace_refusal(r);
     for (k, v) in [("constraint_id", cid.as_str()), ("geometry_id", gid.as_str()), ("violation_phase", phase), ("reason", reason.as_str()), ("message", reason.as_str())] {
         reply[k] = serde_json::json!(v);
+    }
+    if let Some(w) = decode_return_witness(r) {
+        if w.kind == crate::chain::ReturnWitnessKind::ReturnUnverified {
+            reply["return_unverified"] = serde_json::json!(true);
+        }
+        reply["witness"] = serde_json::json!(w);
     }
     true
 }

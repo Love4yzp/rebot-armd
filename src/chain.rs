@@ -13,6 +13,15 @@
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
 //! `tests/test_chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
+pub mod workspace_certificate;
+pub use workspace_certificate::{
+    BridgeVerifyErr, CertCurveKind, ReturnAdvice, ReturnCertificate, ReturnWitness,
+    ReturnWitnessKind, RtCertBudget, MAX_CELLS_PER_SEGMENT, MAX_OFF_THREAD_CARTESIAN_CELLS,
+    MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use workspace_certificate::workspace_failure_to_detailed_arm_error;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -1126,6 +1135,7 @@ pub struct WorkspaceFailure {
     pub value: f64,
     pub bound: f64,
     pub detail: Box<k::WorkspaceViolationDetail>,
+    pub return_witness: Option<ReturnWitness>,
 }
 
 impl WorkspaceFailure {
@@ -1141,6 +1151,7 @@ impl WorkspaceFailure {
                 violation_phase: Some(phase.into()),
                 reason: Some(reason.into()),
             }),
+            return_witness: None,
         }
     }
 
@@ -1243,6 +1254,7 @@ pub enum WorkspaceFailureKindRt {
     BudgetExceeded { max_budget: usize, slot: Option<usize>, start_outside: bool },
     Constraint { slot: usize, clr: f64, depth: f64, min_d: f64, start_outside: bool, conservative_bound: bool },
     TerminalNoProgress { slot: usize, clr: f64, depth: f64, start_depth: f64 },
+    ReturnCertificate { witness: ReturnWitness, clr: f64, start_outside: bool },
 }
 
 /// Zero-allocation refusal returned by RT workspace evaluation/sweep helpers.
@@ -1260,6 +1272,10 @@ impl WorkspaceFailureRt {
             | WorkspaceFailureKindRt::UnknownCapsule(_)
             | WorkspaceFailureKindRt::InvalidSelfPair(_) => "invalid",
             WorkspaceFailureKindRt::BudgetExceeded { .. } => "sweep_budget",
+            WorkspaceFailureKindRt::ReturnCertificate { witness, .. } => match witness.kind {
+                ReturnWitnessKind::ReturnUnverified => "return_unverified",
+                ReturnWitnessKind::Violation => "workspace_violation",
+            },
             WorkspaceFailureKindRt::Constraint { .. }
             | WorkspaceFailureKindRt::TerminalNoProgress { .. } => "workspace_violation",
         }
@@ -1322,6 +1338,8 @@ pub struct EvalBufs {
     pub(crate) tracking_staged_ws: Vec<f64>,
     pub(crate) tracking_staged_other: Vec<f64>,
     pub(crate) world_caps: Vec<([f64; 3], [f64; 3], f64)>,
+    pub(crate) cert_min_d: Vec<f64>,
+    pub(crate) cert_caps: Vec<workspace_certificate::IvCap>,
 }
 
 impl EvalBufs {
@@ -1354,6 +1372,7 @@ impl EvalBufs {
         ensure_f64(&mut self.scratch_cm, need_slots);
         ensure_f64(&mut self.scratch_min_d, need_slots);
         ensure_f64(&mut self.scratch_cand_min_d, need_slots);
+        ensure_f64(&mut self.cert_min_d, need_slots);
         ensure_f64(&mut self.tracking_staged_ws, need_slots);
         ensure_f64(&mut self.tracking_staged_other, need_slots);
         ensure_f64(&mut self.geom_bounds, need_geoms);
@@ -1364,8 +1383,13 @@ impl EvalBufs {
         if self.sweep_free.capacity() < RT_SWEEP_POOL_SLOTS {
             self.sweep_free.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_free.len());
         }
-        if need_caps > crate::model::MAX_LINK_CAPSULES && self.world_caps.capacity() < need_caps {
-            self.world_caps.reserve(need_caps - self.world_caps.len());
+        if need_caps > crate::model::MAX_LINK_CAPSULES {
+            if self.world_caps.capacity() < need_caps {
+                self.world_caps.reserve(need_caps - self.world_caps.len());
+            }
+            if self.cert_caps.capacity() < need_caps {
+                self.cert_caps.reserve(need_caps - self.cert_caps.len());
+            }
         }
         let reuse_spare = self
             .min_depths_spare
@@ -1406,7 +1430,8 @@ impl EvalBufs {
             || (need_caps > crate::model::MAX_LINK_CAPSULES
                 && (self.capsules.capacity() < need_caps
                     || self.cap_reaches.capacity() < need_caps
-                    || self.world_caps.capacity() < need_caps))
+                    || self.world_caps.capacity() < need_caps
+                    || self.cert_caps.capacity() < need_caps))
             || (need_ko > crate::model::MAX_KEEPOUT_BOXES && self.keepouts.capacity() < need_ko)
             || (need_pairs > crate::model::MAX_SELF_COLLISION_PAIRS && self.self_pairs.capacity() < need_pairs)
         { return false; }
@@ -1416,7 +1441,8 @@ impl EvalBufs {
         let n = num_geoms * (7 + need_ko) + reach_slots + need_pairs;
         self.scratch_c0.len() >= n && self.scratch_c1.len() >= n && self.scratch_cm.len() >= n
             && self.scratch_min_d.len() >= n && self.scratch_cand_min_d.len() >= n
-            && self.geom_bounds.len() >= num_geoms && self.sweep_slab.len() >= 2 * n
+            && self.cert_min_d.len() >= n
+            && self.geom_bounds.len() >= num_geoms && self.sweep_slab.len() >= (MAX_CELLS_PER_SEGMENT + 2) * n
             && self.sweep_stack.capacity() > 0 && self.sweep_free.capacity() >= 2
     }
 }
@@ -1672,6 +1698,7 @@ impl<'a> WorkspaceEvaluator<'a> {
                         constraint_id: Some(cid.as_str().to_string()), geometry_id: Some(gid.as_str().to_string()),
                         violation_phase: Some(phase.into()), reason: Some(reason),
                     }),
+                    return_witness: None,
                 })
             }
         }
@@ -1757,6 +1784,21 @@ impl<'a> WorkspaceEvaluator<'a> {
             WorkspaceFailureKindRt::InvalidSelfPair(_) => {
                 let (name1_len, name2_len, names) = WorkspaceRefusalRt::pack_names("invalid self-collision pair", "");
                 WorkspaceRefusalRt { value_bits: 0, bound_bits: 0, prev_depth_bits: 0, depth_bits: 0, max_budget: 0, kind: 3, constraint_tag: 255, geom_kind: 0, start_outside: false, name1_len, name2_len, names }
+            }
+            WorkspaceFailureKindRt::ReturnCertificate { witness, clr, start_outside } => {
+                let slot = usize::from(witness.slot).min(self.total_slots.saturating_sub(1));
+                let depth = witness.depth_hi_m.unwrap_or((-clr).max(0.0));
+                let (constraint_tag, geom_kind, name1_len, name2_len, names, _, _) = self.pack_slot_refusal(slot, clr, depth);
+                let u_packed = (u64::from((witness.u_lo as f32).to_bits())) | (u64::from((witness.u_hi as f32).to_bits()) << 32);
+                let kind = if witness.kind == ReturnWitnessKind::ReturnUnverified { 5 } else { 4 };
+                WorkspaceRefusalRt {
+                    value_bits: u_packed,
+                    bound_bits: witness.allowance_m.unwrap_or(f64::NAN).to_bits(),
+                    prev_depth_bits: witness.depth_lo_m.unwrap_or(f64::NAN).to_bits(),
+                    depth_bits: witness.depth_hi_m.unwrap_or(f64::NAN).to_bits(),
+                    max_budget: (u32::from(witness.segment) << 16) | u32::from(witness.slot),
+                    kind, constraint_tag, geom_kind, start_outside, name1_len, name2_len, names,
+                }
             }
         };
         crate::rt_core::mailbox::RefusalDetail::Workspace(payload)
@@ -1865,6 +1907,7 @@ impl<'a> WorkspaceEvaluator<'a> {
                         violation_phase: Some(phase.into()),
                         reason: Some(format!("unknown frame '{}' for capsule '{}'", cap.frame, cap.id)),
                     }),
+                    return_witness: None,
                 });
             };
             let pose = fr.pose(&f);
@@ -2198,88 +2241,6 @@ impl<'a> WorkspaceEvaluator<'a> {
         (gi, cid, limit, gid, ko, value, bound)
     }
 
-    /// Writes the canonical refusal text for `failure` into `w` with zero heap allocations.
-    pub fn write_failure_rt(&self, w: &mut impl core::fmt::Write, failure: &WorkspaceFailureRt) {
-        match failure.kind {
-            WorkspaceFailureKindRt::Invalid(msg) => {
-                WorkspaceFailure::write_witness(w, WorkspaceWitness::Invalid { reason: msg });
-            }
-            WorkspaceFailureKindRt::UnknownCapsule(ci) => {
-                let (id, fr) = self.ws.link_capsules.get(ci).map_or(("?", "?"), |c| (c.id.as_str(), c.frame.as_str()));
-                let _ = write!(w, "unknown frame '{fr}' for capsule '{id}'");
-            }
-            WorkspaceFailureKindRt::InvalidSelfPair(pi) => {
-                if let Some([a, b]) = self.ws.self_collision_pairs.get(pi) {
-                    let _ = write!(w, "unknown or invalid self_collision pair ['{a}', '{b}']");
-                } else {
-                    let _ = w.write_str("invalid self-collision pair");
-                }
-            }
-            WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot, start_outside } => {
-                let meta = slot.map(|s| self.slot_meta_bounded(s, 0.0, 0.0));
-                let (cid, gid, ko) = (meta.as_ref().map(|m| m.1.as_str()), meta.as_ref().map(|m| m.3.as_str()), meta.as_ref().and_then(|m| m.4));
-                WorkspaceFailure::write_witness(w, WorkspaceWitness::SweepBudget { max_budget, blocking_cid: cid, blocking_gid: gid, keepout_name: ko, start_outside });
-            }
-            WorkspaceFailureKindRt::Constraint { slot, clr, depth, min_d, start_outside, conservative_bound } => {
-                let (_, cid, limit, gid, _, value, bound) = self.slot_meta_bounded(slot, clr, depth);
-                WorkspaceFailure::write_witness(w, WorkspaceWitness::Constraint {
-                    cid: cid.as_str(), gid: gid.as_str(), limit: limit.as_str(), value, bound, prev_depth: min_d, depth, start_outside, conservative_bound,
-                });
-            }
-            WorkspaceFailureKindRt::TerminalNoProgress { slot, clr, depth, start_depth } => {
-                let (_, cid, limit, gid, _, value, bound) = self.slot_meta_bounded(slot, clr, depth);
-                let _ = write!(
-                    w, "{} ({}) remains {:.3} m beyond {} ({} {:.3} m, limit {:.3} m; start depth {:.3} m, end depth {:.3} m; move makes no net return toward the workspace)",
-                    workspace_geometry_part(gid.as_str()), gid.as_str(), depth, limit.as_str(), cid.as_str(), value, bound, start_depth, depth,
-                );
-            }
-        }
-    }
-
-    /// Formats a [`WorkspaceFailureRt`] into preallocated [`k::WorkspaceViolationDetail`] string
-    /// buffers without heap allocation.
-    pub fn write_failure_detail_rt(&self, failure: &WorkspaceFailureRt, dst: &mut k::WorkspaceViolationDetail) {
-        use core::fmt::Write as _;
-        write_opt_str_rt(&mut dst.violation_phase, |w| { let _ = w.write_str(failure.phase); });
-        match failure.kind {
-            WorkspaceFailureKindRt::Invalid(_) | WorkspaceFailureKindRt::InvalidSelfPair(_) => {
-                write_opt_str_rt(&mut dst.constraint_id, |w| { let _ = w.write_str("invalid"); });
-                write_opt_str_rt(&mut dst.geometry_id, |w| { let _ = w.write_str("end_origin"); });
-            }
-            WorkspaceFailureKindRt::UnknownCapsule(ci) => {
-                let id = self.ws.link_capsules.get(ci).map_or("?", |c| c.id.as_str());
-                write_opt_str_rt(&mut dst.constraint_id, |w| { let _ = w.write_str("invalid"); });
-                write_opt_str_rt(&mut dst.geometry_id, |w| { let _ = write!(w, "capsule:{id}"); });
-            }
-            WorkspaceFailureKindRt::BudgetExceeded { slot, .. } => {
-                let meta = slot.map(|s| self.slot_meta_bounded(s, 0.0, 0.0));
-                let gid = meta.as_ref().map_or("end_origin", |m| m.3.as_str());
-                write_opt_str_rt(&mut dst.constraint_id, |w| { let _ = w.write_str("sweep_budget"); });
-                write_opt_str_rt(&mut dst.geometry_id, |w| { let _ = w.write_str(gid); });
-            }
-            WorkspaceFailureKindRt::Constraint { slot, clr, depth, .. }
-            | WorkspaceFailureKindRt::TerminalNoProgress { slot, clr, depth, .. } => {
-                let (_, cid, _, gid, _, _, _) = self.slot_meta_bounded(slot, clr, depth);
-                write_opt_str_rt(&mut dst.constraint_id, |w| { let _ = w.write_str(cid.as_str()); });
-                write_opt_str_rt(&mut dst.geometry_id, |w| { let _ = w.write_str(gid.as_str()); });
-            }
-        }
-        write_opt_str_rt(&mut dst.reason, |w| self.write_failure_rt(w, failure));
-    }
-
-    /// Zero-allocation RT detail fallback when `EvalBufs` cannot construct an evaluator on RT.
-    pub fn write_failure_detail_without_eval_rt(failure: &WorkspaceFailureRt, dst: &mut k::WorkspaceViolationDetail) {
-        use core::fmt::Write as _;
-        let msg = match failure.kind {
-            WorkspaceFailureKindRt::Invalid(s) => s,
-            _ => "workspace scratch undersized",
-        };
-        write_opt_str_rt(&mut dst.violation_phase, |w| { let _ = w.write_str(failure.phase); });
-        write_opt_str_rt(&mut dst.constraint_id, |w| { let _ = w.write_str("invalid"); });
-        write_opt_str_rt(&mut dst.geometry_id, |w| { let _ = w.write_str("end_origin"); });
-        write_opt_str_rt(&mut dst.reason, |w| { let _ = w.write_str(msg); });
-    }
-
     /// Initialize `min_depths` directly into a pre-sized slice (zero allocation).
     pub fn init_min_depths_slice(&self, clr: &[f64], out: &mut [f64]) {
         for (dst, &c) in out[..self.total_slots].iter_mut().zip(&clr[..self.total_slots]) {
@@ -2482,6 +2443,7 @@ impl<'a> WorkspaceEvaluator<'a> {
                 constraint_id: Some(cid.as_str().to_string()), geometry_id: Some(gid.as_str().to_string()),
                 violation_phase: Some(phase.into()), reason: Some(reason),
             }),
+            return_witness: None,
         }
     }
 
@@ -2610,6 +2572,7 @@ impl<'a> WorkspaceEvaluator<'a> {
                 constraint_id: Some("sweep_budget".into()), geometry_id: Some(gid.unwrap_or("end_origin").into()),
                 violation_phase: Some(phase.into()), reason: Some(reason),
             }),
+            return_witness: None,
         }
     }
 
