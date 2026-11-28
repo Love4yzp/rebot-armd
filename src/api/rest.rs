@@ -220,8 +220,10 @@ impl ApiError {
             None => ApiError {
                 status: StatusCode::CONFLICT,
                 error: "MOTOR_TIMEOUT_UNSET".to_string(),
-                message: "Motor TIMEOUT readback mismatch; enable refused with zero enable frames"
-                    .to_string(),
+                message: format!(
+                    "Motor TIMEOUT readback mismatch; enable refused with zero enable frames. {}",
+                    crate::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT
+                ),
                 code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
                 safety_state: Some("Idle".to_string()),
                 details: Some(Box::new(serde_json::json!({

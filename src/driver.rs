@@ -237,7 +237,7 @@ impl std::fmt::Display for MitFenceTripReason {
 
 /// Repair guidance attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
 pub const MOTOR_TIMEOUT_UNSET_REPAIR_HINT: &str =
-    "Move the arm to its resting pose (disarmed, stationary) and run WS /api/v1/calibration/mit_timeout (cockpit or SDK), or restart armd to restore TIMEOUT at startup.";
+    "At the rest pose, run the TIMEOUT write in the cockpit Calibration page (WS /api/v1/calibration/mit_timeout) or restart the service.";
 
 /// Fixed-size, `Copy` details for a zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal (0 allocs on RT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -382,12 +382,23 @@ impl MotorTimeoutUnsetInfo {
             observed.insert(name.clone(), self.observed[j]);
             joints.push(name);
         }
+        let summary = self.to_string();
+        let named = if joints.is_empty() {
+            String::new()
+        } else {
+            let items: Vec<String> = joints
+                .iter()
+                .map(|name| format!("{name}={}", observed[name]))
+                .collect();
+            format!(" ({})", items.join(", "))
+        };
+        let message = format!("{summary}{named}. {MOTOR_TIMEOUT_UNSET_REPAIR_HINT}");
         MotorTimeoutUnsetDetails {
             joints,
             expected,
             observed,
             repair: MOTOR_TIMEOUT_UNSET_REPAIR_HINT.to_string(),
-            message: self.to_string(),
+            message,
         }
     }
 }

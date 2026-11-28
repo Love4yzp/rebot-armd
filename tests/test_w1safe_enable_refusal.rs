@@ -717,3 +717,117 @@ fn w1safe_j7_post_hold_failure_counts_as_possibly_energized() {
         let _ = EnableState::Disabled;
     }
 }
+
+#[test]
+fn w1safe_m5_timeout_unset_message_and_cockpit_display_include_repair_hint() {
+    let cfg = ArmConfig::rebot_dm();
+    let mut info = armd::driver::MotorTimeoutUnsetInfo::empty();
+    info.record(1, 2000, 0);
+    info.record(5, 2000, 500);
+    let details = info.into_details(&cfg.joint_names);
+
+    // 1. Wire `message` must directly contain joints, observed values, and the repair sentence.
+    let msg_lower = details.message.to_ascii_lowercase();
+    assert!(
+        details.message.contains("joint_2=0") && details.message.contains("joint_6=500"),
+        "MOTOR_TIMEOUT_UNSET message must include affected joints and observed values, got: {}",
+        details.message
+    );
+    assert!(
+        msg_lower.contains("at the rest pose")
+            && details.message.contains("TIMEOUT write in the cockpit Calibration page")
+            && msg_lower.contains("restart the service"),
+        "MOTOR_TIMEOUT_UNSET message must include the actionable repair sentence, got: {}",
+        details.message
+    );
+    // Keep compatibility with existing substring checks ("joint N TIMEOUT readback mismatch: ...").
+    assert!(details.message.contains("joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"));
+
+    // Fallback ApiError::motor_timeout_unset(None, &[]) must also carry the repair sentence in message.
+    let fallback = armd::api::rest::ApiError::motor_timeout_unset(None, &[]);
+    assert!(
+        fallback.message.to_ascii_lowercase().contains("at the rest pose")
+            && fallback.message.contains("TIMEOUT write in the cockpit Calibration page")
+            && fallback.message.to_ascii_lowercase().contains("restart the service"),
+        "fallback MOTOR_TIMEOUT_UNSET message must include repair hint, got: {}",
+        fallback.message
+    );
+
+    // 2. Cockpit JS: evaluate `core.js::rpcError` + check `safety.js` enable failure toast path.
+    let core_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/api/cockpit/shared/core.js");
+    let safety_path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/api/cockpit/panels/motion/safety.js");
+    let full_reply = json!({
+        "type": "command_reject",
+        "code": "MOTOR_TIMEOUT_UNSET",
+        "status": 409,
+        "message": details.message,
+        "joints": details.joints,
+        "expected": details.expected,
+        "observed": details.observed,
+        "repair": details.repair,
+    });
+    let separate_reply = json!({
+        "type": "command_reject",
+        "code": "MOTOR_TIMEOUT_UNSET",
+        "status": 409,
+        "message": "joint 2 TIMEOUT readback mismatch",
+        "joints": ["joint_2"],
+        "expected": {"joint_2": 2000},
+        "observed": {"joint_2": 0},
+        "repair": "At the rest pose, run the TIMEOUT write in the cockpit Calibration page or restart the service.",
+    });
+    let script = format!(
+        r#"
+const fs = require('fs');
+const vm = require('vm');
+const coreSrc = fs.readFileSync({core:?}, 'utf8');
+const safetySrc = fs.readFileSync({safety:?}, 'utf8');
+const ctx = {{
+  location: {{ search: '', hostname: '127.0.0.1' }},
+  URLSearchParams,
+  document: {{ getElementById: () => null, querySelectorAll: () => [], body: {{ classList: {{ toggle() {{}} }} }} }},
+  t: (k) => k,
+  LANG: 'en',
+  S: {{}},
+  opRefused: () => {{}},
+  formatWorkspaceViolation: () => '',
+  wsEdgeAndDir: () => ({{ edge: '' }}),
+  formatWsDist: () => '',
+  performance: {{ now: () => 0 }},
+  setTimeout, clearTimeout,
+}};
+vm.runInNewContext(coreSrc, ctx);
+const r1 = ctx.rpcError({full});
+if (!r1.message.includes('joint_2=0') || !r1.message.includes('cockpit Calibration page') || !r1.message.includes('restart the service')) {{
+  throw new Error('rpcError dropped repair hint on full reply: ' + r1.message);
+}}
+const dupCount = r1.message.split('cockpit Calibration page').length - 1;
+if (dupCount !== 1) {{
+  throw new Error('rpcError duplicated repair hint (' + dupCount + 'x): ' + r1.message);
+}}
+const r2 = ctx.rpcError({sep});
+if (!r2.message.includes('cockpit Calibration page') || !r2.message.includes('restart the service')) {{
+  throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
+}}
+if (!safetySrc.includes('MOTOR_TIMEOUT_UNSET')) {{
+  throw new Error('safety.js must explicitly handle MOTOR_TIMEOUT_UNSET enable failure toast');
+}}
+console.log('COCKPIT_M5_OK');
+"#,
+        core = core_path,
+        safety = safety_path,
+        full = full_reply,
+        sep = separate_reply,
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("run node to verify cockpit M5");
+    assert!(
+        out.status.success(),
+        "cockpit M5 JS check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("COCKPIT_M5_OK"));
+}
