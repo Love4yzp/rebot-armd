@@ -101,6 +101,16 @@ pub use hooks::{ExecutorClock, ParkedAlloc, PersistTestHooks, TailAllocProbe};
 mod sinks;
 pub(crate) use sinks::{DiagAmend, OffThreadSinks};
 use sinks::OffloadReclaim;
+mod broker_dispatch;
+mod lifecycle;
+mod servo_dispatch;
+mod handle;
+mod startup;
+mod teardown;
+mod control_state;
+mod control_persist;
+mod persist_worker;
+mod periodic;
 thread_local! {
     static IN_RT_RELEASE: Cell<bool> = const { Cell::new(false) };
     static ON_RT_CONTROL_THREAD: Cell<bool> = const { Cell::new(false) };
