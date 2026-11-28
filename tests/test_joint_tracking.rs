@@ -3942,11 +3942,16 @@ fn tracking_rejection_fallback_brakes_over_ticks_within_acceleration() {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.lease_timeout_ms = 600_000;
         cfg.joint_tracking = Some(lead_config(true, 0.68));
+        let p0 = cfg.arm_model.fk_f32(&q0).unwrap().p;
+        let mut q_probe = q0;
+        q_probe[1] += 0.02;
+        let down_sign = if cfg.arm_model.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0_f32 } else { -1.0_f32 };
         let (mut inner, drv) = rig_at(cfg, &q0, vec![0.0; 7]);
         let mut prev = q0.to_vec();
         prev[0] = 0.010;
+        prev[1] += down_sign * 0.010;
         let mut prev_v = vec![0.0; 7];
-        prev_v[0] = 0.40;
+        prev_v[1] = down_sign * 0.40;
         inner.tracking.record_issued(prev.clone(), prev_v);
         let mut ws = inner.config.workspace.clone().unwrap();
         ws.floor_z_m = 5.0;
