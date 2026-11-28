@@ -177,8 +177,9 @@ impl Orchestrator {
     }
 
     /// Overhead depth trigger at the centred pose: only accepts a fresh frame with a strictly
-    /// newer `frame_id > *after` and `captured_at >= since + settle_delay_s` (the settle fence of
-    /// `c.pose`), preventing stale pre-approach / start-pose frames from replacing `c.last`.
+    /// newer `frame_id > *after` and conservative capture time (`captured_at` and upstream
+    /// `policy_captured_at`) `>= since + settle_delay_s` (the settle fence of `c.pose`),
+    /// preventing stale pre-approach / start-pose frames from replacing `c.last`.
     /// Returns `(measurement, fresh_overhead_width_m)` where `fresh_overhead_width_m` is `Some`
     /// ONLY from a fresh overhead calibration or verified `two_height_fk` on the overhead
     /// detection — never from the cached start-frame measurement.
@@ -197,7 +198,8 @@ impl Orchestrator {
         if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
             let has_upstream_ts = overhead_frame.policy_captured_at.is_some();
-            let is_settled = has_upstream_ts && overhead_frame.captured_at >= not_before;
+            let is_settled = overhead_frame.captured_at >= not_before
+                && overhead_frame.policy_captured_at.is_some_and(|pt| pt >= not_before);
             if !is_new_id || !is_settled {
                 tracing::debug!(
                     "Ignoring stale/untrusted overhead depth frame id={} (after={:?}, upstream_ts={}, settled={})",

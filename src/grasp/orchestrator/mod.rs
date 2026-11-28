@@ -318,7 +318,9 @@ impl Orchestrator {
                 }
                 continue;
             }
-            if frame.captured_at < not_before {
+            if frame.captured_at < not_before
+                || frame.policy_captured_at.is_some_and(|pt| pt < not_before)
+            {
                 if last_frame > observe_until {
                     return Err(fail("TARGET_LOST", format!("No frame captured after the motion settled within {:.1} s", self.setup.lost_timeout_s)));
                 }
