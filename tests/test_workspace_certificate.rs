@@ -1,6 +1,6 @@
 //! W2-WS tests-first suite: continuous return certificate, bridge history compatibility,
-//! per-request structured wire witnesses, half-displacement jog advice, moving Park
-//! workspace-only brake hold vs dynamics/missing-feedback fault, and Cockpit UI copy.
+//! per-request structured wire witnesses, half-displacement jog advice, 1.6.1 Park fault
+//! path (J3), and Cockpit UI copy.
 
 mod common;
 
@@ -604,368 +604,6 @@ impl ArmDriver for MovingParkTestDriver {
     }
 }
 
-/// 4. Moving Park refusal:
-///    - Workspace-only blockage during moving Park braking -> non-latching torqued hold at last
-///      confirmed target (NO ServoNoBrake fault, torque ON, no unload, witness & escape minima
-///      preserved, next ticks stable, torque-off off-rest still refused).
-///    - Genuinely infeasible dynamics during moving Park braking -> retains ServoNoBrake fault.
-///    - Missing/stale feedback during moving Park braking -> retains ServoNoBrake fault.
-#[test]
-fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedback_fault() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
-    let mut q_deeper = q0;
-    q_deeper[1] += down_sign * 0.025;
-    assert!(ArmModel::REBOT_DEV_ARM.fk_f32(&q_deeper).unwrap().p[2] < p0[2] - 0.003);
-
-    let floor_z = (p0[2] + 0.005) as f32;
-
-    let make_park_cfg = || {
-        let mut cfg = base_cfg();
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        for j in &mut jt.joints {
-            j.strategy = TrackingStrategy::Position;
-        }
-        jt.joints[1].strategy = TrackingStrategy::PositionLead;
-        jt.joints[1].lag_s = 0.68;
-        jt.joints[1].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.keepout_boxes.clear();
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
-        ws.floor_z_m = floor_z;
-        cfg
-    };
-
-    // Subcase A: Workspace-only blockage with stationary measured arm (`v_meas = 0`, `prev_v` moves
-    // downward into floor_z so every dynamically feasible braking candidate deepens floor_z) ->
-    // NON-LATCHING torqued hold (G2b: moving measured arm takes the 1.6.1 fault path, tested in g2b).
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let drv_vel = drv.velocities.clone();
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down.clone());
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(
-            obs1.safety_state,
-            SafetyState::Armed,
-            "stationary-measured Park blocked only by workspace must NOT latch ServoNoBrake fault; got {:?} ({:?})",
-            obs1.safety_state,
-            obs1.fault
-        );
-        assert!(obs1.fault.is_none(), "no fault may be latched: {:?}", obs1.fault);
-        assert!(obs1.is_torqued, "torque must remain ON");
-        assert!(!inner.pending_normal_unload, "Park unload must be cancelled");
-        assert!(!obs1.disable_pending, "no unload/disable may be pending");
-        assert!(inner.tracking.fallback_ramp.is_none(), "fallback ramp must stop");
-        assert_eq!(
-            &inner.commanded_positions[..6],
-            &q0[..6],
-            "last confirmed target q0 must be retained"
-        );
-        assert!(
-            inner.commanded_velocities.iter().all(|&v| v == 0.0),
-            "commanded velocities must be zeroed"
-        );
-        assert!(
-            obs1.workspace_violation.as_ref().and_then(|d| d.constraint_id.as_deref()) == Some("floor_z"),
-            "blocking witness must be preserved: {:?}",
-            obs1.workspace_violation
-        );
-        let act = obs1.action.as_ref().expect("failed Park action");
-        assert_eq!(act.kind.as_str(), "park");
-        assert_eq!(act.state.as_str(), "failed");
-        assert_eq!(act.code.as_deref(), Some("WORKSPACE_VIOLATION"));
-        for frame in written.lock().unwrap().iter() {
-            let qf: Vec<f32> = frame.iter().map(|t| t.position).collect();
-            let z = ArmModel::REBOT_DEV_ARM.fk_f32(&qf).unwrap().p[2];
-            assert!(
-                z >= p0[2] - WORKSPACE_EPS - 1e-5,
-                "emitted hold frame deepened floor intrusion: z={z} < {}",
-                p0[2]
-            );
-        }
-
-        // Subsequent ticks remain Armed with 0 faults and torque on.
-        let obs2 = inner.tick(0.02);
-        assert_eq!(obs2.safety_state, SafetyState::Armed, "tick N+1 must stay Armed: {:?}", obs2.fault);
-        assert!(obs2.is_torqued, "tick N+1 must keep torque ON");
-
-        // Torque-off off-rest remains refused when measured velocity is non-zero.
-        *drv_vel.lock().unwrap() = v_down;
-        let _ = inner.tick(0.02);
-        let tq_res = inner.disable_torque();
-        assert!(tq_res.is_err(), "off-rest torque-off must stay refused: {tq_res:?}");
-    }
-
-    // Subcase B: Active Park workspace-refusal braking ramp with genuinely infeasible dynamics
-    // (no candidate passes dynamics to reach workspace check) -> MUST retain ServoNoBrake fault!
-    {
-        let cfg = make_park_cfg();
-        let max_v = cfg.limits[1].max_velocity;
-        let max_a = cfg.limits[1].max_acceleration;
-        let mut v_impossible = vec![0.0f32; 7];
-        v_impossible[1] = down_sign * (max_v + max_a * 0.02 + 2.0);
-        let drv = MovingParkTestDriver::new(&q0, &v_impossible);
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        inner.commanded_positions = q0.to_vec();
-        inner.target_positions = q0.to_vec();
-        inner.tracking.record_issued(q0.to_vec(), v_impossible);
-        inner.tracking.park_workspace_refusal_origin = true;
-        let ramp = inner.tracking.build_fallback_ramp(&q0, true, &cfg.limits);
-        inner.tracking.fallback_ramp = Some(ramp);
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "genuinely infeasible dynamics must retain ServoNoBrake fault, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(
-            obs.fault.as_ref().map(|f| f.code),
-            Some(FaultCode::ServoNoBrake),
-            "expected ServoNoBrake fault: {:?}",
-            obs.fault
-        );
-        assert!(obs.is_torqued, "fault retains torque");
-        assert!(written.lock().unwrap().is_empty(), "infeasible dynamics must emit no replacement frame");
-        assert!(!inner.pending_normal_unload, "no unload on fault");
-    }
-
-    // Subcase C: Missing/stale feedback during active Park workspace-refusal braking ramp -> retains ServoNoBrake!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
-        let fresh_flag = drv.feedback_fresh.clone();
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        inner.commanded_positions = q0.to_vec();
-        inner.target_positions = q0.to_vec();
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        inner.tracking.park_workspace_refusal_origin = true;
-        let ramp = inner.tracking.build_fallback_ramp(&q0, true, &cfg.limits);
-        inner.tracking.fallback_ramp = Some(ramp);
-        // Make hardware feedback stale (>100 ms) so fresh_meas == false during fallback evaluation.
-        *fresh_flag.lock().unwrap() = false;
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "stale/missing feedback during moving Park braking must latch ServoNoBrake fault, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(
-            obs.fault.as_ref().map(|f| f.code),
-            Some(FaultCode::ServoNoBrake),
-            "expected ServoNoBrake fault on stale feedback: {:?}",
-            obs.fault
-        );
-        assert!(obs.is_torqued, "fault retains torque");
-        assert!(!inner.pending_normal_unload, "no unload on fault");
-    }
-
-    // Subcase D (F3b): Workspace-only blockage during stationary-measured Park when hold validation
-    // forbids reissuing prev_confirmed (last confirmed pose already violated a tighter recorded
-    // escape minimum) -> MUST fault immediately (ServoNoBrake, as 1.6.1), torque ON, NO replacement
-    // frame, and hold-unconfirmed reported!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        // Simulate an already-recorded tighter escape minimum (0.0 m on floor_z) in the Park
-        // keepout_only depth channel so reissuing q0 (5 mm below floor_z) fails hold validation
-        // and cannot be confirmed!
-        let ws = cfg.workspace.as_ref().unwrap();
-        let mut tmp_bufs = armd::chain::EvalBufs::default();
-        tmp_bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
-        let eval = armd::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
-            &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut tmp_bufs, true,
-        );
-        let zeros_buf = eval.alloc_buf();
-        eval.recycle(&mut tmp_bufs);
-        inner.tracking.ws_keepout_min_depths = Some((inner.workspace_revision, zeros_buf));
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "F3b: unconfirmed Park hold must fault immediately, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(
-            obs.fault.as_ref().map(|f| f.code),
-            Some(FaultCode::ServoNoBrake),
-            "F3b: expected ServoNoBrake fault on unconfirmed hold: {:?}",
-            obs.fault
-        );
-        assert!(obs.is_torqued, "torque remains ON on fault");
-        assert!(written.lock().unwrap().is_empty(), "no replacement frame may be emitted when hold is unconfirmed");
-        assert!(!inner.tracking.park_hold_active, "unconfirmed hold must NOT set park_hold_active");
-        let act = obs.action.as_ref().expect("failed Park action");
-        assert!(
-            act.reason.as_deref().is_some_and(|r| r.contains("hold could not be confirmed")),
-            "Park action must report hold-unconfirmed: {act:?}"
-        );
-        assert!(
-            obs.workspace_violation.as_ref().and_then(|d| d.reason.as_deref()).is_some_and(|r| r.contains("hold could not be confirmed")),
-            "workspace_violation must report hold-unconfirmed: {:?}",
-            obs.workspace_violation
-        );
-    }
-
-    // Subcase E: Moving Park with a VALID braking candidate (horizontal J1 velocity at constant Z):
-    // Park's desired downward command `q_deeper` is blocked by `floor_z` (cancelling unload and
-    // entering fallback braking), then J1 decelerates cleanly at constant Z -> emits valid braking
-    // frame, stays Armed, torque ON, 0 faults, no unload!
-    {
-        let cfg = make_park_cfg();
-        let mut v_horiz = vec![0.0f32; 7];
-        v_horiz[0] = 0.25;
-        let drv = MovingParkTestDriver::new(&q0, &v_horiz);
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_horiz);
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "valid brake during moving Park must stay Armed: {:?}", obs1.fault);
-        assert!(obs1.fault.is_none(), "no fault on valid Park brake: {:?}", obs1.fault);
-        assert!(obs1.is_torqued, "torque stays ON");
-        assert!(!inner.pending_normal_unload, "Park unload cancelled");
-        assert!(!written.lock().unwrap().is_empty(), "valid braking candidate must emit a braking frame");
-        for frame in written.lock().unwrap().iter() {
-            let qf: Vec<f32> = frame.iter().map(|t| t.position).collect();
-            let z = ArmModel::REBOT_DEV_ARM.fk_f32(&qf).unwrap().p[2];
-            assert!(z >= p0[2] - WORKSPACE_EPS - 1e-5, "emitted valid brake frame must not deepen floor_z: z={z} < {}", p0[2]);
-        }
-    }
-
-    // Subcase F (F9): Mixed-candidate failure-cause accumulation across braking candidates —
-    // Force exact order: Candidate 0 (`brake_only = false`, `bounded_servo_step` toward `q_hold`)
-    // projects `pq[0] = max_position + 0.0002` back to `q_hold[0] = max_position` (v = -0.01,
-    // a = -0.5 <= max_a, dynamically feasible!) and is blocked by geometric workspace (`floor_z`),
-    // while Candidate 1 (`brake_only = true`) keeps `q_c[0] = pq[0] > max_position + 1e-5` and
-    // fails dynamics (`StepOutsideLimits { joint: 1 }`). Candidate 1's dynamics error MUST NOT
-    // overwrite Candidate 0's geometric workspace refusal!
-    {
-        let cfg = make_park_cfg();
-        let mut pq_over = q0;
-        pq_over[0] = cfg.limits[0].max_position + 0.0002; // within POS_EPS=1e-3 of bounded_servo_step, > 1e-5 of fallback_dynamics_ok!
-        let mut q_hold_in = q0;
-        q_hold_in[0] = cfg.limits[0].max_position;
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-
-        // Verify the fixture genuinely forces Candidate 0 feasible-in-dynamics & Candidate 1 StepOutsideLimits!
-        let (q_cand0_j0, _, _) = SupervisorInner::bounded_servo_step(
-            pq_over[0], q_hold_in[0], 0.0, 0.02, &cfg.limits[0],
-        )
-        .expect("Candidate 0 must have a valid bounded_servo_step pulling J1 inside limits");
-        let v_c0 = (f64::from(q_cand0_j0) - f64::from(pq_over[0])) / 0.02;
-        let a_c0 = v_c0 / 0.02;
-        assert!(
-            q_cand0_j0 <= cfg.limits[0].max_position + 1e-5
-                && v_c0.abs() <= f64::from(cfg.limits[0].max_velocity)
-                && a_c0.abs() <= f64::from(cfg.limits[0].max_acceleration),
-            "Candidate 0 J1 must satisfy dynamics: q={q_cand0_j0} v={v_c0} a={a_c0}"
-        );
-        assert!(
-            pq_over[0] > cfg.limits[0].max_position + 1e-5,
-            "Candidate 1 (brake_only, pv[0]=0 -> q_c[0]=pq[0]) must fail StepOutsideLimits"
-        );
-
-        let drv = MovingParkTestDriver::new(&pq_over, &[0.0; 7]);
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = pq_over.to_vec();
-        inner.commanded_positions = pq_over.to_vec();
-        inner.target_positions = pq_over.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(pq_over.to_vec(), v_down);
-        inner.tracking.park_workspace_refusal_origin = true;
-        // Pre-populate Park workspace_violation so entering park_workspace_hold_on_brake_block_rt
-        // appends "; hold could not be confirmed" (whereas if Candidate 1's StepOutsideLimits had
-        // hidden Candidate 0's workspace refusal, the normal fault path would NOT enter
-        // park_workspace_hold_on_brake_block_rt and would format "outside its limits" instead!).
-        inner.workspace_violation = Some(armd::kinematics::WorkspaceViolationDetail {
-            constraint_id: Some("floor_z".into()),
-            geometry_id: Some("end_origin".into()),
-            violation_phase: Some("park".into()),
-            reason: Some("end_origin below floor_z".into()),
-        });
-        let ramp = inner.tracking.build_fallback_ramp(&q_hold_in, true, &cfg.limits);
-        inner.tracking.fallback_ramp = Some(ramp);
-
-        let obs = inner.tick(0.02);
-        // Entering park_workspace_hold_on_brake_block_rt proves Candidate 0's geometric workspace
-        // refusal was preserved over Candidate 1's StepOutsideLimits; then hold validation rejects
-        // pq_over[0] > max_position and faults with "hold could not be confirmed" (F3b)!
-        assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "pq_over outside limits cannot be confirmed -> Fault");
-        let fault_msg = obs.fault.as_ref().map(|f| f.message.as_str()).unwrap_or("");
-        assert!(
-            fault_msg.contains("Park hold could not be confirmed"),
-            "F9: Candidate 0 geometric workspace refusal must win over Candidate 1 StepOutsideLimits and enter Park hold path; got fault={fault_msg:?}"
-        );
-        assert!(
-            obs.workspace_violation
-                .as_ref()
-                .and_then(|d| d.reason.as_deref())
-                .is_some_and(|r| r.contains("hold could not be confirmed")),
-            "F9: expected hold-unconfirmed suffix from Park hold path: {:?}",
-            obs.workspace_violation
-        );
-    }
-}
-
 /// 5. Curved between-knot clearance exit and re-entry (both owners):
 ///    Start is intruding `floor_z` by ~2 mm and goal is intruding by ~1 mm (valid endpoint partial
 ///    return!), while mid-move the arm arcs UP into clearance (`z > floor_z + 1 mm`) and then
@@ -1150,14 +788,14 @@ fn cockpit_w2ws_i18n_and_advice_strings_present() {
     let en_js = include_str!("../src/api/cockpit/i18n/en.js");
     let zh_js = include_str!("../src/api/cockpit/i18n/zh.js");
     let core_js = include_str!("../src/api/cockpit/shared/core.js");
-    let safety_js = include_str!("../src/api/cockpit/panels/motion/safety.js");
 
     assert!(en_js.contains("Return path unverified near {constraint}. Try {jog}."));
     assert!(zh_js.contains("{constraint} 附近的回程路径未能验证。请尝试{jog}。"));
     assert!(en_js.contains("Park blocked by {constraint}. Torque remains on. Once the arm is still, jog clear before retrying Park."));
     assert!(zh_js.contains("收纳受{constraint}阻挡，电机仍保持使能。机械臂停止后，请点动避开，再重试收纳。"));
+    assert!(!en_js.contains("toast.park_hold_unconfirmed"));
+    assert!(!zh_js.contains("toast.park_hold_unconfirmed"));
     assert!(core_js.contains("return_unverified") && core_js.contains("advice"));
-    assert!(safety_js.contains("hold_unconfirmed"));
 
     // Execute the real Cockpit formatting functions in Node for both EN and ZH and verify exact
     // output plus zero side-effect RPC / fetch calls (display-only advice).
@@ -1205,20 +843,18 @@ function makeCtx(lang) {
   vm.runInContext(mSafety[0], ctx);
   return ctx;
 }
-for (const [lang, expAdv, expNoAdv, expPark, expUnconf] of [
+for (const [lang, expAdv, expNoAdv, expPark] of [
   [
     'en',
     "Return path unverified near keepout:corner. Try J2 +0.020 rad.",
     "Return path unverified near keepout:corner.",
     "Park blocked by floor_z. Torque remains on. Once the arm is still, jog clear before retrying Park.",
-    "Park blocked by floor_z. Torque remains on. Once the arm is still, jog clear before retrying Park. Hold position could not be confirmed.",
   ],
   [
     'zh',
     "keepout:corner 附近的回程路径未能验证。请尝试J2 +0.020 rad。",
     "keepout:corner 附近的回程路径未能验证。",
     "收纳受floor_z阻挡，电机仍保持使能。机械臂停止后，请点动避开，再重试收纳。",
-    "收纳受floor_z阻挡，电机仍保持使能。机械臂停止后，请点动避开，再重试收纳。 未能确认保持位置。",
   ],
 ]) {
   const ctx = makeCtx(lang);
@@ -1237,8 +873,6 @@ for (const [lang, expAdv, expNoAdv, expPark, expUnconf] of [
   if (s2 !== expNoAdv) throw new Error(lang + ' no-advice mismatch: ' + JSON.stringify(s2) + ' != ' + JSON.stringify(expNoAdv));
   const p1 = ctx.formatParkWorkspaceBlocked({ constraint_id: 'floor_z', reason: 'end_origin below floor' });
   if (p1 !== expPark) throw new Error(lang + ' park mismatch: ' + JSON.stringify(p1) + ' != ' + JSON.stringify(expPark));
-  const p2 = ctx.formatParkWorkspaceBlocked({ constraint_id: 'floor_z', reason: 'end_origin below floor; hold could not be confirmed' });
-  if (p2 !== expUnconf) throw new Error(lang + ' park unconfirmed mismatch: ' + JSON.stringify(p2) + ' != ' + JSON.stringify(expUnconf));
 }
 if (rpcCalls !== 0) throw new Error('Cockpit formatting must never auto-execute commands');
 "#;
@@ -1451,7 +1085,7 @@ fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unver
 
     let mut v_horiz = vec![0.0f32; 7];
     v_horiz[0] = 0.15;
-    for park_origin in [false, true] {
+    for keepout_only in [false, true] {
         let drv = MovingParkTestDriver::new(&q0, &v_horiz);
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
         inner.lease_enabled = false;
@@ -1461,20 +1095,19 @@ fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unver
         inner.commanded_positions = q0.to_vec();
         inner.target_positions = q0.to_vec();
         inner.tracking.record_issued(q0.to_vec(), v_horiz.clone());
-        inner.tracking.park_workspace_refusal_origin = park_origin;
-        let ramp = inner.tracking.build_fallback_ramp(&q0, park_origin, &cfg.limits);
+        let ramp = inner.tracking.build_fallback_ramp(&q0, keepout_only, &cfg.limits);
         inner.tracking.fallback_ramp = Some(ramp);
 
         let obs = inner.tick(0.02);
         assert!(
             matches!(obs.safety_state, SafetyState::Fault(_)),
-            "F2 (park_origin={park_origin}): >256-slot braking fallback must fail closed (Fault), got {:?}",
+            "F2 (keepout_only={keepout_only}): >256-slot braking fallback must fail closed (Fault), got {:?}",
             obs.safety_state
         );
         assert_eq!(
             obs.fault.as_ref().map(|f| f.code),
             Some(FaultCode::ServoNoBrake),
-            "F2 (park_origin={park_origin}): expected ServoNoBrake fault: {:?}",
+            "F2 (keepout_only={keepout_only}): expected ServoNoBrake fault: {:?}",
             obs.fault
         );
         let reason = obs
@@ -1484,250 +1117,8 @@ fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unver
             .unwrap_or("");
         assert!(
             reason.to_ascii_lowercase().contains("unverified"),
-            "F2 (park_origin={park_origin}): expected return_unverified witness detail, got {:?}",
+            "F2 (keepout_only={keepout_only}): expected return_unverified witness detail, got {:?}",
             obs.workspace_violation
-        );
-    }
-}
-
-/// F3: Multi-tick Park hold contract:
-/// (a) ReturnUnverified / budget exhaustion during moving Park braking -> Fault (NOT hold);
-/// (b) Unconfirmed hold (hold validation failure or driver write error) -> Fault immediately;
-/// (c) Confirmed hold stays Armed over multiple settled ticks, faults if measured pose drifts
-///     deeper into a box by `> WORKSPACE_EPS`, and faults if the arm fails to settle within deadline.
-#[test]
-fn f3_park_hold_multi_tick_unconfirmed_faults_budget_faults_and_measured_drift_faults() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] {
-        1.0f32
-    } else {
-        -1.0f32
-    };
-    let mut q_deeper = q0;
-    q_deeper[1] += down_sign * 0.025;
-    let floor_z = (p0[2] + 0.005) as f32;
-
-    let make_park_cfg = || {
-        let mut cfg = base_cfg();
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        for j in &mut jt.joints {
-            j.strategy = TrackingStrategy::Position;
-        }
-        jt.joints[1].strategy = TrackingStrategy::PositionLead;
-        jt.joints[1].lag_s = 0.68;
-        jt.joints[1].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.keepout_boxes.clear();
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
-        ws.floor_z_m = floor_z;
-        cfg
-    };
-
-    // (3a) ReturnUnverified (keepout corner exhausting 8-cell budget) during moving Park braking
-    // MUST take the existing ServoNoBrake fault path rather than non-latching Park hold.
-    {
-        let mut cfg = make_park_cfg();
-        let mut v_diag = vec![0.0f32; 7];
-        // Pick velocities well above `max_acceleration * dt` so BOTH braking candidates advance by
-        // the exact decelerated step `q_brake` across the corner placed at `0.5 * (q0 + q_brake)`.
-        v_diag[0] = cfg.limits[0].max_acceleration * 0.02 + 0.35;
-        v_diag[1] = -down_sign * (cfg.limits[1].max_acceleration * 0.02 + 0.25);
-        let q_brake: [f32; 7] = std::array::from_fn(|j| {
-            if j >= 6 { return q0[j]; }
-            let dv = cfg.limits[j].max_acceleration * 0.02;
-            let vn = if v_diag[j] > 0.0 { (v_diag[j] - dv).max(0.0) } else { (v_diag[j] + dv).min(0.0) };
-            q0[j] + vn * 0.02
-        });
-        let q_mid: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_brake[i]));
-        let p_mid = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid).unwrap().p;
-        let p_step = ArmModel::REBOT_DEV_ARM.fk_f32(&q_brake).unwrap().p;
-        let (dx, dy) = (p_step[0] - p0[0], p_step[1] - p0[1]);
-        assert!(dx.abs() > 1e-4 && dy.abs() > 1e-4, "expected diagonal XY braking step: dx={dx} dy={dy}");
-        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid[0] };
-        let x_hi = if dx > 0.0 { p_mid[0] } else { p0[0] + 0.15 };
-        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid[1] };
-        let y_hi = if dy > 0.0 { p_mid[1] } else { p0[1] + 0.15 };
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.floor_z_m = -2.0; // keepout corner is the only active constraint
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "park_unverified_corner".into(),
-            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
-            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
-        });
-        // Confirm the corner actually produces ReturnUnverified (NOT Violation or Ok) on q0 -> q_brake.
-        {
-            let ws_ref = cfg.workspace.as_ref().unwrap();
-            let mut b = armd::chain::EvalBufs::default();
-            b.prepare_for(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset);
-            let ev = armd::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
-                &cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset, &mut b, true,
-            );
-            let mut c0 = ev.alloc_buf();
-            ev.eval_into(&q0, &mut c0, "f3a").unwrap();
-            let mut md = ev.init_min_depths(&c0);
-            let mut bud = armd::chain::RtCertBudget::default_rt();
-            let err = ev
-                .certify_linear_step_rt(&q0, &q_brake, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "f3a", &mut b)
-                .expect_err("corner must fail closed with ReturnUnverified");
-            assert!(
-                matches!(
-                    err.kind,
-                    armd::chain::WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
-                        if witness.kind == armd::chain::ReturnWitnessKind::ReturnUnverified
-                ),
-                "F3a setup must trigger ReturnUnverified, got {:?}",
-                err.kind
-            );
-            ev.recycle(&mut b);
-        }
-        let drv = MovingParkTestDriver::new(&q0, &v_diag);
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        inner.commanded_positions = q0.to_vec();
-        inner.target_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_diag);
-        inner.tracking.park_workspace_refusal_origin = true;
-        let ramp = inner.tracking.build_fallback_ramp(&q0, true, &cfg.limits);
-        inner.tracking.fallback_ramp = Some(ramp);
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "F3a: ReturnUnverified during moving Park braking must fault, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
-    }
-
-    // (3b) Unconfirmed hold (hold validation fails OR driver write fails) MUST fault immediately.
-    for write_err in [false, true] {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let reject_writes = drv.reject_writes.clone();
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        if write_err {
-            *reject_writes.lock().unwrap() = true;
-        } else {
-            let ws = cfg.workspace.as_ref().unwrap();
-            let mut tmp_bufs = armd::chain::EvalBufs::default();
-            tmp_bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
-            let eval = armd::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
-                &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut tmp_bufs, true,
-            );
-            let zeros_buf = eval.alloc_buf();
-            eval.recycle(&mut tmp_bufs);
-            inner.tracking.ws_keepout_min_depths = Some((inner.workspace_revision, zeros_buf));
-        }
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "F3b (write_err={write_err}): unconfirmed Park hold must fault immediately, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
-        assert!(obs.is_torqued, "torque remains ON on fault");
-        assert!(written.lock().unwrap().is_empty(), "no replacement frame on unconfirmed hold");
-    }
-
-    // (3c-i) Confirmed Park hold across multiple ticks: stays Armed while settled at q0,
-    // then FAULTS as soon as measured pose drifts > WORKSPACE_EPS deeper into floor_z.
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let drv_pos = drv.positions.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "tick 1 enters confirmed hold: {:?}", obs1.fault);
-        // Arm stays at rest at q0 on tick 2..4 -> must remain Armed.
-        for tick_no in 2..=4 {
-            let obs = inner.tick(0.02);
-            assert_eq!(obs.safety_state, SafetyState::Armed, "tick {tick_no} settled hold must stay Armed: {:?}", obs.fault);
-        }
-        // Tick 5: measured pose sags deeper into floor_z by > 2 mm (> WORKSPACE_EPS) -> MUST FAULT!
-        let mut q_sag = q0;
-        q_sag[1] += down_sign * 0.015;
-        assert!(ArmModel::REBOT_DEV_ARM.fk_f32(&q_sag).unwrap().p[2] < p0[2] - 0.001);
-        *drv_pos.lock().unwrap() = q_sag.to_vec();
-        let obs5 = inner.tick(0.02);
-        assert!(
-            matches!(obs5.safety_state, SafetyState::Fault(_)),
-            "F3c-i: measured drift deeper into box during Park hold MUST fault, got {:?}",
-            obs5.safety_state
-        );
-    }
-
-    // (3c-ii) Confirmed Park hold where arm never settles (disturbance velocity stays > 0.05 rad/s
-    // after hold entry) past the 1.5 s sim-time settle deadline -> MUST FAULT without sleep!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let drv_vel = drv.velocities.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down.clone());
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "tick 1 enters confirmed hold: {:?}", obs1.fault);
-        // Arm keeps moving/oscillating (|v| = 0.15 > 0.05) on subsequent ticks so it never settles;
-        // advancing > 1.5 s in sim/control time MUST fault without wall-clock sleep.
-        *drv_vel.lock().unwrap() = v_down;
-        let mut faulted = false;
-        for _ in 0..85 {
-            let obs = inner.tick(0.02);
-            if matches!(obs.safety_state, SafetyState::Fault(_)) {
-                faulted = true;
-                break;
-            }
-        }
-        assert!(
-            faulted,
-            "F3c-ii: unsettled Park hold past 1.5 s sim-time settle deadline MUST fault"
         );
     }
 }
@@ -2077,435 +1468,6 @@ fn g1_cancelling_two_joint_execution_rounding_refused_or_subdivided() {
     }
 }
 
-/// G2: Park workspace hold scope cut:
-/// (2a) Geometric violation + later ReturnUnverified in same fallback evaluation -> Fault (not hold);
-/// (2b-i) Moving measured arm (`|v| > 0.05`) -> 1.6.1 ServoNoBrake fault (not hold);
-/// (2b-ii) Moving tracking candidate during active Park hold -> Fault (not ordinary bridge);
-/// (2c-i) Full-workspace entry snapshot >256 slots (max_reach) while Park keepout_only fits <=256
-///        -> Fault with 0 frames written;
-/// (2c-ii) Confirmed Park hold MUST NOT overwrite `self.tracking.ws_min_depths`;
-/// (2c-iii) `TickOutput::Deferred` during Park hold MUST NOT clear hold baseline, and settle
-///          deadline runs in sim/control time (`self.sim_time_s`), not wall-clock `Instant`.
-#[test]
-fn g2_park_hold_scope_cut_stationary_unresolved_prewrite_and_deferred() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
-    let floor_z = (p0[2] + 0.005) as f32;
-
-    let make_park_cfg = || {
-        let mut cfg = base_cfg();
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        for j in &mut jt.joints {
-            j.strategy = TrackingStrategy::Position;
-        }
-        jt.joints[1].strategy = TrackingStrategy::PositionLead;
-        jt.joints[1].lag_s = 0.68;
-        jt.joints[1].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.keepout_boxes.clear();
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
-        ws.floor_z_m = floor_z;
-        cfg
-    };
-
-    // (2a) Candidate 0 (`brake_only=false`) hits a proven geometric keep-out violation while
-    // Candidate 1 (`brake_only=true`) hits ReturnUnverified -> MUST fault (unresolved beats geometric!).
-    {
-        let mut cfg = make_park_cfg();
-        let mut v_prev = vec![0.0f32; 7];
-        v_prev[0] = cfg.limits[0].max_acceleration * 0.02 + 0.35;
-        v_prev[1] = -down_sign * (cfg.limits[1].max_acceleration * 0.02 + 0.25);
-        // Compute exact Candidate 1 (`brake_only=true`) pose from pq = q0:
-        let q_c1: [f32; 7] = std::array::from_fn(|j| {
-            if j >= 6 { return q0[j]; }
-            let dv = cfg.limits[j].max_acceleration * 0.02;
-            let vn = if v_prev[j] > 0.0 { (v_prev[j] - dv).max(0.0) } else { (v_prev[j] + dv).min(0.0) };
-            q0[j] + vn * 0.02
-        });
-        // Set measured pose slightly ahead along +J1/-down_sign J2 so supervisor's real Park rejection
-        // path sets `q_hold = measured` -> Candidate 0 (`bounded_servo_step`) accelerates forward to
-        // q_c0 while Candidate 1 (`brake_only=true`) decelerates to q_c1!
-        let mut q_meas = q0;
-        q_meas[0] = q0[0] + 0.025;
-        q_meas[1] = q0[1] - down_sign * 0.020;
-        let q_c0: [f32; 7] = std::array::from_fn(|j| {
-            if j >= 6 { return q0[j]; }
-            SupervisorInner::bounded_servo_step(q0[j], q_meas[j], v_prev[j], 0.02, &cfg.limits[j])
-                .expect("bounded_servo_step")
-                .0
-        });
-        let p_c0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_c0).unwrap().p;
-        let p_c1 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_c1).unwrap().p;
-        let q_mid1: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_c1[i]));
-        let p_mid1 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid1).unwrap().p;
-        let (dx, dy) = (p_c1[0] - p0[0], p_c1[1] - p0[1]);
-        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid1[0] };
-        let x_hi = if dx > 0.0 { p_mid1[0] } else { p0[0] + 0.15 };
-        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid1[1] };
-        let y_hi = if dy > 0.0 { p_mid1[1] } else { p0[1] + 0.15 };
-        let dist_c0_c1 = ((p_c0[0] - p_c1[0]).powi(2) + (p_c0[1] - p_c1[1]).powi(2) + (p_c0[2] - p_c1[2]).powi(2)).sqrt();
-        assert!(dist_c0_c1 > 1e-4, "c0 and c1 must differ: p_c0={p_c0:?} p_c1={p_c1:?}");
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.floor_z_m = -2.0;
-        let r0 = (dist_c0_c1 * 0.35).min(0.0015);
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "g2a_cand0_geom".into(),
-            min_m: [(p_c0[0] - r0) as f32, (p_c0[1] - r0) as f32, (p_c0[2] - r0) as f32],
-            max_m: [(p_c0[0] + r0) as f32, (p_c0[1] + r0) as f32, (p_c0[2] + r0) as f32],
-        });
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "g2a_cand1_corner".into(),
-            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
-            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
-        });
-        // Confirm Candidate 0 gives Violation and Candidate 1 gives ReturnUnverified!
-        {
-            let ws_ref = cfg.workspace.as_ref().unwrap();
-            let mut b = armd::chain::EvalBufs::default();
-            b.prepare_for(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset);
-            let ev = armd::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
-                &cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset, &mut b, true,
-            );
-            let mut c0 = ev.alloc_buf();
-            ev.eval_into(&q0, &mut c0, "g2a").unwrap();
-            let md0 = ev.init_min_depths(&c0);
-            let mut md = md0.clone();
-            let mut bud = armd::chain::RtCertBudget::default_rt();
-            let e0 = ev.certify_linear_step_rt(&q0, &q_c0, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "g2a", &mut b).unwrap_err();
-            assert!(
-                matches!(e0.kind, armd::chain::WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == armd::chain::ReturnWitnessKind::Violation),
-                "G2a setup: Candidate 0 must be proven Violation, got {:?}", e0.kind
-            );
-            let mut md1 = md0.clone();
-            let mut bud1 = armd::chain::RtCertBudget::default_rt();
-            let e1 = ev.certify_linear_step_rt(&q0, &q_c1, 0, c0.as_slice(), md1.as_mut_slice(), &mut bud1, "g2a", &mut b).unwrap_err();
-            assert!(
-                matches!(e1.kind, armd::chain::WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == armd::chain::ReturnWitnessKind::ReturnUnverified),
-                "G2a setup: Candidate 1 must be ReturnUnverified, got {:?}", e1.kind
-            );
-            ev.recycle(&mut b);
-        }
-        // Trigger through the real Park ramp-out rejection path (`pending_normal_unload = true`,
-        // `commanded_positions = q_meas` -> ramp-out steps to q_c0, hits g2a_cand0_geom, sets
-        // `fallback_prev_confirmed = q0` and evaluates Candidate 0 [Violation] + Candidate 1 [ReturnUnverified]!).
-        let drv = MovingParkTestDriver::new(&q_meas, &[0.0; 7]);
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q_meas.to_vec();
-        inner.commanded_positions = q_meas.to_vec();
-        inner.target_positions = q_meas.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_prev);
-        inner.pending_normal_unload = true;
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "G2(a): earlier geometric Violation + later ReturnUnverified MUST fault (not Armed hold), got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
-    }
-}
-
-/// G2(b): Moving measured arm (`|v| > 0.05`) and moving tracking candidate during active Park hold
-/// MUST both take the existing 1.6.1 fault path.
-#[test]
-fn g2b_park_hold_rejects_moving_arm_and_moving_candidate() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
-    let mut q_deeper = q0;
-    q_deeper[1] += down_sign * 0.025;
-    let floor_z = (p0[2] + 0.005) as f32;
-    let make_park_cfg = || {
-        let mut cfg = base_cfg();
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
-        jt.joints[1].strategy = TrackingStrategy::PositionLead;
-        jt.joints[1].lag_s = 0.68;
-        jt.joints[1].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.keepout_boxes.clear();
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
-        ws.floor_z_m = floor_z;
-        cfg
-    };
-
-    // (2b-i) Moving measured arm (`|v_meas| = 0.15 > 0.05`) during Park workspace-blocked brake -> 1.6.1 Fault!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "G2(b-i): moving measured arm (|v|=0.15 > 0.05) MUST take 1.6.1 Fault path, got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
-        assert!(written.lock().unwrap().is_empty(), "G2(b-i): moving fault must emit 0 frames");
-    }
-
-    // (2b-ii) Moving tracking candidate during active confirmed Park hold -> MUST fault!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary arm enters confirmed Park hold");
-        assert!(inner.tracking.park_hold_active);
-        // Shift nominal commanded_positions slightly upward (with no trajectory/servo) so candidate moves!
-        inner.commanded_positions[1] -= down_sign * 0.002;
-        inner.target_positions = inner.commanded_positions.clone();
-        let obs2 = inner.tick(0.02);
-        assert!(
-            matches!(obs2.safety_state, SafetyState::Fault(_)),
-            "G2(b-ii): moving candidate during active Park hold MUST fault, got {:?}",
-            obs2.safety_state
-        );
-    }
-}
-
-/// G2(c): Full-workspace entry snapshot validated BEFORE writing hold frame (0 frames on overflow),
-/// hold confirmation never overwrites `ws_min_depths`, `Deferred` never clears hold baseline, and
-/// settle deadline advances in `sim_time_s` (not wall-clock `Instant`).
-#[test]
-fn g2c_park_hold_prewrite_validation_preserves_minima_deferred_and_sim_time() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
-    let mut q_deeper = q0;
-    q_deeper[1] += down_sign * 0.025;
-    let floor_z = (p0[2] + 0.005) as f32;
-    let make_park_cfg = || {
-        let mut cfg = base_cfg();
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
-        jt.joints[1].strategy = TrackingStrategy::PositionLead;
-        jt.joints[1].lag_s = 0.68;
-        jt.joints[1].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-        let ws = cfg.workspace.as_mut().unwrap();
-        ws.keepout_boxes.clear();
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
-        ws.floor_z_m = floor_z;
-        cfg
-    };
-
-    // (2c-i) Full-workspace entry snapshot overflows >256 slots (`max_reach_m = Some(1.0)` gives 257 slots)
-    // while Park keepout_only fits `256 <= 256` -> MUST validate BEFORE writing and emit 0 frames!
-    {
-        let mut cfg = make_park_cfg();
-        let ws = cfg.workspace.as_mut().unwrap();
-        // 16 end points × (7 box/floor + 9 keepout) = 256 keepout_only slots; +1 max_reach = 257 full slots!
-        ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.0005, 0.0, 0.0]).collect();
-        ws.max_reach_m = Some(1.5);
-        ws.floor_z_m = -2.0;
-        // Put 1 blocking keepout box right below end_origin (along down_sign) + 8 far boxes = 9 keepouts.
-        let p_deep = ArmModel::REBOT_DEV_ARM.fk_f32(&q_deeper).unwrap().p;
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "g2c_block".into(),
-            min_m: [(p0[0] - 0.15) as f32, (p0[1] - 0.15) as f32, (p_deep[2] - 0.10) as f32],
-            max_m: [(p0[0] + 0.15) as f32, (p0[1] + 0.15) as f32, (p0[2] + 0.005) as f32],
-        });
-        for bi in 1..9 {
-            let b = 2.0 + bi as f32 * 0.15;
-            ws.keepout_boxes.push(KeepoutBox {
-                name: format!("g2c_far_{bi}"),
-                min_m: [b, b, b],
-                max_m: [b + 0.05, b + 0.05, b + 0.05],
-            });
-        }
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let written = drv.written.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "G2(c-i): 257-slot full workspace overflow must fault: {:?}",
-            obs.safety_state
-        );
-        assert_eq!(
-            written.lock().unwrap().len(),
-            0,
-            "G2(c-i): full-workspace entry validation MUST run BEFORE writing hold frame (expected 0 frames!)"
-        );
-    }
-
-    // (2c-ii) Confirmed Park hold MUST NOT overwrite existing `self.tracking.ws_min_depths`, AND
-    // (2c-iii) `TickOutput::Deferred` MUST NOT clear hold baseline, AND settle deadline runs in sim_time_s!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let drv_pos = drv.positions.clone();
-        let defer_writes = drv.defer_writes.clone();
-        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        // Pre-seed full-workspace escape minima slightly shallower than q0 (within WORKSPACE_EPS = 1e-4
-        // so q0 is non-deepening, yet measurably distinct from d(q0) by 5e-5 m!).
-        let sentinel_depth = {
-            let ws = cfg.workspace.as_ref().unwrap();
-            let mut tb = armd::chain::EvalBufs::default();
-            tb.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
-            let ev = armd::chain::WorkspaceEvaluator::new_with_tcp_in(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut tb);
-            let mut c0 = ev.alloc_buf();
-            ev.eval_into(&q0, &mut c0, "g2c_seed").unwrap();
-            let mut md = ev.init_min_depths(&c0);
-            let d0 = md.as_slice()[0];
-            assert!(d0 > 0.004, "floor_z depth at q0 must be > 4 mm: {d0}");
-            md.as_mut_slice()[0] = d0 - 5.0e-5;
-            let sent = md.as_slice()[0];
-            ev.recycle(&mut tb);
-            inner.tracking.record_issued_with_ws_depths(
-                q0.to_vec(),
-                v_down.clone(),
-                Some((inner.workspace_revision, md)),
-                None,
-            );
-            sent
-        };
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary hold confirmed: {:?}", obs1.fault);
-        let got_depth = inner
-            .tracking
-            .ws_min_depths
-            .as_ref()
-            .expect("ws_min_depths must stay intact")
-            .1
-            .as_slice()[0];
-        assert!(
-            (got_depth - sentinel_depth).abs() < 1e-12,
-            "G2(c-ii): hold confirmation MUST NOT overwrite ws_min_depths (expected {sentinel_depth}, got {got_depth})"
-        );
-
-        // Now trigger TickOutput::Deferred on tick 2: MUST NOT clear park_hold_active or entry baseline!
-        *defer_writes.lock().unwrap() = true;
-        let obs_def = inner.tick(0.02);
-        assert_eq!(obs_def.safety_state, SafetyState::Armed, "Deferred tick must stay Armed");
-        assert!(
-            inner.tracking.park_hold_active,
-            "G2(c-iii): TickOutput::Deferred MUST NOT clear park_hold_active baseline"
-        );
-        *defer_writes.lock().unwrap() = false;
-        // Tick 3: measured pose sags deeper into floor_z -> MUST FAULT against preserved hold-entry baseline!
-        let mut q_sag = q0;
-        q_sag[1] += down_sign * 0.015;
-        *drv_pos.lock().unwrap() = q_sag.to_vec();
-        let obs_sag = inner.tick(0.02);
-        assert!(
-            matches!(obs_sag.safety_state, SafetyState::Fault(_)),
-            "G2(c-iii): drift after Deferred tick MUST still fault against preserved hold baseline, got {:?}",
-            obs_sag.safety_state
-        );
-    }
-
-    // (2c-iii sim_time_s settle deadline): Arm enters hold stationary then oscillates (`|v|=0.15 > 0.05`)
-    // without settling -> MUST fault after >1.5 s of `sim_time_s` (80 ticks × 0.02 s) with ZERO wall-clock sleep!
-    {
-        let cfg = make_park_cfg();
-        let mut v_down = vec![0.0f32; 7];
-        v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
-        let drv_vel = drv.velocities.clone();
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        inner.lease_enabled = false;
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
-        inner.measured_positions = q0.to_vec();
-        let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down.clone());
-        inner.commanded_positions = q_deeper.to_vec();
-        inner.target_positions = q_deeper.to_vec();
-        inner.pending_normal_unload = true;
-
-        let obs1 = inner.tick(0.02);
-        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary arm enters Park hold");
-        *drv_vel.lock().unwrap() = v_down;
-        let mut faulted = false;
-        for _ in 0..85 {
-            let obs = inner.tick(0.02);
-            if matches!(obs.safety_state, SafetyState::Fault(_)) {
-                faulted = true;
-                break;
-            }
-        }
-        assert!(
-            faulted,
-            "G2(c-iii): unsettled Park hold MUST fault after >1.5 s sim_time_s without wall-clock sleep"
-        );
-    }
-}
-
 /// G3: Single release-boundary `RtCertBudget` shared through admission/install + streams + output,
 /// with a dedicated reserved fallback slice so lead candidates cannot starve braking fallback.
 #[test]
@@ -2851,3 +1813,71 @@ fn g4b_ramp_out_proved_by_certificate_not_faulted_by_legacy_sweep() {
         assert!(obs.fault.is_none(), "no fault on proved ramp-out: {:?}", obs.fault);
     }
 }
+
+/// J3: Non-latching Park workspace hold is REMOVED — even when measured stationary and blocked by
+/// workspace geometry during Park braking, armd takes the 1.6.1 ServoNoBrake fault path with 0
+/// replacement frames written on the rejection tick, torque remaining ON, and unload cancelled.
+#[test]
+fn j3_park_brake_blocked_by_workspace_faults_161_even_when_stationary() {
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let mut q_deeper = q0;
+    q_deeper[1] += down_sign * 0.025;
+
+    let mut cfg = base_cfg();
+    let mut jt = JointTrackingConfig::rebot_dm();
+    jt.enabled = true;
+    for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+    jt.joints[1].strategy = TrackingStrategy::PositionLead;
+    jt.joints[1].lag_s = 0.68;
+    jt.joints[1].max_lead_rad = 0.03;
+    cfg.joint_tracking = Some(jt);
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.keepout_boxes.clear();
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+    ws.floor_z_m = (p0[2] + 0.005) as f32;
+
+    let mut v_down = vec![0.0f32; 7];
+    v_down[1] = down_sign * 0.15;
+    // Measured arm is stationary (`v_meas = 0`), issued tracking velocity is moving downward.
+    let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+    let written = drv.written.clone();
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+    inner.lease_enabled = false;
+    let s = inner.current_admission_stamp();
+    inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+    inner.measured_positions = q0.to_vec();
+    let _park_id = inner.begin_action("park", None);
+    inner.tracking.record_issued(q0.to_vec(), v_down);
+    inner.commanded_positions = q_deeper.to_vec();
+    inner.target_positions = q_deeper.to_vec();
+    inner.pending_normal_unload = true;
+
+    let idx0 = written.lock().unwrap().len();
+    let obs = inner.tick(0.02);
+    assert!(
+        matches!(obs.safety_state, SafetyState::Fault(_)),
+        "J3: Park workspace-blocked brake must take 1.6.1 fault path even when stationary, got {:?}",
+        obs.safety_state
+    );
+    assert_eq!(
+        obs.fault.as_ref().map(|f| f.code),
+        Some(FaultCode::ServoNoBrake),
+        "J3: expected ServoNoBrake fault: {:?}",
+        obs.fault
+    );
+    assert_eq!(
+        written.lock().unwrap().len(),
+        idx0,
+        "J3: 0 replacement frames may be sent on the rejection tick"
+    );
+    assert!(obs.is_torqued, "J3: torque must stay ON (torque-off-only-at-rest rule unchanged)");
+    assert!(!inner.pending_normal_unload, "J3: unload must be cancelled");
+}
+

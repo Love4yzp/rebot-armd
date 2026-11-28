@@ -29,12 +29,7 @@ function formatParkWorkspaceBlocked(d) {
     || (d && typeof d.geometry_id === 'string' && d.geometry_id)
     || '';
   if (!constraint) return t('toast.ws_blocked_generic');
-  let msg = t('toast.park_blocked', { constraint });
-  const raw = String((d && (d.reason || d.message)) || '');
-  if (d && (d.hold_unconfirmed === true || /hold could not be confirmed/i.test(raw))) {
-    msg += t('toast.park_hold_unconfirmed');
-  }
-  return msg;
+  return t('toast.park_blocked', { constraint });
 }
 let unloading = false;
 async function controlledUnload() {

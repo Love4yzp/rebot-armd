@@ -291,16 +291,6 @@ pub enum TrackingHistoryState {
     Issued,
 }
 
-/// Fixed-capacity measured intrusion depths recorded at confirmed Park hold entry (zero RT alloc).
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone)]
-pub(crate) struct ParkHoldDepths(pub [f64; crate::chain::MAX_RT_CERT_SLOTS]);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Default for ParkHoldDepths {
-    fn default() -> Self { Self([0.0; crate::chain::MAX_RT_CERT_SLOTS]) }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Default)]
 pub struct TrackingRuntime {
@@ -343,15 +333,6 @@ pub struct TrackingRuntime {
     /// last confirmed issued pose) while the rejection fault stays latched on an `Armed` arm.
     /// Cleared on E-stop, FailedHold, clear_fault, or any new motion.
     pub holding_fallback_pose: bool,
-    pub park_workspace_refusal_origin: bool,
-    pub park_workspace_refusal_action_id: Option<u64>,
-    pub park_hold_active: bool,
-    /// Control/sim-time (`SupervisorInner::sim_time_s`) when the current Park hold was confirmed.
-    pub park_hold_since_sim_s: Option<f64>,
-    pub park_hold_settled: bool,
-    pub(crate) park_hold_meas_depths_rev: u64,
-    pub(crate) park_hold_meas_depths_len: usize,
-    pub(crate) park_hold_meas_depths: ParkHoldDepths,
     /// Reference rest sample: a fresh measured arm position of an earlier control tick, with
     /// the receive time of its newest joint sample, kept while the arm stays within
     /// tolerance of it (`SupervisorInner::note_tracking_position_sample`): stationarity
@@ -470,28 +451,6 @@ fn fmt_ws_failure_rt(
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FallbackStepErr {
-    /// True ONLY for a proven geometric workspace violation (never for budget exhaustion,
-    /// conservative/unverified bounds, or invalid scratch — F3a).
-    #[inline]
-    pub fn is_geometric_workspace_refusal(&self) -> bool {
-        use crate::chain::{ReturnWitness, ReturnWitnessKind, WorkspaceFailureKindRt as K};
-        let Some(ws) = self.workspace_failure() else { return false; };
-        matches!(
-            ws.kind,
-            K::Constraint { conservative_bound: false, .. }
-                | K::TerminalNoProgress { .. }
-                | K::ReturnCertificate { witness: ReturnWitness { kind: ReturnWitnessKind::Violation, .. }, .. }
-        )
-    }
-
-    /// True for any unresolved/inconclusive workspace check (`ReturnUnverified`, `BudgetExceeded`,
-    /// `conservative_bound`, `Invalid`, `UnknownCapsule`, `InvalidSelfPair`) — G2(a): must take
-    /// the 1.6.1 fault path even if another candidate in the same evaluation hit a geometric error.
-    #[inline]
-    pub fn is_unresolved_workspace_refusal(&self) -> bool {
-        self.workspace_failure().is_some() && !self.is_geometric_workspace_refusal()
-    }
-
     #[inline]
     pub(crate) fn workspace_failure(&self) -> Option<crate::chain::WorkspaceFailureRt> {
         match *self {
@@ -1250,18 +1209,7 @@ impl TrackingRuntime {
         }
         retired.fallback_ramp = self.fallback_ramp.take();
         self.holding_fallback_pose = false;
-        self.park_workspace_refusal_origin = false;
-        self.park_workspace_refusal_action_id = None;
-        self.clear_park_hold();
         retired
-    }
-
-    #[inline]
-    pub(crate) fn clear_park_hold(&mut self) {
-        self.park_hold_active = false;
-        self.park_hold_since_sim_s = None;
-        self.park_hold_settled = false;
-        self.park_hold_meas_depths_len = 0;
     }
 
     /// Test hook exposing [`Self::invalidate_retiring`] as an opaque drop-deferred token.
@@ -1295,11 +1243,6 @@ impl TrackingRuntime {
             self.recycle_fallback_ramp(old);
         }
         self.holding_fallback_pose = false;
-        self.park_workspace_refusal_origin = false;
-        self.park_workspace_refusal_action_id = None;
-        // G2(c): Do NOT clear `park_hold_*` here so a transient `TickOutput::Deferred` during an
-        // active Armed Park hold preserves the entry measured baseline and settle deadline;
-        // faults, torque-off, E-stop, and new motion clear Park hold explicitly.
     }
 
     /// Nominal history entry for an output issued this tick against nominal `q_d`: `q_d`
@@ -1381,7 +1324,6 @@ pub(crate) struct PendingFallbackInline {
     pub step: Result<ValidatedFallbackInline, FallbackStepErr>,
     pub ramp: FallbackRamp,
     pub other_depths_rev: Option<(u64, usize)>,
-    pub fresh_meas: bool,
 }
 
 /// Stack-allocated zero-allocation tracking evaluation result for RT ticks (`dof <= MAX_MOTION_DOF`).
@@ -1771,7 +1713,6 @@ impl crate::supervisor::SupervisorInner {
         active_limits: &[crate::model::JointLimit],
         budget: &mut usize,
     ) -> Result<TrackingOutputInline, TrackingRejectRt> {
-        self.check_park_hold_settle_rt()?;
         if self.config.joint_tracking.is_none() {
             return Err(TrackingRejectRt::joint_limit_str("joint tracking config missing"));
         }
@@ -2243,14 +2184,7 @@ impl crate::supervisor::SupervisorInner {
                         continue 'cand;
                     }
                     bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
-                    if self.tracking.park_hold_active {
-                        if let Err(err) = self.check_park_hold_cand_rt(
-                            prev_q, &q_cand[..dof], &arm_indices, fresh_meas, Some(eval), Some(bufs), "tracking_lead",
-                        ) {
-                            if is_final_cand { last_err = Some(err); }
-                            continue 'cand;
-                        }
-                    } else if fresh_meas {
+                    if fresh_meas {
                         if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_lead") {
                             if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
                             continue 'cand;
@@ -2304,7 +2238,6 @@ impl crate::supervisor::SupervisorInner {
         use crate::chain::WorkspaceEvaluator;
         use crate::model::MAX_MOTION_DOF as MAX_DOF;
 
-        self.check_park_hold_settle_rt()?;
         let dof = self.config.dof;
         if dof > MAX_DOF
             || !dt.is_finite()
@@ -2411,9 +2344,6 @@ impl crate::supervisor::SupervisorInner {
                 }
             }
             q_next[j] = q_final;
-        }
-        if self.tracking.park_hold_active {
-            self.check_park_hold_cand_rt(prev_q, &q_next[..dof], &arm_indices, fresh_meas, None, None, "tracking_ramp_out")?;
         }
 
         let budget_start = *budget;
@@ -2618,10 +2548,6 @@ impl crate::supervisor::SupervisorInner {
                 }
             }
             q_next[j] = q_final;
-        }
-        if self.tracking.park_hold_active {
-            self.check_park_hold_cand_rt(prev_q, &q_next[..dof], &arm_indices, fresh_meas, None, None, "tracking_ramp_out")
-                .map_err(|_| TrackingReject::JointLimit("Park hold requires stationary candidate and fresh feedback".into()))?;
         }
 
         let budget_start = *budget;
@@ -3005,7 +2931,7 @@ impl crate::supervisor::SupervisorInner {
         if dof > MAX_DOF {
             self.ws_eval_bufs = bufs;
             self.put_fallback_cert_budget(cert_budget);
-            return PendingFallbackInline { step: Err(FallbackStepErr::InvalidInputs), ramp, other_depths_rev, fresh_meas };
+            return PendingFallbackInline { step: Err(FallbackStepErr::InvalidInputs), ramp, other_depths_rev };
         }
         let mut prev_q_arr = [0.0_f32; MAX_DOF];
         let has_prev_q = self.tracking.last_issued_positions.as_deref()
@@ -3021,7 +2947,7 @@ impl crate::supervisor::SupervisorInner {
         );
         self.ws_eval_bufs = bufs;
         self.put_fallback_cert_budget(cert_budget);
-        PendingFallbackInline { step, ramp, other_depths_rev, fresh_meas }
+        PendingFallbackInline { step, ramp, other_depths_rev }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3078,8 +3004,6 @@ impl crate::supervisor::SupervisorInner {
 
         let candidates: &[bool] = if fresh_meas { &[false, true] } else { &[true] };
         let mut last_err: Option<FallbackStepErr> = None;
-        let mut first_geom_ws_err: Option<FallbackStepErr> = None;
-        let mut first_unresolved_ws_err: Option<FallbackStepErr> = None;
         for &brake_only in candidates {
             let mut q_c = [0.0_f32; MAX_DOF];
             q_c[..dof].copy_from_slice(q_hold);
@@ -3125,19 +3049,11 @@ impl crate::supervisor::SupervisorInner {
                     return Ok(ValidatedFallbackInline { positions: q_c, velocities, dof, ws_min_depths_rev: ws, done });
                 }
                 Err(e) => {
-                    if e.is_unresolved_workspace_refusal() && first_unresolved_ws_err.is_none() {
-                        first_unresolved_ws_err = Some(e);
-                    } else if e.is_geometric_workspace_refusal() && first_geom_ws_err.is_none() {
-                        first_geom_ws_err = Some(e);
-                    }
                     last_err = Some(e);
                 }
             }
         }
-        // G2(a): Any unresolved workspace check (ReturnUnverified / budget / invalid) beats an
-        // earlier geometric refusal so Park hold only triggers on proven geometric blockage;
-        // geometric refusal still takes precedence over dynamics-only rejections (F9).
-        Err(first_unresolved_ws_err.or(first_geom_ws_err).or(last_err).unwrap_or(FallbackStepErr::NoFeasibleStep))
+        Err(last_err.unwrap_or(FallbackStepErr::NoFeasibleStep))
     }
 
     fn fallback_dynamics_ok_inline(

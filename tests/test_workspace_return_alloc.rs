@@ -668,12 +668,12 @@ fn rt_measured_start_terminal_recheck_zero_alloc() {
     assert_eq!((a2, fr2), (0, 0), "RT measured-start terminal admission must perform (0, 0) allocs/frees");
 }
 
-/// W2-WS: Continuous cell certification (`certify_linear_step_bufs_rt`), live bridge history check
-/// (`verify_live_bridge_for_certificate_rt`), and moving Park workspace-only brake hold MUST
-/// perform (0, 0) heap allocations / frees on RT across admit, violation, unverified, overflow,
-/// confirmed hold, and unconfirmed hold paths.
+/// W2-WS: Continuous cell certification (`certify_linear_step_bufs_rt`) and RT Park
+/// workspace-blocked brake fault (`ServoNoBrake`, 1.6.1 fault path after J3) MUST perform (0, 0)
+/// heap allocations / frees on RT across admit, violation, budget overflow, and absent refusal
+/// detail buffers (F7).
 #[test]
-fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
+fn rt_continuous_certificate_and_park_fault_zero_alloc() {
     use armd::chain::{ArmModel, EvalBufs, ReturnWitnessKind, RtCertBudget, WorkspaceEvaluator, WorkspaceFailureKindRt};
     use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
     use armd::model::{JointState, JointTrackingConfig, KeepoutBox, TrackingStrategy};
@@ -803,43 +803,48 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
     pws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
     pws.floor_z_m = (p0[2] + 0.005) as f32;
 
+    // 2. J3: Park workspace-blocked brake takes 1.6.1 ServoNoBrake fault path with (0, 0) allocs/frees.
     let mut v_down = [0.0f32; 7];
     v_down[1] = down_sign * 0.15;
-    // G2(b): Confirmed Park workspace hold requires measured stationary feedback (`v_meas = 0`).
-    let drv_q = std::sync::Arc::new(std::sync::Mutex::new(q_start));
-    let drv = StaticRtDriver { q: drv_q.clone(), v: [0.0; 7], en: EnableState::Enabled };
-    let mut inner = SupervisorInner::new(park_cfg).with_driver(Box::new(drv));
-    inner.lease_enabled = false;
-    inner.rt_executor_owned = true;
-    inner.safety.set_off_thread_reclaim(true);
-    {
-        let s = inner.current_admission_stamp();
-        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+    for clear_detail_bufs in [false, true] {
+        let drv_q = std::sync::Arc::new(std::sync::Mutex::new(q_start));
+        let drv = StaticRtDriver { q: drv_q, v: [0.0; 7], en: EnableState::Enabled };
+        let mut inner = SupervisorInner::new(park_cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        inner.rt_executor_owned = true;
+        inner.safety.set_off_thread_reclaim(true);
+        {
+            let s = inner.current_admission_stamp();
+            inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        }
+        inner.measured_positions = q_start.to_vec();
+        inner.commanded_positions = q_start.to_vec();
+        inner.target_positions = q_start.to_vec();
+        inner.prewarm_rt_buffers();
+        // Warm up driver read scratch vecs with one steady tick before counting allocations.
+        inner.tick_control(0.02);
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q_start.to_vec(), v_down.to_vec());
+        inner.commanded_positions.copy_from_slice(&q_down);
+        inner.target_positions.copy_from_slice(&q_down);
+        inner.pending_normal_unload = true;
+        if clear_detail_bufs {
+            // F7: Fixed buffers only on RT refusal even when both detail buffers are absent.
+            inner.clear_workspace_violation_buffers_for_test();
+        }
+
+        let (_, a_park, f_park) = counted(|| inner.tick_control(0.02));
+        assert!(
+            matches!(inner.safety.state(), SafetyState::Fault(_)),
+            "J3 (clear_detail_bufs={clear_detail_bufs}): RT Park brake blocked by workspace must fault (1.6.1): {:?}",
+            inner.safety.state()
+        );
+        assert!(inner.is_torqued, "torque stays ON");
+        assert!(!inner.pending_normal_unload, "unload cancelled");
+        assert_eq!(
+            (a_park, f_park),
+            (0, 0),
+            "J3/F7 (clear_detail_bufs={clear_detail_bufs}): RT Park fault path must perform (0, 0) allocs/frees"
+        );
     }
-    inner.measured_positions = q_start.to_vec();
-    inner.commanded_positions = q_start.to_vec();
-    inner.target_positions = q_start.to_vec();
-    inner.prewarm_rt_buffers();
-    // Warm up driver read scratch vecs with one steady tick before counting allocations.
-    inner.tick_control(0.02);
-    let _park_id = inner.begin_action("park", None);
-    inner.tracking.record_issued(q_start.to_vec(), v_down.to_vec());
-    inner.commanded_positions.copy_from_slice(&q_down);
-    inner.target_positions.copy_from_slice(&q_down);
-    inner.pending_normal_unload = true;
-
-    let (_, a_park, f_park) = counted(|| inner.tick_control(0.02));
-    assert_eq!(*inner.safety.state(), SafetyState::Armed, "RT stationary Park hold must stay Armed: {:?}", inner.safety.fault());
-    assert!(inner.is_torqued, "torque stays ON");
-    assert!(!inner.pending_normal_unload, "unload cancelled");
-    assert_eq!((a_park, f_park), (0, 0), "RT stationary Park workspace-only brake hold must perform (0, 0) allocs/frees");
-
-    // 3. F7: Fixed buffers only on RT refusal — even when BOTH `workspace_violation` and
-    //    `workspace_violation_spare` are absent (`None`), RT measured-drift refusal MUST fault
-    //    and perform (0, 0) allocs/frees!
-    inner.clear_workspace_violation_buffers_for_test();
-    *drv_q.lock().unwrap() = q_down;
-    let (_, a_f7, f_f7) = counted(|| inner.tick_control(0.02));
-    assert!(matches!(inner.safety.state(), SafetyState::Fault(_)), "F7: measured sag during Park hold must fault");
-    assert_eq!((a_f7, f_f7), (0, 0), "F7: RT refusal with both detail buffers absent must perform (0, 0) allocs/frees");
 }

@@ -271,7 +271,6 @@ I18N.zh = {
   'toast.stow_failed': '收起失败: ', 'toast.stow_unconfirmed': '设备未确认收纳，请检查机械臂状态', 'toast.parked_off': '已收纳并关闭力矩',
   'toast.park_ws_blocked': '停靠已中止（{geom}）：请先点动远离 {geom}，再重新点击停靠（Park）', 'toast.park_ws_blocked_cid': '停靠已中止（{geom}，{cid}）：请先点动远离 {geom}，再重新点击停靠（Park）', 'toast.ws_blocked_generic': '该移动会进一步超出工作空间；请先点动回到工作空间方向，然后再试',
   'toast.park_blocked': '收纳受{constraint}阻挡，电机仍保持使能。机械臂停止后，请点动避开，再重试收纳。',
-  'toast.park_hold_unconfirmed': ' 未能确认保持位置。',
   'ws.return_unverified_advice': '{constraint} 附近的回程路径未能验证。请尝试{jog}。',
   'ws.return_unverified': '{constraint} 附近的回程路径未能验证。',
   'toast.in_air': '机械臂悬空中，为防下坠已阻止直接断电。正在执行受控收纳...', 'toast.not_at_rest': '机械臂仍未到达收纳位，力矩保持开启', 'toast.torque_off_fail': '关闭力矩失败',

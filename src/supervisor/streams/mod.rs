@@ -1204,7 +1204,7 @@ impl SupervisorInner {
         gravity_output_enabled: bool,
     ) -> crate::supervisor::TickOutput {
         use crate::supervisor::TickOutput;
-        let crate::tracking::PendingFallbackInline { step, ramp, other_depths_rev, fresh_meas } = pending;
+        let crate::tracking::PendingFallbackInline { step, ramp, other_depths_rev } = pending;
         match step {
             Ok(fb) => {
                 let pos = &fb.positions[..fb.dof];
@@ -1302,7 +1302,6 @@ impl SupervisorInner {
                         if done {
                             self.tracking.recycle_fallback_ramp(ramp);
                             self.tracking.fallback_ramp = None;
-                            self.tracking.park_workspace_refusal_origin = false;
                         } else {
                             self.tracking.fallback_ramp = Some(ramp);
                         }
@@ -1318,28 +1317,12 @@ impl SupervisorInner {
                     | TickOutput::ActionDeadlineRefused { .. }
                     | TickOutput::None => {
                         self.tracking.recycle_fallback_ramp(ramp);
-                        self.tracking.clear_park_hold();
                         self.tracking.invalidate();
                     }
                 }
                 write_res
             }
             Err(why) => {
-                // G2(a)+(b): Non-latching Park workspace hold applies ONLY when the brake rejection
-                // is a proven geometric violation (no unresolved workspace check in the evaluation)
-                // AND the arm is measured stationary (`fresh_meas && tracking_stationary_evidence`).
-                if self.tracking.park_workspace_refusal_origin
-                    && fresh_meas
-                    && why.is_geometric_workspace_refusal()
-                    && self.tracking_stationary_evidence()
-                    && self.safety.state().is_operational()
-                    && !self.estop_pending()
-                    && !self.shutdown_committed
-                {
-                    return self.park_workspace_hold_on_brake_block_rt(ramp, why, gravity_output_enabled);
-                }
-                self.tracking.park_workspace_refusal_origin = false;
-                self.tracking.clear_park_hold();
                 let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
                 let mut detail_slot = why
                     .workspace_failure()

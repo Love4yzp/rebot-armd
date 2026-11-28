@@ -264,7 +264,6 @@ I18N.en = {
   'toast.stow_failed': 'Stow failed: ', 'toast.stow_unconfirmed': 'Device did not confirm park, check the arm', 'toast.parked_off': 'Parked and torque off',
   'toast.park_ws_blocked': 'Park stopped ({geom}): jog away from {geom}, then Park again', 'toast.park_ws_blocked_cid': 'Park stopped ({cid} on {geom}): jog away from {geom}, then Park again', 'toast.ws_blocked_generic': 'The move would go further outside the workspace; jog back toward the workspace, then try again',
   'toast.park_blocked': 'Park blocked by {constraint}. Torque remains on. Once the arm is still, jog clear before retrying Park.',
-  'toast.park_hold_unconfirmed': ' Hold position could not be confirmed.',
   'toast.in_air': 'Arm is in the air; direct power-off blocked to prevent a drop. Running controlled park...', 'toast.not_at_rest': 'Arm has not reached the park pose, torque stays on', 'toast.torque_off_fail': 'Failed to turn torque off',
   'toast.torque_off_unconfirmed': 'Torque-off request not confirmed, check the connection and the arm', 'toast.stowing': 'Smoothly homing and stowing...', 'toast.enabled': 'Control enabled, verify arm feedback',
   'toast.enable_fail': 'Enable failed: ', 'toast.enable_fail_def': 'motors not ready / communication timeout', 'toast.preset_fail': 'Preset failed: ', 'toast.rec_start': 'Recording started ',
