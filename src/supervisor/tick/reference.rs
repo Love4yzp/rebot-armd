@@ -5,6 +5,22 @@ use super::super::*;
 use super::RefStep;
 
 impl SupervisorInner {
+    /// J7 hold command for a non-holding gripper move that just ended: when `commanded` and finite
+    /// `measured` differ by more than `GRIPPER_END_LEAD_RAD`, returns `Some(measured)` clamped to
+    /// `limit`; otherwise `None` (keep `commanded` unchanged).
+    ///
+    /// Shared by `tick_step_reference` (post-completion idle tick) and `GripperMotion` settled
+    /// completion so the terminal command matches the next idle tick's hold with zero rewrite.
+    pub(crate) fn gripper_idle_hold_position(
+        commanded: f32,
+        measured: f32,
+        limit: Option<&crate::model::JointLimit>,
+    ) -> Option<f32> {
+        let lead = (commanded - measured).abs();
+        (measured.is_finite() && lead.is_finite() && lead > GRIPPER_END_LEAD_RAD)
+            .then(|| limit.map_or(measured, |l| measured.clamp(l.min_position, l.max_position)))
+    }
+
     pub(in crate::supervisor) fn tick_step_reference(
         &mut self,
         servo_dt: f64,
@@ -61,16 +77,25 @@ impl SupervisorInner {
         if self.macro_run.as_ref().is_some_and(|m| m.j7_intent_only) && !grip_active {
             self.j7_admitted_stamp = None;
         }
-        let lead = self.config.gripper_index()
-            .and_then(|g| Some((self.commanded_positions.get(g)? - self.measured_positions.get(g)?).abs()))
-            .filter(|l| l.is_finite()).unwrap_or(0.0);
         let ended = self.gripper_ref_prev && !grip_active;
-        if ((ended && !self.gripper_ref_done)
-            || (ended && !self.gripper_ref_holding && lead > GRIPPER_END_LEAD_RAD)
-            || (grip_active && !self.safety.state().is_operational()))
-            && (!self.e_stop_latched.load(Ordering::SeqCst) || feedback_fresh)
-        {
+        let can_hold = !self.e_stop_latched.load(Ordering::SeqCst) || feedback_fresh;
+        if can_hold && ((ended && !self.gripper_ref_done) || (grip_active && !self.safety.state().is_operational())) {
             self.hold_gripper_at_measured();
+        } else if can_hold && ended && !self.gripper_ref_holding && self.is_torqued {
+            if let Some((g, hold)) = self.config.gripper_index().and_then(|g| {
+                let hold = Self::gripper_idle_hold_position(
+                    *self.commanded_positions.get(g)?,
+                    *self.measured_positions.get(g)?,
+                    self.config.limits.get(g),
+                )?;
+                Some((g, hold))
+            }) {
+                if g < self.commanded_positions.len() { self.commanded_positions[g] = hold; }
+                if g < self.commanded_velocities.len() { self.commanded_velocities[g] = 0.0; }
+                if g < self.target_positions.len() { self.target_positions[g] = hold; }
+                if let Some(st) = self.servo_target.as_mut() { if st.len() > g { st[g] = hold; } }
+                if let Some(h) = self.gripper_motion_hold.as_mut() { h.0 = hold; }
+            }
         }
         self.gripper_ref_prev = grip_active;
         self.gripper_ref_done = false;
