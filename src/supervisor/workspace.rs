@@ -886,60 +886,122 @@ impl SupervisorInner {
     }
 
     #[inline]
-    pub(crate) fn rt_unverified_failure(
-        phase: &'static str,
-        start_outside: bool,
-    ) -> crate::chain::WorkspaceFailureRt {
-        crate::chain::WorkspaceFailureRt {
-            kind: crate::chain::WorkspaceFailureKindRt::ReturnCertificate {
-                witness: crate::chain::ReturnWitness {
-                    kind: crate::chain::ReturnWitnessKind::ReturnUnverified,
-                    slot: 0,
-                    segment: 0,
-                    u_lo: 0.0,
-                    u_hi: 1.0,
-                    depth_lo_m: None,
-                    depth_hi_m: None,
-                    allowance_m: None,
-                },
-                clr: 0.0,
-                start_outside,
-            },
-            phase,
+    pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+        if self.tracking.release_cert_active {
+            let b = &self.tracking.release_cert_budget;
+            (b.lead_sweep_rem.min(caller_budget), b.caps.parity_sweep_fks)
+        } else {
+            let caps = self.rt_workspace_caps();
+            (caller_budget.min(caps.lead_sweep_fks), caps.parity_sweep_fks)
         }
     }
 
-    /// Runs continuous RT certificate (`certify_linear_step_bufs_rt`) as the sole authority when
-    /// starting outside the workspace (`start_out == true`), failing closed with `ReturnUnverified`
-    /// if `n > MAX_RT_CERT_SLOTS` (F2) so legacy 64-FK sweep can never fault a certificate-proved
-    /// return/ramp-out step (G4). Uses legacy `sweep_linear_step_rt` ONLY when starting strictly
-    /// inside (`!start_out`), which the outside-start return certificate does not cover.
+    #[inline]
+    pub(crate) fn put_lead_sweep_budget(&mut self, used: usize) {
+        if self.tracking.release_cert_active {
+            let b = &mut self.tracking.release_cert_budget;
+            b.lead_sweep_rem = b.lead_sweep_rem.saturating_sub(used);
+            b.lead_sweep_used = b.lead_sweep_used.saturating_add(used);
+        }
+    }
+
+    /// Returns `(avail_fks, max_budget)` for braking fallback: always guarantees at least the
+    /// reserved `fallback_sweep_fks` floor (plus any unused lead share, capped at `parity_sweep_fks`)
+    /// so lead candidates cannot starve same-release braking (V3).
+    #[inline]
+    pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+        if caller_budget == 0 {
+            let max_b = if self.tracking.release_cert_active {
+                self.tracking.release_cert_budget.caps.parity_sweep_fks
+            } else {
+                self.rt_workspace_caps().parity_sweep_fks
+            };
+            return (0, max_b);
+        }
+        if self.tracking.release_cert_active {
+            let b = &self.tracking.release_cert_budget;
+            let avail = b.fallback_sweep_rem.saturating_add(b.lead_sweep_rem).min(b.caps.parity_sweep_fks);
+            (avail, b.caps.parity_sweep_fks)
+        } else {
+            let caps = self.rt_workspace_caps();
+            let lead_used_approx = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK.saturating_sub(caller_budget);
+            let parity_rem = caps.parity_sweep_fks.saturating_sub(lead_used_approx);
+            let avail = parity_rem.max(caps.fallback_sweep_fks).min(caller_budget).min(caps.parity_sweep_fks);
+            (avail, caps.parity_sweep_fks)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_fallback_sweep_budget(&mut self, used: usize) {
+        if self.tracking.release_cert_active {
+            let b = &mut self.tracking.release_cert_budget;
+            // Draw from unused lead share first, preserving fallback_sweep_rem as the last floor.
+            let from_lead = used.min(b.lead_sweep_rem);
+            b.lead_sweep_rem -= from_lead;
+            b.fallback_sweep_rem = b.fallback_sweep_rem.saturating_sub(used - from_lead);
+            b.fallback_sweep_used = b.fallback_sweep_used.saturating_add(used);
+        }
+    }
+
+    /// V2 (Fable §3) outside-start rule:
+    /// - When starting outside (`any_outside`), tries AT MOST 1 certificate cell if
+    ///   `n <= MAX_RT_CERT_SLOTS` and `cert_budget` affords 1 cell:
+    ///   - `Proved`: accepts immediately (0 sweep FKs charged).
+    ///   - `ReturnUnverified` or cell/endpoint `Violated`: restores entry depths and hands the
+    ///     step to the 1.6.1 monotone-escape sweep (`sweep_linear_step_rt_with_c1`, reusing
+    ///     `bufs.scratch_c1` with zero duplicate endpoint FK), which decides!
+    /// - When starting inside or when no cert cell is affordable: runs 1.6.1 `sweep_linear_step_rt`.
+    ///
+    /// Guarantees `RT reject => 1.6.1 sweep_linear_step_rt reject` for the same FK cap (T3).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rt_step_cert_or_sweep(
         eval: &crate::chain::WorkspaceEvaluator<'_>,
         a: &[f32],
         b: &[f32],
         sweep_budget: &mut usize,
+        max_sweep_budget: usize,
         cert_budget: &mut crate::chain::RtCertBudget,
         phase: &'static str,
         bufs: &mut crate::chain::EvalBufs,
     ) -> Result<(), crate::chain::WorkspaceFailureRt> {
         let n = eval.total_slots;
-        if crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]) {
-            if n > crate::chain::MAX_RT_CERT_SLOTS {
-                return Err(Self::rt_unverified_failure(phase, true));
+        let arm_dof = eval.model.arm_dof().max(1);
+        let mut reuse_c1 = false;
+        if crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
+            && n <= crate::chain::MAX_RT_CERT_SLOTS
+            && cert_budget.can_charge(n, arm_dof)
+        {
+            bufs.scratch_min_d[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            let cell_cost = n.saturating_mul(arm_dof);
+            let mut one_cell = crate::chain::RtCertBudget::new(cell_cost);
+            let cells_before = eval.cert_cells.get();
+            let res = eval.certify_linear_step_bufs_rt(a, b, 0, &mut one_cell, phase, bufs);
+            let actual_cells = eval.cert_cells.get().saturating_sub(cells_before);
+            if actual_cells > 0 {
+                cert_budget.remaining_work = cert_budget.remaining_work.saturating_sub(actual_cells.saturating_mul(cell_cost));
+                cert_budget.cells_used = cert_budget.cells_used.saturating_add(actual_cells);
             }
-            return eval.certify_linear_step_bufs_rt(a, b, 0, cert_budget, phase, bufs);
+            match res {
+                Ok(()) => return Ok(()),
+                Err(f) if !matches!(f.kind, crate::chain::WorkspaceFailureKindRt::ReturnCertificate { .. }) => {
+                    return Err(f);
+                }
+                Err(_) => {
+                    bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
+                    reuse_c1 = n > 0;
+                }
+            }
         }
-        eval.sweep_linear_step_rt(
+        eval.sweep_linear_step_rt_with_c1(
             a,
             b,
             &bufs.scratch_c0,
             &mut bufs.scratch_cand_min_d,
             sweep_budget,
-            crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK,
+            max_sweep_budget,
             phase,
             phase,
+            reuse_c1,
             &mut bufs.scratch_c1,
             &mut bufs.scratch_cm,
             &mut bufs.sweep_slab,

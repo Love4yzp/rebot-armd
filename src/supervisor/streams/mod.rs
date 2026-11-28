@@ -333,7 +333,9 @@ impl SupervisorInner {
         phase: &'static str,
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut budget = self.take_lead_cert_budget();
+        let mut cert_budget = self.take_lead_cert_budget();
+        let (sweep_start, max_sweep) = self.take_lead_sweep_budget(crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK);
+        let mut sweep_rem = sweep_start;
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -367,11 +369,26 @@ impl SupervisorInner {
                         phase,
                     });
                 }
+                let charge_pt = |rem: &mut usize, start_out: bool| -> Result<(), crate::chain::WorkspaceFailureRt> {
+                    if *rem == 0 {
+                        return Err(crate::chain::WorkspaceFailureRt {
+                            kind: crate::chain::WorkspaceFailureKindRt::BudgetExceeded {
+                                max_budget: max_sweep,
+                                slot: None,
+                                start_outside: start_out,
+                            },
+                            phase,
+                        });
+                    }
+                    *rem -= 1;
+                    Ok(())
+                };
                 match &self.servo_ws_min_depths {
                     Some((rev, min_d))
                         if *rev == self.workspace_revision && min_d.as_slice().len() == n =>
                     {
                         bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
+                        charge_pt(&mut sweep_rem, crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]))?;
                         eval.eval_into_slice_rt(
                             &self.commanded_positions,
                             &mut bufs.scratch_c0,
@@ -384,16 +401,15 @@ impl SupervisorInner {
                             Some(&self.measured_positions),
                             &self.commanded_positions,
                         ) {
+                            charge_pt(&mut sweep_rem, false)?;
                             eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
                             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-                            if n > crate::chain::MAX_RT_CERT_SLOTS
-                                && crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
-                            {
-                                return Err(Self::rt_unverified_failure(phase, true));
-                            }
-                            eval.certify_linear_step_bufs_rt(m, &self.commanded_positions, 0, &mut budget, phase, &mut bufs)?;
+                            Self::rt_step_cert_or_sweep(
+                                &eval, m, &self.commanded_positions, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
+                            )?;
                             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                         } else {
+                            charge_pt(&mut sweep_rem, false)?;
                             eval.eval_into_slice_rt(
                                 &self.commanded_positions,
                                 &mut bufs.scratch_c0,
@@ -404,12 +420,9 @@ impl SupervisorInner {
                         }
                     }
                 }
-                if n > crate::chain::MAX_RT_CERT_SLOTS
-                    && crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
-                {
-                    return Err(Self::rt_unverified_failure(phase, true));
-                }
-                eval.certify_linear_step_bufs_rt(&self.commanded_positions, next, 0, &mut budget, phase, &mut bufs)?;
+                Self::rt_step_cert_or_sweep(
+                    &eval, &self.commanded_positions, next, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
+                )?;
                 updated_len = n;
                 Ok(true)
             })();
@@ -417,7 +430,8 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
-        self.put_lead_cert_budget(budget);
+        self.put_lead_cert_budget(cert_budget);
+        self.put_lead_sweep_budget(sweep_start.saturating_sub(sweep_rem));
         result.map(|updated| updated.then_some(updated_len))
     }
 
