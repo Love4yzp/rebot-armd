@@ -1,20 +1,4 @@
-//! W1-SAFE Commit 3 (Addendum 1): startup-only automatic Damiao RAM `RID_TIMEOUT` restore.
-//!
-//! Covers:
-//! 1. Cold-boot at rest (including J6 at `-0.067` rad inside `resting_pose` 0.08 tolerance and
-//!    outside `0.05` scalar): gathers K=3 fresh disabled samples, writes RAM `0x55` (`2000`) to
-//!    affected J1–J6 only (J7 untouched, 0 `0xAA` flash writes, 0 `CMD_ENABLE`), verifies ACK +
-//!    separate `0x33` readback, logs 1 `INFO` line per written joint, reconciles cold-boot disarm
-//!    proof (`shutdown_ready()`), and subsequent `enable()` succeeds on both Legacy and RT Executor.
-//! 2. Subset-only mismatch (`J2 = 0`, `J6 = 500` non-zero wrong, rest `2000`): writes ONLY `J2`,
-//!    never overwrites non-zero wrong `J6`, logs `WARN` naming `J6`, and enable refuses
-//!    `MOTOR_TIMEOUT_UNSET` naming `joint_6` (`expected: [2000], observed: [500]`).
-//! 3. Off-rest position, aggregate total deviation, velocity, support torque, or physically
-//!    enabled motor (`state = 1`): writes 0 register frames, logs `WARN`, and enable refuses
-//!    `MOTOR_TIMEOUT_UNSET` with 0 `CMD_ENABLE` frames.
-//! 4. Readback mismatch (`ignore_reg_writes`) or missing ACK: non-fatal `WARN` naming affected
-//!    joint(s); subsequent enable refuses `MOTOR_TIMEOUT_UNSET` naming the joint.
-//! 5. MIT-configured profile at rest restores `TIMEOUT = 2000` before `mit_gate` and enables.
+//! Startup Damiao RAM TIMEOUT reconciliation and enable-time verification.
 
 mod mit_support;
 
@@ -22,14 +6,14 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use armd::driver::{gripper_drive_from_profile, DamiaoArmDriver, RangeCheckStatus};
+use armd::driver::{gripper_drive_from_profile, ArmDriver, ArmDriverError, DamiaoArmDriver, RangeCheckStatus};
 use armd::mit::{self, MitJointQualification, MitQualificationFile};
 use armd::model::ArmConfig;
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::rt_core::executor::ExecutorConfig;
 use armd::safety::{SafetyError, SafetyState};
 use armd::tracking::{JointTrackingConfig, TrackingStrategy};
-use armd::transport::MockClock;
+use armd::transport::{CanFrame, MockClock};
 use armd::{create_router, ArmSupervisor, OperatorAuth, SupervisorInner, TorqueIntent};
 use futures_util::{SinkExt, StreamExt};
 use mit_support::{assert_no_flash_write, FakeBus, SW_VER};
@@ -209,7 +193,7 @@ fn record_j4(timeout_raw: u32) -> MitQualificationFile {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_startup_restore_at_rest_incl_j6_minus_0067_writes_affected_only_verifies_readback_logs_info_and_enables_both_owners() {
+async fn w1safe_startup_restore_at_rest_incl_j6_minus_0067_writes_affected_only_reports_readback_and_enables_both_owners() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
@@ -233,10 +217,11 @@ async fn w1safe_startup_restore_at_rest_incl_j6_minus_0067_writes_affected_only_
     assert!(report.skipped_reason.is_none(), "expected restore to run at J6=-0.067, got: {report:?}");
     assert!(report.disarmed_confirmed, "cold-boot disarm must be confirmed: {report:?}");
     assert!(report.failed.is_empty(), "no joints should fail: {report:?}");
-    assert!(report.non_zero_mismatches.is_empty());
-    assert_eq!(report.restored.len(), 6, "all J1..J6 must be restored from 0 -> 2000: {report:?}");
-    for (idx, r) in report.restored.iter().enumerate() {
-        assert_eq!((r.joint, r.before, r.after), (idx, 0, 2000));
+    assert!(report.overwritten.is_empty());
+    assert_eq!(report.written.len(), 6, "all J1..J6 must be restored from 0 -> 2000: {report:?}");
+    for (idx, r) in report.written.iter().enumerate() {
+        assert_eq!((r.joint, r.before, r.counts), (idx, Some(0), 2000));
+        assert_eq!((r.ack, r.readback), (Some(2000), Some(2000)));
     }
 
     // Wire assertions: 6 RAM 0x55 writes for J1..J6 only, J7 untouched, 0 flash 0xAA, 0 CMD_ENABLE.
@@ -303,7 +288,7 @@ async fn w1safe_startup_restore_at_rest_incl_j6_minus_0067_writes_affected_only_
     bus_e.clear_log();
 
     let report_e = sup_e.startup_restore_motor_timeout().await;
-    assert_eq!(report_e.restored.len(), 6, "executor startup restore failed: {report_e:?}");
+    assert_eq!(report_e.written.len(), 6, "executor startup restore failed: {report_e:?}");
     assert_eq!(count_cmd_enables(&bus_e), 0);
     assert_no_flash_write(&bus_e.tx_log());
     assert_eq!(bus_e.with(|s| s.motors[6].reg_u32(damiao::RID_TIMEOUT)), 0);
@@ -379,64 +364,32 @@ async fn w1safe_startup_restore_at_rest_incl_j6_minus_0067_writes_affected_only_
     handle.stop_and_join();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_startup_restore_subset_only_writes_only_zero_joints_and_skips_nonzero_wrong_timeout() {
-    let cfg = ArmConfig {
-        lease_timeout_ms: 600_000,
-        ..ArmConfig::rebot_dm()
-    };
-    let (bus, clock) = make_clocked_bus();
+#[tokio::test]
+async fn w1safe_b1_exact_match_skips_and_nonzero_mismatch_is_overwritten() {
+    let cfg = ArmConfig::rebot_dm();
+    let (bus, _) = make_clocked_bus();
     bus.with(|s| {
-        for j in 0..6 {
-            s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 2000);
+        for joint in &mut s.motors[..6] {
+            joint.set_reg_u32(damiao::RID_TIMEOUT, 2000);
         }
-        s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 0); // J2 unset -> restore
-        s.motors[5].set_reg_u32(damiao::RID_TIMEOUT, 500); // J6 non-zero mismatch -> DO NOT overwrite
-        s.motors[6].set_reg_u32(damiao::RID_TIMEOUT, 0); // J7 gripper -> untouched
+        s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 0);
+        s.motors[5].set_reg_u32(damiao::RID_TIMEOUT, 500);
     });
-    let drv = make_dm_driver(bus.clone(), &cfg);
-    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    let sup = ArmSupervisor::new(cfg);
+    sup.try_set_driver(Box::new(make_dm_driver(bus.clone(), &ArmConfig::rebot_dm())))
+        .await.unwrap();
     bus.clear_log();
 
-    let (report, logs) = {
-        let mut inner = sup.inner().write().await;
-        with_captured_logs(|| inner.startup_restore_motor_timeout())
-    };
-    assert!(report.skipped_reason.is_none());
-    assert_eq!(report.restored.len(), 1);
-    assert_eq!(report.restored[0].joint, 1);
-    assert_eq!(report.restored[0].after, 2000);
-    assert_eq!(report.non_zero_mismatches, vec![(5, 2000, 500)]);
-    assert_eq!(count_timeout_writes(&bus), vec![(2, 2000)], "ONLY J2 must be written");
-    assert_eq!(bus.with(|s| s.motors[5].reg_u32(damiao::RID_TIMEOUT)), 500, "non-zero wrong TIMEOUT must not be overwritten");
-    assert_eq!(bus.with(|s| s.motors[6].reg_u32(damiao::RID_TIMEOUT)), 0, "J7 untouched");
-    assert!(
-        logs.lines().any(|l| l.contains("WARN") && l.contains("joint_6") && l.contains("500")),
-        "expected WARN naming joint_6 non-zero mismatch, got:\n{logs}"
-    );
-
-    // Subsequent enable refuses with MOTOR_TIMEOUT_UNSET naming ONLY joint_6 (500 vs 2000), 0 CMD_ENABLE.
-    bus.clear_log();
     let mut inner = sup.inner().write().await;
-    inner.lease_enabled = false;
-    clock.advance(ms(20));
-    bus.with(|s| s.push_all_feedback());
-    inner.tick_control(0.02);
-    let stamp = inner.current_admission_stamp();
-    let adm = inner.check_admission(stamp).unwrap();
-    let err = SupervisorInner::enable_torque(adm).unwrap_err();
-    match err {
-        SafetyError::MotorTimeoutUnset(details) => {
-            assert_eq!(details.joints, vec!["joint_6"]);
-            assert_eq!(details.expected.get("joint_6"), Some(&2000));
-            assert_eq!(details.observed.get("joint_6"), Some(&500));
-        }
-        other => panic!("expected MotorTimeoutUnset for joint_6, got: {other:?}"),
-    }
+    let (report, logs) = with_captured_logs(|| inner.startup_restore_motor_timeout());
+    assert_eq!(count_timeout_writes(&bus), [(2, 2000), (6, 2000)]);
+    assert_eq!(report.written.iter().map(|r| r.joint).collect::<Vec<_>>(), [1, 5]);
+    assert_eq!(report.overwritten, [(5, 2000, 500)]);
+    assert_eq!(bus.with(|s| s.motors[5].reg_u32(damiao::RID_TIMEOUT)), 2000);
+    assert_eq!(bus.with(|s| s.motors[6].reg_u32(damiao::RID_TIMEOUT)), 0);
+    assert!(logs.lines().any(|l| l.contains("WARN") && l.contains("joint_6") && l.contains("500")));
+    assert_no_flash_write(&bus.tx_log());
     assert_eq!(count_cmd_enables(&bus), 0);
-    assert_eq!(*inner.safety.state(), SafetyState::Idle);
-    assert!(!inner.is_torqued);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -478,7 +431,7 @@ async fn w1safe_startup_restore_off_rest_envelope_or_enabled_motor_writes_zero_f
             with_captured_logs(|| inner.startup_restore_motor_timeout())
         };
         assert!(
-            report.restored.is_empty(),
+            report.written.is_empty(),
             "[{label}] must restore 0 joints, got: {report:?}"
         );
         assert!(
@@ -519,14 +472,14 @@ async fn w1safe_startup_restore_off_rest_envelope_or_enabled_motor_writes_zero_f
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_uncertain_write_enable_verifies() {
+async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_are_advisory() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
     };
 
     // Case 1: Readback mismatch — J2 ACKs the write with 2000 but ignores it so separate 0x33
-    // readback still returns 0 -> WARN logs uncertain write; enable re-verifies and refuses.
+    // readback still returns 0 -> WARN logs the advisory result; enable re-verifies and refuses.
     {
         let (bus, clock) = make_clocked_bus();
         bus.with(|s| {
@@ -542,15 +495,13 @@ async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_uncertain_write_e
             with_captured_logs(|| inner.startup_restore_motor_timeout())
         };
         assert!(report.skipped_reason.is_none());
-        assert!(
-            report.failed.iter().any(|(j, _)| *j == 1),
-            "J2 readback mismatch must be recorded in report.failed: {report:?}"
-        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.written[1].ack, report.written[1].readback), (Some(2000), Some(0)));
         assert!(
             logs.lines().any(|l| l.contains("WARN")
                 && (l.contains("joint_2") || l.contains("J2"))
-                && l.contains("write uncertain; enable re-verifies TIMEOUT")),
-            "uncertain write must log 'write uncertain; enable re-verifies TIMEOUT', got:\n{logs}"
+                && l.contains("advisory ACK/readback; enable re-verifies TIMEOUT")),
+            "uncertain write must log 'advisory ACK/readback; enable re-verifies TIMEOUT', got:\n{logs}"
         );
         assert_no_flash_write(&bus.tx_log());
         assert_eq!(count_cmd_enables(&bus), 0);
@@ -593,16 +544,14 @@ async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_uncertain_write_e
             with_captured_logs(|| inner.startup_restore_motor_timeout())
         };
         assert!(report.skipped_reason.is_none());
-        assert!(
-            report.failed.iter().any(|(j, _)| *j == 1),
-            "lost ACK on J2 must be recorded in report.failed: {report:?}"
-        );
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.written[1].ack, report.written[1].readback), (None, Some(2000)));
         assert!(
             logs.lines().any(|l| l.contains("WARN")
                 && (l.contains("joint_2") || l.contains("J2"))
-                && l.contains("write uncertain; enable re-verifies TIMEOUT")
+                && l.contains("advisory ACK/readback; enable re-verifies TIMEOUT")
                 && !l.contains("enable will refuse")),
-            "lost ACK WARN must say 'write uncertain; enable re-verifies TIMEOUT' (not 'enable will refuse'), got:\n{logs}"
+            "lost ACK WARN must say 'advisory ACK/readback; enable re-verifies TIMEOUT' (not 'enable will refuse'), got:\n{logs}"
         );
         assert_eq!(bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)), 2000);
         assert_no_flash_write(&bus.tx_log());
@@ -650,13 +599,14 @@ async fn w1safe_startup_restore_readback_mismatch_and_lost_ack_uncertain_write_e
             with_captured_logs(|| inner.startup_restore_motor_timeout())
         };
         assert!(report.skipped_reason.is_none());
-        assert!(report.failed.iter().any(|(j, _)| *j == 1));
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!((report.written[1].ack, report.written[1].readback), (None, Some(0)));
         assert!(
             logs.lines().any(|l| l.contains("WARN")
                 && (l.contains("joint_2") || l.contains("J2"))
-                && l.contains("write uncertain; enable re-verifies TIMEOUT")
+                && l.contains("advisory ACK/readback; enable re-verifies TIMEOUT")
                 && !l.contains("enable will refuse")),
-            "lost ACK WARN must say 'write uncertain; enable re-verifies TIMEOUT', got:\n{logs}"
+            "lost ACK WARN must say 'advisory ACK/readback; enable re-verifies TIMEOUT', got:\n{logs}"
         );
         assert_eq!(bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)), 0);
 
@@ -699,7 +649,7 @@ async fn w1safe_startup_restore_mit_configured_profile_restores_before_mit_gate_
     bus.clear_log();
 
     let report = sup.startup_restore_motor_timeout().await;
-    assert_eq!(report.restored.len(), 6, "MIT profile startup restore failed: {report:?}");
+    assert_eq!(report.written.len(), 6, "MIT profile startup restore failed: {report:?}");
     assert_eq!(bus.with(|s| s.motors[3].reg_u32(damiao::RID_TIMEOUT)), 2000);
     assert_eq!(bus.with(|s| s.motors[6].reg_u32(damiao::RID_TIMEOUT)), 0);
     assert_no_flash_write(&bus.tx_log());
@@ -785,14 +735,13 @@ fn make_intercept_dm_driver(bus: InterceptBus, cfg: &ArmConfig) -> DamiaoArmDriv
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zero_immediately_before_each_0x55() {
+async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_immediately_before_each_0x55() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
     };
 
-    // Subcase 1..4: mutate state AFTER initial gather + scan, right during J1's pre-write
-    // identity read (2nd time RID_TIMEOUT is read from J1), so any pre-call check already passed!
+    // Mutate the plant during J1's advisory read, immediately before gathering evidence.
     // Every subcase must emit ZERO 0x55 frames, stop the restore loop (not touching J2..J6),
     // and emit a WARN log.
     let pre_j1_cases: &[(&str, fn(&mut mit_support::FakeBusState, &ArmConfig))] = &[
@@ -814,19 +763,13 @@ async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zer
     for (label, mutate) in pre_j1_cases {
         let (bus, _clock) = make_clocked_bus();
         let cfg_clone = cfg.clone();
-        let mut j1_timeout_reads = 0usize;
         let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
             if frame.id == 0x7FF
                 && frame.data[2] == damiao::REG_READ
                 && frame.data[3] == damiao::RID_TIMEOUT
                 && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
             {
-                j1_timeout_reads += 1;
-                // Read #1 = initial scan in restore_startup_timeout_joints;
-                // Read #2 = identity_of(0) inside the per-joint write call, right before 0x55!
-                if j1_timeout_reads == 2 {
-                    inner.with(|s| mutate(s, &cfg_clone));
-                }
+                inner.with(|s| mutate(s, &cfg_clone));
             }
         });
         let drv = make_intercept_dm_driver(ibus, &cfg);
@@ -844,7 +787,7 @@ async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zer
             count_timeout_writes(&bus)
         );
         assert!(
-            report.restored.is_empty(),
+            report.written.is_empty(),
             "[{label}] must restore 0 joints, got: {report:?}"
         );
         assert_eq!(
@@ -860,54 +803,6 @@ async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zer
         );
     }
 
-    // Subcase 5: J2's RID_TIMEOUT changes from 0 to non-zero (500) between the initial scan and
-    // J2's write (triggered right when J1's 0x55 is sent). J1 succeeds, J2 is NOT overwritten
-    // (stays 500, 0x55 NOT sent for J2), and restore STOPS before J3..J6!
-    let (bus, _clock) = make_clocked_bus();
-    let mut fired = false;
-    let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
-        if !fired
-            && frame.id == 0x7FF
-            && frame.data[2] == damiao::REG_WRITE
-            && frame.data[3] == damiao::RID_TIMEOUT
-            && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
-        {
-            fired = true;
-            inner.with(|s| s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 500));
-        }
-    });
-    let drv = make_intercept_dm_driver(ibus, &cfg);
-    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
-    sup.try_set_driver(Box::new(drv)).await.unwrap();
-    bus.clear_log();
-
-    let (report, logs) = {
-        let mut inner = sup.inner().write().await;
-        with_captured_logs(|| inner.startup_restore_motor_timeout())
-    };
-    assert_eq!(
-        count_timeout_writes(&bus),
-        vec![(1, 2000)],
-        "only J1 may be written; J2 (now non-zero 500) and J3..J6 must receive 0 writes"
-    );
-    assert_eq!(report.restored.len(), 1);
-    assert_eq!(report.restored[0].joint, 0);
-    assert_eq!(
-        bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)),
-        500,
-        "J2 non-zero TIMEOUT=500 must never be overwritten"
-    );
-    assert_eq!(
-        bus.with(|s| s.motors[2].reg_u32(damiao::RID_TIMEOUT)),
-        0,
-        "restore must stop on J2 change without touching J3..J6"
-    );
-    assert_eq!(report.failed.len(), 1);
-    assert_eq!(report.failed[0].0, 1);
-    assert!(
-        logs.lines().any(|l| l.contains("WARN")),
-        "must emit a WARN log when J2 TIMEOUT changed to non-zero, got:\n{logs}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -917,22 +812,18 @@ async fn w1safe_m1_disarm_proof_not_recorded_when_lost_during_restore_so_shutdow
         ..ArmConfig::rebot_dm()
     };
 
-    // Case A: J3 flips to physically enabled (state=1) during J1's pre-write identity read.
+    // Case A: J3 flips to physically enabled (state=1) during J1's advisory read.
     // Restore stops with 0 writes; disarm proof MUST NOT be recorded, torque_intent stays On,
     // shutdown_ready() stays false, and request_shutdown() probes hardware and refuses (false)!
     {
         let (bus, _clock) = make_clocked_bus();
-        let mut j1_timeout_reads = 0usize;
         let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
             if frame.id == 0x7FF
                 && frame.data[2] == damiao::REG_READ
                 && frame.data[3] == damiao::RID_TIMEOUT
                 && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
             {
-                j1_timeout_reads += 1;
-                if j1_timeout_reads == 2 {
-                    inner.with(|s| s.motors[2].enabled = true);
-                }
+                inner.with(|s| s.motors[2].enabled = true);
             }
         });
         let drv = make_intercept_dm_driver(ibus, &cfg);
@@ -956,21 +847,17 @@ async fn w1safe_m1_disarm_proof_not_recorded_when_lost_during_restore_so_shutdow
         );
     }
 
-    // Case B: J3 stops answering feedback (no_feedback=true) during J1's pre-write identity read.
+    // Case B: J3 stops answering feedback (no_feedback=true) during J1's advisory read.
     // Cached feedback from initial gather is still < 250 ms old, yet fresh disarm proof was lost!
     {
         let (bus, _clock) = make_clocked_bus();
-        let mut j1_timeout_reads = 0usize;
         let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
             if frame.id == 0x7FF
                 && frame.data[2] == damiao::REG_READ
                 && frame.data[3] == damiao::RID_TIMEOUT
                 && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
             {
-                j1_timeout_reads += 1;
-                if j1_timeout_reads == 2 {
-                    inner.with(|s| s.motors[2].no_feedback = true);
-                }
+                inner.with(|s| s.motors[2].no_feedback = true);
             }
         });
         let drv = make_intercept_dm_driver(ibus, &cfg);
@@ -1078,7 +965,7 @@ async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_
         }));
     }
     let report = sup.startup_restore_motor_timeout().await;
-    assert_eq!(report.restored.len(), 6);
+    assert_eq!(report.written.len(), 6);
 
     {
         let mut inner = sup.inner().write().await;
@@ -1160,16 +1047,9 @@ async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_r2_minor_pre_send_stop_when_target_already_configured_logs_enable_reverifies() {
-    let cfg = ArmConfig {
-        lease_timeout_ms: 600_000,
-        ..ArmConfig::rebot_dm()
-    };
+async fn w1safe_b1_skips_joint_that_now_matches_before_its_advisory_read() {
+    let cfg = ArmConfig::rebot_dm();
     let (bus, clock) = make_clocked_bus();
-    // J1=0, J2=0, J3..J6 already 2000. When J1's 0x55 write is sent, J2's RID_TIMEOUT becomes
-    // the configured value 2000 before J2's write runs -> J2 is left untouched, WARN must say
-    // "leaving untouched; enable re-verifies TIMEOUT" (NOT "enable will refuse"), and subsequent
-    // enable() verifies 2000 on all J1..J6 and succeeds!
     bus.with(|s| {
         for j in 2..6 {
             s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 2000);
@@ -1192,19 +1072,10 @@ async fn w1safe_r2_minor_pre_send_stop_when_target_already_configured_logs_enabl
     sup.try_set_driver(Box::new(drv)).await.unwrap();
     bus.clear_log();
 
-    let (report, logs) = {
-        let mut inner = sup.inner().write().await;
-        with_captured_logs(|| inner.startup_restore_motor_timeout())
-    };
-    assert_eq!(count_timeout_writes(&bus), vec![(1, 2000)]);
-    assert_eq!(report.restored.len(), 1);
-    assert!(
-        logs.lines().any(|l| l.contains("WARN")
-            && l.contains("joint_2")
-            && l.contains("leaving untouched; enable re-verifies TIMEOUT")
-            && !l.contains("enable will refuse")),
-        "pre-send stop WARN must say 'leaving untouched; enable re-verifies TIMEOUT' (not 'enable will refuse'), got:\n{logs}"
-    );
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+    assert_eq!(report.written.len(), 1);
+    assert!(report.failed.is_empty(), "{report:?}");
 
     // Subsequent enable succeeds because every J1..J6 reads 2000!
     let mut inner = sup.inner().write().await;
@@ -1220,115 +1091,359 @@ async fn w1safe_r2_minor_pre_send_stop_when_target_already_configured_logs_enabl
     assert!(inner.is_torqued);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LateStartupChange {
-    StaleZero,
-    Enabled(usize),
-    Backpressure,
-    Nonzero,
+fn is_timeout_frame(frame: &CanFrame, joint: u16, op: u8) -> bool {
+    frame.id == 0x7FF && frame.dlc == 8
+        && frame.data[..4] == [joint as u8, (joint >> 8) as u8, op, damiao::RID_TIMEOUT]
 }
 
-async fn assert_late_startup_change_refuses(change: LateStartupChange) {
-    let cfg = ArmConfig::rebot_dm();
-    let (bus, _clock) = make_clocked_bus();
-    let mut identity_done = false;
-    let mut timeout_reads = 0;
-    let mut fired = false;
-    let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
-        if frame.id != 0x7FF {
-            return;
-        }
-        let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
-        let op = frame.data[2];
-        let rid = frame.data[3];
-        if id == 1 && op == damiao::REG_READ && rid == damiao::RID_TIMEOUT {
-            timeout_reads += 1;
-            identity_done |= timeout_reads == 2;
-            if timeout_reads == 3 && change == LateStartupChange::StaleZero {
-                inner.with(|s| {
-                    let current = s.rx.pop_back().unwrap();
-                    assert_eq!(damiao::parse_register_reply(&current).unwrap().as_u32(), 500);
-                    s.delayed.push((s.now().unwrap() + ms(2), current));
+fn single_target_config() -> ArmConfig {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.expected_timeout_counts.as_mut().unwrap()[1..].fill(None);
+    cfg
+}
+
+#[tokio::test]
+async fn w1safe_b1_missing_and_ambiguous_advisory_reads_still_attempt_one_ram_write() {
+    for ambiguous in [false, true] {
+        let cfg = single_target_config();
+        let (bus, _) = make_clocked_bus();
+        let mut first_read = true;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+            if first_read && is_timeout_frame(frame, 1, damiao::REG_READ) {
+                first_read = false;
+                bus.with(|s| {
+                    if ambiguous {
+                        let mut conflict = *s.rx.back().unwrap();
+                        conflict.data[4..].copy_from_slice(&2000u32.to_le_bytes());
+                        s.push_rx_at(conflict, s.now());
+                    } else {
+                        s.rx.pop_back().unwrap();
+                    }
                 });
             }
-            if timeout_reads == 3 && change == LateStartupChange::Backpressure {
-                inner.with(|s| s.fail_tx_once_after = Some(0));
+        });
+        let sup = ArmSupervisor::new(cfg.clone());
+        sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
+        bus.clear_log();
+        let report = sup.inner().write().await.startup_restore_motor_timeout();
+        assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+        assert_eq!(report.written[0].before, None);
+        assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 2000);
+    }
+}
+
+#[tokio::test]
+async fn w1safe_b1_t5_lost_write_with_stale_ack_and_readback_remains_advisory() {
+    let cfg = single_target_config();
+    let (bus, clock) = make_clocked_bus();
+    let mut reads = 0;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+        if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
+            bus.with(|s| {
+                assert!(s.tx_lost);
+                s.tx_lost = false;
+                let stale = CanFrame::new_standard(
+                    s.motors[0].reply_id,
+                    &[1, 0, damiao::REG_WRITE, damiao::RID_TIMEOUT, 0xD0, 0x07, 0, 0],
+                ).unwrap();
+                s.push_rx_at(stale, s.now());
+            });
+        } else if is_timeout_frame(frame, 1, damiao::REG_READ) {
+            reads += 1;
+            if reads == 2 {
+                bus.with(|s| {
+                    let mut stale = s.rx.pop_back().unwrap();
+                    stale.data[4..].copy_from_slice(&2000u32.to_le_bytes());
+                    s.push_rx_at(stale, s.now());
+                });
             }
         }
-        if !identity_done || fired {
-            return;
+    });
+    let sup = ArmSupervisor::new(cfg.clone());
+    let drop_write = bus.clone();
+    let drv = make_intercept_dm_driver(ibus, &cfg).with_before_final_tx_gate_hook(Arc::new(move |frame| {
+        if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
+            drop_write.with(|s| s.tx_lost = true);
         }
-        if id == 7 && op == 0xCC {
-            fired = change != LateStartupChange::Backpressure;
-            inner.with(|s| match change {
-                LateStartupChange::StaleZero => {
-                    s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500);
-                    let stale = armd::transport::CanFrame::new_standard(
-                        s.motors[0].reply_id,
-                        &[1, 0, damiao::REG_READ, damiao::RID_TIMEOUT, 0, 0, 0, 0],
-                    ).unwrap();
-                    s.push_rx_at(stale, s.now());
-                }
-                LateStartupChange::Enabled(joint) => {
-                    s.motors[joint].enabled = true;
-                    let fb = s.motors[joint].feedback_frame();
-                    s.delayed.push((s.now().unwrap() + ms(1), fb));
-                }
-                LateStartupChange::Nonzero => s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500),
-                LateStartupChange::Backpressure => {}
-            });
+    }));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    bus.clear_log();
+    let mut inner = sup.inner().write().await;
+    let (report, logs) = with_captured_logs(|| inner.startup_restore_motor_timeout());
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+    assert_eq!(report.written.len(), 1, "{report:?}");
+    assert_eq!(report.written[0].before, Some(0));
+    assert_eq!((report.written[0].ack, report.written[0].readback), (Some(2000), Some(2000)));
+    assert!(!logs.contains("verified"), "{logs}");
+    assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 0);
+    inner.lease_enabled = false;
+    clock.advance(ms(20));
+    bus.with(|s| s.push_all_feedback());
+    inner.tick_control(0.02);
+    let stamp = inner.current_admission_stamp();
+    let adm = inner.check_admission(stamp).unwrap();
+    assert!(matches!(SupervisorInner::enable_torque(adm), Err(SafetyError::MotorTimeoutUnset(_))));
+    assert_eq!(count_cmd_enables(&bus), 0);
+}
+
+#[tokio::test]
+async fn w1safe_b1_flush_failure_after_submission_stops_further_writes() {
+    let cfg = ArmConfig::rebot_dm();
+    let (bus, _) = make_clocked_bus();
+    bus.with(|s| s.fail_next_reg_write_flush = true);
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_dm_driver(bus.clone(), &cfg))).await.unwrap();
+    bus.clear_log();
+
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+    assert_eq!(report.written.iter().map(|r| r.joint).collect::<Vec<_>>(), [0]);
+    assert_eq!((report.written[0].ack, report.written[0].readback), (None, None));
+    assert_eq!(report.failed.iter().map(|(j, _)| *j).collect::<Vec<_>>(), [0]);
+    assert_eq!(bus.with(|s| s.motors[1].reg_u32(damiao::RID_TIMEOUT)), 0);
+}
+
+#[tokio::test]
+async fn w1safe_b1_t1_adverse_j7_at_transmit_vetoes_cached_disabled_feedback() {
+    for state in [0, 1] {
+        let cfg = single_target_config();
+        let (bus, _) = make_clocked_bus();
+        let inject = bus.clone();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit = reached.clone();
+        let drv = make_dm_driver(bus.clone(), &cfg).with_before_final_tx_gate_hook(Arc::new(move |f| {
+            if is_timeout_frame(f, 1, damiao::REG_WRITE) {
+                hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                inject.with(|s| {
+                    s.motors[6].state_override = Some(state);
+                    let sample = s.motors[6].feedback_frame();
+                    s.push_rx_at(sample, None);
+                    s.motors[6].state_override = None;
+                    // A later clean sample must not erase the adverse evidence.
+                    s.push_feedback(6);
+                });
+            }
+        }));
+        let sup = ArmSupervisor::new(cfg);
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+        let report = sup.inner().write().await.startup_restore_motor_timeout();
+        assert!(reached.load(std::sync::atomic::Ordering::Relaxed), "{report:?}");
+        assert!(count_timeout_writes(&bus).is_empty(), "J7 state {state}: {report:?}");
+        assert_eq!(report.failed[0].0, 0);
+    }
+}
+
+#[tokio::test]
+async fn w1safe_b1_t2_queued_old_j7_sample_cannot_satisfy_silent_round() {
+    let cfg = single_target_config();
+    let (bus, _) = make_clocked_bus();
+    let mut gathering = false;
+    let mut rounds = 0;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+        gathering |= is_timeout_frame(frame, 1, damiao::REG_READ);
+        if gathering && frame.id == 0x7FF && frame.data[..3] == [7, 0, 0xCC] {
+            rounds += 1;
+            if rounds == 1 {
+                bus.with(|s| {
+                    let now = s.now().unwrap();
+                    s.delayed.push((now + ms(3), s.motors[6].feedback_frame()));
+                    s.motors[6].no_feedback = true;
+                });
+            }
         }
-        if change == LateStartupChange::Backpressure
-            && id == 1 && op == damiao::REG_WRITE && rid == damiao::RID_TIMEOUT
-        {
-            fired = true;
-            inner.with(|s| {
+    });
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
+    bus.clear_log();
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    assert!(count_timeout_writes(&bus).is_empty(), "{report:?}");
+    assert_eq!(report.failed[0].0, 0);
+}
+
+#[tokio::test]
+async fn w1safe_b1_backpressure_requires_fresh_gather() {
+    let cfg = single_target_config();
+    let (bus, _) = make_clocked_bus();
+    bus.with(|s| s.stall_reg_writes = true);
+    let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+        if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
+            bus.with(|s| {
                 assert_eq!(s.motors[0].reg_u32(damiao::RID_TIMEOUT), 0);
-                s.motors[6].enabled = true;
-                s.push_feedback(6);
+                s.stall_reg_writes = false;
+                s.motors[6].no_feedback = true;
             });
         }
     });
-    let drv = make_intercept_dm_driver(ibus, &cfg);
-    let sup = Arc::new(ArmSupervisor::new(cfg));
-    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
     bus.clear_log();
     let report = sup.inner().write().await.startup_restore_motor_timeout();
-    if change == LateStartupChange::Backpressure {
-        // FakeBus logs the rejected syscall too. The first attempt must be the only attempt.
-        assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
-        assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 0);
-    } else {
-        assert_eq!(count_timeout_writes(&bus), [], "{change:?}");
+    // FakeBus logs the refused syscall. A second call would submit.
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+    assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 0);
+    assert!(report.written.is_empty(), "{report:?}");
+    assert_eq!(report.failed[0].0, 0);
+}
+
+#[tokio::test]
+async fn w1safe_b1_t3_50hz_50ms_allows_startup_write() {
+    let mut cfg = single_target_config();
+    cfg.control_frequency_hz = 50;
+    cfg.resting_pose.as_mut().unwrap().feedback_max_age_ms = 50;
+    cfg.validate().unwrap();
+    let (bus, _) = make_clocked_bus();
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_dm_driver(bus.clone(), &cfg))).await.unwrap();
+    bus.clear_log();
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)], "{report:?}");
+    assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 2000);
+}
+
+#[test]
+fn w1safe_b1_t6_validator_rejects_100hz_30ms() {
+    let mut cfg = single_target_config();
+    cfg.control_frequency_hz = 100;
+    cfg.tx_budget_ms = Some(2);
+    cfg.resting_pose.as_mut().unwrap().feedback_max_age_ms = 30;
+    let err = cfg.validate().unwrap_err();
+    assert!(err.contains("resting_pose.feedback_max_age_ms") && err.contains("40 ms"), "{err}");
+    cfg.resting_pose.as_mut().unwrap().feedback_max_age_ms = 40;
+    cfg.validate().unwrap();
+}
+
+#[tokio::test]
+async fn w1safe_b1_t4_delayed_zero_still_reconciles_actual_nonzero() {
+    let cfg = single_target_config();
+    let (bus, _) = make_clocked_bus();
+    bus.with(|s| s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500));
+    let mut first_read = true;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+        if first_read && is_timeout_frame(frame, 1, damiao::REG_READ) {
+            first_read = false;
+            bus.with(|s| {
+                let mut stale = s.rx.pop_back().unwrap();
+                assert_eq!(u32::from_le_bytes(stale.data[4..].try_into().unwrap()), 500);
+                stale.data[4..].fill(0);
+                s.delayed.push((s.now().unwrap() + ms(2), stale));
+            });
+        }
+    });
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
+    bus.clear_log();
+    let mut inner = sup.inner().write().await;
+    let (report, logs) = with_captured_logs(|| inner.startup_restore_motor_timeout());
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)], "{report:?}");
+    assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 2000);
+    assert_eq!(report.written[0].before, Some(0));
+    assert!(report.overwritten.is_empty(), "only the stale zero was observed");
+    assert!(!logs.contains("verified"), "{logs}");
+}
+
+#[tokio::test]
+async fn w1safe_b1_timeout_changed_after_identity_is_written() {
+    let cfg = single_target_config();
+    let (bus, _) = make_clocked_bus();
+    let mut first_read = true;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+        if first_read && is_timeout_frame(frame, 1, damiao::REG_READ) {
+            first_read = false;
+            bus.with(|s| s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500));
+        }
+    });
+    let sup = ArmSupervisor::new(cfg.clone());
+    sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
+    bus.clear_log();
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000)], "{report:?}");
+    assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 2000);
+}
+
+#[test]
+fn w1safe_b1_enable_stale_2000_with_ram_zero_and_lost_current_reply_sends_no_energising_frames() {
+    assert_stale_timeout_reply_is_discarded(false);
+}
+
+#[test]
+fn w1safe_b1_enable_exact_50ms_boundary_reply_is_dropped() {
+    assert_stale_timeout_reply_is_discarded(true);
+}
+
+fn assert_stale_timeout_reply_is_discarded(exact: bool) {
+    for reacquire in [false, true] {
+        let cfg = single_target_config();
+        let (bus, clock) = make_clocked_bus();
+        bus.with(|s| s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 2000));
+        let cutoff = Arc::new(std::sync::OnceLock::new());
+        let hook_cutoff = cutoff.clone();
+        let mut reads = 0;
+        let mut stale = None;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+            if !is_timeout_frame(frame, 1, damiao::REG_READ) {
+                return;
+            }
+            reads += 1;
+            bus.with(|s| {
+                if reads == 1 {
+                    let reply = *s.rx.back().unwrap();
+                    stale = Some(reply);
+                    if !exact {
+                        s.delayed.push((s.now().unwrap() + ms(12), reply));
+                    }
+                } else {
+                    let current = s.rx.pop_back().unwrap();
+                    assert_eq!(u32::from_le_bytes(current.data[4..].try_into().unwrap()), 0);
+                    if exact {
+                        s.push_rx_at(stale.unwrap(), hook_cutoff.get().copied());
+                    }
+                }
+            });
+        });
+        let mut drv = make_intercept_dm_driver(ibus.clone(), &cfg);
+        let identity = drv.commissioning_ext_mut().unwrap().read_motor_identity(&[0]).unwrap();
+        assert_eq!(identity[0].timeout_raw, 2000);
+        let prior_tx = bus.with(|s| *s.tx_times.last().unwrap()).unwrap();
+        bus.with(|s| s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 0));
+        let quiet_start = if reacquire {
+            let at = clock.now();
+            drv = make_intercept_dm_driver(ibus, &cfg);
+            at
+        } else {
+            prior_tx
+        };
+        let boundary = quiet_start + ms(50);
+        cutoff.set(boundary).unwrap();
+        bus.with(|s| {
+            s.tx_step = Duration::ZERO;
+            s.push_all_feedback();
+        });
+        bus.clear_log();
+        let mut progress = drv.begin_torque(true).unwrap();
+        let mut polled_boundary = false;
+        let err = (0..200).find_map(|_| {
+            assert!(matches!(progress, armd::driver::TorqueProgress::Pending { .. }), "{progress:?}");
+            let now = clock.now();
+            let next = if exact && now < boundary { (now + ms(1)).min(boundary) } else { now + ms(1) };
+            clock.advance(next.duration_since(now));
+            let result = drv.poll_torque(clock.now() + ms(10));
+            if exact && next == boundary {
+                polled_boundary = true;
+                assert!(!bus.tx_log().iter().any(|f| is_timeout_frame(f, 1, damiao::REG_READ)));
+            }
+            match result {
+                Ok(p) => { progress = p; None }
+                Err(err) => Some(err),
+            }
+        }).expect("enable did not refuse within 200 ms");
+        assert_eq!(polled_boundary, exact);
+        assert!(matches!(err, ArmDriverError::TimeoutReadbackMissing { joint: 0, .. }), "{err:?}");
+        bus.with(|s| {
+            let request = s.tx_log.iter().position(|f| is_timeout_frame(f, 1, damiao::REG_READ)).unwrap();
+            assert!(s.tx_times[request].unwrap() > boundary);
+            assert!(s.tx_log.iter().all(|f| f.data != damiao::CMD_ENABLE && (f.id < 0x100 || f.id == 0x7FF)));
+            assert!(!s.motors[0].enabled);
+        });
     }
-    assert!(report.restored.is_empty(), "{report:?}");
-    assert_eq!(report.failed.iter().map(|(j, _)| *j).collect::<Vec<_>>(), [0]);
-    if matches!(change, LateStartupChange::StaleZero | LateStartupChange::Nonzero) {
-        assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 500);
-    }
-}
-
-#[tokio::test]
-async fn w1safe_b1_delayed_zero_before_current_nonzero() {
-    assert_late_startup_change_refuses(LateStartupChange::StaleZero).await;
-}
-
-#[tokio::test]
-async fn w1safe_b1_j3_enabled_after_identity() {
-    assert_late_startup_change_refuses(LateStartupChange::Enabled(2)).await;
-}
-
-#[tokio::test]
-async fn w1safe_b1_j7_enabled_after_identity() {
-    assert_late_startup_change_refuses(LateStartupChange::Enabled(6)).await;
-}
-
-#[tokio::test]
-async fn w1safe_b1_backpressure_then_j7_enabled() {
-    assert_late_startup_change_refuses(LateStartupChange::Backpressure).await;
-}
-
-#[tokio::test]
-async fn w1safe_b1_timeout_changed_after_identity() {
-    assert_late_startup_change_refuses(LateStartupChange::Nonzero).await;
 }
