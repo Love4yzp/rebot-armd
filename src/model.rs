@@ -2463,8 +2463,7 @@ impl ArmConfig {
         if let Some(d) = &self.vision_detectors { d.validate()?; }
         if let Some(policy) = &self.resting_pose {
             if policy.position_tolerances.len() < self.resting_arm_joints() {
-                return Err(format!("resting_pose.position_tolerances needs a value for each of the {} arm joints",
-                                   self.resting_arm_joints()));
+                return Err(format!("resting_pose.position_tolerances needs a value for each of the {} arm joints", self.resting_arm_joints()));
             }
             if policy.position_tolerances.is_empty() || policy.position_tolerances.len() > self.dof
                 || policy.position_tolerances.iter().any(|v| !v.is_finite() || *v <= 0.0)
@@ -2472,17 +2471,17 @@ impl ArmConfig {
                 || !policy.max_velocity.is_finite() || policy.max_velocity <= 0.0
                 || policy.joint_max_velocities.len() > self.dof
                 || policy.joint_max_velocities.iter().any(|v| !v.is_finite() || *v <= 0.0)
-                || policy.feedback_max_age_ms == 0
                 || policy.support_torque_limits.iter().any(|(i, t)| *i >= self.dof || !t.is_finite() || *t < 0.0)
                 || policy.support_load_limits.iter().any(|(i, l)| *i >= self.dof || !l.is_finite() || *l < 0.0) {
                 return Err("Invalid resting-pose policy".into());
             }
+            let period_ms = 1000u64.div_ceil(u64::from(self.control_frequency_hz.max(1)));
+            let min_age_ms = (period_ms.saturating_mul(3) + 10).max(30);
+            if policy.feedback_max_age_ms < min_age_ms {
+                return Err(format!("resting_pose.feedback_max_age_ms ({} ms) must be >= {min_age_ms} ms (3 x {period_ms} ms control period + 10 ms margin, min 30 ms for K=3 window at {} Hz)", policy.feedback_max_age_ms, self.control_frequency_hz));
+            }
             if let Some(pos) = &policy.positions {
-                if pos.len() != self.dof
-                    || !pos.iter().zip(&self.limits).all(|(p, l)| p.is_finite() && *p >= l.min_position && *p <= l.max_position)
-                {
-                    return Err("Invalid resting-pose positions: must match dof, be finite, and stay within joint limits".into());
-                }
+                if pos.len() != self.dof || !pos.iter().zip(&self.limits).all(|(p, l)| p.is_finite() && *p >= l.min_position && *p <= l.max_position) { return Err("Invalid resting-pose positions: must match dof, be finite, and stay within joint limits".into()); }
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
