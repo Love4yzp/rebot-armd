@@ -1158,3 +1158,64 @@ async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_
         "agent_action_api.md Chinese text must state 'RT 路径不自动写入 TIMEOUT 寄存器'"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1safe_r2_minor_pre_send_stop_when_target_already_configured_logs_enable_reverifies() {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 600_000,
+        ..ArmConfig::rebot_dm()
+    };
+    let (bus, clock) = make_clocked_bus();
+    // J1=0, J2=0, J3..J6 already 2000. When J1's 0x55 write is sent, J2's RID_TIMEOUT becomes
+    // the configured value 2000 before J2's write runs -> J2 is left untouched, WARN must say
+    // "leaving untouched; enable re-verifies TIMEOUT" (NOT "enable will refuse"), and subsequent
+    // enable() verifies 2000 on all J1..J6 and succeeds!
+    bus.with(|s| {
+        for j in 2..6 {
+            s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 2000);
+        }
+    });
+    let mut fired = false;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+        if !fired
+            && frame.id == 0x7FF
+            && frame.data[2] == damiao::REG_WRITE
+            && frame.data[3] == damiao::RID_TIMEOUT
+            && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
+        {
+            fired = true;
+            inner.with(|s| s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 2000));
+        }
+    });
+    let drv = make_intercept_dm_driver(ibus, &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    bus.clear_log();
+
+    let (report, logs) = {
+        let mut inner = sup.inner().write().await;
+        with_captured_logs(|| inner.startup_restore_motor_timeout())
+    };
+    assert_eq!(count_timeout_writes(&bus), vec![(1, 2000)]);
+    assert_eq!(report.restored.len(), 1);
+    assert!(
+        logs.lines().any(|l| l.contains("WARN")
+            && l.contains("joint_2")
+            && l.contains("leaving untouched; enable re-verifies TIMEOUT")
+            && !l.contains("enable will refuse")),
+        "pre-send stop WARN must say 'leaving untouched; enable re-verifies TIMEOUT' (not 'enable will refuse'), got:\n{logs}"
+    );
+
+    // Subsequent enable succeeds because every J1..J6 reads 2000!
+    let mut inner = sup.inner().write().await;
+    inner.lease_enabled = false;
+    clock.advance(ms(20));
+    bus.with(|s| s.push_all_feedback());
+    inner.tick_control(0.02);
+    let stamp = inner.current_admission_stamp();
+    let adm = inner.check_admission(stamp).unwrap();
+    let st = SupervisorInner::enable_torque(adm)
+        .expect("enable must succeed when J2 already transitioned to configured TIMEOUT=2000");
+    assert_eq!(st, SafetyState::Armed);
+    assert!(inner.is_torqued);
+}

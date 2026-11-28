@@ -186,7 +186,7 @@ fn restore_startup_timeout_joints(
                 let msg = batch_err.error.to_string();
                 if batch_err.uncertain.is_empty() {
                     tracing::warn!(
-                        "Startup TIMEOUT restore stopped before {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (leaving untouched; enable will refuse with MOTOR_TIMEOUT_UNSET)",
+                        "Startup TIMEOUT restore stopped before {jname} (J{}, CAN ID 0x{motor_id:X}): {msg} (leaving untouched; enable re-verifies TIMEOUT)",
                         j + 1
                     );
                     report.failed.push((j, msg));
