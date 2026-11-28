@@ -62,6 +62,42 @@ fn poll_startup_joints_once(drv: &mut dyn ArmDriver, joints: &[usize]) {
     let _ = drv.read_joint_states();
 }
 
+/// Re-verifies at the end of startup TIMEOUT restore that every axis still answers fresh
+/// read-only `0xCC` status polls with `state == 0` and causal disarm confirmation intact (`M1`).
+fn reverify_startup_disarm_proof(config: &ArmConfig, drv: &mut dyn ArmDriver) -> bool {
+    if !drv.is_hardware_disarmed_confirmed() || drv.enable_state() != EnableState::Disabled {
+        return false;
+    }
+    let dof = config.dof;
+    let all_joints: Vec<usize> = (0..dof).collect();
+    let before_seqs = drv.feedback_seqs_snapshot();
+    if before_seqs.len() < dof {
+        return false;
+    }
+    poll_startup_joints_once(drv, &all_joints);
+    for _ in 0..4 {
+        let after_seqs = drv.feedback_seqs_snapshot();
+        if after_seqs.len() >= dof && (0..dof).all(|k| after_seqs[k] > before_seqs[k]) {
+            break;
+        }
+        pause_driver_clock(drv, Duration::from_millis(2));
+        let _ = drv.read_joint_states();
+    }
+    let after_seqs = drv.feedback_seqs_snapshot();
+    let ages = drv.feedback_ages_snapshot();
+    let statuses = drv.motor_status_snapshot();
+    let all_fresh_zero = after_seqs.len() >= dof
+        && ages.len() >= dof
+        && (0..dof).all(|k| {
+            after_seqs[k] > before_seqs[k]
+                && ages[k].is_some_and(|a| a <= crate::driver::ZERO_FEEDBACK_MAX_AGE)
+                && statuses.as_ref().is_none_or(|st| st.get(k).copied() == Some(0))
+        });
+    all_fresh_zero
+        && drv.is_hardware_disarmed_confirmed()
+        && drv.enable_state() == EnableState::Disabled
+}
+
 fn gather_startup_rest_and_disarm_proof(
     config: &ArmConfig,
     drv: &mut dyn ArmDriver,
@@ -240,12 +276,15 @@ impl SupervisorInner {
                 return;
             }
             let gather_done_at = match gather_startup_rest_and_disarm_proof(&config, drv, &arm_joints) {
-                Ok(ts) => {
-                    disarmed_confirmed = true;
-                    ts
-                }
+                Ok(ts) => ts,
                 Err((disarmed, reason)) => {
-                    disarmed_confirmed = disarmed;
+                    disarmed_confirmed = disarmed
+                        && !self.is_torqued
+                        && !self.estop_pending()
+                        && !self.e_stop_latched.load(Ordering::SeqCst)
+                        && !self.safety.state().is_stopped()
+                        && drv.is_hardware_disarmed_confirmed()
+                        && drv.enable_state() == EnableState::Disabled;
                     tracing::warn!(
                         "Startup TIMEOUT restore skipped: {reason}; motors left untouched (enable will refuse with MOTOR_TIMEOUT_UNSET until restored at rest)"
                     );
@@ -262,6 +301,14 @@ impl SupervisorInner {
                 &|| self.estop_pending() || self.e_stop_latched.load(Ordering::SeqCst),
                 &mut report,
             );
+            // M1: Record cold-boot disarm proof ONLY if every axis is still provably disarmed
+            // at the end of restore (fresh read-only 0xCC verification); otherwise leave
+            // `torque_intent` untouched so shutdown probes hardware again.
+            disarmed_confirmed = !self.is_torqued
+                && !self.estop_pending()
+                && !self.e_stop_latched.load(Ordering::SeqCst)
+                && !self.safety.state().is_stopped()
+                && reverify_startup_disarm_proof(&config, drv);
             if let Ok(states) = drv.read_joint_states() {
                 let loads = drv.joint_loads_snapshot();
                 let caps = drv.capabilities();
@@ -277,6 +324,15 @@ impl SupervisorInner {
                         }
                     }
                 }
+            }
+            if disarmed_confirmed
+                && (!drv.is_hardware_disarmed_confirmed()
+                    || drv.enable_state() != EnableState::Disabled
+                    || self.estop_pending()
+                    || self.e_stop_latched.load(Ordering::SeqCst)
+                    || self.safety.state().is_stopped())
+            {
+                disarmed_confirmed = false;
             }
             self.refresh_owner_driver_snapshot_from_ref(&*drv);
             #[cfg(not(target_arch = "wasm32"))]

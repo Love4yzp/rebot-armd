@@ -798,3 +798,107 @@ async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_and_zer
         "must emit a WARN log when J2 TIMEOUT changed to non-zero, got:\n{logs}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1safe_m1_disarm_proof_not_recorded_when_lost_during_restore_so_shutdown_probes_again() {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 600_000,
+        ..ArmConfig::rebot_dm()
+    };
+
+    // Case A: J3 flips to physically enabled (state=1) during J1's pre-write identity read.
+    // Restore stops with 0 writes; disarm proof MUST NOT be recorded, torque_intent stays On,
+    // shutdown_ready() stays false, and request_shutdown() probes hardware and refuses (false)!
+    {
+        let (bus, _clock) = make_clocked_bus();
+        let mut j1_timeout_reads = 0usize;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+            if frame.id == 0x7FF
+                && frame.data[2] == damiao::REG_READ
+                && frame.data[3] == damiao::RID_TIMEOUT
+                && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
+            {
+                j1_timeout_reads += 1;
+                if j1_timeout_reads == 2 {
+                    inner.with(|s| s.motors[2].enabled = true);
+                }
+            }
+        });
+        let drv = make_intercept_dm_driver(ibus, &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let mut inner = sup.inner().write().await;
+        let report = inner.startup_restore_motor_timeout();
+        assert!(!report.disarmed_confirmed, "must not claim disarm confirmed after J3 enabled mid-restore: {report:?}");
+        assert_eq!(inner.torque_intent, TorqueIntent::On, "torque_intent must remain On when disarm proof lost");
+        assert!(!inner.shutdown_ready(), "shutdown_ready() must stay false when disarm proof lost");
+        bus.clear_log();
+        assert!(
+            !inner.request_shutdown(),
+            "request_shutdown() must probe hardware and refuse while J3 is enabled"
+        );
+        assert!(
+            bus.tx_log().iter().any(|f| f.id == 0x7FF && f.data[2] == 0xCC),
+            "request_shutdown() must actively probe hardware with 0xCC when disarm proof was not recorded"
+        );
+    }
+
+    // Case B: J3 stops answering feedback (no_feedback=true) during J1's pre-write identity read.
+    // Cached feedback from initial gather is still < 250 ms old, yet fresh disarm proof was lost!
+    {
+        let (bus, _clock) = make_clocked_bus();
+        let mut j1_timeout_reads = 0usize;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+            if frame.id == 0x7FF
+                && frame.data[2] == damiao::REG_READ
+                && frame.data[3] == damiao::RID_TIMEOUT
+                && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 1
+            {
+                j1_timeout_reads += 1;
+                if j1_timeout_reads == 2 {
+                    inner.with(|s| s.motors[2].no_feedback = true);
+                }
+            }
+        });
+        let drv = make_intercept_dm_driver(ibus, &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let mut inner = sup.inner().write().await;
+        let report = inner.startup_restore_motor_timeout();
+        assert!(!report.disarmed_confirmed, "must not claim disarm confirmed after J3 went silent mid-restore: {report:?}");
+        assert_eq!(inner.torque_intent, TorqueIntent::On);
+        assert!(!inner.shutdown_ready());
+    }
+
+    // Case C: J3 flips to physically enabled (state=1) AFTER the final (J6) 0x55 write!
+    {
+        let (bus, _clock) = make_clocked_bus();
+        let mut fired = false;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+            if !fired
+                && frame.id == 0x7FF
+                && frame.data[2] == damiao::REG_WRITE
+                && frame.data[3] == damiao::RID_TIMEOUT
+                && u16::from_le_bytes([frame.data[0], frame.data[1]]) == 6
+            {
+                fired = true;
+                inner.with(|s| s.motors[2].enabled = true);
+            }
+        });
+        let drv = make_intercept_dm_driver(ibus, &cfg);
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        bus.clear_log();
+
+        let mut inner = sup.inner().write().await;
+        let report = inner.startup_restore_motor_timeout();
+        assert!(!report.disarmed_confirmed, "must detect J3 enabled after final restore write: {report:?}");
+        assert_eq!(inner.torque_intent, TorqueIntent::On);
+        assert!(!inner.shutdown_ready());
+        assert!(!inner.request_shutdown());
+    }
+}
