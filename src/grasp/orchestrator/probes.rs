@@ -173,14 +173,14 @@ impl Orchestrator {
     }
 
     /// Overhead depth trigger at the centred pose: its frame becomes `after`, and its matched
-    /// detection `c.last` (appended to `c.frames`). Returns `(measurement, from_start_cache)`
-    /// where `from_start_cache` is true when no fresh overhead depth succeeded and the start-frame
-    /// measurement was reused (never allowed to decide width or gate).
-    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, bool), &'static str> {
+    /// detection `c.last` (appended to `c.frames`). Returns `(measurement, fresh_overhead_width_m)`
+    /// where `fresh_overhead_width_m` is `Some` ONLY from a fresh overhead calibration or verified
+    /// `two_height_fk` on the overhead detection — never from the cached start-frame measurement.
+    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, Option<f64>), &'static str> {
         let s = &self.setup;
         let DepthCache { prior: cached_prior, meas: mut cached_meas, det0: cached_det0, why: cached_why } = cache;
         let mut depth_meas: Option<DepthMeasurement> = None;
-        let mut from_start_cache = false;
+        let mut fresh_width_m: Option<f64> = None;
         let mut why = cached_why.unwrap_or("no_depth_frame");
         let focus = MaskFocus {
             label: Some(label.to_string()),
@@ -206,16 +206,18 @@ impl Orchestrator {
 
                 match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), None, s.table_z_m)
                     .and_then(|cal| measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal)) {
-                    Ok(m) => depth_meas = Some(m),
+                    Ok(m) => {
+                        fresh_width_m = m.width_m;
+                        depth_meas = Some(m);
+                    }
                     Err(w) => why = w,
                 }
                 if depth_meas.is_none() {
                     if let Some(cm) = cached_meas.clone() {
                         depth_meas = Some(cm);
-                        from_start_cache = true;
                     }
                 }
-                if depth_meas.is_none() {
+                if fresh_width_m.is_none() {
                     match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
                         Ok(cal) if cal.source == "two_height_fk" => {
                             if let Some(ref det0) = cached_det0 {
@@ -223,36 +225,42 @@ impl Orchestrator {
                                     Ok(m1) => match measure_detection_depth_with_cal_why(&self.cam, pose0, det0, &cal) {
                                         Ok(m0) => {
                                             if (m0.height_m - m1.height_m).abs() <= (0.20 * m1.height_m).max(0.008) {
-                                                depth_meas = Some(m1);
-                                            } else {
+                                                fresh_width_m = m1.width_m;
+                                                if depth_meas.is_none() {
+                                                    depth_meas = Some(m1);
+                                                }
+                                            } else if depth_meas.is_none() {
                                                 tracing::debug!("two_height_fk rejected: height drifted between frames (m0={:.3}, m1={:.3})", m0.height_m, m1.height_m);
                                                 why = "two_height_mismatch";
                                             }
                                         }
-                                        Err(w) => why = w,
+                                        Err(w) if depth_meas.is_none() => why = w,
+                                        Err(_) => {}
                                     },
-                                    Err(w) => why = w,
+                                    Err(w) if depth_meas.is_none() => why = w,
+                                    Err(_) => {}
                                 }
                             }
                         }
                         Ok(cal) => match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
-                            Ok(m) => depth_meas = Some(m),
-                            Err(w) => why = w,
+                            Ok(m) => {
+                                fresh_width_m = m.width_m;
+                                if depth_meas.is_none() {
+                                    depth_meas = Some(m);
+                                }
+                            }
+                            Err(w) if depth_meas.is_none() => why = w,
+                            Err(_) => {}
                         },
-                        Err(w) => why = w,
+                        Err(w) if depth_meas.is_none() => why = w,
+                        Err(_) => {}
                     }
                 }
             } else {
                 why = "target_lost";
             }
         }
-        if depth_meas.is_none() {
-            if let Some(cm) = cached_meas {
-                depth_meas = Some(cm);
-                from_start_cache = true;
-            }
-        }
-        depth_meas.map(|m| (m, from_start_cache)).ok_or(why)
+        depth_meas.or(cached_meas).map(|m| (m, fresh_width_m)).ok_or(why)
     }
 
     /// Height source `depth` (entry name `depth:<anchor>`); `ran`: the depth capture ran.

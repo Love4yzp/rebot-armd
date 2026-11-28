@@ -450,13 +450,13 @@ impl Orchestrator {
 
         // the overhead depth trigger replaces `after` and `c.last` / `c.frames` with its frame
         // whenever it runs, also when depth is record-only (only the height selection ignores it)
-        let (depth_meas, depth_from_start_cache, depth_why) = if depth {
+        let (depth_meas, depth_fresh_width_m, depth_why) = if depth {
             match self.depth_overhead(&planned.request.label, &mut c, &mut after, &pose0, depth_cache).await {
-                Ok((m, cached)) => (Some(m), cached, "no_measurement"),
-                Err(why) => (None, false, why),
+                Ok((m, fresh_w)) => (Some(m), fresh_w, "no_measurement"),
+                Err(why) => (None, None, why),
             }
         } else {
-            (None, false, "unavailable")
+            (None, None, "unavailable")
         };
         let depth_res = depth_meas.as_ref().ok_or(depth_why);
 
@@ -628,8 +628,7 @@ impl Orchestrator {
             let r = match src {
                 WidthSource::Mask => self.mask_width_m(&c, plane),
                 WidthSource::Depth => match depth_res {
-                    Ok(_) if depth_from_start_cache => Err("stale_start_cache"),
-                    Ok(m) => m.width_m.ok_or("no_width"),
+                    Ok(_) => depth_fresh_width_m.ok_or("no_width"),
                     Err(why) => Err(if depth { why } else { "unavailable" }),
                 },
             };
