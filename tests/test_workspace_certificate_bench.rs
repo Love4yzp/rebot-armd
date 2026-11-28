@@ -13,9 +13,12 @@ use armd::chain::{
     ArmModel, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, ReturnWitnessKind, RtCertBudget,
     RtReleaseCertBudget, WorkspaceEvaluator, WorkspaceFailureKindRt, MAX_CELLS_PER_SEGMENT,
     MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK, MAX_RT_FALLBACK_CERT_WORK,
-    MAX_RT_RELEASE_CERT_WORK,
+    MAX_RT_INSTALL_CERT_WORK, MAX_RT_LEAD_CERT_WORK, MAX_RT_RELEASE_CERT_WORK,
 };
-use armd::model::{CameraMount, KeepoutBox, WorkspacePolicy};
+use armd::kinematics::WorkspaceViolationDetail;
+use armd::model::{CameraMount, JointLimit, KeepoutBox, WorkspacePolicy};
+use armd::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+use armd::trajectory::TrajectoryPlanner;
 
 thread_local! {
     static WATCH: Cell<bool> = const { Cell::new(false) };
@@ -412,20 +415,32 @@ fn rt_cert_cap_benchmark_capsule_keepout_256slots_8joints_per_tick_zero_alloc() 
     }
 }
 
-/// G3: Per-release worst-case benchmark (`install live-bridge + lead candidates + reserved fallback`
-/// sharing ONE `RtReleaseCertBudget` on 8-DOF / 256-slot / 8 link capsules + 9 keepouts):
-/// exhausts the entire primary slice (8 cells across install + lead) AND the entire reserved
-/// fallback slice (4 cells across braking fallback) = 12 full unresolved max-cap cells per release,
-/// verifying (0, 0) allocs/frees and release assertion `host*4 p99 <= 5.0 ms`.
+/// J5: Composite worst-case release benchmark at exact max slots/dof (`256 slots × 8 joints`,
+/// 8 link capsules + 9 keepout boxes) containing ALL of in ONE release:
+/// 1. Quintic install (`certify_quintic_inline_rt` exercising `enclose_quintic_poly`) on `rel.install`,
+/// 2. Lead certificate (`certify_linear_step_rt`) on `rel.lead`,
+/// 3. Fallback certificate (`certify_linear_step_rt`) on `rel.fallback`,
+/// 4. Legacy inside-start sweep exhausting all `MAX_KEEPOUT_EVALS_PER_TICK` (64) FK evals,
+/// 5. Per-candidate measured-pose evaluations (4 FKs across lead + fallback candidates),
+/// 6. Failure-detail evaluation (`write_failure_detail_rt` into preallocated detail buffer).
+/// Verifies (0, 0) heap allocs/frees across the entire composite release, prints full host &
+/// `host*4` distribution (plus per-component p50), and asserts `host*4 p99 <= 5.0 ms` in release.
 #[test]
-fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc() {
+fn rt_cert_cap_benchmark_composite_release_worst_case_zero_alloc() {
     let _guard = BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    use armd::chain::{CertCurveKind, ReturnCertificate};
     use armd::model::LinkCapsule;
 
     let model = build_8dof_arm();
     assert_eq!(model.arm_dof(), MAX_RT_CERT_JOINTS);
-    assert_eq!(MAX_RT_RELEASE_CERT_WORK, MAX_RT_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK);
+    assert_eq!(
+        MAX_RT_RELEASE_CERT_WORK,
+        MAX_RT_INSTALL_CERT_WORK + MAX_RT_LEAD_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK
+    );
+    let cell_cost = MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
+    let exp_install_cells = MAX_RT_INSTALL_CERT_WORK / cell_cost;
+    let exp_lead_cells = MAX_RT_LEAD_CERT_WORK / cell_cost;
+    let exp_fallback_cells = MAX_RT_FALLBACK_CERT_WORK / cell_cost;
+    let exp_total_cells = exp_install_cells + exp_lead_cells + exp_fallback_cells;
 
     let q_a: [f32; 8] = [0.10, -0.40, 0.50, -0.30, 0.20, -0.25, 0.15, -0.10];
     let mut q_b = q_a;
@@ -448,6 +463,17 @@ fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc
     let y_lo = if dy > 0.0 { p_a[1] - 0.15 } else { p_mid[1] };
     let y_hi = if dy > 0.0 { p_mid[1] } else { p_a[1] + 0.15 };
 
+    // Inside-start pose `q_in_a -> q_in_b` (rotated +1.5 rad on J1, completely clear of corner box)
+    // paired with a grazing keepout box 0.3 mm below end_origin along Z so every midpoint stays
+    // strictly clear while `d0 + d1 <= L`, consuming ALL `MAX_KEEPOUT_EVALS_PER_TICK` (64) FKs!
+    let mut q_in_a = q_a;
+    q_in_a[0] += 1.5;
+    let mut q_in_b = q_in_a;
+    q_in_b[0] += 1.5;
+    let p_in_a = model.fk_f32(&q_in_a).unwrap().p;
+    let p_in_b = model.fk_f32(&q_in_b).unwrap().p;
+    let z_in_min = p_in_a[2].min(p_in_b[2]);
+
     let check_pts: Vec<[f32; 3]> = (1..=7).map(|i| [(i as f32) * 0.002, 0.0, 0.0]).collect();
     let capsules: Vec<LinkCapsule> = (1..=8)
         .map(|i| LinkCapsule {
@@ -459,12 +485,44 @@ fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc
         })
         .collect();
     let mut keepouts = Vec::with_capacity(9);
+    // Box 0: corner unresolved box for outside-start quintic install + lead + fallback.
     keepouts.push(KeepoutBox {
         name: "rel_corner_unresolved".into(),
         min_m: [x_lo as f32, y_lo as f32, (p_a[2] - 0.20) as f32],
         max_m: [x_hi as f32, y_hi as f32, (p_a[2] + 0.20) as f32],
     });
-    for bi in 1..9 {
+    // Box 1: grazing box placed 0.4 mm below the inside-start arc's lowest link capsule / tip so
+    // `q_in_a -> q_in_b` starts & stays strictly clear yet exhausts all 64 legacy sweep FK evals.
+    // Query exact minimum Z across all check points and capsules via `floor_z = -2.0` slot clearances.
+    let probe_ws = WorkspacePolicy {
+        floor_z_m: -2.0,
+        box_min_m: [-2.0, -2.0, -2.0],
+        box_max_m: [2.0, 2.0, 2.0],
+        max_reach_m: None,
+        check_points_end_m: check_pts.clone(),
+        keepout_boxes: Vec::new(),
+        link_capsules: capsules.clone(),
+        self_collision_enabled: false,
+        self_collision_min_clearance_m: 0.0,
+        self_collision_pairs: Vec::new(),
+    };
+    let cam = CameraMount::default();
+    let min_z_in = {
+        let ev_p = WorkspaceEvaluator::new_with_tcp(&model, &probe_ws, &cam, [0.0; 3]);
+        let mut c_p = ev_p.alloc_buf();
+        ev_p.eval_into(&q_in_a, &mut c_p, "probe").unwrap();
+        let mut mz = z_in_min;
+        for gi in 0..ev_p.num_geoms {
+            mz = mz.min(-2.0 + c_p.as_slice()[gi * ev_p.slots_per_geom]);
+        }
+        mz
+    };
+    keepouts.push(KeepoutBox {
+        name: "rel_graze_inside".into(),
+        min_m: [-1.5, -1.5, (min_z_in - 0.10) as f32],
+        max_m: [1.5, 1.5, (min_z_in - 0.00015) as f32],
+    });
+    for bi in 2..9 {
         let base = 2.0 + (bi as f32) * 0.2;
         keepouts.push(KeepoutBox {
             name: format!("rel_far_{bi}"),
@@ -484,70 +542,143 @@ fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc
         self_collision_min_clearance_m: 0.0,
         self_collision_pairs: Vec::new(),
     };
-    let cam = CameraMount::default();
     let mut bufs = EvalBufs::default();
     bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
     let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
     assert_eq!(eval.total_slots, MAX_RT_CERT_SLOTS);
     let n = eval.total_slots;
 
+    let limits: Vec<JointLimit> = (0..8)
+        .map(|i| JointLimit {
+            name: format!("j{}", i + 1),
+            min_position: -3.14,
+            max_position: 3.14,
+            planning_min_position: None,
+            planning_max_position: None,
+            max_velocity: 3.0,
+            max_acceleration: 15.0,
+        })
+        .collect();
+    let zeros = [0.0f32; 8];
+    let traj_install = TrajectoryPlanner::plan(&q_a, &zeros, &q_b, &zeros, Some(0.4), &limits)
+        .expect("8-DOF quintic install trajectory");
+
     let mut c0_buf = eval.alloc_buf();
-    eval.eval_into(&q_a, &mut c0_buf, "bench_rel").unwrap();
+    eval.eval_into(&q_a, &mut c0_buf, "bench_j5").unwrap();
     let md_buf = eval.init_min_depths(&c0_buf);
     let c0_init: Vec<f64> = c0_buf.as_slice()[..n].to_vec();
     let md_init: Vec<f64> = md_buf.as_slice()[..n].to_vec();
-    let mut min_d = md_init.clone();
-    // Build a matching ReturnCertificate for the live-bridge install phase (`q_a -> q_b`).
-    let req_zero = vec![0.0f64; n];
-    let cert = ReturnCertificate::from_entry_depths(
-        CertCurveKind::Linear, 1, 1, 8, &md_init, &req_zero, true,
-    )
-    .expect("<=32 intruding slots");
 
-    // One worst-case release:
-    // 1. Install live-bridge (`verify_live_bridge_for_certificate_rt` draws from `rel.primary`)
-    // 2. Lead candidates (`certify_linear_step_rt` draws from same `rel.primary`, capped at 8 total)
-    // 3. Reserved braking fallback (`certify_linear_step_rt` draws from `rel.fallback`, 4 full cells)
-    let run_one_release = |bufs: &mut EvalBufs, min_d: &mut [f64]| -> RtReleaseCertBudget {
+    let mut c_in_buf = eval.alloc_buf();
+    eval.eval_into(&q_in_a, &mut c_in_buf, "bench_j5_in").unwrap();
+    let md_in_buf = eval.init_min_depths(&c_in_buf);
+    assert!(
+        !WorkspaceEvaluator::any_outside(md_in_buf.as_slice()),
+        "inside-start sweep pose must be strictly clear of all 256 slots"
+    );
+    let c_in_init: Vec<f64> = c_in_buf.as_slice()[..n].to_vec();
+    let md_in_init: Vec<f64> = md_in_buf.as_slice()[..n].to_vec();
+
+    let mut min_d = md_init.clone();
+    let mut detail = WorkspaceViolationDetail::preallocated_rt();
+
+    let run_one_composite = |bufs: &mut EvalBufs,
+                             min_d: &mut [f64],
+                             detail: &mut WorkspaceViolationDetail|
+     -> (RtReleaseCertBudget, usize, [f64; 6]) {
         let mut rel = RtReleaseCertBudget::default_rt();
-        // Step 3 install live bridge (consumes all 8 primary cells on corner):
-        let _ = eval.verify_live_bridge_for_certificate_rt(
-            &cert, CertCurveKind::Linear, &q_a, &q_b, &q_b, 1, 1, 8, &mut rel.primary, "bench_rel", bufs,
+        let mut comp_us = [0.0f64; 6];
+
+        // 1. Quintic install (exercises `enclose_quintic_poly`) drawing from `rel.install`.
+        let t0 = Instant::now();
+        let r_inst = eval.certify_quintic_inline_rt(Some(&q_a), &traj_install, &mut rel.install, "bench_j5", bufs);
+        comp_us[0] = t0.elapsed().as_secs_f64() * 1e6;
+        assert!(r_inst.is_err());
+
+        // 2. Lead certificate (2 candidates) drawing from `rel.lead`.
+        let t1 = Instant::now();
+        for _ in 0..2 {
+            min_d.copy_from_slice(&md_init);
+            let _ = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.lead, "bench_j5", bufs);
+        }
+        comp_us[1] = t1.elapsed().as_secs_f64() * 1e6;
+
+        // 3. Fallback certificate (2 candidates) drawing from `rel.fallback`.
+        let t2 = Instant::now();
+        let mut last_fb_err = None;
+        for _ in 0..2 {
+            min_d.copy_from_slice(&md_init);
+            if let Err(e) = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.fallback, "bench_j5", bufs) {
+                last_fb_err = Some(e);
+            }
+        }
+        comp_us[2] = t2.elapsed().as_secs_f64() * 1e6;
+
+        // 4. Legacy inside-start sweep hitting MAX_KEEPOUT_EVALS_PER_TICK (64) FK evals.
+        let t3 = Instant::now();
+        min_d.copy_from_slice(&md_in_init);
+        let mut sweep_rem = MAX_KEEPOUT_EVALS_PER_TICK;
+        let _ = eval.sweep_linear_step_bufs_rt(
+            &q_in_a,
+            &q_in_b,
+            &c_in_init,
+            min_d,
+            &mut sweep_rem,
+            MAX_KEEPOUT_EVALS_PER_TICK,
+            "bench_j5",
+            bufs,
         );
-        // Step 5 lead candidates (2 attempts against already-exhausted primary -> 0 extra cells):
-        for _ in 0..2 {
-            min_d.copy_from_slice(&md_init);
-            let _ = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.primary, "bench_rel", bufs);
+        comp_us[3] = t3.elapsed().as_secs_f64() * 1e6;
+
+        // 5. Per-candidate measured-pose evaluations (4 FKs across lead + fallback candidates).
+        let t4 = Instant::now();
+        for _ in 0..4 {
+            let _ = eval.eval_into_bufs_rt(&q_a, "bench_j5", bufs);
         }
-        // Step 5 braking fallback (2 candidates drawing from reserved 4-cell fallback slice):
-        for _ in 0..2 {
-            min_d.copy_from_slice(&md_init);
-            let _ = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.fallback, "bench_rel", bufs);
+        comp_us[4] = t4.elapsed().as_secs_f64() * 1e6;
+
+        // 6. Failure-detail evaluation into preallocated detail buffer.
+        let t5 = Instant::now();
+        if let Some(err) = last_fb_err {
+            eval.write_failure_detail_rt(&err, detail);
         }
-        rel
+        comp_us[5] = t5.elapsed().as_secs_f64() * 1e6;
+
+        (rel, MAX_KEEPOUT_EVALS_PER_TICK - sweep_rem, comp_us)
     };
 
-    let (rel_check, a_rel, f_rel) = counted(|| run_one_release(&mut bufs, &mut min_d));
-    assert_eq!(rel_check.primary.cells_used, MAX_CELLS_PER_SEGMENT, "primary slice capped at 8 cells across install+lead");
-    assert_eq!(rel_check.primary.remaining_work, 0);
-    assert_eq!(rel_check.fallback.cells_used, 4, "reserved fallback slice executes full 4 max-cap cells");
+    let ((rel_check, sweep_used, _), a_rel, f_rel) =
+        counted(|| run_one_composite(&mut bufs, &mut min_d, &mut detail));
+    assert_eq!(rel_check.install.cells_used, exp_install_cells, "install slice must hit cap");
+    assert_eq!(rel_check.install.remaining_work, 0);
+    assert_eq!(rel_check.lead.cells_used, exp_lead_cells, "lead slice must hit cap");
+    assert_eq!(rel_check.lead.remaining_work, 0);
+    assert_eq!(rel_check.fallback.cells_used, exp_fallback_cells, "fallback slice must hit cap");
     assert_eq!(rel_check.fallback.remaining_work, 0);
-    assert_eq!(rel_check.total_cells_used(), 12);
-    assert_eq!((a_rel, f_rel), (0, 0), "per-release worst case must perform (0, 0) allocs/frees");
+    assert_eq!(rel_check.total_cells_used(), exp_total_cells);
+    assert_eq!(
+        sweep_used, MAX_KEEPOUT_EVALS_PER_TICK,
+        "legacy inside-start sweep must consume all {MAX_KEEPOUT_EVALS_PER_TICK} FK evals"
+    );
+    assert!(detail.constraint_id.is_some(), "failure-detail must populate constraint_id");
+    assert_eq!((a_rel, f_rel), (0, 0), "J5 composite worst-case release must perform (0, 0) allocs/frees");
 
-    for _ in 0..20 {
-        let _ = run_one_release(&mut bufs, &mut min_d);
+    for _ in 0..50 {
+        let _ = run_one_composite(&mut bufs, &mut min_d, &mut detail);
     }
     const ITERS: usize = 200;
     let mut times_us = Vec::with_capacity(ITERS);
+    let mut comp_samples: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(ITERS));
     for _ in 0..ITERS {
         let t0 = Instant::now();
-        let r = run_one_release(&mut bufs, &mut min_d);
+        let (r, sw, comps) = run_one_composite(&mut bufs, &mut min_d, &mut detail);
         let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
-        assert_eq!(r.total_cells_used(), 12);
-        assert_eq!(r.primary.remaining_work, 0);
-        assert_eq!(r.fallback.remaining_work, 0);
+        assert_eq!(r.total_cells_used(), exp_total_cells);
+        assert_eq!(sw, MAX_KEEPOUT_EVALS_PER_TICK);
         times_us.push(elapsed_us);
+        for (i, &c) in comps.iter().enumerate() {
+            comp_samples[i].push(c);
+        }
     }
     eval.recycle(&mut bufs);
     times_us.sort_by(|a, b| a.total_cmp(b));
@@ -557,16 +688,26 @@ fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc
     let p99_us = times_us[(ITERS * 99) / 100];
     let max_us = times_us[ITERS - 1];
     let sg2002_p50_ms = (p50_us * 4.0) / 1000.0;
+    let sg2002_p95_ms = (p95_us * 4.0) / 1000.0;
     let sg2002_p99_ms = (p99_us * 4.0) / 1000.0;
     let sg2002_max_ms = (max_us * 4.0) / 1000.0;
+    for s in &mut comp_samples {
+        s.sort_by(|a, b| a.total_cmp(b));
+    }
     println!(
-        "RT_CERT_CAP_BENCH_PER_RELEASE (install+lead 8 cells + reserved fallback 4 cells = 12 cells x 256 slots x 8 joints, 8 caps + 9 keepouts, {ITERS} iters, debug_assertions={}): host min={min_us:.1}us p50={p50_us:.1}us p95={p95_us:.1}us p99={p99_us:.1}us max={max_us:.1}us | host*4 est: p50={sg2002_p50_ms:.3}ms p99={sg2002_p99_ms:.3}ms max={sg2002_max_ms:.3}ms (SG2002 budget=5.000ms)",
+        "RT_CERT_CAP_BENCH_COMPOSITE_RELEASE (install={exp_install_cells} + lead={exp_lead_cells} + fallback={exp_fallback_cells} = {exp_total_cells} cells + {MAX_KEEPOUT_EVALS_PER_TICK} legacy sweep FKs + 4 meas FKs + detail, 256 slots x 8 joints, 8 caps + 9 keepouts, {ITERS} iters, debug_assertions={}): host min={min_us:.1}us p50={p50_us:.1}us p95={p95_us:.1}us p99={p99_us:.1}us max={max_us:.1}us | host*4 est: p50={sg2002_p50_ms:.3}ms p95={sg2002_p95_ms:.3}ms p99={sg2002_p99_ms:.3}ms max={sg2002_max_ms:.3}ms (SG2002 budget=5.000ms) | p50 breakdown host us: install={:.1} lead={:.1} fallback={:.1} sweep64={:.1} meas4={:.1} detail={:.1}",
         cfg!(debug_assertions),
+        comp_samples[0][ITERS / 2],
+        comp_samples[1][ITERS / 2],
+        comp_samples[2][ITERS / 2],
+        comp_samples[3][ITERS / 2],
+        comp_samples[4][ITERS / 2],
+        comp_samples[5][ITERS / 2],
     );
     if !cfg!(debug_assertions) {
         assert!(
             sg2002_p99_ms <= 5.0,
-            "G3: per-release worst-case (install+lead+fallback) host*4 p99={sg2002_p99_ms:.3}ms exceeds 5.0 ms budget"
+            "J5: composite worst-case release host*4 p99={sg2002_p99_ms:.3}ms exceeds 5.0 ms budget"
         );
     }
 }

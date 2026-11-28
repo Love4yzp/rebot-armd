@@ -644,7 +644,7 @@ impl WorkspaceViolationDetail {
 
     /// Preallocated empty detail holding reusable String capacities for zero-alloc RT writes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn preallocated_rt() -> Self {
+    pub fn preallocated_rt() -> Self {
         Self {
             constraint_id: Some(String::with_capacity(160)),
             geometry_id: Some(String::with_capacity(128)),
