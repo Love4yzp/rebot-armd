@@ -20,7 +20,8 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use ws_replay_harness::comparator::{
-    compare_transcripts, CloseOutcome, RecordedEvent, ScriptStep, SessionSetup, SessionTranscript,
+    compare_transcripts as raw_compare_transcripts, CloseOutcome, RecordedEvent, ScriptStep,
+    SessionSetup, SessionTranscript, TranscriptDiff,
 };
 use ws_replay_harness::runner::{
     execute_binary_session, quantize_positions_mrad, run_steps_against,
@@ -482,6 +483,181 @@ fn comparator_accepts_bijective_nondeterministic_renumbering_and_rejects_every_s
         epoch_id: 1,
     }]);
     assert!(!compare_transcripts(&tel_a, &tel_pos_drift).is_empty());
+}
+
+fn walk_event_values_mut(ev: &mut RecordedEvent, f: &mut impl FnMut(&str, &mut Value)) {
+    match ev {
+        RecordedEvent::ClientFrame { frame, .. } => f("frame", frame),
+        RecordedEvent::ServerFrame { frame, .. } => f("frame", frame),
+        RecordedEvent::ActionTerminal {
+            action,
+            safety_state,
+            ..
+        } => {
+            f("action", action);
+            f("safety_state", safety_state);
+        }
+        RecordedEvent::StateSnapshot { safety_state, .. } => f("safety_state", safety_state),
+        RecordedEvent::RestResponse { body, .. } => f("body", body),
+        _ => {}
+    }
+}
+
+fn check_actual_armd_version(
+    val: &Value,
+    ev_idx: usize,
+    path: &str,
+    diffs: &mut Vec<TranscriptDiff>,
+) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let child_path = format!("{path}.{k}");
+                if k == "armd_version" {
+                    let expected_ver = env!("CARGO_PKG_VERSION");
+                    let ok = v
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s == expected_ver);
+                    if !ok {
+                        diffs.push(TranscriptDiff {
+                            event_index: ev_idx,
+                            path: child_path,
+                            expected: format!("non-empty string {expected_ver:?}"),
+                            actual: v.to_string(),
+                        });
+                    }
+                } else {
+                    check_actual_armd_version(v, ev_idx, &child_path, diffs);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                check_actual_armd_version(item, ev_idx, &format!("{path}[{i}]"), diffs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_expected_armd_version(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "armd_version" {
+                    if v.as_str().is_some_and(|s| !s.is_empty()) {
+                        *v = json!(env!("CARGO_PKG_VERSION"));
+                    }
+                } else {
+                    normalize_expected_armd_version(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_expected_armd_version(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Wrapper around `ws_replay_harness::comparator::compare_transcripts` that does not pin
+/// `armd_version` to a recorded literal: any `armd_version` in `actual` must be a non-empty
+/// string equal to `env!("CARGO_PKG_VERSION")`, while every other field remains exact.
+fn compare_transcripts(
+    expected: &SessionTranscript,
+    actual: &SessionTranscript,
+) -> Vec<TranscriptDiff> {
+    let mut diffs = Vec::new();
+    for (ev_idx, ev) in actual.events.iter().enumerate() {
+        match ev {
+            RecordedEvent::ClientFrame { frame, .. } => {
+                check_actual_armd_version(frame, ev_idx, "frame", &mut diffs);
+            }
+            RecordedEvent::ServerFrame { frame, .. } => {
+                check_actual_armd_version(frame, ev_idx, "frame", &mut diffs);
+            }
+            RecordedEvent::ActionTerminal {
+                action,
+                safety_state,
+                ..
+            } => {
+                check_actual_armd_version(action, ev_idx, "action", &mut diffs);
+                check_actual_armd_version(safety_state, ev_idx, "safety_state", &mut diffs);
+            }
+            RecordedEvent::StateSnapshot { safety_state, .. } => {
+                check_actual_armd_version(safety_state, ev_idx, "safety_state", &mut diffs);
+            }
+            RecordedEvent::RestResponse { body, .. } => {
+                check_actual_armd_version(body, ev_idx, "body", &mut diffs);
+            }
+            _ => {}
+        }
+    }
+    let mut norm_expected = expected.clone();
+    for ev in &mut norm_expected.events {
+        walk_event_values_mut(ev, &mut |_, val| normalize_expected_armd_version(val));
+    }
+    diffs.extend(raw_compare_transcripts(&norm_expected, actual));
+    diffs
+}
+
+#[test]
+fn comparator_ignores_pinned_armd_version_literal_and_checks_crate_version() {
+    let crate_ver = env!("CARGO_PKG_VERSION");
+    let expected = sample_transcript(vec![RecordedEvent::ServerFrame {
+        client: "c0".into(),
+        frame: json!({
+            "type": "command_ack",
+            "armd_version": "0.0.0",
+            "episode": {"id": "01K1", "armd_version": "0.0.0", "frames": 4, "bytes": 120, "duration_s": 0.08}
+        }),
+    }]);
+    let actual_ok = sample_transcript(vec![RecordedEvent::ServerFrame {
+        client: "c0".into(),
+        frame: json!({
+            "type": "command_ack",
+            "armd_version": crate_ver,
+            "episode": {"id": "01K2", "armd_version": crate_ver, "frames": 4, "bytes": 120, "duration_s": 0.08}
+        }),
+    }]);
+    assert!(
+        compare_transcripts(&expected, &actual_ok).is_empty(),
+        "fixture with armd_version=0.0.0 must pass when actual matches CARGO_PKG_VERSION: {:?}",
+        compare_transcripts(&expected, &actual_ok)
+    );
+
+    let actual_wrong_ver = sample_transcript(vec![RecordedEvent::ServerFrame {
+        client: "c0".into(),
+        frame: json!({
+            "type": "command_ack",
+            "armd_version": "0.0.0",
+            "episode": {"id": "01K2", "armd_version": crate_ver, "frames": 4, "bytes": 120, "duration_s": 0.08}
+        }),
+    }]);
+    assert!(!compare_transcripts(&expected, &actual_wrong_ver).is_empty());
+
+    let actual_empty_ver = sample_transcript(vec![RecordedEvent::ServerFrame {
+        client: "c0".into(),
+        frame: json!({
+            "type": "command_ack",
+            "armd_version": crate_ver,
+            "episode": {"id": "01K2", "armd_version": "", "frames": 4, "bytes": 120, "duration_s": 0.08}
+        }),
+    }]);
+    assert!(!compare_transcripts(&expected, &actual_empty_ver).is_empty());
+
+    let actual_other_diff = sample_transcript(vec![RecordedEvent::ServerFrame {
+        client: "c0".into(),
+        frame: json!({
+            "type": "command_ack",
+            "status": "rejected",
+            "armd_version": crate_ver,
+            "episode": {"id": "01K2", "armd_version": crate_ver, "frames": 4, "bytes": 120, "duration_s": 0.08}
+        }),
+    }]);
+    assert!(!compare_transcripts(&expected, &actual_other_diff).is_empty());
 }
 
 /// Controlled-clock in-process replay: drives `ArmSupervisor::tick(0.02)` manually (no background
