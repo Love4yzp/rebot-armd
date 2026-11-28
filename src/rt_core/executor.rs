@@ -111,6 +111,9 @@ mod control_state;
 mod control_persist;
 mod persist_worker;
 mod periodic;
+pub use broker_dispatch::BrokerDispatchError;
+pub(crate) use broker_dispatch::BrokerDispatcher;
+use broker_dispatch::{truncate_rt_diagnostic, ZeroCheckContextStore, ZeroCheckStageError};
 thread_local! {
     static IN_RT_RELEASE: Cell<bool> = const { Cell::new(false) };
     static ON_RT_CONTROL_THREAD: Cell<bool> = const { Cell::new(false) };
@@ -366,141 +369,6 @@ enum PersistReply {
 }
 
 
-/// Bounded off-RT staging table for executor `gripper_zero_check(store_offset=true)` persistence
-/// contexts. `armd-control` only carries a `Copy` `u64` ID (strictly monotonic, never reused);
-/// heap contexts live exclusively off-RT and are reclaimed on persist, discard, refusal, or exit.
-const ZERO_CHECK_CTX_CAPACITY: usize = 16;
-
-enum ZeroCheckStageError {
-    Full,
-    Closed,
-}
-
-struct ZeroCheckContextStore {
-    next_id: u64,
-    closed: bool,
-    entries: HashMap<u64, Box<crate::supervisor::ZeroCheckPersistContext>>,
-}
-
-impl ZeroCheckContextStore {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            closed: false,
-            entries: HashMap::with_capacity(ZERO_CHECK_CTX_CAPACITY),
-        }
-    }
-
-    fn stage(
-        &mut self,
-        ctx: Box<crate::supervisor::ZeroCheckPersistContext>,
-    ) -> Result<u64, ZeroCheckStageError> {
-        if self.closed {
-            return Err(ZeroCheckStageError::Closed);
-        }
-        if self.entries.len() >= ZERO_CHECK_CTX_CAPACITY {
-            return Err(ZeroCheckStageError::Full);
-        }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        self.entries.insert(id, ctx);
-        Ok(id)
-    }
-
-    fn take(&mut self, id: u64) -> Option<Box<crate::supervisor::ZeroCheckPersistContext>> {
-        if id == 0 {
-            return None;
-        }
-        self.entries.remove(&id)
-    }
-
-    fn remove(&mut self, id: u64) {
-        if id != 0 {
-            self.entries.remove(&id);
-        }
-    }
-
-    fn close_and_clear(&mut self) {
-        self.closed = true;
-        self.entries.clear();
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-}
-
-/// Truncates an off-RT diagnostic string to at most `max_bytes` on a UTF-8 char boundary so
-/// `armd-control` never allocates or reallocates when mirroring it into preallocated 256-byte
-/// `ObservationSpares` (full untruncated diagnostics stay in `TerminalCaptureChannel`).
-fn truncate_rt_diagnostic(mut s: String, max_bytes: usize) -> String {
-    if s.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        s.truncate(end);
-    }
-    s
-}
-
-/// Off-thread broker dispatcher coordinating `Broker<PlanSlot>` submissions, connection-liveness
-/// linearization against [`ConnLifecycleClient`], and reply/terminal reclamation (even after
-/// caller disconnect or cancellation). Never touched by `armd-control`.
-///
-/// Strict acyclic lock order:
-/// `SerialDrainGate` (0) -> `BrokerDispatcher::state` (1) -> `ConnLifecycleClient::inner` (2) -> `broker` (3) -> `reply_router` (4).
-/// `BrokerDispatcher::state` serializes every `submit_*` and `disconnect_*` mutation against
-/// `ConnLifecycleClient`, preventing TOCTOU admission races with connection teardown.
-pub(crate) struct BrokerDispatcher {
-    drain_gate: super::reply_router::SerialDrainGate,
-    broker: Arc<Mutex<Broker<PlanSlot>>>,
-    conn_lifecycle: Arc<super::requests::lease::ConnLifecycleClient>,
-    reply_router: Arc<Mutex<ActionReplyRouter>>,
-    hub: Arc<StateHub>,
-    terminal_capture_drain: Option<(
-        Arc<crate::supervisor::terminal_capture::TerminalCaptureChannel>,
-        Arc<crate::supervisor::TerminalBroadcaster>,
-        Arc<crate::model::ArmObservation>,
-    )>,
-    session_terminal_rx: Mutex<super::stream::StreamConsumer<super::session::SessionTerminalRecord>>,
-    zero_check_contexts: Arc<Mutex<ZeroCheckContextStore>>,
-    broker_discarded: AtomicBool,
-    state: Mutex<BrokerDispatcherState>,
-}
-
-struct ManagedEntry {
-    client: super::broker::ClientId,
-    waiter: ManagedWaiter,
-}
-
-enum ManagedWaiter {
-    OneShot(Option<tokio::sync::oneshot::Sender<Result<super::broker::Reply, OwnerError>>>),
-    Action {
-        ack: Option<tokio::sync::oneshot::Sender<Result<super::broker::Reply, OwnerError>>>,
-        terminal: Option<tokio::sync::oneshot::Sender<Result<super::broker::Reply, OwnerError>>>,
-        acked: bool,
-    },
-}
-
-struct BrokerDispatcherState {
-    managed: HashMap<super::broker::RequestId, ManagedEntry>,
-    /// Off-RT `persist_ctx_id` bindings for submitted external `GripperZeroCheck` requests.
-    /// Transferred to RT/PR C on `Reply::Ack { action: Some(_) }` or reclaimed immediately on
-    /// `Reply::Refused` (even if the submitting WS future was dropped after broker admission).
-    pending_zero_check_ctx: HashMap<super::broker::RequestId, u64>,
-    /// True after a client with in-flight managed requests disconnects so `drain_replies`
-    /// continues polling `broker` until every abandoned reservation/plan slot is reclaimed.
-    draining_disconnected: bool,
-    exited: Arc<AtomicBool>,
-}
-
-/// Submission error returned by [`BrokerDispatcher`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrokerDispatchError {
-    Admit(super::broker::AdmitError),
-    Stopped,
-}
 
 impl BrokerDispatcher {
     fn new(
