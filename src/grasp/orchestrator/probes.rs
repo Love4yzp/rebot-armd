@@ -272,9 +272,14 @@ impl Orchestrator {
     /// lateral probe gives way to the up probe (`lateral_fallback:<why>` in `height_reason`)
     /// when the shifted box would reach the image border, a lateral pose is unreachable, or the
     /// target was cut off or lost at a lateral pose.
-    pub(super) async fn probe_height(&self, c: &Centred, label: &str, after: &mut Option<u64>) -> Result<Result<(f64, &'static str), String>, Stop> {
+    pub(super) async fn probe_height(
+        &self,
+        c: &Centred,
+        label: &str,
+        after: &mut Option<u64>,
+    ) -> Result<(Result<(f64, &'static str), String>, ProbeEvidence), Stop> {
         let s = &self.setup;
-        let skip = |r: &str| Ok(Err(r.to_string()));
+        let skip = |r: &str| Ok((Err(r.to_string()), ProbeEvidence::default()));
         if s.height_probe_m <= 0.0 { return skip("disabled"); }
         if !self.lens_known { return skip("no_lens_centre"); }
         if kinematics::column(&self.cam.rotation(&c.pose), 2)[2] > -(5f64.to_radians().cos()) { return skip("camera_not_vertical"); }
@@ -284,15 +289,19 @@ impl Orchestrator {
         let mut fallback = None;
         if s.height_probe_mode == HeightProbeMode::Lateral {
             match self.probe_lateral(c, &est, label, after).await? {
-                Lateral::Done(r) => return Ok(match r { Ok(h) => self.accept_height(h)?.map(|h| (h, "parallax")), Err(e) => Err(e) }),
+                Lateral::Done(r) => {
+                    let res = match r { Ok(h) => self.accept_height(h)?.map(|h| (h, "parallax")), Err(e) => Err(e) };
+                    return Ok((res, ProbeEvidence::default()));
+                }
                 Lateral::Fallback(why) => {
                     tracing::info!("Grasp {}: lateral height probe falls back to up ({why})", self.id);
                     fallback = Some(format!("lateral_fallback:{why}"));
                 }
             }
         }
-        let up = match self.probe_up(c, &est, label, after).await? { Ok(h) => self.accept_height(h)?, Err(e) => Err(e) };
-        Ok(match (up, fallback) {
+        let (up_raw, evidence) = self.probe_up(c, &est, label, after).await?;
+        let up = match up_raw { Ok(h) => self.accept_height(h)?, Err(e) => Err(e) };
+        let res = match (up, fallback) {
             (Ok(h), Some(f)) => {
                 if self.is_executor() {
                     let reason = self.sup.hub().intern_action_diag_str(self.id, &f);
@@ -305,7 +314,8 @@ impl Orchestrator {
             (Ok(h), None) => Ok((h, "scale")),
             (Err(e), Some(f)) => Err(format!("{f},{e}")),
             (Err(e), None) => Err(e),
-        })
+        };
+        Ok((res, evidence))
     }
 
     /// The acceptance rules shared by both probe modes: finite, not below the table, and
@@ -326,7 +336,13 @@ impl Orchestrator {
     /// the lens-to-top distance at the start pose D_low = dz · s_high / (s_low − s_high)
     /// ([`scale_height`]); top height = lens z − D_low − `table_z_m` (not yet accepted). Moving
     /// up keeps the jaws away from an object whose height is not known yet.
-    async fn probe_up(&self, c: &Centred, est: &Vec3, label: &str, after: &mut Option<u64>) -> Result<Result<f64, String>, Stop> {
+    async fn probe_up(
+        &self,
+        c: &Centred,
+        est: &Vec3,
+        label: &str,
+        after: &mut Option<u64>,
+    ) -> Result<(Result<f64, String>, ProbeEvidence), Stop> {
         let s = &self.setup;
         let pose = c.pose;
         let size = |d: &Detection| (((d.box_norm[2] - d.box_norm[0]) * self.cam.size[0]) * ((d.box_norm[3] - d.box_norm[1]) * self.cam.size[1])).sqrt();
@@ -347,13 +363,14 @@ impl Orchestrator {
                 Err(e) => return Err(e),
             }
         }
-        let Some((done, dz)) = moved else { return Ok(Err("probe_unreachable".into())); };
+        let Some((done, dz)) = moved else { return Ok((Err("probe_unreachable".into()), ProbeEvidence::default())); };
         self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::ProbeUp { dz_m: dz as f32 });
         self.update_action_if_legacy(|a| { a.probe_dz_m = Some(dz as f32); a.probe_mode = Some("up".into()); }).await;
         let now = self.pose().await;
         let mut tracker = Tracker { label: label.to_string(), predicted: c.last.box_norm, gate_px: s.acquire_dist_px };
         if let Some(p) = self.cam.project(&now, est) { tracker.predict_at(self.cam.to_norm(p)); }
         let mut high = Vec::new();
+        let mut high_dets = Vec::new();
         let mut reason = None;
         while high.len() < s.median_frames as usize {
             let d = match self.fresh_match(&tracker, done.at, after).await {
@@ -365,12 +382,21 @@ impl Orchestrator {
             tracker.gate_px = s.match_dist_px;
             tracker.predicted = d.box_norm;
             high.push(size(&d));
+            high_dets.push(d);
         }
         // back to the start pose: the later steps start from it
         self.move_arm("probe", GoalSpec::Absolute { p: pose.p, r: Some(pose.r) }, s.approach_speed_mps).await?;
-        if let Some(r) = reason { return Ok(Err(r)); }
+        if let Some(r) = reason { return Ok((Err(r), ProbeEvidence::default())); }
         let (z_low, z_high) = (self.cam.origin(&pose)[2], self.cam.origin(&now)[2]);
-        Ok(scale_height(&low, &high, z_high - z_low).map(|d_low| z_low - d_low - s.table_z_m))
+        let outcome = scale_height_bounds(&low, &high, z_high - z_low);
+        let high_view = high_dets.last().and_then(|last| {
+            super::gate::View::from_frames(last, &high_dets, now, self.cam.size, "probe_high")
+        });
+        let height_bounds_m = outcome
+            .bounds
+            .map(|[d_min, d_max]| [z_low - d_max - s.table_z_m, z_low - d_min - s.table_z_m]);
+        let evidence = ProbeEvidence { high_view, height_bounds_m };
+        Ok((outcome.distance.map(|d_low| z_low - d_low - s.table_z_m), evidence))
     }
 
     /// Lateral probe: from the centred pose `c.pose` move horizontally (orientation kept) to
@@ -951,24 +977,74 @@ pub fn parallax_distance(u_neg: &[f64], u_pos: &[f64], fx: f64, baseline_m: f64)
     Ok(d)
 }
 
+/// Extra geometric evidence retained from `probe_up` even when `scale_height` rejects a point
+/// height estimate due to frame-size noise or small scale change.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // Wired into live gate in next commit.
+pub(super) struct ProbeEvidence {
+    pub high_view: Option<super::gate::View>,
+    /// Conservative `[h_min, h_max]` top-height bounds above `table_z_m` (m); `h_min` may be `-inf`.
+    pub height_bounds_m: Option<[f64; 2]>,
+}
+
+/// Outcome of [`scale_height_bounds`]: the point distance estimate (exact rules of
+/// [`scale_height`]) plus conservative `[d_min, d_max]` lens-to-top distance bounds (m) at the
+/// low pose derived from the low/high frame size ranges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaleHeightOutcome {
+    pub distance: Result<f64, String>,
+    pub bounds: Option<[f64; 2]>,
+}
+
+/// Lens-to-top distance at the low pose from box sizes (px) there (`low`) and after moving
+/// `dz` farther away (`high`), plus conservative `[d_min, d_max]` distance bounds from the
+/// observed size ranges (with 0.5 px quantization slack) even when noise or small ratio rejects
+/// a point estimate.
+pub fn scale_height_bounds(low: &[f64], high: &[f64], dz: f64) -> ScaleHeightOutcome {
+    let stats = |v: &[f64]| -> Option<(f64, f64, f64, f64)> {
+        if v.is_empty() { return None; }
+        let m = median(&mut v.to_vec());
+        let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
+        (m.is_finite() && m > 0.0 && lo.is_finite() && hi.is_finite()).then(|| (m, (hi - lo) / 2.0 / m, lo, hi))
+    };
+    let (Some((s_low, e1, lo1, hi1)), Some((s_high, e2, lo2, hi2))) = (stats(low), stats(high)) else {
+        return ScaleHeightOutcome { distance: Err("no_frames".into()), bounds: None };
+    };
+    let bounds = if dz.is_finite() && dz > 0.0 {
+        let low_lo = (lo1 - 0.5).max(1e-6);
+        let low_hi = hi1 + 0.5;
+        let high_lo = (lo2 - 0.5).max(1e-6);
+        let high_hi = hi2 + 0.5;
+        let r_min = low_lo / high_hi;
+        let r_max = low_hi / high_lo;
+        if r_max.is_finite() && r_max > 1.0 {
+            let d_min = dz / (r_max - 1.0);
+            let d_max = if r_min > 1.0 { dz / (r_min - 1.0) } else { f64::INFINITY };
+            Some([d_min, d_max])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let r = s_low / s_high;
+    if r.is_nan() || r < 1.03 {
+        return ScaleHeightOutcome { distance: Err(format!("scale_change:{r:.3}")), bounds };
+    }
+    let unc = dz / (r - 1.0).powi(2) * r * e1.hypot(e2);
+    if unc.is_nan() || unc > HEIGHT_PROBE_TOL_M {
+        return ScaleHeightOutcome { distance: Err(format!("scale_noise:{unc:.3}")), bounds };
+    }
+    ScaleHeightOutcome { distance: Ok(dz / (r - 1.0)), bounds }
+}
+
 /// Lens-to-top distance at the low pose from box sizes (px) there (`low`) and after moving
 /// `dz` farther away (`high`): with r = s_low / s_high (medians), D_low = dz · s_high /
 /// (s_low − s_high) = dz / (r − 1). Err (fallback reason) when r < 1.03 or when the frames'
 /// size spread (half range / median of each set) makes D_low uncertain by more than
 /// [`HEIGHT_PROBE_TOL_M`]: dD = dz / (r − 1)² · dr, dr = r · √(e_low² + e_high²).
 pub fn scale_height(low: &[f64], high: &[f64], dz: f64) -> Result<f64, String> {
-    let stats = |v: &[f64]| -> Option<(f64, f64)> {
-        if v.is_empty() { return None; }
-        let m = median(&mut v.to_vec());
-        let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
-        (m > 0.0).then(|| (m, (hi - lo) / 2.0 / m))
-    };
-    let (Some((s_low, e1)), Some((s_high, e2))) = (stats(low), stats(high)) else { return Err("no_frames".into()); };
-    let r = s_low / s_high;
-    if r.is_nan() || r < 1.03 { return Err(format!("scale_change:{r:.3}")); }
-    let unc = dz / (r - 1.0).powi(2) * r * e1.hypot(e2);
-    if unc.is_nan() || unc > HEIGHT_PROBE_TOL_M { return Err(format!("scale_noise:{unc:.3}")); }
-    Ok(dz / (r - 1.0))
+    scale_height_bounds(low, high, dz).distance
 }
 
 /// Attempts at a border-free aim ([`border_free_aim`]) after the centring on the grip pixel.
