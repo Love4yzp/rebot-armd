@@ -7,6 +7,7 @@ mod mit;
 mod modes;
 mod registers;
 mod robstride;
+mod startup_timeout;
 mod torque;
 
 pub use engine::DamiaoArmDriver;

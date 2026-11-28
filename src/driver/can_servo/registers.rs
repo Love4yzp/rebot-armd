@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::driver::*;
 use crate::driver::can_servo::*;
 use crate::protocol::damiao;
-use crate::transport::{CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
+use crate::transport::{CanFrame, CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Result of the startup check of the motors' mapping ranges against the configured ones.
@@ -254,17 +254,28 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Pure RX-only, register-recording queue drain until empty (or bounded frame/time limit).
     /// Never runs `service_refresh_scheduler` or transmits any `0xCC` / recovery frame.
     pub(in crate::driver::can_servo) fn drain_rx_only_record_registers(&mut self) -> Result<bool, ArmDriverError> {
+        self.drain_register_rx(|_, _, _| Ok(()))
+    }
+
+    pub(super) fn drain_register_rx(
+        &mut self,
+        mut inspect: impl FnMut(&Self, &CanFrame, Option<crate::transport::CanRxTime>) -> Result<(), ArmDriverError>,
+    ) -> Result<bool, ArmDriverError> {
         let max_frames = self.remaining_rx_frame_limit();
         let t0 = self.now();
         let mut frames_processed = 0usize;
         let mut rx_drained = false;
-        let mut hit_err: Option<TransportError> = None;
+        let mut hit_err: Option<ArmDriverError> = None;
         self.last_read_drained = false;
         while frames_processed < max_frames && !self.rx_over(t0) {
             let attempt = self.now();
             match self.receive_with_rx_time_timed() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
+                    if let Err(e) = inspect(self, &frame, rx_time) {
+                        hit_err = Some(e);
+                        break;
+                    }
                     self.process_rx_frame(&frame, true, rx_time);
                 }
                 Err(TransportError::Timeout) | Err(TransportError::WouldBlock) => {
@@ -273,14 +284,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     break;
                 }
                 Err(e) => {
-                    hit_err = Some(e);
+                    hit_err = Some(e.into());
                     break;
                 }
             }
         }
         self.account_rx_pass(frames_processed, !rx_drained && hit_err.is_none());
         if let Some(e) = hit_err {
-            return Err(e.into());
+            return Err(e);
         }
         Ok(rx_drained)
     }
@@ -364,17 +375,24 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn identity_of(&mut self, i: usize) -> Result<crate::mit::MotorIdentity, ArmDriverError> {
+        self.identity_with_timeout(i, None)
+    }
+
+    pub(super) fn identity_with_timeout(
+        &mut self, i: usize, attributed_timeout: Option<u32>,
+    ) -> Result<crate::mit::MotorIdentity, ArmDriverError> {
         const RIDS: [u8; 8] = [damiao::RID_ESC_ID, damiao::RID_MST_ID, damiao::RID_SW_VER, damiao::RID_CTRL_MODE,
             damiao::RID_PMAX, damiao::RID_VMAX, damiao::RID_TMAX, damiao::RID_TIMEOUT];
         let start_stamp = self.current_stop_stamp();
-        let v = self.read_registers_fresh(i, &RIDS, start_stamp, true)?;
+        let rids = if attributed_timeout.is_some() { &RIDS[..7] } else { &RIDS[..] };
+        let v = self.read_registers_fresh(i, rids, start_stamp, true)?;
         let reply_id = v[0].1;
         if let Some((_, other)) = v.iter().find(|(_, fid)| *fid != reply_id) {
             return Err(ArmDriverError::HardwareFault(format!("Joint {}: register replies arrived on CAN IDs 0x{reply_id:X} and 0x{other:X}", i + 1)));
         }
         let u = |k: usize| u32::from_le_bytes(v[k].0);
         let f = |k: usize| f32::from_le_bytes(v[k].0);
-        let timeout_raw = u(7);
+        let timeout_raw = attributed_timeout.unwrap_or_else(|| u(7));
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() && i < crate::torque::MAX_CHANNELS {
             let now = self.now();
@@ -434,232 +452,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             Ok(crate::mit::TimeoutCommissioning { before, written_raw: counts, ack_raw: ack.as_u32(), readback,
                 unit_us: damiao::TIMEOUT_UNIT_US_DOCUMENTED, unit_verified: false })
         }
-    }
-
-    /// Immediately before a startup `0x55` RAM `RID_TIMEOUT` write, polls every axis (`0..n`)
-    /// with read-only `0xCC` status frames plus a fresh `0x33` read of `RID_TIMEOUT` on joint `i`,
-    /// drains RX to an empty boundary, and requires whole-arm disarm on feedback strictly newer
-    /// than `gather_done_at`, stationary + canonical `RestPoseEnvelope` confirmation, no stop,
-    /// and target `RID_TIMEOUT == 0`. Returns `rx_empty_seq` for immediate `0x55` TX.
-    fn refresh_and_verify_startup_write_gate(
-        &mut self,
-        i: usize,
-        id: u16,
-        expected_mst_id: u32,
-        start_stamp: StopStamp,
-        gather_done_at: Instant,
-        estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
-    ) -> Result<u64, ArmDriverError> {
-        let n = self.motor_ids.len();
-        let pre_poll_seq = self.rx_boundary()?;
-        if self.now() <= gather_done_at {
-            self.pause(Duration::from_micros(500));
-        }
-        let pre_poll_at = self.now();
-        self.strict_stop_check(Some(start_stamp))?;
-        estop_ok()?;
-        self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        self.register_replies.clear();
-        self.register_reply_log.clear();
-        for k in 0..n {
-            let mid = self.motor_ids[k];
-            self.send_with_retry(TxKind::Refresh, Some(start_stamp), None, false, |_| {
-                Some(damiao::build_refresh_frame(mid))
-            })
-            .map_err(Self::refusal_to_driver_err)?;
-        }
-        self.send_with_retry(TxKind::Refresh, Some(start_stamp), None, false, |_| {
-            Some(damiao::build_read_register_frame(id, damiao::RID_TIMEOUT))
-        })
-        .map_err(Self::refusal_to_driver_err)?;
-        self.strict_stop_check(Some(start_stamp))?;
-        estop_ok()?;
-        self.flush_can_and_commit()?;
-        let wait_start = self.now();
-        loop {
-            let _ = self.read_joint_states();
-            let all_fb = (0..n).all(|k| {
-                self.last_feedback_seq[k] > pre_poll_seq
-                    && self.last_feedback_instant[k]
-                        .is_some_and(|t| t > gather_done_at && t >= pre_poll_at)
-            });
-            let got_timeout = self.register_reply_log.iter().any(|(r, _, _, seq, _)| {
-                r.motor_id == id && !r.write && r.rid == damiao::RID_TIMEOUT && *seq > pre_poll_seq
-            });
-            if (all_fb && got_timeout && self.last_read_drained && !self.awaiting_rx_boundary)
-                || self.since(wait_start) >= REGISTER_REPLY_TIMEOUT
-            {
-                break;
-            }
-            self.pause(Duration::from_micros(500));
-        }
-        self.strict_stop_check(Some(start_stamp))?;
-        estop_ok()?;
-        if self.is_enabled || self.is_enabling || !self.last_read_drained || self.awaiting_rx_boundary {
-            return Err(ArmDriverError::HardwareFault(
-                "startup TIMEOUT pre-write gate failed: torque active or RX boundary not drained".into(),
-            ));
-        }
-        for k in 0..n {
-            let fresh_after_gather = self.last_feedback_seq[k] > pre_poll_seq
-                && self.last_feedback_instant[k].is_some_and(|t| {
-                    t > gather_done_at && t >= pre_poll_at && self.since(t) <= ZERO_FEEDBACK_MAX_AGE
-                });
-            if !fresh_after_gather || self.motor_status[k] != 0 {
-                return Err(ArmDriverError::HardwareFault(format!(
-                    "startup TIMEOUT pre-write gate failed: joint {} (CAN ID 0x{:X}) not confirmed disabled on fresh post-gather feedback (state {}, fresh={fresh_after_gather})",
-                    k + 1, self.motor_ids[k], self.motor_status[k]
-                )));
-            }
-        }
-        if !self.is_hardware_disarmed_confirmed() {
-            return Err(ArmDriverError::HardwareFault(
-                "startup TIMEOUT pre-write gate failed: whole-arm hardware disarm proof lost".into(),
-            ));
-        }
-        if self.rest_envelope.is_none() || self.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed {
-            return Err(ArmDriverError::HardwareFault(
-                "startup TIMEOUT pre-write gate failed: arm no longer confirmed stationary inside resting_pose envelope".into(),
-            ));
-        }
-        let latest_timeout = self
-            .register_reply_log
-            .iter()
-            .rev()
-            .find(|(r, _, _, seq, _)| {
-                r.motor_id == id && !r.write && r.rid == damiao::RID_TIMEOUT && *seq > pre_poll_seq
-            })
-            .copied();
-        let Some((reply, reply_fid, _, _, _)) = latest_timeout else {
-            return Err(ArmDriverError::HardwareFault(format!(
-                "startup TIMEOUT pre-write gate failed: joint {} (CAN ID 0x{id:X}) did not answer fresh RID_TIMEOUT read",
-                i + 1
-            )));
-        };
-        if reply_fid != expected_mst_id || reply.as_u32() != 0 {
-            return Err(ArmDriverError::Protocol(format!(
-                "startup TIMEOUT pre-write gate failed: joint {} (CAN ID 0x{id:X}) latest RID_TIMEOUT is {} on 0x{reply_fid:X} (expected 0 on 0x{expected_mst_id:X})",
-                i + 1, reply.as_u32()
-            )));
-        }
-        Ok(self.rx_empty_seq)
-    }
-
-    /// Startup-only zero-to-expected RAM `RID_TIMEOUT` restore for one joint (`B1`).
-    pub(in crate::driver::can_servo) fn commission_startup_timeout_zero_only_impl(
-        &mut self,
-        i: usize,
-        counts: u32,
-        gather_done_at: Instant,
-        estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
-    ) -> Result<crate::mit::TimeoutCommissioning, crate::mit::TimeoutBatchError> {
-        let pre_err = |error: ArmDriverError| crate::mit::TimeoutBatchError {
-            applied: Vec::new(),
-            uncertain: Vec::new(),
-            not_attempted: vec![i],
-            error,
-        };
-        let n = self.motor_ids.len();
-        if i >= n {
-            return Err(pre_err(ArmDriverError::JointCountMismatch { expected: n, actual: i + 1 }));
-        }
-        if counts == 0 || counts > crate::mit::MAX_TIMEOUT_COUNTS {
-            return Err(pre_err(ArmDriverError::Protocol(format!(
-                "TIMEOUT counts must be in 1..={}",
-                crate::mit::MAX_TIMEOUT_COUNTS
-            ))));
-        }
-        if self.is_enabled || self.is_enabling {
-            return Err(pre_err(ArmDriverError::Protocol("startup TIMEOUT restore needs torque off".into())));
-        }
-        let start_stamp = self.current_stop_stamp();
-        if let Err(e) = self.strict_stop_check(Some(start_stamp)).and_then(|()| estop_ok()) {
-            return Err(pre_err(e));
-        }
-        let id = self.motor_ids[i];
-        let before = match self.identity_of(i) {
-            Ok(b) => b,
-            Err(e) => return Err(pre_err(e)),
-        };
-        if before.reply_id != before.mst_id {
-            return Err(pre_err(ArmDriverError::HardwareFault(format!(
-                "joint {}: register replies on 0x{:X} but MST_ID {}",
-                i + 1, before.reply_id, before.mst_id
-            ))));
-        }
-        if before.timeout_raw != 0 {
-            return Err(pre_err(ArmDriverError::Protocol(format!(
-                "joint {} latest TIMEOUT readback changed to {} (expected 0)",
-                i + 1, before.timeout_raw
-            ))));
-        }
-        let sent = match self.refresh_and_verify_startup_write_gate(
-            i, id, before.mst_id, start_stamp, gather_done_at, estop_ok,
-        ) {
-            Ok(seq) => seq,
-            Err(e) => return Err(pre_err(e)),
-        };
-        // Immediately after the fresh whole-arm disarm + envelope + TIMEOUT==0 gate (no bus I/O in between):
-        self.register_replies.clear();
-        self.register_reply_log.clear();
-        if let Err(r) = self.send_with_retry(TxKind::ModeWrite, Some(start_stamp), None, false, |_| {
-            Some(damiao::build_write_register_u32_frame(id, damiao::RID_TIMEOUT, counts))
-        }) {
-            return Err(pre_err(Self::refusal_to_driver_err(r)));
-        }
-        let post_err = |error: ArmDriverError| crate::mit::TimeoutBatchError {
-            applied: Vec::new(),
-            uncertain: vec![i],
-            not_attempted: Vec::new(),
-            error,
-        };
-        if let Err(e) = self
-            .strict_stop_check(Some(start_stamp))
-            .and_then(|()| self.flush_can_and_commit().map_err(ArmDriverError::from))
-        {
-            return Err(post_err(e));
-        }
-        self.await_replies_after(&[(i, true, damiao::RID_TIMEOUT)], sent);
-        let ack = self.register_reply_log.iter().rev()
-            .find(|(r, _, _, seq, _)| r.motor_id == id && r.write && r.rid == damiao::RID_TIMEOUT && *seq > sent)
-            .copied();
-        let Some((ack, ack_id, _, _, _)) = ack else {
-            return Err(post_err(ArmDriverError::HardwareFault(format!(
-                "joint {} (CAN ID 0x{id:X}) did not acknowledge the TIMEOUT write",
-                i + 1
-            ))));
-        };
-        if ack_id != before.mst_id || ack.as_u32() != counts {
-            return Err(post_err(ArmDriverError::HardwareFault(format!(
-                "joint {}: TIMEOUT write acknowledged with {} on 0x{ack_id:X} (wrote {counts}, MST_ID {})",
-                i + 1, ack.as_u32(), before.mst_id
-            ))));
-        }
-        let readback = match self.identity_of(i) {
-            Ok(r) => r,
-            Err(e) => return Err(post_err(e)),
-        };
-        let same = readback.motor_id == before.motor_id && readback.reply_id == before.reply_id
-            && readback.esc_id == before.esc_id && readback.mst_id == before.mst_id
-            && readback.sw_ver == before.sw_ver;
-        if !same || readback.timeout_raw != counts {
-            return Err(post_err(ArmDriverError::HardwareFault(format!(
-                "joint {}: TIMEOUT readback {} (wrote {counts}) or identity changed",
-                i + 1, readback.timeout_raw
-            ))));
-        }
-        tracing::warn!(
-            "Damiao joint {} (CAN ID 0x{id:X}): TIMEOUT {} -> {counts} counts (RAM)",
-            i + 1, before.timeout_raw
-        );
-        Ok(crate::mit::TimeoutCommissioning {
-            before,
-            written_raw: counts,
-            ack_raw: ack.as_u32(),
-            readback,
-            unit_us: damiao::TIMEOUT_UNIT_US_DOCUMENTED,
-            unit_verified: false,
-        })
     }
 
     /// Valid reply CAN arbitration ID for a register readback on joint `j`:

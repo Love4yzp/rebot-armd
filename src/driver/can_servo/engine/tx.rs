@@ -207,7 +207,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             deadline,
             false,
             continuity_bypass,
-            Some(pre_tx_gate),
+            Some(&mut |_| pre_tx_gate()),
             &mut revoked,
             build,
         ) {
@@ -230,7 +230,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         deadline: Option<Deadline>,
         fenced: bool,
         continuity_bypass: ContinuityBypass,
-        mut pre_tx_gate: Option<&mut dyn FnMut() -> Result<(), &'static str>>,
+        mut pre_tx_gate: Option<&mut dyn FnMut(&mut Self) -> Result<(), &'static str>>,
         revoked_out: &mut Option<&'static str>,
         build: impl FnOnce(&Self) -> Option<CanFrame>,
     ) -> Result<(CanFrame, u64, Instant, Option<i128>), TxRefusal> {
@@ -383,7 +383,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 break 'send_body Err(TxRefusal::Deferred);
             }
             if let Some(gate) = pre_tx_gate.as_mut() {
-                if let Err(code) = (gate)() {
+                if let Err(code) = (gate)(self) {
                     *revoked_out = Some(code);
                     break 'send_body Err(TxRefusal::LeaseFenced);
                 }
@@ -480,7 +480,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 break 'send_body Err(TxRefusal::StopStampChanged);
             }
             if let Some(gate) = pre_tx_gate.as_mut() {
-                if let Err(code) = (gate)() {
+                if let Err(code) = (gate)(self) {
                     *revoked_out = Some(code);
                     break 'send_body Err(TxRefusal::LeaseFenced);
                 }
