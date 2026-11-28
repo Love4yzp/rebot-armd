@@ -64,7 +64,7 @@ fn follower_accessor_matrix() {
     let sim = [F, F, T, T, F, F, F, T, F];
     let legacy = [F, F, F, F, F, F, F, T, F];
 
-    let mut dm = DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect());
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect());
     assert_matrix("Damiao", &mut dm, damiao);
     let mut ft = FeetechArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6]);
     assert_matrix("Feetech", &mut ft, legacy);

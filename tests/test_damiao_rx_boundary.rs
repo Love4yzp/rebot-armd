@@ -19,7 +19,7 @@ fn feedback_frame(id: u8, position: f32) -> CanFrame {
 
 #[test]
 fn backlog_decoded_after_fence_keeps_pre_fence_queue_bound() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1, 2]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1, 2]);
     // Tick 0: an empty queue is observed (boundary before the backlog).
     driver.read_joint_states().unwrap();
     // A backlog larger than one tick's drain budget (64 frames), all queued before the fence;

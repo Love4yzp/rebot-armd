@@ -61,7 +61,7 @@ fn make_clocked_bus() -> (FakeBus, MockClock) {
 }
 
 fn make_dm_driver(bus: FakeBus, cfg: &ArmConfig) -> DamiaoArmDriver<FakeBus> {
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(b601_limits())
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())
@@ -722,7 +722,7 @@ impl armd::transport::CanTransport for InterceptBus {
 }
 
 fn make_intercept_dm_driver(bus: InterceptBus, cfg: &ArmConfig) -> DamiaoArmDriver<InterceptBus> {
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(b601_limits())
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())

@@ -41,7 +41,7 @@ fn pos_force(d: DamiaoArmDriver<FakeBus>) -> DamiaoArmDriver<FakeBus> {
 fn rig_with(drive: impl FnOnce(DamiaoArmDriver<FakeBus>) -> DamiaoArmDriver<FakeBus>) -> Rig {
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&limits(), clock.clone());
-    let d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits()).unwrap();
+    let d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(limits()).unwrap();
     let mut d = drive(d);
     bus.with(|s| s.push_all_feedback());
     d.read_joint_states().unwrap();

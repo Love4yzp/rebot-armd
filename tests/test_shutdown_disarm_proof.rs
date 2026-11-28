@@ -306,7 +306,7 @@ fn build_watched_damiao(
     bus: FakeBus,
     seed_feedback: bool,
 ) -> (Arc<ArmSupervisor>, Arc<AtomicBool>) {
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     if seed_feedback {
@@ -574,7 +574,7 @@ async fn executor_enabled_at_rest_then_disabled_sigterm_clean() {
             s.immediate_replies = true;
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = drv.read_joint_states().unwrap();
@@ -844,7 +844,7 @@ fn disarm_probe_rejects_pre_poll_stale_rx_and_mixed_state_burst() {
             s.immediate_replies = true;
             s.motors[4].silent = true; // J5 silent
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         // Establish `last_read_drained == true` on an earlier tick with an empty queue.
@@ -939,7 +939,7 @@ fn disarm_probe_rejects_pre_poll_stale_rx_and_mixed_state_burst() {
             inner: bus.clone(),
             injected: injected_c,
         };
-        let mut drv = DamiaoArmDriver::new(burst_bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(burst_bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = take_logs();
@@ -1036,7 +1036,7 @@ fn disarm_probe_rejects_pre_poll_stale_rx_and_mixed_state_burst() {
             inner: bus.clone(),
             injected: injected_c,
         };
-        let mut drv = DamiaoArmDriver::new(over64_bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(over64_bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = take_logs();
@@ -1123,7 +1123,7 @@ fn disarm_probe_rejects_pre_poll_stale_rx_and_mixed_state_burst() {
             pending_extra: Arc::new(Mutex::new(None)),
             injected: Arc::new(AtomicBool::new(false)),
         };
-        let mut drv = DamiaoArmDriver::new(u_bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(u_bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(dm_limits())
             .unwrap();
         let _ = take_logs();

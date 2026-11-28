@@ -388,7 +388,7 @@ fn build_b601_driver(bus: Sg2002Bus, cfg: &ArmConfig) -> DamiaoArmDriver<Sg2002B
         .collect();
     let grip = gripper_drive_from_profile(cfg).expect("B601-DM PosForce gripper drive");
     let tx_budget = cfg.damiao_tx_budget();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -1179,7 +1179,7 @@ fn freshen_rejects_delayed_pre_tx_reply_arriving_before_can_transmit() {
     let bus_hook = bus.clone();
     let clk_hook = clock.clone();
     let inj_hook = injected.clone();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)

@@ -292,7 +292,7 @@ fn b601_limits() -> [DamiaoLimits; 7] {
 fn make_driver(cfg: &ArmConfig, bus: FakeBus) -> DamiaoArmDriver<FakeBus> {
     let limits = b601_limits();
     let drive = gripper_drive_from_profile(cfg).unwrap();
-    let mut d = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(limits.to_vec())
         .unwrap()
         .with_gripper_drive(drive)

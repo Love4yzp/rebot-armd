@@ -312,7 +312,7 @@ fn bounded_send_path_does_not_allocate_on_healthy_backpressure_carry_and_expiry(
     let limits = b601_limits();
     let bus = NoAllocDamiaoBus::new(&limits);
     let clock = bus.clock.clone();
-    let mut driver = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     driver.set_torque(true).expect("enable");
@@ -399,7 +399,7 @@ fn safety_and_fenced_mit_failure_paths_do_not_allocate_or_free() {
     let mk_fenced = || {
         let bus = NoAllocDamiaoBus::new(&limits);
         let clock = bus.clock.clone();
-        let mut d = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap();
         d.can_mut().push_all_feedback();
@@ -471,7 +471,7 @@ fn safety_and_fenced_mit_failure_paths_do_not_allocate_or_free() {
 
     // 8. Unfenced mid-batch stop + mid-pass stale Timeout + flush ENOBUFS — 0 allocs, 0 frees.
     let bus = NoAllocDamiaoBus::new(&limits);
-    let mut d = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     d.set_torque(true).expect("enable");
@@ -569,7 +569,7 @@ fn safety_and_fenced_mit_failure_paths_do_not_allocate_or_free() {
         // Unfenced target write hard OS error + error drop.
         let bus = NoAllocDamiaoBus::new(&limits);
         let clock = bus.clock.clone();
-        let mut d = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         d.can_mut().push_all_feedback();
@@ -638,7 +638,7 @@ fn supervisor_tick_publish_with_damiao_tx_instrumentation_does_not_allocate() {
     let cfg = ArmConfig { lease_timeout_ms: 600_000, ..ArmConfig::rebot_dm() };
     let limits = b601_limits();
     let bus = NoAllocDamiaoBus::new(&limits);
-    let driver = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(driver));
@@ -678,7 +678,7 @@ fn first_recovery_write_does_not_allocate_or_free() {
     let limits = b601_limits();
     let bus = NoAllocDamiaoBus::new(&limits);
     let clock = bus.clock.clone();
-    let mut driver = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     driver.can_mut().push_all_feedback();
@@ -730,7 +730,7 @@ fn budgeted_clear_fault_and_pre_enable_hold_errors_do_not_allocate_or_free() {
     let limits = b601_limits();
     let bus = NoAllocDamiaoBus::new(&limits);
     let clock = bus.clock.clone();
-    let mut d = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     d.can_mut().push_all_feedback();
@@ -786,7 +786,7 @@ fn budgeted_clear_fault_and_pre_enable_hold_errors_do_not_allocate_or_free() {
     // 4. finish_pos_force_readback pre-enable hold TX budget exhaustion -> 0 allocs, 0 frees.
     let bus_pf = NoAllocDamiaoBus::new(&limits);
     let clock_pf = bus_pf.clock.clone();
-    let mut d_pf = DamiaoArmDriver::new(bus_pf, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut d_pf = DamiaoArmDriver::new_without_timeout_check(bus_pf, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_pos_force(armd::driver::GripperPosForce {
@@ -881,7 +881,7 @@ fn bounded_hold_and_zero_offset_paths_do_not_allocate_or_free() {
     // 1. DamiaoArmDriver::write_estop_hold_bounded: Complete, partial Deferred (max_frames = 4),
     // and Expired (tx_step = 45 ms) — 0 allocs, 0 frees.
     let bus = NoAllocDamiaoBus::new(&limits);
-    let mut driver = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     driver.can_mut().push_all_feedback();
@@ -931,7 +931,7 @@ fn bounded_hold_and_zero_offset_paths_do_not_allocate_or_free() {
     // 2. ZeroOffsetDriver with nonzero offsets: warm up once, then verify Complete + Deferred for
     // both write_joint_targets_bounded and write_estop_hold_bounded — 0 allocs, 0 frees.
     let shared_bus = SharedNoAllocBus::new(&limits);
-    let mut inner_driver = DamiaoArmDriver::new(shared_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut inner_driver = DamiaoArmDriver::new_without_timeout_check(shared_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     shared_bus.0.lock().unwrap().push_all_feedback();
@@ -1010,7 +1010,7 @@ fn rt_release_deferral_can_tx_stalled_reclaim_saturation_and_gravity_tick_zero_a
             ..ArmConfig::rebot_dm()
         };
         let bus = SharedNoAllocBus::new(&limits);
-        let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap();
         driver.check_mapping_ranges();
@@ -1168,7 +1168,7 @@ fn rt_release_deferral_can_tx_stalled_reclaim_saturation_and_gravity_tick_zero_a
         ..ArmConfig::rebot_dm()
     };
     let gc_bus = SharedNoAllocBus::new(&limits);
-    let mut gc_driver = DamiaoArmDriver::new(gc_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut gc_driver = DamiaoArmDriver::new_without_timeout_check(gc_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits.clone())
         .unwrap();
     gc_driver.check_mapping_ranges();
@@ -1409,7 +1409,7 @@ fn rt_j7_pos_force_staleness_macro_retire_and_throttled_hold_error_zero_alloc() 
     let bus = SharedNoAllocBus::new(&limits);
     bus.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -1558,7 +1558,7 @@ fn rt_macro_retirement_saturation_applies_admission_backpressure_with_zero_alloc
     let bus = SharedNoAllocBus::new(&limits);
     bus.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -1732,7 +1732,7 @@ fn rt_j7_exhausted_pool_latch_bounded_clear_and_production_log_forwarding_zero_a
     let bus = SharedNoAllocBus::new(&limits);
     bus.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -1817,7 +1817,7 @@ fn rt_j7_exhausted_pool_latch_bounded_clear_and_production_log_forwarding_zero_a
     let bus2 = SharedNoAllocBus::new(&b601_limits());
     bus2.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     let grip2 = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver2 = DamiaoArmDriver::new(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver2 = DamiaoArmDriver::new_without_timeout_check(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(b601_limits())
         .unwrap()
         .with_gripper_drive(grip2)
@@ -1977,7 +1977,7 @@ fn rt_round5_b1_m1_m2_m3_paths_zero_alloc_and_zero_free() {
     bus.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     bus.0.lock().unwrap().motors[6].2 = -2.5;
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -2177,7 +2177,7 @@ fn rt_r2_stale_j7_refusals_and_r1_epilogue_zero_alloc_and_zero_free() {
     bus.0.lock().unwrap().motors[6].4 = damiao::CTRL_MODE_POS_FORCE;
     bus.0.lock().unwrap().motors[6].2 = -2.5;
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force drive");
-    let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -2751,7 +2751,7 @@ fn rt_m3_mit_batch_error_and_mit_lose_zero_alloc_and_zero_free() {
             g.push_all_feedback();
         }
         let grip = gripper_drive_from_profile(&cfg).expect("pos-force drive");
-        let mut driver = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits.clone())
             .unwrap()
             .with_gripper_drive(grip)

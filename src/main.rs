@@ -1260,13 +1260,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let port = resolved_hw_device.as_deref().unwrap_or("can0");
                 let can = armd::transport::SocketCanTransport::open(port)?;
                 if follower == "rebot-dm" {
-                    let mut driver = armd::driver::DamiaoArmDriver::new(can, (1..=7).collect())
-                        .with_tx_budget(damiao_tx_budget);
+                    // Strict constructor: enable verifies TIMEOUT on every motor (profile validated above).
+                    let mut driver = armd::driver::DamiaoArmDriver::new(
+                        can,
+                        (1..=7).collect(),
+                        expected_timeout_counts.clone().unwrap_or_default(),
+                    )?
+                    .with_tx_budget(damiao_tx_budget);
                     if let Some(limits) = damiao_limits {
                         driver = driver.with_joint_limits(limits)?;
                     }
                     driver = driver.with_gripper_drive(gripper_drive)?;
-                    driver = driver.with_timeout_verification(expected_timeout_counts)?;
                     // Read-only register check before anything can enable the motors.
                     driver.check_mapping_ranges();
                     supervisor

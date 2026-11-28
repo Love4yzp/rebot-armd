@@ -270,7 +270,7 @@ impl CanTransport for DmBus {
 }
 
 fn make_damiao_driver(bus: DmBus, cfg: &ArmConfig) -> DamiaoArmDriver<DmBus> {
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(b601_limits().to_vec())
         .unwrap()
         .with_gripper_drive(armd::driver::gripper_drive_from_profile(cfg).unwrap())

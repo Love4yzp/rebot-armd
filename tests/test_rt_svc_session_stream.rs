@@ -246,7 +246,7 @@ async fn cancellation_in_every_session_and_cf1_phase() {
         }
         s.push_all_feedback();
     });
-    let mut raw_drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let _ = raw_drv.read_joint_states();
@@ -631,7 +631,7 @@ async fn energized_uncertain_session_triggers_same_release_safe_hold_with_zero_a
         }
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     drv.read_joint_states().unwrap();

@@ -161,7 +161,7 @@ fn make_fakebus_supervisor(cfg: ArmConfig, pos_force_j7: bool) -> (Arc<ArmSuperv
         s.follow_commands = true;
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(cfg.damiao_tx_budget());
@@ -800,7 +800,7 @@ async fn j7_pos_force_servo_intent_admission_stamp_and_stale_freshness_gate() {
         s.push_all_feedback();
     });
     let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force gripper drive");
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(grip)
@@ -1461,7 +1461,7 @@ fn b1_pending_tx_queue_drops_fenced_lease_targets_and_allows_hold_and_disable() 
 
     // Enable under valid max_frames=8, then tighten to 2 frames so a 7-joint batch transmits 2
     // frames and queues 5 in `pending_tx`.
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_tx_budget(TxBudget {

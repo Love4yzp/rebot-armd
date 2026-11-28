@@ -81,7 +81,7 @@ fn make_bus_and_driver(
         }
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(&cfg).unwrap())

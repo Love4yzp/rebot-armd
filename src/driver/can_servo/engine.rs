@@ -11,7 +11,21 @@ use crate::protocol::damiao::{self, DamiaoLimits};
 use crate::transport::{CanFrame, CanTransport, TransportError};
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
-    pub fn new(can: C, motor_ids: Vec<u16>) -> Self {
+    /// Production constructor: enable verifies the RAM TIMEOUT register of every motor against
+    /// `expected_timeout_counts` (one entry per motor, explicit 0 allowed). Fails when the list is
+    /// incomplete.
+    pub fn new(
+        can: C,
+        motor_ids: Vec<u16>,
+        expected_timeout_counts: Vec<Option<u32>>,
+    ) -> Result<Self, ArmDriverError> {
+        Self::new_without_timeout_check(can, motor_ids).with_timeout_verification(Some(expected_timeout_counts))
+    }
+
+    /// Constructor WITHOUT the enable-time TIMEOUT check: a motor that lost power (TIMEOUT 0)
+    /// can be enabled. For tests and benches only; production code uses [`Self::new`].
+    #[doc(hidden)]
+    pub fn new_without_timeout_check(can: C, motor_ids: Vec<u16>) -> Self {
         let dof = motor_ids.len();
         let clock = can.clock();
         let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());

@@ -231,7 +231,7 @@ fn supervisor(with_driver: bool) -> SupervisorInner {
         inner = if DAMIAO.with(Cell::get) {
             let limits: Vec<DamiaoLimits> = inner.config.damiao_ranges.as_ref().unwrap().iter().map(|r| r.limits()).collect();
             let bus = FakeDamiaoBus::new(&limits);
-            let driver = DamiaoArmDriver::new(bus, (1..=dof as u16).collect()).with_joint_limits(limits).unwrap();
+            let driver = DamiaoArmDriver::new_without_timeout_check(bus, (1..=dof as u16).collect()).with_joint_limits(limits).unwrap();
             inner.with_driver(Box::new(driver))
         } else {
             inner.with_driver(Box::new(EchoDriver::new(dof)))

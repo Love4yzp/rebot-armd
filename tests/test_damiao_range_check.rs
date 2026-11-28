@@ -32,7 +32,7 @@ fn profile_ranges(i: u16) -> [f32; 3] { if i <= 3 { J1_J3 } else { J4_J7 } }
 
 fn rebot_dm_driver() -> DamiaoArmDriver<MockCanTransport> {
     let limits = ArmConfig::rebot_dm().damiao_ranges.unwrap().iter().map(DamiaoRange::limits).collect();
-    let mut d = DamiaoArmDriver::new(MockCanTransport::new(), (1..=7).collect()).with_joint_limits(limits).unwrap();
+    let mut d = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect()).with_joint_limits(limits).unwrap();
     for id in 1..=7u16 {
         let fb = feedback(id as u8, 1);
         d.can_mut().respond_to_transmit(damiao::build_enable_frame(id), fb);

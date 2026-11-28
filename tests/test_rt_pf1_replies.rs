@@ -1275,7 +1275,7 @@ async fn pf1_fakebus_stop_case_delivers_ack_before_terminal_and_reclaims_credits
         }
         s.push_all_feedback();
     });
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
     drv.read_joint_states().unwrap();

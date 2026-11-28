@@ -289,7 +289,7 @@ impl CanTransport for W1Bus {
 }
 
 fn make_dm_driver(bus: W1Bus, cfg: &ArmConfig) -> DamiaoArmDriver<W1Bus> {
-    let mut drv = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(b601_limits().to_vec())
         .unwrap()
         .with_gripper_drive(gripper_drive_from_profile(cfg).unwrap())

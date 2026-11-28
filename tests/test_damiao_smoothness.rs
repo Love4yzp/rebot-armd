@@ -49,7 +49,7 @@ fn verify_mode_at_startup(driver: &mut DamiaoArmDriver<MockCanTransport>, id: u1
 
 #[test]
 fn posvel_allows_micro_motion_and_respects_configured_limit() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]).with_vlim(2.5);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]).with_vlim(2.5);
 
     for velocity in [0.0, 0.005, 0.02] {
         driver
@@ -70,7 +70,7 @@ fn posvel_allows_micro_motion_and_respects_configured_limit() {
 
 #[test]
 fn queued_feedback_is_consumed_before_recovery_check() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let fb = feedback_frame(1, 1, 0.0);
     driver.can_mut().respond_to_transmit(damiao::build_enable_frame(1), fb);
     driver.can_mut().respond_to_transmit(damiao::build_refresh_frame(1), fb);
@@ -89,7 +89,7 @@ fn queued_feedback_is_consumed_before_recovery_check() {
 
 #[test]
 fn recovery_defers_when_rx_budget_is_exhausted() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let fb = feedback_frame(1, 1, 0.0);
     mock_ctrl_mode_readback(&mut driver, 1, damiao::CTRL_MODE_POS_VEL);
     driver.can_mut().respond_to_transmit(damiao::build_enable_frame(1), fb);
@@ -120,7 +120,7 @@ fn recovery_defers_when_rx_budget_is_exhausted() {
 
 #[test]
 fn stale_mit_recovery_uses_mit_frame_id() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1])
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1])
         .with_control_mode(DamiaoControlMode::Mit);
     let fb = feedback_frame(1, 1, 0.0);
     mock_ctrl_mode_readback(&mut driver, 1, damiao::CTRL_MODE_MIT);
@@ -156,7 +156,7 @@ fn stale_mit_recovery_uses_mit_frame_id() {
 #[test]
 fn stale_posvel_gripper_recovery_uses_posvel_frame() {
     let motor_ids: Vec<u16> = (1..=7).collect();
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), motor_ids);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), motor_ids);
     for id in 1..=7 {
         let fb = feedback_frame(id, 1, 0.0);
         mock_ctrl_mode_readback(&mut driver, id as u16, damiao::CTRL_MODE_POS_VEL);
@@ -176,7 +176,7 @@ fn stale_posvel_gripper_recovery_uses_posvel_frame() {
 
 #[test]
 fn test_damiao_set_torque_fast_path_and_rearm_handshake() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let fb = feedback_frame(1, 1, 0.0);
     driver.can_mut().respond_to_transmit(damiao::build_enable_frame(1), fb);
     driver.can_mut().respond_to_transmit(damiao::build_refresh_frame(1), fb);
@@ -240,7 +240,7 @@ fn test_damiao_write_targets_defers_on_would_block_without_sleeping() {
     }
 
     // A: bounded write defers on WouldBlock without sleeping, then delivers when the queue clears
-    let mut driver = DamiaoArmDriver::new(
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(
         FlakyCanTransport {
             would_block_count: 2,
             tx_frames: Vec::new(),
@@ -268,7 +268,7 @@ fn test_damiao_write_targets_defers_on_would_block_without_sleeping() {
     assert_eq!(driver.pending_tx_len(), 0);
 
     // B: legacy write_joint_targets fails closed with TxDeferred and drops queued frames
-    let mut driver_legacy = DamiaoArmDriver::new(
+    let mut driver_legacy = DamiaoArmDriver::new_without_timeout_check(
         FlakyCanTransport {
             would_block_count: 4,
             tx_frames: Vec::new(),
@@ -283,7 +283,7 @@ fn test_damiao_write_targets_defers_on_would_block_without_sleeping() {
 
 #[test]
 fn expired_feedback_does_not_replay_old_motion_on_recovery() {
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let fb = feedback_frame(1, 1, 0.0);
     mock_ctrl_mode_readback(&mut driver, 1, damiao::CTRL_MODE_POS_VEL);
     driver.can_mut().respond_to_transmit(damiao::build_enable_frame(1), fb);
@@ -312,7 +312,7 @@ fn all_motors_reporting_disabled_override_cached_enable_flag() {
     // Reported enable state from feedback is telemetry: when the motor reports state 0
     // (e.g., power dip), telemetry reflects EnableState::Disabled immediately while a subsequent
     // disable transaction also leaves telemetry at Disabled.
-    let mut driver = DamiaoArmDriver::new(MockCanTransport::new(), vec![1]);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), vec![1]);
     let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
     arm_joints[0] = 0;
     driver.set_stopped_disable_gate(armd::driver::StoppedDisableGate {

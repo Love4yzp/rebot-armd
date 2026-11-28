@@ -292,7 +292,7 @@ fn build_armed_fixture(q_j2: f32) -> (ReleaseFixture<SupervisorInner>, Broker<Pl
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     bus.with(|s| {
@@ -613,7 +613,7 @@ fn rt_enable_failure_with_motor_fault_and_failed_hold_ticks_zero_alloc() {
             .iter()
             .map(|r| r.limits())
             .collect();
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits)
             .unwrap();
         let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
@@ -1044,7 +1044,7 @@ fn r1_mit_stopped_hold_zero_alloc() {
             .collect(),
     });
     let limits: Vec<DamiaoLimits> = cfg.damiao_ranges.as_ref().unwrap().iter().map(|r| r.limits()).collect();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     drv.read_joint_states().unwrap();
@@ -1866,7 +1866,7 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
         .iter()
         .map(|r| r.limits())
         .collect();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
         .with_joint_limits(limits)
         .unwrap();
     bus.with(|s| s.push_all_feedback());
@@ -1986,7 +1986,7 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
         .map(|r| r.limits())
         .collect();
     let bus2 = ZeroAllocBus::new(clock.clone());
-    let mut drv2 = DamiaoArmDriver::new(bus2.clone(), (1..=7).collect())
+    let mut drv2 = DamiaoArmDriver::new_without_timeout_check(bus2.clone(), (1..=7).collect())
         .with_joint_limits(limits2)
         .unwrap();
     drv2.set_rt_mode(true);
@@ -2074,7 +2074,7 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
             .iter()
             .map(|r| r.limits())
             .collect();
-        let mut td_drv = DamiaoArmDriver::new(td_bus.clone(), (1..=7).collect())
+        let mut td_drv = DamiaoArmDriver::new_without_timeout_check(td_bus.clone(), (1..=7).collect())
             .with_joint_limits(td_limits)
             .unwrap();
         td_drv.set_rt_mode(true);
@@ -2144,7 +2144,7 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
             .iter()
             .map(|r| r.limits())
             .collect();
-        let td_drv = DamiaoArmDriver::new(td_bus.clone(), (1..=7).collect())
+        let td_drv = DamiaoArmDriver::new_without_timeout_check(td_bus.clone(), (1..=7).collect())
             .with_joint_limits(td_limits)
             .unwrap();
         let mut leg_inner = SupervisorInner::new(td_cfg).with_driver(Box::new(td_drv));
@@ -2210,7 +2210,7 @@ fn rt_enable_freshen_zero_alloc_on_stale_idle_and_silent_j7() {
             .map(|r| r.limits())
             .collect();
         let grip = armd::driver::gripper_drive_from_profile(&cfg).expect("pos-force gripper");
-        let mut drv = DamiaoArmDriver::new(bus.clone(), (1..=7).collect())
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
             .with_joint_limits(limits)
             .unwrap()
             .with_gripper_drive(grip)

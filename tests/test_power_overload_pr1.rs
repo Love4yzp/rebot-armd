@@ -250,7 +250,7 @@ fn b601_limits() -> [DamiaoLimits; 7] {
 fn make_driver(bus: FakeBus, cfg: &ArmConfig) -> DamiaoArmDriver<FakeBus> {
     let limits = b601_limits();
     let drive = gripper_drive_from_profile(cfg).unwrap();
-    let mut d = DamiaoArmDriver::new(bus, (1..=7).collect())
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus, (1..=7).collect())
         .with_joint_limits(limits.to_vec())
         .unwrap()
         .with_gripper_drive(drive)
@@ -817,7 +817,7 @@ fn m1_timeout_verification_rejects_missing_wrong_size_and_null_axis_entries() {
     let drive = gripper_drive_from_profile(&cfg).unwrap();
 
     let build = |expected: Option<Vec<Option<u32>>>| {
-        DamiaoArmDriver::new(FakeBus::new(&limits).0, (1..=7).collect())
+        DamiaoArmDriver::new_without_timeout_check(FakeBus::new(&limits).0, (1..=7).collect())
             .with_joint_limits(limits.to_vec())
             .unwrap()
             .with_gripper_drive(drive.clone())

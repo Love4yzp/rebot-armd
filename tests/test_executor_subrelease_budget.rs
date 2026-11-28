@@ -534,7 +534,7 @@ fn build_sg2002_driver(bus: SgBus, cfg: &ArmConfig) -> DamiaoArmDriver<SgBus> {
         .collect();
     let gripper = gripper_drive_from_profile(cfg).unwrap();
     let tx_budget = cfg.damiao_tx_budget();
-    let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap()
         .with_gripper_drive(gripper)

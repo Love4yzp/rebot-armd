@@ -2447,7 +2447,7 @@ fn rt_gate_marked_release_mode_switch_success_and_rollback_zero_alloc_zero_lock(
             .collect();
         let limits: [DamiaoLimits; 7] = limits_vec.clone().try_into().unwrap();
         let bus = LockFreeCanBus::new(Arc::clone(&clock), limits, j2_bad_tmax);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits_vec)
             .unwrap()
             .with_gripper_drive(gripper_drive_from_profile(&cfg).unwrap())

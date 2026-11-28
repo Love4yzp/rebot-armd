@@ -47,7 +47,7 @@ fn limits() -> Vec<DamiaoLimits> {
 fn make_driver_rig() -> (SupervisorInner, FakeBus, MockClock) {
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&limits(), clock.clone());
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap();
     bus.with(|s| s.push_all_feedback());
@@ -938,7 +938,7 @@ fn hardware_without_calibrated_resting_pose_refuses_stopped_torque_off_on_both_o
     let make_uncalibrated = || {
         let clock = MockClock::new();
         let bus = FakeBus::with_clock(&limits(), clock.clone());
-        let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         bus.with(|s| s.push_all_feedback());
@@ -1100,7 +1100,7 @@ fn silent_gripper_does_not_block_arm_joint_rest_admission_and_driverless_missing
         .map(|r| r.limits())
         .collect();
     let bus_empty = FakeBus::new(&limits);
-    let drv_empty = DamiaoArmDriver::new(bus_empty, vec![1, 2, 3, 4, 5, 6, 7])
+    let drv_empty = DamiaoArmDriver::new_without_timeout_check(bus_empty, vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
     let mut inner_empty = SupervisorInner::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_empty));
@@ -2454,7 +2454,7 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
         for pose in ALL_POSES {
             let clock = MockClock::new();
             let bus = FakeBus::with_clock(&limits(), clock.clone());
-            let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(limits())
                 .unwrap();
             // Establish initial empty-queue bound.
@@ -3006,7 +3006,7 @@ fn partial_enable_at_raised_pose_then_validation_failure_enters_failed_hold_and_
     for fail_read_err in [true, false] {
         let clock = MockClock::new();
         let bus = FakeBus::with_clock(&limits(), clock.clone());
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -3688,7 +3688,7 @@ fn spec_b3_damiao_pos_force_gripper_cleared_mode_verification_does_not_veto_arm_
 
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&limits(), clock.clone());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap()
         .with_gripper_pos_force(GripperPosForce {
@@ -3775,7 +3775,7 @@ fn spec_b3_damiao_pos_force_gripper_cleared_mode_verification_does_not_veto_arm_
             m.enabled = i < 6;
         }
     });
-    let mut dm2 = DamiaoArmDriver::new(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm2 = DamiaoArmDriver::new_without_timeout_check(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap()
         .with_gripper_pos_force(GripperPosForce {
@@ -3957,7 +3957,7 @@ fn spec_5_joint_without_fresh_feedback_gets_no_hold_frame_drops_queued_and_recap
 
     let clock = MockClock::new();
     let bus = FakeBus::with_clock(&limits(), clock.clone());
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap();
     let initial_pose = [0.20_f32, 0.45, -0.35, 0.15, 0.10, -0.05, 0.0];
@@ -4551,7 +4551,7 @@ fn review_m01_m06_m07_m08_m09_unverified_mode_thermal_late_reply_and_gap_recaptu
                 }
                 s.push_all_feedback();
             });
-            let mut m01_drv = DamiaoArmDriver::new(m01_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            let mut m01_drv = DamiaoArmDriver::new_without_timeout_check(m01_bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
                 .with_joint_limits(limits())
                 .unwrap();
             // Simulate J3 in unexpected CTRL_MODE = MIT (1) during range check -> leaves
@@ -4681,7 +4681,7 @@ fn review_m01_m06_m07_m08_m09_unverified_mode_thermal_late_reply_and_gap_recaptu
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -5349,7 +5349,7 @@ fn e4_damiao_unverified_mode_unheld_never_assumed_posvel() {
         }
         s.push_all_feedback();
     });
-    let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap()
         .with_control_mode(DamiaoControlMode::PosVel);
@@ -5489,7 +5489,7 @@ fn t1_thermal_checks_active_during_enabling_rt_and_legacy() {
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -5579,7 +5579,7 @@ fn t1_thermal_checks_active_during_enabling_rt_and_legacy() {
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -5664,7 +5664,7 @@ fn t1_thermal_checks_active_during_enabling_rt_and_legacy() {
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -5733,7 +5733,7 @@ fn t2_thermal_trip_upgrades_pending_disable_with_single_broker_terminal() {
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -5840,7 +5840,7 @@ fn t2_thermal_trip_upgrades_pending_disable_with_single_broker_terminal() {
             }
             s.push_all_feedback();
         });
-        let mut drv = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         drv.read_joint_states().unwrap();
@@ -6444,7 +6444,7 @@ fn r10_realtime_clock_step_between_write_and_decode_restarts_rest_window() {
     {
         let clock = MockClock::new();
         let bus = KernelTsBus::new(clock.clone());
-        let mut drv = DamiaoArmDriver::new(bus, vec![1]).with_limits(dm_limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1]).with_limits(dm_limits);
         drv.set_stopped_disable_gate(make_gate());
 
         // Motion write stamps `rest_pose_boundary` with `write_done` + `anchor_offset_ns`.
@@ -6722,7 +6722,7 @@ fn r10_future_dated_timestamps_rejected_never_clamped() {
     {
         let clock = MockClock::new();
         let bus = CustomTsBus::new(clock.clone(), true);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1]).with_limits(dm_limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1]).with_limits(dm_limits);
         drv.set_stopped_disable_gate(make_gate());
         drv.read_joint_states().unwrap();
 
@@ -6754,7 +6754,7 @@ fn r10_future_dated_timestamps_rejected_never_clamped() {
     {
         let clock = MockClock::new();
         let bus = CustomTsBus::new(clock.clone(), false);
-        let mut drv = DamiaoArmDriver::new(bus, vec![1]).with_limits(dm_limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus, vec![1]).with_limits(dm_limits);
         drv.read_joint_states().unwrap();
         let ts = drv.can_mut().current_kernel_ns();
         drv.can_mut().push(dm_fb(0.0), Some(CanRxTime::KernelRealtimeNs(ts)));
@@ -6876,7 +6876,7 @@ fn r10_two_queued_samples_in_one_release_do_not_count_as_two_ticks() {
         };
 
         let clock = MockClock::new();
-        let mut drv = DamiaoArmDriver::new(QueuedMonoBus::new(clock.clone()), vec![1]).with_limits(dm_limits);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(QueuedMonoBus::new(clock.clone()), vec![1]).with_limits(dm_limits);
         drv.set_stopped_disable_gate(make_gate());
         drv.begin_control_release(1);
         drv.read_joint_states().unwrap(); // establish empty RX boundary
@@ -7693,7 +7693,7 @@ fn l2_missing_ctrl_mode_with_range_replies_never_energizes() {
             }
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -7784,7 +7784,7 @@ fn l2_missing_ctrl_mode_with_range_replies_never_energizes() {
             s.immediate_replies = true;
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -7834,7 +7834,7 @@ fn l2_energized_unverified_mode_readback_200ms_bound_latches_non_recoverable_fau
             }
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -7958,7 +7958,7 @@ fn l2_energized_unverified_mode_readback_200ms_bound_latches_non_recoverable_fau
             }
             s.push_all_feedback();
         });
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         dm.read_joint_states().unwrap();
@@ -8268,7 +8268,7 @@ fn r11_b2_holds_never_dropped_on_stale_feedback_or_mit_owner_lost() {
         jt.joints[3].hold_kd = Some(0.5);
         cfg.joint_tracking = Some(jt);
 
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         let hold_pose = [0.10_f32, 0.20, -0.15, 0.30, -0.20, 0.05, 0.0];
@@ -8342,7 +8342,7 @@ fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() 
     {
         let clock = MockClock::new();
         let bus = FakeBus::with_clock(&limits(), clock.clone());
-        let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         bus.with(|s| {
@@ -8431,7 +8431,7 @@ fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() 
     {
         let clock = MockClock::new();
         let bus = FakeBus::with_clock(&limits(), clock.clone());
-        let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         bus.with(|s| {
@@ -9376,7 +9376,7 @@ fn r12_b2_mit_lost_falls_back_to_verified_posvel_hold_or_faults_under_l2_bound()
         jt.joints[3].hold_kd = Some(0.5);
         cfg.joint_tracking = Some(jt);
 
-        let mut dm = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
             .with_joint_limits(limits())
             .unwrap();
         let hold_pose = [0.10_f32, 0.20, -0.15, 0.30, -0.20, 0.05, 0.0];
@@ -10605,7 +10605,7 @@ fn review_fix_damiao_failed_repeat_passes_never_confirm_and_retry_wouldblock() {
             mode: mode.clone(),
             disable_tx_ok: disable_tx_ok.clone(),
         };
-        let mut drv = DamiaoArmDriver::new(can.clone(), vec![1, 2]);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(can.clone(), vec![1, 2]);
         let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
         arm_joints[0] = 0;
         arm_joints[1] = 1;
@@ -10817,7 +10817,7 @@ fn review_fix_damiao_repeat_pass_probes_aged_out_k3_window_and_refuses_non_rest(
             disable_tx: disable_tx.clone(),
             probe_tx: probe_tx.clone(),
         };
-        let mut drv = DamiaoArmDriver::new(can.clone(), vec![1, 2]);
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(can.clone(), vec![1, 2]);
         let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
         arm_joints[0] = 0;
         arm_joints[1] = 1;
@@ -10896,7 +10896,7 @@ fn make_pos_force_exec_rig(j7_silent_from_boot: bool) -> ExecRig {
             damiao::CTRL_MODE_POS_FORCE.to_le_bytes(),
         );
     });
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits())
         .unwrap()
         .with_gripper_pos_force(pf)

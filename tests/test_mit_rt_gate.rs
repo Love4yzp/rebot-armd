@@ -54,7 +54,7 @@ fn record_j4() -> MitQualificationFile {
 fn mit_is_refused_when_the_executor_is_not_real_time() {
     let bus = FakeBus::with_clock(&b601_limits(), armd::transport::MockClock::new());
     bus.with(|s| s.motors[3].set_reg_u32(damiao::RID_TIMEOUT, 2000));
-    let mut d = DamiaoArmDriver::new(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
+    let mut d = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7]).with_joint_limits(b601_limits()).unwrap();
     bus.with(|s| s.push_all_feedback());
     d.read_joint_states().unwrap();
     let mut inner = SupervisorInner::new(mit_config_j4()).with_driver(Box::new(d));
