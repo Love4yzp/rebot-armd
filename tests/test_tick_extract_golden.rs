@@ -1,13 +1,14 @@
 //! Golden characterization suite for W1-EXEC-B `SupervisorInner::tick_control_inner`
 //! body extractions (`gripper`, `reconciliation`, `reference`, and `output`).
 //!
-//! Established on base commit `948ef052` before any extraction and kept byte-identical
-//! across all subsequent extraction commits. Every behavioral test verifies:
-//! - exact CAN TX trace `(id, data)` via lock-free scripted transport (`rtrb` ring)
+//! Pinned against pre-extraction base commit `948ef052` and verified identical on
+//! `arch/tick-extract`. Every behavioral test verifies:
+//! - exact ordered CAN TX frames (`id`, `is_extended`, `is_rtr`, `dlc`, all 8 `data` bytes)
+//!   on every accepted, refused, and recovery tick via lock-free scripted transport (`rtrb` ring)
 //! - exact injected `now_fn` read count
 //! - `AllocCounts::ZERO` via `armd::diagnostics::alloc::snapshot_counts` (`TimedAlloc`)
-//! - zero RT lock attempts via `rt_gate::{rt_lock_attempts, thread_rt_lock_attempts}`
-//!   and `SupervisorLock` / `DriverLock` control-thread attempt counters
+//! - zero RT lock attempts on the marked RT control thread (`ControlThreadGuard` +
+//!   `ReleaseGuard`) via `rt_gate::{rt_lock_attempts, thread_rt_lock_attempts}`
 //! - both accepted and refused paths for each tick region.
 
 #[path = "common/source_scan.rs"]
@@ -27,10 +28,10 @@ use armd::driver::{ArmDriver, DamiaoArmDriver};
 use armd::model::MotionLimitReason;
 use armd::motion::{GripperCommand, GripperRequest};
 use armd::protocol::damiao::{self, DamiaoLimits};
-use armd::rt_core::executor::{ControlThreadGuard, ReleaseGuard};
+use armd::rt_core::executor::{on_rt_control_thread, ControlThreadGuard, ReleaseGuard};
 use armd::rt_core::rt_gate;
 use armd::supervisor::SupervisorInner;
-use armd::supervisor_lock::{DriverLock, SupervisorLock};
+use armd::supervisor_lock::SupervisorLock;
 use armd::transport::{CanFrame, CanTransport, DriverClock, MockClock, TransportError};
 use armd::ArmConfig;
 use mit_support::FakeBus;
@@ -40,6 +41,155 @@ static ALLOC: TimedAlloc = TimedAlloc;
 
 const EXPECTED_LIVE_NOW_READS: usize = if cfg!(feature = "policy-runtime") { 9 } else { 8 };
 const EXPECTED_EXPIRED_NOW_READS: usize = if cfg!(feature = "policy-runtime") { 11 } else { 10 };
+
+/// Exact CAN wire frame including all `CanFrame` metadata fields (`id`, `is_extended`, `is_rtr`,
+/// `dlc`, and all 8 `data` bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TxFrame {
+    id: u32,
+    is_extended: bool,
+    is_rtr: bool,
+    dlc: u8,
+    data: [u8; 8],
+}
+
+impl TxFrame {
+    const fn std8(id: u32, data: [u8; 8]) -> Self {
+        Self {
+            id,
+            is_extended: false,
+            is_rtr: false,
+            dlc: 8,
+            data,
+        }
+    }
+
+    fn from_can(f: CanFrame) -> Self {
+        Self {
+            id: f.id,
+            is_extended: f.is_extended,
+            is_rtr: f.is_rtr,
+            dlc: f.dlc,
+            data: f.data,
+        }
+    }
+}
+
+// ============================================================================
+// Baseline CAN TX traces captured on pre-extraction commit `948ef052`
+// ============================================================================
+
+const ZERO_J1: TxFrame = TxFrame::std8(0x101, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J2: TxFrame = TxFrame::std8(0x102, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J3: TxFrame = TxFrame::std8(0x103, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J4: TxFrame = TxFrame::std8(0x104, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J5: TxFrame = TxFrame::std8(0x105, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J6: TxFrame = TxFrame::std8(0x106, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+const ZERO_J7: TxFrame = TxFrame::std8(0x107, [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]);
+
+const fn arm_zero_with_j7(j7_data: [u8; 8]) -> [TxFrame; 7] {
+    [
+        ZERO_J1,
+        ZERO_J2,
+        ZERO_J3,
+        ZERO_J4,
+        ZERO_J5,
+        ZERO_J6,
+        TxFrame::std8(0x107, j7_data),
+    ]
+}
+
+const fn j1_with_rest_zero(j1_data: [u8; 8]) -> [TxFrame; 7] {
+    [
+        TxFrame::std8(0x101, j1_data),
+        ZERO_J2,
+        ZERO_J3,
+        ZERO_J4,
+        ZERO_J5,
+        ZERO_J6,
+        ZERO_J7,
+    ]
+}
+
+const EXPECTED_GRIPPER_ACCEPTED: &[[TxFrame; 7]; 8] = &[
+    arm_zero_with_j7([0xD4, 0xE5, 0x25, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0xAF, 0xDF, 0x24, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x78, 0x56, 0x23, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x2E, 0x4A, 0x21, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0xD2, 0xBA, 0x1E, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x63, 0xA8, 0x1B, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x84, 0xF8, 0x18, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x57, 0xBF, 0x16, 0xBF, 0x00, 0x00, 0x00, 0x40]),
+];
+
+const EXPECTED_GRIPPER_REFUSED_PRIME: &[TxFrame; 7] =
+    &arm_zero_with_j7([0xE6, 0x68, 0x26, 0xBF, 0x00, 0x00, 0x00, 0x40]);
+const EXPECTED_GRIPPER_REFUSED_TICK: &[TxFrame; 7] =
+    &arm_zero_with_j7([0x20, 0x75, 0x26, 0xBF, 0x00, 0x00, 0x00, 0x40]);
+
+const EXPECTED_REF_QUINTIC: &[[TxFrame; 7]; 4] = &[
+    j1_with_rest_zero([0x26, 0x31, 0x90, 0x37, 0x00, 0x00, 0x00, 0x40]),
+    j1_with_rest_zero([0xFD, 0x03, 0x0C, 0x39, 0x00, 0x00, 0x00, 0x40]),
+    j1_with_rest_zero([0xE4, 0x56, 0xE5, 0x39, 0x00, 0x00, 0x00, 0x40]),
+    j1_with_rest_zero([0x19, 0xDC, 0x83, 0x3A, 0x00, 0x00, 0x00, 0x40]),
+];
+const EXPECTED_REF_SERVO: &[TxFrame; 7] =
+    &j1_with_rest_zero([0x17, 0xB7, 0xD1, 0x39, 0x00, 0x00, 0x00, 0x40]);
+
+const EXPECTED_REF_DIRTY_SETUP: &[TxFrame; 7] =
+    &j1_with_rest_zero([0x17, 0xB7, 0xD1, 0x39, 0x00, 0x00, 0x00, 0x40]);
+const EXPECTED_REF_DIRTY_REFUSED: &[TxFrame; 7] =
+    &j1_with_rest_zero([0x17, 0xB7, 0xD1, 0x39, 0x00, 0x00, 0x00, 0x40]);
+
+const EXPECTED_OUTPUT_ACCEPTED: &[TxFrame; 7] =
+    &j1_with_rest_zero([0xB1, 0xA8, 0xDF, 0x37, 0x00, 0x00, 0x00, 0x40]);
+const EXPECTED_OUTPUT_REFUSED_EXPIRED: &[TxFrame] = &[];
+
+const EXPECTED_RECONCILE_DONE_STEP: usize = 21;
+const RECONCILE_SETTLE_HOLD: [TxFrame; 7] =
+    arm_zero_with_j7([0x6A, 0x71, 0x69, 0xBD, 0x00, 0x00, 0x00, 0x40]);
+
+const EXPECTED_RECONCILE_ACCEPTED: &[[TxFrame; 7]; 22] = &[
+    arm_zero_with_j7([0x6F, 0x12, 0x03, 0xBB, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0xA6, 0x9B, 0xC4, 0xBB, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0xA6, 0x9B, 0x44, 0xBC, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x0A, 0xD7, 0xA3, 0xBC, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x8F, 0xC2, 0xF5, 0xBC, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x36, 0x09, 0x1E, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x1A, 0xF1, 0x39, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x4C, 0xD5, 0x4E, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0xD1, 0x14, 0x5D, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x17, 0x53, 0x65, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    arm_zero_with_j7([0x0D, 0xC1, 0x68, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+    RECONCILE_SETTLE_HOLD,
+];
+
+/// Exact partial batch when `0x103` returns `TransportError::NoBufferSpace` on `done_step`.
+const EXPECTED_RECONCILE_REFUSED_ENOBUFS: &[TxFrame] = &[ZERO_J1, ZERO_J2];
+
+/// Exact carry-over + next-release frame order on the recovery tick following `0x103` ENOBUFS.
+const EXPECTED_RECONCILE_RECOVERY: &[TxFrame] = &[
+    ZERO_J3,
+    ZERO_J4,
+    ZERO_J5,
+    ZERO_J6,
+    TxFrame::std8(0x107, [0x6A, 0x71, 0x69, 0xBD, 0x00, 0x00, 0x00, 0x40]),
+    ZERO_J1,
+    ZERO_J2,
+];
+
+const EXPECTED_LEGACY_FAKEBUS_TICK: &[TxFrame; 7] =
+    &[ZERO_J1, ZERO_J2, ZERO_J3, ZERO_J4, ZERO_J5, ZERO_J6, ZERO_J7];
 
 fn dm_limits() -> Vec<DamiaoLimits> {
     ArmConfig::rebot_dm()
@@ -295,21 +445,22 @@ impl CanTransport for GoldenScriptedBus {
     }
 }
 
-fn drain_tx(cons: &mut rtrb::Consumer<CanFrame>) -> Vec<(u32, [u8; 8])> {
+fn drain_tx(cons: &mut rtrb::Consumer<CanFrame>) -> Vec<TxFrame> {
     let mut out = Vec::new();
     while let Ok(f) = cons.pop() {
-        out.push((f.id, f.data));
+        out.push(TxFrame::from_can(f));
     }
     out
 }
 
+/// Exclusive RT-executor-mode harness (`DriverSlot::Exclusive`, owned `SupervisorInner` without a
+/// `SupervisorLock`, ticked inside `ControlThreadGuard` + `ReleaseGuard` so any RT-guarded lock
+/// attempt is recorded by `rt_gate::{thread_rt_lock_attempts, rt_lock_attempts}` and panics).
 struct RtHarness {
     inner: SupervisorInner,
     tx_cons: rtrb::Consumer<CanFrame>,
     ctrl: Arc<GoldenBusControls>,
     clock: MockClock,
-    sup_lock_sentinel: SupervisorLock<()>,
-    drv_lock_counter: Arc<AtomicU64>,
 }
 
 impl RtHarness {
@@ -332,13 +483,11 @@ impl RtHarness {
         inner.motion_frame_timeout = Duration::from_secs(10);
         inner.rt_executor_owned = true;
         inner.safety.set_off_thread_reclaim(true);
-        let drv_lock_counter = Arc::new(AtomicU64::new(0));
-        inner
-            .driver
-            .as_mut()
-            .unwrap()
-            .attach_counter(Arc::clone(&drv_lock_counter));
         inner.driver = Some(inner.driver.take().unwrap().into_exclusive().ok().unwrap());
+        assert!(
+            inner.driver.as_ref().unwrap().is_exclusive(),
+            "RT harness must hold DriverSlot::Exclusive"
+        );
 
         // Warm up 2 ticks so measured/commanded/target vectors and scratch buffers are synced.
         for _ in 0..2 {
@@ -354,8 +503,6 @@ impl RtHarness {
             tx_cons,
             ctrl,
             clock,
-            sup_lock_sentinel: SupervisorLock::new(()),
-            drv_lock_counter,
         }
     }
 
@@ -369,8 +516,6 @@ impl RtHarness {
             now
         };
 
-        let sup_before = self.sup_lock_sentinel.control_thread_attempts();
-        let drv_before = self.drv_lock_counter.load(Ordering::Acquire);
         let thread_locks_before = rt_gate::thread_rt_lock_attempts();
         let global_locks_before = rt_gate::rt_lock_attempts();
         let alloc_before = alloc::snapshot_counts();
@@ -382,14 +527,6 @@ impl RtHarness {
         let alloc_delta = alloc::snapshot_counts().delta_since(alloc_before);
         let thread_lock_delta = rt_gate::thread_rt_lock_attempts().saturating_sub(thread_locks_before);
         let global_lock_delta = rt_gate::rt_lock_attempts().saturating_sub(global_locks_before);
-        let sup_lock_delta = self
-            .sup_lock_sentinel
-            .control_thread_attempts()
-            .saturating_sub(sup_before);
-        let drv_lock_delta = self
-            .drv_lock_counter
-            .load(Ordering::Acquire)
-            .saturating_sub(drv_before);
 
         assert_eq!(self.ctrl.tx_ring_dropped.load(Ordering::Acquire), 0);
         let tx = drain_tx(&mut self.tx_cons);
@@ -399,20 +536,16 @@ impl RtHarness {
             alloc_delta,
             thread_lock_delta,
             global_lock_delta,
-            sup_lock_delta,
-            drv_lock_delta,
         }
     }
 }
 
 struct TickSample {
-    tx: Vec<(u32, [u8; 8])>,
+    tx: Vec<TxFrame>,
     now_reads: usize,
     alloc_delta: AllocCounts,
     thread_lock_delta: u64,
     global_lock_delta: u64,
-    sup_lock_delta: u64,
-    drv_lock_delta: u64,
 }
 
 impl TickSample {
@@ -420,8 +553,6 @@ impl TickSample {
         assert_eq!(self.alloc_delta, AllocCounts::ZERO, "{ctx}: expected 0 allocs");
         assert_eq!(self.thread_lock_delta, 0, "{ctx}: expected 0 thread_rt_lock_attempts");
         assert_eq!(self.global_lock_delta, 0, "{ctx}: expected 0 global rt_lock_attempts");
-        assert_eq!(self.sup_lock_delta, 0, "{ctx}: expected 0 SupervisorLock attempts");
-        assert_eq!(self.drv_lock_delta, 0, "{ctx}: expected 0 DriverLock attempts");
     }
 }
 
@@ -462,22 +593,20 @@ fn golden_gripper_accepted_free_close_advances_and_emits_tx() {
 
         let start_j7 = h.inner.commanded_positions[6];
         let mut prev_j7 = start_j7;
-        for step in 0..8 {
+        for (step, expected_tx) in EXPECTED_GRIPPER_ACCEPTED.iter().enumerate() {
             let sample = h.measured_tick(Duration::from_millis(20));
             sample.assert_rt_clean("gripper_accepted");
             assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "step {step}: now_fn read count drifted");
             assert_eq!(
-                sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
-                "step {step}: expected 7 POS_VEL TX frames"
+                sample.tx.as_slice(),
+                expected_tx.as_slice(),
+                "step {step}: full CAN TX frame trace drifted from 948ef052 baseline"
             );
             assert!(!h.inner.gripper_stalled, "step {step}: free close must not stall");
             assert!(!h.inner.gripper_force_capped);
             assert_eq!(h.inner.gripper_force_trips, 0);
             let cur_j7 = h.inner.commanded_positions[6];
             assert!(cur_j7 > prev_j7 + 1e-4, "step {step}: J7 must advance toward closed ({prev_j7} -> {cur_j7})");
-            let wire_j7 = f32::from_le_bytes(sample.tx[6].1[0..4].try_into().unwrap());
-            assert!((wire_j7 - cur_j7).abs() < 1e-5, "step {step}: wire J7 matches commanded");
             prev_j7 = cur_j7;
         }
         assert!(prev_j7 > start_j7 + 0.05);
@@ -494,6 +623,12 @@ fn golden_gripper_refused_over_cap_latches_stall_and_holds_measured() {
         // One idle tick delivers the 2.5 N·m reply into the RX queue for the next tick's poll.
         let prime = h.measured_tick(Duration::from_millis(20));
         prime.assert_rt_clean("gripper_refused_prime");
+        assert_eq!(prime.now_reads, EXPECTED_LIVE_NOW_READS);
+        assert_eq!(
+            prime.tx.as_slice(),
+            EXPECTED_GRIPPER_REFUSED_PRIME.as_slice(),
+            "gripper_refused prime tick TX trace drifted from 948ef052 baseline"
+        );
         assert!(!h.inner.gripper_stalled, "idle hold without closing drive must not latch cap");
 
         // Now drive J7 closed via servo stream so closing == true when the over-cap sample is polled.
@@ -511,8 +646,9 @@ fn golden_gripper_refused_over_cap_latches_stall_and_holds_measured() {
         sample.assert_rt_clean("gripper_refused");
         assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "gripper_refused: now_fn read count drifted");
         assert_eq!(
-            sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
+            sample.tx.as_slice(),
+            EXPECTED_GRIPPER_REFUSED_TICK.as_slice(),
+            "gripper_refused tick TX trace drifted from 948ef052 baseline"
         );
 
         let p_meas = h.inner.measured_positions[6];
@@ -526,11 +662,6 @@ fn golden_gripper_refused_over_cap_latches_stall_and_holds_measured() {
         assert_eq!(
             h.inner.motion_limit.as_ref().map(|m| m.reason),
             Some(MotionLimitReason::GripperForce)
-        );
-        let wire_j7 = f32::from_le_bytes(sample.tx[6].1[0..4].try_into().unwrap());
-        assert!(
-            (wire_j7 - p_meas).abs() < 1e-5,
-            "refused over-cap tick must transmit measured hold {p_meas}, got {wire_j7}"
         );
     });
 }
@@ -555,13 +686,14 @@ fn golden_reference_accepted_quintic_and_servo_step() {
 
         let mut prev_q0 = h.inner.commanded_positions[0];
         let mut prev_v0 = 0.0f32;
-        for step in 0..4 {
+        for (step, expected_tx) in EXPECTED_REF_QUINTIC.iter().enumerate() {
             let sample = h.measured_tick(Duration::from_millis(20));
             sample.assert_rt_clean("reference_accepted_quintic");
             assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "quintic step {step}: now_fn read count");
             assert_eq!(
-                sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
+                sample.tx.as_slice(),
+                expected_tx.as_slice(),
+                "quintic step {step}: full CAN TX frame trace drifted from 948ef052 baseline"
             );
             let q0 = h.inner.commanded_positions[0];
             let v0 = h.inner.commanded_velocities[0];
@@ -569,8 +701,6 @@ fn golden_reference_accepted_quintic_and_servo_step() {
             assert!(q0 > prev_q0, "quintic step {step}: J1 must advance");
             assert!((a0 - (v0 - prev_v0) / 0.02).abs() < 1e-4, "quintic accel formula");
             assert_eq!(h.inner.last_commanded_velocities[0], v0);
-            let wire_j1 = f32::from_le_bytes(sample.tx[0].1[0..4].try_into().unwrap());
-            assert!((wire_j1 - q0).abs() < 1e-5);
             prev_q0 = q0;
             prev_v0 = v0;
         }
@@ -589,6 +719,11 @@ fn golden_reference_accepted_quintic_and_servo_step() {
         let sample = h2.measured_tick(Duration::from_millis(20));
         sample.assert_rt_clean("reference_accepted_servo");
         assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "servo step: now_fn read count");
+        assert_eq!(
+            sample.tx.as_slice(),
+            EXPECTED_REF_SERVO.as_slice(),
+            "servo accepted tick TX trace drifted from 948ef052 baseline"
+        );
         assert!(h2.inner.commanded_positions[0] > 0.0);
         assert!(h2.inner.commanded_velocities[0] > 0.0);
         assert_eq!(
@@ -614,6 +749,12 @@ fn golden_reference_refused_dirty_servo_jump_discards_and_brakes() {
         h.inner.last_motion_frame = Instant::now();
         let step1 = h.measured_tick(Duration::from_millis(20));
         step1.assert_rt_clean("reference_refused_setup");
+        assert_eq!(step1.now_reads, EXPECTED_LIVE_NOW_READS);
+        assert_eq!(
+            step1.tx.as_slice(),
+            EXPECTED_REF_DIRTY_SETUP.as_slice(),
+            "dirty-jump setup tick TX trace drifted from 948ef052 baseline"
+        );
         let q_before_dirty = h.inner.commanded_positions[0];
         let v_before_dirty = h.inner.commanded_velocities[0];
         assert!(v_before_dirty > 0.0, "setup tick must build positive J1 velocity");
@@ -628,8 +769,9 @@ fn golden_reference_refused_dirty_servo_jump_discards_and_brakes() {
         sample.assert_rt_clean("reference_refused_dirty_jump");
         assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "dirty-jump refused tick: now_fn read count");
         assert_eq!(
-            sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
+            sample.tx.as_slice(),
+            EXPECTED_REF_DIRTY_REFUSED.as_slice(),
+            "dirty-jump refused tick TX trace drifted from 948ef052 baseline"
         );
         assert!(h.inner.servo_target.is_none(), "dirty jump must discard servo_target");
         assert!(h.inner.servo_settled_ticks.iter().all(|&t| t == 0));
@@ -641,8 +783,6 @@ fn golden_reference_refused_dirty_servo_jump_discards_and_brakes() {
             "braking tail must decelerate velocity ({v_before_dirty} -> {v_after})"
         );
         assert!(q_after < q_before_dirty + 0.05, "must not jump toward dirty target");
-        let wire_j1 = f32::from_le_bytes(sample.tx[0].1[0..4].try_into().unwrap());
-        assert!((wire_j1 - q_after).abs() < 1e-5);
     });
 }
 
@@ -667,8 +807,9 @@ fn golden_output_accepted_and_refused_expired_cutoff() {
         ok_sample.assert_rt_clean("output_accepted");
         assert_eq!(ok_sample.now_reads, EXPECTED_LIVE_NOW_READS, "output_accepted: now_fn read count");
         assert_eq!(
-            ok_sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
+            ok_sample.tx.as_slice(),
+            EXPECTED_OUTPUT_ACCEPTED.as_slice(),
+            "output_accepted tick TX trace drifted from 948ef052 baseline"
         );
 
         // Refused path: release deadline already expired (`offset == 0`) -> 0 wire TX frames.
@@ -682,10 +823,10 @@ fn golden_output_accepted_and_refused_expired_cutoff() {
         let exp_sample = h_exp.measured_tick(Duration::ZERO);
         exp_sample.assert_rt_clean("output_refused_expired");
         assert_eq!(exp_sample.now_reads, EXPECTED_EXPIRED_NOW_READS, "output_refused_expired: now_fn read count");
-        assert!(
-            exp_sample.tx.is_empty(),
-            "expired release cutoff must emit 0 TX frames, got {}",
-            exp_sample.tx.len()
+        assert_eq!(
+            exp_sample.tx.as_slice(),
+            EXPECTED_OUTPUT_REFUSED_EXPIRED,
+            "expired release cutoff must emit exact empty TX trace"
         );
     });
 }
@@ -698,7 +839,7 @@ fn start_short_gripper_close(h: &mut RtHarness) -> u64 {
     let ep = h.inner.safety.epoch_id();
     let req = GripperRequest {
         command: GripperCommand::Move,
-        fraction: Some(0.01), // target = -0.057 rad from -0.097 rad (0.04 rad close at 2.0 rad/s -> 1-2 ticks)
+        fraction: Some(0.01), // target = -0.057 rad from -0.097 rad (0.04 rad close at 2.0 rad/s)
         grasp: false,
         speed: 2.0,
         timeout_s: Some(6.0),
@@ -716,22 +857,24 @@ fn golden_reconcile_accepted_commits_deferred_done_on_complete_tx() {
         let action_id = start_short_gripper_close(&mut h);
 
         let mut finished_tick = None;
-        for step in 0..40 {
+        for (step, expected_tx) in EXPECTED_RECONCILE_ACCEPTED.iter().enumerate() {
             let sample = h.measured_tick(Duration::from_millis(20));
             sample.assert_rt_clean("reconcile_accepted");
             assert_eq!(sample.now_reads, EXPECTED_LIVE_NOW_READS, "reconcile_accepted step {step}: now_fn read count");
             assert_eq!(
-                sample.tx.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107],
+                sample.tx.as_slice(),
+                expected_tx.as_slice(),
+                "reconcile_accepted step {step}: full CAN TX frame trace drifted from 948ef052 baseline"
             );
             if h.inner.last_action.as_ref().is_some_and(|a| a.id == action_id && a.state == "done") {
                 finished_tick = Some(step);
                 break;
             }
         }
-        assert!(
-            finished_tick.is_some(),
-            "short gripper close must commit deferred_done on Complete TX (last_action={:?})",
+        assert_eq!(
+            finished_tick,
+            Some(EXPECTED_RECONCILE_DONE_STEP),
+            "short gripper close must commit deferred_done on exact baseline tick (last_action={:?})",
             h.inner.last_action
         );
         assert!(h.inner.active_trajectory.is_none());
@@ -741,37 +884,32 @@ fn golden_reconcile_accepted_commits_deferred_done_on_complete_tx() {
 #[test]
 fn golden_reconcile_refused_backpressure_holds_deferred_done_until_accepted() {
     run_on_timed_thread(|| {
-        // First measure the exact tick index at which `active_trajectory` completes.
-        let mut h_probe = RtHarness::new([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.097]);
-        let probe_id = start_short_gripper_close(&mut h_probe);
-        let mut done_step = None;
-        for step in 0..40 {
-            let _ = h_probe.measured_tick(Duration::from_millis(20));
-            if h_probe.inner.last_action.as_ref().is_some_and(|a| a.id == probe_id && a.state == "done") {
-                done_step = Some(step);
-                break;
-            }
-        }
-        let done_step = done_step.expect("probe must finish within 40 ticks");
-
-        // Replay identically, injecting ENOBUFS on `0x101` on `done_step` so `tick_output` is
-        // `TickOutput::Deferred` (`tick_output_accepted == false`).
         let mut h = RtHarness::new([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.097]);
         let action_id = start_short_gripper_close(&mut h);
-        for _ in 0..done_step {
+        for (step, expected_tx) in EXPECTED_RECONCILE_ACCEPTED[..EXPECTED_RECONCILE_DONE_STEP]
+            .iter()
+            .enumerate()
+        {
             let s = h.measured_tick(Duration::from_millis(20));
             s.assert_rt_clean("reconcile_refused_pre");
             assert_eq!(s.now_reads, EXPECTED_LIVE_NOW_READS);
+            assert_eq!(
+                s.tx.as_slice(),
+                expected_tx.as_slice(),
+                "reconcile_refused pre step {step}: full CAN TX frame trace drifted"
+            );
         }
 
-        h.ctrl.arm_enobufs(0x101, 1);
+        // Inject ENOBUFS on `0x103` on the exact completion tick so `0x101..=0x102` transmit and
+        // `tick_output` becomes `TickOutput::Deferred` (`tick_output_accepted == false`).
+        h.ctrl.arm_enobufs(0x103, 1);
         let refused = h.measured_tick(Duration::from_millis(20));
         refused.assert_rt_clean("reconcile_refused_enobufs");
         assert_eq!(refused.now_reads, EXPECTED_LIVE_NOW_READS, "reconcile_refused: now_fn read count");
-        assert!(
-            refused.tx.len() < 7,
-            "ENOBUFS on 0x101 must produce incomplete/deferred batch, got {} frames",
-            refused.tx.len()
+        assert_eq!(
+            refused.tx.as_slice(),
+            EXPECTED_RECONCILE_REFUSED_ENOBUFS,
+            "reconcile_refused tick must emit exact partial [0x101, 0x102] frame sequence"
         );
         assert!(
             h.inner.active_trajectory.is_none(),
@@ -783,10 +921,16 @@ fn golden_reconcile_refused_backpressure_holds_deferred_done_until_accepted() {
             "reconciliation must NOT finalize deferred_done when tick_output is Deferred"
         );
 
-        // Next tick completes cleanly -> reconciliation commits the held `pending_deferred_done`.
+        // Next tick drains carry-over `0x103..=0x107` followed by `0x101..=0x102` and commits the
+        // held `pending_deferred_done`.
         let accepted = h.measured_tick(Duration::from_millis(20));
         accepted.assert_rt_clean("reconcile_refused_recovery");
         assert_eq!(accepted.now_reads, EXPECTED_LIVE_NOW_READS, "reconcile_refused_recovery: now_fn read count");
+        assert_eq!(
+            accepted.tx.as_slice(),
+            EXPECTED_RECONCILE_RECOVERY,
+            "reconcile recovery tick must emit exact carry-over + release TX sequence"
+        );
         assert_eq!(
             h.inner.last_action.as_ref().map(|a| (a.id, a.state.as_str())),
             Some((action_id, "done")),
@@ -796,11 +940,15 @@ fn golden_reconcile_refused_backpressure_holds_deferred_done_until_accepted() {
 }
 
 // ============================================================================
-// Legacy FakeBus + DriverLock / SupervisorLock parity sanity check
+// Legacy FakeBus TX & `now_fn` baseline (exercising real `SupervisorLock` + `DriverSlot::Legacy`)
 // ============================================================================
 
 #[test]
-fn golden_legacy_fakebus_driver_lock_and_now_fn_count() {
+fn golden_legacy_fakebus_tx_and_now_fn_count() {
+    assert!(
+        !on_rt_control_thread(),
+        "legacy FakeBus characterization runs off the marked RT control thread"
+    );
     let clock = MockClock::new();
     let limits = dm_limits();
     let bus = FakeBus::with_clock(&limits, clock.clone());
@@ -812,28 +960,15 @@ fn golden_legacy_fakebus_driver_lock_and_now_fn_count() {
     drv.set_torque(true).unwrap();
 
     let drv_counter = Arc::new(AtomicU64::new(0));
-    let drv_lock = DriverLock::with_counter(Box::new(drv), Arc::clone(&drv_counter));
-    assert_eq!(drv_lock.control_thread_attempts(), 0);
-    drop(drv_lock);
-
-    // Build fresh FakeBus-backed legacy supervisor with DriverSlot counter attached.
-    let bus2 = FakeBus::with_clock(&dm_limits(), clock.clone());
-    let mut drv2 = DamiaoArmDriver::new(bus2.clone(), vec![1, 2, 3, 4, 5, 6, 7])
-        .with_joint_limits(dm_limits())
-        .unwrap();
-    drv2.read_joint_states().unwrap();
-    drv2.check_mapping_ranges();
-    drv2.set_torque(true).unwrap();
-
-    let mut inner = SupervisorInner::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv2));
+    let mut inner = SupervisorInner::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv));
     inner.lease_enabled = false;
     inner.is_torqued = true;
     inner.safety.set_torque(true).unwrap();
-    inner
-        .driver
-        .as_mut()
-        .unwrap()
-        .attach_counter(Arc::clone(&drv_counter));
+    let drv_slot = inner.driver.as_mut().unwrap();
+    assert!(drv_slot.is_legacy(), "legacy test must hold DriverSlot::Legacy");
+    drv_slot.attach_counter(Arc::clone(&drv_counter));
+
+    let sup_lock = SupervisorLock::new(inner);
 
     clock.advance(Duration::from_millis(20));
     let now = clock.now();
@@ -842,12 +977,21 @@ fn golden_legacy_fakebus_driver_lock_and_now_fn_count() {
         reads.fetch_add(1, Ordering::Relaxed);
         now
     };
-    bus2.clear_log();
-    inner.tick_control_with_clock(0.02, &mut now_fn, now + Duration::from_millis(20));
+    bus.clear_log();
+    sup_lock
+        .blocking_write()
+        .tick_control_with_clock(0.02, &mut now_fn, now + Duration::from_millis(20));
     assert_eq!(reads.load(Ordering::Relaxed), EXPECTED_LIVE_NOW_READS);
+    // Off-control-thread legacy acquisition legitimately locks both `SupervisorLock` and
+    // `DriverLock`; these counters only record forbidden acquisitions on a marked RT control thread.
+    assert_eq!(sup_lock.control_thread_attempts(), 0);
     assert_eq!(drv_counter.load(Ordering::Acquire), 0);
-    let ids: Vec<u32> = bus2.tx_log().into_iter().map(|f| f.id).collect();
-    assert_eq!(ids, vec![0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107]);
+    let tx: Vec<TxFrame> = bus.tx_log().into_iter().map(TxFrame::from_can).collect();
+    assert_eq!(
+        tx.as_slice(),
+        EXPECTED_LEGACY_FAKEBUS_TICK.as_slice(),
+        "legacy FakeBus tick TX trace drifted from 948ef052 baseline"
+    );
 }
 
 // ============================================================================
