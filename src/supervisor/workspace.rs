@@ -771,28 +771,58 @@ impl SupervisorInner {
         }
     }
 
-    /// Resets the single per-release RT certification budget (`install + lead + fallback`) at the
-    /// `ControlLoop` release boundary so install, streams/lead, and braking fallback draw from
-    /// independent slices of one release budget without any `sim_time_s`-keyed reset.
+    /// Derives per-revision RT workspace caps directly from the active workspace policy in O(1)
+    /// without allocating or constructing a `WorkspaceEvaluator`.
     #[inline]
-    pub fn begin_release_cert_budget(&mut self) {
-        self.tracking.release_cert_budget = crate::chain::RtReleaseCertBudget::default_rt();
-        self.tracking.release_cert_active = true;
-        self.tracking.last_tick_cert_cells = 0;
+    pub fn rt_workspace_caps(&self) -> crate::chain::RtWorkspaceCaps {
+        let arm_dof = self.config.arm_model.arm_dof().max(1);
+        let Some((ws, cam)) = self.workspace_policy() else {
+            return crate::chain::RtWorkspaceCaps::derive(0, arm_dof);
+        };
+        let num_end = 1 + ws.check_points_end_m.len() + usize::from(cam.offset_m.is_some());
+        let num_geoms = num_end + ws.link_capsules.len();
+        let has_reach = ws.max_reach_m.is_some();
+        let reach_slots = usize::from(has_reach) + usize::from(has_reach && self.config.tcp_offset != [0.0; 3]);
+        let pairs = if ws.self_collision_enabled && !ws.link_capsules.is_empty() {
+            ws.self_collision_pairs.len()
+        } else {
+            0
+        };
+        let total_slots = num_geoms * (7 + ws.keepout_boxes.len()) + reach_slots + pairs;
+        crate::chain::RtWorkspaceCaps::derive(total_slots, arm_dof)
     }
 
-    /// Closes the active release-scoped RT certification budget after Step 5 output.
+    /// Resets the single per-release RT workspace budget (`install + lead + fallback`, derived per
+    /// workspace revision) at the `ControlLoop` release boundary.
+    #[inline]
+    pub fn begin_release_cert_budget(&mut self) {
+        let caps = self.rt_workspace_caps();
+        self.tracking.release_cert_budget = crate::chain::RtReleaseWsBudget::for_caps(caps);
+        self.tracking.release_cert_active = true;
+        self.tracking.last_tick_cert_cells = 0;
+        self.ws_eval_bufs.rt_fk_eval_count = 0;
+        self.ws_eval_bufs.rt_cert_cell_count = 0;
+    }
+
+    /// Closes the active release-scoped RT workspace budget after Step 5 output.
     #[inline]
     pub fn end_release_cert_budget(&mut self) {
         self.tracking.release_cert_active = false;
         self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
     }
 
-    /// Total cells recorded in the release-scoped RT certification budget (reset ONLY by
+    /// Total cells recorded in the release-scoped RT workspace budget (reset ONLY by
     /// [`Self::begin_release_cert_budget`]).
     #[inline]
     pub fn release_cert_cells_used(&self) -> usize {
         self.tracking.release_cert_budget.total_cells_used()
+    }
+
+    /// Total RT FK evaluator calls recorded in `ws_eval_bufs` since the last
+    /// [`Self::begin_release_cert_budget`].
+    #[inline]
+    pub fn release_fk_evals_used(&self) -> usize {
+        self.ws_eval_bufs.rt_fk_eval_count
     }
 
     #[inline]
@@ -800,7 +830,8 @@ impl SupervisorInner {
         if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.install
         } else {
-            crate::chain::RtCertBudget::default_install_rt()
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof)
         }
     }
 
@@ -819,7 +850,8 @@ impl SupervisorInner {
         if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.lead
         } else {
-            crate::chain::RtCertBudget::default_lead_rt()
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof)
         }
     }
 
@@ -838,7 +870,8 @@ impl SupervisorInner {
         if self.tracking.release_cert_active {
             self.tracking.release_cert_budget.fallback
         } else {
-            crate::chain::RtCertBudget::default_fallback_rt()
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof)
         }
     }
 
@@ -937,81 +970,6 @@ impl SupervisorInner {
         } else {
             Some(slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt))
         }
-    }
-
-    pub(crate) fn check_workspace_quintic_inline_rt(
-        &mut self,
-        traj: &MultiJointQuinticTrajectory,
-        check_measured: bool,
-    ) -> Result<(), &'static str> {
-        use crate::chain::{WorkspaceEvaluator, WorkspaceFailureKindRt, WorkspaceFailureRt};
-        if self.workspace_policy().is_none() {
-            return Ok(());
-        }
-        if traj.polynomials.len() > crate::trajectory::INLINE_POLYS
-            || self.config.arm_model.arm_dof() > crate::chain::MAX_CHAIN_JOINTS
-        {
-            if self.rt_executor_owned {
-                let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("dof exceeds inline sweep capacity"), phase: "sweep" };
-                let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
-                if let Some(detail) = detail_slot.as_mut() {
-                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, detail);
-                }
-                self.workspace_violation = detail_slot;
-                return Err("WORKSPACE_VIOLATION");
-            }
-            let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let checked = self.workspace_samples_from_measured(traj, meas).and_then(|samples| {
-                self.check_workspace_path_from_measured(&self.commanded_positions, meas, samples.iter().map(Vec::as_slice))
-            });
-            return checked.map_err(|e| {
-                if let SafetyError::WorkspaceViolation { detail, .. } = e { self.workspace_violation = Some(*detail); }
-                "WORKSPACE_VIOLATION"
-            });
-        }
-        let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
-        let mut budget = self.take_install_cert_budget();
-        let rt_owned = self.rt_executor_owned;
-        let result = (|| {
-            let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
-            if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if rt_owned {
-                    let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"), phase: "sweep" };
-                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
-                        WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
-                    }
-                    return Err("WORKSPACE_VIOLATION");
-                }
-                bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
-            }
-            let eval = WorkspaceEvaluator::new_with_tcp_in(
-                &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
-            )
-            .with_escape_tol(crate::kinematics::WORKSPACE_EPS);
-            let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let checked = match eval.certify_quintic_inline_rt(meas, traj, &mut budget, "sweep", &mut bufs) {
-                Ok(()) => Ok(()),
-                Err(f) => {
-                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
-                        eval.write_failure_detail_rt(&f, d);
-                    }
-                    Err("WORKSPACE_VIOLATION")
-                }
-            };
-            eval.recycle(&mut bufs);
-            checked
-        })();
-        self.ws_eval_bufs = bufs;
-        self.put_install_cert_budget(budget);
-        match (result, detail_slot) {
-            (Ok(()), Some(spare)) => {
-                if self.workspace_violation_spare.is_none() { self.workspace_violation_spare = Some(spare); }
-            }
-            (Err(_), Some(detail)) => { self.workspace_violation = Some(detail); }
-            _ => {}
-        }
-        result
     }
 
     /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live

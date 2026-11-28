@@ -3536,13 +3536,12 @@ fn validate_approach_leg_rt(
         motion::check_quintic_planning_limits_rt(&seg, &inner.config.limits, sc)?;
     }
     if inner.workspace_policy().is_some() {
-        if let Some((rev, cert_start)) = approach_cert {
-            let start_ok = (0..dof).all(|i| (leg_start[i] - cert_start[i]).abs() <= 1e-6);
-            if rev != inner.workspace_revision || !start_ok {
-                return Err(CommitRefusal::code("PLAN_STALE"));
-            }
-        } else {
-            inner.check_workspace_quintic_inline_rt(&seg, false).map_err(CommitRefusal::code)?;
+        let Some((rev, cert_start)) = approach_cert else {
+            return Err(CommitRefusal::code("PLAN_STALE"));
+        };
+        let start_ok = (0..dof).all(|i| (leg_start[i] - cert_start[i]).abs() <= 1e-6);
+        if rev != inner.workspace_revision || !start_ok {
+            return Err(CommitRefusal::code("PLAN_STALE"));
         }
     }
     // O(1) endpoint fence (full curve was certified off-thread; shared tick also checks every step).
@@ -3987,7 +3986,7 @@ fn install_move_joint_rt(
                     crate::supervisor::MeasuredStartFenceErr::WorkspaceViolation => CommitRefusal::code("WORKSPACE_VIOLATION"),
                 })?;
         } else {
-            inner.check_workspace_quintic_inline_rt(&traj, true).map_err(CommitRefusal::code)?;
+            return Err(CommitRefusal::code("PLAN_STALE"));
         }
     }
     let then_traj = match approach_then {
@@ -5520,7 +5519,11 @@ fn install_macro_child_slot_rt(
             if let Some(sc) = scope {
                 motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
             }
-            inner.check_workspace_quintic_inline_rt(&traj, true).map_err(CommitRefusal::code)?;
+            if inner.workspace_policy().is_some() {
+                if slot.return_cert.is_none() {
+                    return Err(CommitRefusal::code("PLAN_STALE"));
+                }
+            }
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,

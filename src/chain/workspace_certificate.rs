@@ -27,22 +27,11 @@ pub const MAX_CERT_INTRUDING_SLOTS: usize = 32;
 pub const MAX_RT_CERT_JOINTS: usize = MAX_CHAIN_JOINTS;
 /// Default single-segment / non-RT proof work cap: 8 cells × 256 slots × 8 joints.
 pub const MAX_RT_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Dedicated per-release RT proof work slice for once-per-move install certification
-/// (`certify_quintic_inline_rt` / `verify_live_bridge_for_certificate_rt`):
-/// 8 max-cap cells (16,384 work; fits a full 20-segment quintic at 110 slots × 7 joints = 15,400).
-pub const MAX_RT_INSTALL_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Dedicated per-release RT proof work slice for per-tick stream / lead / ramp-out certification
-/// (separate from install and braking fallback so installs cannot starve the first lead step):
-/// 2 max-cap cells (4,096 work; fits 5 cells at 110×7 and 2 full cells at 256×8 while keeping the
-/// composite worst-case release comfortably under the 5 ms SG2002 budget).
-pub const MAX_RT_LEAD_CERT_WORK: usize = 2 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Reserved per-release RT proof work slice dedicated to braking fallback so install and lead
-/// candidates cannot starve same-release braking (2 max-cap cells = 4,096 work; total release
-/// work remains 12 max-cap cells = 24,576).
-pub const MAX_RT_FALLBACK_CERT_WORK: usize = 2 * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Total per-release RT proof work cap (`install + lead + fallback`).
-pub const MAX_RT_RELEASE_CERT_WORK: usize =
-    MAX_RT_INSTALL_CERT_WORK + MAX_RT_LEAD_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK;
+/// Maximum legacy sweep work per release: 1.6.1 parity at `<= 135` slots × 6 DOF
+/// (`64 × 135 × 6 = 51,840`), so larger workspaces never exceed the 135-slot 6-DOF work envelope.
+pub const MAX_RT_SWEEP_PARITY_WORK: usize = 64 * 135 * 6;
+/// FK-equivalent cost of one RT certificate cell (`1.54 ms / 0.25 ms ≈ 6`).
+pub const RT_CERT_CELL_FK_EQUIV: usize = 6;
 /// Off-thread whole-plan Cartesian cell cap (400 segments × 8 + 8 bridge cells).
 pub const MAX_OFF_THREAD_CARTESIAN_CELLS: usize = 3_208;
 /// Fixed segment count for quintic certification (matches 21 uniform knots).
@@ -191,16 +180,9 @@ impl RtCertBudget {
         Self::new(MAX_RT_CERT_WORK)
     }
 
-    pub const fn default_install_rt() -> Self {
-        Self::new(MAX_RT_INSTALL_CERT_WORK)
-    }
-
-    pub const fn default_lead_rt() -> Self {
-        Self::new(MAX_RT_LEAD_CERT_WORK)
-    }
-
-    pub const fn default_fallback_rt() -> Self {
-        Self::new(MAX_RT_FALLBACK_CERT_WORK)
+    pub const fn for_cells(cells: usize, slots: usize, arm_dof: usize) -> Self {
+        let dof = if arm_dof == 0 { 1 } else { arm_dof };
+        Self::new(cells.saturating_mul(slots).saturating_mul(dof))
     }
 
     #[inline]
@@ -221,45 +203,125 @@ impl RtCertBudget {
     }
 }
 
-/// Single per-release RT certification budget split into three independent slices:
-/// - `install`: once-per-move inline quintic & live-bridge admission checks,
-/// - `lead`: per-tick servo/policy stream, tracking lead, and ramp-out checks,
-/// - `fallback`: reserved braking-fallback slice so install/lead cannot starve braking.
-///
-/// Per-release total work = `install + lead + fallback`.
+/// Per-revision RT workspace caps derived from `(total_slots, arm_dof)` (V1/V2/V3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RtReleaseCertBudget {
+pub struct RtWorkspaceCaps {
+    pub total_slots: usize,
+    pub arm_dof: usize,
+    /// Max live-bridge certificate cells at install: `2` at `<= 135` slots, `1` above.
+    pub bridge_cells: usize,
+    /// Target 5 ms lead FK-equivalent slice (`floor(1800 / (0.161 * slots * dof))`), used to
+    /// derive `lead_cert_cells` (`f / 6`).
+    pub lead_cert_cells: usize,
+    /// Target 5 ms fallback FK-equivalent slice (`floor(900 / (0.161 * slots * dof))`), used to
+    /// derive `fallback_cert_cells` (`f / 6`).
+    pub fallback_cert_cells: usize,
+    /// V3 parity sweep FK cap (`64` at `<= 135` slots, `floor(51,840 / (slots * arm_dof))` above).
+    pub parity_sweep_fks: usize,
+    /// Lead sweep FK cap (`parity_sweep_fks - fallback_sweep_fks`), reserving fallback's floor.
+    pub lead_sweep_fks: usize,
+    /// Guaranteed reserved fallback sweep FK floor so lead cannot starve same-release braking.
+    pub fallback_sweep_fks: usize,
+}
+
+impl Default for RtWorkspaceCaps {
+    fn default() -> Self {
+        Self::derive(135, 6)
+    }
+}
+
+impl RtWorkspaceCaps {
+    #[inline]
+    pub const fn bridge_cells_for_slots(total_slots: usize) -> usize {
+        if total_slots <= 135 { 2 } else { 1 }
+    }
+
+    /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
+    pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
+        let slots = if total_slots == 0 { 1 } else { total_slots };
+        let dof = if arm_dof == 0 { 1 } else { arm_dof };
+        let work = slots.saturating_mul(dof);
+        let bridge_cells = Self::bridge_cells_for_slots(total_slots);
+        // Fable §2 FK-equivalent slices at 0.161 µs/(slot·dof): lead 1800 µs, fallback 900 µs.
+        let denom = 161usize.saturating_mul(work);
+        let lead_f_5ms = if denom > 0 { 1_800_000 / denom } else { 0 };
+        let fallback_f_5ms = if denom > 0 { 900_000 / denom } else { 0 };
+        let lead_cert_cells = lead_f_5ms / RT_CERT_CELL_FK_EQUIV;
+        let fallback_cert_cells = fallback_f_5ms / RT_CERT_CELL_FK_EQUIV;
+        // V3: keep 64 FKs at <= 135 slots and cap total work at 64 * 135 * 6 = 51,840.
+        let scaled = if work > 0 { MAX_RT_SWEEP_PARITY_WORK / work } else { 64 };
+        let parity_sweep_fks = if total_slots <= 135 {
+            64
+        } else if scaled > 64 {
+            64
+        } else if scaled < 6 {
+            6
+        } else {
+            scaled
+        };
+        // Reserved fallback floor: 7 at <=119 slots, 6 above (enough for prev+meas+2 candidates),
+        // capped at half the parity budget so lead always keeps at least half.
+        let fb_raw = if total_slots <= 119 { 7 } else { 6 };
+        let fb_half = parity_sweep_fks / 2;
+        let fallback_sweep_fks = if fb_raw <= fb_half { fb_raw } else { fb_half };
+        let lead_sweep_fks = parity_sweep_fks - fallback_sweep_fks;
+        Self {
+            total_slots,
+            arm_dof: dof,
+            bridge_cells,
+            lead_cert_cells,
+            fallback_cert_cells,
+            parity_sweep_fks,
+            lead_sweep_fks,
+            fallback_sweep_fks,
+        }
+    }
+}
+
+/// Per-release RT workspace budget derived from [`RtWorkspaceCaps`]:
+/// - `install`: bounded live-bridge certificate cells (`2` at `<= 135` slots, `1` above),
+/// - `lead`: outside-start 1-cell cert allowance + V3 lead sweep FKs,
+/// - `fallback`: reserved braking-fallback cert cells + reserved braking sweep FKs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtReleaseWsBudget {
+    pub caps: RtWorkspaceCaps,
     pub install: RtCertBudget,
     pub lead: RtCertBudget,
     pub fallback: RtCertBudget,
+    pub lead_sweep_rem: usize,
+    pub fallback_sweep_rem: usize,
+    pub lead_sweep_used: usize,
+    pub fallback_sweep_used: usize,
 }
 
-impl Default for RtReleaseCertBudget {
+impl Default for RtReleaseWsBudget {
     fn default() -> Self {
-        Self::default_rt()
+        Self::for_caps(RtWorkspaceCaps::default())
     }
 }
 
-impl RtReleaseCertBudget {
-    pub const fn default_rt() -> Self {
+impl RtReleaseWsBudget {
+    pub const fn for_caps(caps: RtWorkspaceCaps) -> Self {
         Self {
-            install: RtCertBudget::default_install_rt(),
-            lead: RtCertBudget::default_lead_rt(),
-            fallback: RtCertBudget::default_fallback_rt(),
-        }
-    }
-
-    pub const fn new(install_work: usize, lead_work: usize, fallback_work: usize) -> Self {
-        Self {
-            install: RtCertBudget::new(install_work),
-            lead: RtCertBudget::new(lead_work),
-            fallback: RtCertBudget::new(fallback_work),
+            caps,
+            install: RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof),
+            lead: RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof),
+            fallback: RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof),
+            lead_sweep_rem: caps.lead_sweep_fks,
+            fallback_sweep_rem: caps.fallback_sweep_fks,
+            lead_sweep_used: 0,
+            fallback_sweep_used: 0,
         }
     }
 
     #[inline]
     pub const fn total_cells_used(&self) -> usize {
         self.install.cells_used + self.lead.cells_used + self.fallback.cells_used
+    }
+
+    #[inline]
+    pub const fn total_sweep_used(&self) -> usize {
+        self.lead_sweep_used + self.fallback_sweep_used
     }
 }
 
@@ -1246,6 +1308,7 @@ impl WorkspaceEvaluator<'_> {
         m_out: &mut [f64],
         mut req_out: Option<&mut [f64]>,
     ) -> CellOutcome {
+        self.cert_cells.set(self.cert_cells.get().saturating_add(1));
         let n = self.total_slots;
         let arm_dof = self.model.arm_dof();
         let (mut q_iv, mut qd_iv) = ([Iv::zero(); MAX_CHAIN_JOINTS], [Iv::zero(); MAX_CHAIN_JOINTS]);
@@ -2086,98 +2149,6 @@ impl WorkspaceEvaluator<'_> {
             };
             (0.0, self.materialize_failure_rt(&vf))
         })
-    }
-
-    /// Bounded RT inline quintic certification sharing the caller's per-tick [`RtCertBudget`]
-    /// (zero heap allocs). Refuses admission if proof cannot complete within the tick budget.
-    pub fn certify_quintic_inline_rt(
-        &self,
-        measured: Option<&[f32]>,
-        traj: &MultiJointQuinticTrajectory,
-        budget: &mut RtCertBudget,
-        phase: &'static str,
-        bufs: &mut EvalBufs,
-    ) -> Result<(), WorkspaceFailureRt> {
-        let n = self.total_slots;
-        let arm_dof = self.model.arm_dof();
-        let dof = traj.polynomials.len();
-        if dof == 0 || dof > MAX_CHAIN_JOINTS
-            || bufs.scratch_c0.len() < n || bufs.scratch_c1.len() < n
-            || bufs.scratch_min_d.len() < n || bufs.scratch_cand_min_d.len() < n
-        {
-            return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("quintic RT cert scratch undersized"), phase });
-        }
-        let mut q0 = [0.0f32; MAX_CHAIN_JOINTS];
-        traj.sample_positions_into(0.0, &mut q0[..dof]);
-        let distinct_m = Self::valid_distinct_measured(measured, &q0[..dof]);
-        // G4: Charge cell 0 BEFORE any FK evaluation so an exhausted budget fails closed with 0 FK.
-        if n > 0 && !budget.charge_cell(n, arm_dof) {
-            return Err(WorkspaceFailureRt {
-                kind: WorkspaceFailureKindRt::ReturnCertificate {
-                    witness: ReturnWitness {
-                        kind: ReturnWitnessKind::ReturnUnverified,
-                        slot: 0,
-                        segment: 0,
-                        u_lo: 0.0,
-                        u_hi: 1.0,
-                        depth_lo_m: None,
-                        depth_hi_m: None,
-                        allowance_m: None,
-                    },
-                    clr: 0.0,
-                    start_outside: false,
-                },
-                phase,
-            });
-        }
-        let precharged_seg0 = if let Some(m) = distinct_m {
-            self.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
-            self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
-            bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
-            self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
-            let curve = CurveRef::Linear { a: m, b: &q0[..dof], dof };
-            self.certify_segment_bufs_rt(&curve, 0, budget, phase, bufs, n > 0)?;
-            bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
-            false
-        } else {
-            self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
-            self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
-            bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
-            n > 0
-        };
-        let mut q_next = [0.0f32; MAX_CHAIN_JOINTS];
-        let mut t_prev = 0.0f64;
-        for seg in 0..QUINTIC_CERT_SEGMENTS {
-            let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
-            let already_charged = seg == 0 && precharged_seg0;
-            if n > 0 && !already_charged && !budget.charge_cell(n, arm_dof) {
-                return Err(WorkspaceFailureRt {
-                    kind: WorkspaceFailureKindRt::ReturnCertificate {
-                        witness: ReturnWitness {
-                            kind: ReturnWitnessKind::ReturnUnverified,
-                            slot: 0,
-                            segment: seg as u16,
-                            u_lo: 0.0,
-                            u_hi: 1.0,
-                            depth_lo_m: None,
-                            depth_hi_m: None,
-                            allowance_m: None,
-                        },
-                        clr: 0.0,
-                        start_outside,
-                    },
-                    phase,
-                });
-            }
-            let t_next = traj.duration * (seg + 1) as f64 / QUINTIC_CERT_SEGMENTS as f64;
-            traj.sample_positions_into(t_next, &mut q_next[..dof]);
-            self.eval_into_slice_rt(&q_next[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
-            let curve = CurveRef::Quintic { traj, t0: t_prev, t1: t_next, dof };
-            self.certify_segment_bufs_rt(&curve, seg as u16, budget, phase, bufs, n > 0)?;
-            bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
-            t_prev = t_next;
-        }
-        self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c0, phase)
     }
 
     /// Evaluates one pose into `bufs.scratch_c0` with zero heap allocations.

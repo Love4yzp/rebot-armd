@@ -318,10 +318,10 @@ pub struct TrackingRuntime {
     /// Total workspace sweep evaluations consumed on the most recent tick across
     /// primary evaluation and any rejection fallback.
     pub last_tick_sweep_evals: usize,
-    /// Single per-release RT certificate budget (`install + lead + fallback`), reset at the
-    /// `ControlLoop` release boundary (`begin_release_cert_budget` / `end_release_cert_budget`).
+    /// Single per-release RT workspace budget (`install + lead + fallback`, derived per revision),
+    /// reset at the `ControlLoop` release boundary (`begin_release_cert_budget` / `end_release_cert_budget`).
     pub(crate) release_cert_active: bool,
-    pub(crate) release_cert_budget: crate::chain::RtReleaseCertBudget,
+    pub(crate) release_cert_budget: crate::chain::RtReleaseWsBudget,
     /// Total RT certificate cells consumed on the most recent release/tick across all checks.
     pub last_tick_cert_cells: usize,
     /// Rejection-fallback braking ramp in progress: the issued output keeps stepping
@@ -2051,7 +2051,7 @@ impl crate::supervisor::SupervisorInner {
                 }
                 bufs.tracking_staged_ws.resize(n, 0.0);
             }
-            if let Err(f) = eval.eval_into_slice_rt(prev_q, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_lead") {
+            if let Err(f) = eval.eval_into_slice_rt(prev_q, &mut bufs.scratch_prev_c0, &mut bufs.world_caps, "tracking_lead") {
                 eval.recycle(bufs);
                 return Err(TrackingRejectRt::Workspace(f));
             }
@@ -2060,6 +2060,7 @@ impl crate::supervisor::SupervisorInner {
             None
         };
 
+        let mut meas_eval_done = false;
         let eval_res = (|| {
             'cand: for (cand_idx, &(m, q_cand)) in candidates[..cand_len].iter().enumerate() {
                 let is_final_cand = cand_idx + 1 == cand_len;
@@ -2164,12 +2165,7 @@ impl crate::supervisor::SupervisorInner {
                 let mut committed_ws_min_d = None;
                 if let Some(eval) = ws_eval.as_ref() {
                     let n = eval.total_slots;
-                    if let Err(f) = eval.eval_into_slice_rt(prev_q, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_lead") {
-                        if is_final_cand {
-                            last_err = Some(TrackingRejectRt::Workspace(f));
-                        }
-                        continue 'cand;
-                    }
+                    bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_prev_c0[..n]);
                     match &self.tracking.ws_min_depths {
                         Some((rev, min_d)) if *rev == self.workspace_revision && min_d.as_slice().len() == n => {
                             bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
@@ -2184,10 +2180,14 @@ impl crate::supervisor::SupervisorInner {
                     }
                     bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                     if fresh_meas {
-                        if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_lead") {
-                            if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
-                            continue 'cand;
+                        if !meas_eval_done {
+                            if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_meas_c0, &mut bufs.world_caps, "tracking_lead") {
+                                if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
+                                continue 'cand;
+                            }
+                            meas_eval_done = true;
                         }
+                        bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_meas_c0[..n]);
                         eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                         if let Err(f) = Self::rt_step_cert_or_sweep(
                             eval, &self.measured_positions, &q_cand[..dof], budget, cert_budget, "tracking_lead", bufs,

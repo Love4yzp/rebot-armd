@@ -16,10 +16,9 @@
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     BridgeVerifyErr, CertCurveKind, ReturnAdvice, ReturnCertificate, ReturnWitness,
-    ReturnWitnessKind, RtCertBudget, RtReleaseCertBudget, MAX_CELLS_PER_SEGMENT,
+    ReturnWitnessKind, RtCertBudget, RtReleaseWsBudget, RtWorkspaceCaps, MAX_CELLS_PER_SEGMENT,
     MAX_OFF_THREAD_CARTESIAN_CELLS, MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK,
-    MAX_RT_FALLBACK_CERT_WORK, MAX_RT_INSTALL_CERT_WORK, MAX_RT_LEAD_CERT_WORK,
-    MAX_RT_RELEASE_CERT_WORK,
+    MAX_RT_SWEEP_PARITY_WORK, RT_CERT_CELL_FK_EQUIV,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use workspace_certificate::workspace_failure_to_detailed_arm_error;
@@ -1326,6 +1325,8 @@ pub struct EvalBufs {
     keepouts: Vec<([f64; 3], [f64; 3])>,
     slots: Vec<f64>,
     pub(crate) scratch_c0: Vec<f64>,
+    pub(crate) scratch_prev_c0: Vec<f64>,
+    pub(crate) scratch_meas_c0: Vec<f64>,
     pub(crate) scratch_c1: Vec<f64>,
     pub(crate) scratch_cm: Vec<f64>,
     pub(crate) scratch_min_d: Vec<f64>,
@@ -1340,6 +1341,8 @@ pub struct EvalBufs {
     pub(crate) tracking_staged_ws: Vec<f64>,
     pub(crate) tracking_staged_other: Vec<f64>,
     pub(crate) world_caps: Vec<([f64; 3], [f64; 3], f64)>,
+    pub rt_fk_eval_count: usize,
+    pub rt_cert_cell_count: usize,
 }
 
 impl EvalBufs {
@@ -1368,6 +1371,8 @@ impl EvalBufs {
             v.resize(n, 0.0);
         };
         ensure_f64(&mut self.scratch_c0, need_slots);
+        ensure_f64(&mut self.scratch_prev_c0, need_slots);
+        ensure_f64(&mut self.scratch_meas_c0, need_slots);
         ensure_f64(&mut self.scratch_c1, need_slots);
         ensure_f64(&mut self.scratch_cm, need_slots);
         ensure_f64(&mut self.scratch_min_d, need_slots);
@@ -1432,7 +1437,8 @@ impl EvalBufs {
         let has_reach = !keepout_only && ws.max_reach_m.is_some();
         let reach_slots = usize::from(has_reach) + usize::from(has_reach && tcp_offset != [0.0; 3]);
         let n = num_geoms * (7 + need_ko) + reach_slots + need_pairs;
-        self.scratch_c0.len() >= n && self.scratch_c1.len() >= n && self.scratch_cm.len() >= n
+        self.scratch_c0.len() >= n && self.scratch_prev_c0.len() >= n && self.scratch_meas_c0.len() >= n
+            && self.scratch_c1.len() >= n && self.scratch_cm.len() >= n
             && self.scratch_min_d.len() >= n && self.scratch_cand_min_d.len() >= n
             && self.geom_bounds.len() >= num_geoms && self.sweep_slab.len() >= (MAX_CELLS_PER_SEGMENT + 2) * n
             && self.sweep_stack.capacity() > 0 && self.sweep_free.capacity() >= 2
@@ -1471,6 +1477,8 @@ pub struct WorkspaceEvaluator<'a> {
     pub total_slots: usize,
     pub escape_tol: f64,
     pub box_escape_tol: f64,
+    pub(crate) eval_calls: core::cell::Cell<usize>,
+    pub(crate) cert_cells: core::cell::Cell<usize>,
 }
 
 impl<'a> WorkspaceEvaluator<'a> {
@@ -1617,11 +1625,15 @@ impl<'a> WorkspaceEvaluator<'a> {
             total_slots,
             escape_tol: k::WORKSPACE_EPS,
             box_escape_tol: k::WORKSPACE_ESCAPE_TOL_M,
+            eval_calls: core::cell::Cell::new(0),
+            cert_cells: core::cell::Cell::new(0),
         }
     }
 
     /// Gives any spilled heap vectors back to `bufs` for the next [`Self::new_with_tcp_in`].
     pub fn recycle(self, bufs: &mut EvalBufs) {
+        bufs.rt_fk_eval_count = bufs.rt_fk_eval_count.saturating_add(self.eval_calls.get());
+        bufs.rt_cert_cell_count = bufs.rt_cert_cell_count.saturating_add(self.cert_cells.get());
         self.end_locals.recycle_into(&mut bufs.end_locals);
         self.capsules.recycle_into(&mut bufs.capsules);
         self.cap_reaches.recycle_into(&mut bufs.cap_reaches);
@@ -1960,6 +1972,7 @@ impl<'a> WorkspaceEvaluator<'a> {
         heap_caps: &mut Vec<([f64; 3], [f64; 3], f64)>,
         phase: &'static str,
     ) -> Result<(), WorkspaceFailureRt> {
+        self.eval_calls.set(self.eval_calls.get().saturating_add(1));
         if out.len() < self.total_slots {
             return Err(WorkspaceFailureRt {
                 kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
