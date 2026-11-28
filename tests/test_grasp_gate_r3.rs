@@ -1083,3 +1083,356 @@ fn k2_k3_terminal_motion_non_grasp_close_fractional_move_and_grasp_close_retaine
         assert_eq!(inner.safety.fault_code(), None);
     }
 }
+
+// ============================================================================
+// R5 (P1-P4): Committed J7 macro handoff hold across changing feedback,
+//             outside-macro idle lead correction, release on macro end / fault /
+//             E-stop / lease change, and stalled-branch raw measured hold
+// ============================================================================
+
+fn run_macro_non_grasp_gripper_to_done(
+    inner: &mut SupervisorInner,
+    parent_id: u64,
+    ctx: &OwnerCheckCtx,
+    seq: u32,
+    command: GripperCommandKind,
+    fraction: Option<f64>,
+    trigger_q: f32,
+    trigger_leq: bool,
+    meas_final: f32,
+) -> ChildTicket {
+    let ticket = install_gripper_child(inner, parent_id, ctx, seq, command, fraction, false);
+    let mut done = false;
+    for _ in 0..800 {
+        let hit = if trigger_leq {
+            inner.commanded_positions[6] <= trigger_q
+        } else {
+            inner.commanded_positions[6] >= trigger_q
+        };
+        if hit {
+            inner.measured_positions[6] = meas_final;
+            inner.measured_velocities[6] = 0.0;
+        }
+        inner.tick(DT);
+        assert_eq!(
+            inner.safety.fault_code(),
+            None,
+            "unexpected fault during gripper move: {:?}",
+            inner.safety.fault_code()
+        );
+        if matches!(inner.macro_child_state(ticket), Some(SubState::Done(_))) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "macro gripper child must complete");
+    ticket
+}
+
+#[test]
+fn k2_r5_macro_committed_handoff_hold_survives_changing_feedback_and_noise() {
+    // (1) Open (-5.73 -> next tick -5.70, then ±0.03 noise for 3 ticks),
+    // (2) Non-grasp Close (+0.05 -> next tick +0.02, then ±0.03 noise for 3 ticks),
+    // (3) Fractional Move pre-open (-2.88 -> next tick -2.85, then ±0.03 noise for 3 ticks).
+    for (label, j7_start, cmd_kind, frac, trigger_q, trigger_leq, meas_done, feedback_seq) in [
+        (
+            "open_-5.73_to_-5.70_and_noise",
+            0.0_f32,
+            GripperCommandKind::Open,
+            None,
+            -5.65_f32,
+            true,
+            -5.73_f32,
+            [-5.70_f32, -5.76_f32, -5.70_f32, -5.73_f32],
+        ),
+        (
+            "non_grasp_close_+0.05_to_+0.02_and_noise",
+            -5.70_f32,
+            GripperCommandKind::Close,
+            None,
+            -0.05_f32,
+            false,
+            0.05_f32,
+            [0.02_f32, 0.08_f32, 0.02_f32, 0.05_f32],
+        ),
+        (
+            "pre_open_move_-2.88_to_-2.85_and_noise",
+            0.0_f32,
+            GripperCommandKind::Move,
+            Some(0.5),
+            -2.80_f32,
+            true,
+            -2.88_f32,
+            [-2.85_f32, -2.91_f32, -2.85_f32, -2.88_f32],
+        ),
+    ] {
+        let mut inner = make_sim_inner(j7_start);
+        let (parent_id, ctx) = begin_grasp_macro(&mut inner);
+        let _ticket = run_macro_non_grasp_gripper_to_done(
+            &mut inner,
+            parent_id,
+            &ctx,
+            1,
+            cmd_kind,
+            frac,
+            trigger_q,
+            trigger_leq,
+            meas_done,
+        );
+        assert!(
+            (inner.commanded_positions[6] - meas_done).abs() < 1e-4,
+            "{label}: expected terminal command {meas_done:.3}, got {}",
+            inner.commanded_positions[6]
+        );
+        assert_eq!(inner.commanded_velocities[6], 0.0);
+
+        let snap = inner.commanded_positions.clone();
+        assert_eq!(
+            inner.macro_run.as_ref().and_then(|m| m.j7_handoff_hold).map(f32::to_bits),
+            Some(snap[6].to_bits()),
+            "{label}: committed handoff hold must record published terminal J7 command"
+        );
+        for (tick_i, &fb_j7) in feedback_seq.iter().enumerate() {
+            inner.measured_positions[6] = fb_j7;
+            inner.measured_velocities[6] = 0.0;
+            inner.tick(DT);
+            assert_eq!(
+                inner.safety.fault_code(),
+                None,
+                "{label}: idle tick {tick_i} (fb={fb_j7:.3}) must not fault (no SERVO_NO_BRAKE): {:?}",
+                inner.safety.fault_code()
+            );
+            assert_eq!(
+                inner.commanded_positions[6].to_bits(),
+                snap[6].to_bits(),
+                "{label}: idle tick {tick_i} (fb={fb_j7:.3}) rewrote committed J7 handoff hold from {} to {}",
+                snap[6],
+                inner.commanded_positions[6]
+            );
+        }
+
+        let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap, 0.05);
+        assert_eq!(
+            next,
+            Ok(ActionId(parent_id)),
+            "{label}: next child must be admitted without PLAN_STALE after changing feedback: {next:?}"
+        );
+        assert_eq!(
+            inner.macro_run.as_ref().and_then(|m| m.j7_handoff_hold),
+            None,
+            "{label}: admitting next child must release committed handoff hold"
+        );
+        assert_eq!(inner.safety.fault_code(), None, "{label}: fault after next child admission");
+    }
+
+    // Immediate next-child admission before Tick T+1: next child owns J7 so changing feedback on
+    // Tick T+1 must not clobber target_positions[6] or fault.
+    {
+        let mut inner = make_sim_inner(0.0);
+        let (parent_id, ctx) = begin_grasp_macro(&mut inner);
+        let _ticket = run_macro_non_grasp_gripper_to_done(
+            &mut inner,
+            parent_id,
+            &ctx,
+            1,
+            GripperCommandKind::Open,
+            None,
+            -5.65,
+            true,
+            -5.73,
+        );
+        let snap = inner.commanded_positions.clone();
+        let next = commit_next_joint_child(&mut inner, parent_id, 2, &snap, 0.05);
+        assert_eq!(next, Ok(ActionId(parent_id)));
+        assert_eq!(inner.macro_run.as_ref().and_then(|m| m.j7_handoff_hold), None);
+        inner.measured_positions[6] = -5.70;
+        inner.measured_velocities[6] = 0.0;
+        inner.tick(DT);
+        assert_eq!(inner.safety.fault_code(), None);
+        assert_eq!(
+            inner.target_positions[6].to_bits(),
+            snap[6].to_bits(),
+            "next child owns J7; Tick T+1 must not clobber target_positions[6]"
+        );
+    }
+
+    // Release checks (both on Tick T+1 and after an idle tick T+1 -> Tick T+2): macro end,
+    // fault, E-stop (with fresh feedback), and lease change release the committed handoff hold.
+    for (reason, extra_idle_tick) in [
+        ("macro_end", false),
+        ("fault", false),
+        ("estop", false),
+        ("lease_change", false),
+        ("fault", true),
+        ("lease_change", true),
+    ] {
+        let mut inner = make_sim_inner(0.0);
+        if reason == "lease_change" {
+            let _ = inner.acquire_lease("client-a").expect("lease a");
+        }
+        let (parent_id, ctx) = begin_grasp_macro(&mut inner);
+        let _ticket = run_macro_non_grasp_gripper_to_done(
+            &mut inner,
+            parent_id,
+            &ctx,
+            1,
+            GripperCommandKind::Open,
+            None,
+            -5.65,
+            true,
+            -5.73,
+        );
+        assert!((inner.commanded_positions[6] - (-5.73)).abs() < 1e-4);
+        if extra_idle_tick {
+            inner.measured_positions[6] = -5.70;
+            inner.measured_velocities[6] = 0.0;
+            inner.tick(DT);
+            assert!(
+                (inner.commanded_positions[6] - (-5.73)).abs() < 1e-4,
+                "handoff hold ({reason}, T+1) must stay at -5.73 before release"
+            );
+        }
+
+        match reason {
+            "macro_end" => {
+                inner.finish_macro(parent_id, "done", None, None, None, None);
+            }
+            "fault" => {
+                inner.safety.latch(
+                    armd::safety::FaultKind::Other,
+                    armd::safety::FaultDetail::Static(armd::safety::StaticFault::HandoverSettlingTimeout),
+                );
+            }
+            "estop" => {
+                inner.execute_stop(armd::safety::StopPolicy::EStopLatch);
+            }
+            "lease_change" => {
+                let _ = inner.preempt_lease("client-b", "b").expect("lease b");
+            }
+            _ => unreachable!(),
+        }
+
+        inner.measured_positions[6] = -5.70;
+        inner.measured_velocities[6] = 0.0;
+        inner.tick(DT);
+        assert!(
+            (inner.commanded_positions[6] - (-5.70)).abs() < 1e-4,
+            "handoff release ({reason}, extra_idle={extra_idle_tick}): idle lead correction must rewrite J7 to -5.70; got {}",
+            inner.commanded_positions[6]
+        );
+    }
+}
+
+#[test]
+fn k2_r5_outside_macro_idle_lead_correction_still_applies() {
+    let mut inner = make_sim_inner(0.0);
+    let epoch = inner.safety.epoch_id();
+    let stamp = inner.current_admission_stamp();
+    let admitted = inner.check_admission(stamp).expect("admission");
+    let req = GripperRequest {
+        command: GripperCommand::Open,
+        fraction: None,
+        grasp: false,
+        speed: 2.0,
+        timeout_s: None,
+        tag: None,
+    };
+    let (id, _) = SupervisorInner::start_gripper(admitted, req, epoch).expect("start_gripper");
+
+    let mut done = false;
+    for _ in 0..800 {
+        if inner.commanded_positions[6] <= -5.65 {
+            inner.measured_positions[6] = -5.73;
+            inner.measured_velocities[6] = 0.0;
+        }
+        inner.tick(DT);
+        assert_eq!(inner.safety.fault_code(), None);
+        if inner.last_action.as_ref().is_some_and(|a| a.id == id && !a.is_running()) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "standalone open must complete");
+    assert!((inner.commanded_positions[6] - (-5.73)).abs() < 1e-4);
+
+    // Outside a macro: next tick feedback moves to -5.70 (lead 0.03 > GRIPPER_END_LEAD_RAD) ->
+    // af043624 idle path must rewrite J7 to -5.70.
+    inner.measured_positions[6] = -5.70;
+    inner.measured_velocities[6] = 0.0;
+    inner.tick(DT);
+    assert_eq!(inner.safety.fault_code(), None);
+    assert!(
+        (inner.commanded_positions[6] - (-5.70)).abs() < 1e-4,
+        "outside a macro, idle lead correction must snap J7 to -5.70; got {}",
+        inner.commanded_positions[6]
+    );
+}
+
+#[test]
+fn k2_r5_stalled_branch_commands_raw_measured_without_clamp() {
+    let cfg = ArmConfig::rebot_dm();
+    let policy = cfg.gripper_policy.clone().unwrap();
+    let limit = cfg.limits[6].clone();
+    assert!((limit.min_position - (-5.75)).abs() < 1e-5);
+
+    // (1) Stalled within GRIPPER_STOP_SHORT_RAD (Done) outside J7 min limit (-5.82 < -5.75):
+    //     must command raw measured -5.82 (af043624 behaviour), not clamped -5.75.
+    for (label, meas_j7, expect_done) in [
+        ("stalled_done_raw_-5.82", -5.82_f32, true),
+        ("stalled_fail_raw_-5.95", -5.95_f32, false),
+    ] {
+        let req = GripperRequest {
+            command: GripperCommand::Open,
+            fraction: None,
+            grasp: false,
+            speed: 2.0,
+            timeout_s: None,
+            tag: None,
+        };
+        let mut motion = GripperMotion::new(req, policy.clone(), limit.clone(), -5.50, 6);
+        let mut cmd = vec![0.0_f32; 7];
+        cmd[6] = -5.70;
+        let cmd_v = vec![0.0_f32; 7];
+        let mut meas = vec![0.0_f32; 7];
+        meas[6] = meas_j7;
+        let meas_v = vec![0.0_f32; 7];
+        let torques = vec![0.0_f32; 7];
+        let loads = vec![0.0_f32; 7];
+        let ctx = StepCtx {
+            dt: DT,
+            time_scale: 1.0,
+            measured: &meas,
+            measured_velocities: &meas_v,
+            commanded: &cmd,
+            commanded_velocities: &cmd_v,
+            torques: &torques,
+            loads: &loads,
+            feedback_fresh: true,
+            torque_feedback: true,
+            load_feedback: false,
+            gripper_stalled: true,
+            gripper_stall_sign: -1.0,
+            gripper_force_capped: false,
+        };
+        let out = motion.step(&ctx);
+        assert!(
+            (out.positions[6] - meas_j7).abs() < 1e-6,
+            "{label}: stalled branch must command raw measured {meas_j7:.3} without clamping; got {}",
+            out.positions[6]
+        );
+        assert_eq!(out.velocities[6], 0.0, "{label}: stalled velocity must be 0");
+        if expect_done {
+            assert!(
+                matches!(out.status, StepStatus::Done { holding: None, .. }),
+                "{label}: expected Done, got {:?}",
+                out.status
+            );
+        } else {
+            assert!(
+                matches!(out.status, StepStatus::Failed { code: "GRIPPER_TIMEOUT", .. }),
+                "{label}: expected GRIPPER_TIMEOUT, got {:?}",
+                out.status
+            );
+        }
+    }
+}
