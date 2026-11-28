@@ -489,6 +489,7 @@ struct MovingParkTestDriver {
     enabled: Arc<Mutex<EnableState>>,
     feedback_fresh: Arc<Mutex<bool>>,
     reject_writes: Arc<Mutex<bool>>,
+    defer_writes: Arc<Mutex<bool>>,
 }
 
 impl MovingParkTestDriver {
@@ -500,6 +501,7 @@ impl MovingParkTestDriver {
             enabled: Arc::new(Mutex::new(EnableState::Enabled)),
             feedback_fresh: Arc::new(Mutex::new(true)),
             reject_writes: Arc::new(Mutex::new(false)),
+            defer_writes: Arc::new(Mutex::new(false)),
         }
     }
 }
@@ -586,6 +588,16 @@ impl ArmDriver for MovingParkTestDriver {
         self.written.lock().unwrap().push(targets.to_vec());
         Ok(())
     }
+    fn write_joint_targets_bounded(
+        &mut self,
+        targets: &[JointTarget],
+    ) -> Result<armd::driver::TxBatchOutcome, ArmDriverError> {
+        if *self.defer_writes.lock().unwrap() {
+            return Ok(armd::driver::TxBatchOutcome::Deferred { pending: 1 });
+        }
+        self.write_joint_targets(targets)
+            .map(|()| armd::driver::TxBatchOutcome::Complete)
+    }
     fn set_torque(&mut self, enable: bool) -> Result<(), ArmDriverError> {
         *self.enabled.lock().unwrap() = if enable { EnableState::Enabled } else { EnableState::Disabled };
         Ok(())
@@ -632,15 +644,15 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
         cfg
     };
 
-    // Subcase A: Workspace-only blockage while moving (prev_v moves downward into floor_z so every
-    // dynamically feasible braking candidate deepens floor_z) -> NON-LATCHING torqued hold!
+    // Subcase A: Workspace-only blockage with stationary measured arm (`v_meas = 0`, `prev_v` moves
+    // downward into floor_z so every dynamically feasible braking candidate deepens floor_z) ->
+    // NON-LATCHING torqued hold (G2b: moving measured arm takes the 1.6.1 fault path, tested in g2b).
     {
         let cfg = make_park_cfg();
         let mut v_down = vec![0.0f32; 7];
-        // Fast enough that 1 tick of braking at max_acceleration still advances in down_sign (> 0.1 mm below floor_z),
-        // while staying dynamically feasible for lead ramp-out so Park enters workspace-refusal hold first.
         v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let drv_vel = drv.velocities.clone();
         let written = drv.written.clone();
         let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
         inner.lease_enabled = false;
@@ -657,7 +669,7 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
         assert_eq!(
             obs1.safety_state,
             SafetyState::Armed,
-            "moving Park blocked only by workspace must NOT latch ServoNoBrake fault; got {:?} ({:?})",
+            "stationary-measured Park blocked only by workspace must NOT latch ServoNoBrake fault; got {:?} ({:?})",
             obs1.safety_state,
             obs1.fault
         );
@@ -684,7 +696,6 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
         assert_eq!(act.kind.as_str(), "park");
         assert_eq!(act.state.as_str(), "failed");
         assert_eq!(act.code.as_deref(), Some("WORKSPACE_VIOLATION"));
-        // Verify emitted frames (if any reissued) never deepened past q0!
         for frame in written.lock().unwrap().iter() {
             let qf: Vec<f32> = frame.iter().map(|t| t.position).collect();
             let z = ArmModel::REBOT_DEV_ARM.fk_f32(&qf).unwrap().p[2];
@@ -700,7 +711,9 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
         assert_eq!(obs2.safety_state, SafetyState::Armed, "tick N+1 must stay Armed: {:?}", obs2.fault);
         assert!(obs2.is_torqued, "tick N+1 must keep torque ON");
 
-        // Torque-off off-rest remains refused (commanded zero velocity does not establish measured rest).
+        // Torque-off off-rest remains refused when measured velocity is non-zero.
+        *drv_vel.lock().unwrap() = v_down;
+        let _ = inner.tick(0.02);
         let tq_res = inner.disable_torque();
         assert!(tq_res.is_err(), "off-rest torque-off must stay refused: {tq_res:?}");
     }
@@ -780,15 +793,15 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
         assert!(!inner.pending_normal_unload, "no unload on fault");
     }
 
-    // Subcase D (F3b): Workspace-only blockage during moving Park when hold validation forbids
-    // reissuing prev_confirmed (last confirmed pose already violated a tighter recorded escape
-    // minimum) -> MUST fault immediately (ServoNoBrake, as 1.6.1), torque ON, NO replacement
+    // Subcase D (F3b): Workspace-only blockage during stationary-measured Park when hold validation
+    // forbids reissuing prev_confirmed (last confirmed pose already violated a tighter recorded
+    // escape minimum) -> MUST fault immediately (ServoNoBrake, as 1.6.1), torque ON, NO replacement
     // frame, and hold-unconfirmed reported!
     {
         let cfg = make_park_cfg();
         let mut v_down = vec![0.0f32; 7];
         v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
         let written = drv.written.clone();
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
         inner.lease_enabled = false;
@@ -908,7 +921,7 @@ fn moving_park_workspace_blockage_holds_torqued_while_dynamics_and_missing_feedb
             "Candidate 1 (brake_only, pv[0]=0 -> q_c[0]=pq[0]) must fail StepOutsideLimits"
         );
 
-        let drv = MovingParkTestDriver::new(&pq_over, &v_down);
+        let drv = MovingParkTestDriver::new(&pq_over, &[0.0; 7]);
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
         inner.lease_enabled = false;
         let s = inner.current_admission_stamp();
@@ -1366,11 +1379,36 @@ fn f1_midpoint_radius_fable_and_codex_scenarios_refused() {
         res
     };
 
+    let fable_err = fable_res.expect_err("F1 Fable scenario MUST be refused");
+    assert_eq!(
+        fable_err.detail.constraint_id.as_deref(),
+        Some("keepout:fable_1_5mm_slab"),
+        "G4/F1 Fable scenario must identify keepout:fable_1_5mm_slab: {fable_err:?}"
+    );
+    let fable_w = fable_err
+        .return_witness
+        .expect("G4/F1 Fable scenario must include structured return_witness");
+    assert_eq!(fable_w.kind, armd::chain::ReturnWitnessKind::Violation, "Fable witness kind: {fable_w:?}");
+    assert_eq!(fable_w.segment, 1, "Fable witness must cite segment 1 ([0.05, 0.10]): {fable_w:?}");
     assert!(
-        fable_res.is_err() && codex_res.is_err(),
-        "F1 scenarios MUST BOTH be refused: fable_ok={}, codex_ok={}",
-        fable_res.is_ok(),
-        codex_res.is_ok()
+        fable_w.u_lo.is_finite() && fable_w.u_hi.is_finite() && fable_w.u_lo >= 0.0 && fable_w.u_lo <= fable_w.u_hi && fable_w.u_hi <= 1.0,
+        "Fable witness cell bounds invalid: {fable_w:?}"
+    );
+
+    let codex_err = codex_res.expect_err("F1 Codex scenario MUST be refused");
+    assert_eq!(
+        codex_err.detail.constraint_id.as_deref(),
+        Some("keepout:codex_x_box"),
+        "G4/F1 Codex scenario must identify keepout:codex_x_box: {codex_err:?}"
+    );
+    let codex_w = codex_err
+        .return_witness
+        .expect("G4/F1 Codex scenario must include structured return_witness");
+    assert_eq!(codex_w.kind, armd::chain::ReturnWitnessKind::Violation, "Codex witness kind: {codex_w:?}");
+    assert_eq!(codex_w.segment, 1, "Codex witness must cite segment 1 ([0.05, 0.10]): {codex_w:?}");
+    assert!(
+        codex_w.u_lo.is_finite() && codex_w.u_hi.is_finite() && codex_w.u_lo >= 0.0 && codex_w.u_lo <= codex_w.u_hi && codex_w.u_hi <= 1.0,
+        "Codex witness cell bounds invalid: {codex_w:?}"
     );
 }
 
@@ -1578,7 +1616,7 @@ fn f3_park_hold_multi_tick_unconfirmed_faults_budget_faults_and_measured_drift_f
         let cfg = make_park_cfg();
         let mut v_down = vec![0.0f32; 7];
         v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
         let reject_writes = drv.reject_writes.clone();
         let written = drv.written.clone();
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
@@ -1622,9 +1660,8 @@ fn f3_park_hold_multi_tick_unconfirmed_faults_budget_faults_and_measured_drift_f
         let cfg = make_park_cfg();
         let mut v_down = vec![0.0f32; 7];
         v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
         let drv_pos = drv.positions.clone();
-        let drv_vel = drv.velocities.clone();
         let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
         inner.lease_enabled = false;
         let s = inner.current_admission_stamp();
@@ -1638,8 +1675,7 @@ fn f3_park_hold_multi_tick_unconfirmed_faults_budget_faults_and_measured_drift_f
 
         let obs1 = inner.tick(0.02);
         assert_eq!(obs1.safety_state, SafetyState::Armed, "tick 1 enters confirmed hold: {:?}", obs1.fault);
-        // Arm comes to rest at q0 on tick 2..4 -> must remain Armed.
-        *drv_vel.lock().unwrap() = vec![0.0f32; 7];
+        // Arm stays at rest at q0 on tick 2..4 -> must remain Armed.
         for tick_no in 2..=4 {
             let obs = inner.tick(0.02);
             assert_eq!(obs.safety_state, SafetyState::Armed, "tick {tick_no} settled hold must stay Armed: {:?}", obs.fault);
@@ -1657,33 +1693,41 @@ fn f3_park_hold_multi_tick_unconfirmed_faults_budget_faults_and_measured_drift_f
         );
     }
 
-    // (3c-ii) Confirmed Park hold where arm never settles (measured velocity stays > 0.05 rad/s)
-    // past the existing 1500 ms settle deadline -> MUST FAULT!
+    // (3c-ii) Confirmed Park hold where arm never settles (disturbance velocity stays > 0.05 rad/s
+    // after hold entry) past the 1.5 s sim-time settle deadline -> MUST FAULT without sleep!
     {
         let cfg = make_park_cfg();
         let mut v_down = vec![0.0f32; 7];
         v_down[1] = down_sign * 0.15;
-        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let drv_vel = drv.velocities.clone();
         let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
         inner.lease_enabled = false;
         let s = inner.current_admission_stamp();
         inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
         inner.measured_positions = q0.to_vec();
         let _park_id = inner.begin_action("park", None);
-        inner.tracking.record_issued(q0.to_vec(), v_down);
+        inner.tracking.record_issued(q0.to_vec(), v_down.clone());
         inner.commanded_positions = q_deeper.to_vec();
         inner.target_positions = q_deeper.to_vec();
         inner.pending_normal_unload = true;
 
         let obs1 = inner.tick(0.02);
         assert_eq!(obs1.safety_state, SafetyState::Armed, "tick 1 enters confirmed hold: {:?}", obs1.fault);
-        // Wait past the 1500 ms settle deadline while measured velocity remains 0.15 rad/s.
-        std::thread::sleep(Duration::from_millis(1550));
-        let obs_late = inner.tick(0.02);
+        // Arm keeps moving/oscillating (|v| = 0.15 > 0.05) on subsequent ticks so it never settles;
+        // advancing > 1.5 s in sim/control time MUST fault without wall-clock sleep.
+        *drv_vel.lock().unwrap() = v_down;
+        let mut faulted = false;
+        for _ in 0..85 {
+            let obs = inner.tick(0.02);
+            if matches!(obs.safety_state, SafetyState::Fault(_)) {
+                faulted = true;
+                break;
+            }
+        }
         assert!(
-            matches!(obs_late.safety_state, SafetyState::Fault(_)),
-            "F3c-ii: unsettled Park hold past 1500 ms settle deadline MUST fault, got {:?}",
-            obs_late.safety_state
+            faulted,
+            "F3c-ii: unsettled Park hold past 1.5 s sim-time settle deadline MUST fault"
         );
     }
 }
@@ -1891,5 +1935,919 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
             "F6: shared per-tick budget must cap total cells across all fallback candidates & segments to <= {max_cells_in_budget}, got {}",
             inner.tracking.last_tick_cert_cells
         );
+    }
+}
+
+/// G1: Codex's cancelling-contribution execution-rounding construction (two joints with opposite
+/// clearance contributions whose smooth derivative is tiny positive `< 2 * L_slot * sum(|e_j|)` so
+/// different f32 rounding step orderings can momentarily deepen clearance). Both Case 2 (boundary
+/// crossing) and Case 3a (tight tolerance margin) MUST be refused or subdivided rather than proved
+/// in a single cell via an unpadded monotonicity shortcut.
+#[test]
+fn g1_cancelling_two_joint_execution_rounding_refused_or_subdivided() {
+    use armd::chain::{
+        ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, ReturnWitnessKind, RtCertBudget,
+        WorkspaceEvaluator, WorkspaceFailureKindRt,
+    };
+    use armd::model::{CameraMount, WorkspacePolicy};
+
+    let urdf = r#"<robot name="g1_2dof">
+        <link name="base_link"/>
+        <link name="link_1"/>
+        <link name="link_2"/>
+        <joint name="j1" type="revolute">
+            <parent link="base_link"/><child link="link_1"/>
+            <origin xyz="0 0 0" rpy="0 0 0"/><axis xyz="0 0 1"/>
+            <limit lower="-3.14" upper="3.14" effort="10" velocity="3"/>
+        </joint>
+        <joint name="j2" type="revolute">
+            <parent link="link_1"/><child link="link_2"/>
+            <origin xyz="0.5 0 0" rpy="0 0 0"/><axis xyz="0 0 1"/>
+            <limit lower="-3.14" upper="3.14" effort="10" velocity="3"/>
+        </joint>
+    </robot>"#;
+    let spec = ChainSpec {
+        base_link: "base_link".into(),
+        tip_link: "link_2".into(),
+        tip_rpy_rad: [0.0; 3],
+        canonical_end_frame: false,
+        joints: vec![
+            ChainJointSpec { urdf_joint: "j1".into(), sign: 1.0, offset_rad: 0.0 },
+            ChainJointSpec { urdf_joint: "j2".into(), sign: 1.0, offset_rad: 0.0 },
+        ],
+    };
+    let model = ArmModel::Chain(std::sync::Arc::new(
+        KinematicChain::from_urdf_str(urdf, &spec).expect("valid 2-DOF URDF"),
+    ));
+    let tip_local = [0.5_f64, 0.0, 0.0];
+    let q_a: [f32; 2] = [2.0, -2.0];
+    // At q_a = [2.0, -2.0], tip y = 0.5*sin(q1) + 0.5*sin(q1+q2).
+    // dy/dq1 = 0.5*cos(2.0) + 0.5*cos(0.0) ≈ +0.29192658, dy/dq2 = +0.5*cos(0.0) = +0.5.
+    // Pick dq1 = +1e-5 rad (42 ULPs at 2.0) and opposite dq2 so smooth dy ≈ +8e-8 m > 0, which is
+    // strictly positive yet smaller than `2 * exec_end_pad ≈ 3.6e-7 m`!
+    let dq1 = 1.0e-5_f64;
+    let dy_dq1 = 0.5 * (2.0_f64).cos() + 0.5;
+    let dq2 = -(dy_dq1 * dq1 - 8.0e-8) / 0.5;
+    let q_b: [f32; 2] = [(2.0_f64 + dq1) as f32, (-2.0_f64 + dq2) as f32];
+    let y_a = model.fk_f32(&q_a).unwrap().transform_point(&tip_local)[1];
+    let y_b = model.fk_f32(&q_b).unwrap().transform_point(&tip_local)[1];
+    let dy = y_b - y_a;
+    assert!(
+        dy > 1.0e-8 && dy < 2.0e-7,
+        "G1 setup requires tiny positive smooth dy in (1e-8, 2e-7), got dy={dy:e}"
+    );
+    let cam = CameraMount::default();
+
+    // Case 2 (boundary crossing): d_a slightly > WORKSPACE_EPS, d_b slightly < WORKSPACE_EPS.
+    {
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_a + WORKSPACE_EPS + 0.3 * dy) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[0.5, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "g1_case2").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "g1_case2", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(
+            res.is_err(),
+            "G1 Case 2: cancelling two-joint step with smooth gain {dy:e} < execution rounding pad MUST NOT be proved (cells_used={})",
+            bud.cells_used
+        );
+        assert!(
+            matches!(
+                res.unwrap_err().kind,
+                WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
+                    if witness.kind == ReturnWitnessKind::ReturnUnverified
+            ),
+            "G1 Case 2: expected ReturnUnverified after subdivision"
+        );
+    }
+
+    // Case 3a (tight intruding margin): d_a within 2e-8 m of m_in + WORKSPACE_EPS so unpadded
+    // monotonicity shortcut concludes in 1 cell even though execution rounding exceeds the margin!
+    {
+        let ws = WorkspacePolicy {
+            floor_z_m: -2.0,
+            box_min_m: [-2.0, (y_a + 0.005) as f32, -2.0],
+            box_max_m: [2.0, 2.0, 2.0],
+            max_reach_m: None,
+            check_points_end_m: vec![[0.5, 0.0, 0.0]],
+            keepout_boxes: Vec::new(),
+            link_capsules: Vec::new(),
+            self_collision_enabled: false,
+            self_collision_min_clearance_m: 0.0,
+            self_collision_pairs: Vec::new(),
+        };
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+        let mut c0 = eval.alloc_buf();
+        eval.eval_into(&q_a, &mut c0, "g1_case3a").unwrap();
+        let mut md = eval.init_min_depths(&c0);
+        // Tighten the tip's box_min_y slot (geom 1, slot 2 = base 7 + 1 + 1 = 9) to `d_a - slot_tol + 2e-8`.
+        let tip_y_slot = eval.slots_per_geom + 2;
+        let d_a = (-c0.as_slice()[tip_y_slot]).max(0.0);
+        assert!(d_a > 0.004, "tip must be intruding box_min_y: d_a={d_a}");
+        md.as_mut_slice()[tip_y_slot] = d_a - eval.slot_escape_tol(tip_y_slot) + 2.0e-8;
+        let mut bud = RtCertBudget::default_rt();
+        let res = eval.certify_linear_step_rt(
+            &q_a, &q_b, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "g1_case3a", &mut bufs,
+        );
+        eval.recycle(&mut bufs);
+        assert!(
+            res.is_err(),
+            "G1 Case 3a: cancelling two-joint step within 2e-8 m of allow_in MUST NOT be proved via unpadded monotonicity shortcut (cells_used={})",
+            bud.cells_used
+        );
+    }
+}
+
+/// G2: Park workspace hold scope cut:
+/// (2a) Geometric violation + later ReturnUnverified in same fallback evaluation -> Fault (not hold);
+/// (2b-i) Moving measured arm (`|v| > 0.05`) -> 1.6.1 ServoNoBrake fault (not hold);
+/// (2b-ii) Moving tracking candidate during active Park hold -> Fault (not ordinary bridge);
+/// (2c-i) Full-workspace entry snapshot >256 slots (max_reach) while Park keepout_only fits <=256
+///        -> Fault with 0 frames written;
+/// (2c-ii) Confirmed Park hold MUST NOT overwrite `self.tracking.ws_min_depths`;
+/// (2c-iii) `TickOutput::Deferred` during Park hold MUST NOT clear hold baseline, and settle
+///          deadline runs in sim/control time (`self.sim_time_s`), not wall-clock `Instant`.
+#[test]
+fn g2_park_hold_scope_cut_stationary_unresolved_prewrite_and_deferred() {
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let floor_z = (p0[2] + 0.005) as f32;
+
+    let make_park_cfg = || {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        for j in &mut jt.joints {
+            j.strategy = TrackingStrategy::Position;
+        }
+        jt.joints[1].strategy = TrackingStrategy::PositionLead;
+        jt.joints[1].lag_s = 0.68;
+        jt.joints[1].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.keepout_boxes.clear();
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+        ws.floor_z_m = floor_z;
+        cfg
+    };
+
+    // (2a) Candidate 0 (`brake_only=false`) hits a proven geometric keep-out violation while
+    // Candidate 1 (`brake_only=true`) hits ReturnUnverified -> MUST fault (unresolved beats geometric!).
+    {
+        let mut cfg = make_park_cfg();
+        let mut v_prev = vec![0.0f32; 7];
+        v_prev[0] = cfg.limits[0].max_acceleration * 0.02 + 0.35;
+        v_prev[1] = -down_sign * (cfg.limits[1].max_acceleration * 0.02 + 0.25);
+        // Compute exact Candidate 1 (`brake_only=true`) pose from pq = q0:
+        let q_c1: [f32; 7] = std::array::from_fn(|j| {
+            if j >= 6 { return q0[j]; }
+            let dv = cfg.limits[j].max_acceleration * 0.02;
+            let vn = if v_prev[j] > 0.0 { (v_prev[j] - dv).max(0.0) } else { (v_prev[j] + dv).min(0.0) };
+            q0[j] + vn * 0.02
+        });
+        // Set measured pose slightly ahead along +J1/-down_sign J2 so supervisor's real Park rejection
+        // path sets `q_hold = measured` -> Candidate 0 (`bounded_servo_step`) accelerates forward to
+        // q_c0 while Candidate 1 (`brake_only=true`) decelerates to q_c1!
+        let mut q_meas = q0;
+        q_meas[0] = q0[0] + 0.025;
+        q_meas[1] = q0[1] - down_sign * 0.020;
+        let q_c0: [f32; 7] = std::array::from_fn(|j| {
+            if j >= 6 { return q0[j]; }
+            SupervisorInner::bounded_servo_step(q0[j], q_meas[j], v_prev[j], 0.02, &cfg.limits[j])
+                .expect("bounded_servo_step")
+                .0
+        });
+        let p_c0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_c0).unwrap().p;
+        let p_c1 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_c1).unwrap().p;
+        let q_mid1: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_c1[i]));
+        let p_mid1 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid1).unwrap().p;
+        let (dx, dy) = (p_c1[0] - p0[0], p_c1[1] - p0[1]);
+        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid1[0] };
+        let x_hi = if dx > 0.0 { p_mid1[0] } else { p0[0] + 0.15 };
+        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid1[1] };
+        let y_hi = if dy > 0.0 { p_mid1[1] } else { p0[1] + 0.15 };
+        let dist_c0_c1 = ((p_c0[0] - p_c1[0]).powi(2) + (p_c0[1] - p_c1[1]).powi(2) + (p_c0[2] - p_c1[2]).powi(2)).sqrt();
+        assert!(dist_c0_c1 > 1e-4, "c0 and c1 must differ: p_c0={p_c0:?} p_c1={p_c1:?}");
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.floor_z_m = -2.0;
+        let r0 = (dist_c0_c1 * 0.35).min(0.0015);
+        ws.keepout_boxes.push(KeepoutBox {
+            name: "g2a_cand0_geom".into(),
+            min_m: [(p_c0[0] - r0) as f32, (p_c0[1] - r0) as f32, (p_c0[2] - r0) as f32],
+            max_m: [(p_c0[0] + r0) as f32, (p_c0[1] + r0) as f32, (p_c0[2] + r0) as f32],
+        });
+        ws.keepout_boxes.push(KeepoutBox {
+            name: "g2a_cand1_corner".into(),
+            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
+            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
+        });
+        // Confirm Candidate 0 gives Violation and Candidate 1 gives ReturnUnverified!
+        {
+            let ws_ref = cfg.workspace.as_ref().unwrap();
+            let mut b = armd::chain::EvalBufs::default();
+            b.prepare_for(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset);
+            let ev = armd::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
+                &cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset, &mut b, true,
+            );
+            let mut c0 = ev.alloc_buf();
+            ev.eval_into(&q0, &mut c0, "g2a").unwrap();
+            let md0 = ev.init_min_depths(&c0);
+            let mut md = md0.clone();
+            let mut bud = armd::chain::RtCertBudget::default_rt();
+            let e0 = ev.certify_linear_step_rt(&q0, &q_c0, 0, c0.as_slice(), md.as_mut_slice(), &mut bud, "g2a", &mut b).unwrap_err();
+            assert!(
+                matches!(e0.kind, armd::chain::WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == armd::chain::ReturnWitnessKind::Violation),
+                "G2a setup: Candidate 0 must be proven Violation, got {:?}", e0.kind
+            );
+            let mut md1 = md0.clone();
+            let mut bud1 = armd::chain::RtCertBudget::default_rt();
+            let e1 = ev.certify_linear_step_rt(&q0, &q_c1, 0, c0.as_slice(), md1.as_mut_slice(), &mut bud1, "g2a", &mut b).unwrap_err();
+            assert!(
+                matches!(e1.kind, armd::chain::WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == armd::chain::ReturnWitnessKind::ReturnUnverified),
+                "G2a setup: Candidate 1 must be ReturnUnverified, got {:?}", e1.kind
+            );
+            ev.recycle(&mut b);
+        }
+        // Trigger through the real Park ramp-out rejection path (`pending_normal_unload = true`,
+        // `commanded_positions = q_meas` -> ramp-out steps to q_c0, hits g2a_cand0_geom, sets
+        // `fallback_prev_confirmed = q0` and evaluates Candidate 0 [Violation] + Candidate 1 [ReturnUnverified]!).
+        let drv = MovingParkTestDriver::new(&q_meas, &[0.0; 7]);
+        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q_meas.to_vec();
+        inner.commanded_positions = q_meas.to_vec();
+        inner.target_positions = q_meas.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q0.to_vec(), v_prev);
+        inner.pending_normal_unload = true;
+        let obs = inner.tick(0.02);
+        assert!(
+            matches!(obs.safety_state, SafetyState::Fault(_)),
+            "G2(a): earlier geometric Violation + later ReturnUnverified MUST fault (not Armed hold), got {:?}",
+            obs.safety_state
+        );
+        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
+    }
+}
+
+/// G2(b): Moving measured arm (`|v| > 0.05`) and moving tracking candidate during active Park hold
+/// MUST both take the existing 1.6.1 fault path.
+#[test]
+fn g2b_park_hold_rejects_moving_arm_and_moving_candidate() {
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let mut q_deeper = q0;
+    q_deeper[1] += down_sign * 0.025;
+    let floor_z = (p0[2] + 0.005) as f32;
+    let make_park_cfg = || {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+        jt.joints[1].strategy = TrackingStrategy::PositionLead;
+        jt.joints[1].lag_s = 0.68;
+        jt.joints[1].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.keepout_boxes.clear();
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+        ws.floor_z_m = floor_z;
+        cfg
+    };
+
+    // (2b-i) Moving measured arm (`|v_meas| = 0.15 > 0.05`) during Park workspace-blocked brake -> 1.6.1 Fault!
+    {
+        let cfg = make_park_cfg();
+        let mut v_down = vec![0.0f32; 7];
+        v_down[1] = down_sign * 0.15;
+        let drv = MovingParkTestDriver::new(&q0, &v_down);
+        let written = drv.written.clone();
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q0.to_vec(), v_down);
+        inner.commanded_positions = q_deeper.to_vec();
+        inner.target_positions = q_deeper.to_vec();
+        inner.pending_normal_unload = true;
+
+        let obs = inner.tick(0.02);
+        assert!(
+            matches!(obs.safety_state, SafetyState::Fault(_)),
+            "G2(b-i): moving measured arm (|v|=0.15 > 0.05) MUST take 1.6.1 Fault path, got {:?}",
+            obs.safety_state
+        );
+        assert_eq!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake));
+        assert!(written.lock().unwrap().is_empty(), "G2(b-i): moving fault must emit 0 frames");
+    }
+
+    // (2b-ii) Moving tracking candidate during active confirmed Park hold -> MUST fault!
+    {
+        let cfg = make_park_cfg();
+        let mut v_down = vec![0.0f32; 7];
+        v_down[1] = down_sign * 0.15;
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q0.to_vec(), v_down);
+        inner.commanded_positions = q_deeper.to_vec();
+        inner.target_positions = q_deeper.to_vec();
+        inner.pending_normal_unload = true;
+
+        let obs1 = inner.tick(0.02);
+        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary arm enters confirmed Park hold");
+        assert!(inner.tracking.park_hold_active);
+        // Shift nominal commanded_positions slightly upward (with no trajectory/servo) so candidate moves!
+        inner.commanded_positions[1] -= down_sign * 0.002;
+        inner.target_positions = inner.commanded_positions.clone();
+        let obs2 = inner.tick(0.02);
+        assert!(
+            matches!(obs2.safety_state, SafetyState::Fault(_)),
+            "G2(b-ii): moving candidate during active Park hold MUST fault, got {:?}",
+            obs2.safety_state
+        );
+    }
+}
+
+/// G2(c): Full-workspace entry snapshot validated BEFORE writing hold frame (0 frames on overflow),
+/// hold confirmation never overwrites `ws_min_depths`, `Deferred` never clears hold baseline, and
+/// settle deadline advances in `sim_time_s` (not wall-clock `Instant`).
+#[test]
+fn g2c_park_hold_prewrite_validation_preserves_minima_deferred_and_sim_time() {
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let mut q_deeper = q0;
+    q_deeper[1] += down_sign * 0.025;
+    let floor_z = (p0[2] + 0.005) as f32;
+    let make_park_cfg = || {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+        jt.joints[1].strategy = TrackingStrategy::PositionLead;
+        jt.joints[1].lag_s = 0.68;
+        jt.joints[1].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.keepout_boxes.clear();
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+        ws.floor_z_m = floor_z;
+        cfg
+    };
+
+    // (2c-i) Full-workspace entry snapshot overflows >256 slots (`max_reach_m = Some(1.0)` gives 257 slots)
+    // while Park keepout_only fits `256 <= 256` -> MUST validate BEFORE writing and emit 0 frames!
+    {
+        let mut cfg = make_park_cfg();
+        let ws = cfg.workspace.as_mut().unwrap();
+        // 16 end points × (7 box/floor + 9 keepout) = 256 keepout_only slots; +1 max_reach = 257 full slots!
+        ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.0005, 0.0, 0.0]).collect();
+        ws.max_reach_m = Some(1.5);
+        ws.floor_z_m = -2.0;
+        // Put 1 blocking keepout box right below end_origin (along down_sign) + 8 far boxes = 9 keepouts.
+        let p_deep = ArmModel::REBOT_DEV_ARM.fk_f32(&q_deeper).unwrap().p;
+        ws.keepout_boxes.push(KeepoutBox {
+            name: "g2c_block".into(),
+            min_m: [(p0[0] - 0.15) as f32, (p0[1] - 0.15) as f32, (p_deep[2] - 0.10) as f32],
+            max_m: [(p0[0] + 0.15) as f32, (p0[1] + 0.15) as f32, (p0[2] + 0.005) as f32],
+        });
+        for bi in 1..9 {
+            let b = 2.0 + bi as f32 * 0.15;
+            ws.keepout_boxes.push(KeepoutBox {
+                name: format!("g2c_far_{bi}"),
+                min_m: [b, b, b],
+                max_m: [b + 0.05, b + 0.05, b + 0.05],
+            });
+        }
+        let mut v_down = vec![0.0f32; 7];
+        v_down[1] = down_sign * 0.15;
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let written = drv.written.clone();
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q0.to_vec(), v_down);
+        inner.commanded_positions = q_deeper.to_vec();
+        inner.target_positions = q_deeper.to_vec();
+        inner.pending_normal_unload = true;
+
+        let obs = inner.tick(0.02);
+        assert!(
+            matches!(obs.safety_state, SafetyState::Fault(_)),
+            "G2(c-i): 257-slot full workspace overflow must fault: {:?}",
+            obs.safety_state
+        );
+        assert_eq!(
+            written.lock().unwrap().len(),
+            0,
+            "G2(c-i): full-workspace entry validation MUST run BEFORE writing hold frame (expected 0 frames!)"
+        );
+    }
+
+    // (2c-ii) Confirmed Park hold MUST NOT overwrite existing `self.tracking.ws_min_depths`, AND
+    // (2c-iii) `TickOutput::Deferred` MUST NOT clear hold baseline, AND settle deadline runs in sim_time_s!
+    {
+        let cfg = make_park_cfg();
+        let mut v_down = vec![0.0f32; 7];
+        v_down[1] = down_sign * 0.15;
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let drv_pos = drv.positions.clone();
+        let defer_writes = drv.defer_writes.clone();
+        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        // Pre-seed full-workspace escape minima slightly shallower than q0 (within WORKSPACE_EPS = 1e-4
+        // so q0 is non-deepening, yet measurably distinct from d(q0) by 5e-5 m!).
+        let sentinel_depth = {
+            let ws = cfg.workspace.as_ref().unwrap();
+            let mut tb = armd::chain::EvalBufs::default();
+            tb.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+            let ev = armd::chain::WorkspaceEvaluator::new_with_tcp_in(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut tb);
+            let mut c0 = ev.alloc_buf();
+            ev.eval_into(&q0, &mut c0, "g2c_seed").unwrap();
+            let mut md = ev.init_min_depths(&c0);
+            let d0 = md.as_slice()[0];
+            assert!(d0 > 0.004, "floor_z depth at q0 must be > 4 mm: {d0}");
+            md.as_mut_slice()[0] = d0 - 5.0e-5;
+            let sent = md.as_slice()[0];
+            ev.recycle(&mut tb);
+            inner.tracking.record_issued_with_ws_depths(
+                q0.to_vec(),
+                v_down.clone(),
+                Some((inner.workspace_revision, md)),
+                None,
+            );
+            sent
+        };
+        inner.commanded_positions = q_deeper.to_vec();
+        inner.target_positions = q_deeper.to_vec();
+        inner.pending_normal_unload = true;
+
+        let obs1 = inner.tick(0.02);
+        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary hold confirmed: {:?}", obs1.fault);
+        let got_depth = inner
+            .tracking
+            .ws_min_depths
+            .as_ref()
+            .expect("ws_min_depths must stay intact")
+            .1
+            .as_slice()[0];
+        assert!(
+            (got_depth - sentinel_depth).abs() < 1e-12,
+            "G2(c-ii): hold confirmation MUST NOT overwrite ws_min_depths (expected {sentinel_depth}, got {got_depth})"
+        );
+
+        // Now trigger TickOutput::Deferred on tick 2: MUST NOT clear park_hold_active or entry baseline!
+        *defer_writes.lock().unwrap() = true;
+        let obs_def = inner.tick(0.02);
+        assert_eq!(obs_def.safety_state, SafetyState::Armed, "Deferred tick must stay Armed");
+        assert!(
+            inner.tracking.park_hold_active,
+            "G2(c-iii): TickOutput::Deferred MUST NOT clear park_hold_active baseline"
+        );
+        *defer_writes.lock().unwrap() = false;
+        // Tick 3: measured pose sags deeper into floor_z -> MUST FAULT against preserved hold-entry baseline!
+        let mut q_sag = q0;
+        q_sag[1] += down_sign * 0.015;
+        *drv_pos.lock().unwrap() = q_sag.to_vec();
+        let obs_sag = inner.tick(0.02);
+        assert!(
+            matches!(obs_sag.safety_state, SafetyState::Fault(_)),
+            "G2(c-iii): drift after Deferred tick MUST still fault against preserved hold baseline, got {:?}",
+            obs_sag.safety_state
+        );
+    }
+
+    // (2c-iii sim_time_s settle deadline): Arm enters hold stationary then oscillates (`|v|=0.15 > 0.05`)
+    // without settling -> MUST fault after >1.5 s of `sim_time_s` (80 ticks × 0.02 s) with ZERO wall-clock sleep!
+    {
+        let cfg = make_park_cfg();
+        let mut v_down = vec![0.0f32; 7];
+        v_down[1] = down_sign * 0.15;
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let drv_vel = drv.velocities.clone();
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q0.to_vec(), v_down.clone());
+        inner.commanded_positions = q_deeper.to_vec();
+        inner.target_positions = q_deeper.to_vec();
+        inner.pending_normal_unload = true;
+
+        let obs1 = inner.tick(0.02);
+        assert_eq!(obs1.safety_state, SafetyState::Armed, "stationary arm enters Park hold");
+        *drv_vel.lock().unwrap() = v_down;
+        let mut faulted = false;
+        for _ in 0..85 {
+            let obs = inner.tick(0.02);
+            if matches!(obs.safety_state, SafetyState::Fault(_)) {
+                faulted = true;
+                break;
+            }
+        }
+        assert!(
+            faulted,
+            "G2(c-iii): unsettled Park hold MUST fault after >1.5 s sim_time_s without wall-clock sleep"
+        );
+    }
+}
+
+/// G3: Single release-boundary `RtCertBudget` shared through admission/install + streams + output,
+/// with a dedicated reserved fallback slice so lead candidates cannot starve braking fallback.
+#[test]
+fn g3_release_cert_budget_shared_with_install_and_reserved_fallback_slice() {
+    use armd::rt_core::requests::actions::{
+        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
+    };
+
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+
+    // Build a 256-slot workspace (`16 end points × (7 box/floor + 9 keepout)`).
+    let make_256_cfg = |q_step_end: [f32; 7]| {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        for j in &mut jt.joints {
+            j.strategy = TrackingStrategy::Position;
+        }
+        jt.joints[0].strategy = TrackingStrategy::PositionLead;
+        jt.joints[0].lag_s = 0.68;
+        jt.joints[0].max_lead_rad = 0.03;
+        jt.joints[1].strategy = TrackingStrategy::PositionLead;
+        jt.joints[1].lag_s = 0.68;
+        jt.joints[1].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.max_reach_m = None;
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
+        let q_mid: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_step_end[i]));
+        let p_mid = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid).unwrap().p;
+        let p_step = ArmModel::REBOT_DEV_ARM.fk_f32(&q_step_end).unwrap().p;
+        let (dx, dy) = (p_step[0] - p0[0], p_step[1] - p0[1]);
+        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid[0] };
+        let x_hi = if dx > 0.0 { p_mid[0] } else { p0[0] + 0.15 };
+        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid[1] };
+        let y_hi = if dy > 0.0 { p_mid[1] } else { p0[1] + 0.15 };
+        ws.floor_z_m = -2.0;
+        ws.keepout_boxes.clear();
+        ws.keepout_boxes.push(KeepoutBox {
+            name: "g3_corner".into(),
+            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
+            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
+        });
+        for bi in 1..9 {
+            let b = 2.0 + bi as f32 * 0.15;
+            ws.keepout_boxes.push(KeepoutBox {
+                name: format!("g3_far_{bi}"),
+                min_m: [b, b, b],
+                max_m: [b + 0.05, b + 0.05, b + 0.05],
+            });
+        }
+        cfg
+    };
+
+    // (3a) `install_move_joint` (inline quintic RT check) MUST draw from the shared release budget
+    // (updating `last_tick_cert_cells`), NOT allocate a fresh unshared `RtCertBudget::default_rt()`!
+    {
+        let mut q_goal = q0;
+        q_goal[0] += 0.08;
+        q_goal[1] -= down_sign * 0.04;
+        let cfg = make_256_cfg(q_goal);
+        let mut inner = SupervisorInner::new(cfg.clone());
+        inner.lease_enabled = false;
+        inner.rt_executor_owned = true;
+        let s0 = inner.current_admission_stamp();
+        inner.check_admission(s0).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.commanded_positions = q0.to_vec();
+        inner.measured_positions = q0.to_vec();
+        inner.target_positions = q0.to_vec();
+        inner.prewarm_rt_buffers();
+        let _ = inner.tick(0.02);
+
+        let mut start_arr = [0.0f32; 8];
+        let mut tgt_arr = [0.0f32; 8];
+        let mut vel_arr = [1.0f32; 8];
+        start_arr[..7].copy_from_slice(&q0);
+        tgt_arr[..7].copy_from_slice(&q_goal);
+        for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
+
+        let s1 = inner.current_admission_stamp();
+        let snap = ActionSnapshot::from_inner(&inner, s1, Instant::now() + Duration::from_secs(5));
+        let ctx = OwnerCheckCtx::for_legacy(&inner);
+        let _ = install_move_joint(
+            &mut inner,
+            &snap.stamp,
+            &ctx,
+            JointInstallPayload::Rt {
+                kind: PreparedActionKind::MoveToJoint,
+                dof: 7,
+                start: start_arr,
+                v0: [0.0; 8],
+                target: tgt_arr,
+                duration_s: 0.4,
+                max_velocity: vel_arr,
+                power_scale: None,
+                settle: false,
+                approach_then: None,
+                checked_joints: None,
+            },
+        );
+        assert!(
+            inner.tracking.last_tick_cert_cells > 0,
+            "G3(a): install_move_joint inline quintic MUST charge the shared release budget (last_tick_cert_cells=0 means it created an unshared default_rt())"
+        );
+    }
+}
+
+/// G3(b): Lead candidates exhausting the primary release budget MUST NOT starve same-tick braking fallback.
+#[test]
+fn g3b_fallback_reserved_slice_not_starved_by_lead_candidates() {
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let make_256_cfg = |q_step_end: [f32; 7]| {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+        jt.joints[0].strategy = TrackingStrategy::PositionLead;
+        jt.joints[0].lag_s = 0.68;
+        jt.joints[0].max_lead_rad = 0.03;
+        jt.joints[1].strategy = TrackingStrategy::PositionLead;
+        jt.joints[1].lag_s = 0.68;
+        jt.joints[1].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.max_reach_m = None;
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
+        let q_mid: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_step_end[i]));
+        let p_mid = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid).unwrap().p;
+        let p_step = ArmModel::REBOT_DEV_ARM.fk_f32(&q_step_end).unwrap().p;
+        let (dx, dy) = (p_step[0] - p0[0], p_step[1] - p0[1]);
+        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid[0] };
+        let x_hi = if dx > 0.0 { p_mid[0] } else { p0[0] + 0.15 };
+        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid[1] };
+        let y_hi = if dy > 0.0 { p_mid[1] } else { p0[1] + 0.15 };
+        ws.floor_z_m = -2.0;
+        ws.keepout_boxes.clear();
+        ws.keepout_boxes.push(KeepoutBox {
+            name: "g3_corner".into(),
+            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
+            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
+        });
+        for bi in 1..9 {
+            let b = 2.0 + bi as f32 * 0.15;
+            ws.keepout_boxes.push(KeepoutBox {
+                name: format!("g3_far_{bi}"),
+                min_m: [b, b, b],
+                max_m: [b + 0.05, b + 0.05, b + 0.05],
+            });
+        }
+        cfg
+    };
+
+    // (3b) Braking fallback CANNOT be starved when lead candidates exhaust the primary release budget:
+    // On one tick in a 256-slot workspace, lead candidate 0 hits the keepout corner (8 unresolved cells),
+    // lead candidate 1 hits the same corner (exhausting remaining 2 cells -> primary remaining_work=0),
+    // and same-tick braking fallback holds q0 (valid 1-cell proof in reserved fallback slice) -> MUST
+    // emit a braking frame instead of starving into ServoNoBrake!
+    {
+        // Pick nominal velocity `v_nom` below `max_acceleration * dt` so:
+        // - `q_cand0` (with tiny lag_s) and `q_cand1` (zero lead = q_nom_next) BOTH advance across
+        //   `g3_corner` and exhaust the 10-cell primary budget (8 + 2 = 10 cells -> 0 remaining work),
+        // - Same-tick braking fallback (`brake_only`) decelerates `v_nom -> 0` in 1 tick (`q_c == q0`,
+        //   valid stationary 1-cell proof in the reserved fallback slice)!
+        let mut v_nom = vec![0.0f32; 7];
+        v_nom[0] = 0.40;
+        v_nom[1] = -down_sign * 0.30;
+        let mut q_nom_next = q0;
+        q_nom_next[0] += v_nom[0] * 0.02;
+        q_nom_next[1] += v_nom[1] * 0.02;
+        let mut q_traj_end = q0;
+        q_traj_end[0] += v_nom[0] * 0.2;
+        q_traj_end[1] += v_nom[1] * 0.2;
+        let mut cfg = make_256_cfg(q_nom_next);
+        cfg.limits[0].max_acceleration = 25.0;
+        cfg.limits[1].max_acceleration = 25.0;
+        if let Some(jt) = cfg.joint_tracking.as_mut() {
+            jt.joints[0].lag_s = 0.005;
+            jt.joints[1].lag_s = 0.005;
+        }
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let written = drv.written.clone();
+        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        inner.commanded_positions = q0.to_vec();
+        inner.target_positions = q0.to_vec();
+        inner.commanded_velocities = v_nom.clone();
+        let traj = armd::trajectory::TrajectoryPlanner::plan(
+            &q0, &v_nom, &q_traj_end, &v_nom, Some(0.2), &cfg.limits,
+        )
+        .expect("constant-velocity trajectory");
+        let _ = inner.safety.mark_motion_started();
+        inner.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj, None));
+        inner.tracking.record_issued(q0.to_vec(), v_nom);
+
+        let obs = inner.tick(0.02);
+        assert!(
+            matches!(obs.safety_state, SafetyState::Fault(_)),
+            "G3(b): unverified lead step must reject and enter braking fallback: {:?}",
+            obs.safety_state
+        );
+        assert_ne!(
+            obs.fault.as_ref().map(|f| f.code),
+            Some(FaultCode::ServoNoBrake),
+            "G3(b): fallback MUST NOT be starved into ServoNoBrake when primary budget is exhausted by lead: {:?}",
+            obs.fault
+        );
+        assert!(
+            !written.lock().unwrap().is_empty(),
+            "G3(b): reserved fallback slice MUST allow valid braking frame even after lead exhausts primary budget"
+        );
+    }
+}
+
+/// G4: Minors:
+/// (a) FK after charge everywhere (`verify_live_bridge_for_certificate_rt` and `certify_quintic_inline_rt`
+///     with exhausted budget fail closed BEFORE evaluating FK);
+/// (b) Ramp-out: when the certificate proves an outside-start step (pure J1 rotation with constant Z
+///     under `floor_z_m = 5.0`), legacy 64-FK sweep MUST NOT run and fault it.
+#[test]
+fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
+    use armd::chain::{
+        BridgeVerifyErr, CertCurveKind, EvalBufs, ReturnWitnessKind, RtCertBudget,
+        WorkspaceEvaluator, WorkspaceFailureKindRt,
+    };
+    use armd::trajectory::TrajectoryPlanner;
+
+    let q0 = INSPECT;
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
+    let mut q_probe = q0;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+
+    // (4a) FK after charge in `verify_live_bridge_for_certificate_rt` and `certify_quintic_inline_rt`.
+    {
+        let mut cfg = base_cfg();
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.floor_z_m = (p0[2] + 0.005) as f32;
+        ws.keepout_boxes.clear();
+        ws.link_capsules.clear();
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        let mut q_up = q0;
+        q_up[1] -= down_sign * 0.03;
+        let mut q_deeper = q0;
+        q_deeper[1] += down_sign * 0.03;
+        let mut bufs = EvalBufs::default();
+        bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(
+            &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut bufs,
+        );
+        let zeros = [0.0f32; 7];
+        let traj_ok = TrajectoryPlanner::plan(&q0, &zeros, &q_up, &zeros, Some(0.4), &cfg.limits).unwrap();
+        let cert = eval.certify_quintic_from_measured(Some(&q0), &traj_ok, 1, 1, "g4").unwrap();
+
+        // With 0 remaining budget, even a violating endpoint `q_deeper` must return PlanStale BEFORE FK!
+        let mut b0 = RtCertBudget::new(0);
+        let bridge_res = eval.verify_live_bridge_for_certificate_rt(
+            &cert, CertCurveKind::Quintic, &q0, &q0, &q_deeper, 1, 1, 7, &mut b0, "g4", &mut bufs,
+        );
+        assert_eq!(
+            bridge_res,
+            Err(BridgeVerifyErr::PlanStale),
+            "G4: verify_live_bridge_for_certificate_rt with 0 budget must fail closed PlanStale BEFORE endpoint FK, got {bridge_res:?}"
+        );
+        assert_eq!(b0.cells_used, 0);
+
+        // With 0 remaining budget, even a non-finite `measured` passed to `certify_quintic_inline_rt`
+        // must fail closed ReturnUnverified BEFORE calling `eval_into_slice_rt`!
+        let mut q_nan = q0;
+        q_nan[0] = f32::NAN;
+        let mut b1 = RtCertBudget::new(0);
+        let q_res = eval.certify_quintic_inline_rt(Some(&q_nan), &traj_ok, &mut b1, "g4", &mut bufs);
+        assert!(
+            matches!(
+                q_res,
+                Err(ref f) if matches!(
+                    f.kind,
+                    WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
+                        if witness.kind == ReturnWitnessKind::ReturnUnverified
+                )
+            ),
+            "G4: certify_quintic_inline_rt with 0 budget must fail closed ReturnUnverified BEFORE FK, got {q_res:?}"
+        );
+        assert_eq!(b1.cells_used, 0);
+        eval.recycle(&mut bufs);
+    }
+}
+
+/// G4(b): Ramp-out proved by continuous return certificate MUST NOT be faulted by legacy 64-FK sweep.
+#[test]
+fn g4b_ramp_out_proved_by_certificate_not_faulted_by_legacy_sweep() {
+    let q0 = INSPECT;
+    // (4b) Ramp-out: certificate-proved pure J1 ramp-out under `floor_z_m = 5.0` MUST NOT be faulted
+    // by legacy 64-FK sweep!
+    {
+        let mut cfg = base_cfg();
+        let mut jt = JointTrackingConfig::rebot_dm();
+        jt.enabled = true;
+        jt.joints[0].strategy = TrackingStrategy::PositionLead;
+        jt.joints[0].lag_s = 0.68;
+        jt.joints[0].max_lead_rad = 0.03;
+        cfg.joint_tracking = Some(jt);
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.floor_z_m = 5.0; // every link is below floor_z; pure J1 keeps Z strictly constant!
+        let drv = MovingParkTestDriver::new(&q0, &[0.0; 7]);
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        let s = inner.current_admission_stamp();
+        inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        inner.measured_positions = q0.to_vec();
+        inner.commanded_positions = q0.to_vec();
+        inner.target_positions = q0.to_vec();
+        // Residual J1 lead (`0.05 rad`) with zero velocity and no active trajectory -> enters
+        // `compute_lead_ramp_out_inline` (`ramp_out_handover == true`, `keepout_only == false`).
+        let mut prev = q0.to_vec();
+        prev[0] = q0[0] + 0.05;
+        inner.tracking.record_issued(prev, vec![0.0; 7]);
+
+        let obs = inner.tick(0.02);
+        assert_eq!(
+            obs.safety_state,
+            SafetyState::Armed,
+            "G4: certificate-proved pure-J1 ramp-out under floor_z=5.0 MUST NOT be faulted by legacy 64-FK sweep: {:?}",
+            obs.fault
+        );
+        assert!(obs.fault.is_none(), "no fault on proved ramp-out: {:?}", obs.fault);
     }
 }

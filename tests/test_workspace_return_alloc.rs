@@ -751,11 +751,13 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
     assert_eq!((a3, f3), (0, 0), "budget-overflow certify_linear_step_rt must do (0, 0) allocs/frees");
     eval.recycle(&mut bufs);
 
-    // 2. Moving Park workspace-only brake hold on RT (confirmed hold): (0, 0) allocs/frees!
-    struct StaticRtDriver { q: [f32; 7], v: [f32; 7], en: EnableState }
+    // 2. Stationary-measured Park workspace-only brake hold on RT (confirmed hold): (0, 0) allocs/frees!
+    struct StaticRtDriver { q: std::sync::Arc<std::sync::Mutex<[f32; 7]>>, v: [f32; 7], en: EnableState }
     impl ArmDriver for StaticRtDriver {
         fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
-        fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
+        }
         fn enable_state(&self) -> EnableState { self.en }
         fn is_feedback_valid(&self) -> bool { true }
         fn is_enabled(&self) -> bool { self.en == EnableState::Enabled }
@@ -768,13 +770,15 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
         fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend([1; 7]); }
         fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> { Ok(Vec::new()) }
         fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
+            let q = *self.q.lock().unwrap();
             out.clear();
-            for i in 0..7 { out.push(JointState { position: self.q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
+            for i in 0..7 { out.push(JointState { position: q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
             Ok(())
         }
         fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            let q = *self.q.lock().unwrap();
             out.clear();
-            for i in 0..7 { out.push(JointState { position: self.q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
+            for i in 0..7 { out.push(JointState { position: q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
             Some(())
         }
         fn write_joint_targets(&mut self, _targets: &[JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
@@ -801,7 +805,9 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
 
     let mut v_down = [0.0f32; 7];
     v_down[1] = down_sign * 0.15;
-    let drv = StaticRtDriver { q: q_start, v: v_down, en: EnableState::Enabled };
+    // G2(b): Confirmed Park workspace hold requires measured stationary feedback (`v_meas = 0`).
+    let drv_q = std::sync::Arc::new(std::sync::Mutex::new(q_start));
+    let drv = StaticRtDriver { q: drv_q.clone(), v: [0.0; 7], en: EnableState::Enabled };
     let mut inner = SupervisorInner::new(park_cfg).with_driver(Box::new(drv));
     inner.lease_enabled = false;
     inner.rt_executor_owned = true;
@@ -823,15 +829,17 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
     inner.pending_normal_unload = true;
 
     let (_, a_park, f_park) = counted(|| inner.tick_control(0.02));
-    assert_eq!(*inner.safety.state(), SafetyState::Armed, "RT moving Park hold must stay Armed: {:?}", inner.safety.fault());
+    assert_eq!(*inner.safety.state(), SafetyState::Armed, "RT stationary Park hold must stay Armed: {:?}", inner.safety.fault());
     assert!(inner.is_torqued, "torque stays ON");
     assert!(!inner.pending_normal_unload, "unload cancelled");
-    assert_eq!((a_park, f_park), (0, 0), "RT moving Park workspace-only brake hold must perform (0, 0) allocs/frees");
+    assert_eq!((a_park, f_park), (0, 0), "RT stationary Park workspace-only brake hold must perform (0, 0) allocs/frees");
 
     // 3. F7: Fixed buffers only on RT refusal — even when BOTH `workspace_violation` and
-    //    `workspace_violation_spare` are absent (`None`), RT refusal MUST perform (0, 0) allocs/frees!
+    //    `workspace_violation_spare` are absent (`None`), RT measured-drift refusal MUST fault
+    //    and perform (0, 0) allocs/frees!
     inner.clear_workspace_violation_buffers_for_test();
-    inner.measured_positions.copy_from_slice(&q_down);
+    *drv_q.lock().unwrap() = q_down;
     let (_, a_f7, f_f7) = counted(|| inner.tick_control(0.02));
+    assert!(matches!(inner.safety.state(), SafetyState::Fault(_)), "F7: measured sag during Park hold must fault");
     assert_eq!((a_f7, f_f7), (0, 0), "F7: RT refusal with both detail buffers absent must perform (0, 0) allocs/frees");
 }

@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use armd::chain::{
     ArmModel, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, ReturnWitnessKind, RtCertBudget,
-    WorkspaceEvaluator, WorkspaceFailureKindRt, MAX_CELLS_PER_SEGMENT, MAX_RT_CERT_JOINTS,
-    MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK,
+    RtReleaseCertBudget, WorkspaceEvaluator, WorkspaceFailureKindRt, MAX_CELLS_PER_SEGMENT,
+    MAX_RT_CERT_JOINTS, MAX_RT_CERT_SLOTS, MAX_RT_CERT_WORK, MAX_RT_FALLBACK_CERT_WORK,
+    MAX_RT_RELEASE_CERT_WORK,
 };
 use armd::model::{CameraMount, KeepoutBox, WorkspacePolicy};
 
@@ -407,6 +408,165 @@ fn rt_cert_cap_benchmark_capsule_keepout_256slots_8joints_per_tick_zero_alloc() 
         assert!(
             sg2002_p99_ms <= 5.0,
             "F5: capsule+keepout RT cert cap host*4 p99={sg2002_p99_ms:.3}ms exceeds 5.0 ms budget"
+        );
+    }
+}
+
+/// G3: Per-release worst-case benchmark (`install live-bridge + lead candidates + reserved fallback`
+/// sharing ONE `RtReleaseCertBudget` on 8-DOF / 256-slot / 8 link capsules + 9 keepouts):
+/// exhausts the entire primary slice (8 cells across install + lead) AND the entire reserved
+/// fallback slice (4 cells across braking fallback) = 12 full unresolved max-cap cells per release,
+/// verifying (0, 0) allocs/frees and release assertion `host*4 p99 <= 5.0 ms`.
+#[test]
+fn rt_cert_cap_benchmark_per_release_install_lead_fallback_worst_case_zero_alloc() {
+    let _guard = BENCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use armd::chain::{CertCurveKind, ReturnCertificate};
+    use armd::model::LinkCapsule;
+
+    let model = build_8dof_arm();
+    assert_eq!(model.arm_dof(), MAX_RT_CERT_JOINTS);
+    assert_eq!(MAX_RT_RELEASE_CERT_WORK, MAX_RT_CERT_WORK + MAX_RT_FALLBACK_CERT_WORK);
+
+    let q_a: [f32; 8] = [0.10, -0.40, 0.50, -0.30, 0.20, -0.25, 0.15, -0.10];
+    let mut q_b = q_a;
+    q_b[0] += 0.08;
+    q_b[1] -= 0.04;
+    q_b[2] += 0.03;
+    q_b[3] -= 0.02;
+    q_b[4] += 0.02;
+    q_b[5] -= 0.02;
+    q_b[6] += 0.02;
+    q_b[7] -= 0.02;
+    let q_mid: [f32; 8] = std::array::from_fn(|i| 0.5 * (q_a[i] + q_b[i]));
+    let p_a = model.fk_f32(&q_a).unwrap().p;
+    let p_mid = model.fk_f32(&q_mid).unwrap().p;
+    let p_b = model.fk_f32(&q_b).unwrap().p;
+    let (dx, dy) = (p_b[0] - p_a[0], p_b[1] - p_a[1]);
+    assert!(dx.abs() > 1e-4 && dy.abs() > 1e-4);
+    let x_lo = if dx > 0.0 { p_a[0] - 0.15 } else { p_mid[0] };
+    let x_hi = if dx > 0.0 { p_mid[0] } else { p_a[0] + 0.15 };
+    let y_lo = if dy > 0.0 { p_a[1] - 0.15 } else { p_mid[1] };
+    let y_hi = if dy > 0.0 { p_mid[1] } else { p_a[1] + 0.15 };
+
+    let check_pts: Vec<[f32; 3]> = (1..=7).map(|i| [(i as f32) * 0.002, 0.0, 0.0]).collect();
+    let capsules: Vec<LinkCapsule> = (1..=8)
+        .map(|i| LinkCapsule {
+            id: format!("rel_cap_{i}"),
+            frame: format!("link_{i}"),
+            a_m: [0.0, 0.0, 0.0],
+            b_m: [0.04, 0.0, 0.0],
+            radius_m: 0.025,
+        })
+        .collect();
+    let mut keepouts = Vec::with_capacity(9);
+    keepouts.push(KeepoutBox {
+        name: "rel_corner_unresolved".into(),
+        min_m: [x_lo as f32, y_lo as f32, (p_a[2] - 0.20) as f32],
+        max_m: [x_hi as f32, y_hi as f32, (p_a[2] + 0.20) as f32],
+    });
+    for bi in 1..9 {
+        let base = 2.0 + (bi as f32) * 0.2;
+        keepouts.push(KeepoutBox {
+            name: format!("rel_far_{bi}"),
+            min_m: [base, base, base],
+            max_m: [base + 0.1, base + 0.1, base + 0.1],
+        });
+    }
+    let ws = WorkspacePolicy {
+        floor_z_m: -2.0,
+        box_min_m: [-2.0, -2.0, -2.0],
+        box_max_m: [2.0, 2.0, 2.0],
+        max_reach_m: None,
+        check_points_end_m: check_pts,
+        keepout_boxes: keepouts,
+        link_capsules: capsules,
+        self_collision_enabled: false,
+        self_collision_min_clearance_m: 0.0,
+        self_collision_pairs: Vec::new(),
+    };
+    let cam = CameraMount::default();
+    let mut bufs = EvalBufs::default();
+    bufs.prepare_for(&model, &ws, &cam, [0.0; 3]);
+    let eval = WorkspaceEvaluator::new_with_tcp_in(&model, &ws, &cam, [0.0; 3], &mut bufs);
+    assert_eq!(eval.total_slots, MAX_RT_CERT_SLOTS);
+    let n = eval.total_slots;
+
+    let mut c0_buf = eval.alloc_buf();
+    eval.eval_into(&q_a, &mut c0_buf, "bench_rel").unwrap();
+    let md_buf = eval.init_min_depths(&c0_buf);
+    let c0_init: Vec<f64> = c0_buf.as_slice()[..n].to_vec();
+    let md_init: Vec<f64> = md_buf.as_slice()[..n].to_vec();
+    let mut min_d = md_init.clone();
+    // Build a matching ReturnCertificate for the live-bridge install phase (`q_a -> q_b`).
+    let req_zero = vec![0.0f64; n];
+    let cert = ReturnCertificate::from_entry_depths(
+        CertCurveKind::Linear, 1, 1, 8, &md_init, &req_zero, true,
+    )
+    .expect("<=32 intruding slots");
+
+    // One worst-case release:
+    // 1. Install live-bridge (`verify_live_bridge_for_certificate_rt` draws from `rel.primary`)
+    // 2. Lead candidates (`certify_linear_step_rt` draws from same `rel.primary`, capped at 8 total)
+    // 3. Reserved braking fallback (`certify_linear_step_rt` draws from `rel.fallback`, 4 full cells)
+    let run_one_release = |bufs: &mut EvalBufs, min_d: &mut [f64]| -> RtReleaseCertBudget {
+        let mut rel = RtReleaseCertBudget::default_rt();
+        // Step 3 install live bridge (consumes all 8 primary cells on corner):
+        let _ = eval.verify_live_bridge_for_certificate_rt(
+            &cert, CertCurveKind::Linear, &q_a, &q_b, &q_b, 1, 1, 8, &mut rel.primary, "bench_rel", bufs,
+        );
+        // Step 5 lead candidates (2 attempts against already-exhausted primary -> 0 extra cells):
+        for _ in 0..2 {
+            min_d.copy_from_slice(&md_init);
+            let _ = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.primary, "bench_rel", bufs);
+        }
+        // Step 5 braking fallback (2 candidates drawing from reserved 4-cell fallback slice):
+        for _ in 0..2 {
+            min_d.copy_from_slice(&md_init);
+            let _ = eval.certify_linear_step_rt(&q_a, &q_b, 0, &c0_init, min_d, &mut rel.fallback, "bench_rel", bufs);
+        }
+        rel
+    };
+
+    let (rel_check, a_rel, f_rel) = counted(|| run_one_release(&mut bufs, &mut min_d));
+    assert_eq!(rel_check.primary.cells_used, MAX_CELLS_PER_SEGMENT, "primary slice capped at 8 cells across install+lead");
+    assert_eq!(rel_check.primary.remaining_work, 0);
+    assert_eq!(rel_check.fallback.cells_used, 4, "reserved fallback slice executes full 4 max-cap cells");
+    assert_eq!(rel_check.fallback.remaining_work, 0);
+    assert_eq!(rel_check.total_cells_used(), 12);
+    assert_eq!((a_rel, f_rel), (0, 0), "per-release worst case must perform (0, 0) allocs/frees");
+
+    for _ in 0..20 {
+        let _ = run_one_release(&mut bufs, &mut min_d);
+    }
+    const ITERS: usize = 200;
+    let mut times_us = Vec::with_capacity(ITERS);
+    for _ in 0..ITERS {
+        let t0 = Instant::now();
+        let r = run_one_release(&mut bufs, &mut min_d);
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(r.total_cells_used(), 12);
+        assert_eq!(r.primary.remaining_work, 0);
+        assert_eq!(r.fallback.remaining_work, 0);
+        times_us.push(elapsed_us);
+    }
+    eval.recycle(&mut bufs);
+    times_us.sort_by(|a, b| a.total_cmp(b));
+    let min_us = times_us[0];
+    let p50_us = times_us[ITERS / 2];
+    let p95_us = times_us[(ITERS * 95) / 100];
+    let p99_us = times_us[(ITERS * 99) / 100];
+    let max_us = times_us[ITERS - 1];
+    let sg2002_p50_ms = (p50_us * 4.0) / 1000.0;
+    let sg2002_p99_ms = (p99_us * 4.0) / 1000.0;
+    let sg2002_max_ms = (max_us * 4.0) / 1000.0;
+    println!(
+        "RT_CERT_CAP_BENCH_PER_RELEASE (install+lead 8 cells + reserved fallback 4 cells = 12 cells x 256 slots x 8 joints, 8 caps + 9 keepouts, {ITERS} iters, debug_assertions={}): host min={min_us:.1}us p50={p50_us:.1}us p95={p95_us:.1}us p99={p99_us:.1}us max={max_us:.1}us | host*4 est: p50={sg2002_p50_ms:.3}ms p99={sg2002_p99_ms:.3}ms max={sg2002_max_ms:.3}ms (SG2002 budget=5.000ms)",
+        cfg!(debug_assertions),
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            sg2002_p99_ms <= 5.0,
+            "G3: per-release worst-case (install+lead+fallback) host*4 p99={sg2002_p99_ms:.3}ms exceeds 5.0 ms budget"
         );
     }
 }
