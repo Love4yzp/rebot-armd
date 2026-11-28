@@ -326,7 +326,7 @@ fn lobed_contour_beside_tcp_line_is_caught_by_hull_gate() {
     // - Wide lobe beside the TCP line at x in [0.306, 0.320]: y in [-0.040, +0.040] (80 mm!)
     // A chord-only gate along x = 0.30 sees [-0.010, +0.010] and wrongly passes; the projected
     // polygon hull over [span.lo_z, span.hi_z] catches the 80 mm lobe and refuses TOO_WIDE/OPENING.
-    let world = vec![
+    let world = [
         [0.294, -0.010],
         [0.306, -0.010],
         [0.306, -0.040],
