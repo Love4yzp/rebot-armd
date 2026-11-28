@@ -331,24 +331,47 @@ pub struct MotorTimeoutUnsetDetails {
     pub message: String,
 }
 
-/// One arm joint whose RAM `RID_TIMEOUT` was restored from `0` to its configured value at startup.
+/// Advisory observations from a submitted startup RAM TIMEOUT write.
+#[derive(Debug)]
+pub struct StartupTimeoutSubmission {
+    pub motor_id: u16,
+    pub before: Option<u32>,
+    pub ack: Option<u32>,
+    pub readback: Option<u32>,
+    /// A transport or stop error interrupted the advisory exchanges after submission.
+    pub interrupted: Option<ArmDriverError>,
+}
+
+/// Outcome of one startup reconciliation before ownership handoff.
+#[derive(Debug)]
+pub enum StartupTimeoutOutcome {
+    AlreadyMatches,
+    Written(StartupTimeoutSubmission),
+    DeliveryUncertain { motor_id: u16, error: ArmDriverError },
+}
+
+/// One arm joint for which the driver submitted a startup RAM TIMEOUT write.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupTimeoutJointRestore {
+pub struct StartupTimeoutJointWrite {
     pub joint: usize,
     pub joint_name: String,
     pub motor_id: u16,
-    pub before: u32,
-    pub after: u32,
+    pub counts: u32,
+    pub before: Option<u32>,
+    pub ack: Option<u32>,
+    pub readback: Option<u32>,
 }
 
-/// Outcome of the startup-only automatic Damiao RAM `RID_TIMEOUT` restore pass (W1-SAFE Addendum 1).
+/// Outcome of startup Damiao RAM `RID_TIMEOUT` reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartupTimeoutRestoreReport {
-    /// Joints restored from `0` to configured counts (RAM `0x55` ACK + separate `0x33` readback verified).
-    pub restored: Vec<StartupTimeoutJointRestore>,
-    /// Arm joints whose observed `RID_TIMEOUT` was non-zero and differed from expected (left untouched).
-    pub non_zero_mismatches: Vec<(usize, u32, u32)>,
-    /// Arm joints that failed readback or restore (non-fatal; enable will refuse `MOTOR_TIMEOUT_UNSET`).
+    /// Submitted RAM `0x55` writes with advisory observations. Enable re-verifies TIMEOUT.
+    pub written: Vec<StartupTimeoutJointWrite>,
+    /// Submitted overwrites of an advisory nonzero mismatch, as (joint, requested, observed).
+    pub overwritten: Vec<(usize, u32, u32)>,
+    /// Writes attempted with an ambiguous delivery error, as (joint, error).
+    pub uncertain: Vec<(usize, String)>,
+    /// Arm joints where a pre-send failure or post-submit interruption stopped reconciliation.
     pub failed: Vec<(usize, String)>,
     /// Present when startup restore was skipped before any register write.
     pub skipped_reason: Option<String>,
@@ -2575,22 +2598,15 @@ pub trait ArmDriver: Send {
         None
     }
 
-    /// Startup-only zero-to-expected RAM `RID_TIMEOUT` write for a single joint: re-verifies
-    /// whole-arm disarm (all axes `state == 0` on fresh feedback strictly newer than
-    /// `gather_done_at`), stationary, canonical `RestPoseEnvelope`, E-stop/stop stamp, and that
-    /// the target joint's latest `RID_TIMEOUT` readback is still `0` immediately before emitting
-    /// `0x55`. Any precondition change emits zero write frames and returns `uncertain: []`.
-    fn commission_startup_timeout_zero_only(
+    /// Compare one advisory TIMEOUT read to the profile and gate any needed RAM write on
+    /// fresh whole-arm rest and disarm evidence. After submission, ACK and readback are advisory.
+    fn reconcile_startup_timeout(
         &mut self,
-        joint: usize,
+        _joint: usize,
         _counts: u32,
-        _gather_done_at: Instant,
         _estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
-    ) -> Result<crate::mit::TimeoutCommissioning, crate::mit::TimeoutBatchError> {
-        Err(crate::mit::TimeoutBatchError {
-            not_attempted: vec![joint],
-            ..ArmDriverError::Protocol("startup TIMEOUT restore not supported by this driver".into()).into()
-        })
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        Err(ArmDriverError::ProtocolStatic("startup TIMEOUT restore not supported by this driver"))
     }
 
     /// Aborts a pending non-protective disable handshake ONLY if no disable frame has been

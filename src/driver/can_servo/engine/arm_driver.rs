@@ -1005,14 +1005,13 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         self.rest_envelope = Some(envelope);
         self.whole_arm_rest_window.reset();
     }
-    fn commission_startup_timeout_zero_only(
+    fn reconcile_startup_timeout(
         &mut self,
         joint: usize,
         counts: u32,
-        gather_done_at: Instant,
         estop_ok: &mut dyn FnMut() -> Result<(), ArmDriverError>,
-    ) -> Result<crate::mit::TimeoutCommissioning, crate::mit::TimeoutBatchError> {
-        self.commission_startup_timeout_zero_only_impl(joint, counts, gather_done_at, estop_ok)
+    ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
+        self.reconcile_startup_timeout_impl(joint, counts, estop_ok)
     }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }

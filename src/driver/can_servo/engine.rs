@@ -14,6 +14,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     pub fn new(can: C, motor_ids: Vec<u16>) -> Self {
         let dof = motor_ids.len();
         let clock = can.clock();
+        let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
         Self {
             can,
             motor_ids,
@@ -53,6 +54,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             mit_expiry_cleared_mask: 0,
             mit_expiry_axes: [MitExpiryAxisState::default(); MAX_MODE_JOINTS],
             last_adverse_feedback_seq: [0; MAX_MODE_JOINTS],
+            last_nondisarm_evidence_seq: vec![0; dof],
+            last_timeout_req_at: [acquired_at; MAX_MODE_JOINTS],
+            enable_timeout_quiet_until: [acquired_at; MAX_MODE_JOINTS],
             release_rx_frames: 0,
             release_rx_limit: crate::rt_core::ops::RX_FRAME_BUDGET,
             release_tx_limit: None,
@@ -970,6 +974,12 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// feedback frame (recorded before timestamp filtering so untimestamped adverse frames also
     /// veto disable confirmation).
     pub(in crate::driver::can_servo) last_adverse_feedback_seq: [u64; MAX_MODE_JOINTS],
+    /// Last decoded non-disabled or unusably timestamped feedback, including during RX fences.
+    pub(super) last_nondisarm_evidence_seq: Vec<u64>,
+    /// Last possible TIMEOUT request per axis, starting at acquisition to fence prior traffic.
+    pub(super) last_timeout_req_at: [Instant; MAX_MODE_JOINTS],
+    /// Inclusive stale-reply cutoff saved when an enable TIMEOUT read is submitted.
+    pub(super) enable_timeout_quiet_until: [Instant; MAX_MODE_JOINTS],
     /// Per-release RX frame counter shared across Step 2 RX, transition polls, ModeSwitch, MIT
     /// recovery, and commissioning (one release ledger).
     pub(in crate::driver::can_servo) release_rx_frames: u16,
