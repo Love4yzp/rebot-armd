@@ -19,6 +19,8 @@ pub struct ZeroOffsetDriver {
     motor_targets: Vec<JointTarget>,
     /// Joint-space stopped-disable gate kept so offset updates re-shift `inner`'s motor-space rest pose.
     stopped_disable_gate: Option<StoppedDisableGate>,
+    /// Joint-space canonical rest-pose envelope kept so offset updates re-shift `inner` and reset K=3.
+    rest_envelope: Option<RestPoseEnvelope>,
 }
 
 impl ZeroOffsetDriver {
@@ -28,6 +30,7 @@ impl ZeroOffsetDriver {
             offsets: offsets.to_vec(),
             motor_targets: Vec::with_capacity(offsets.len().max(8)),
             stopped_disable_gate: None,
+            rest_envelope: None,
         }
     }
 
@@ -196,6 +199,21 @@ impl ArmDriver for ZeroOffsetDriver {
         }
         true
     }
+    fn fresh_joint_states_into(&self, joints: &[usize], max_age: Duration, out: &mut [JointState]) -> bool {
+        if !self.inner.fresh_joint_states_into(joints, max_age, out) {
+            return false;
+        }
+        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
+            let o = self.off(i);
+            if o != 0.0 {
+                slot.position -= o;
+            }
+            if !slot.position.is_finite() {
+                return false;
+            }
+        }
+        true
+    }
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) { self.inner.feedback_age_ms_into(out) }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { self.inner.feedback_instants_into(out) }
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { self.inner.feedback_seqs_into(out) }
@@ -253,6 +271,7 @@ impl ArmDriver for ZeroOffsetDriver {
     }
     fn prepare_safe_hold(&mut self) { self.inner.prepare_safe_hold() }
     fn enable_frames_dispatched(&self) -> bool { self.inner.enable_frames_dispatched() }
+    fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> { self.inner.last_timeout_unset() }
     fn abort_pending_disable(&mut self) -> bool { self.inner.abort_pending_disable() }
     fn unconfirmed_disable_joints(&self) -> Vec<usize> { self.inner.unconfirmed_disable_joints() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
@@ -273,6 +292,11 @@ impl ArmDriver for ZeroOffsetDriver {
         let motor_gate = gate.with_motor_offsets(&self.offsets);
         self.stopped_disable_gate = Some(gate);
         self.inner.set_stopped_disable_gate(motor_gate);
+    }
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        let motor_env = envelope.with_motor_offsets(&self.offsets);
+        self.rest_envelope = Some(envelope);
+        self.inner.set_rest_envelope(motor_env);
     }
     fn set_gripper_index(&mut self, index: Option<usize>) { self.inner.set_gripper_index(index) }
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
@@ -556,6 +580,9 @@ impl JointZeroExt for ZeroOffsetDriver {
         }
         if let Some(ref gate) = self.stopped_disable_gate {
             self.inner.set_stopped_disable_gate(gate.with_motor_offsets(&self.offsets));
+        }
+        if let Some(ref env) = self.rest_envelope {
+            self.inner.set_rest_envelope(env.with_motor_offsets(&self.offsets));
         }
     }
     fn joint_zero_offsets(&self) -> Option<&[f32]> { Some(&self.offsets) }

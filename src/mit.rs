@@ -4185,22 +4185,7 @@ impl crate::supervisor::SupervisorInner {
                 self.commissioning.zero_sent_joint_mask,
             )?;
         } else {
-            let gate_status = drv.rest_pose_gate_status();
-            let rest_ok = if can_gather {
-                // While disarmed and idle, only 1-slot RefreshScheduler runs so rest evidence may
-                // be PendingDrainOrWindow / StaleOrMissing until GatherRestEvidence polls 0xCC.
-                // RefusedNonRest (no resting pose or observed off-rest) still refuses immediately.
-                gate_status != crate::driver::RestPoseGateStatus::RefusedNonRest
-            } else {
-                gate_status == crate::driver::RestPoseGateStatus::Confirmed
-            };
-            if !rest_ok {
-                return Err(if is_zero {
-                    (409, "ARM_NOT_AT_RESTING_POSE", "hardware motor zero requires fresh confirmed rest-pose evidence")
-                } else {
-                    (409, "ARM_NOT_AT_RESTING_POSE", "TIMEOUT commissioning requires fresh confirmed rest-pose evidence")
-                });
-            }
+            self.verify_commissioning_rest_pose_evidence(drv, is_zero, can_gather)?;
         }
         Ok(())
     }

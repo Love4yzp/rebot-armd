@@ -1083,7 +1083,7 @@ fn enable_driver_err_code(e: &crate::driver::ArmDriverError) -> &'static str {
     } else {
         match e {
             E::TorqueOffWouldDrop | E::DisableRequestExpired => "TORQUE_OFF_WOULD_DROP",
-            E::MotorTimeoutUnset(_) => "MOTOR_TIMEOUT_UNSET",
+            E::TimeoutReadbackMismatch { .. } => "MOTOR_TIMEOUT_UNSET",
             E::LeaseFenced | E::EnableAuthorityExpired => "LEASE_LOST",
             E::Transport(_) => "DRIVER_WRITE_FAILED",
             _ => "ENABLE_FAILED",
@@ -1310,13 +1310,18 @@ impl SupervisorInner {
     /// Fails closed into [`Self::enter_failed_hold`] otherwise.
     pub(super) fn enter_zero_frame_timeout_unset_refusal(
         &mut self,
-        info: crate::driver::MotorTimeoutUnsetInfo,
+        joint: usize,
+        expected: u32,
+        observed: u32,
         was_torqued: bool,
         nonblocking_lock: bool,
     ) -> (
         bool,
+        crate::driver::MotorTimeoutUnsetInfo,
         crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
     ) {
+        let mut info = crate::driver::MotorTimeoutUnsetInfo::empty();
+        info.record(joint, expected, observed);
         if self.estop_pending()
             || self.e_stop_latched.load(Ordering::SeqCst)
             || self.safety.state().is_stopped()
@@ -1324,11 +1329,14 @@ impl SupervisorInner {
             let msg = self.enter_failed_hold(was_torqued, |buf| {
                 let _ = info.write_summary(buf);
             });
-            return (false, msg);
+            return (false, info, msg);
         }
         let mut confirmed_zero_frame_disarmed = false;
         if let Some(mut d) = self.driver.take() {
             let check = |drv: &mut dyn crate::driver::ArmDriver| {
+                if let Some(full) = drv.last_timeout_unset().filter(|i| !i.is_empty()) {
+                    info = full;
+                }
                 let ok = !drv.enable_frames_dispatched() && drv.is_hardware_disarmed_confirmed();
                 if ok {
                     drv.abort_enable();
@@ -1350,7 +1358,7 @@ impl SupervisorInner {
             let msg = self.enter_failed_hold(was_torqued, |buf| {
                 let _ = info.write_summary(buf);
             });
-            return (false, msg);
+            return (false, info, msg);
         }
         self.enable_lifecycle = EnableLifecycle::Disarmed;
         self.is_torqued = false;
@@ -1370,7 +1378,7 @@ impl SupervisorInner {
         let mut msg =
             crate::safety::BoundedText::<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
         let _ = info.write_summary(&mut msg);
-        (true, msg)
+        (true, info, msg)
     }
 
     fn classify_legacy_enable_failure(

@@ -1101,6 +1101,7 @@ impl ArmSupervisor {
         driver.set_gripper_index(inner.config.gripper_index());
         let mut drv: Box<dyn ArmDriver> = Box::new(crate::joint_zero::ZeroOffsetDriver::new(driver, &inner.joint_zero_offsets));
         drv.set_stopped_disable_gate(inner.stopped_disable_gate());
+        drv.set_rest_envelope(inner.rest_pose_envelope());
         let caps = drv.capabilities();
         if caps.load_feedback {
             inner.loads = vec![f32::NAN; inner.config.dof];

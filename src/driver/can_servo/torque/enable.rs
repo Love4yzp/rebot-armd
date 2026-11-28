@@ -107,6 +107,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.refresh_scheduler.reset_sweep();
         self.enable_stop_stamp = None;
         self.enable_frames_sent_any = false;
+        self.last_timeout_unset = None;
         self.attempt_verified_modes_mask = 0;
         self.enable_estop_inhibited()?;
         // Fast-path: only if !pending_rearm && is_enabled && feedback_valid && all state == 1
@@ -664,8 +665,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     }
                     if r.stage == ReadbackStage::Timeout && !r.timeout_mismatch.is_empty() {
                         let info = r.timeout_mismatch;
+                        let (joint, expected, observed) = info.first().unwrap_or((0, 0, 0));
+                        self.last_timeout_unset = Some(info);
                         self.enable_failed();
-                        return Err(ArmDriverError::MotorTimeoutUnset(info));
+                        return Err(ArmDriverError::TimeoutReadbackMismatch {
+                            joint,
+                            expected,
+                            observed,
+                        });
                     }
                     if let Some(pf_j) = self.pos_force.as_ref().map(|p| p.joint) {
                         if self.last_read_drained
@@ -1178,6 +1185,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_tx_deadline = None;
         self.enable_lease_gen = None;
         self.enable_frames_sent_any = false;
+        self.last_timeout_unset = None;
         self.startup_register_check_pending = false;
         self.attempt_verified_modes_mask = 0;
         // confirmed enable with the base modes restored: a new MIT handover arms a new fence

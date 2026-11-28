@@ -621,6 +621,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             write_done_rx_clock: Some(write_done_rx_clock),
                             write_done_offset_ns,
                         });
+                        if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx))
+                            || self.stopped_disable_gate.as_ref().is_some_and(|g| g.is_arm_joint(idx))
+                        {
+                            self.whole_arm_rest_window.reset();
+                        }
                     }
                     Ok((frame, tx_seq_mark, tx_started_mark, tx_offset_ns_mark))
                 }

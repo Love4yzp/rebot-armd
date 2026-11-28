@@ -615,6 +615,10 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
             || self.has_known_partial_enable()
     }
 
+    fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> {
+        self.last_timeout_unset
+    }
+
     fn unconfirmed_disable_joints(&self) -> Vec<usize> {
         (0..self.motor_ids.len())
             .filter(|&i| {
@@ -908,6 +912,45 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         }
         true
     }
+    fn fresh_joint_states_into(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        out: &mut [JointState],
+    ) -> bool {
+        if joints.is_empty() || out.len() < joints.len() {
+            return false;
+        }
+        if self.awaiting_rx_boundary || !self.last_read_drained {
+            return false;
+        }
+        let caps = self.capabilities();
+        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
+            let fresh = self
+                .pose_feedback_instant
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|t| self.since(t) <= max_age)
+                && self
+                    .feedback_queue_bound
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|b| self.since(b) <= max_age);
+            if !fresh {
+                return false;
+            }
+            let Some(s) = self.cached_states.get(i) else {
+                return false;
+            };
+            if !joint_state_valid(s, caps) {
+                return false;
+            }
+            *slot = *s;
+        }
+        true
+    }
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
         out.clear();
         out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t).as_millis().min(u64::MAX as u128) as u64)));
@@ -924,7 +967,15 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     fn set_abort_flag(&mut self, flag: Arc<AtomicBool>) { self.abort_flag = Some(flag); }
     fn set_estop_state(&mut self, state: Arc<crate::rt_core::urgent::EstopState>) { self.estop_state = Some(state); }
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) { self.estop_gate = Some(gate); }
-    fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) { self.stopped_disable_gate = Some(gate); }
+    fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
+        self.stopped_disable_gate = Some(gate);
+        self.whole_arm_rest_window.reset();
+    }
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        self.rest_envelope = Some(envelope);
+        self.rest_pose_window.fill(CausalWindow::default());
+        self.whole_arm_rest_window.reset();
+    }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
     fn mode_switch_ext(&self) -> Option<&dyn ModeSwitchExt> { Some(self) }

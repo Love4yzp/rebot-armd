@@ -382,6 +382,63 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// preserving causal RX provenance (`pose_feedback_instant`, `feedback_queue_bound`, and
     /// observed empty-queue boundary). J7 (gripper) never blocks a rest-pose disable.
     pub(in crate::driver::can_servo) fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
+        let now = self.now();
+        let caps = self.capabilities();
+        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
+        if let Some(env) = self.rest_envelope {
+            if self.motor_ids.is_empty() || env.check_capabilities(caps).is_err() {
+                return RestPoseGateStatus::RefusedNonRest;
+            }
+            let arm_joints = env.arm_joint_indices();
+            let mut missing_fresh = false;
+            let mut total_dev = 0.0f32;
+            for &i in arm_joints {
+                if i >= self.motor_ids.len() {
+                    return RestPoseGateStatus::RefusedNonRest;
+                }
+                let Some(s) = self.cached_states.get(i) else {
+                    return RestPoseGateStatus::RefusedNonRest;
+                };
+                let fresh_pose = self
+                    .pose_feedback_instant
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|t| now.saturating_duration_since(t) <= env.feedback_max_age)
+                    && self
+                        .feedback_queue_bound
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|b| now.saturating_duration_since(b) <= env.feedback_max_age);
+                if fresh_pose {
+                    if !joint_state_valid(s, caps) {
+                        return RestPoseGateStatus::RefusedNonRest;
+                    }
+                    let Ok(dev) = env.check_joint(i, s, caps, None) else {
+                        return RestPoseGateStatus::RefusedNonRest;
+                    };
+                    total_dev += dev;
+                } else {
+                    missing_fresh = true;
+                }
+            }
+            if !missing_fresh && (!total_dev.is_finite() || total_dev > env.max_total_deviation) {
+                return RestPoseGateStatus::RefusedNonRest;
+            }
+            return if drain_incomplete {
+                RestPoseGateStatus::PendingDrainOrWindow
+            } else if missing_fresh {
+                RestPoseGateStatus::StaleOrMissing
+            } else if !self
+                .whole_arm_rest_window
+                .is_confirmed(now, env.feedback_max_age)
+            {
+                RestPoseGateStatus::PendingDrainOrWindow
+            } else {
+                RestPoseGateStatus::Confirmed
+            };
+        }
         let Some(ref gate) = self.stopped_disable_gate else {
             return RestPoseGateStatus::RefusedNonRest;
         };
@@ -392,9 +449,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if arm_joints.is_empty() || self.motor_ids.is_empty() {
             return RestPoseGateStatus::RefusedNonRest;
         }
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         let mut missing_fresh = false;
         let mut window_incomplete = false;
         for &i in arm_joints {
@@ -446,6 +500,69 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// been dispatched a `CMD_DISABLE` frame during an active multi-tick `DisableRequested`
     /// sequence whose initial K=3 rest evidence was already established before the first disable.
     pub(in crate::driver::can_servo) fn evaluate_remaining_arm_joints_rest(&self) -> RemainingRestStatus {
+        let now = self.now();
+        let caps = self.capabilities();
+        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
+        if let Some(env) = self.rest_envelope {
+            if self.motor_ids.is_empty() || env.check_capabilities(caps).is_err() {
+                return RemainingRestStatus::MovedBeyondRest { joint: 0 };
+            }
+            let arm_joints = env.arm_joint_indices();
+            let mut missing_fresh = false;
+            let mut total_dev = 0.0f32;
+            let mut first_remaining: Option<usize> = None;
+            for &i in arm_joints {
+                let already_dispatched = i < 64 && (self.disable_dispatched_mask & (1u64 << i)) != 0;
+                if i >= self.motor_ids.len() {
+                    return RemainingRestStatus::MovedBeyondRest { joint: i };
+                }
+                let Some(s) = self.cached_states.get(i) else {
+                    return RemainingRestStatus::MovedBeyondRest { joint: i };
+                };
+                if already_dispatched {
+                    if s.position.is_finite() && env.rest_positions[i].is_finite() {
+                        total_dev += (s.position - env.rest_positions[i]).abs();
+                    }
+                    continue;
+                }
+                if first_remaining.is_none() {
+                    first_remaining = Some(i);
+                }
+                let fresh_pose = self
+                    .pose_feedback_instant
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|t| now.saturating_duration_since(t) <= env.feedback_max_age)
+                    && self
+                        .feedback_queue_bound
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|b| now.saturating_duration_since(b) <= env.feedback_max_age);
+                if fresh_pose {
+                    if !joint_state_valid(s, caps) {
+                        return RemainingRestStatus::MovedBeyondRest { joint: i };
+                    }
+                    let Ok(dev) = env.check_joint(i, s, caps, None) else {
+                        return RemainingRestStatus::MovedBeyondRest { joint: i };
+                    };
+                    total_dev += dev;
+                } else {
+                    missing_fresh = true;
+                }
+            }
+            if !missing_fresh && (!total_dev.is_finite() || total_dev > env.max_total_deviation) {
+                return RemainingRestStatus::MovedBeyondRest {
+                    joint: first_remaining.unwrap_or(0),
+                };
+            }
+            return if drain_incomplete || missing_fresh {
+                RemainingRestStatus::NeedFreshFeedback
+            } else {
+                RemainingRestStatus::AllAtRest
+            };
+        }
         let Some(ref gate) = self.stopped_disable_gate else {
             return RemainingRestStatus::MovedBeyondRest { joint: 0 };
         };
@@ -456,9 +573,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if arm_joints.is_empty() || self.motor_ids.is_empty() {
             return RemainingRestStatus::MovedBeyondRest { joint: 0 };
         }
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         let mut missing_fresh = false;
         for &i in arm_joints {
             if i < 64 && (self.disable_dispatched_mask & (1u64 << i)) != 0 {

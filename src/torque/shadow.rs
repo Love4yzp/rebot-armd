@@ -172,16 +172,13 @@ pub fn torque_config_from_arm_config(
             VendorKind::Feetech | VendorKind::FashionStar => ControlMode::Position,
             VendorKind::RobStride | VendorKind::GenericGrouped => ControlMode::PositionVelocity,
         };
-        let rest_pos = rest_positions
-            .get(idx)
-            .copied()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        let max_vel = cfg
-            .resting_pose
-            .as_ref()
-            .map(|rp| rp.max_velocity_of(idx))
-            .filter(|v| v.is_finite() && *v > 0.0);
+        let rest_pos = rest_positions.get(idx).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+        let rp = cfg.resting_pose.as_ref();
+        let max_vel = rp.map(|r| r.max_velocity_of(idx)).filter(|v| v.is_finite() && *v > 0.0);
+        let joint_rest_tol = rp
+            .and_then(|r| r.position_tolerances.get(idx).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(rest_tol);
 
         tc.channels[idx] = ChannelConfig {
             id: i,
@@ -193,7 +190,7 @@ pub fn torque_config_from_arm_config(
             vendor,
             desired_mode,
             rest_position_rad: rest_pos,
-            rest_tolerance_rad: if is_gripper { 0.0 } else { rest_tol },
+            rest_tolerance_rad: if is_gripper { 0.0 } else { joint_rest_tol },
             rest_max_velocity_rad_s: max_vel,
             supports_mit_damping: matches!(vendor, VendorKind::Damiao) && !is_gripper,
             damping: DampingConfig::default(),

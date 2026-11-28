@@ -184,7 +184,7 @@ fn rest_pose_tolerance_rad_profile_field_defaults_customizes_and_validates() {
     cfg.rest_pose_tolerance_rad = 0.10;
     let mut rest_pos = vec![0.0; 7];
     rest_pos[1] = -0.50;
-    cfg.resting_pose.as_mut().unwrap().positions = Some(rest_pos);
+    if let Some(rp) = cfg.resting_pose.as_mut() { rp.positions = Some(rest_pos); rp.position_tolerances[1] = 0.10; }
     let mut inner = SupervisorInner::new(cfg);
     enable_torque_admitted(&mut inner).unwrap();
     inner.safety.trigger_fault_coded(FaultCode::Other, FaultReason::Other("test".into()));
@@ -279,13 +279,13 @@ fn executor_fault_at_rest_allows_disable_keeps_latch_and_ignores_gripper() {
     let mut r = ExecRig::new();
     r.arm_now();
 
-    // Gripper wide open (-3.0 rad), arm joints within 0.05 rad of rest (S2: K=3 across >= 2 ticks).
+    // Gripper wide open (-3.0 rad), arm joints within resting_pose envelope (sum 0.18 <= 0.22 rad).
     r.bus.with(|s| {
         s.follow_commands = false;
         s.rx.clear();
         s.pending.clear();
         for j in 0..6 {
-            s.motors[j].q = -0.04;
+            s.motors[j].q = -0.03;
         }
         s.motors[6].q = -3.0;
     });
@@ -293,7 +293,7 @@ fn executor_fault_at_rest_allows_disable_keeps_latch_and_ignores_gripper() {
         r.step_with_feedback();
     }
     assert!((r.fx.core.measured_positions[6] + 3.0).abs() < 0.01, "gripper must be measured open");
-    assert!((r.fx.core.measured_positions[1] + 0.04).abs() < 0.01, "J2 must be measured at -0.04 rad");
+    assert!((r.fx.core.measured_positions[1] + 0.03).abs() < 0.01, "J2 must be measured at -0.03 rad");
 
     r.fx.core.safety.trigger_fault_coded(
         FaultCode::DriverWriteFailed,
@@ -1632,49 +1632,42 @@ fn feetech_fault_reset_routes_through_rest_pose_decision_on_both_owners() {
         cfg
     };
 
-    // 1. Legacy clear_fault at 0.07 rad -> refused by Rule A' with TORQUE_OFF_WOULD_DROP, 0 resets sent.
+    // 1. Legacy clear_fault & disable_torque at 0.09 rad (> resting_pose 0.08 rad) -> refused, 0 resets.
     let reset_legacy = Arc::new(AtomicUsize::new(0));
     let mut inner_l = SupervisorInner::new(make_cfg())
-        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.07, reset_calls: Arc::clone(&reset_legacy) }));
+        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.09, reset_calls: Arc::clone(&reset_legacy) }));
     inner_l.is_torqued = true;
-    inner_l.measured_positions = vec![0.07];
+    inner_l.measured_positions = vec![0.09];
     inner_l.measured_velocities = vec![0.0];
     inner_l.temperatures = vec![30.0];
     inner_l.safety.trigger_fault_coded(FaultCode::HardwareFault, FaultReason::Other("overload".into()));
-    let err_l = inner_l.clear_fault().unwrap_err();
-    assert!(
-        matches!(err_l, SafetyError::TorqueOffWouldDrop { joint: Some(ref j), .. } if j == "joint_1"),
-        "expected TORQUE_OFF_WOULD_DROP on legacy Feetech reset at 0.07 rad, got {err_l:?}"
-    );
+    assert!(matches!(inner_l.clear_fault(), Err(SafetyError::ClearFaultRejected(_))), "clear_fault must refuse off-rest");
+    assert!(matches!(inner_l.disable_torque(), Err(SafetyError::TorqueOffWouldDrop { joint: Some(ref j), .. }) if j == "joint_1"));
     assert_eq!(reset_legacy.load(Ordering::SeqCst), 0, "no hardware reset/torque-off may be sent");
 
-    // 2. RT executor clear_fault_executor at 0.07 rad -> refused by Rule A' with TORQUE_OFF_WOULD_DROP, 0 resets sent.
+    // 2. RT executor clear_fault_executor at 0.09 rad (> 0.08 rad) -> refused, 0 resets sent.
     let reset_exec = Arc::new(AtomicUsize::new(0));
     let mut inner_e = SupervisorInner::new(make_cfg())
-        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.07, reset_calls: Arc::clone(&reset_exec) }));
+        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.09, reset_calls: Arc::clone(&reset_exec) }));
     inner_e.is_torqued = true;
-    inner_e.measured_positions = vec![0.07];
+    inner_e.measured_positions = vec![0.09];
     inner_e.measured_velocities = vec![0.0];
     inner_e.temperatures = vec![30.0];
     inner_e.safety.trigger_fault_coded(FaultCode::HardwareFault, FaultReason::Other("overload".into()));
-    let err_e = inner_e.clear_fault_executor(Instant::now() + Duration::from_secs(1)).unwrap_err();
-    assert!(
-        matches!(err_e, SafetyError::TorqueOffWouldDrop { joint: Some(ref j), .. } if j == "joint_1"),
-        "expected TORQUE_OFF_WOULD_DROP on executor Feetech reset at 0.07 rad, got {err_e:?}"
-    );
+    assert!(matches!(inner_e.clear_fault_executor(Instant::now() + Duration::from_secs(1)), Err(SafetyError::ClearFaultRejected(_))));
     assert_eq!(reset_exec.load(Ordering::SeqCst), 0, "no hardware reset/torque-off may be sent");
 
-    // 3. At 0.02 rad (within 0.05 rad rest tolerance) -> Rule A' allows the reset on both owners.
+    // 3. At 0.07 rad (within resting_pose 0.08 rad tolerance) -> Rule A' allows the reset on both owners.
     let reset_ok = Arc::new(AtomicUsize::new(0));
     let mut inner_ok = SupervisorInner::new(make_cfg())
-        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.02, reset_calls: Arc::clone(&reset_ok) }));
+        .with_driver(Box::new(ResetDisablesArmDriver { pos: 0.07, reset_calls: Arc::clone(&reset_ok) }));
     inner_ok.is_torqued = true;
-    inner_ok.measured_positions = vec![0.02];
+    inner_ok.measured_positions = vec![0.07];
     inner_ok.measured_velocities = vec![0.0];
     inner_ok.temperatures = vec![30.0];
     inner_ok.safety.trigger_fault_coded(FaultCode::HardwareFault, FaultReason::Other("overload".into()));
     let _ = inner_ok.clear_fault(); // sends reset, asks for fresh post-reset feedback
-    assert_eq!(reset_ok.load(Ordering::SeqCst), 1, "reset must be sent when within rest_pose_tolerance_rad");
+    assert_eq!(reset_ok.load(Ordering::SeqCst), 1, "reset must be sent when within resting_pose tolerance");
 }
 
 #[cfg(unix)]
@@ -3382,10 +3375,10 @@ fn robstride_clear_fault_routes_through_rest_pose_gate_and_refuses_raised() {
     inner.lease_enabled = false;
     inner.is_torqued = true;
 
-    // 1. Non-rest pose (J2 = 0.08 rad > 0.05 rad tolerance) with hardware fault on motor 2 ->
+    // 1. Non-rest pose (J2 = 0.12 rad > resting_pose tolerance 0.10 rad) with hardware fault on motor 2 ->
     //    clear_fault refuses with TORQUE_OFF_WOULD_DROP and transmits ZERO type-4 frames!
     for id in 1..=6u8 {
-        let q = if id == 2 { 0.08 } else { 0.0 };
+        let q = if id == 2 { 0.12 } else { 0.0 };
         let flags = if id == 2 { 0x04 } else { 0x00 };
         can.push_rx(make_fb_frame(id, q, flags));
     }
@@ -3396,26 +3389,20 @@ fn robstride_clear_fault_routes_through_rest_pose_gate_and_refuses_raised() {
 
     // Provide another fresh feedback batch for `clear_fault()`'s initial `read_joint_states`.
     for id in 1..=6u8 {
-        let q = if id == 2 { 0.08 } else { 0.0 };
+        let q = if id == 2 { 0.12 } else { 0.0 };
         let flags = if id == 2 { 0x04 } else { 0x00 };
         can.push_rx(make_fb_frame(id, q, flags));
     }
     let err = inner.clear_fault().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            SafetyError::TorqueOffWouldDrop {
-                joint: Some(ref j),
-                ..
-            } if j == "joint_2"
-        ),
-        "RobStride clear_fault away from rest must refuse with TorqueOffWouldDrop, got {err:?}"
-    );
+    assert!(matches!(err, SafetyError::ClearFaultRejected(_)), "RobStride clear_fault away from rest must refuse, got {err:?}");
+    assert!(matches!(inner.disable_torque(), Err(SafetyError::TorqueOffWouldDrop { joint: Some(ref j), .. }) if j == "joint_2"));
     let sent_raised = can.take_tx();
-    assert!(
-        sent_raised.is_empty(),
-        "RobStride clear_fault away from rest must transmit 0 type-4 frames, got {sent_raised:?}"
-    );
+    assert!(sent_raised.is_empty(), "RobStride clear_fault away from rest must transmit 0 type-4 frames, got {sent_raised:?}");
+    // Single fresh at-rest batch (before K=3 confirms) hits Rule A' TorqueOffWouldDrop with 0 frames.
+    clock.advance(Duration::from_millis(10));
+    for id in 1..=6u8 { can.push_rx(make_fb_frame(id, 0.0, if id == 2 { 0x04 } else { 0x00 })); }
+    assert!(matches!(inner.clear_fault(), Err(SafetyError::TorqueOffWouldDrop { .. })));
+    assert!(can.take_tx().is_empty(), "pre-K=3 clear_fault must transmit 0 type-4 frames");
     assert_eq!(inner.safety.epoch_id(), epoch_before);
     assert!(inner.is_torqued);
 
@@ -8350,8 +8337,8 @@ fn r11_b2_holds_never_dropped_on_stale_feedback_or_mit_owner_lost() {
 fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() {
     use armd::TorqueIntent;
 
-    // Part 1: Rest gate refuses when park settles at 0.07 rad (inside wider 0.08 rad static
-    // `resting_pose.position_tolerances`, OUTSIDE strict 0.05 rad `rest_pose_tolerance_rad`!).
+    // Part 1: Rest gate refuses when park settles at 0.12 rad (outside 0.10 rad resting_pose
+    // tolerance), holding torque on and latching WatchdogTimeout with 0 CMD_DISABLE frames.
     {
         let clock = MockClock::new();
         let bus = FakeBus::with_clock(&limits(), clock.clone());
@@ -8365,7 +8352,7 @@ fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() 
                 m.q = 0.0;
                 m.v = 0.0;
             }
-            s.motors[0].q = 0.07; // > 0.05 rad rest_pose_tolerance_rad, < 0.10 rad static policy!
+            s.motors[0].q = 0.12; // > 0.10 rad resting_pose.position_tolerances[0]!
             s.push_all_feedback();
         });
         d.read_joint_states().unwrap();
@@ -8385,16 +8372,16 @@ fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() 
         inner.tick(0.02);
         enable_torque_admitted(&mut inner).unwrap();
 
-        // Trigger watchdog NormalUnload park.
+        // Trigger watchdog NormalUnload park: settle at rest with 15 ms steps (< 20 ms settle so
+        // driver enters AwaitRestGate), then disturb J1 to 0.12 rad (> 0.10 resting_pose limit).
         inner.lease_enabled = true;
         inner.last_heartbeat = Instant::now() - Duration::from_millis(200);
         bus.clear_log();
-        // Tick through park trajectory + 800 ms unload settle (> 20 ms causal settle window so
-        // driver pose feedback stays provably fresh and evaluates the exact 0.07 rad pose).
         for _ in 0..200 {
-            clock.advance(Duration::from_millis(21));
+            let disturbed = inner.disable_pending;
+            clock.advance(Duration::from_millis(if disturbed { 25 } else { 15 }));
             bus.with(|s| {
-                s.motors[0].q = 0.07;
+                s.motors[0].q = if disturbed { 0.12 } else { 0.0 };
                 s.motors[0].v = 0.0;
                 s.push_all_feedback();
             });
@@ -8406,7 +8393,7 @@ fn r11_b3_watchdog_normal_unload_enforces_rest_pose_gate_and_holds_on_refusal() 
         assert_eq!(
             spec_count_damiao_disables(&bus),
             0,
-            "B3: watchdog NormalUnload must NOT bypass rest-pose gate when J1 is at 0.07 > 0.05 rad"
+            "B3: watchdog NormalUnload must NOT bypass rest-pose gate when J1 is at 0.12 > 0.10 rad"
         );
         assert_eq!(
             inner.torque_intent,

@@ -418,12 +418,20 @@ impl SupervisorInner {
                             || self.e_stop_latched.load(Ordering::SeqCst)
                             || matches!(self.safety.state(), SafetyState::EStop);
                         if !live_estop {
-                            if let crate::driver::ArmDriverError::MotorTimeoutUnset(info) = e {
-                                let (clean, message) = self.enter_zero_frame_timeout_unset_refusal(
-                                    info,
-                                    reducer.was_torqued,
-                                    budget.is_some() || reducer.budgeted,
-                                );
+                            if let crate::driver::ArmDriverError::TimeoutReadbackMismatch {
+                                joint,
+                                expected,
+                                observed,
+                            } = e
+                            {
+                                let (clean, info, message) = self
+                                    .enter_zero_frame_timeout_unset_refusal(
+                                        joint,
+                                        expected,
+                                        observed,
+                                        reducer.was_torqued,
+                                        budget.is_some() || reducer.budgeted,
+                                    );
                                 return (
                                     EnableStepOutcome::Failed {
                                         rt_code: if clean {

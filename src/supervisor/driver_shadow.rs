@@ -347,6 +347,7 @@ impl SupervisorInner {
         driver.set_estop_gate(self.estop_gate());
         driver.pos_force_mut().set_external_pos_force_emitter(true);
         driver.set_stopped_disable_gate(self.stopped_disable_gate());
+        driver.set_rest_envelope(self.rest_pose_envelope());
         self.driver_clock = driver.driver_clock();
         self.last_valid_motor_rx = [None; crate::model::MAX_MOTION_DOF];
         self.pending_driver_bus_loss_notify = false;

@@ -1011,6 +1011,12 @@ impl SupervisorInner {
         }
     }
 
+    /// Canonical [`crate::driver::RestPoseEnvelope`] derived from `ArmConfig::resting_pose`
+    /// and injected alongside [`Self::stopped_disable_gate`] into attached drivers.
+    pub fn rest_pose_envelope(&self) -> crate::driver::RestPoseEnvelope {
+        crate::driver::RestPoseEnvelope::from_config(&self.config)
+    }
+
     /// Attaches the executor's authorized-stop generation tracker and updates the bus
     /// driver's `EstopGate` so mid-batch writes also stop on authorized stop requests.
     pub fn attach_stop_requests(&mut self, stops: crate::rt_core::urgent::StopRequests) {

@@ -87,6 +87,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             control_release_id: 0,
             control_release_managed: false,
             rest_pose_window: vec![CausalWindow::default(); dof],
+            whole_arm_rest_window: WholeArmRestWindow::default(),
             motor_enable_seq: vec![0; dof],
             motor_last_enable_tx: vec![None; dof],
             motor_disarmed_after_enable: vec![false; dof],
@@ -107,6 +108,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             send_lease_gen: 0,
             abort_flag: None,
             stopped_disable_gate: None,
+            rest_envelope: None,
             estop_state: None,
             rt_no_sleep: false,
             mit_fence_trip: None,
@@ -145,6 +147,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_tx_deadline: None,
             enable_lease_gen: None,
             enable_frames_sent_any: false,
+            last_timeout_unset: None,
             tx_probe: None,
             last_tx_pf_status: PosForceTxStatus::Unobserved,
             pf_fresh_gen: 0,
@@ -883,6 +886,7 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) abort_flag: Option<Arc<AtomicBool>>,
     /// Supervisor-injected stopped-disable gate enforced at send time for `DisableRequested`.
     pub(in crate::driver::can_servo) stopped_disable_gate: Option<StoppedDisableGate>,
+    pub(in crate::driver::can_servo) rest_envelope: Option<RestPoseEnvelope>,
     /// Authoritative packed E-stop state (`ArmDriver::set_estop_state`).
     pub(in crate::driver::can_servo) estop_state: Option<Arc<crate::rt_core::urgent::EstopState>>,
     /// Strict non-sleeping RT mode (`ArmDriver::set_rt_mode`), disables retry sleeps on WouldBlock.
@@ -1049,8 +1053,10 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// True once the owner has called `begin_control_release`, preventing receive passes from
     /// advancing `control_release_id` independently.
     pub(in crate::driver::can_servo) control_release_managed: bool,
-    /// Per-motor K=3 causal confirmation window for rest pose (the ONLY strict evidence gate).
+    /// Per-motor K=3 causal confirmation window for rest pose (used when no envelope is set).
     pub(in crate::driver) rest_pose_window: Vec<CausalWindow>,
+    /// Whole-arm K=3 causal confirmation window enforcing the canonical [`RestPoseEnvelope`].
+    pub(in crate::driver) whole_arm_rest_window: WholeArmRestWindow,
     /// `rx_seq` snapshot when `CMD_ENABLE` was transmitted for motor `i`.
     pub(in crate::driver::can_servo) motor_enable_seq: Vec<u64>,
     /// Per-axis `(rx_seq, tx_started)` boundary captured at the most recent `CMD_ENABLE`
@@ -1181,6 +1187,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_lease_gen: Option<u64>,
     /// True once at least one `CMD_ENABLE` frame has been transmitted in the current enable attempt.
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
+    /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.
+    pub(in crate::driver::can_servo) last_timeout_unset: Option<MotorTimeoutUnsetInfo>,
     /// Active/confirmed CAN transmit probe recorded for clearing `CAN_TX_STALLED` (zero alloc).
     pub(in crate::driver::can_servo) tx_probe: Option<TxProbeState>,
     /// Attempt-scoped J7 position-force freshness status observed in the most recent bounded TX pass.

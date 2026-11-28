@@ -38,6 +38,8 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     control_release_managed: bool,
     /// Per-motor K=3 causal rest-pose evidence window.
     pub(in crate::driver) rest_pose_window: Vec<CausalWindow>,
+    /// Whole-arm K=3 causal confirmation window enforcing the canonical [`RestPoseEnvelope`].
+    pub(in crate::driver) whole_arm_rest_window: WholeArmRestWindow,
     /// True once the most recent RX receive/drain pass reached an empty queue (`Timeout`/`WouldBlock`).
     last_read_drained: bool,
     /// True while a pre-disable RX drain did not complete (zero budget without drained state, or
@@ -48,6 +50,7 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     abort_flag: Option<Arc<AtomicBool>>,
     estop_gate: Option<crate::rt_core::urgent::EstopGate>,
     stopped_disable_gate: Option<StoppedDisableGate>,
+    rest_envelope: Option<RestPoseEnvelope>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +79,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             control_release_id: 0,
             control_release_managed: false,
             rest_pose_window: vec![CausalWindow::default(); dof],
+            whole_arm_rest_window: WholeArmRestWindow::default(),
             last_read_drained: false,
             awaiting_rx_boundary: false,
             fault_flags: vec![0; dof],
@@ -83,6 +87,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             abort_flag: None,
             estop_gate: None,
             stopped_disable_gate: None,
+            rest_envelope: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +139,60 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     }
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
+        let now = self.now();
+        let caps = self.capabilities();
+        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
+        if let Some(env) = self.rest_envelope {
+            if env.check_capabilities(caps).is_err() {
+                return RestPoseGateStatus::RefusedNonRest;
+            }
+            let arm_joints = env.arm_joint_indices();
+            let mut missing_fresh = false;
+            let mut total_dev = 0.0f32;
+            for &i in arm_joints {
+                let Some(s) = self.cached_states.get(i) else {
+                    return RestPoseGateStatus::RefusedNonRest;
+                };
+                let fresh = self
+                    .pose_feedback_instant
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|t| now.saturating_duration_since(t) <= env.feedback_max_age)
+                    && self
+                        .feedback_queue_bound
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|b| now.saturating_duration_since(b) <= env.feedback_max_age);
+                if fresh {
+                    if !joint_state_valid(s, caps) {
+                        return RestPoseGateStatus::RefusedNonRest;
+                    }
+                    let Ok(dev) = env.check_joint(i, s, caps, None) else {
+                        return RestPoseGateStatus::RefusedNonRest;
+                    };
+                    total_dev += dev;
+                } else {
+                    missing_fresh = true;
+                }
+            }
+            if !missing_fresh && (!total_dev.is_finite() || total_dev > env.max_total_deviation) {
+                return RestPoseGateStatus::RefusedNonRest;
+            }
+            return if drain_incomplete {
+                RestPoseGateStatus::PendingDrainOrWindow
+            } else if missing_fresh {
+                RestPoseGateStatus::StaleOrMissing
+            } else if !self
+                .whole_arm_rest_window
+                .is_confirmed(now, env.feedback_max_age)
+            {
+                RestPoseGateStatus::PendingDrainOrWindow
+            } else {
+                RestPoseGateStatus::Confirmed
+            };
+        }
         let Some(ref gate) = self.stopped_disable_gate else {
             return RestPoseGateStatus::RefusedNonRest;
         };
@@ -144,9 +203,6 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if arm_joints.is_empty() {
             return RestPoseGateStatus::RefusedNonRest;
         }
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         let mut missing_fresh = false;
         let mut window_incomplete = false;
         for &i in arm_joints {
@@ -282,6 +338,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 self.last_feedback_instant[idx] = None;
                                 self.feedback_queue_bound[idx] = None;
                                 self.rest_pose_window[idx].reset();
+                                if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                                    self.whole_arm_rest_window.reset();
+                                }
                                 self.feedback_continuity_epoch[idx] =
                                     self.feedback_continuity_epoch[idx].wrapping_add(1);
                                 #[cfg(not(target_arch = "wasm32"))]
@@ -314,6 +373,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 Ok(mapped) => mapped,
                                 Err(reject) => {
                                     self.rest_pose_window[idx].reset();
+                                    if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                                        self.whole_arm_rest_window.reset();
+                                    }
                                     #[cfg(not(target_arch = "wasm32"))]
                                     if self.shadow_staging.is_enabled()
                                         && idx < crate::torque::MAX_CHANNELS
@@ -350,6 +412,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                             };
                             if boundary_check == RestBoundaryCheck::OffsetDrifted {
                                 self.rest_pose_window[idx].reset();
+                                if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                                    self.whole_arm_rest_window.reset();
+                                }
                                 let (cur_rx, cur_off) = self.capture_rx_clock_sample(decode_now);
                                 self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
                                     write_done: decode_now,
@@ -407,14 +472,60 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                 RestBoundaryCheck::OffsetDrifted => unreachable!(),
                                 RestBoundaryCheck::InSettle => {
                                     self.rest_pose_window[idx].reset();
+                                    if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                                        self.whole_arm_rest_window.reset();
+                                    }
                                 }
                                 RestBoundaryCheck::Satisfied => {
                                     self.pose_feedback_instant[idx] = Some(rx_at);
-                                    if let Some(ref gate) = self.stopped_disable_gate {
+                                    let caps = self.capabilities();
+                                    if let Some(env) = self.rest_envelope {
+                                        if env.is_arm_joint(idx) {
+                                            if !self.awaiting_rx_boundary
+                                                && self.rx_empty_instant.is_some()
+                                                && joint_state_valid(&self.cached_states[idx], caps)
+                                            {
+                                                let rec = self.whole_arm_rest_window.observe_arm_sample(
+                                                    idx,
+                                                    rx_at,
+                                                    release_id,
+                                                    decode_offset_ns,
+                                                    &env,
+                                                    &self.cached_states,
+                                                    &self.pose_feedback_instant,
+                                                    &self.feedback_queue_bound,
+                                                    caps,
+                                                );
+                                                if rec == WindowRecord::OffsetDrifted {
+                                                    window_offset_drifted = true;
+                                                    let (cur_rx, cur_off) =
+                                                        self.capture_rx_clock_sample(decode_now);
+                                                    self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
+                                                        write_done: decode_now,
+                                                        write_done_rx_clock: Some(cur_rx),
+                                                        write_done_offset_ns: cur_off,
+                                                    });
+                                                }
+                                                if env.check_joint(idx, &self.cached_states[idx], caps, None).is_ok() {
+                                                    let _ = self.rest_pose_window[idx].record_agree(
+                                                        rx_at,
+                                                        release_id,
+                                                        env.feedback_max_age,
+                                                        decode_offset_ns,
+                                                    );
+                                                } else {
+                                                    self.rest_pose_window[idx].record_disagree();
+                                                }
+                                            } else {
+                                                self.whole_arm_rest_window.reset();
+                                                self.rest_pose_window[idx].record_disagree();
+                                            }
+                                        }
+                                    } else if let Some(ref gate) = self.stopped_disable_gate {
                                         if gate.is_arm_joint(idx) {
                                             if !self.awaiting_rx_boundary
                                                 && self.rx_empty_instant.is_some()
-                                                && joint_state_valid(&self.cached_states[idx], self.capabilities())
+                                                && joint_state_valid(&self.cached_states[idx], caps)
                                                 && gate.joint_at_rest(idx, feedback.position)
                                             {
                                                 if self.rest_pose_window[idx].record_agree(
@@ -490,6 +601,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                     if self.awaiting_rx_boundary {
                         self.awaiting_rx_boundary = false;
                         self.rest_pose_window.fill(CausalWindow::default());
+                        self.whole_arm_rest_window.reset();
                     }
                     break;
                 }
@@ -722,6 +834,46 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         true
     }
 
+    fn fresh_joint_states_into(
+        &self,
+        joints: &[usize],
+        max_age: Duration,
+        out: &mut [JointState],
+    ) -> bool {
+        if joints.is_empty() || out.len() < joints.len() {
+            return false;
+        }
+        if self.awaiting_rx_boundary || !self.last_read_drained {
+            return false;
+        }
+        let caps = self.capabilities();
+        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
+            let fresh = self
+                .pose_feedback_instant
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|t| self.since(t) <= max_age)
+                && self
+                    .feedback_queue_bound
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|b| self.since(b) <= max_age);
+            if !fresh {
+                return false;
+            }
+            let Some(s) = self.cached_states.get(i) else {
+                return false;
+            };
+            if !joint_state_valid(s, caps) {
+                return false;
+            }
+            *slot = *s;
+        }
+        true
+    }
+
     fn is_feedback_valid(&self) -> bool {
         if self.last_feedback_instant.is_empty() {
             return false;
@@ -843,6 +995,13 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
         self.stopped_disable_gate = Some(gate);
+        self.whole_arm_rest_window.reset();
+    }
+
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        self.rest_envelope = Some(envelope);
+        self.rest_pose_window.fill(CausalWindow::default());
+        self.whole_arm_rest_window.reset();
     }
 
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> {
@@ -1077,6 +1236,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
                 &self.limits,
             );
             self.rest_pose_window[i].reset();
+            if self.rest_envelope.is_some_and(|e| e.is_arm_joint(i)) {
+                self.whole_arm_rest_window.reset();
+            }
             let t0 = Instant::now();
             let cpu0 = crate::diagnostics::tick::thread_cpu_ns();
             let res = self.can.transmit(&frame);

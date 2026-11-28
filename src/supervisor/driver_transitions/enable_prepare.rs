@@ -663,9 +663,18 @@ impl SupervisorInner {
                     timeout_unset: None,
                 }
             }
-            Err(crate::driver::ArmDriverError::MotorTimeoutUnset(info)) => {
-                let (clean, message) =
-                    self.enter_zero_frame_timeout_unset_refusal(info, was_torqued, budgeted);
+            Err(crate::driver::ArmDriverError::TimeoutReadbackMismatch {
+                joint,
+                expected,
+                observed,
+            }) => {
+                let (clean, info, message) = self.enter_zero_frame_timeout_unset_refusal(
+                    joint,
+                    expected,
+                    observed,
+                    was_torqued,
+                    budgeted,
+                );
                 EnableStepOutcome::Failed {
                     rt_code: if clean {
                         "MOTOR_TIMEOUT_UNSET"

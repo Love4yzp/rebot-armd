@@ -598,6 +598,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     Ok(mapped) => mapped,
                     Err(reject) => {
                         self.rest_pose_window[idx].reset();
+                        if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                            self.whole_arm_rest_window.reset();
+                        }
                         if self.mit_expiry_recovery_active && idx < MAX_MODE_JOINTS {
                             self.mit_expiry_axes[idx].observe_untimestamped_feedback();
                         }
@@ -635,6 +638,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 if boundary_check == RestBoundaryCheck::OffsetDrifted {
                     self.rest_pose_window[idx].reset();
+                    if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                        self.whole_arm_rest_window.reset();
+                    }
                     if self.mit_expiry_recovery_active && idx < MAX_MODE_JOINTS {
                         self.mit_expiry_axes[idx].observe_untimestamped_feedback();
                     }
@@ -766,19 +772,63 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     RestBoundaryCheck::OffsetDrifted => unreachable!(),
                     RestBoundaryCheck::InSettle => {
                         self.rest_pose_window[idx].reset();
+                        if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
+                            self.whole_arm_rest_window.reset();
+                        }
                     }
                     RestBoundaryCheck::Satisfied => {
                         self.pose_feedback_instant[idx] = Some(rx_at);
-                        if let Some(ref gate) = self.stopped_disable_gate {
-                            // Rest pose is judged from fresh causal feedback on arm joints (J1–J6)
-                            // ONLY; J7 (gripper) never gates rest-pose disable.
+                        let caps = self.capabilities();
+                        let release_id = self.control_release_id;
+                        if let Some(env) = self.rest_envelope {
+                            if env.is_arm_joint(idx) {
+                                if !self.awaiting_rx_boundary
+                                    && queue_bound.is_some()
+                                    && joint_state_valid(&self.cached_states[idx], caps)
+                                {
+                                    let rec = self.whole_arm_rest_window.observe_arm_sample(
+                                        idx,
+                                        rx_at,
+                                        release_id,
+                                        decode_offset_ns,
+                                        &env,
+                                        &self.cached_states,
+                                        &self.pose_feedback_instant,
+                                        &self.feedback_queue_bound,
+                                        caps,
+                                    );
+                                    if rec == WindowRecord::OffsetDrifted {
+                                        window_offset_drifted = true;
+                                        let (cur_rx, cur_off) = self.capture_rx_clock_sample(decode_now);
+                                        self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
+                                            write_done: decode_now,
+                                            write_done_rx_clock: Some(cur_rx),
+                                            write_done_offset_ns: cur_off,
+                                        });
+                                    }
+                                    if env.check_joint(idx, &self.cached_states[idx], caps, None).is_ok() {
+                                        let _ = self.rest_pose_window[idx].record_agree(
+                                            rx_at,
+                                            release_id,
+                                            env.feedback_max_age,
+                                            decode_offset_ns,
+                                        );
+                                    } else {
+                                        self.rest_pose_window[idx].record_disagree();
+                                    }
+                                } else {
+                                    self.whole_arm_rest_window.reset();
+                                    self.rest_pose_window[idx].record_disagree();
+                                }
+                            }
+                        } else if let Some(ref gate) = self.stopped_disable_gate {
+                            // Direct driver-only unit tests without an injected RestPoseEnvelope.
                             if gate.is_arm_joint(idx) {
                                 if !self.awaiting_rx_boundary
                                     && queue_bound.is_some()
-                                    && joint_state_valid(&self.cached_states[idx], self.capabilities())
+                                    && joint_state_valid(&self.cached_states[idx], caps)
                                     && gate.joint_at_rest(idx, feedback.position)
                                 {
-                                    let release_id = self.control_release_id;
                                     if self.rest_pose_window[idx].record_agree(
                                         rx_at,
                                         release_id,
@@ -894,6 +944,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.last_feedback_instant.fill(None);
             self.pose_feedback_instant.fill(None);
             self.rest_pose_window.fill(CausalWindow::default());
+            self.whole_arm_rest_window.reset();
             self.pf_last_fresh_feedback = None;
             let boundary_now = self.now();
             self.last_enable_command = Some(boundary_now);
