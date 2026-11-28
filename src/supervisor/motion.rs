@@ -1448,11 +1448,10 @@ impl SupervisorInner {
             }
         }
 
-        let reuse = prepared.filter(|p| {
+        let reuse_candidate = prepared.filter(|p| {
             duration_secs.is_none()
                 && p.start == self.commanded_positions
                 && p.measured.len() == self.measured_positions.len()
-                && p.measured.iter().zip(&self.measured_positions).all(|(a, b)| (a - b).abs() < 1e-4)
                 && p.v0 == self.commanded_velocities
                 && p.target == target_positions
                 && p.limits.as_slice() == limits
@@ -1462,6 +1461,28 @@ impl SupervisorInner {
                 && (!self.power.is_static_restricted() || p.static_restricted)
                 && p.checked_workspace == self.workspace_policy().is_some()
         });
+        let reuse = match reuse_candidate {
+            Some(p) if p.checked_workspace => {
+                match self.check_measured_start_bridge_rt(
+                    p.return_cert.as_ref(),
+                    &p.measured,
+                    &p.start,
+                    &p.target,
+                    "plan",
+                ) {
+                    Ok(()) => Some(p),
+                    Err(MeasuredStartFenceErr::PlanStale) => {
+                        return Err(MotionError::PlanStale("measured pose drifted or bridge incompatible with plan certificate".into()).into());
+                    }
+                    Err(MeasuredStartFenceErr::WorkspaceViolation) => {
+                        let d = self.workspace_violation.clone().unwrap_or_default();
+                        let limit = d.constraint_id.clone().unwrap_or_else(|| "workspace".into());
+                        return Err(SafetyError::WorkspaceViolation { limit, value: 0.0, bound: 0.0, point: 0, detail: Box::new(d) }.into());
+                    }
+                }
+            }
+            other => other,
+        };
         let (traj, power_scale) = if let Some(exact) = exact_traj {
             exact
         } else if let Some(p) = reuse {

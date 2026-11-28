@@ -218,12 +218,11 @@ pub struct PlanSlot {
     pub motion: Option<super::requests::motion::PreparedMotionSlot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub replay_approach: Option<crate::replay::PreparedReplayApproach>,
-    /// True when this slot's motion plan was validated under active static-overload restriction.
+    pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub static_restricted: bool,
 }
 
 impl Default for PlanSlot {
-    /// A slot with a [`MAX_PATH_SAMPLES`] path buffer (pre-touched by the allocation).
     fn default() -> Self { Self::with_path_capacity(MAX_PATH_SAMPLES) }
 }
 
@@ -235,41 +234,36 @@ impl PlanSlot {
             motion: None,
             #[cfg(not(target_arch = "wasm32"))]
             replay_approach: None,
+            return_cert: None,
             static_restricted: false,
         }
     }
 
-    /// Payload bytes reserved by this slot's [`PreparedPath`] buffers.
     pub fn payload_bytes(&self) -> usize { self.path.payload_bytes() }
 
-    /// Stages a primitive that reads no path (the path, prepared motion slot, and replay approach are cleared).
     pub fn set(&mut self, p: Primitive) {
         self.primitive = p;
         self.path.clear();
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = None;
-        }
+        { self.replay_approach = None; }
+        self.return_cert = None;
         self.static_restricted = false;
     }
 
-    /// Stages a slot the worker prepared (`PLAN_TOO_LARGE`: nothing staged; the slot is empty).
     pub fn copy_from(&mut self, other: &PlanSlot) -> Result<(), &'static str> {
         self.primitive = Primitive::None;
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = None;
-        }
+        { self.replay_approach = None; }
+        self.return_cert = None;
         self.static_restricted = false;
         self.path.copy_from(&other.path)?;
         self.primitive = other.primitive;
         self.motion = other.motion;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = other.replay_approach;
-        }
+        { self.replay_approach = other.replay_approach; }
+        self.return_cert = other.return_cert;
         self.static_restricted = other.static_restricted;
         Ok(())
     }

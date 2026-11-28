@@ -318,14 +318,11 @@ pub struct TrackingRuntime {
     /// Total workspace sweep evaluations consumed on the most recent tick across
     /// primary evaluation and any rejection fallback.
     pub last_tick_sweep_evals: usize,
-    /// Rejection-fallback braking ramp in progress: the issued output keeps stepping
-    /// toward this hold pose within the active limits, one tick at a time, until it
-    /// is at rest (also while the rejection fault is latched).
     pub fallback_ramp: Option<FallbackRamp>,
-    /// True after a tracking rejection fallback finished braking (or stopped infeasible at the
-    /// last confirmed issued pose) while the rejection fault stays latched on an `Armed` arm.
-    /// Cleared on E-stop, FailedHold, clear_fault, or any new motion.
     pub holding_fallback_pose: bool,
+    pub park_workspace_refusal_origin: bool,
+    pub park_workspace_refusal_action_id: Option<u64>,
+    pub park_hold_active: bool,
     /// Reference rest sample: a fresh measured arm position of an earlier control tick, with
     /// the receive time of its newest joint sample, kept while the arm stays within
     /// tolerance of it (`SupervisorInner::note_tracking_position_sample`): stationarity
@@ -374,13 +371,8 @@ pub(crate) struct TrackingRetiredBuffers {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct FallbackRamp {
-    /// Hold pose the ramp brakes toward (measured pose at the rejection, jaw command kept).
     pub hold: Vec<f32>,
-    /// The rejection happened during park (`NormalUnload`): validate against the park
-    /// keep-out-only workspace and its escape depths.
     pub keepout_only: bool,
-    /// Output limits in force when the motion was rejected (its speed_scale / servo caps);
-    /// every braking tick uses them, also after the hold has cleared the motion.
     pub limits: Vec<crate::model::JointLimit>,
 }
 
@@ -438,11 +430,25 @@ fn fmt_ws_failure_rt(
         WorkspaceFailureKindRt::TerminalNoProgress { slot, depth, start_depth, .. } => {
             write!(f, "{prefix} (slot {slot}, start depth {:.3} m, end depth {:.3} m; move makes no net return toward the workspace)", start_depth.max(0.0), depth)
         }
+        WorkspaceFailureKindRt::ReturnCertificate { witness, .. } => write!(f, "{prefix} (slot {}, seg {}, {:?})", witness.slot, witness.segment, witness.kind),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FallbackStepErr {
+    #[inline]
+    pub fn is_geometric_workspace_refusal(&self) -> bool {
+        use crate::chain::WorkspaceFailureKindRt as K;
+        let ws = match *self {
+            Self::WorkspaceStartViolation(f)
+            | Self::WorkspaceStepViolation(f)
+            | Self::WorkspaceMeasuredViolation(f)
+            | Self::WorkspaceMeasuredSweepViolation(f) => f,
+            _ => return false,
+        };
+        matches!(ws.kind, K::Constraint { .. } | K::BudgetExceeded { .. } | K::TerminalNoProgress { .. } | K::ReturnCertificate { .. })
+    }
+
     /// Writes this error into `w` using [`crate::chain::WorkspaceEvaluator::write_failure_rt`]
     /// (owned by `WorkspaceFailure`) when workspace metadata is available, zero-alloc.
     pub fn write_with_evaluator(
@@ -1190,6 +1196,9 @@ impl TrackingRuntime {
         }
         retired.fallback_ramp = self.fallback_ramp.take();
         self.holding_fallback_pose = false;
+        self.park_workspace_refusal_origin = false;
+        self.park_workspace_refusal_action_id = None;
+        self.park_hold_active = false;
         retired
     }
 
@@ -1224,6 +1233,9 @@ impl TrackingRuntime {
             self.recycle_fallback_ramp(old);
         }
         self.holding_fallback_pose = false;
+        self.park_workspace_refusal_origin = false;
+        self.park_workspace_refusal_action_id = None;
+        self.park_hold_active = false;
     }
 
     /// Nominal history entry for an output issued this tick against nominal `q_d`: `q_d`
@@ -1305,6 +1317,7 @@ pub(crate) struct PendingFallbackInline {
     pub step: Result<ValidatedFallbackInline, FallbackStepErr>,
     pub ramp: FallbackRamp,
     pub other_depths_rev: Option<(u64, usize)>,
+    pub fresh_meas: bool,
 }
 
 /// Stack-allocated zero-allocation tracking evaluation result for RT ticks (`dof <= MAX_MOTION_DOF`).
@@ -2186,7 +2199,9 @@ impl crate::supervisor::SupervisorInner {
                         continue 'cand;
                     }
                     bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
-                    if fresh_meas {
+                    let stationary_park_hold = self.tracking.park_hold_active
+                        && !arm_indices.iter().any(|&j| q_cand[j].to_bits() != prev_q[j].to_bits());
+                    if fresh_meas && !stationary_park_hold {
                         if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_lead") {
                             if is_final_cand {
                                 last_err = Some(TrackingRejectRt::Workspace(f));
@@ -2973,48 +2988,22 @@ impl crate::supervisor::SupervisorInner {
         };
         if dof > MAX_DOF {
             self.ws_eval_bufs = bufs;
-            return PendingFallbackInline {
-                step: Err(FallbackStepErr::InvalidInputs),
-                ramp,
-                other_depths_rev,
-            };
+            return PendingFallbackInline { step: Err(FallbackStepErr::InvalidInputs), ramp, other_depths_rev, fresh_meas };
         }
         let mut prev_q_arr = [0.0_f32; MAX_DOF];
-        let has_prev_q = self
-            .tracking
-            .last_issued_positions
-            .as_deref()
+        let has_prev_q = self.tracking.last_issued_positions.as_deref()
             .is_some_and(|v| v.len() == dof && v.iter().all(|q| q.is_finite()));
-        if has_prev_q {
-            prev_q_arr[..dof].copy_from_slice(self.tracking.last_issued_positions.as_deref().unwrap());
-        }
+        if has_prev_q { prev_q_arr[..dof].copy_from_slice(self.tracking.last_issued_positions.as_deref().unwrap()); }
         let mut prev_v_arr = [0.0_f32; MAX_DOF];
-        if let Some(v) = self
-            .tracking
-            .last_issued_velocities
-            .as_deref()
-            .filter(|v| v.len() == dof && v.iter().all(|q| q.is_finite()))
-        {
+        if let Some(v) = self.tracking.last_issued_velocities.as_deref().filter(|v| v.len() == dof && v.iter().all(|q| q.is_finite())) {
             prev_v_arr[..dof].copy_from_slice(v);
         }
         let step = self.tracking_fallback_step_inline_with_bufs(
-            has_prev_q.then(|| &prev_q_arr[..dof]),
-            &prev_v_arr[..dof],
-            depths.as_ref(),
-            &ramp.hold,
-            ramp.keepout_only,
-            dt,
-            ramp.limits.as_slice(),
-            fresh_meas,
-            budget,
-            &mut bufs,
+            has_prev_q.then(|| &prev_q_arr[..dof]), &prev_v_arr[..dof], depths.as_ref(),
+            &ramp.hold, ramp.keepout_only, dt, ramp.limits.as_slice(), fresh_meas, budget, &mut bufs,
         );
         self.ws_eval_bufs = bufs;
-        PendingFallbackInline {
-            step,
-            ramp,
-            other_depths_rev,
-        }
+        PendingFallbackInline { step, ramp, other_depths_rev, fresh_meas }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3076,6 +3065,8 @@ impl crate::supervisor::SupervisorInner {
 
         let candidates: &[bool] = if fresh_meas { &[false, true] } else { &[true] };
         let mut last_err: Option<FallbackStepErr> = None;
+        let mut first_geom_ws_err: Option<FallbackStepErr> = None;
+        let mut cert_budget = crate::chain::RtCertBudget::default_rt();
         for &brake_only in candidates {
             let mut q_c = [0.0_f32; MAX_DOF];
             q_c[..dof].copy_from_slice(q_hold);
@@ -3090,27 +3081,17 @@ impl crate::supervisor::SupervisorInner {
                 } else {
                     match crate::supervisor::SupervisorInner::bounded_servo_step(pq[j], q_hold[j], pv, dt, lim) {
                         Some((q_s, _, _)) => q_s,
-                        None => {
-                            last_err = Some(FallbackStepErr::NoBoundedStep { joint: (j + 1) as u8 });
-                            feasible = false;
-                            break;
-                        }
+                        None => { last_err = Some(FallbackStepErr::NoBoundedStep { joint: (j + 1) as u8 }); feasible = false; break; }
                     }
                 };
                 q_c[j] = q;
             }
-            if !feasible {
-                continue;
-            }
+            if !feasible { continue; }
             if let Some(h) = self.torque_guard.hold {
                 let j = h.joint;
                 if arm_indices.contains(&j) {
-                    if (q_c[j] - pq[j]) * h.sign > 1e-6 {
-                        q_c[j] = pq[j];
-                    }
-                    if (pq[j] - h.hold_q) * h.sign <= 1e-6 && (q_c[j] - h.hold_q) * h.sign > 1e-5 {
-                        q_c[j] = h.hold_q;
-                    }
+                    if (q_c[j] - pq[j]) * h.sign > 1e-6 { q_c[j] = pq[j]; }
+                    if (pq[j] - h.hold_q) * h.sign <= 1e-6 && (q_c[j] - h.hold_q) * h.sign > 1e-5 { q_c[j] = h.hold_q; }
                 }
             }
             if let Err(e) = Self::fallback_dynamics_ok_inline(&arm_indices, pq, prev_v, &q_c[..dof], dt, active_limits) {
@@ -3119,35 +3100,24 @@ impl crate::supervisor::SupervisorInner {
             }
             let moves = arm_indices.iter().any(|&j| q_c[j].to_bits() != pq[j].to_bits());
             let check_meas = fresh_meas && (moves || !brake_only);
-            match self.fallback_workspace_check_inline(
-                Some(pq),
-                prev_ws_min_depths,
-                &q_c[..dof],
-                keepout_only,
-                check_meas,
-                budget,
-                bufs,
+            match self.fallback_workspace_check_inline_cert(
+                Some(pq), prev_ws_min_depths, &q_c[..dof], keepout_only, check_meas, budget, &mut cert_budget, bufs,
             ) {
                 Ok(ws) => {
                     let mut velocities = [0.0_f32; MAX_DOF];
-                    for i in 0..dof {
-                        velocities[i] = ((f64::from(q_c[i]) - f64::from(pq[i])) / dt) as f32;
-                    }
+                    for i in 0..dof { velocities[i] = ((f64::from(q_c[i]) - f64::from(pq[i])) / dt) as f32; }
                     let done = arm_indices.iter().all(|&j| {
                         q_c[j].to_bits() == pq[j].to_bits() && (brake_only || (q_c[j] - q_hold[j]).abs() <= 1e-5)
                     });
-                    return Ok(ValidatedFallbackInline {
-                        positions: q_c,
-                        velocities,
-                        dof,
-                        ws_min_depths_rev: ws,
-                        done,
-                    });
+                    return Ok(ValidatedFallbackInline { positions: q_c, velocities, dof, ws_min_depths_rev: ws, done });
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    if e.is_geometric_workspace_refusal() && first_geom_ws_err.is_none() { first_geom_ws_err = Some(e); }
+                    last_err = Some(e);
+                }
             }
         }
-        Err(last_err.unwrap_or(FallbackStepErr::NoFeasibleStep))
+        Err(first_geom_ws_err.or(last_err).unwrap_or(FallbackStepErr::NoFeasibleStep))
     }
 
     fn fallback_dynamics_ok_inline(
@@ -3184,26 +3154,27 @@ impl crate::supervisor::SupervisorInner {
 
     #[allow(clippy::too_many_arguments)]
     fn fallback_workspace_check_inline(
-        &self,
-        prev: Option<&[f32]>,
-        prev_depths: Option<&(u64, crate::kinematics::SlotBuf)>,
-        q: &[f32],
-        keepout_only: bool,
-        fresh_meas: bool,
-        budget: &mut usize,
-        bufs: &mut crate::chain::EvalBufs,
+        &self, prev: Option<&[f32]>, prev_depths: Option<&(u64, crate::kinematics::SlotBuf)>,
+        q: &[f32], keepout_only: bool, fresh_meas: bool, budget: &mut usize, bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<Option<(u64, usize)>, FallbackStepErr> {
+        let mut cert_budget = crate::chain::RtCertBudget::default_rt();
+        self.fallback_workspace_check_inline_cert(prev, prev_depths, q, keepout_only, fresh_meas, budget, &mut cert_budget, bufs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fallback_workspace_check_inline_cert(
+        &self, prev: Option<&[f32]>, prev_depths: Option<&(u64, crate::kinematics::SlotBuf)>,
+        q: &[f32], keepout_only: bool, fresh_meas: bool, budget: &mut usize,
+        cert_budget: &mut crate::chain::RtCertBudget, bufs: &mut crate::chain::EvalBufs,
     ) -> Result<Option<(u64, usize)>, FallbackStepErr> {
         use crate::chain::WorkspaceEvaluator;
         use crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
 
-        let Some((ws_full, cam)) = self.workspace_policy() else {
-            return Ok(None);
-        };
+        let Some((ws_full, cam)) = self.workspace_policy() else { return Ok(None); };
         if !bufs.can_eval_rt(&self.config.arm_model, ws_full, cam, self.config.tcp_offset, keepout_only) {
             if self.rt_executor_owned {
                 return Err(FallbackStepErr::WorkspaceStepViolation(crate::chain::WorkspaceFailureRt {
-                    kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
-                    phase: "tracking_fallback",
+                    kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"), phase: "tracking_fallback",
                 }));
             }
             bufs.prepare_for(&self.config.arm_model, ws_full, cam, self.config.tcp_offset);
@@ -3214,28 +3185,34 @@ impl crate::supervisor::SupervisorInner {
             if self.rt_executor_owned {
                 eval.recycle(bufs);
                 return Err(FallbackStepErr::WorkspaceStepViolation(crate::chain::WorkspaceFailureRt {
-                    kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
-                    phase: "tracking_fallback",
+                    kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"), phase: "tracking_fallback",
                 }));
             }
             bufs.tracking_staged_ws.resize(n, 0.0);
         }
         let res = (|| {
             let mut committed = None;
+            let mut md_copy = [0.0f64; crate::kinematics::MAX_STACK_WORKSPACE_SLOTS];
+            let mut c0_copy = [0.0f64; crate::kinematics::MAX_STACK_WORKSPACE_SLOTS];
             if let Some(pq) = prev {
                 eval.eval_into_slice_rt(pq, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_fallback")
                     .map_err(FallbackStepErr::WorkspaceStartViolation)?;
                 match prev_depths {
-                    Some((rev, md)) if *rev == self.workspace_revision && md.as_slice().len() == n => {
-                        bufs.scratch_cand_min_d[..n].copy_from_slice(md.as_slice());
-                    }
+                    Some((rev, md)) if *rev == self.workspace_revision && md.as_slice().len() == n => bufs.scratch_cand_min_d[..n].copy_from_slice(md.as_slice()),
                     _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
                 }
-                eval.sweep_linear_step_rt(
-                    pq, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
-                    "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
-                    &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps,
-                ).map_err(FallbackStepErr::WorkspaceStepViolation)?;
+                if n <= crate::kinematics::MAX_STACK_WORKSPACE_SLOTS {
+                    md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+                    c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
+                    eval.certify_linear_step_rt(pq, q, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, "tracking_fallback", bufs)
+                        .map_err(FallbackStepErr::WorkspaceStepViolation)?;
+                    bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]);
+                } else {
+                    eval.sweep_linear_step_rt(pq, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
+                        "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
+                        &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps)
+                        .map_err(FallbackStepErr::WorkspaceStepViolation)?;
+                }
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                 committed = Some((self.workspace_revision, n));
             }
@@ -3243,11 +3220,18 @@ impl crate::supervisor::SupervisorInner {
             eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_fallback")
                 .map_err(FallbackStepErr::WorkspaceMeasuredViolation)?;
             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-            eval.sweep_linear_step_rt(
-                &self.measured_positions, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
-                "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
-                &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps,
-            ).map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
+            if n <= crate::kinematics::MAX_STACK_WORKSPACE_SLOTS {
+                md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+                c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
+                eval.certify_linear_step_rt(&self.measured_positions, q, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, "tracking_fallback", bufs)
+                    .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
+                bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]);
+            } else {
+                eval.sweep_linear_step_rt(&self.measured_positions, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
+                    "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
+                    &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps)
+                    .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
+            }
             if committed.is_none() {
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                 committed = Some((self.workspace_revision, n));

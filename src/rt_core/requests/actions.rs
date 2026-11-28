@@ -1733,6 +1733,7 @@ pub struct PreparedCartesianAction {
     pub measured_start: Vec<f32>,
     pub input: PlanInput,
     pub resolved: ResolvedCartesianLegs,
+    pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub tag: Option<String>,
     pub expected_duration_s: f64,
 }
@@ -1990,6 +1991,7 @@ impl PreparedCartesianAction {
             duration_s: path.duration, power_scale: self.input.power.as_ref().map(|_| path.power_scale),
             approach_then, lock_j7_hold: false,
         });
+        slot.return_cert = self.return_cert;
         slot.static_restricted = self.input.static_restricted;
         Ok(slot)
     }
@@ -2967,14 +2969,13 @@ fn prepare_move_common(
             } else {
                 Err(None)
             };
-            let direct = match motion::plan_cartesian_opts_from_measured(&input, Some(&snap.measured_positions), goal, speed, opts) {
-                Ok(d) => d,
-                Err(e) => {
-                    let hint = matches!(&e, MotionError::IkBranchFlip { .. })
-                        && motion::solve_goal_joints(&input, &goal, opts, &seeds)
-                            .ok()
-                            .is_some_and(|q| joint_goal_feasible_off_lock(snap, &q));
-                    return Err((ArmError::from(e), hint));
+            let half_rel = relative.then(|| SupervisorInner::half_relative_goal(&input, &spec)).flatten();
+            let (direct, return_cert) = match SupervisorInner::plan_cartesian_certified_off_lock(&input, Some(&snap.measured_positions), goal, speed, opts, half_rel) {
+                Ok(pair) => pair,
+                Err((arm_err, is_flip)) => {
+                    let hint = is_flip
+                        && motion::solve_goal_joints(&input, &goal, opts, &seeds).ok().is_some_and(|q| joint_goal_feasible_off_lock(snap, &q));
+                    return Err((arm_err, hint));
                 }
             };
             let pre = match &approach {
@@ -3006,6 +3007,7 @@ fn prepare_move_common(
                 measured_start: snap.measured_positions.clone(),
                 input,
                 resolved,
+                return_cert,
                 tag,
                 expected_duration_s,
             }))
@@ -3039,8 +3041,9 @@ fn prepare_move_common(
             let approach_use = if same_side { "move_to_precise" } else { "" };
             let scope = Some(crate::model::PlanningScope::arm_only(&snap.env.config));
             let (prepared_quintic, approach_leg, approach_outcome, expected_duration_s) =
-                prepare_joint_motion_off_lock(snap, &target, &jsnap.limits, approach_use, approach_req, scope)
-                    .map_err(no_hint)?;
+                prepare_joint_motion_off_lock(snap, &target, &jsnap.limits, approach_use, approach_req, scope).map_err(|e| {
+                    if relative { SupervisorInner::attach_relative_joint_advice_off_lock(&input, &spec, opts, &seeds, &jsnap, e, |ht| prepare_joint_motion_off_lock(snap, ht, &jsnap.limits, approach_use, approach_req, scope).is_ok()) } else { e }
+                }).map_err(no_hint)?;
             Ok(PreparedMoveAction::Joint(PreparedJointAction {
                 kind: if relative {
                     PreparedActionKind::MoveRelativeJoint
@@ -3262,23 +3265,14 @@ pub(crate) fn fit_quintic_power_off_lock(
 }
 
 fn workspace_samples_and_check_off_lock(
-    traj: &crate::trajectory::MultiJointQuinticTrajectory,
-    start: &[f32],
-    measured: Option<&[f32]>,
-    ws: &WorkspacePolicy,
-    cam: &crate::model::CameraMount,
-    arm: &crate::chain::ArmModel,
-    tcp_offset: [f64; 3],
+    traj: &crate::trajectory::MultiJointQuinticTrajectory, _start: &[f32], measured: Option<&[f32]>,
+    ws: &WorkspacePolicy, cam: &crate::model::CameraMount, arm: &crate::chain::ArmModel, tcp_offset: [f64; 3],
 ) -> Result<Vec<Vec<f32>>, ArmError> {
-    let knots: Vec<f64> = (0..=20).map(|k| traj.duration * k as f64 / 20.0).collect();
-    let at = |t: f64| traj.sample(t).positions;
-    let travel = |t0: f64, t1: f64| traj.travel_bound(t0, t1);
-    let eps = crate::kinematics::WORKSPACE_EPS;
-    let samples = SupervisorInner::keepout_sweep_with_tcp_measured(
-        arm, ws, cam, tcp_offset, eps, measured, &at, &travel, &knots, crate::supervisor::MAX_KEEPOUT_EVALS_PER_PLAN,
-    )?;
-    SupervisorInner::check_path_with_tcp_measured(arm, ws, cam, tcp_offset, eps, measured, start, samples.iter().map(Vec::as_slice))?;
-    Ok(samples)
+    let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(arm, ws, cam, tcp_offset);
+    eval.certify_quintic_from_measured(measured, traj, 0, 0, "sweep").map_err(|f| {
+        if f.return_witness.is_some() { crate::chain::workspace_failure_to_detailed_arm_error(&f, None) } else { SafetyError::from_workspace(f).into() }
+    })?;
+    Ok(SupervisorInner::trajectory_samples(traj))
 }
 
 pub(crate) fn check_quintic_workspace_off_lock(
@@ -3351,22 +3345,17 @@ pub(crate) fn build_prepared_quintic_off_lock(
     if let Some(sc) = scope {
         motion::check_quintic_planning_limits(&traj, &cfg.limits, sc)?;
     }
-    if let Some(ws) = snap.env.workspace_policy.as_ref() {
-        check_quintic_workspace_from_measured_off_lock(&traj, &snap.commanded_positions, Some(&snap.measured_positions), ws, &cfg.camera_mount, &cfg.arm_model, cfg.tcp_offset)?;
-    }
+    let return_cert = if let Some(ws) = snap.env.workspace_policy.as_ref() {
+        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+        Some(eval.certify_quintic_from_measured(Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
+            if f.return_witness.is_some() { crate::chain::workspace_failure_to_detailed_arm_error(&f, None) } else { SafetyError::from_workspace(f).into() }
+        })?)
+    } else { None };
     Ok(PreparedQuintic {
-        start: snap.commanded_positions.clone(),
-        measured: snap.measured_positions.clone(),
-        v0: snap.commanded_velocities.clone(),
-        target: target.to_vec(),
-        limits: limits.to_vec(),
-        workspace_revision: snap.env.workspace_revision,
-        tcp_offset: cfg.tcp_offset,
-        power: snap.env.power_budget.clone(),
-        static_restricted: snap.owner.static_restricted,
-        checked_workspace: snap.env.workspace_policy.is_some(),
-        traj,
-        power_scale,
+        start: snap.commanded_positions.clone(), measured: snap.measured_positions.clone(), v0: snap.commanded_velocities.clone(),
+        target: target.to_vec(), limits: limits.to_vec(), workspace_revision: snap.env.workspace_revision, tcp_offset: cfg.tcp_offset,
+        power: snap.env.power_budget.clone(), static_restricted: snap.owner.static_restricted, checked_workspace: snap.env.workspace_policy.is_some(),
+        return_cert, traj, power_scale,
     })
 }
 
@@ -3580,8 +3569,8 @@ fn install_move_cartesian_slot_rt(
     let mut last_buf = [0.0f32; MAX_DOF];
     last_buf[..dof].copy_from_slice(last_slice);
     if let Some(m) = measured_start {
-        check_measured_fresh(inner, &m[..dof], &last_buf[..dof], "plan")
-            .map_err(|r| CommitRefusal::code(r.code))?;
+        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), &m[..dof], &start[..dof], &last_buf[..dof], "plan")
+            .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
     }
     check_cartesian_path_planning_rt(inner, dof, &post_q[..post_dof], slot.path.samples())?;
     if inner.gravity_comp.is_some() {
@@ -5343,8 +5332,9 @@ fn install_macro_child_slot_rt(
             let mut last_buf = [0.0f32; MAX_DOF];
             last_buf[..dof].copy_from_slice(last_slice);
             if has_measured_start {
-                check_measured_fresh(inner, &measured_start[..dof], &last_buf[..dof], "plan")
-                    .map_err(|r| CommitRefusal::code(r.code))?;
+                let mut cmd_buf = [0.0f32; MAX_DOF]; cmd_buf[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
+                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], "plan")
+                    .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
             }
             check_cartesian_path_planning_rt(inner, dof, &inner.commanded_positions, slot.path.samples())?;
             inner.check_prepared_fresh_static(stamp.admission.estop_epoch)?;
