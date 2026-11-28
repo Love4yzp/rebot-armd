@@ -1338,8 +1338,6 @@ pub struct EvalBufs {
     pub(crate) tracking_staged_ws: Vec<f64>,
     pub(crate) tracking_staged_other: Vec<f64>,
     pub(crate) world_caps: Vec<([f64; 3], [f64; 3], f64)>,
-    pub(crate) cert_min_d: Vec<f64>,
-    pub(crate) cert_caps: Vec<workspace_certificate::IvCap>,
 }
 
 impl EvalBufs {
@@ -1372,24 +1370,18 @@ impl EvalBufs {
         ensure_f64(&mut self.scratch_cm, need_slots);
         ensure_f64(&mut self.scratch_min_d, need_slots);
         ensure_f64(&mut self.scratch_cand_min_d, need_slots);
-        ensure_f64(&mut self.cert_min_d, need_slots);
         ensure_f64(&mut self.tracking_staged_ws, need_slots);
         ensure_f64(&mut self.tracking_staged_other, need_slots);
         ensure_f64(&mut self.geom_bounds, need_geoms);
-        ensure_f64(&mut self.sweep_slab, RT_SWEEP_POOL_SLOTS * need_slots);
+        ensure_f64(&mut self.sweep_slab, RT_SWEEP_POOL_SLOTS.max(MAX_CELLS_PER_SEGMENT + 2) * need_slots);
         if self.sweep_stack.capacity() < RT_SWEEP_POOL_SLOTS {
             self.sweep_stack.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_stack.len());
         }
         if self.sweep_free.capacity() < RT_SWEEP_POOL_SLOTS {
             self.sweep_free.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_free.len());
         }
-        if need_caps > crate::model::MAX_LINK_CAPSULES {
-            if self.world_caps.capacity() < need_caps {
-                self.world_caps.reserve(need_caps - self.world_caps.len());
-            }
-            if self.cert_caps.capacity() < need_caps {
-                self.cert_caps.reserve(need_caps - self.cert_caps.len());
-            }
+        if need_caps > crate::model::MAX_LINK_CAPSULES && self.world_caps.capacity() < need_caps {
+            self.world_caps.reserve(need_caps - self.world_caps.len());
         }
         let reuse_spare = self
             .min_depths_spare
@@ -1430,8 +1422,7 @@ impl EvalBufs {
             || (need_caps > crate::model::MAX_LINK_CAPSULES
                 && (self.capsules.capacity() < need_caps
                     || self.cap_reaches.capacity() < need_caps
-                    || self.world_caps.capacity() < need_caps
-                    || self.cert_caps.capacity() < need_caps))
+                    || self.world_caps.capacity() < need_caps))
             || (need_ko > crate::model::MAX_KEEPOUT_BOXES && self.keepouts.capacity() < need_ko)
             || (need_pairs > crate::model::MAX_SELF_COLLISION_PAIRS && self.self_pairs.capacity() < need_pairs)
         { return false; }
@@ -1441,7 +1432,6 @@ impl EvalBufs {
         let n = num_geoms * (7 + need_ko) + reach_slots + need_pairs;
         self.scratch_c0.len() >= n && self.scratch_c1.len() >= n && self.scratch_cm.len() >= n
             && self.scratch_min_d.len() >= n && self.scratch_cand_min_d.len() >= n
-            && self.cert_min_d.len() >= n
             && self.geom_bounds.len() >= num_geoms && self.sweep_slab.len() >= (MAX_CELLS_PER_SEGMENT + 2) * n
             && self.sweep_stack.capacity() > 0 && self.sweep_free.capacity() >= 2
     }

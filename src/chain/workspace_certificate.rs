@@ -17,8 +17,12 @@ use crate::trajectory::{MultiJointQuinticTrajectory, QuinticPolynomial};
 
 /// Maximum chronological cell evaluations per segment.
 pub const MAX_CELLS_PER_SEGMENT: usize = 8;
-/// RT inline slot cap for `ReturnCertificate` entry history & RT tick cap accounting.
+/// RT inline slot cap for RT tick cap accounting (`8 cells × 256 slots × 8 joints`).
 pub const MAX_RT_CERT_SLOTS: usize = k::MAX_STACK_WORKSPACE_SLOTS;
+/// Maximum simultaneously intruding slots tracked inline in a `Copy` [`ReturnCertificate`].
+/// Keeps `ReturnCertificate` compact (~288 B instead of >1 KB) while supporting arbitrary
+/// workspace slot counts (`u16::MAX`) with zero overflow when `<= 32` slots intrude at entry.
+pub const MAX_CERT_INTRUDING_SLOTS: usize = 32;
 /// RT joint cap (`MAX_CHAIN_JOINTS` = 8).
 pub const MAX_RT_CERT_JOINTS: usize = MAX_CHAIN_JOINTS;
 /// Total RT proof work cap across all candidates per tick: 8 cells × 256 slots × 8 joints.
@@ -76,8 +80,8 @@ pub enum CertCurveKind {
     Quintic,
 }
 
-/// `Copy` certificate attached to prepared motion/Cartesian payloads and checked against the
-/// live `measured -> commanded` bridge at commit time (0 heap allocations on RT).
+/// Compact `Copy` certificate (~288 B) attached to prepared motion/Cartesian payloads and checked
+/// against the live `measured -> commanded` bridge at commit time (0 heap allocations on RT).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReturnCertificate {
     pub curve: CertCurveKind,
@@ -85,12 +89,13 @@ pub struct ReturnCertificate {
     pub authority_epoch: u64,
     pub dof: u8,
     pub num_slots: u16,
-    pub slots_overflow: bool,
     pub start_outside: bool,
-    /// Conservative upper bound on entry depth assumptions at the start of the certified curve
-    /// (after the preparation bridge). At install time, live bridge exit depth lower bound must
-    /// satisfy: clear slots stay `<= WORKSPACE_EPS`, intruding slots have `m_live >= entry - tol`.
-    pub entry_min_depth_m: [f32; MAX_RT_CERT_SLOTS],
+    pub intruding_overflow: bool,
+    pub num_intruding: u8,
+    /// Sorted `(slot_index, req_entry_m)` pairs for slots that entered the certified plan
+    /// intruding (`entry_d > eps`), with `req_entry_m` rounded UP in `f32`. Every other slot in
+    /// `0..num_slots` entered clear (`m_live <= eps` required at install time).
+    pub intruding_slots: [(u16, f32); MAX_CERT_INTRUDING_SLOTS],
 }
 
 impl ReturnCertificate {
@@ -101,15 +106,16 @@ impl ReturnCertificate {
             authority_epoch,
             dof,
             num_slots: 0,
-            slots_overflow: false,
             start_outside: false,
-            entry_min_depth_m: [0.0; MAX_RT_CERT_SLOTS],
+            intruding_overflow: false,
+            num_intruding: 0,
+            intruding_slots: [(0, 0.0); MAX_CERT_INTRUDING_SLOTS],
         }
     }
 
     /// Builds a compact `Copy` certificate from per-slot entry minimum depths and per-slot required
-    /// live entry floor (`req_entry_m[s]` = minimum `m_live` that keeps every off-thread cell proof
-    /// sound; clear entry slots `entry <= eps` are encoded as `-1.0`).
+    /// live entry floor (`req_entry_m[s]` = minimum `m_live` keeping every off-thread cell proof
+    /// sound). Works for arbitrary workspace slot counts up to `u16::MAX`.
     pub fn from_entry_depths(
         curve: CertCurveKind,
         workspace_revision: u64,
@@ -121,26 +127,31 @@ impl ReturnCertificate {
     ) -> Self {
         let mut cert = Self::empty(curve, workspace_revision, authority_epoch, dof);
         cert.start_outside = start_outside;
-        if entry_min_depths.len() > MAX_RT_CERT_SLOTS {
-            cert.slots_overflow = true;
-            cert.num_slots = entry_min_depths.len().min(u16::MAX as usize) as u16;
+        if entry_min_depths.len() > usize::from(u16::MAX) {
+            cert.intruding_overflow = true;
+            cert.num_slots = u16::MAX;
             return cert;
         }
         cert.num_slots = entry_min_depths.len() as u16;
-        for (i, dst) in cert.entry_min_depth_m.iter_mut().take(entry_min_depths.len()).enumerate() {
-            let entry_d = entry_min_depths[i];
+        let mut count = 0usize;
+        for (i, &entry_d) in entry_min_depths.iter().enumerate() {
             if !entry_d.is_finite() {
-                *dst = f32::INFINITY;
-            } else if entry_d <= k::WORKSPACE_EPS {
-                // Sentinel < 0: slot entered clear (`m_live <= eps` required at install time).
-                *dst = -1.0;
-            } else {
-                // Intruding entry: require `m_live > eps && m_live >= req` (rounded UP in f32).
+                cert.intruding_overflow = true;
+                break;
+            }
+            if entry_d > k::WORKSPACE_EPS {
+                if count >= MAX_CERT_INTRUDING_SLOTS {
+                    cert.intruding_overflow = true;
+                    break;
+                }
                 let req = req_entry_m.get(i).copied().unwrap_or(entry_d).max(0.0);
                 let v = if req.is_finite() { req as f32 } else { f32::INFINITY };
-                *dst = if v.is_finite() && f64::from(v) < req { v.next_up() } else { v };
+                let rounded_up = if v.is_finite() && f64::from(v) < req { v.next_up() } else { v };
+                cert.intruding_slots[count] = (i as u16, rounded_up);
+                count += 1;
             }
         }
+        cert.num_intruding = count as u8;
         cert
     }
 }
@@ -1022,8 +1033,6 @@ impl WorkspaceEvaluator<'_> {
         m_in: &[f64],
         m_out: &mut [f64],
         mut req_out: Option<&mut [f64]>,
-        world_caps: &mut Vec<([f64; 3], [f64; 3], f64)>,
-        cert_caps: &mut Vec<IvCap>,
     ) -> CellOutcome {
         let n = self.total_slots;
         let arm_dof = self.model.arm_dof();
@@ -1044,6 +1053,7 @@ impl WorkspaceEvaluator<'_> {
         let mut end_travel_half = 0.0f64;
         for j in 0..arm_dof { end_travel_half += self.end_reach[j] * dq_half[j]; }
         let mut first_unresolved: Option<(usize, f64, f64, f64, f64)> = None;
+        let any_cell_intruding = Self::any_outside(&m_in[..n]);
 
         let du = (u_b - u_a).abs();
         let mut apply = |slot: usize, siv: SlotIv| -> Option<CellOutcome> {
@@ -1070,30 +1080,39 @@ impl WorkspaceEvaluator<'_> {
         };
 
         // 1. End-link points (end_origin, check_points_end_m, camera_mount).
-        // Precompute midpoint Jacobian Lipschitz bounds `dJ_bound[j]` (100% sound centered-form
-        // velocity tightening eliminating interval-FK wrapping across cancelling joint velocities).
+        // Precompute midpoint Jacobian Lipschitz bounds `dJ_bound[j]` only when any slot is intruding
+        // (clear slots prove via Case 1 without directional derivatives, saving ~3-5x work on large workspaces).
         let mut g_axis = [0.0f64; MAX_CHAIN_JOINTS];
         let mut dj_bound = [0.0f64; MAX_CHAIN_JOINTS];
         let mut qd_mid = [0.0f64; MAX_CHAIN_JOINTS];
         let mut qd_max = [0.0f64; MAX_CHAIN_JOINTS];
         let mut dqd_half = [0.0f64; MAX_CHAIN_JOINTS];
-        if let Some(ref mf) = mid_f {
-            for j in 0..arm_dof {
-                g_axis[j] = k::norm(&mf.axes[j]).next_up();
-                qd_mid[j] = 0.5 * (qd_iv[j].lo + qd_iv[j].hi);
-                qd_max[j] = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
-                dqd_half[j] = qd_iv[j].half_width();
-            }
-            for j in 0..arm_dof {
-                let mut sum_le = 0.0f64;
-                for k_idx in 0..=j { sum_le += g_axis[k_idx] * dq_half[k_idx]; }
-                let mut sum_gt = 0.0f64;
-                for k_idx in (j + 1)..arm_dof { sum_gt += self.end_reach[k_idx] * dq_half[k_idx]; }
-                dj_bound[j] = (self.end_reach[j] * sum_le + g_axis[j] * sum_gt).next_up();
+        if any_cell_intruding {
+            if let Some(ref mf) = mid_f {
+                for j in 0..arm_dof {
+                    g_axis[j] = k::norm(&mf.axes[j]).next_up();
+                    qd_mid[j] = 0.5 * (qd_iv[j].lo + qd_iv[j].hi);
+                    qd_max[j] = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
+                    dqd_half[j] = qd_iv[j].half_width();
+                }
+                for j in 0..arm_dof {
+                    let mut sum_le = 0.0f64;
+                    for k_idx in 0..=j { sum_le += g_axis[k_idx] * dq_half[k_idx]; }
+                    let mut sum_gt = 0.0f64;
+                    for k_idx in (j + 1)..arm_dof { sum_gt += self.end_reach[k_idx] * dq_half[k_idx]; }
+                    dj_bound[j] = (self.end_reach[j] * sum_le + g_axis[j] * sum_gt).next_up();
+                }
             }
         }
         for (gi, local) in self.end_locals.iter().enumerate() {
-            let (mut p_iv, mut v_iv) = ivf.transform_frame_point(FrameRef::End, local, &qd_iv);
+            let base = gi * self.slots_per_geom;
+            let geom_intr = any_cell_intruding
+                && m_in[base..base + self.slots_per_geom].iter().any(|&d| d > k::WORKSPACE_EPS);
+            let (mut p_iv, mut v_iv) = if geom_intr {
+                ivf.transform_frame_point(FrameRef::End, local, &qd_iv)
+            } else {
+                (iv3_add(&ivf.end_p, &iv_mat_vec_const(&ivf.end_r, local)), [Iv::zero(); 3])
+            };
             if let Some(ref mf) = mid_f {
                 let pm = mf.end.transform_point(local);
                 let pad = (end_travel_half + 1e-12).next_up();
@@ -1101,31 +1120,37 @@ impl WorkspaceEvaluator<'_> {
                     let ball = Iv::new((pm[ax] - pad).next_down(), (pm[ax] + pad).next_up());
                     if let Some(tight) = p_iv[ax].intersect(ball) { p_iv[ax] = tight; }
                 }
-                let mut vm = [0.0f64; 3];
-                let mut verr = [1e-12f64; 3];
-                for j in 0..arm_dof {
-                    let r_m = k::sub(&pm, &mf.origins[j]);
-                    let jj = k::cross(&mf.axes[j], &r_m);
-                    let dj_term = (dj_bound[j] * qd_max[j]).next_up();
+                if geom_intr {
+                    let mut vm = [0.0f64; 3];
+                    let mut verr = [1e-12f64; 3];
+                    for j in 0..arm_dof {
+                        let r_m = k::sub(&pm, &mf.origins[j]);
+                        let jj = k::cross(&mf.axes[j], &r_m);
+                        let dj_term = (dj_bound[j] * qd_max[j]).next_up();
+                        for ax in 0..3 {
+                            vm[ax] += jj[ax] * qd_mid[j];
+                            verr[ax] += dj_term + (jj[ax].abs() * dqd_half[j]).next_up();
+                        }
+                    }
                     for ax in 0..3 {
-                        vm[ax] += jj[ax] * qd_mid[j];
-                        verr[ax] += dj_term + (jj[ax].abs() * dqd_half[j]).next_up();
+                        let vpad = (verr[ax] * (1.0 + 1e-12)).next_up();
+                        let vball = Iv::new((vm[ax] - vpad).next_down(), (vm[ax] + vpad).next_up());
+                        if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
                     }
                 }
-                for ax in 0..3 {
-                    let vpad = (verr[ax] * (1.0 + 1e-12)).next_up();
-                    let vball = Iv::new((vm[ax] - vpad).next_down(), (vm[ax] + vpad).next_up());
-                    if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
-                }
             }
-            let base = gi * self.slots_per_geom;
-            if let Some(v) = apply(base, SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: Some(v_iv[2]) }) { return v; }
+            let dv_opt = |ax: usize, neg: bool| -> Option<Iv> {
+                geom_intr.then(|| if neg { v_iv[ax].neg() } else { v_iv[ax] })
+            };
+            if let Some(v) = apply(base, SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: dv_opt(2, false) }) { return v; }
             for ax in 0..3 {
-                if let Some(v) = apply(base + 1 + ax, SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: Some(v_iv[ax]) }) { return v; }
-                if let Some(v) = apply(base + 4 + ax, SlotIv { clr: Iv::point(self.box_hi[ax]).sub(p_iv[ax]), dclr: Some(v_iv[ax].neg()) }) { return v; }
+                if let Some(v) = apply(base + 1 + ax, SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: dv_opt(ax, false) }) { return v; }
+                if let Some(v) = apply(base + 4 + ax, SlotIv { clr: Iv::point(self.box_hi[ax]).sub(p_iv[ax]), dclr: dv_opt(ax, true) }) { return v; }
             }
             for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
-                if let Some(v) = apply(base + 7 + bi, point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi)) { return v; }
+                let mut siv = point_keepout_iv(&p_iv, &v_iv, kb_lo, kb_hi);
+                if !geom_intr { siv.dclr = None; }
+                if let Some(v) = apply(base + 7 + bi, siv) { return v; }
             }
         }
 
@@ -1133,16 +1158,10 @@ impl WorkspaceEvaluator<'_> {
         let n_caps = self.capsules.len();
         let mut stack_ic = [IvCap::default(); crate::model::MAX_LINK_CAPSULES];
         let mut stack_mc = [([0.0f64; 3], [0.0f64; 3], 0.0f64); crate::model::MAX_LINK_CAPSULES];
-        let (icaps, mcaps): (&mut [IvCap], &mut [([f64; 3], [f64; 3], f64)]) = if n_caps <= stack_ic.len() {
-            (&mut stack_ic[..n_caps], &mut stack_mc[..n_caps])
-        } else {
-            if cert_caps.capacity() < n_caps || world_caps.capacity() < n_caps {
-                return CellOutcome::Unresolved { slot: 0, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
-            }
-            cert_caps.resize(n_caps, IvCap::default());
-            world_caps.resize(n_caps, ([0.0; 3], [0.0; 3], 0.0));
-            (cert_caps.as_mut_slice(), world_caps.as_mut_slice())
-        };
+        if n_caps > stack_ic.len() {
+            return CellOutcome::Unresolved { slot: 0, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
+        }
+        let (icaps, mcaps) = (&mut stack_ic[..n_caps], &mut stack_mc[..n_caps]);
         for (ci, (fr_opt, a_loc, b_loc, radius)) in self.capsules.iter().enumerate() {
             let Some(fr) = *fr_opt else {
                 return CellOutcome::Unresolved { slot: (self.num_end_pts + ci) * self.slots_per_geom, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
@@ -1273,7 +1292,6 @@ impl WorkspaceEvaluator<'_> {
             || bufs.scratch_c1.len() < n
             || bufs.scratch_cm.len() < n
             || bufs.scratch_cand_min_d.len() < n
-            || bufs.cert_min_d.len() < n
             || bufs.sweep_slab.len() < (MAX_CELLS_PER_SEGMENT + 2) * n
         {
             return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("certificate RT scratch undersized"), phase });
@@ -1285,6 +1303,7 @@ impl WorkspaceEvaluator<'_> {
         let mut last_unres: Option<(usize, f64, f64, f64, f64)> = None;
         let mut q_mid = [0.0f32; MAX_CHAIN_JOINTS];
         let dof = match *curve { CurveRef::Linear { dof, .. } | CurveRef::Quintic { dof, .. } => dof };
+        let m_out_off = MAX_CELLS_PER_SEGMENT * n;
 
         loop {
             if seg_cells >= MAX_CELLS_PER_SEGMENT || !budget.charge_cell(n, arm_dof) {
@@ -1315,14 +1334,12 @@ impl WorkspaceEvaluator<'_> {
                 &bufs.scratch_c0[..n],
                 &bufs.scratch_c1[..n],
                 &bufs.scratch_cand_min_d[..n],
-                &mut bufs.cert_min_d[..n],
+                &mut bufs.sweep_slab[m_out_off..m_out_off + n],
                 req_entry.as_deref_mut(),
-                &mut bufs.world_caps,
-                &mut bufs.cert_caps,
             );
             match outcome {
                 CellOutcome::Proved => {
-                    bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.cert_min_d[..n]);
+                    bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.sweep_slab[m_out_off..m_out_off + n]);
                     if sp == 0 {
                         break;
                     }
@@ -1758,7 +1775,7 @@ impl WorkspaceEvaluator<'_> {
         let n = self.total_slots;
         if cert.workspace_revision != workspace_revision
             || usize::from(cert.num_slots) != n
-            || cert.slots_overflow
+            || cert.intruding_overflow
         {
             return Err(BridgeVerifyErr::PlanStale);
         }
@@ -1802,22 +1819,32 @@ impl WorkspaceEvaluator<'_> {
             }
         }
 
-        // 4. Require resulting slot history `m_live` to satisfy `cert`'s entry assumptions:
-        //    - clear entry (`entry < 0`) -> `m_live <= eps`
-        //    - intruding entry (`entry >= 0`) -> `m_live > eps && m_live >= entry` (so every cell proof stays sound)
+        // 4. Require resulting slot history `m_live` to satisfy `cert`'s sparse entry assumptions:
+        //    - intruding slot `(s, req)` -> `m_live > eps && m_live >= req`
+        //    - all other slots -> `m_live <= eps`
+        let n_intr = usize::from(cert.num_intruding);
+        if n_intr > MAX_CERT_INTRUDING_SLOTS {
+            return Err(BridgeVerifyErr::PlanStale);
+        }
+        let intr = &cert.intruding_slots[..n_intr];
+        let mut cursor = 0usize;
         for s in 0..n {
-            let entry = f64::from(cert.entry_min_depth_m[s]);
             let m_live = bufs.scratch_cand_min_d[s];
-            if !entry.is_finite() || !m_live.is_finite() {
+            if !m_live.is_finite() {
                 return Err(BridgeVerifyErr::PlanStale);
             }
-            if entry < 0.0 {
-                if m_live > k::WORKSPACE_EPS {
+            if cursor < n_intr && usize::from(intr[cursor].0) == s {
+                let req = f64::from(intr[cursor].1);
+                cursor += 1;
+                if !req.is_finite() || m_live <= k::WORKSPACE_EPS || m_live < req {
                     return Err(BridgeVerifyErr::PlanStale);
                 }
-            } else if m_live <= k::WORKSPACE_EPS || m_live < entry {
+            } else if m_live > k::WORKSPACE_EPS {
                 return Err(BridgeVerifyErr::PlanStale);
             }
+        }
+        if cursor != n_intr {
+            return Err(BridgeVerifyErr::PlanStale);
         }
         Ok(())
     }
