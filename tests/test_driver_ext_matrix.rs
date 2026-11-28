@@ -8,6 +8,7 @@ use std::net::UdpSocket;
 use armd::driver::{
     ArmDriver, DamiaoArmDriver, FashionStarArmDriver, FeetechArmDriver, RobStrideArmDriver,
 };
+use armd::joint_zero::ZeroOffsetDriver;
 use armd::sim_driver::SimArmDriver;
 use armd::transport::{MockCanTransport, MockTransport};
 
@@ -74,6 +75,23 @@ fn follower_accessor_matrix() {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut sm = SimArmDriver::connect(&format!("udp://{}", sock.local_addr().unwrap()), 7).unwrap();
     assert_matrix("Sim", &mut sm, sim);
+
+    // Production always holds `ZeroOffsetDriver(follower)`, which adds `joint_zero` while
+    // forwarding the inner driver's remaining extensions (Fable M1).
+    let with_jzero = |mut row: [bool; 9]| {
+        row[8] = T;
+        row
+    };
+    let mut dm_w = ZeroOffsetDriver::new(Box::new(dm), &[0.0; 7]);
+    assert_matrix("Damiao (ZeroOffsetDriver)", &mut dm_w, with_jzero(damiao));
+    let mut ft_w = ZeroOffsetDriver::new(Box::new(ft), &[0.0; 6]);
+    assert_matrix("Feetech (ZeroOffsetDriver)", &mut ft_w, with_jzero(legacy));
+    let mut fs_w = ZeroOffsetDriver::new(Box::new(fs), &[0.0; 6]);
+    assert_matrix("FashionStar (ZeroOffsetDriver)", &mut fs_w, with_jzero(legacy));
+    let mut rs_w = ZeroOffsetDriver::new(Box::new(rs), &[0.0; 6]);
+    assert_matrix("RobStride (ZeroOffsetDriver)", &mut rs_w, with_jzero(legacy));
+    let mut sm_w = ZeroOffsetDriver::new(Box::new(sm), &[0.0; 7]);
+    assert_matrix("Sim (ZeroOffsetDriver)", &mut sm_w, with_jzero(sim));
 }
 
 #[test]
