@@ -871,16 +871,21 @@ impl SupervisorInner {
     ) -> Result<(), crate::chain::WorkspaceFailureRt> {
         let n = eval.total_slots;
         let start_out = crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]);
-        let mut md_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
+        let mut orig_md = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
+        let mut cert_md = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
         let mut c0_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
         if start_out {
             if n > crate::chain::MAX_RT_CERT_SLOTS {
                 return Err(Self::rt_unverified_failure(phase, true));
             }
-            md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            orig_md[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            cert_md[..n].copy_from_slice(&orig_md[..n]);
             c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
-            eval.certify_linear_step_rt(a, b, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, phase, bufs)?;
+            eval.certify_linear_step_rt(a, b, 0, &c0_copy[..n], &mut cert_md[..n], cert_budget, phase, bufs)?;
+            // Restore entry `c0` and entry `min_d` before legacy sweep so `sweep_linear_step_rt`
+            // does not compare `a` against the already-reduced endpoint depth `cert_md`.
             bufs.scratch_c0[..n].copy_from_slice(&c0_copy[..n]);
+            bufs.scratch_cand_min_d[..n].copy_from_slice(&orig_md[..n]);
         }
         eval.sweep_linear_step_rt(
             a,
@@ -900,7 +905,7 @@ impl SupervisorInner {
             &mut bufs.world_caps,
         )?;
         if start_out {
-            bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]);
+            bufs.scratch_cand_min_d[..n].copy_from_slice(&cert_md[..n]);
         }
         Ok(())
     }
@@ -986,10 +991,10 @@ impl SupervisorInner {
     /// Returns a mutable reference to the refusal detail buffer without allocating on RT when both
     /// `workspace_violation` and `workspace_violation_spare` are absent (F7: fixed buffers only).
     #[inline]
-    pub(super) fn ws_detail_mut_for_write<'a>(
+    pub(super) fn ws_detail_mut_for_write(
         rt_owned: bool,
-        slot: &'a mut Option<crate::kinematics::WorkspaceViolationDetail>,
-    ) -> Option<&'a mut crate::kinematics::WorkspaceViolationDetail> {
+        slot: &mut Option<crate::kinematics::WorkspaceViolationDetail>,
+    ) -> Option<&mut crate::kinematics::WorkspaceViolationDetail> {
         if rt_owned {
             slot.as_mut()
         } else {

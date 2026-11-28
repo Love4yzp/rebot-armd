@@ -3149,7 +3149,6 @@ impl crate::supervisor::SupervisorInner {
         cert_budget: &mut crate::chain::RtCertBudget, bufs: &mut crate::chain::EvalBufs,
     ) -> Result<Option<(u64, usize)>, FallbackStepErr> {
         use crate::chain::WorkspaceEvaluator;
-        use crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
 
         let Some((ws_full, cam)) = self.workspace_policy() else { return Ok(None); };
         if !bufs.can_eval_rt(&self.config.arm_model, ws_full, cam, self.config.tcp_offset, keepout_only) {
@@ -3177,8 +3176,6 @@ impl crate::supervisor::SupervisorInner {
         }
         let res = (|| {
             let mut committed = None;
-            let mut md_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
-            let mut c0_copy = [0.0f64; crate::chain::MAX_RT_CERT_SLOTS];
             if let Some(pq) = prev {
                 eval.eval_into_slice_rt(pq, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_fallback")
                     .map_err(FallbackStepErr::WorkspaceStartViolation)?;
@@ -3186,19 +3183,8 @@ impl crate::supervisor::SupervisorInner {
                     Some((rev, md)) if *rev == self.workspace_revision && md.as_slice().len() == n => bufs.scratch_cand_min_d[..n].copy_from_slice(md.as_slice()),
                     _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
                 }
-                let start_out = WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]);
-                if start_out {
-                    md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
-                    c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
-                    eval.certify_linear_step_rt(pq, q, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, "tracking_fallback", bufs)
-                        .map_err(FallbackStepErr::WorkspaceStepViolation)?;
-                    bufs.scratch_c0[..n].copy_from_slice(&c0_copy[..n]);
-                }
-                eval.sweep_linear_step_rt(pq, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
-                    "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
-                    &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps)
+                Self::rt_ramp_out_cert_and_sweep(&eval, pq, q, budget, cert_budget, "tracking_fallback", bufs)
                     .map_err(FallbackStepErr::WorkspaceStepViolation)?;
-                if start_out { bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]); }
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                 committed = Some((self.workspace_revision, n));
             }
@@ -3206,19 +3192,8 @@ impl crate::supervisor::SupervisorInner {
             eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, "tracking_fallback")
                 .map_err(FallbackStepErr::WorkspaceMeasuredViolation)?;
             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-            let meas_out = WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]);
-            if meas_out {
-                md_copy[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
-                c0_copy[..n].copy_from_slice(&bufs.scratch_c0[..n]);
-                eval.certify_linear_step_rt(&self.measured_positions, q, 0, &c0_copy[..n], &mut md_copy[..n], cert_budget, "tracking_fallback", bufs)
-                    .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
-                bufs.scratch_c0[..n].copy_from_slice(&c0_copy[..n]);
-            }
-            eval.sweep_linear_step_rt(&self.measured_positions, q, &bufs.scratch_c0, &mut bufs.scratch_cand_min_d, budget, MAX_KEEPOUT_EVALS_PER_TICK,
-                "tracking_fallback", "tracking_fallback", &mut bufs.scratch_c1, &mut bufs.scratch_cm,
-                &mut bufs.sweep_slab, &mut bufs.sweep_stack, &mut bufs.sweep_free, &mut bufs.geom_bounds, &mut bufs.world_caps)
+            Self::rt_ramp_out_cert_and_sweep(&eval, &self.measured_positions, q, budget, cert_budget, "tracking_fallback", bufs)
                 .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
-            if meas_out { bufs.scratch_cand_min_d[..n].copy_from_slice(&md_copy[..n]); }
             if committed.is_none() {
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                 committed = Some((self.workspace_revision, n));
