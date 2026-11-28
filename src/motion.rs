@@ -3057,10 +3057,10 @@ impl GripperMotion {
             }
         } else if self.request.command != GripperCommand::Seek && still && ((m_g - self.target).abs() < SETTLE_POS_RAD as f32
             || (cmd_at_target && (m_g - self.target).abs() < GRIPPER_STOP_SHORT_RAD)) {
-            // jaw stopped close to target (e.g. -5.61 vs -5.70); snap command when lead > GRIPPER_END_LEAD_RAD
-            if idx < positions.len() && (m_g - positions[idx]).abs() > crate::supervisor::GRIPPER_END_LEAD_RAD { positions[idx] = m_g; }
-            if idx < velocities.len() { velocities[idx] = 0.0; }
-            self.finish_learning(m_g, None); done(None, Some((self.policy.closed_rad - m_g) * self.close_dir()))
+            // Short stop (between start and target, never overshoot): snap clamped to J7 limits when lead > GRIPPER_END_LEAD_RAD.
+            let short = m_g.is_finite() && self.start != self.target && (self.start.min(self.target)..=self.start.max(self.target)).contains(&m_g);
+            if short && idx < positions.len() && (m_g - positions[idx]).abs() > crate::supervisor::GRIPPER_END_LEAD_RAD { positions[idx] = m_g.clamp(self.limit.min_position, self.limit.max_position); }
+            if idx < velocities.len() { velocities[idx] = 0.0; } self.finish_learning(m_g, None); done(None, Some((self.policy.closed_rad - m_g) * self.close_dir()))
         } else { StepStatus::Running };
         StepOut { positions, velocities, status, progress: progress_of(m_g), clear_gripper_stall: clear }
     }
