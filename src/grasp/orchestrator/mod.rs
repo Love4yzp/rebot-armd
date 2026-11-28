@@ -719,7 +719,16 @@ impl Orchestrator {
                         let base_target = w + s.pre_open_margin_m;
                         let floor = match gate_pass.fit() {
                             Some(f) => f.min_opening_m,
-                            None => planned.jaw.as_ref().and_then(|j| j.fit()).map_or(0.0, |f| f.min_opening_m),
+                            // Unverified no-lens-centre branch keeps the exact 1.6.1 pre-open floor.
+                            None => planned.jaw.as_ref().map_or(0.0, |j| {
+                                let adm_min = j.fit().map_or(0.0, |f| f.min_opening_m);
+                                let scalar_min = if j.hard_error_m().is_finite() {
+                                    w + 2.0 * j.hard_error_m() + 2.0 * crate::grasp_select::candidates::MIN_OPENING_RESERVE_M
+                                } else {
+                                    0.0
+                                };
+                                adm_min.max(scalar_min)
+                            }),
                         };
                         let target_w = if floor.is_finite() && base_target < floor {
                             (floor + 1e-6) as f32

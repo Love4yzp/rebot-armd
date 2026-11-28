@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use armd::chain::ArmModel;
 use armd::grasp::{
     self, BoxFuture, CamModel, DepthFrameInfo, Detection, DetectionFrame, DetectionSource,
-    GraspSetup, HeightSource, MaskFocus,
+    GraspSetup, HeightSource, MaskFocus, PreOpen,
 };
 use armd::kinematics::{self, Pose, Vec3};
 use armd::model::CameraMount;
@@ -507,4 +507,92 @@ async fn m2_post_recentre_re_gates_full_supported_span_and_fails_when_unprojecta
         );
         assert!(!run.phases.iter().any(|p| p == "close"), "{:?}", run.phases);
     }
+}
+
+// ============================================================================
+// M3: Unknown-lens pre-open must keep the exact 1.6.1 scalar reserve floor
+// ============================================================================
+
+struct NoSource;
+impl DetectionSource for NoSource {
+    fn inference_enabled(&self) -> BoxFuture<'_, Result<bool, String>> { Box::pin(async { Ok(false) }) }
+    fn set_inference(&self, _enabled: bool) -> BoxFuture<'_, Result<(), String>> { Box::pin(async { Ok(()) }) }
+    fn next_frame(&self, _after: Option<u64>, _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> { Box::pin(async { Ok(None) }) }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m3_unknown_lens_pre_open_keeps_161_scalar_reserve_floor_with_deferred_admission() {
+    let cfg = ArmConfig::rebot_dm();
+    assert!(cfg.camera_mount.offset_m.is_none(), "kit profile ships unknown lens centre");
+    let setup = GraspSetup {
+        pre_open: PreOpen::On,
+        pre_open_margin_m: 0.005, // narrow margin so 1.6.1 scalar_min floor dominates
+        align_j6: false,
+        settle_delay_s: 0.01,
+        approach_speed_mps: 0.14,
+        descend_speed_mps: 0.12,
+        post_lift_settle_ms: 20,
+        ..GraspSetup::default()
+    };
+    let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
+    let wide_start_box = [0.30, 0.20, 0.70, 0.80];
+
+    // Confirm admission is deferred with unverified:no_lens_centre and read its hard_error_m.
+    let hard_error_m = {
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        let q7: Vec<f32> = (0..7).map(|i| if i < 6 { q0[i] as f32 } else { 0.0 }).collect();
+        {
+            let mut inner = sup.inner().write().await;
+            inner.lease_enabled = false;
+            let stamp = inner.current_admission_stamp();
+            let admitted = inner.check_admission(stamp).unwrap();
+            armd::SupervisorInner::enable_torque(admitted).unwrap();
+            inner.commanded_positions = q7.clone();
+            inner.measured_positions = q7.clone();
+            inner.target_positions = q7;
+            inner.set_grasp_setup(setup.clone());
+        }
+        let body = json!({"label": "cup", "box_norm": wide_start_box, "frame_id": 1, "dry_run": true});
+        let dry = grasp::dry_run_task(&sup, &NoSource, &body).await.fields();
+        assert_eq!(dry["reachable"], json!(true), "{dry:?}");
+        assert_eq!(dry["jaw"]["evidence"], json!("unverified:no_lens_centre"), "{dry:?}");
+        assert_eq!(dry["jaw"]["status"], json!("deferred"), "expected deferred admission: {:?}", dry["jaw"]);
+        assert!(dry["jaw"]["min_opening_m"].is_null(), "deferred admission has no fit: {:?}", dry["jaw"]);
+        dry["jaw"]["error_margin"]["hard_error_m"]
+            .as_f64()
+            .filter(|e| e.is_finite() && *e > 0.005)
+            .expect("finite hard_error_m in deferred admission")
+    };
+
+    let mut cam = R1CamCfg::box_obj([0.30, 0.0], [0.015, 0.015], 0.03);
+    cam.width_px = Some(130.0); // ~29 mm mask width at z=0.15 m
+    let run = run_r1_sim(
+        cfg,
+        setup.clone(),
+        q0,
+        cam,
+        false,
+        false,
+        true,
+        |body, _, _| {
+            body["box_norm"] = json!(wide_start_box);
+        },
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(run.fault_count, 0);
+    assert_eq!((run.status.state.as_str(), run.status.holding), ("done", Some(true)), "{:?}", run.status);
+    assert_eq!(run.status.pre_open.as_deref(), Some("done"), "{:?}", run.status);
+    let w = f64::from(run.status.grasp_width_m.expect("mask grasp_width_m recorded"));
+    let pre_open_m = f64::from(run.status.pre_open_m.expect("pre_open_m recorded"));
+    let expected_161 = w + 2.0 * hard_error_m + 2.0 * armd::grasp_select::candidates::MIN_OPENING_RESERVE_M;
+    assert!(
+        expected_161 > w + setup.pre_open_margin_m + 0.010,
+        "test setup must make 1.6.1 scalar floor strictly exceed w + margin"
+    );
+    assert!(
+        (pre_open_m - expected_161).abs() < 1e-4,
+        "unknown-lens pre_open_m {pre_open_m:.6} m must match 1.6.1 scalar reserve floor {expected_161:.6} m (w={w:.6}, hard_error={hard_error_m:.6})"
+    );
 }
