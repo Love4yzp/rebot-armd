@@ -299,4 +299,427 @@ impl SupervisorInner {
         self.rt_j7_pf_gate = Some(pf_gate);
         poll
     }
+
+    /// Single-pass hardware receive + feedback intake.
+    ///
+    /// Called at Step 2 (`CoreOps::poll_hardware`) with `budget: Some(...)` so Step 3 commits
+    /// and Step 4 targets see fresh feedback and Step 5 `tick_control` does not re-read the bus.
+    /// Legacy callers invoking `tick_control` directly without a prior `poll_hardware` call this
+    /// with `budget: None`.
+    #[cfg(test)]
+    pub(crate) fn poll_hardware_rx(
+        &mut self,
+        budget: Option<&crate::rt_core::ops::ServiceBudget>,
+        transition_rx: Option<(u16, bool)>,
+        release_deadline: Option<Instant>,
+    ) -> PendingRxPoll {
+        let entry_wall = Instant::now();
+        let base = budget.map_or(entry_wall, |b| b.now);
+        let mut live_now = || base + Instant::now().saturating_duration_since(entry_wall);
+        self.poll_hardware_rx_with_clock(budget, transition_rx, release_deadline, &mut live_now)
+    }
+
+    #[inline(never)]
+    pub(crate) fn poll_hardware_rx_with_clock(
+        &mut self,
+        budget: Option<&crate::rt_core::ops::ServiceBudget>,
+        transition_rx: Option<(u16, bool)>,
+        release_deadline: Option<Instant>,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> PendingRxPoll {
+        let mut out = PendingRxPoll { active: true, ..PendingRxPoll::default() };
+        let mut new_motor_errors = None;
+        let mut sc = std::mem::take(&mut self.scratch);
+        sc.recovered.clear();
+        let margin = self.tx_release_publish_margin();
+        let use_try = self.rt_executor_owned || self.nonblocking_driver_release || budget.is_some();
+        if let Some(d) = self.driver.as_mut() {
+            let run_poll = |driver: &mut dyn ArmDriver| {
+                self.feedback_numeric_valid = false;
+                if self.control_release_seq > 0 {
+                    driver.begin_control_release(self.control_release_seq);
+                }
+                let applied_step2_tx_cap =
+                    if let (Some(_), Some(rd)) = (budget, release_deadline) {
+                        match rd.checked_sub(margin) {
+                            Some(owner_cap) => {
+                                match translate_driver_cutoff_conservative(driver, owner_cap, now_fn) {
+                                    Ok((_, _, cap)) => {
+                                        driver.set_tx_release_deadline(Some(cap));
+                                        true
+                                    }
+                                    Err(_) => false,
+                                }
+                            }
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                let read_res = match (budget, transition_rx) {
+                    (Some(b), Some((frames, exhausted))) => {
+                        if driver.read_cached_joint_states_into(&mut sc.states).is_some() {
+                            if !exhausted
+                                && self.enable_lifecycle
+                                    == driver_transitions::EnableLifecycle::FailedHold
+                            {
+                                driver
+                                    .bus_recovery_mut().service_pending_refresh()
+                                    .map(|()| (frames, exhausted))
+                            } else {
+                                Ok((frames, exhausted))
+                            }
+                        } else {
+                            let remaining = b.max_rx_frames.saturating_sub(frames);
+                            if remaining == 0 {
+                                Ok((frames, true))
+                            } else {
+                                match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
+                                    Ok((_, _, drv_deadline)) => driver
+                                        .read_joint_states_budgeted(&mut sc.states, drv_deadline, remaining)
+                                        .map(|(f2, ex2)| (frames.saturating_add(f2), exhausted || ex2)),
+                                    Err(_) => {
+                                        let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                                        Ok((frames, true))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(b), None) => {
+                        if b.max_rx_frames == 0 {
+                            let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                            Ok((0, true))
+                        } else {
+                            match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
+                                Ok((_, _, drv_deadline)) => {
+                                    driver.read_joint_states_budgeted(&mut sc.states, drv_deadline, b.max_rx_frames)
+                                }
+                                Err(_) => {
+                                    let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                                    Ok((0, true))
+                                }
+                            }
+                        }
+                    }
+                    (None, _) => driver.read_joint_states_into(&mut sc.states).map(|()| (0, false)),
+                };
+                if applied_step2_tx_cap {
+                    driver.set_tx_release_deadline(None);
+                }
+                match read_res {
+                    Ok((frames, exhausted)) => {
+                        out.rx_frames = frames;
+                        out.budget_exhausted = exhausted;
+                        driver.joint_mode_mut().take_recovery_writes_into(&mut sc.recovered);
+                        let has_loads = driver.joint_loads_into(&mut sc.loads);
+                        self.feedback_numeric_valid = Self::states_valid(
+                            &sc.states,
+                            driver.capabilities(),
+                            self.config.dof,
+                            has_loads.then_some(sc.loads.as_slice()),
+                        );
+                        out.invalid_feedback = !self.feedback_numeric_valid;
+                        let poll_before = self.driver_clock.as_ref().map_or_else(Instant::now, |c| c.now());
+                        driver.feedback_ages_into(&mut sc.ages);
+                        if !sc.recovered.is_empty() || self.tracking.recovery_suspended {
+                            out.recovery_ages = true;
+                        }
+                        let driver_valid = driver.is_feedback_valid();
+                        self.driver_feedback_confirmed_cached = driver_valid;
+                        let all_ages = sc.ages.len() == self.config.dof && sc.ages.iter().all(Option::is_some);
+                        let caps = driver.capabilities();
+                        let enable_state = driver.enable_state();
+                        self.driver_caps = caps;
+                        self.last_poll_enable_state = enable_state;
+                        self.last_poll_partial_enable = driver.has_known_partial_enable();
+                        self.last_poll_feedback_valid = driver_valid;
+                        self.last_poll_oldest_age = if all_ages {
+                            sc.ages.iter().flatten().copied().max()
+                        } else {
+                            None
+                        };
+                        let mut cap_cache = terminal_capture::CaptureDriverCache {
+                            enable_state,
+                            driver_caps: caps,
+                            feedback_valid: driver_valid && self.feedback_numeric_valid,
+                            ..terminal_capture::CaptureDriverCache::default()
+                        };
+                        if self.feedback_numeric_valid {
+                            cap_cache.copy_ages_from(&sc.ages, self.config.dof, poll_before);
+                        }
+                        self.capture_driver_cache = cap_cache;
+                        let all_fresh_age = sc.ages.len() == self.config.dof
+                            && sc.ages.iter().all(|a| a.is_some_and(|age| age <= Duration::from_millis(250)));
+                        driver.feedback_receive_instants_into(&mut sc.rx);
+                        let rx_dof = self.config.dof.min(crate::model::MAX_MOTION_DOF);
+                        for i in 0..rx_dof {
+                            let st_ok = sc
+                                .states
+                                .get(i)
+                                .is_some_and(|st| crate::driver::joint_state_valid(st, caps))
+                                && (!caps.load_feedback
+                                    || (has_loads && sc.loads.get(i).is_some_and(|l| l.is_finite())));
+                            if !st_ok {
+                                continue;
+                            }
+                            let ts = sc
+                                .rx
+                                .get(i)
+                                .copied()
+                                .flatten()
+                                .or_else(|| {
+                                    sc.rx
+                                        .is_empty()
+                                        .then(|| {
+                                            sc.ages
+                                                .get(i)
+                                                .copied()
+                                                .flatten()
+                                                .filter(|&age| age <= BUS_LOSS_TIMEOUT)
+                                                .and_then(|age| poll_before.checked_sub(age))
+                                        })
+                                        .flatten()
+                                });
+                            if let Some(ts) = ts {
+                                self.last_valid_motor_rx[i] = Some(match self.last_valid_motor_rx[i] {
+                                    Some(prev) => prev.max(ts),
+                                    None => ts,
+                                });
+                            }
+                        }
+                        if self.feedback_numeric_valid && sc.ages.len() == self.config.dof && driver_valid {
+                            let oldest = sc.ages.iter().try_fold(Duration::ZERO, |m, a| a.map(|a| m.max(a)));
+                            self.last_can_feedback_instant = oldest
+                                .filter(|_| !sc.ages.is_empty())
+                                .and_then(|age| Instant::now().checked_sub(age));
+                        } else {
+                            self.last_can_feedback_instant = None;
+                        }
+                        if self.feedback_numeric_valid {
+                            self.core.poll_feedback(
+                                &mut self.joint_feedback_queue_bounds,
+                                self.config.dof,
+                                driver,
+                                &mut sc.fb,
+                            );
+                            Self::apply_feedback(
+                                &mut self.measured_positions,
+                                &mut self.measured_velocities,
+                                &mut self.torques,
+                                &mut self.temperatures,
+                                &mut self.loads,
+                                self.config.dof,
+                                &sc.states,
+                                has_loads.then_some(sc.loads.as_slice()),
+                            );
+                        }
+                        if self.feedback_numeric_valid && all_fresh_age && driver_valid {
+                            if sc.rx.len() == self.config.dof && sc.rx.iter().all(Option::is_some) {
+                                sc.rx_vals.clear();
+                                sc.rx_vals.extend(sc.rx.iter().map(|t| t.unwrap()));
+                                out.hw_rx = true;
+                            }
+                            let threshold = self.config.max_temperature - THERMAL_CLEAR_MARGIN_C;
+                            let thermal_below = caps.temperature_feedback
+                                && !self.temperatures.is_empty()
+                                && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold);
+                            self.thermal_cooldown = Self::evaluate_thermal_cooldown_fields(
+                                self.config.dof,
+                                self.thermal_cooldown,
+                                driver,
+                                &sc.ages,
+                                thermal_below,
+                                &mut sc.rx,
+                            );
+                        } else {
+                            // Stale or invalid temperature feedback resets thermal cooldown.
+                            self.thermal_cooldown.reset();
+                        }
+                    }
+                    Err(_) => {
+                        self.driver_feedback_confirmed_cached = false;
+                        self.last_can_feedback_instant = None;
+                        self.last_poll_feedback_valid = false;
+                        self.last_poll_oldest_age = None;
+                        self.capture_driver_cache.enable_state = driver.enable_state();
+                        self.capture_driver_cache.feedback_valid = false;
+                        self.capture_driver_cache.clear_ages();
+                        self.thermal_cooldown.reset();
+                        out.reset_stillness_on_read_err = true;
+                    }
+                }
+                out.bus_feedback_fresh = self.feedback_numeric_valid
+                    && driver.feedback_all_within(self.config.dof, BUS_LOSS_TIMEOUT);
+                if driver.motor_status_into(&mut sc.status) {
+                    let rt_owned = self.rt_executor_owned;
+                    let changed = sc.status.len() != self.motor_errors.len()
+                        || sc.status.iter().zip(&self.motor_errors).any(|(&code, e)| {
+                            let decoded = e.as_ref().map(|e| e.code);
+                            let has_name = driver.decode_motor_error_static(code).is_some()
+                                || (!rt_owned && driver.decode_motor_error(code).is_some());
+                            decoded != Some(code) && !(decoded.is_none() && !has_name)
+                        });
+                    if changed {
+                        if rt_owned {
+                            // Zero-alloc in-place update on `armd-control` using pre-reserved
+                            // `self.motor_errors` capacity and static fault names.
+                            self.motor_errors.resize_with(sc.status.len(), || None);
+                            for (slot, &code) in self.motor_errors.iter_mut().zip(sc.status.iter()) {
+                                *slot = driver.decode_motor_error_static(code).map(|name| {
+                                    crate::model::MotorError {
+                                        code,
+                                        name: std::borrow::Cow::Borrowed(name),
+                                    }
+                                });
+                            }
+                        } else {
+                            new_motor_errors = Some(
+                                sc.status
+                                    .iter()
+                                    .map(|&code| {
+                                        driver
+                                            .decode_motor_error_static(code)
+                                            .map(std::borrow::Cow::Borrowed)
+                                            .or_else(|| {
+                                                driver
+                                                    .decode_motor_error(code)
+                                                    .map(std::borrow::Cow::Owned)
+                                            })
+                                            .map(|name| crate::model::MotorError { code, name })
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                if self.pending_driver_bus_loss_notify {
+                    driver.bus_recovery_mut().notify_bus_loss();
+                    self.pending_driver_bus_loss_notify = false;
+                }
+                if self.is_torqued
+                    && !self.disable_pending
+                    && self.gravity_comp.is_none()
+                    && self.safety.state().is_operational()
+                    && driver.capabilities().enable_feedback
+                    && driver.is_feedback_valid()
+                {
+                    if driver.enable_state() == EnableState::Enabled {
+                        out.driver_enable_confirmed_ok = true;
+                    } else if !(self.pending_rearm && driver.has_known_partial_enable()) {
+                        out.driver_torque_lost = true;
+                        out.driver_torque_loss_sample_seq =
+                            driver.reported_torque_loss_sample_seq();
+                    }
+                }
+                // R1/B2: Sync MIT ownership loss before capturing hold-mode verification so
+                // MIT-configured joints in verified `PosVel` fall back to position-mode holds
+                // while joints still in `Mit` mode enter L2's 200 ms readback -> fault bound.
+                driver.mit_mut().set_mit_ownership_lost(self.mit.owner == crate::mit::MitOwner::Lost);
+                // R1: Refresh the owner-held driver snapshot while already holding the driver
+                // so stopped-hold capture and MIT stopped-hold preparation never lock
+                // `self.driver` or allocate.
+                self.owner_driver_snapshot =
+                    driver_transitions::OwnerDriverSnapshot::capture_from_driver(
+                        &*driver,
+                        self.config.dof,
+                        self.feedback_numeric_valid,
+                        &self.measured_positions,
+                        &mut sc.ages,
+                        &mut sc.fb.bounds,
+                    );
+                let torqued_or_stopped = self.is_torqued
+                    || (self.torque_intent == TorqueIntent::On
+                        && (self.safety.state().is_stopped()
+                            || matches!(
+                                self.enable_lifecycle,
+                                EnableLifecycle::FailedHold | EnableLifecycle::Armed
+                            )));
+                Self::enforce_unverified_mode_readback_parts(
+                    &mut self.measured_hold,
+                    &mut self.safety,
+                    &self.owner_driver_snapshot,
+                    self.torque_transition.is_some(),
+                    torqued_or_stopped,
+                    self.config.dof,
+                    driver,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                self.torque_shadow.drain_from_driver(driver);
+            };
+            let poll_res = if use_try {
+                d.try_with_mut(run_poll)
+            } else {
+                d.with_mut(run_poll)
+                    .ok_or(crate::supervisor_lock::DriverTryError::Poisoned)
+            };
+            match poll_res {
+                Ok(()) => {}
+                Err(crate::supervisor_lock::DriverTryError::WouldBlock) => {
+                    // M4: Never block on a contended legacy driver mutex during Step-2 RX poll.
+                    self.driver_feedback_confirmed_cached = false;
+                    self.capture_driver_cache.feedback_valid = false;
+                    self.capture_driver_cache.clear_ages();
+                }
+                Err(crate::supervisor_lock::DriverTryError::Poisoned) => {
+                    self.feedback_numeric_valid = false;
+                    self.driver_feedback_confirmed_cached = false;
+                    self.last_can_feedback_instant = None;
+                    self.capture_driver_cache.enable_state = EnableState::Unknown;
+                    self.capture_driver_cache.feedback_valid = false;
+                    self.capture_driver_cache.clear_ages();
+                    self.thermal_cooldown.reset();
+                    self.owner_driver_snapshot.invalidate();
+                    out.reset_stillness_on_read_err = true;
+                }
+            }
+        } else {
+            // Driverless simulation mode: each control tick produces a fresh joint sample.
+            self.driver_feedback_confirmed_cached = false;
+            let sim_now = Instant::now();
+            self.core.simulate_feedback(self.config.dof, sim_now);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.torque_shadow.is_enabled() {
+                let n = self.config.dof.min(crate::torque::MAX_CHANNELS);
+                for ch in 0..n {
+                    let pos = self.measured_positions.get(ch).copied().unwrap_or(0.0);
+                    let vel = self.measured_velocities.get(ch).copied();
+                    let temp = self.temperatures.get(ch).copied();
+                    self.torque_shadow.enqueue_at(
+                        sim_now,
+                        crate::torque::shadow::ShadowInputKind::DriverObs(
+                            crate::torque::shadow::ShadowDriverObs::CausalSample {
+                                channel: ch as u8,
+                                sample_id: self.control_release_seq.saturating_mul(64).saturating_add(ch as u64 + 1),
+                                stamp: crate::torque::shadow::RxStampKind::Valid {
+                                    rx_at: sim_now,
+                                    drift_ns: 0,
+                                    live_post_settle: true,
+                                },
+                                decode_now: sim_now,
+                                position_rad: pos,
+                                velocity_rad_s: vel,
+                                temperature_c: temp,
+                                reported_enabled: Some(self.is_torqued),
+                                correlated_after_write_done: None,
+                                poll_issued: None,
+                                provenance: crate::torque::shadow::EvidenceProvenance::MockSynthetic,
+                            },
+                        ),
+                    );
+                }
+            }
+            self.joint_feedback_queue_bounds.clear();
+            out.bus_feedback_fresh = true;
+        }
+        self.scratch = sc;
+        if let Some(errors) = new_motor_errors {
+            self.update_motor_errors(errors);
+        }
+        if out.reset_stillness_on_read_err {
+            self.reset_table_stillness();
+        }
+        self.tick_phase(0);
+        out
+    }
 }
