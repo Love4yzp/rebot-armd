@@ -416,3 +416,95 @@ async fn m1_stale_overhead_depth_frame_cannot_replace_centred_view_for_gate() {
         assert!(!run.phases.iter().any(|p| p == "close"), "{:?}", run.phases);
     }
 }
+
+// ============================================================================
+// M2: Post-recentre must re-gate over full supported span (no ceiling clamp)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m2_post_recentre_re_gates_full_supported_span_and_fails_when_unprojectable() {
+    // (a) Unbounded height_span = [0.015, 0.130] m while recentre puts lens at z = 0.090 m (< hi_z)
+    // with an unclipped 20 mm object (160 px at z=0.090): after 1 horizontal recentre move, the
+    // new frame cannot project span.hi_z, so post-recentre MUST fail NO_WIDTH_EVIDENCE instead
+    // of clamping hi_z down to 0.080 m and falsely passing.
+    {
+        let mut cfg = ArmConfig::rebot_dm();
+        cfg.camera_mount = CameraMount { offset_m: Some([0.0, 0.0, 0.0]), ..CameraMount::default() };
+        let setup = GraspSetup {
+            settle_delay_s: 0.01,
+            approach_speed_mps: 0.14,
+            descend_speed_mps: 0.12,
+            post_lift_settle_ms: 20,
+            align_j6: false,
+            height_probe_m: 0.0,
+            recentre_height_m: 0.09,
+            recentre_max_iterations: 6,
+            ..GraspSetup::default()
+        };
+        let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
+        let shifted = Arc::new(AtomicBool::new(false));
+        let on_frame: FrameHook = Arc::new(move |_fid, pose, cc| {
+            if pose.p[2] < 0.12 && !shifted.swap(true, Ordering::SeqCst) {
+                cc.box_shift_xy = [0.0, 0.010];
+            }
+        });
+        let cam = R1CamCfg::box_obj([0.30, 0.0], [0.010, 0.010], 0.015);
+        let run = run_r1_sim(cfg, setup, q0, cam, false, false, true, |_, _, _| {}, Some(on_frame), None).await;
+        assert_eq!(run.fault_count, 0);
+        assert_eq!(run.status.recentre.as_deref(), Some("done"), "recentre must converge first: {:?}", run.status);
+        assert!(run.status.recentre_iterations.is_some_and(|n| n >= 1), "must have moved horizontally: {:?}", run.status);
+        assert_eq!(
+            (run.status.state.as_str(), run.status.code.as_deref()),
+            ("failed", Some("NO_WIDTH_EVIDENCE")),
+            "unprojectable supported span after recentre must fail NO_WIDTH_EVIDENCE: {:?}",
+            run.status
+        );
+        assert!(!run.phases.iter().any(|p| p == "close"), "{:?}", run.phases);
+    }
+
+    // (b) Lens 80 mm above TCP and 45 mm off-axis along jaw axis y (offset = [-0.08, 0.045, 0.0]),
+    // prior = 0.08 m -> height_span = [0.064, 0.096] m (below lens z=0.155 m at recentre z=0.075 m,
+    // but above tcp_z - 0.005 = 0.070 m!). Pre-descend at z=0.15 (lens z=0.23) passes; at recentre
+    // z=0.075 (lens z=0.155) the full span's hi_z=0.096 projects past half_open -> OPENING (would
+    // falsely pass if clamped_below lowered hi_z to 0.070 m).
+    {
+        let mut cfg = ArmConfig::rebot_dm();
+        cfg.camera_mount = CameraMount { offset_m: Some([-0.08, 0.045, 0.0]), ..CameraMount::default() };
+        let setup = GraspSetup {
+            fx_px: 220.0,
+            fy_px: 220.0,
+            approach_height_m: 0.18,
+            centre_tol_px: 4.0,
+            settle_delay_s: 0.01,
+            approach_speed_mps: 0.14,
+            descend_speed_mps: 0.12,
+            post_lift_settle_ms: 20,
+            align_j6: false,
+            height_probe_m: 0.0,
+            height_priors: [("cup".to_string(), 0.08)].into_iter().collect(),
+            height_sources: vec![HeightSource::Prior],
+            recentre_height_m: 0.075,
+            recentre_max_iterations: 10,
+            ..GraspSetup::default()
+        };
+        let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
+        let shifted = Arc::new(AtomicBool::new(false));
+        let on_frame: FrameHook = Arc::new(move |_fid, pose, cc| {
+            if pose.p[2] < 0.11 && !shifted.swap(true, Ordering::SeqCst) {
+                cc.box_shift_xy = [0.0, 0.012];
+            }
+        });
+        let cam = R1CamCfg::box_obj([0.30, 0.0], [0.012, 0.012], 0.064);
+        let run = run_r1_sim(cfg, setup, q0, cam, false, false, true, |_, _, _| {}, Some(on_frame), None).await;
+        assert_eq!(run.fault_count, 0);
+        assert_eq!(run.status.recentre.as_deref(), Some("done"), "recentre must converge first: {:?}", run.status);
+        assert!(run.status.recentre_iterations.is_some_and(|n| n >= 1), "must have moved horizontally: {:?}", run.status);
+        assert_eq!(
+            (run.status.state.as_str(), run.status.code.as_deref()),
+            ("failed", Some("OPENING")),
+            "full supported span hi_z=0.096 must be checked after recentre (no ceiling collapse): {:?}",
+            run.status
+        );
+        assert!(!run.phases.iter().any(|p| p == "close"), "{:?}", run.phases);
+    }
+}

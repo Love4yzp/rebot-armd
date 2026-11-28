@@ -142,15 +142,6 @@ impl HeightSpan {
         let hi_h = Self::max_top_h(approach_height_m, lo_h);
         Self { lo_z: table_z_m + lo_h, hi_z: table_z_m + hi_h, source: "unbounded" }
     }
-
-    /// Clamp `hi_z` below `ceiling_z` (never below `lo_z`) for mid-height re-gating after an
-    /// unobstructed descent segment.
-    pub fn clamped_below(self, ceiling_z: f64) -> Self {
-        if !ceiling_z.is_finite() || ceiling_z >= self.hi_z {
-            return self;
-        }
-        Self { hi_z: ceiling_z.max(self.lo_z), ..self }
-    }
 }
 
 /// Sealed proof that the live jaw gate passed (or that `camera_mount.offset_m` is unset and the

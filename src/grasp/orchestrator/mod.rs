@@ -814,14 +814,11 @@ impl Orchestrator {
                                 "post-recentre frame is clipped or fails align_guard",
                             ));
                         };
-                        let tcp_now = self.tcp_pose().await;
-                        let ceiling_z = (tcp_now.p[2] - 0.005).min(self.cam.origin(&rc.pose)[2] - 0.01);
-                        let rc_span = height_span.clamped_below(ceiling_z);
                         gate_pass = self
                             .run_live_jaw_gate(
                                 planned,
                                 std::slice::from_ref(&rc_view),
-                                rc_span,
+                                height_span,
                                 active_open_width_m,
                                 max_w_cap,
                                 "post_recentre",
