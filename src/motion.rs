@@ -3038,7 +3038,7 @@ impl GripperMotion {
                 StepStatus::Running
             } else { StepStatus::Running }
         } else if stalled {
-            let hold = if m_g.is_finite() { m_g.clamp(self.limit.min_position, self.limit.max_position) } else { q_g };
+            let hold = if m_g.is_finite() { m_g } else { q_g };
             if idx < positions.len() { positions[idx] = hold; }
             if idx < velocities.len() { velocities[idx] = 0.0; }
             if self.request.command == GripperCommand::Seek
