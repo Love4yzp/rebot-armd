@@ -333,7 +333,7 @@ impl SupervisorInner {
         phase: &'static str,
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut budget = self.take_tick_cert_budget();
+        let mut budget = self.take_primary_cert_budget();
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -417,7 +417,7 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
-        self.put_tick_cert_budget(budget);
+        self.put_primary_cert_budget(budget);
         result.map(|updated| updated.then_some(updated_len))
     }
 
@@ -1318,15 +1318,20 @@ impl SupervisorInner {
                     | TickOutput::ActionDeadlineRefused { .. }
                     | TickOutput::None => {
                         self.tracking.recycle_fallback_ramp(ramp);
+                        self.tracking.clear_park_hold();
                         self.tracking.invalidate();
                     }
                 }
                 write_res
             }
             Err(why) => {
+                // G2(a)+(b): Non-latching Park workspace hold applies ONLY when the brake rejection
+                // is a proven geometric violation (no unresolved workspace check in the evaluation)
+                // AND the arm is measured stationary (`fresh_meas && tracking_stationary_evidence`).
                 if self.tracking.park_workspace_refusal_origin
                     && fresh_meas
                     && why.is_geometric_workspace_refusal()
+                    && self.tracking_stationary_evidence()
                     && self.safety.state().is_operational()
                     && !self.estop_pending()
                     && !self.shutdown_committed
@@ -1334,6 +1339,7 @@ impl SupervisorInner {
                     return self.park_workspace_hold_on_brake_block_rt(ramp, why, gravity_output_enabled);
                 }
                 self.tracking.park_workspace_refusal_origin = false;
+                self.tracking.clear_park_hold();
                 let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
                 let mut detail_slot = why
                     .workspace_failure()

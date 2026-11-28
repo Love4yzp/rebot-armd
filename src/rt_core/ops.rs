@@ -1065,6 +1065,10 @@ pub trait CoreOps {
     ) -> f64 {
         self.advance_output_with_clock(dt, generation, now_fn, budget.deadline())
     }
+    /// Resets the single per-release RT workspace certification budget at the release boundary.
+    fn begin_release_cert_budget(&mut self) {}
+    /// Closes the release-scoped RT workspace certification budget after Step 5 output.
+    fn end_release_cert_budget(&mut self) {}
     /// Refreshes `HardwarePoll::urgent_wake` strictly AFTER Step 5 output so control/hold frames
     /// transmitted in Step 5 supersede any stale Step-2 watchdog wake before Window 2 admission.
     /// Translates driver-clock instants onto `owner_now` by elapsed duration so mismatched test
@@ -2236,6 +2240,8 @@ impl CoreOps for SupervisorInner {
         self.charge_driver_budget_after(budget, before, 0, false, 0);
         ts
     }
+    fn begin_release_cert_budget(&mut self) { SupervisorInner::begin_release_cert_budget(self); }
+    fn end_release_cert_budget(&mut self) { SupervisorInner::end_release_cert_budget(self); }
 
     fn post_output_urgent_wake(
         &self,
@@ -2888,6 +2894,7 @@ impl ReleaseEngine {
         mut pre_commit: impl FnMut(&mut O, &CommitCtx, &mut ReleaseBudget, &mut dyn FnMut() -> Instant) -> bool,
     ) -> ReleaseReport {
         self.releases += 1;
+        core.begin_release_cert_budget();
         let mut report = ReleaseReport { release: self.releases, ..ReleaseReport::default() };
         let release_started = now_fn();
         let core_tx_limit = core.release_tx_budget_limit();
@@ -2933,6 +2940,7 @@ impl ReleaseEngine {
         if core.flush_policy_close_watermark() != 0 {
             self.servo_closes_flushed = true;
         }
+            core.end_release_cert_budget();
             return report;
         }
         // 3. Urgent recheck + at most one ordinary command (replies deferred until strictly AFTER Step 6 publish)
@@ -3157,6 +3165,7 @@ impl ReleaseEngine {
         //    transmit-point macro deadline checks always take fresh clock reads).
         let _out_ctx = self.checkpoint(core, Checkpoint::BeforeOutput, &mut now_fn, &mut report);
         let timestamp = core.advance_output_with_budget(dt, publish_generation, &mut ledger, &mut now_fn);
+        core.end_release_cert_budget();
         self.release_budget = Some(ledger);
         // Consume any transition aborted during Steps 2b-5 (including one installed in Step 3 and
         // fenced by Disconnect/expiry in Steps 4-5) at the single pre-publish boundary so Step 6
