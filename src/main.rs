@@ -1240,7 +1240,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     driver = driver.with_timeout_verification(expected_timeout_counts)?;
                     // Read-only register check before anything can enable the motors.
                     driver.check_mapping_ranges();
-                    supervisor.set_driver(Box::new(driver)).await;
+                    supervisor
+                        .try_set_driver(Box::new(driver))
+                        .await
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                 } else {
                     supervisor
                         .set_driver(Box::new(armd::driver::RobStrideArmDriver::new(
@@ -1301,6 +1304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gripper_calib_path = armd::gripper_calib::path_from_env();
     if !pending_calib_commit {
         armd::gripper_calib::load_into(&supervisor, &gripper_calib_path).await;
+        if follower == "rebot-dm" {
+            let _ = supervisor.startup_restore_motor_timeout().await;
+        }
     } else {
         armd::gripper_calib::cleanup_staged_artifacts(&gripper_calib_path);
     }

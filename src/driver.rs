@@ -331,6 +331,31 @@ pub struct MotorTimeoutUnsetDetails {
     pub message: String,
 }
 
+/// One arm joint whose RAM `RID_TIMEOUT` was restored from `0` to its configured value at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupTimeoutJointRestore {
+    pub joint: usize,
+    pub joint_name: String,
+    pub motor_id: u16,
+    pub before: u32,
+    pub after: u32,
+}
+
+/// Outcome of the startup-only automatic Damiao RAM `RID_TIMEOUT` restore pass (W1-SAFE Addendum 1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StartupTimeoutRestoreReport {
+    /// Joints restored from `0` to configured counts (RAM `0x55` ACK + separate `0x33` readback verified).
+    pub restored: Vec<StartupTimeoutJointRestore>,
+    /// Arm joints whose observed `RID_TIMEOUT` was non-zero and differed from expected (left untouched).
+    pub non_zero_mismatches: Vec<(usize, u32, u32)>,
+    /// Arm joints that failed readback or restore (non-fatal; enable will refuse `MOTOR_TIMEOUT_UNSET`).
+    pub failed: Vec<(usize, String)>,
+    /// Present when startup restore was skipped before any register write.
+    pub skipped_reason: Option<String>,
+    /// True when startup causally confirmed all axes physically disarmed (`state == 0`).
+    pub disarmed_confirmed: bool,
+}
+
 impl std::fmt::Display for MotorTimeoutUnsetDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
