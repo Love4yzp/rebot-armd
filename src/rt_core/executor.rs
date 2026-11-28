@@ -271,9 +271,6 @@ impl ExecutorConfig {
 
 
 
-impl BrokerDispatcher {
-
-}
 
 
 
@@ -285,22 +282,13 @@ pub use super::reply_router::{
 use super::reply_router::ActionReplyRouter;
 
 
-impl ServoTargetDispatcher {
-}
 
 
 
 
-impl RtExecutorHandle {
-
-}
 
 
 
-impl ControlState {
-
-
-}
 
 
 
@@ -2264,8 +2252,4 @@ fn control_thread_main_inner(
 
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-
-}
+mod tests;
