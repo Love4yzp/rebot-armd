@@ -423,6 +423,7 @@ fn rt_cert_cap_benchmark_capsule_keepout_256slots_8joints_per_tick_zero_alloc() 
 /// 4. Legacy inside-start sweep exhausting all `MAX_KEEPOUT_EVALS_PER_TICK` (64) FK evals,
 /// 5. Per-candidate measured-pose evaluations (4 FKs across lead + fallback candidates),
 /// 6. Failure-detail evaluation (`write_failure_detail_rt` into preallocated detail buffer).
+///
 /// Verifies (0, 0) heap allocs/frees across the entire composite release, prints full host &
 /// `host*4` distribution (plus per-component p50), and asserts `host*4 p99 <= 5.0 ms` in release.
 #[test]
@@ -551,8 +552,8 @@ fn rt_cert_cap_benchmark_composite_release_worst_case_zero_alloc() {
     let limits: Vec<JointLimit> = (0..8)
         .map(|i| JointLimit {
             name: format!("j{}", i + 1),
-            min_position: -3.14,
-            max_position: 3.14,
+            min_position: -std::f32::consts::PI,
+            max_position: std::f32::consts::PI,
             planning_min_position: None,
             planning_max_position: None,
             max_velocity: 3.0,
