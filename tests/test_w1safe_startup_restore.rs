@@ -750,7 +750,7 @@ impl armd::transport::CanTransport for InterceptBus {
     }
     fn transmit(&mut self, frame: &armd::transport::CanFrame) -> Result<(), armd::transport::TransportError> {
         let res = self.inner.transmit(frame);
-        if res.is_ok() {
+        if res.is_ok() || res.as_ref().is_err_and(|e| e.is_tx_backpressure()) {
             (self.on_after_tx.lock().unwrap())(frame, &self.inner);
         }
         res
@@ -1218,4 +1218,117 @@ async fn w1safe_r2_minor_pre_send_stop_when_target_already_configured_logs_enabl
         .expect("enable must succeed when J2 already transitioned to configured TIMEOUT=2000");
     assert_eq!(st, SafetyState::Armed);
     assert!(inner.is_torqued);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateStartupChange {
+    StaleZero,
+    Enabled(usize),
+    Backpressure,
+    Nonzero,
+}
+
+async fn assert_late_startup_change_refuses(change: LateStartupChange) {
+    let cfg = ArmConfig::rebot_dm();
+    let (bus, _clock) = make_clocked_bus();
+    let mut identity_done = false;
+    let mut timeout_reads = 0;
+    let mut fired = false;
+    let ibus = InterceptBus::new(bus.clone(), move |frame, inner| {
+        if frame.id != 0x7FF {
+            return;
+        }
+        let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+        let op = frame.data[2];
+        let rid = frame.data[3];
+        if id == 1 && op == damiao::REG_READ && rid == damiao::RID_TIMEOUT {
+            timeout_reads += 1;
+            identity_done |= timeout_reads == 2;
+            if timeout_reads == 3 && change == LateStartupChange::StaleZero {
+                inner.with(|s| {
+                    let current = s.rx.pop_back().unwrap();
+                    assert_eq!(damiao::parse_register_reply(&current).unwrap().as_u32(), 500);
+                    s.delayed.push((s.now().unwrap() + ms(2), current));
+                });
+            }
+            if timeout_reads == 3 && change == LateStartupChange::Backpressure {
+                inner.with(|s| s.fail_tx_once_after = Some(0));
+            }
+        }
+        if !identity_done || fired {
+            return;
+        }
+        if id == 7 && op == 0xCC {
+            fired = change != LateStartupChange::Backpressure;
+            inner.with(|s| match change {
+                LateStartupChange::StaleZero => {
+                    s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500);
+                    let stale = armd::transport::CanFrame::new_standard(
+                        s.motors[0].reply_id,
+                        &[1, 0, damiao::REG_READ, damiao::RID_TIMEOUT, 0, 0, 0, 0],
+                    ).unwrap();
+                    s.push_rx_at(stale, s.now());
+                }
+                LateStartupChange::Enabled(joint) => {
+                    s.motors[joint].enabled = true;
+                    let fb = s.motors[joint].feedback_frame();
+                    s.delayed.push((s.now().unwrap() + ms(1), fb));
+                }
+                LateStartupChange::Nonzero => s.motors[0].set_reg_u32(damiao::RID_TIMEOUT, 500),
+                LateStartupChange::Backpressure => {}
+            });
+        }
+        if change == LateStartupChange::Backpressure
+            && id == 1 && op == damiao::REG_WRITE && rid == damiao::RID_TIMEOUT
+        {
+            fired = true;
+            inner.with(|s| {
+                assert_eq!(s.motors[0].reg_u32(damiao::RID_TIMEOUT), 0);
+                s.motors[6].enabled = true;
+                s.push_feedback(6);
+            });
+        }
+    });
+    let drv = make_intercept_dm_driver(ibus, &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    bus.clear_log();
+    let report = sup.inner().write().await.startup_restore_motor_timeout();
+    if change == LateStartupChange::Backpressure {
+        // FakeBus logs the rejected syscall too. The first attempt must be the only attempt.
+        assert_eq!(count_timeout_writes(&bus), [(1, 2000)]);
+        assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 0);
+    } else {
+        assert_eq!(count_timeout_writes(&bus), [], "{change:?}");
+    }
+    assert!(report.restored.is_empty(), "{report:?}");
+    assert_eq!(report.failed.iter().map(|(j, _)| *j).collect::<Vec<_>>(), [0]);
+    if matches!(change, LateStartupChange::StaleZero | LateStartupChange::Nonzero) {
+        assert_eq!(bus.with(|s| s.motors[0].reg_u32(damiao::RID_TIMEOUT)), 500);
+    }
+}
+
+#[tokio::test]
+async fn w1safe_b1_delayed_zero_before_current_nonzero() {
+    assert_late_startup_change_refuses(LateStartupChange::StaleZero).await;
+}
+
+#[tokio::test]
+async fn w1safe_b1_j3_enabled_after_identity() {
+    assert_late_startup_change_refuses(LateStartupChange::Enabled(2)).await;
+}
+
+#[tokio::test]
+async fn w1safe_b1_j7_enabled_after_identity() {
+    assert_late_startup_change_refuses(LateStartupChange::Enabled(6)).await;
+}
+
+#[tokio::test]
+async fn w1safe_b1_backpressure_then_j7_enabled() {
+    assert_late_startup_change_refuses(LateStartupChange::Backpressure).await;
+}
+
+#[tokio::test]
+async fn w1safe_b1_timeout_changed_after_identity() {
+    assert_late_startup_change_refuses(LateStartupChange::Nonzero).await;
 }
