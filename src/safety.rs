@@ -397,7 +397,7 @@ pub enum SafetyError {
     #[error("Admission stamp has already been consumed or carries an invalid request id")]
     StampAlreadyConsumed,
 
-    #[error("{0}")]
+    #[cfg(not(target_arch = "wasm32"))] #[error("{0}")]
     MotorTimeoutUnset(Box<crate::driver::MotorTimeoutUnsetDetails>),
 }
 
@@ -406,7 +406,7 @@ fn format_workspace_violation(point: usize, limit: &str, value: f32, bound: f32,
 }
 
 impl SafetyError {
-    pub fn motor_timeout_unset(info: crate::driver::MotorTimeoutUnsetInfo, joint_names: &[String]) -> Self {
+    #[cfg(not(target_arch = "wasm32"))] pub fn motor_timeout_unset(info: crate::driver::MotorTimeoutUnsetInfo, joint_names: &[String]) -> Self {
         Self::MotorTimeoutUnset(Box::new(info.into_details(joint_names)))
     }
 
@@ -1618,7 +1618,7 @@ pub struct SafetyManager {
     /// hardware drivers so their transmit choke point enforces Rule A′ without locks.
     stopped_flag: Arc<AtomicBool>,
     /// Fixed-size zero-alloc slot for the latest zero-frame `MOTOR_TIMEOUT_UNSET` refusal (B1).
-    pending_timeout_unset: Option<crate::driver::MotorTimeoutUnsetInfo>,
+    #[cfg(not(target_arch = "wasm32"))] pending_timeout_unset: Option<crate::driver::MotorTimeoutUnsetInfo>,
 }
 
 impl Clone for SafetyManager {
@@ -1676,7 +1676,7 @@ impl Clone for SafetyManager {
             stopped_flag: Arc::new(AtomicBool::new(
                 self.state_arc.is_stopped() || self.latched_fault_kinds != 0,
             )),
-            pending_timeout_unset: self.pending_timeout_unset,
+            #[cfg(not(target_arch = "wasm32"))] pending_timeout_unset: self.pending_timeout_unset,
         }
     }
 }
@@ -1740,7 +1740,7 @@ impl Default for SafetyManager {
             latched_fault_details: vec![None; FaultKind::COUNT].into_boxed_slice(),
             synchronized_bus_loss: None,
             stopped_flag: Arc::new(AtomicBool::new(false)),
-            pending_timeout_unset: None,
+            #[cfg(not(target_arch = "wasm32"))] pending_timeout_unset: None,
         }
     }
 }
@@ -1756,9 +1756,9 @@ impl SafetyManager {
         Arc::clone(&self.stopped_flag)
     }
 
-    #[inline]
+    #[cfg(not(target_arch = "wasm32"))] #[inline]
     pub fn record_timeout_unset(&mut self, info: crate::driver::MotorTimeoutUnsetInfo) { self.pending_timeout_unset = Some(info); }
-    #[inline]
+    #[cfg(not(target_arch = "wasm32"))] #[inline]
     pub fn take_timeout_unset(&mut self) -> Option<crate::driver::MotorTimeoutUnsetInfo> { self.pending_timeout_unset.take() }
 
     #[inline]

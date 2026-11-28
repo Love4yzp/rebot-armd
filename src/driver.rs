@@ -262,7 +262,7 @@ impl MotorTimeoutUnsetInfo {
 
     #[inline]
     pub fn record(&mut self, joint: usize, expected: u32, observed: u32) {
-        if joint < crate::rt_core::mailbox::MAX_DOF && joint < 32 {
+        if joint < crate::rt_core::mailbox::MAX_DOF {
             self.joint_mask |= 1u32 << joint;
             self.expected[joint] = expected;
             self.observed[joint] = observed;

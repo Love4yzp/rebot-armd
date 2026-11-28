@@ -581,7 +581,7 @@ async fn w1safe_startup_restore_mit_configured_profile_restores_before_mit_gate_
     {
         let mut inner = sup.inner().write().await;
         inner.set_calibration(Some(armd::calibration::CalibrationFile {
-            mit_qualification: serde_json::to_value(&record_j4(2000)).ok(),
+            mit_qualification: serde_json::to_value(record_j4(2000)).ok(),
             ..Default::default()
         }));
     }
