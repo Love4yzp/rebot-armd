@@ -259,7 +259,7 @@ fn asymmetric_cut_tangential_miss_disjoint_views_clipped_and_degenerate_axis() {
     // 5. Degenerate closing axis -> NO_WIDTH_EVIDENCE
     let det_ok = det_from_box(project_box(&cam, &pose, [0.30, 0.0], [0.015, 0.015], 0.04));
     let v_ok = View::from_frames(&det_ok, std::slice::from_ref(&det_ok), pose, cam.size, "centred").unwrap();
-    let err = jaw_cut(&cam, &[v_ok.clone()], span, [0.30, 0.0], [0.1, 0.1]).unwrap_err();
+    let err = jaw_cut(&cam, std::slice::from_ref(&v_ok), span, [0.30, 0.0], [0.1, 0.1]).unwrap_err();
     assert_eq!(stop_code(err), "NO_WIDTH_EVIDENCE");
 
     // 6. recheck_opening rejects opening below min_opening_m and accepts above

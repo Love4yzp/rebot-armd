@@ -587,7 +587,7 @@ impl Orchestrator {
         if let Some(p) = self.cam.project(&now, &t3) { tracker.predict_at(self.cam.to_norm(p)); }
         match self.centre_counted("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
             Ok(r) if r.iterations == 0 => Ok(RecentreOutcome::Unmoved { status: "done".into(), iterations: Some(0) }),
-            Ok(r) => Ok(RecentreOutcome::MovedConverged { centred: r }),
+            Ok(r) => Ok(RecentreOutcome::MovedConverged { centred: Box::new(r) }),
             Err((Stop::Fail(ref code, _), 0)) if code == "TARGET_LOST" => skip("target_lost"),
             Err((Stop::Fail(ref code, _), 0)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
             Err((Stop::Fail(ref code, _), 0)) if code == "CENTRING_FAILED" => {
@@ -1022,7 +1022,7 @@ pub fn parallax_distance(u_neg: &[f64], u_pos: &[f64], fx: f64, baseline_m: f64)
 /// Outcome of mid-height [`Orchestrator::recentre`].
 pub(super) enum RecentreOutcome {
     Unmoved { status: String, iterations: Option<u32> },
-    MovedConverged { centred: Centred },
+    MovedConverged { centred: Box<Centred> },
     MovedFailed { status: String, iterations: Option<u32>, stop: Stop },
 }
 
