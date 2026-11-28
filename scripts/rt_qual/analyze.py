@@ -1638,8 +1638,19 @@ def analyze(
                     "contradictory telemetry: release_us >= 20 ms observed while releases_over_20ms == 0"
                 )
                 contradiction_seen = True
+        # `release_us_max_ever` is updated in `commit_release_outcome_with_clock`
+        # (`src/rt_core/executor.rs:791-801`) from `end_ns` sampled before the post-seal
+        # `>= 15 ms` overrun breakdown (`t4_post_seal_ns`, `src/rt_core/executor.rs:11864-11910`),
+        # which then amends the ring sample's `release_us` (`src/diagnostics/tick.rs:32-34`,
+        # `2552`, `2592`) via `DiagAmend`. Thus `release_us.max` can exceed
+        # `release_us_max_ever` by the post-seal timestamping delta (bounded by `seal_us + 1`
+        # when `max_release.post_phases_us.seal_us` is reported, or <= 50 us baseline).
         if rever is not None and rmax is not None and rever < rmax:
-            if not contradiction_seen:
+            mr = s.tick.get("max_release")
+            pp = mr.get("post_phases_us") if isinstance(mr, dict) else None
+            seal_us = get_nonneg_int(pp, "seal_us") if isinstance(pp, dict) else None
+            tol_us = max(50, (seal_us + 1) if seal_us is not None else 0)
+            if rmax - rever > tol_us and not contradiction_seen:
                 invalid_reasons.append(
                     f"contradictory telemetry: release_us_max_ever ({rever}) < release_us.max ({rmax})"
                 )
@@ -2881,8 +2892,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", default=None, help="Optional output Markdown path (default: stdout)")
     p.add_argument("--nominal-period-us", type=int, default=None, help="Nominal control period in us (default: inferred from period_us.p50)")
     p.add_argument("--top-intervals", type=int, default=5, help="Number of worst release intervals to join with IRQ deltas")
+    p.add_argument("--self-test", action="store_true", help="Run built-in analyzer self-tests and exit")
     args = p.parse_args(argv)
-    if args.load is None and args.sched_trace is None:
+    if not args.self_test and args.load is None and args.sched_trace is None:
         p.error("at least one of --load or --sched-trace is required")
     return args
 
@@ -2899,6 +2911,11 @@ def _resolve_control_tid(explicit_tid: int | None, devstat: DevstatRun | None) -
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.self_test:
+        from test_analyze import run_self_tests
+
+        run_self_tests()
+        return 0
     devstat = parse_devstat(Path(args.devstat)) if args.devstat else None
     sched_trace: SchedTraceAnalysis | None = None
     if args.sched_trace:

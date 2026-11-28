@@ -780,7 +780,9 @@ impl ExclusiveDriver {
 // `self.owner_thread == current_exclusive_thread_key()`. Since `owner_thread` is only mutated
 // via `&mut self` and thread keys are allocated monotonically via checked_add (never reused),
 // concurrent `&ExclusiveDriver` accesses can succeed on at most one OS thread, so `&dyn ArmDriver`
-// is never shared across threads.
+// is never shared across threads. `&dyn *Ext` references returned by `ArmDriver` accessors are
+// derived from that same `&self` borrow and the `*Ext` traits have no `Send` supertrait, so they
+// cannot leave the owning thread and introduce no new aliasing.
 unsafe impl Sync for ExclusiveDriver {}
 
 /// Single-owner driver storage on [`crate::supervisor::SupervisorInner`].
