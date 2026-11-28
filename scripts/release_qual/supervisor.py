@@ -7,7 +7,8 @@ descendant that deliberately leaves the group via setsid/setpgid is not covered.
 """
 from __future__ import annotations
 
-import argparse, datetime, fcntl, glob, json, os, platform, re, secrets, shutil, signal, subprocess, sys, time
+import argparse, datetime, fcntl, glob, json, os, platform, re, secrets, shutil, signal, stat, subprocess, sys, time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -27,8 +28,15 @@ PLAYWRIGHT_MARKERS: Tuple[str, ...] = (
     "PASS 5(f):", "PASS 6(e):", "PASS 7(c):", "PASS Scenario 8:", "PASS Scenario 9:",
     "ALL 9 COCKPIT LEASE & OWNER HONESTY PLAYWRIGHT E2E SCENARIOS PASSED!",
 )
-WS_REPLAY_RE = re.compile(r"^REPLAY_SUMMARY:\s+binary=\S+\s+sessions=\d+\s+frames=\d+\s+diffs=0\s*$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+WS_REPLAY_RE = re.compile(r"^REPLAY_SUMMARY:\s+binary=\S+\s+sessions=[1-9]\d*\s+frames=[1-9]\d*\s+diffs=0\s*$")
+NEXTEST_SUM_RE = re.compile(r"^Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(\d+)\s+passed\b(.*)$")
+CARGO_FIN_RE = re.compile(r"^Finished\s+.*target\(s\)\s+in\s+")
+LIMITS_PASS_RE = re.compile(r"^source_limits:\s+PASS\b.*\berrors=0\b")
+RPC_FINAL_PASS = "PASS: drag-teach outside-workspace banner, inline exit block, and GC_EXIT_OUTSIDE_WORKSPACE strings verified in zh/en"
+GRAV_FINAL_PASS = "PASS: cockpit hand-guide enables on executor when gravity_comp.supported=true and fails closed on unsupported"
 DEFAULT_EVIDENCE_ROOT = "/home/harvest/project/_scratch/hw-evidence/qual"
+LOCAL_DOCKER_SOCK = Path("/var/run/docker.sock")
 
 
 def atomic_write_json(path: Path, payload: Dict[str, object]) -> None:
@@ -42,7 +50,7 @@ def resolve_host_path(inv_dir: Path, raw: str) -> Path:
     return p.resolve() if p.is_absolute() else (inv_dir / p).resolve()
 
 
-def run_probe(cmd: Sequence[str], *, cwd: Optional[Path] = None, env: Optional[Dict[str, str]] = None) -> str:
+def run_probe(cmd: Sequence[str], *, env: Dict[str, str], cwd: Optional[Path] = None) -> str:
     proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"probe failed ({' '.join(cmd)}): {proc.stderr.strip() or proc.stdout.strip()}")
@@ -53,9 +61,9 @@ def pgid_has_live_procs(pgid: int) -> bool:
     for entry in os.listdir("/proc"):
         if entry.isdigit():
             try:
-                stat = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="ignore")
-                rp = stat.rfind(")")
-                fields = stat[rp + 2 :].split() if rp != -1 else []
+                st = Path(f"/proc/{entry}/stat").read_text(encoding="utf-8", errors="ignore")
+                rp = st.rfind(")")
+                fields = st[rp + 2 :].split() if rp != -1 else []
                 if len(fields) >= 3 and fields[0] != "Z" and int(fields[2]) == pgid:
                     return True
             except OSError:
@@ -68,21 +76,61 @@ def pgid_has_live_procs(pgid: int) -> bool:
         return True
 
 
-def validate_gate_log(gate: str, log_path: Path) -> Tuple[bool, str, str]:
-    lines = [ln.strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+def _check_nextest_summary(lines: Sequence[str], junit_path: Optional[Path] = None) -> Tuple[bool, str, str]:
+    matches = [(ln, NEXTEST_SUM_RE.match(ln)) for ln in lines]
+    found = [(ln, m) for ln, m in matches if m]
+    if not found:
+        return False, "missing nextest Summary line", lines[-1] if lines else ""
+    ln, m = found[-1]
+    ran, passed, tail = int(m.group(1)), int(m.group(2)), m.group(3)
+    if ran < 1 or passed != ran or "failed" in tail:
+        return False, f"nextest summary not clean pass: {ln}", ln
+    if junit_path is not None:
+        if not junit_path.is_file():
+            return False, f"missing nextest junit report: {junit_path}", ln
+        root = ET.parse(junit_path).getroot()
+        tests, fails, errs = int(root.attrib.get("tests", "0")), int(root.attrib.get("failures", "1")), int(root.attrib.get("errors", "1"))
+        if tests < 1 or fails != 0 or errs != 0 or tests != ran:
+            return False, f"junit mismatch (tests={tests} ran={ran} failures={fails} errors={errs})", ln
+    return True, "", ln
+
+
+def validate_gate_log(gate: str, log_path: Path, *, junit_path: Optional[Path] = None, art_dict: Optional[Dict[str, object]] = None) -> Tuple[bool, str, str]:
+    lines = [ANSI_RE.sub("", ln).strip() for ln in log_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
     summary = lines[-1] if lines else ""
+    if gate == "check_source_limits":
+        m = [ln for ln in lines if LIMITS_PASS_RE.match(ln)]
+        return (True, "", m[-1]) if m else (False, "missing 'source_limits: PASS ... errors=0' line", summary)
+    if gate == "cockpit_rpc_error":
+        pass_lines = [ln for ln in lines if ln.startswith("PASS:")]
+        if len(pass_lines) >= 4 and RPC_FINAL_PASS in lines:
+            return True, "", RPC_FINAL_PASS
+        return False, "missing expected cockpit_rpc_error final PASS line", summary
+    if gate == "cockpit_executor_gravity":
+        return (True, "", GRAV_FINAL_PASS) if GRAV_FINAL_PASS in lines else (False, "missing cockpit_executor_gravity PASS line", summary)
+    if gate in ("clippy", "check_riscv64", "check_wasm32"):
+        m = [ln for ln in lines if CARGO_FIN_RE.match(ln)]
+        return (True, "", m[-1]) if m else (False, f"missing cargo 'Finished ... target(s) in ...' line for {gate}", summary)
     if gate == "ws_replay":
-        m = [ln for ln in lines if WS_REPLAY_RE.match(ln)]
-        return (True, "", m[0]) if len(m) == 1 else (False, f"expected 1 REPLAY_SUMMARY diffs=0, got {len(m)}", summary)
+        r_lines = [ln for ln in lines if "REPLAY_SUMMARY:" in ln]
+        if not r_lines or not all(WS_REPLAY_RE.match(ln) for ln in r_lines):
+            return False, f"ws_replay requires >=1 REPLAY_SUMMARY line and all diffs=0 (got {len(r_lines)} line(s))", summary
+        ok_nx, err_nx, _ = _check_nextest_summary(lines)
+        return (True, "", r_lines[-1]) if ok_nx else (False, err_nx, r_lines[-1])
+    if gate == "alloc_lock":
+        return _check_nextest_summary(lines)
+    if gate == "nextest_ci":
+        return _check_nextest_summary(lines, junit_path=junit_path)
     if gate == "cockpit_lease_playwright":
         missing = [m for m in PLAYWRIGHT_MARKERS if not any(m in ln for ln in lines)]
         if missing:
             return False, f"missing Playwright scenario markers: {', '.join(missing[:3])}", summary
         return True, "", next((ln for ln in reversed(lines) if PLAYWRIGHT_MARKERS[-1] in ln), summary)
-    if gate == "check_source_limits":
-        m = [ln for ln in lines if "source_limits: PASS" in ln]
-        return (True, "", m[-1]) if m else (False, "missing 'source_limits: PASS' line", summary)
-    return True, "", summary
+    if gate == "build_deb":
+        if art_dict and art_dict.get("deb_sha256") and art_dict.get("stamps_verified"):
+            return True, "", f"deb_sha256={art_dict['deb_sha256']}"
+        return False, "missing verified build_deb artifacts", summary
+    return False, f"unknown gate {gate}", summary
 
 
 def build_summary(params: Dict[str, object], meta_dir: Path, ev_dir: Path, art_ok: bool, art_err: str, clean_ok: bool, clean_err: str) -> Dict[str, object]:
@@ -113,8 +161,15 @@ class LocalQualSupervisor:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args, self.repo_root, self.inv_dir = args, Path(args.repo_root).resolve(), Path(args.invocation_dir).resolve()
         self.caller_env, self.interrupted_sig, self.lock_fd = dict(os.environ), None, None
-        self.dirty_marker = self.work_dir = self.checkout_dir = None
-        self.container_work = self.docker_name = None
+        self.active_marker: Optional[Path] = None
+        self.work_dir: Optional[Path] = None
+        self.checkout_dir: Optional[Path] = None
+        self.container_work: Optional[str] = None
+        self.docker_name: Optional[str] = None
+        self.run_id: str = ""
+        self.current_gate: str = "preflight"
+        self.recorded_pgids: List[int] = []
+        self.cleanup_verified_all: bool = True
 
     def _base_env(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         env = {k: self.caller_env[k] for k in BASE_ENV_ALLOWLIST if k in self.caller_env}
@@ -124,9 +179,13 @@ class LocalQualSupervisor:
             env.update(extra)
         return env
 
-    def _mark_dirty(self, reason: str) -> None:
-        if self.dirty_marker is not None:
-            self.dirty_marker.write_text(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {reason}\n", encoding="utf-8")
+    def _write_active_marker(self, status: str = "in_progress", note: str = "") -> None:
+        if self.active_marker is not None:
+            atomic_write_json(self.active_marker, {
+                "run_id": self.run_id, "supervisor_pid": os.getpid(), "status": status,
+                "gate": self.current_gate, "pgids": self.recorded_pgids, "container_work": self.container_work,
+                "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "note": note or None,
+            })
 
     def _terminate_pgid(self, proc: subprocess.Popen, pgid: int) -> bool:
         for sig, wait_s in ((signal.SIGTERM, self.args.grace_seconds), (signal.SIGKILL, 2.0)):
@@ -145,6 +204,8 @@ class LocalQualSupervisor:
             return 128 + self.interrupted_sig, False, True
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log_fp, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        self.recorded_pgids.append(proc.pid)
+        self._write_active_marker("in_progress")
         to, rc = False, 1
         try:
             while True:
@@ -154,58 +215,72 @@ class LocalQualSupervisor:
                 time.sleep(0.05)
         finally:
             clean = True if (proc.poll() is not None and not pgid_has_live_procs(proc.pid)) else self._terminate_pgid(proc, proc.pid)
-            if not clean: self._mark_dirty(f"process group {proc.pid} not empty after SIGKILL")
+            if not clean:
+                self.cleanup_verified_all = False
+                self._write_active_marker("unverified_cleanup", f"process group {proc.pid} not empty after SIGKILL")
         return rc, to, clean
 
-    def _acquire_lock(self) -> None:
-        raw = run_probe(["git", "-C", str(self.repo_root), "rev-parse", "--git-dir"])
+    def _acquire_lock(self, run_id: str) -> None:
+        self.run_id = run_id
+        raw = run_probe(["git", "-C", str(self.repo_root), "rev-parse", "--git-dir"], env=self._base_env())
         git_admin = Path(raw) if os.path.isabs(raw) else (self.repo_root / raw).resolve()
-        lock_path, self.dirty_marker = git_admin / "release_qual_local.lock", git_admin / "release_qual_local.dirty"
+        lock_path, self.active_marker = git_admin / "release_qual_local.lock", git_admin / "release_qual_local.active"
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd); raise SystemExit(f"Error: another release_qual.sh local run is active (lock held: {lock_path})")
         self.lock_fd = fd
-        if self.dirty_marker.exists():
-            raise SystemExit(f"Error: previous run left unverified process cleanup ({self.dirty_marker}): {self.dirty_marker.read_text(errors='replace').strip()}")
+        if self.active_marker.exists():
+            body = self.active_marker.read_text(encoding="utf-8", errors="replace").strip()
+            self.active_marker = None  # do not delete prior run's marker in finally
+            raise SystemExit(f"Error: previous run did not finish cleanly (marker present: {git_admin / 'release_qual_local.active'}): {body}\n"
+                             f"Verify no stray qualification processes remain and remove the marker to proceed.")
+        self._write_active_marker("in_progress")
 
-    def _probe_vision(self, lock_sha: str) -> Dict[str, object]:
+    def _probe_vision(self, lock_sha: str, penv: Dict[str, str]) -> Dict[str, object]:
         self.docker_name = self.caller_env.get("RECAMERA_DOCKER", "").strip() or None
         sscma_raw = self.caller_env.get("SSCMA_ROOT", "").strip()
         if not sscma_raw: raise ValueError("SSCMA_ROOT is required")
         # C1: --ignore-submodules=all because spark's sscma-rebot-vision has an uninitialized submodule alternate.
         if self.docker_name:
+            if self.caller_env.get("DOCKER_HOST", "").strip():
+                raise ValueError("DOCKER_HOST must not be set; local Docker daemon socket (/var/run/docker.sock) is required")
+            try:
+                if not stat.S_ISSOCK(os.stat(LOCAL_DOCKER_SOCK).st_mode):
+                    raise ValueError(f"local Docker daemon socket required: {LOCAL_DOCKER_SOCK}")
+            except OSError as exc:
+                raise ValueError(f"local Docker daemon socket unavailable ({LOCAL_DOCKER_SOCK}): {exc}") from exc
             rr = self.caller_env.get("RECAMERA_ROOT", "/recamera")
             gcc, sdk = self.caller_env.get("RECAMERA_GCC", f"{rr}/host-tools/gcc/riscv64-linux-musl-x86_64/bin"), self.caller_env.get("SG200X_SDK_PATH", f"{rr}/sg2002_recamera_emmc")
             if not all(v.startswith("/") for v in (sscma_raw, gcc, sdk)): raise ValueError("container paths must be absolute")
-            denv = self._base_env({k: self.caller_env[k] for k in ("DOCKER_HOST", "DOCKER_CONFIG") if k in self.caller_env})
-            dimg = run_probe(["docker", "inspect", "--format", "{{.Config.Image}}@{{.Image}}", self.docker_name], env=denv)
+            dimg = run_probe(["docker", "inspect", "--format", "{{.Config.Image}}@{{.Image}}", self.docker_name], env=penv)
             out = run_probe(["docker", "exec", self.docker_name, "bash", "-c",
                              'set -euo pipefail; test -d "$3" && test -d "$1/components/libwebsockets/prebuilt"; git -c safe.directory=* -C "$1" rev-parse --verify HEAD^{commit}; '
                              'st="$(git -c safe.directory=* -C "$1" status --porcelain=v1 --untracked-files=all --ignore-submodules=all)"; test -z "$st" || { echo "SSCMA dirty: $st" >&2; exit 1; }; '
-                             'PATH="$2:$PATH" riscv64-unknown-linux-musl-g++ --version | head -n1', "_", sscma_raw, gcc, sdk], env=denv).splitlines()
+                             'PATH="$2:$PATH" riscv64-unknown-linux-musl-g++ --version | head -n1', "_", sscma_raw, gcc, sdk], env=penv).splitlines()
             head, cfg = artifacts.validate_hex(out[0], "commit"), {"mode": "docker", "docker_container": self.docker_name, "docker_image": dimg, "recamera_gcc": gcc, "sg200x_sdk_path": sdk, "sscma_root": sscma_raw, "vision_gxx": out[1]}
         else:
             sg_raw = self.caller_env.get("SG200X_SDK_PATH", "").strip()
             if not sg_raw: raise ValueError("SG200X_SDK_PATH is required when RECAMERA_DOCKER is unset")
             sg_p, sp = resolve_host_path(self.inv_dir, sg_raw), resolve_host_path(self.inv_dir, sscma_raw)
             if not sg_p.is_dir() or not (sp / "components/libwebsockets/prebuilt").is_dir(): raise ValueError(f"missing SG200X_SDK_PATH or SSCMA prebuilt: {sg_p}, {sp}")
-            head = artifacts.validate_hex(run_probe(["git", "-c", "safe.directory=*", "-C", str(sp), "rev-parse", "--verify", "HEAD^{commit}"]), "commit")
-            if st := run_probe(["git", "-c", "safe.directory=*", "-C", str(sp), "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"]):
+            head = artifacts.validate_hex(run_probe(["git", "-c", "safe.directory=*", "-C", str(sp), "rev-parse", "--verify", "HEAD^{commit}"], env=penv), "commit")
+            if st := run_probe(["git", "-c", "safe.directory=*", "-C", str(sp), "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"], env=penv):
                 raise ValueError(f"SSCMA_ROOT is dirty:\n{st}")
-            gxx = shutil.which("riscv64-unknown-linux-musl-g++", path=self.caller_env.get("PATH", ""))
+            gxx = shutil.which("riscv64-unknown-linux-musl-g++", path=penv.get("PATH", ""))
             if not gxx: raise ValueError("riscv64-unknown-linux-musl-g++ not found in PATH")
             cfg = {"mode": "host", "docker_container": None, "docker_image": None, "recamera_gcc": str(Path(gxx).parent),
-                   "sg200x_sdk_path": str(sg_p), "sscma_root": str(sp), "vision_gxx": run_probe([gxx, "--version"]).splitlines()[0]}
+                   "sg200x_sdk_path": str(sg_p), "sscma_root": str(sp), "vision_gxx": run_probe([gxx, "--version"], env=penv).splitlines()[0]}
         if head != lock_sha: raise ValueError(f"SSCMA_ROOT HEAD ({head}) != sscma.lock ({lock_sha})")
         return {**cfg, "sscma_lock_commit": lock_sha, "sscma_head": head, "sscma_clean_policy": "--ignore-submodules=all"}
 
     def _preflight(self, run_id: str, ts_utc: str) -> Dict[str, object]:
-        commit = artifacts.validate_hex(run_probe(["git", "-C", str(self.repo_root), "rev-parse", "--verify", "HEAD^{commit}"]), "commit")
-        if dirty := run_probe(["git", "-C", str(self.repo_root), "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"]):
+        penv = self._base_env()
+        commit = artifacts.validate_hex(run_probe(["git", "-C", str(self.repo_root), "rev-parse", "--verify", "HEAD^{commit}"], env=penv), "commit")
+        if dirty := run_probe(["git", "-C", str(self.repo_root), "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"], env=penv):
             raise ValueError(f"worktree is not clean:\n{dirty}")
-        branch = subprocess.run(["git", "-C", str(self.repo_root), "branch", "--show-current"], stdout=subprocess.PIPE, text=True, check=True).stdout.strip() or "detached"
+        branch = run_probe(["git", "-C", str(self.repo_root), "branch", "--show-current"], env=penv) or "detached"
         tc_raw = self.caller_env.get("RECAMERA_TOOLCHAIN") or self.caller_env.get("REC_TOOLCHAIN") or self.caller_env.get("RISCV_SYSROOT") or ""
         tc_path = resolve_host_path(self.inv_dir, tc_raw) if tc_raw else Path("")
         gcc_libs = sorted(glob.glob(f"{tc_path}/lib/gcc/riscv64-unknown-linux-musl/*/lib64v0p7_xthead/lp64d")) if tc_raw else []
@@ -216,7 +291,7 @@ class LocalQualSupervisor:
         sdk_path = resolve_host_path(self.inv_dir, sdk_raw) if sdk_raw else Path("")
         if not sdk_raw or not (sdk_path / "rebot").is_dir(): raise ValueError(f"REBOT_SDK_DIR missing rebot/: {sdk_raw!r}")
         lock_vals = [ln.split("=", 1)[1].strip() for ln in (self.repo_root / "kits/recamera-b601dm/vision/sscma.lock").read_text(encoding="utf-8").splitlines() if ln.startswith("commit=")]
-        vcfg, penv = self._probe_vision(artifacts.validate_hex(lock_vals[0] if lock_vals else "", "commit")), self._base_env()
+        vcfg = self._probe_vision(artifacts.validate_hex(lock_vals[0] if lock_vals else "", "commit"), penv)
         ctrl = (self.repo_root / "kits/recamera-b601dm/packaging/debian/control").read_text(encoding="utf-8").splitlines()
         base_ver = next((ln.split()[1] for ln in ctrl if ln.startswith("Version:")), "0.0.0")
         deb_ver = self.args.version or (self.args.rc if re.match(r"^\d+\.\d+", self.args.rc) else f"{base_ver}-{self.args.rc}")
@@ -227,7 +302,8 @@ class LocalQualSupervisor:
             "git": {"sha": commit, "short_sha": commit[:8], "branch": branch, "dirty": False},
             "toolchain": {"rustc": run_probe(["rustc", "--version"], env=penv), "cargo": run_probe(["cargo", "--version"], env=penv),
                           "nextest": run_probe(["cargo", "nextest", "--version"], env=penv).splitlines()[0], "node": run_probe(["node", "--version"], env=penv),
-                          "dpkg_deb": run_probe(["dpkg-deb", "--version"], env=penv).splitlines()[0], "objcopy": artifacts.find_objcopy(run_probe(["rustc", "--print", "sysroot"], env=penv))},
+                          "dpkg_deb": run_probe(["dpkg-deb", "--version"], env=penv).splitlines()[0],
+                          "objcopy": artifacts.find_objcopy(run_probe(["rustc", "--print", "sysroot"], env=penv), penv.get("PATH", ""))},
             "linker": {"toolchain_root": str(tc_path), "gcc_lib_dir": gcc_libs[0], "sysroot_lib1": str(lib1), "sysroot_lib2": str(lib2)},
             "sdk": {"rebot_sdk_dir": str(sdk_path), "rebot_models_dir": str(resolve_host_path(self.inv_dir, models_raw)) if models_raw else None},
             "vision": vcfg, "artifacts": {},
@@ -251,18 +327,20 @@ class LocalQualSupervisor:
                               'kill -KILL -- "-$P" 2>/dev/null || true; sleep 0.2; ps -o stat= -g "$P" 2>/dev/null | grep -qv "^Z" && exit 1; fi; rm -rf -- "$W"; test ! -e "$W"',
                               "_", cwork, str(grace)], env=denv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=grace + 30)
         self.container_work = None
-        if res.returncode != 0: self._mark_dirty(f"container cleanup failed for {cwork}"); return False
+        if res.returncode != 0:
+            self.cleanup_verified_all = False
+            self._write_active_marker("unverified_cleanup", f"container cleanup failed for {cwork}")
+            return False
         return True
 
     def _build_vision(self, vcfg: Dict[str, object], run_id: str, bdir: Path, log_fp, deadline: float) -> Tuple[int, bool, bool]:
         assert self.checkout_dir is not None
-        raw_vis = bdir / "vision/rebot-vision"
+        raw_vis, penv = bdir / "vision/rebot-vision", self._base_env()
         if vcfg["mode"] == "docker":
-            denv = self._base_env({k: self.caller_env[k] for k in ("DOCKER_HOST", "DOCKER_CONFIG") if k in self.caller_env})
-            cwork = f"/tmp/rebot-qual-vision-{run_id}"; self.container_work = cwork
-            run_probe(["docker", "exec", str(vcfg["docker_container"]), "mkdir", "-p", f"{cwork}/repo/scripts", f"{cwork}/repo/kits/recamera-b601dm", f"{cwork}/out"], env=denv)
+            cwork = f"/tmp/rebot-qual-vision-{run_id}"; self.container_work = cwork; self._write_active_marker("in_progress")
+            run_probe(["docker", "exec", str(vcfg["docker_container"]), "mkdir", "-p", f"{cwork}/repo/scripts", f"{cwork}/repo/kits/recamera-b601dm", f"{cwork}/out"], env=penv)
             for rel in ("scripts/build_vision.sh", "kits/recamera-b601dm/vision"):
-                subprocess.run(["docker", "cp", str(self.checkout_dir / rel), f"{vcfg['docker_container']}:{cwork}/repo/{rel}"], check=True, env=denv)
+                subprocess.run(["docker", "cp", str(self.checkout_dir / rel), f"{vcfg['docker_container']}:{cwork}/repo/{rel}"], check=True, env=penv)
             rc, to, clean = self._run_managed([
                 "docker", "exec", str(vcfg["docker_container"]), "bash", "-c",
                 'set -euo pipefail; W="$1"; S="$2"; SHA="$3"; GCC="$4"; SDK="$5"; setsid bash -c \'echo "$$" > "$1/cpgid"; '
@@ -270,14 +348,14 @@ class LocalQualSupervisor:
                 'cp -a "$2/components/libwebsockets/prebuilt" "$1/sscma/components/libwebsockets/prebuilt"; unset RECAMERA_DOCKER REBOT_VISION_PUBLISH_PREBUILT REBOT_VISION_ALLOW_UNPINNED; '
                 'export PATH="$4:$PATH" SG200X_SDK_PATH="$5" SSCMA_ROOT="$1/sscma"; exec "$1/repo/scripts/build_vision.sh" --out-dir "$1/out"\' _ "$W" "$S" "$SHA" "$GCC" "$SDK"',
                 "_", cwork, str(vcfg["sscma_root"]), str(vcfg["sscma_lock_commit"]), str(vcfg["recamera_gcc"]), str(vcfg["sg200x_sdk_path"]),
-            ], self.checkout_dir, denv, log_fp, deadline)
+            ], self.checkout_dir, penv, log_fp, deadline)
             if rc == 0 and clean:
                 raw_vis.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["docker", "cp", "-L", f"{vcfg['docker_container']}:{cwork}/out/rebot-vision", str(raw_vis)], check=True, env=denv)
-            return rc, to, self._cleanup_container(denv) and clean
+                subprocess.run(["docker", "cp", "-L", f"{vcfg['docker_container']}:{cwork}/out/rebot-vision", str(raw_vis)], check=True, env=penv)
+            return rc, to, self._cleanup_container(penv) and clean
         snap = bdir / "sscma_snap"
-        run_probe(["git", "-c", "safe.directory=*", "clone", "-q", "--no-hardlinks", "--no-checkout", str(vcfg["sscma_root"]), str(snap)])
-        run_probe(["git", "-c", "safe.directory=*", "-C", str(snap), "checkout", "-q", "--detach", str(vcfg["sscma_lock_commit"])])
+        run_probe(["git", "-c", "safe.directory=*", "clone", "-q", "--no-hardlinks", "--no-checkout", str(vcfg["sscma_root"]), str(snap)], env=penv)
+        run_probe(["git", "-c", "safe.directory=*", "-C", str(snap), "checkout", "-q", "--detach", str(vcfg["sscma_lock_commit"])], env=penv)
         shutil.copytree(Path(str(vcfg["sscma_root"])) / "components/libwebsockets/prebuilt", snap / "components/libwebsockets/prebuilt")
         vcfg["sscma_prebuilt_sha256"] = artifacts.tree_sha256(snap / "components/libwebsockets/prebuilt")
         return self._run_managed([str(self.checkout_dir / "scripts/build_vision.sh"), "--out-dir", str(bdir / "vision")], self.checkout_dir,
@@ -286,13 +364,13 @@ class LocalQualSupervisor:
     def _run_build_deb_gate(self, params: Dict[str, object], ev_dir: Path, log_path: Path, deadline: float) -> Tuple[int, bool, bool, Dict[str, object]]:
         assert self.work_dir is not None and self.checkout_dir is not None
         bdir, commit, run_id, deb_ver = self.work_dir / "build", str(params["git"]["sha"]), str(params["run_id"]), str(params["deb_version"])
-        linker, sdk, stamped_vis = params["linker"], params["sdk"], bdir / "vision_stamped/rebot-vision"
+        linker, sdk, stamped_vis, penv = params["linker"], params["sdk"], bdir / "vision_stamped/rebot-vision", self._base_env()
         with log_path.open("w", encoding="utf-8") as log_fp:
             rc, to, clean = self._build_vision(params["vision"], run_id, bdir, log_fp, deadline)
             if rc != 0 or not clean: return rc or 1, to, clean, {}
             resolved_vis = (bdir / "vision/rebot-vision").resolve()
             if not resolved_vis.is_relative_to(bdir / "vision"): raise ValueError(f"vision output escaped build dir: {resolved_vis}")
-            artifacts.stamp_elf_copy(resolved_vis, stamped_vis, commit, run_id, str(params["toolchain"]["objcopy"]))
+            artifacts.stamp_elf_copy(resolved_vis, stamped_vis, commit, run_id, str(params["toolchain"]["objcopy"]), penv)
             stamp_obj = artifacts.write_qual_stamp_obj(bdir / "qual_stamp.o", commit, run_id)
             if any(c.isspace() for c in str(stamp_obj)): raise ValueError(f"evidence path cannot contain whitespace: {stamp_obj}")
             eff_rf = f"-C linker=rust-lld -C target-feature=+crt-static -L {linker['gcc_lib_dir']} -L {linker['sysroot_lib1']} -L {linker['sysroot_lib2']} -C link-arg={stamp_obj}"
@@ -307,13 +385,15 @@ class LocalQualSupervisor:
                                               self.checkout_dir, deb_env, log_fp, deadline)
             if rc != 0 or not clean: return rc or 1, to, clean, {}
         return 0, False, True, artifacts.verify_and_publish_deb(bdir / "out_raw", bdir / "out", ev_dir, bdir, deb_name, deb_ver, commit, run_id,
-                                                                bdir / "cargo_deb/riscv64gc-unknown-linux-musl/release/armd", stamped_vis)
+                                                                bdir / "cargo_deb/riscv64gc-unknown-linux-musl/release/armd", stamped_vis, penv)
 
     def _run_gate(self, gate: str, params: Dict[str, object], ev_dir: Path, meta_dir: Path) -> Tuple[bool, Dict[str, object], str]:
         assert self.work_dir is not None and self.checkout_dir is not None
+        self.current_gate = gate
         log_path = ev_dir / (f"{gate}.log" if gate == "build_deb" else f"gate_{gate}.log")
         start, deadline = time.monotonic(), time.monotonic() + self.args.gate_timeout
-        cenv = self._base_env({"CARGO_TARGET_DIR": str(self.work_dir / "build/cargo_gates"), "CARGO_PROFILE_DEV_DEBUG": "0"})
+        cargo_dir = self.work_dir / "build/cargo_gates"
+        cenv = self._base_env({"CARGO_TARGET_DIR": str(cargo_dir), "CARGO_PROFILE_DEV_DEBUG": "0"})
         art_dict, art_err, rc, to, clean, note = {}, "", 0, False, True, ""
         try:
             if gate == "build_deb":
@@ -322,7 +402,7 @@ class LocalQualSupervisor:
             elif gate == "cockpit_lease_playwright":
                 with log_path.open("w", encoding="utf-8") as log_fp:
                     rc, to, clean = self._run_managed(["cargo", "build", "--bin", "armd", "--locked"], self.checkout_dir, cenv, log_fp, deadline)
-                    armd_bin = self.work_dir / "build/cargo_gates/debug/armd"
+                    armd_bin = cargo_dir / "debug/armd"
                     if rc == 0 and clean and not armd_bin.is_file(): rc, note = 1, f"missing built armd binary: {armd_bin}"
                     elif rc == 0 and clean:
                         pw = {"ARMD_BIN": str(armd_bin), "SHOT_DIR": str(ev_dir / "cockpit_lease_shots"), **{k: self.caller_env[k] for k in ("CHROME", "PLAYWRIGHT_BROWSERS_PATH") if k in self.caller_env}}
@@ -342,7 +422,8 @@ class LocalQualSupervisor:
             if gate == "build_deb": art_err = str(exc)
         ok, sline = (rc == 0 and clean and self.interrupted_sig is None), ""
         if log_path.is_file():
-            vok, vreason, sline = validate_gate_log(gate, log_path)
+            junit = (cargo_dir / "nextest/ci/junit.xml") if gate == "nextest_ci" else None
+            vok, vreason, sline = validate_gate_log(gate, log_path, junit_path=junit, art_dict=art_dict)
             if ok and not vok: ok, rc, note = False, 1, vreason
         rec = {"name": gate, "status": "PASS" if ok else "FAIL", "pass": ok, "exit_code": rc, "timed_out": to, "cleanup_verified": clean,
                "duration_s": round(time.monotonic() - start, 2), "log_file": log_path.name, "summary_line": note or (f"gate timed out after {self.args.gate_timeout}s" if to else sline)}
@@ -352,25 +433,29 @@ class LocalQualSupervisor:
     def _cleanup_workdir(self) -> Tuple[bool, str]:
         errs: List[str] = []
         if self.checkout_dir is not None and self.checkout_dir.exists():
-            res = subprocess.run(["git", "-C", str(self.repo_root), "worktree", "remove", "--force", str(self.checkout_dir)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            res = subprocess.run(["git", "-C", str(self.repo_root), "worktree", "remove", "--force", str(self.checkout_dir)],
+                                 env=self._base_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if res.returncode != 0 or self.checkout_dir.exists(): errs.append(f"worktree remove failed: {res.stderr.strip()}")
         if self.work_dir is not None and self.work_dir.exists():
             try: shutil.rmtree(self.work_dir)
             except OSError as exc: errs.append(f"work_dir remove failed: {exc}")
+        if errs:
+            self.cleanup_verified_all = False
+            self._write_active_marker("unverified_cleanup", "; ".join(errs))
         return not errs, "; ".join(errs)
 
     def run(self) -> int:
         signal.signal(signal.SIGINT, lambda s, _f: setattr(self, "interrupted_sig", s))
         signal.signal(signal.SIGTERM, lambda s, _f: setattr(self, "interrupted_sig", s))
-        self._acquire_lock()
+        ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_id = f"{ts_utc}-{os.getpid()}-{secrets.token_hex(4)}"
+        self._acquire_lock(run_id)
         try:
-            ts_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            run_id = f"{ts_utc}-{os.getpid()}-{secrets.token_hex(4)}"
             params = self._preflight(run_id, ts_utc)
             ev_dir = self._create_evidence_dir(ts_utc)
             self.work_dir, self.checkout_dir, meta_dir = ev_dir / "_work", ev_dir / "_work/checkout", ev_dir / ".gate_meta"
             for sub in (self.work_dir / "tmp", self.work_dir / "build", meta_dir): sub.mkdir(parents=True, exist_ok=True)
-            run_probe(["git", "-C", str(self.repo_root), "worktree", "add", "--detach", str(self.checkout_dir), str(params["git"]["sha"])])
+            run_probe(["git", "-C", str(self.repo_root), "worktree", "add", "--detach", str(self.checkout_dir), str(params["git"]["sha"])], env=self._base_env())
             print(f"[release_qual] run_id={run_id} commit={params['git']['short_sha']} version={params['deb_version']} evidence={ev_dir}", flush=True)
             art_ok, art_err = False, "build_deb gate did not run"
             for gate in FIXED_LOCAL_GATES:
@@ -392,6 +477,8 @@ class LocalQualSupervisor:
             print(f"Error: {exc}", file=sys.stderr); return 2
         finally:
             if self.work_dir is not None and self.work_dir.exists(): self._cleanup_workdir()
+            if self.active_marker is not None and self.cleanup_verified_all and not any(pgid_has_live_procs(p) for p in self.recorded_pgids):
+                self.active_marker.unlink(missing_ok=True)
             if self.lock_fd is not None: os.close(self.lock_fd); self.lock_fd = None
 
 
@@ -417,7 +504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         if isinstance(exc.code, str):
             print(exc.code, file=sys.stderr)
-            return 3 if "lock held" in exc.code or "unverified process cleanup" in exc.code else 2
+            return 3 if "lock held" in exc.code or "marker present" in exc.code else 2
         return int(exc.code) if isinstance(exc.code, int) else 1
 
 

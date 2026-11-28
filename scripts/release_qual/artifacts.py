@@ -57,12 +57,12 @@ def write_qual_stamp_obj(out_path: Path, commit: str, run_id: str) -> Path:
     return out_path
 
 
-def find_objcopy(rustc_sysroot: str) -> str:
+def find_objcopy(rustc_sysroot: str, path_env: str) -> str:
     for cand in sorted(glob.glob(f"{rustc_sysroot}/lib/rustlib/*/bin/llvm-objcopy")):
         if os.access(cand, os.X_OK):
             return cand
     for name in ("llvm-objcopy", "objcopy"):
-        if found := shutil.which(name):
+        if found := shutil.which(name, path=path_env):
             return found
     raise RuntimeError("no objcopy/llvm-objcopy found to stamp rebot-vision ELF")
 
@@ -89,14 +89,14 @@ def read_elf_qual_stamp(elf_path: Path) -> Tuple[str, str]:
     raise ValueError(f"missing {STAMP_SECTION.decode()} section in {elf_path}")
 
 
-def stamp_elf_copy(src: Path, dst: Path, commit: str, run_id: str, objcopy_bin: str) -> str:
+def stamp_elf_copy(src: Path, dst: Path, commit: str, run_id: str, objcopy_bin: str, env: Dict[str, str]) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True)
     sf = dst.parent / f".{dst.name}.qual_stamp"
     sf.write_bytes(format_stamp(commit, run_id))
     try:
         subprocess.run([objcopy_bin, "--add-section", f"{STAMP_SECTION.decode()}={sf}",
                         "--set-section-flags", f"{STAMP_SECTION.decode()}=readonly", str(src), str(dst)],
-                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                       env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     finally:
         sf.unlink(missing_ok=True)
     os.chmod(dst, 0o755)
@@ -105,20 +105,20 @@ def stamp_elf_copy(src: Path, dst: Path, commit: str, run_id: str, objcopy_bin: 
     return file_digests(dst)[0]
 
 
-def stamp_deb_control(raw_deb: Path, out_deb: Path, work_dir: Path, commit: str, run_id: str) -> None:
+def stamp_deb_control(raw_deb: Path, out_deb: Path, work_dir: Path, commit: str, run_id: str, env: Dict[str, str]) -> None:
     stage = work_dir / "restamp_stage"
     shutil.rmtree(stage, ignore_errors=True)
-    subprocess.run(["dpkg-deb", "-R", str(raw_deb), str(stage)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(["dpkg-deb", "-R", str(raw_deb), str(stage)], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ctrl = stage / "DEBIAN/control"
     lines = [ln for ln in ctrl.read_text(encoding="utf-8").splitlines(keepends=True) if not ln.startswith(("X-Rebot-Qual-Commit:", "X-Rebot-Qual-Run-Id:"))]
     idx = next((i for i, ln in enumerate(lines) if ln.startswith("Description:")), len(lines))
     ctrl.write_text("".join(lines[:idx] + [f"X-Rebot-Qual-Commit: {commit}\n", f"X-Rebot-Qual-Run-Id: {run_id}\n"] + lines[idx:]), encoding="utf-8")
     out_deb.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["dpkg-deb", "-Zgzip", "--root-owner-group", "--build", str(stage), str(out_deb)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    subprocess.run(["dpkg-deb", "-Zgzip", "--root-owner-group", "--build", str(stage), str(out_deb)], env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-def _extract_member(deb: Path, member: str, out: Path) -> None:
-    proc = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def _extract_member(deb: Path, member: str, out: Path, env: Dict[str, str]) -> None:
+    proc = subprocess.run(["dpkg-deb", "--fsys-tarfile", str(deb)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if proc.returncode != 0:
         raise RuntimeError(f"dpkg-deb --fsys-tarfile failed: {proc.stderr.decode('utf-8', 'replace')}")
     with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
@@ -130,23 +130,26 @@ def _extract_member(deb: Path, member: str, out: Path) -> None:
 
 
 def verify_and_publish_deb(out_raw_dir: Path, final_out_dir: Path, evidence_dir: Path, work_dir: Path,
-                           deb_name: str, deb_version: str, commit: str, run_id: str, armd_out: Path, vision_out: Path) -> Dict[str, object]:
+                           deb_name: str, deb_version: str, commit: str, run_id: str,
+                           armd_out: Path, vision_out: Path, env: Dict[str, str]) -> Dict[str, object]:
     raw_debs, expected_raw = sorted(out_raw_dir.glob("*.deb")), out_raw_dir / deb_name
     if len(raw_debs) != 1 or raw_debs[0] != expected_raw:
         raise ValueError(f"expected single .deb {expected_raw}, found {[str(p) for p in raw_debs]}")
     file_digests(expected_raw)
     final_deb, ev_deb = final_out_dir / deb_name, evidence_dir / deb_name
-    stamp_deb_control(expected_raw, final_deb, work_dir, commit, run_id)
+    stamp_deb_control(expected_raw, final_deb, work_dir, commit, run_id, env)
     out_sha = file_digests(final_deb)[0]
     shutil.copyfile(final_deb, ev_deb)
     ev_sha, ev_md5, ev_size = file_digests(ev_deb)
     if ev_sha != out_sha:
         raise ValueError(f"copied .deb sha256 mismatch: {ev_sha} != {out_sha}")
-    if tuple(subprocess.check_output(["dpkg-deb", "-f", str(ev_deb), f], text=True).strip() for f in ("Version", "X-Rebot-Qual-Commit", "X-Rebot-Qual-Run-Id")) != (deb_version, commit, run_id):
-        raise ValueError("deb control Version/stamp metadata mismatch")
+    fields = tuple(subprocess.check_output(["dpkg-deb", "-f", str(ev_deb), f], env=env, text=True).strip()
+                   for f in ("Version", "X-Rebot-Qual-Commit", "X-Rebot-Qual-Run-Id"))
+    if fields != (deb_version, commit, run_id):
+        raise ValueError(f"deb control Version/stamp mismatch: {fields}")
     ext_dir = work_dir / "extracted"; ext_dir.mkdir(parents=True, exist_ok=True)
     ext_armd, ext_vision = ext_dir / "armd", ext_dir / "rebot-vision"
-    _extract_member(ev_deb, "./usr/bin/armd", ext_armd); _extract_member(ev_deb, "./usr/bin/rebot-vision", ext_vision)
+    _extract_member(ev_deb, "./usr/bin/armd", ext_armd, env); _extract_member(ev_deb, "./usr/bin/rebot-vision", ext_vision, env)
     if read_elf_qual_stamp(ext_armd) != (commit, run_id) or read_elf_qual_stamp(ext_vision) != (commit, run_id):
         raise ValueError("extracted binary ELF stamp mismatch")
     armd_sha, armd_md5, armd_size = file_digests(ext_armd)
