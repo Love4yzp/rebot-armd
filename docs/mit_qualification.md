@@ -147,11 +147,15 @@ TIMEOUT (`RID_TIMEOUT`, RID 9) is RAM only. A motor power cycle resets it to `0`
   `expected_timeout_counts` at enable time (both legacy and RT executor owners, including
   `ParkRearm`), `armd` refuses enable before sending any `CMD_ENABLE` frame. The arm stays `Idle` +
   `Disarmed` with no fault latched, returning `409 MOTOR_TIMEOUT_UNSET` with
-  `{joints, expected, observed, repair}`.
-- **Mid-run power-loss limitation (1.6.2):** The RT control path never writes motor registers. If
-  motors lose power while `armd` is already running, place the arm at the resting pose (disarmed,
-  stationary) and either run WS `/api/v1/calibration/mit_timeout` or restart `armd` (triggering
-  startup restore), then retry `enable`.
+  `{joints, expected, observed, repair}` (and the repair instruction embedded in `message`). On an
+  MIT-configured profile, `mit_gate` checks the MIT joint's `RID_TIMEOUT` against the qualification
+  record before enable, so a mid-run `TIMEOUT` mismatch on an MIT joint surfaces as `MIT_UNQUALIFIED`
+  (also with zero `CMD_ENABLE` frames).
+- **Mid-run power-loss limitation (1.6.2):** There are no automatic TIMEOUT writes on the RT path
+  (`CTRL_MODE` restore still runs on the RT path). If motors lose power while `armd` is already
+  running, place the arm at the resting pose (disarmed, stationary) and either run the TIMEOUT write
+  in the cockpit Calibration page (WS `/api/v1/calibration/mit_timeout`) or restart `armd`
+  (triggering startup restore), then retry `enable`.
 
 ## Recovery after a motor command timeout
 

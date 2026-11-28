@@ -1013,3 +1013,102 @@ async fn w1safe_m1_disarm_proof_not_recorded_when_lost_during_restore_so_shutdow
         assert!(!inner.request_shutdown());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_rt_scope_accurate() {
+    // 1. Runtime proof: on an MIT-configured profile, a mid-run motor power loss that resets
+    //    RID_TIMEOUT = 0 on the MIT joint (J4) surfaces as MIT_UNQUALIFIED on re-enable with
+    //    0 CMD_ENABLE frames transmitted.
+    let cfg = mit_config_j4();
+    let (bus, clock) = make_clocked_bus();
+    let drv = make_dm_driver(bus.clone(), &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    {
+        let mut inner = sup.inner().write().await;
+        inner.set_calibration(Some(armd::calibration::CalibrationFile {
+            mit_qualification: serde_json::to_value(record_j4(2000)).ok(),
+            ..Default::default()
+        }));
+    }
+    let report = sup.startup_restore_motor_timeout().await;
+    assert_eq!(report.restored.len(), 6);
+
+    {
+        let mut inner = sup.inner().write().await;
+        inner.lease_enabled = false;
+        clock.advance(ms(20));
+        bus.with(|s| s.push_all_feedback());
+        inner.tick_control(0.02);
+        let stamp = inner.current_admission_stamp();
+        let adm = inner.check_admission(stamp).unwrap();
+        assert_eq!(SupervisorInner::enable_torque(adm).unwrap(), SafetyState::Armed);
+
+        // Disable at rest (K=3).
+        for _ in 0..5 {
+            clock.advance(ms(25));
+            bus.with(|s| s.push_all_feedback());
+            inner.tick_control(0.02);
+        }
+        inner.disable_torque().unwrap();
+        for _ in 0..10 {
+            if !inner.is_torqued && !inner.disable_pending {
+                break;
+            }
+            clock.advance(ms(20));
+            bus.with(|s| s.push_all_feedback());
+            inner.tick_control(0.02);
+        }
+        assert!(!inner.is_torqued);
+
+        // Mid-run motor power loss resets J4 (MIT joint) RID_TIMEOUT to 0.
+        bus.with(|s| {
+            s.motors[3].set_reg_u32(damiao::RID_TIMEOUT, 0);
+            s.tx_log.clear();
+            s.push_all_feedback();
+        });
+        clock.advance(ms(20));
+        inner.tick_control(0.02);
+        let stamp = inner.current_admission_stamp();
+        let err = inner
+            .check_admission(stamp)
+            .and_then(|a| SupervisorInner::enable_torque(a))
+            .expect_err("MIT profile mid-run TIMEOUT=0 mismatch must refuse enable");
+        let api = armd::api::rest::ApiError::from(armd::ArmError::Safety(err));
+        assert!(
+            api.message.contains("MIT_UNQUALIFIED") || api.code.as_deref() == Some("MIT_UNQUALIFIED"),
+            "MIT profile mid-run TIMEOUT mismatch must surface as MIT_UNQUALIFIED, got: {api:?}"
+        );
+        assert_eq!(count_cmd_enables(&bus), 0, "0 CMD_ENABLE frames on MIT_UNQUALIFIED refusal");
+    }
+
+    // 2. Documentation accuracy check (`docs/mit_qualification.md` and `docs/agent_action_api.md`).
+    let mit_doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/mit_qualification.md"))
+        .expect("read docs/mit_qualification.md");
+    let api_doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/agent_action_api.md"))
+        .expect("read docs/agent_action_api.md");
+    for (name, doc) in [("mit_qualification.md", &mit_doc), ("agent_action_api.md", &api_doc)] {
+        assert!(
+            !doc.contains("The RT control path never writes motor registers")
+                && !doc.contains("the RT path never writes registers")
+                && !doc.contains("RT 路径不写寄存器"),
+            "{name} must not claim the RT path never writes any registers (CTRL_MODE restore exists)"
+        );
+        assert!(
+            doc.contains("no automatic TIMEOUT writes on the RT path"),
+            "{name} must state 'no automatic TIMEOUT writes on the RT path'"
+        );
+        assert!(
+            doc.contains("CTRL_MODE"),
+            "{name} must note that CTRL_MODE restore exists on the RT path"
+        );
+        assert!(
+            doc.contains("MIT_UNQUALIFIED"),
+            "{name} must document that MIT-configured profile mid-run mismatch surfaces as MIT_UNQUALIFIED"
+        );
+    }
+    assert!(
+        api_doc.contains("RT 路径不自动写入 TIMEOUT 寄存器"),
+        "agent_action_api.md Chinese text must state 'RT 路径不自动写入 TIMEOUT 寄存器'"
+    );
+}
