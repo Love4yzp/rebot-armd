@@ -827,4 +827,11 @@ fn rt_continuous_certificate_and_moving_park_hold_zero_alloc() {
     assert!(inner.is_torqued, "torque stays ON");
     assert!(!inner.pending_normal_unload, "unload cancelled");
     assert_eq!((a_park, f_park), (0, 0), "RT moving Park workspace-only brake hold must perform (0, 0) allocs/frees");
+
+    // 3. F7: Fixed buffers only on RT refusal — even when BOTH `workspace_violation` and
+    //    `workspace_violation_spare` are absent (`None`), RT refusal MUST perform (0, 0) allocs/frees!
+    inner.clear_workspace_violation_buffers_for_test();
+    inner.measured_positions.copy_from_slice(&q_down);
+    let (_, a_f7, f_f7) = counted(|| inner.tick_control(0.02));
+    assert_eq!((a_f7, f_f7), (0, 0), "F7: RT refusal with both detail buffers absent must perform (0, 0) allocs/frees");
 }
