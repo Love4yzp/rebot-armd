@@ -217,13 +217,19 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.strict_stop_check(Some(stamp))?;
             estop_ok()?;
             let (gate_seq, oldest_round_three) = self.gather_startup_write_evidence(stamp)?;
+            estop_ok()?;
+            self.strict_stop_check(Some(stamp))?;
+            let envelope = self.rest_envelope.ok_or(ArmDriverError::ProtocolStatic(
+                "startup TIMEOUT write requires a configured rest envelope",
+            ))?;
+            let deadline = Deadline::after(oldest_round_three, envelope.feedback_max_age);
             self.clear_startup_reply_log();
             self.ensure_release_tx_tick();
             let mut gate_error = None;
             let sent = self.send(
                 TxKind::ModeWrite,
                 Some(stamp),
-                None,
+                Some(deadline),
                 false,
                 ContinuityBypass::None,
                 Some(&mut |driver| {
@@ -232,9 +238,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         driver.drain_startup_rx()?;
                         driver.check_startup_disarm_evidence(gate_seq)?;
                         if !driver.is_hardware_disarmed_confirmed()
-                            || driver.rest_envelope.is_none_or(|env| {
-                                driver.since(oldest_round_three) > env.feedback_max_age
-                            })
                             || driver.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed
                         {
                             return Err(ArmDriverError::ProtocolStatic(
