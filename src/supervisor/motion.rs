@@ -1469,6 +1469,7 @@ impl SupervisorInner {
                     &p.measured,
                     &p.start,
                     &p.target,
+                    None,
                     "plan",
                 ) {
                     Ok(()) => Some(p),

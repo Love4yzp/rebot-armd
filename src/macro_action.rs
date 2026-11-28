@@ -865,160 +865,217 @@ impl MacroCtx {
         contact: Option<ContactGuard>,
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
         use crate::rt_core::requests::actions as req;
+        const MAX_CHILD_PLAN_RETRIES: usize = 4;
         let before = |s: Stop| (s, false);
-        if !self.alive().await {
-            return Err(before(Stop::Cancelled));
-        }
-        let snap = self.snapshot(self.deadline).await.map_err(before)?;
-        let input = snap.plan_input_in(frame).map_err(arm_fail).map_err(before)?;
-        let plan = approach.as_ref().map(|a| snap.env.approach_plan(a.use_, a.request));
-        let effective_rules: Option<crate::backlash::DescentRules> = match (&approach, &table_clearance) {
-            (Some(a), Some(t)) => {
-                let mut r = a.rules.clone();
-                if r.table.is_none() { r.table = Some(t.clone()); }
-                Some(r)
+        let mut attempt = 0usize;
+        let (input, goal, ticket) = loop {
+            if !self.alive().await {
+                return Err(before(Stop::Cancelled));
             }
-            (Some(a), None) => Some(a.rules.clone()),
-            (None, Some(t)) => Some(crate::backlash::DescentRules { table: Some(t.clone()), ..Default::default() }),
-            (None, None) => None,
-        };
-        let (goal, opts) = motion::resolve_goal_opts(&input, &spec);
-        let rules_for_pre = effective_rules.clone();
-        let hard_limits = snap.env.config.limits.clone();
-        let commissioning_required = snap.env.config.active_tool.commissioning_required;
-        let torque_or_power_hold = snap.owner.torque_or_power_hold;
-        let (input, resolved) = tokio::task::spawn_blocking(move || {
-            let r: Result<req::ResolvedCartesianLegs, ArmError> =
-                motion::plan_cartesian_opts(&input, goal, speed, opts)
-                    .map_err(ArmError::from)
-                    .and_then(|direct| {
+            let snap = self.snapshot(self.deadline).await.map_err(before)?;
+            let input = snap.plan_input_in(frame).map_err(arm_fail).map_err(before)?;
+            let plan = approach.as_ref().map(|a| snap.env.approach_plan(a.use_, a.request));
+            let effective_rules: Option<crate::backlash::DescentRules> = match (&approach, &table_clearance) {
+                (Some(a), Some(t)) => {
+                    let mut r = a.rules.clone();
+                    if r.table.is_none() { r.table = Some(t.clone()); }
+                    Some(r)
+                }
+                (Some(a), None) => Some(a.rules.clone()),
+                (None, Some(t)) => Some(crate::backlash::DescentRules { table: Some(t.clone()), ..Default::default() }),
+                (None, None) => None,
+            };
+            let (goal, opts) = motion::resolve_goal_opts(&input, &spec);
+            let rules_for_pre = effective_rules.clone();
+            let hard_limits = snap.env.config.limits.clone();
+            let commissioning_required = snap.env.config.active_tool.commissioning_required;
+            let torque_or_power_hold = snap.owner.torque_or_power_hold;
+            let measured_for_plan = snap.measured_positions.clone();
+            let (input, resolved_res) = tokio::task::spawn_blocking(move || {
+                let r: Result<(req::ResolvedCartesianLegs, Option<crate::chain::ReturnCertificate>), ArmError> =
+                    SupervisorInner::plan_cartesian_certified_off_lock(
+                        &input, Some(&measured_for_plan), goal, speed, opts, None,
+                    )
+                    .map_err(|(e, _)| e)
+                    .and_then(|(direct, direct_cert)| {
                         let pre = match &plan {
                             Some(Ok(plan)) => crate::backlash::plan_cartesian_pre(
-                                &input,
-                                &direct,
-                                plan,
-                                rules_for_pre.as_ref(),
-                                speed,
-                                opts,
+                                &input, &direct, plan, rules_for_pre.as_ref(), speed, opts,
                             ),
                             Some(Err(Some(r))) => crate::backlash::Pre::Direct((*r).to_string()),
                             _ => crate::backlash::Pre::Off,
                         };
                         let plan_ok = plan.and_then(Result::ok);
-                        req::resolve_cartesian_legs_with_rules(
-                            &input,
-                            &hard_limits,
-                            direct,
-                            pre,
-                            plan_ok.as_ref(),
-                            rules_for_pre.as_ref(),
-                            commissioning_required,
-                            torque_or_power_hold,
-                        )
+                        let direct_backup = plan_ok.as_ref().map(|_| direct.clone());
+                        let mut resolved = req::resolve_cartesian_legs_with_rules(
+                            &input, &hard_limits, direct, pre, plan_ok.as_ref(), rules_for_pre.as_ref(),
+                            commissioning_required, torque_or_power_hold,
+                        )?;
+                        let leg1_cert = if resolved.approach_leg.is_some() {
+                            match SupervisorInner::certify_cartesian_path_off_lock(
+                                &input, Some(&measured_for_plan), &resolved.path, "plan",
+                            ) {
+                                Ok(cert) => cert,
+                                Err(_) => {
+                                    if let Some(d) = direct_backup {
+                                        if let Some((pts, bound)) = rules_for_pre.as_ref().and_then(|r| r.table.as_ref()) {
+                                            crate::backlash::check_table_clear(&input.arm, pts, *bound, d.q.iter().map(|q| q.as_slice()))
+                                                .map_err(|v| ArmError::from(v.into_motion_error()))?;
+                                        }
+                                        resolved = req::ResolvedCartesianLegs {
+                                            expected_duration_s: d.duration + 0.5,
+                                            path: d,
+                                            approach_leg: None,
+                                            outcome: Some(crate::backlash::Outcome::direct("pre_path: workspace certificate failed")),
+                                        };
+                                    }
+                                    direct_cert
+                                }
+                            }
+                        } else {
+                            direct_cert
+                        };
+                        Ok((resolved, leg1_cert))
                     });
-            (input, r)
-        }).await
-            .map_err(|e| before(fail("INTERNAL", format!("planner task failed: {e}"))))?;
-        let resolved = match resolved {
-            Ok(p) => p,
-            Err(e) => {
-                if let Some(detail) = e.workspace_detail() {
-                    if self.is_executor() {
-                        self.sup.hub().push_action_workspace_violation(self.id, detail);
-                    } else {
-                        self.sup.inner().write().await.set_action_workspace_violation(self.id, detail);
-                    }
-                }
-                return Err(before(arm_fail(e)));
-            }
-        };
-        let mut child_stamp = snap.stamp.for_child(ActionId(self.id), self.deadline);
-        child_stamp.poses_revision = None;
-        child_stamp.sequences_revision = None;
-        child_stamp.grasp_setup_revision = None;
-        child_stamp.gripper_calib_revision = None;
-        child_stamp.calibration_revision = None;
-        child_stamp.power_budget_revision = Some(snap.env.power_budget_revision);
-
-        let ticket = if self.is_executor() {
-            let m = snap.owner.macro_state;
-            let next_seq = (m.active_id == self.id && m.alive)
-                .then(|| m.child_seq.checked_add(1))
-                .flatten()
-                .ok_or_else(|| before(Stop::Cancelled))?;
-            let approach_then = resolved.approach_leg.as_ref().map(|l| l.staged);
-            let leg2_s = approach_then.map_or(0.0, |l| l.duration_s);
-            let timeout_s =
-                ((resolved.path.duration + leg2_s + 0.5) * 2.0 + 5.0).min(self.phase_timeout_s);
-            let child_spec = ChildSpec {
-                ticket: ChildTicket {
-                    parent: ActionId(self.id),
-                    child_seq: next_seq,
-                },
-                timeout_s,
-                timeout_code: self.timeout_code,
-                contact,
-            };
-            let mut slot = req::prepare_child_cartesian_slot_with_approach(
-                &snap.commanded_positions,
-                &resolved.path,
-                input.power.as_ref().map(|_| resolved.path.power_scale),
-                approach_then,
-                child_spec,
-            )
-            .map_err(|c| before(fail(c, format!("failed to stage Cartesian child: {c}"))))?;
-            slot.static_restricted = input.static_restricted;
-            self.submit_child_slot_executor(&child_stamp, slot, true, None)
-                .await
-                .map_err(before)?;
-            if let Some(outcome) = resolved.outcome.as_ref() {
-                self.sup.hub().push_action_approach(self.id, outcome);
-            }
-            child_spec.ticket
-        } else {
-            let mut inner = self.sup.inner().write().await;
-            inner.set_command("macro_child:cartesian");
-            inner.set_action_id(self.id);
-            let Some(next_seq) = inner
-                .macro_run
-                .as_ref()
-                .filter(|m| m.id == self.id && inner.macro_alive(self.id))
-                .and_then(|m| m.next_child_seq())
-            else {
-                return Err(before(Stop::Cancelled));
-            };
-            let child_spec = ChildSpec {
-                ticket: ChildTicket {
-                    parent: ActionId(self.id),
-                    child_seq: next_seq,
-                },
-                timeout_s: self.phase_timeout_s,
-                timeout_code: self.timeout_code,
-                contact,
-            };
-            let owner_ctx = req::OwnerCheckCtx::for_legacy(&inner);
-            let installed = match req::install_macro_child(
-                &mut inner,
-                &child_stamp,
-                &owner_ctx,
-                true,
-                req::MacroChildPayload::LegacyCartesian {
-                    spec: child_spec,
-                    start: snap.commanded_positions.clone(),
-                    input: input.clone(),
-                    resolved,
-                    lock_j7_hold: false,
-                },
-            ) {
-                Ok(v) => v,
+                (input, r)
+            }).await
+                .map_err(|e| before(fail("INTERNAL", format!("planner task failed: {e}"))))?;
+            let (resolved, return_cert) = match resolved_res {
+                Ok(p) => p,
                 Err(e) => {
                     if let Some(detail) = e.workspace_detail() {
-                        inner.set_action_workspace_violation(self.id, detail);
+                        if self.is_executor() {
+                            self.sup.hub().push_action_workspace_violation(self.id, detail);
+                        } else {
+                            self.sup.inner().write().await.set_action_workspace_violation(self.id, detail);
+                        }
                     }
-                    return Err(before(self.map_install_err(&mut inner, e)));
+                    return Err(before(arm_fail(e)));
                 }
             };
-            installed.ticket
+            if !self.alive().await {
+                return Err(before(Stop::Cancelled));
+            }
+            let mut child_stamp = snap.stamp.for_child(ActionId(self.id), self.deadline);
+            child_stamp.poses_revision = None;
+            child_stamp.sequences_revision = None;
+            child_stamp.grasp_setup_revision = None;
+            child_stamp.gripper_calib_revision = None;
+            child_stamp.calibration_revision = None;
+            child_stamp.power_budget_revision = Some(snap.env.power_budget_revision);
+
+            if self.is_executor() {
+                let m = snap.owner.macro_state;
+                let next_seq = (m.active_id == self.id && m.alive)
+                    .then(|| m.child_seq.checked_add(1))
+                    .flatten()
+                    .ok_or_else(|| before(Stop::Cancelled))?;
+                let approach_then = resolved.approach_leg.as_ref().map(|l| l.staged);
+                let leg2_s = approach_then.map_or(0.0, |l| l.duration_s);
+                let timeout_s =
+                    ((resolved.path.duration + leg2_s + 0.5) * 2.0 + 5.0).min(self.phase_timeout_s);
+                let child_spec = ChildSpec {
+                    ticket: ChildTicket { parent: ActionId(self.id), child_seq: next_seq },
+                    timeout_s,
+                    timeout_code: self.timeout_code,
+                    contact,
+                };
+                let mut slot = req::prepare_child_cartesian_slot_with_approach(
+                    &snap.commanded_positions,
+                    &resolved.path,
+                    input.power.as_ref().map(|_| resolved.path.power_scale),
+                    approach_then,
+                    child_spec,
+                )
+                .map_err(|c| before(fail(c, format!("failed to stage Cartesian child: {c}"))))?;
+                let dof = resolved.path.dof;
+                if let crate::rt_core::ops::Primitive::Action(req::StagedAction::Cartesian {
+                    measured_start, has_measured_start, ..
+                }) = &mut slot.primitive {
+                    if snap.measured_positions.len() == dof {
+                        measured_start[..dof].copy_from_slice(&snap.measured_positions);
+                        *has_measured_start = true;
+                    }
+                }
+                let bound_cert = return_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, self.id, next_seq));
+                slot.return_cert = bound_cert;
+                slot.approach_cert = resolved.approach_leg.as_ref().and_then(|leg| {
+                    bound_cert.as_ref().map(|c| {
+                        let mut a = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+                        a[..dof].copy_from_slice(&resolved.path.last_slice()[..dof]);
+                        crate::chain::ApproachCertBinding {
+                            workspace_revision: c.workspace_revision,
+                            authority_epoch: c.authority_epoch,
+                            stop_generation: c.stop_generation,
+                            parent_id: self.id,
+                            child_seq: next_seq,
+                            start: a,
+                            target: leg.staged.target,
+                            duration_s: leg.staged.duration_s,
+                        }
+                    })
+                });
+                slot.static_restricted = input.static_restricted;
+                match self.submit_child_slot_executor(&child_stamp, slot, true, None).await {
+                    Ok(_) => {
+                        if let Some(outcome) = resolved.outcome.as_ref() {
+                            self.sup.hub().push_action_approach(self.id, outcome);
+                        }
+                        break (input, goal, child_spec.ticket);
+                    }
+                    Err(Stop::Fail(ref code, _))
+                        if code == "PLAN_STALE"
+                            && attempt + 1 < MAX_CHILD_PLAN_RETRIES
+                            && Instant::now() < self.deadline =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(before(e)),
+                }
+            } else {
+                let mut inner = self.sup.inner().write().await;
+                inner.set_command("macro_child:cartesian");
+                inner.set_action_id(self.id);
+                let Some(next_seq) = inner
+                    .macro_run
+                    .as_ref()
+                    .filter(|m| m.id == self.id && inner.macro_alive(self.id))
+                    .and_then(|m| m.next_child_seq())
+                else {
+                    return Err(before(Stop::Cancelled));
+                };
+                let child_spec = ChildSpec {
+                    ticket: ChildTicket { parent: ActionId(self.id), child_seq: next_seq },
+                    timeout_s: self.phase_timeout_s,
+                    timeout_code: self.timeout_code,
+                    contact,
+                };
+                let owner_ctx = req::OwnerCheckCtx::for_legacy(&inner);
+                let installed = match req::install_macro_child(
+                    &mut inner,
+                    &child_stamp,
+                    &owner_ctx,
+                    true,
+                    req::MacroChildPayload::LegacyCartesian {
+                        spec: child_spec,
+                        start: snap.commanded_positions.clone(),
+                        input: input.clone(),
+                        resolved,
+                        lock_j7_hold: false,
+                    },
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(detail) = e.workspace_detail() {
+                            inner.set_action_workspace_violation(self.id, detail);
+                        }
+                        return Err(before(self.map_install_err(&mut inner, e)));
+                    }
+                };
+                break (input, goal, installed.ticket);
+            }
         };
         let t0 = Instant::now();
         let sub_res = self.wait_child(ticket).await;
@@ -1124,6 +1181,31 @@ impl MacroCtx {
                 timeout_code: self.timeout_code,
                 contact,
             };
+            let input_c = input.clone();
+            let meas_c = snap.measured_positions.clone();
+            let (path, cert_res) = tokio::task::spawn_blocking(move || {
+                let r = SupervisorInner::certify_cartesian_path_off_lock(
+                    &input_c, Some(&meas_c), &path, "plan",
+                )
+                .map_err(|(s, wf)| {
+                    crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s), None)
+                });
+                (path, r)
+            })
+            .await
+            .map_err(|e| before(fail("INTERNAL", format!("[{phase}] cert task failed: {e}"))))?;
+            let return_cert = match cert_res {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(detail) = e.workspace_detail() {
+                        self.sup.hub().push_action_workspace_violation(self.id, detail);
+                    }
+                    return Err(before(tag_phase_stop(phase, arm_fail(e))));
+                }
+            };
+            if !self.alive().await {
+                return Err(before(Stop::Cancelled));
+            }
             let mut slot = req::prepare_child_cartesian_slot_with_options(
                 &snap.commanded_positions,
                 &path,
@@ -1133,6 +1215,15 @@ impl MacroCtx {
                 child_spec,
             )
             .map_err(|c| before(fail(c, format!("[{phase}] failed to stage adaptive path child: {c}"))))?;
+            if let crate::rt_core::ops::Primitive::Action(req::StagedAction::Cartesian {
+                measured_start, has_measured_start, ..
+            }) = &mut slot.primitive {
+                if snap.measured_positions.len() == path.dof {
+                    measured_start[..path.dof].copy_from_slice(&snap.measured_positions);
+                    *has_measured_start = true;
+                }
+            }
+            slot.return_cert = return_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, self.id, next_seq));
             slot.static_restricted = input.static_restricted;
             self.submit_child_slot_executor(
                 &child_stamp,
@@ -1318,67 +1409,90 @@ impl MacroCtx {
         }
 
         let ticket = if self.is_executor() {
-            let m = snap.owner.macro_state;
-            let next_seq = (m.active_id == self.id && m.alive)
-                .then(|| m.child_seq.checked_add(1))
-                .flatten()
-                .ok_or_else(|| before(Stop::Cancelled))?;
-            let zeros = vec![0.0f32; snap.env.config.dof];
-            let traj = crate::trajectory::TrajectoryPlanner::plan(
-                &snap.commanded_positions,
-                &snap.commanded_velocities,
-                &target,
-                &zeros,
-                None,
-                &limits,
-            )
-            .map_err(|e| before(arm_fail(e.into())))?;
-            let (traj, power_scale) = req::fit_quintic_power_off_lock(
-                traj,
-                &snap.commanded_positions,
-                &snap.commanded_velocities,
-                &target,
-                &limits,
-                snap.env.power_budget.as_ref(),
-                &snap.env.config.arm_model,
-                snap.owner.static_restricted,
-            )
-            .map_err(|e| before(arm_fail(e)))?;
-            if let Some(sc) = scope {
-                motion::check_quintic_planning_limits(&traj, &snap.env.config.limits, sc)
-                    .map_err(|e| before(arm_fail(e.into())))?;
+            const MAX_CHILD_PLAN_RETRIES: usize = 4;
+            let mut attempt = 0usize;
+            let mut cur_snap = snap;
+            let mut cur_stamp = child_stamp;
+            loop {
+                if !self.alive().await {
+                    return Err(before(Stop::Cancelled));
+                }
+                let m = cur_snap.owner.macro_state;
+                let next_seq = (m.active_id == self.id && m.alive)
+                    .then(|| m.child_seq.checked_add(1))
+                    .flatten()
+                    .ok_or_else(|| before(Stop::Cancelled))?;
+                let fixed_rev_mismatch = (check_workspace_rev
+                    && cur_snap.env.workspace_revision != cur_stamp.config_revision)
+                    || calibration_rev.is_some_and(|c| c != cur_snap.env.calibration_revision);
+                let plan_snap = cur_snap.clone();
+                let plan_tgt = target.clone();
+                let plan_lim = limits.clone();
+                let prepared_res = tokio::task::spawn_blocking(move || {
+                    req::build_prepared_quintic_off_lock(&plan_snap, &plan_tgt, &plan_lim, scope)
+                })
+                .await
+                .map_err(|e| before(fail("INTERNAL", format!("planner task failed: {e}"))))?;
+                let prepared = match prepared_res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if let Some(detail) = e.workspace_detail() {
+                            self.sup.hub().push_action_workspace_violation(self.id, detail);
+                        }
+                        return Err(before(arm_fail(e)));
+                    }
+                };
+                if !self.alive().await {
+                    return Err(before(Stop::Cancelled));
+                }
+                let timeout_s = ((prepared.traj.duration + motion::SETTLE_MAX_S) * 2.0 + 5.0).min(self.phase_timeout_s);
+                let child_spec = ChildSpec {
+                    ticket: ChildTicket { parent: ActionId(self.id), child_seq: next_seq },
+                    timeout_s,
+                    timeout_code: self.timeout_code,
+                    contact: None,
+                };
+                let slot = req::prepare_child_joint_slot_certified(
+                    &cur_snap,
+                    &prepared,
+                    &limits,
+                    child_spec,
+                    scope,
+                )
+                .map_err(|c| before(fail(c, format!("failed to stage joint child for {phase}: {c}"))))?;
+                match self
+                    .submit_child_slot_executor(&cur_stamp, slot, check_workspace_rev, calibration_rev)
+                    .await
+                {
+                    Ok(_) => break child_spec.ticket,
+                    Err(Stop::Fail(ref code, _))
+                        if code == "PLAN_STALE"
+                            && !fixed_rev_mismatch
+                            && attempt + 1 < MAX_CHILD_PLAN_RETRIES
+                            && Instant::now() < self.deadline =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        cur_snap = self.snapshot(self.deadline).await.map_err(before)?;
+                        cur_stamp = cur_snap.stamp.for_child(ActionId(self.id), self.deadline);
+                        if let Some(ws) = workspace_rev_override {
+                            cur_stamp.config_revision = ws;
+                        }
+                        cur_stamp.calibration_revision = calibration_rev;
+                        cur_stamp.poses_revision = None;
+                        cur_stamp.sequences_revision = None;
+                        cur_stamp.grasp_setup_revision = None;
+                        cur_stamp.gripper_calib_revision = None;
+                        cur_stamp.power_budget_revision = Some(cur_snap.env.power_budget_revision);
+                        if let Some(sc) = scope {
+                            motion::check_planning_limits_f32(&cur_snap.commanded_positions, &cur_snap.env.config.limits, sc, Some(0.0))
+                                .map_err(|e| before(arm_fail(e.into())))?;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(before(e)),
+                }
             }
-            let max_vel: Vec<f32> = limits.iter().map(|l| l.max_velocity).collect();
-            let timeout_s = ((traj.duration + motion::SETTLE_MAX_S) * 2.0 + 5.0).min(self.phase_timeout_s);
-            let child_spec = ChildSpec {
-                ticket: ChildTicket {
-                    parent: ActionId(self.id),
-                    child_seq: next_seq,
-                },
-                timeout_s,
-                timeout_code: self.timeout_code,
-                contact: None,
-            };
-            let mut slot = req::prepare_child_joint_slot_scoped(
-                &snap.commanded_positions,
-                &target,
-                &max_vel,
-                traj.duration,
-                power_scale,
-                child_spec,
-                scope,
-            )
-            .map_err(|c| before(fail(c, format!("failed to stage joint child for {phase}: {c}"))))?;
-            slot.static_restricted = snap.owner.static_restricted;
-            self.submit_child_slot_executor(
-                &child_stamp,
-                slot,
-                check_workspace_rev,
-                calibration_rev,
-            )
-            .await
-            .map_err(before)?;
-            child_spec.ticket
         } else {
             let rev_ok = (!check_workspace_rev
                 || snap.env.workspace_revision == child_stamp.config_revision)

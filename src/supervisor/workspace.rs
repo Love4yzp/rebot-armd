@@ -973,9 +973,10 @@ impl SupervisorInner {
     }
 
     /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live
-    /// `measured_positions -> cmd_start` bridge against `cert`'s binding tuple & entry slot history
-    /// (returning `PlanStale` if binding or history compatibility cannot be established), and
-    /// rechecking terminal progress.
+    /// `measured_positions -> cmd_start` bridge against `cert`'s full V1 identity tuple & entry
+    /// slot history (returning `PlanStale` if certificate is absent, binding mismatches, or live
+    /// bridge exceeds cap), and rechecking terminal progress.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_measured_start_bridge_rt(
         &mut self,
         cert: Option<&crate::chain::ReturnCertificate>,
@@ -983,14 +984,15 @@ impl SupervisorInner {
         certified_measured: &[f32],
         cmd_start: &[f32],
         endpoint: &[f32],
+        expected_child: Option<(u64, u32)>,
         phase: &'static str,
     ) -> Result<(), MeasuredStartFenceErr> {
-        let Some(cert) = cert else {
-            return self.check_measured_start_terminal_rt(certified_measured, endpoint, phase);
-        };
         if self.workspace_policy().is_none() {
             return Ok(());
         }
+        let Some(cert) = cert else {
+            return Err(MeasuredStartFenceErr::PlanStale);
+        };
         let dof = certified_measured.len();
         let arm_dof = self.config.arm_dof().min(dof);
         if self.measured_positions.len() != dof
@@ -1009,8 +1011,16 @@ impl SupervisorInner {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
         let mut budget = self.take_install_cert_budget();
-        let ws_rev = self.workspace_revision;
-        let auth_epoch = self.safety.epoch_id();
+        let (parent_id, child_seq) = expected_child.unwrap_or((0, 0));
+        let cert_id = crate::chain::CertIdentity {
+            curve: expected_curve,
+            workspace_revision: self.workspace_revision,
+            authority_epoch: self.safety.epoch_id(),
+            stop_generation: self.current_stop_gen(),
+            parent_id,
+            child_seq,
+            dof,
+        };
         let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
@@ -1030,9 +1040,9 @@ impl SupervisorInner {
             let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
                 &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
             );
-            let out = match eval.verify_live_bridge_for_certificate_rt(
-                cert, expected_curve, &self.measured_positions, cmd_start, endpoint,
-                ws_rev, auth_epoch, dof, &mut budget, phase, &mut bufs,
+            let out = match eval.verify_live_bridge_with_identity_rt(
+                cert, cert_id, &self.measured_positions, cmd_start, endpoint,
+                &mut budget, phase, &mut bufs,
             ) {
                 Ok(()) => Ok(()),
                 Err(crate::chain::BridgeVerifyErr::PlanStale) => Err(MeasuredStartFenceErr::PlanStale),

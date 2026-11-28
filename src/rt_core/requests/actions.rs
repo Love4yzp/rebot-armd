@@ -1991,12 +1991,17 @@ impl PreparedCartesianAction {
             duration_s: path.duration, power_scale: self.input.power.as_ref().map(|_| path.power_scale),
             approach_then, lock_j7_hold: false,
         });
-        slot.return_cert = self.return_cert;
-        slot.approach_cert = self.resolved.approach_leg.as_ref().and_then(|_| {
-            self.return_cert.as_ref().map(|c| {
+        let (pid, cseq) = child.map_or((0, 0), |c| (c.ticket.parent.0, c.ticket.child_seq));
+        slot.return_cert = self.return_cert.map(|c| c.with_identity(c.stop_generation, pid, cseq));
+        slot.approach_cert = self.resolved.approach_leg.as_ref().and_then(|leg| {
+            slot.return_cert.as_ref().map(|c| {
                 let mut a = [0.0f32; MAX_DOF];
                 a[..path.dof].copy_from_slice(&path.last_slice()[..path.dof]);
-                (c.workspace_revision, a)
+                crate::chain::ApproachCertBinding {
+                    workspace_revision: c.workspace_revision, authority_epoch: c.authority_epoch,
+                    stop_generation: c.stop_generation, parent_id: pid, child_seq: cseq,
+                    start: a, target: leg.staged.target, duration_s: leg.staged.duration_s,
+                }
             })
         });
         slot.static_restricted = self.input.static_restricted;
@@ -2053,15 +2058,20 @@ impl PreparedJointAction {
             max_velocity, power_scale, settle: self.settle, approach_then,
             checked_joints: self.checked_joints.map(|s| s.mask),
         }));
+        let (pid, cseq) = child.map_or((0, 0), |c| (c.ticket.parent.0, c.ticket.child_seq));
         slot.static_restricted = self.prepared_quintic.static_restricted;
-        slot.return_cert = self.prepared_quintic.return_cert;
+        slot.return_cert = self.prepared_quintic.return_cert.map(|c| c.with_identity(c.stop_generation, pid, cseq));
         slot.measured_start = (self.prepared_quintic.measured.len() == dof).then(|| {
             let mut m = [0.0f32; MAX_DOF];
             m[..dof].copy_from_slice(&self.prepared_quintic.measured);
             m
         });
-        slot.approach_cert = self.approach_leg.as_ref().and_then(|_| {
-            self.prepared_quintic.return_cert.as_ref().map(|c| (c.workspace_revision, target))
+        slot.approach_cert = self.approach_leg.as_ref().and_then(|leg| {
+            slot.return_cert.as_ref().map(|c| crate::chain::ApproachCertBinding {
+                workspace_revision: c.workspace_revision, authority_epoch: c.authority_epoch,
+                stop_generation: c.stop_generation, parent_id: pid, child_seq: cseq,
+                start: target, target: leg.staged.target, duration_s: leg.staged.duration_s,
+            })
         });
         Ok(slot)
     }
@@ -2989,17 +2999,23 @@ fn prepare_move_common(
                 Err(None) => backlash::Pre::Off,
             };
             let approach_ok = approach.ok();
-            let resolved = resolve_cartesian_legs_with_rules(
-                &input,
-                &snap.env.config.limits,
-                direct,
-                pre,
-                approach_ok.as_ref(),
-                None,
-                snap.env.config.active_tool.commissioning_required,
-                snap.owner.torque_or_power_hold,
-            )
-            .map_err(no_hint)?;
+            let direct_backup = approach_ok.as_ref().map(|_| direct.clone());
+            let mut resolved = resolve_cartesian_legs_with_rules(
+                &input, &snap.env.config.limits, direct, pre, approach_ok.as_ref(), None,
+                snap.env.config.active_tool.commissioning_required, snap.owner.torque_or_power_hold,
+            ).map_err(no_hint)?;
+            let leg1_cert = if resolved.approach_leg.is_some() {
+                match SupervisorInner::certify_cartesian_path_off_lock(&input, Some(&snap.measured_positions), &resolved.path, "plan") {
+                    Ok(cert) => cert,
+                    Err(_) => {
+                        if let Some(d) = direct_backup {
+                            resolved = ResolvedCartesianLegs { expected_duration_s: d.duration + 0.5, path: d, approach_leg: None, outcome: Some(backlash::Outcome::direct("pre_path: workspace certificate failed")) };
+                        }
+                        return_cert
+                    }
+                }
+            } else { return_cert };
+            let return_cert = leg1_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, 0, 0));
             let expected_duration_s = resolved.expected_duration_s;
             Ok(PreparedMoveAction::Cartesian(PreparedCartesianAction {
                 kind: if relative {
@@ -3159,6 +3175,31 @@ pub fn prepare_child_joint_slot_scoped(
         start: s, v0: [0.0; MAX_DOF], target: t, duration_s, max_velocity: mv, power_scale,
         settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
     }));
+    Ok(slot)
+}
+
+/// Stage a pre-certified [`PreparedQuintic`] macro child into a [`PlanSlot`] with V1 identity binding.
+pub fn prepare_child_joint_slot_certified(
+    snap: &ActionSnapshot, prepared: &PreparedQuintic, limits: &[JointLimit], child: ChildSpec,
+    checked_joints: Option<crate::model::PlanningScope>,
+) -> Result<PlanSlot, &'static str> {
+    let dof = prepared.start.len();
+    if dof == 0 || dof > MAX_DOF || prepared.target.len() != dof || limits.len() != dof { return Err("INVALID_COMMAND"); }
+    let (mut s, mut v0, mut t, mut mv) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF], [0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
+    s[..dof].copy_from_slice(&prepared.start);
+    let v0_n = prepared.v0.len().min(dof);
+    v0[..v0_n].copy_from_slice(&prepared.v0[..v0_n]);
+    t[..dof].copy_from_slice(&prepared.target);
+    for (i, l) in limits.iter().enumerate() { mv[i] = l.max_velocity; }
+    let mut slot = PlanSlot::default();
+    slot.set(Primitive::Action(StagedAction::Joint {
+        child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8, start: s, v0, target: t,
+        duration_s: prepared.traj.duration, max_velocity: mv, power_scale: prepared.power_scale,
+        settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
+    }));
+    slot.static_restricted = prepared.static_restricted;
+    slot.return_cert = prepared.return_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, child.ticket.parent.0, child.ticket.child_seq));
+    slot.measured_start = (prepared.measured.len() == dof).then(|| { let mut m = [0.0f32; MAX_DOF]; m[..dof].copy_from_slice(&prepared.measured); m });
     Ok(slot)
 }
 
@@ -3345,7 +3386,7 @@ pub(crate) fn build_prepared_quintic_off_lock(
         let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
         Some(eval.certify_quintic_from_measured(Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
             if f.return_witness.is_some() { crate::chain::workspace_failure_to_detailed_arm_error(&f, None) } else { SafetyError::from_workspace(f).into() }
-        })?)
+        })?.with_identity(snap.stamp.admission.stop_gen, 0, 0))
     } else { None };
     Ok(PreparedQuintic {
         start: snap.commanded_positions.clone(), measured: snap.measured_positions.clone(), v0: snap.commanded_velocities.clone(),
@@ -3505,50 +3546,42 @@ pub enum CartesianInstallPayload {
 /// `install_macro_child_slot_rt`): enforces finite duration/target, safety motion validation,
 /// planning-limit certification, and inline swept-workspace keepout BEFORE admission consumption.
 fn validate_approach_leg_rt(
-    inner: &mut SupervisorInner,
-    epoch: u64,
-    dof: usize,
-    leg_start: &[f32],
-    leg: StagedQuinticLeg,
-    scope: Option<crate::model::PlanningScope>,
-    approach_cert: Option<(u64, [f32; MAX_DOF])>,
+    inner: &mut SupervisorInner, epoch: u64, dof: usize, leg_start: &[f32], leg: StagedQuinticLeg,
+    scope: Option<crate::model::PlanningScope>, approach_cert: Option<crate::chain::ApproachCertBinding>,
+    expected_child: Option<(u64, u32)>,
 ) -> Result<(crate::trajectory::MultiJointQuinticTrajectory, StagedQuinticLeg), CommitRefusal> {
-    if !leg.duration_s.is_finite()
-        || leg.duration_s <= 0.0
-        || leg.target[..dof].iter().any(|v| !v.is_finite())
-    {
-        return Err(CommitRefusal::code("INVALID_COMMAND"));
-    }
-    inner
-        .safety
-        .validate_motion_command(Some(epoch), &leg.target[..dof], &inner.config.limits)
-        .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
+    if !leg.duration_s.is_finite() || leg.duration_s <= 0.0 || leg.target[..dof].iter().any(|v| !v.is_finite()) { return Err(CommitRefusal::code("INVALID_COMMAND")); }
+    inner.safety.validate_motion_command(Some(epoch), &leg.target[..dof], &inner.config.limits).map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
     let zeros = [0.0f32; MAX_DOF];
-    let seg = crate::trajectory::MultiJointQuinticTrajectory::new(
-        &leg_start[..dof],
-        &zeros[..dof],
-        &leg.target[..dof],
-        &zeros[..dof],
-        leg.duration_s,
-    )
-    .map_err(|_| CommitRefusal::code("INVALID_COMMAND"))?;
-    if let Some(sc) = scope {
-        motion::check_quintic_planning_limits_rt(&seg, &inner.config.limits, sc)?;
-    }
+    let seg = crate::trajectory::MultiJointQuinticTrajectory::new(&leg_start[..dof], &zeros[..dof], &leg.target[..dof], &zeros[..dof], leg.duration_s).map_err(|_| CommitRefusal::code("INVALID_COMMAND"))?;
+    if let Some(sc) = scope { motion::check_quintic_planning_limits_rt(&seg, &inner.config.limits, sc)?; }
     if inner.workspace_policy().is_some() {
-        let Some((rev, cert_start)) = approach_cert else {
-            return Err(CommitRefusal::code("PLAN_STALE"));
-        };
-        let start_ok = (0..dof).all(|i| (leg_start[i] - cert_start[i]).abs() <= 1e-6);
-        if rev != inner.workspace_revision || !start_ok {
-            return Err(CommitRefusal::code("PLAN_STALE"));
-        }
+        let Some(ac) = approach_cert else { return Err(CommitRefusal::code("PLAN_STALE")); };
+        let (pid, cseq) = expected_child.unwrap_or((0, 0));
+        let ok = ac.workspace_revision == inner.workspace_revision && ac.authority_epoch == inner.safety.epoch_id()
+            && ac.stop_generation == inner.current_stop_gen() && ac.parent_id == pid && ac.child_seq == cseq
+            && (ac.duration_s - leg.duration_s).abs() <= 1e-6
+            && (0..dof).all(|i| (leg_start[i] - ac.start[i]).abs() <= 1e-6 && (leg.target[i] - ac.target[i]).abs() <= 1e-6);
+        if !ok { return Err(CommitRefusal::code("PLAN_STALE")); }
     }
-    // O(1) endpoint fence (full curve was certified off-thread; shared tick also checks every step).
-    inner
-        .check_static_load_endpoint_inline(&leg_start[..dof], &leg.target[..dof])
-        .map_err(CommitRefusal::code)?;
+    inner.check_static_load_endpoint_inline(&leg_start[..dof], &leg.target[..dof]).map_err(CommitRefusal::code)?;
     Ok((seg, leg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_rt_quintic_cert(
+    inner: &mut SupervisorInner, dof: usize, start: &[f32], post_q: &[f32], staged_v0: &[f32], start_vel: &[f32],
+    target: &[f32], tgt: &[f32], measured_start: Option<&[f32; MAX_DOF]>,
+    return_cert: Option<&crate::chain::ReturnCertificate>, expected_child: Option<(u64, u32)>,
+) -> Result<(), CommitRefusal> {
+    if inner.workspace_policy().is_none() { return Ok(()); }
+    let Some(cert) = return_cert else { return Err(CommitRefusal::code("PLAN_STALE")); };
+    let arm_n = inner.config.arm_dof().min(dof);
+    let unchanged = (0..arm_n).all(|i| (tgt[i] - target[i]).abs() <= 1e-6 && (start_vel[i] - staged_v0[i]).abs() <= 1e-3 && (post_q[i] - start[i]).abs() <= 1e-4);
+    if !unchanged || cert.workspace_revision != inner.workspace_revision { return Err(CommitRefusal::code("PLAN_STALE")); }
+    let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
+    inner.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &post_q[..dof], &tgt[..dof], expected_child, "sweep")
+        .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3573,8 +3606,9 @@ fn install_move_cartesian_slot_rt(
     let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
     let mut last_buf = [0.0f32; MAX_DOF];
     last_buf[..dof].copy_from_slice(last_slice);
-    if let Some(m) = measured_start {
-        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &m[..dof], &start[..dof], &last_buf[..dof], "plan")
+    if inner.workspace_policy().is_some() {
+        let Some(m) = measured_start else { return Err(CommitRefusal::code("PLAN_STALE")); };
+        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &m[..dof], &start[..dof], &last_buf[..dof], None, "plan")
             .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
     }
     check_cartesian_path_planning_rt(inner, dof, &post_q[..post_dof], slot.path.samples())?;
@@ -3585,13 +3619,7 @@ fn install_move_cartesian_slot_rt(
     let arm_scope = Some(crate::model::PlanningScope::arm_only(&inner.config));
     let then_traj = match approach_then {
         Some(leg) => Some(validate_approach_leg_rt(
-            inner,
-            stamp.admission.estop_epoch,
-            dof,
-            &last_buf[..dof],
-            leg,
-            arm_scope,
-            slot.approach_cert,
+            inner, stamp.admission.estop_epoch, dof, &last_buf[..dof], leg, arm_scope, slot.approach_cert, None,
         )?),
         None => None,
     };
@@ -3889,7 +3917,7 @@ fn install_move_joint_rt(
     approach_then: Option<StagedQuinticLeg>,
     checked_joints: Option<u16>,
     return_cert: Option<&crate::chain::ReturnCertificate>,
-    approach_cert: Option<(u64, [f32; MAX_DOF])>,
+    approach_cert: Option<crate::chain::ApproachCertBinding>,
 ) -> Result<InstalledAction, CommitRefusal> {
     if dof == 0 || dof > MAX_DOF || !duration_s.is_finite() || duration_s <= 0.0 {
         return Err(CommitRefusal::code("INVALID_COMMAND"));
@@ -3967,37 +3995,13 @@ fn install_move_joint_rt(
     if let Some(sc) = scope {
         motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
     }
-    if inner.workspace_policy().is_some() {
-        if let Some(cert) = return_cert {
-            let arm_n = inner.config.arm_dof().min(dof);
-            let unchanged = (0..arm_n).all(|i| {
-                (tgt[i] - target[i]).abs() <= 1e-6
-                    && (start_vel[i] - staged_v0[i]).abs() <= 1e-3
-                    && (post_q[i] - start[i]).abs() <= 1e-4
-            });
-            if !unchanged || cert.workspace_revision != inner.workspace_revision {
-                return Err(CommitRefusal::code("PLAN_STALE"));
-            }
-            let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
-            inner
-                .check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &post_q[..dof], &tgt[..dof], "sweep")
-                .map_err(|e| match e {
-                    crate::supervisor::MeasuredStartFenceErr::PlanStale => CommitRefusal::code("PLAN_STALE"),
-                    crate::supervisor::MeasuredStartFenceErr::WorkspaceViolation => CommitRefusal::code("WORKSPACE_VIOLATION"),
-                })?;
-        } else {
-            return Err(CommitRefusal::code("PLAN_STALE"));
-        }
-    }
+    verify_rt_quintic_cert(
+        inner, dof, &start[..dof], &post_q[..dof], &staged_v0[..dof], &start_vel[..dof],
+        &target[..dof], &tgt[..dof], measured_start, return_cert, None,
+    )?;
     let then_traj = match approach_then {
         Some(leg) => Some(validate_approach_leg_rt(
-            inner,
-            stamp.admission.estop_epoch,
-            dof,
-            &tgt[..dof],
-            leg,
-            scope,
-            approach_cert,
+            inner, stamp.admission.estop_epoch, dof, &tgt[..dof], leg, scope, approach_cert, None,
         )?),
         None => None,
     };
@@ -5341,9 +5345,11 @@ fn install_macro_child_slot_rt(
             let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
             let mut last_buf = [0.0f32; MAX_DOF];
             last_buf[..dof].copy_from_slice(last_slice);
-            if has_measured_start {
+            let child_id = Some((parent_id, spec.ticket.child_seq));
+            if inner.workspace_policy().is_some() {
+                if !has_measured_start { return Err(CommitRefusal::code("PLAN_STALE")); }
                 let mut cmd_buf = [0.0f32; MAX_DOF]; cmd_buf[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
-                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], "plan")
+                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], child_id, "plan")
                     .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
             }
             check_cartesian_path_planning_rt(inner, dof, &inner.commanded_positions, slot.path.samples())?;
@@ -5374,13 +5380,7 @@ fn install_macro_child_slot_rt(
             let arm_scope = Some(crate::model::PlanningScope::arm_only(&inner.config));
             let then_traj = match approach_then {
                 Some(leg) => Some(validate_approach_leg_rt(
-                    inner,
-                    stamp.admission.estop_epoch,
-                    dof,
-                    &last_buf[..dof],
-                    leg,
-                    arm_scope,
-                    slot.approach_cert,
+                    inner, stamp.admission.estop_epoch, dof, &last_buf[..dof], leg, arm_scope, slot.approach_cert, child_id,
                 )?),
                 None => None,
             };
@@ -5519,11 +5519,14 @@ fn install_macro_child_slot_rt(
             if let Some(sc) = scope {
                 motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
             }
-            if inner.workspace_policy().is_some() {
-                if slot.return_cert.is_none() {
-                    return Err(CommitRefusal::code("PLAN_STALE"));
-                }
-            }
+            let (mut cur_q, mut cur_v) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
+            cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
+            cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
+            verify_rt_quintic_cert(
+                inner, dof, &start_arr[..dof], &cur_q[..dof], &staged_v0[..dof], &cur_v[..dof],
+                &target[..dof], &tgt[..dof], slot.measured_start.as_ref(), slot.return_cert.as_ref(),
+                Some((parent_id, spec.ticket.child_seq)),
+            )?;
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,

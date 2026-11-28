@@ -588,7 +588,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
         );
         let meas = Some(snap.measured_positions.as_slice());
         match eval.certify_quintic_from_measured(meas, &traj, snap.workspace_revision, snap.authority.epoch, phase) {
-            Ok(cert) => Some(cert),
+            Ok(cert) => Some(cert.with_identity(snap.authority.stop_generation, 0, 0)),
             Err(f) => {
                 if f.return_witness.is_some() {
                     let advice = if req.kind == MotionKind::Jog
@@ -912,6 +912,7 @@ fn verify_motion_measured_terminal(inner: &mut SupervisorInner, slot: &PreparedM
             &slot.measured_start[..dof],
             &slot.start[..dof],
             &slot.target[..dof],
+            None,
             phase,
         )
         .map_err(|e| match e {

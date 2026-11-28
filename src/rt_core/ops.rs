@@ -220,7 +220,7 @@ pub struct PlanSlot {
     pub replay_approach: Option<crate::replay::PreparedReplayApproach>,
     pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub measured_start: Option<[f32; MAX_DOF]>,
-    pub approach_cert: Option<(u64, [f32; MAX_DOF])>,
+    pub approach_cert: Option<crate::chain::ApproachCertBinding>,
     pub static_restricted: bool,
 }
 

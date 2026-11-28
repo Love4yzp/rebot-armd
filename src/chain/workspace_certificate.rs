@@ -85,13 +85,16 @@ pub enum CertCurveKind {
     Quintic,
 }
 
-/// Compact `Copy` certificate (~288 B) attached to prepared motion/Cartesian payloads and checked
+/// Compact `Copy` certificate (~312 B) attached to prepared motion/Cartesian payloads and checked
 /// against the live `measured -> commanded` bridge at commit time (0 heap allocations on RT).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReturnCertificate {
     pub curve: CertCurveKind,
     pub workspace_revision: u64,
     pub authority_epoch: u64,
+    pub stop_generation: u64,
+    pub parent_id: u64,
+    pub child_seq: u32,
     pub dof: u8,
     pub num_slots: u16,
     pub start_outside: bool,
@@ -103,12 +106,40 @@ pub struct ReturnCertificate {
     pub intruding_slots: [(u16, f32); MAX_CERT_INTRUDING_SLOTS],
 }
 
+/// Off-thread identity binding for a pre-certified second-leg same-side approach quintic.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApproachCertBinding {
+    pub workspace_revision: u64,
+    pub authority_epoch: u64,
+    pub stop_generation: u64,
+    pub parent_id: u64,
+    pub child_seq: u32,
+    pub start: [f32; MAX_CHAIN_JOINTS],
+    pub target: [f32; MAX_CHAIN_JOINTS],
+    pub duration_s: f64,
+}
+
+/// Full install-time identity binding tuple checked on RT before accepting a [`ReturnCertificate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertIdentity {
+    pub curve: CertCurveKind,
+    pub workspace_revision: u64,
+    pub authority_epoch: u64,
+    pub stop_generation: u64,
+    pub parent_id: u64,
+    pub child_seq: u32,
+    pub dof: usize,
+}
+
 impl ReturnCertificate {
     pub fn empty(curve: CertCurveKind, workspace_revision: u64, authority_epoch: u64, dof: u8) -> Self {
         Self {
             curve,
             workspace_revision,
             authority_epoch,
+            stop_generation: 0,
+            parent_id: 0,
+            child_seq: 0,
             dof,
             num_slots: 0,
             start_outside: false,
@@ -116,6 +147,14 @@ impl ReturnCertificate {
             num_intruding: 0,
             intruding_slots: [(0, 0.0); MAX_CERT_INTRUDING_SLOTS],
         }
+    }
+
+    #[inline]
+    pub const fn with_identity(mut self, stop_generation: u64, parent_id: u64, child_seq: u32) -> Self {
+        self.stop_generation = stop_generation;
+        self.parent_id = parent_id;
+        self.child_seq = child_seq;
+        self
     }
 
     /// Builds a compact `Copy` certificate from per-slot entry minimum depths and per-slot required
@@ -2197,7 +2236,7 @@ impl WorkspaceEvaluator<'_> {
     /// Zero-allocation install-time verification of the live `live_measured -> cmd_start` bridge
     /// against `cert`'s binding tuple (`curve`, `workspace_revision`, `authority_epoch`, `dof`)
     /// and entry slot history, followed by exact terminal progress check against `live_measured`
-    /// vs `endpoint`.
+    /// vs `endpoint` (capped at `2` cells `<= 135` slots / `1` cell above per V1).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_live_bridge_for_certificate_rt(
         &self,
@@ -2213,12 +2252,50 @@ impl WorkspaceEvaluator<'_> {
         phase: &'static str,
         bufs: &mut EvalBufs,
     ) -> Result<(), BridgeVerifyErr> {
+        self.verify_live_bridge_with_identity_rt(
+            cert,
+            CertIdentity {
+                curve: expected_curve,
+                workspace_revision,
+                authority_epoch,
+                stop_generation: cert.stop_generation,
+                parent_id: cert.parent_id,
+                child_seq: cert.child_seq,
+                dof: expected_dof,
+            },
+            live_measured,
+            cmd_start,
+            endpoint,
+            budget,
+            phase,
+            bufs,
+        )
+    }
+
+    /// Full V1 install-time verification checking the complete identity tuple (`curve`,
+    /// `workspace_revision`, `authority_epoch`, `stop_generation`, `parent_id`, `child_seq`, `dof`)
+    /// and enforcing the derived bridge cell cap (`2` cells `<= 135` slots / `1` cell above).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_live_bridge_with_identity_rt(
+        &self,
+        cert: &ReturnCertificate,
+        id: CertIdentity,
+        live_measured: &[f32],
+        cmd_start: &[f32],
+        endpoint: &[f32],
+        budget: &mut RtCertBudget,
+        phase: &'static str,
+        bufs: &mut EvalBufs,
+    ) -> Result<(), BridgeVerifyErr> {
         let n = self.total_slots;
-        let arm_dof = self.model.arm_dof();
-        if cert.workspace_revision != workspace_revision
-            || cert.authority_epoch != authority_epoch
-            || cert.curve != expected_curve
-            || usize::from(cert.dof) != expected_dof
+        let arm_dof = self.model.arm_dof().max(1);
+        if cert.workspace_revision != id.workspace_revision
+            || cert.authority_epoch != id.authority_epoch
+            || cert.stop_generation != id.stop_generation
+            || cert.parent_id != id.parent_id
+            || cert.child_seq != id.child_seq
+            || cert.curve != id.curve
+            || usize::from(cert.dof) != id.dof
             || usize::from(cert.num_slots) != n
             || cert.intruding_overflow
         {
@@ -2232,72 +2309,80 @@ impl WorkspaceEvaluator<'_> {
                 phase,
             }));
         }
-        // J4 + G4: When `live_measured == cmd_start`, there is no bridge segment to certify so
-        // charge nothing (0 cells). Only when a distinct live bridge exists do we charge cell 0
-        // BEFORE any FK evaluation so an exhausted budget fails closed with PlanStale and 0 FKs.
+        // V1 (Fable §2(1)): 0 cells when live_measured == cmd_start; otherwise cap live bridge at
+        // 2 cells <= 135 slots / 1 cell above, charging cell 0 BEFORE any FK eval.
         let distinct_bridge = Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some();
-        if distinct_bridge && n > 0 && !budget.charge_cell(n, arm_dof) {
+        let max_bridge_cells = RtWorkspaceCaps::bridge_cells_for_slots(n);
+        let cell_cost = n.saturating_mul(arm_dof);
+        let mut bridge_bud = RtCertBudget::new(
+            budget.remaining_work.min(max_bridge_cells.saturating_mul(cell_cost)),
+        );
+        if distinct_bridge && n > 0 && !bridge_bud.charge_cell(n, arm_dof) {
             return Err(BridgeVerifyErr::PlanStale);
         }
         // 1. Evaluate live_measured -> start_depths in scratch_min_d.
-        self.eval_into_slice_rt(live_measured, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)
-            .map_err(BridgeVerifyErr::WorkspaceViolation)?;
-        self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
-        bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
-
-        // 2. Recheck exact 1.6.1 terminal progress against live measured start FIRST so an endpoint
-        //    that now violates or makes no progress from live_measured always fails with WORKSPACE_VIOLATION
-        //    and its exact witness (not PLAN_STALE).
-        self.eval_into_slice_rt(endpoint, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
-            .map_err(BridgeVerifyErr::WorkspaceViolation)?;
-        self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c1, phase)
-            .map_err(BridgeVerifyErr::WorkspaceViolation)?;
-
-        // 3. If live_measured differs from cmd_start, certify the live bridge (cell 0 precharged above).
-        if distinct_bridge {
-            let dof = live_measured.len().min(cmd_start.len()).min(MAX_CHAIN_JOINTS);
-            self.eval_into_slice_rt(cmd_start, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
+        let res = (|| {
+            self.eval_into_slice_rt(live_measured, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)
                 .map_err(BridgeVerifyErr::WorkspaceViolation)?;
-            // Bridge violation or unverified bridge -> entry history cannot be established -> PLAN_STALE.
-            if k::first_workspace_rejection_with_slot_tol(
-                &bufs.scratch_c1[..n], &bufs.scratch_cand_min_d[..n], |s| self.slot_escape_tol(s),
-            ).is_some() {
-                return Err(BridgeVerifyErr::PlanStale);
-            }
-            let curve = CurveRef::Linear { a: live_measured, b: cmd_start, dof };
-            if self.certify_segment_bufs_rt(&curve, 0, budget, phase, bufs, n > 0).is_err() {
-                return Err(BridgeVerifyErr::PlanStale);
-            }
-        }
+            self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
+            bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
 
-        // 4. Require resulting slot history `m_live` to satisfy `cert`'s sparse entry assumptions:
-        //    - intruding slot `(s, req)` -> `m_live > eps && m_live >= req`
-        //    - all other slots -> `m_live <= eps`
-        let n_intr = usize::from(cert.num_intruding);
-        if n_intr > MAX_CERT_INTRUDING_SLOTS {
-            return Err(BridgeVerifyErr::PlanStale);
-        }
-        let intr = &cert.intruding_slots[..n_intr];
-        let mut cursor = 0usize;
-        for s in 0..n {
-            let m_live = bufs.scratch_cand_min_d[s];
-            if !m_live.is_finite() {
-                return Err(BridgeVerifyErr::PlanStale);
-            }
-            if cursor < n_intr && usize::from(intr[cursor].0) == s {
-                let req = f64::from(intr[cursor].1);
-                cursor += 1;
-                if !req.is_finite() || m_live <= k::WORKSPACE_EPS || m_live < req {
+            // 2. Recheck exact 1.6.1 terminal progress against live measured start FIRST so an endpoint
+            //    that now violates or makes no progress from live_measured always fails with WORKSPACE_VIOLATION
+            //    and its exact witness (not PLAN_STALE).
+            self.eval_into_slice_rt(endpoint, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
+                .map_err(BridgeVerifyErr::WorkspaceViolation)?;
+            self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c1, phase)
+                .map_err(BridgeVerifyErr::WorkspaceViolation)?;
+
+            // 3. If live_measured differs from cmd_start, certify the live bridge within max_bridge_cells.
+            if distinct_bridge {
+                let dof = live_measured.len().min(cmd_start.len()).min(MAX_CHAIN_JOINTS);
+                self.eval_into_slice_rt(cmd_start, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
+                    .map_err(BridgeVerifyErr::WorkspaceViolation)?;
+                if k::first_workspace_rejection_with_slot_tol(
+                    &bufs.scratch_c1[..n], &bufs.scratch_cand_min_d[..n], |s| self.slot_escape_tol(s),
+                ).is_some() {
                     return Err(BridgeVerifyErr::PlanStale);
                 }
-            } else if m_live > k::WORKSPACE_EPS {
+                let curve = CurveRef::Linear { a: live_measured, b: cmd_start, dof };
+                if self.certify_segment_bufs_rt(&curve, 0, &mut bridge_bud, phase, bufs, n > 0).is_err() {
+                    return Err(BridgeVerifyErr::PlanStale);
+                }
+            }
+
+            // 4. Require resulting slot history `m_live` to satisfy `cert`'s sparse entry assumptions.
+            let n_intr = usize::from(cert.num_intruding);
+            if n_intr > MAX_CERT_INTRUDING_SLOTS {
                 return Err(BridgeVerifyErr::PlanStale);
             }
+            let intr = &cert.intruding_slots[..n_intr];
+            let mut cursor = 0usize;
+            for s in 0..n {
+                let m_live = bufs.scratch_cand_min_d[s];
+                if !m_live.is_finite() {
+                    return Err(BridgeVerifyErr::PlanStale);
+                }
+                if cursor < n_intr && usize::from(intr[cursor].0) == s {
+                    let req = f64::from(intr[cursor].1);
+                    cursor += 1;
+                    if !req.is_finite() || m_live <= k::WORKSPACE_EPS || m_live < req {
+                        return Err(BridgeVerifyErr::PlanStale);
+                    }
+                } else if m_live > k::WORKSPACE_EPS {
+                    return Err(BridgeVerifyErr::PlanStale);
+                }
+            }
+            if cursor != n_intr {
+                return Err(BridgeVerifyErr::PlanStale);
+            }
+            Ok(())
+        })();
+        if bridge_bud.cells_used > 0 {
+            budget.remaining_work = budget.remaining_work.saturating_sub(bridge_bud.cells_used.saturating_mul(cell_cost));
+            budget.cells_used = budget.cells_used.saturating_add(bridge_bud.cells_used);
         }
-        if cursor != n_intr {
-            return Err(BridgeVerifyErr::PlanStale);
-        }
-        Ok(())
+        res
     }
 
     /// Hydrates a [`WorkspaceFailureRt`] (including `ReturnCertificate`) into an owned
