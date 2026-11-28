@@ -681,17 +681,18 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
             let mut q_big = q0.clone();
             q_big[0] += 0.45; // large step forcing subdivision
             let mut rem = caps.parity_sweep_fks;
+            EvalBufs::reset_rt_eval_counts();
             let _ = eval.sweep_linear_step_bufs_rt(
                 &q0, &q_big, c0.as_slice(), md.as_mut_slice(), &mut rem, caps.parity_sweep_fks, "t4", &mut bufs,
             );
             eval.recycle(&mut bufs);
             let charged = caps.parity_sweep_fks - rem;
             assert_eq!(
-                bufs.rt_fk_eval_count, charged,
+                EvalBufs::rt_fk_eval_count(), charged,
                 "T4({label}): actual eval_into_slice_rt calls ({}) must match charged FKs ({charged}) including endpoint FK",
-                bufs.rt_fk_eval_count
+                EvalBufs::rt_fk_eval_count()
             );
-            assert!(bufs.rt_fk_eval_count <= caps.parity_sweep_fks);
+            assert!(EvalBufs::rt_fk_eval_count() <= caps.parity_sweep_fks);
         }
 
         // 2. Full single-release budget check: install bridge + lead + fallback in ONE release.

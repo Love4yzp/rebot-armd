@@ -1313,6 +1313,11 @@ fn write_opt_str_rt(dst: &mut Option<String>, f: impl FnOnce(&mut CappedStrWrite
     }
 }
 
+std::thread_local! {
+    static RT_FK_EVAL_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static RT_CERT_CELL_COUNT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// The overflow and clearance scratch vectors of a [`WorkspaceEvaluator`], preallocated off-thread
 /// at profile load or workspace config commit time ([`EvalBufs::prepare_for`]) so `armd-control`
 /// never allocates for any legal workspace configuration.
@@ -1324,9 +1329,9 @@ pub struct EvalBufs {
     self_pairs: Vec<Option<(usize, usize, [f64; MAX_CHAIN_JOINTS])>>,
     keepouts: Vec<([f64; 3], [f64; 3])>,
     slots: Vec<f64>,
+    /// Packed `3 * n` clearance buffer: `[0..n]` = active `c0`, `[n..2n]` = `prev_c0`,
+    /// `[2n..3n]` = `meas_c0` (avoids growing `EvalBufs` / `ConfigRetiredPayloads` stack footprint).
     pub(crate) scratch_c0: Vec<f64>,
-    pub(crate) scratch_prev_c0: Vec<f64>,
-    pub(crate) scratch_meas_c0: Vec<f64>,
     pub(crate) scratch_c1: Vec<f64>,
     pub(crate) scratch_cm: Vec<f64>,
     pub(crate) scratch_min_d: Vec<f64>,
@@ -1341,11 +1346,24 @@ pub struct EvalBufs {
     pub(crate) tracking_staged_ws: Vec<f64>,
     pub(crate) tracking_staged_other: Vec<f64>,
     pub(crate) world_caps: Vec<([f64; 3], [f64; 3], f64)>,
-    pub rt_fk_eval_count: usize,
-    pub rt_cert_cell_count: usize,
 }
 
 impl EvalBufs {
+    /// Resets the current thread's choke-point RT FK / cell counters (0 bytes in `EvalBufs`).
+    #[inline]
+    pub fn reset_rt_eval_counts() {
+        RT_FK_EVAL_COUNT.with(|c| c.set(0));
+        RT_CERT_CELL_COUNT.with(|c| c.set(0));
+    }
+
+    /// Returns total RT FK evaluations executed on the current thread since the last reset.
+    #[inline]
+    pub fn rt_fk_eval_count() -> usize { RT_FK_EVAL_COUNT.with(core::cell::Cell::get) }
+
+    /// Returns total raw `eval_cell_rt` evaluations executed on the current thread since the last reset.
+    #[inline]
+    pub fn rt_cert_cell_count() -> usize { RT_CERT_CELL_COUNT.with(core::cell::Cell::get) }
+
     /// Pre-sizes all evaluator and clearance scratch buffers off the RT thread so evaluating or
     /// sweeping `ws` (including legal workspaces exceeding [`k::MAX_STACK_WORKSPACE_SLOTS`] = 256
     /// slots, e.g. 32 end points + keep-out boxes) allocates zero heap memory on `armd-control`.
@@ -1357,22 +1375,16 @@ impl EvalBufs {
         tcp_offset: [f64; 3],
     ) {
         let eval = WorkspaceEvaluator::new_with_tcp_in(model, ws, cam, tcp_offset, self);
-        let need_slots = eval.total_slots;
-        let need_caps = eval.capsules.len();
-        let need_geoms = eval.num_geoms;
+        let (need_slots, need_caps, need_geoms) = (eval.total_slots, eval.capsules.len(), eval.num_geoms);
         eval.recycle(self);
         if need_slots > k::MAX_STACK_WORKSPACE_SLOTS && self.slots.capacity() < need_slots {
             self.slots.reserve(need_slots - self.slots.len());
         }
         let ensure_f64 = |v: &mut Vec<f64>, n: usize| {
-            if v.capacity() < n {
-                v.reserve(n - v.len());
-            }
+            if v.capacity() < n { v.reserve(n - v.len()); }
             v.resize(n, 0.0);
         };
-        ensure_f64(&mut self.scratch_c0, need_slots);
-        ensure_f64(&mut self.scratch_prev_c0, need_slots);
-        ensure_f64(&mut self.scratch_meas_c0, need_slots);
+        ensure_f64(&mut self.scratch_c0, 3 * need_slots);
         ensure_f64(&mut self.scratch_c1, need_slots);
         ensure_f64(&mut self.scratch_cm, need_slots);
         ensure_f64(&mut self.scratch_min_d, need_slots);
@@ -1381,29 +1393,17 @@ impl EvalBufs {
         ensure_f64(&mut self.tracking_staged_other, need_slots);
         ensure_f64(&mut self.geom_bounds, need_geoms);
         ensure_f64(&mut self.sweep_slab, RT_SWEEP_POOL_SLOTS.max(MAX_CELLS_PER_SEGMENT + 2) * need_slots);
-        if self.sweep_stack.capacity() < RT_SWEEP_POOL_SLOTS {
-            self.sweep_stack.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_stack.len());
-        }
-        if self.sweep_free.capacity() < RT_SWEEP_POOL_SLOTS {
-            self.sweep_free.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_free.len());
-        }
+        if self.sweep_stack.capacity() < RT_SWEEP_POOL_SLOTS { self.sweep_stack.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_stack.len()); }
+        if self.sweep_free.capacity() < RT_SWEEP_POOL_SLOTS { self.sweep_free.reserve(RT_SWEEP_POOL_SLOTS - self.sweep_free.len()); }
         if need_caps > crate::model::MAX_LINK_CAPSULES && self.world_caps.capacity() < need_caps {
             self.world_caps.reserve(need_caps - self.world_caps.len());
         }
-        let reuse_spare = self
-            .min_depths_spare
-            .as_ref()
-            .is_some_and(|s| s.as_slice().len() == need_slots);
-        if !reuse_spare {
+        if !self.min_depths_spare.as_ref().is_some_and(|s| s.as_slice().len() == need_slots) {
             self.min_depths_spare = Some(k::SlotBuf::zeros(need_slots));
         }
         if need_slots > k::MAX_STACK_WORKSPACE_SLOTS {
-            if !self.tracking_ws_spare.as_ref().is_some_and(|v| v.capacity() >= need_slots) {
-                self.tracking_ws_spare = Some(vec![0.0; need_slots]);
-            }
-            if !self.tracking_keepout_spare.as_ref().is_some_and(|v| v.capacity() >= need_slots) {
-                self.tracking_keepout_spare = Some(vec![0.0; need_slots]);
-            }
+            if !self.tracking_ws_spare.as_ref().is_some_and(|v| v.capacity() >= need_slots) { self.tracking_ws_spare = Some(vec![0.0; need_slots]); }
+            if !self.tracking_keepout_spare.as_ref().is_some_and(|v| v.capacity() >= need_slots) { self.tracking_keepout_spare = Some(vec![0.0; need_slots]); }
         } else {
             self.tracking_ws_spare = None;
             self.tracking_keepout_spare = None;
@@ -1437,7 +1437,7 @@ impl EvalBufs {
         let has_reach = !keepout_only && ws.max_reach_m.is_some();
         let reach_slots = usize::from(has_reach) + usize::from(has_reach && tcp_offset != [0.0; 3]);
         let n = num_geoms * (7 + need_ko) + reach_slots + need_pairs;
-        self.scratch_c0.len() >= n && self.scratch_prev_c0.len() >= n && self.scratch_meas_c0.len() >= n
+        self.scratch_c0.len() >= 3 * n
             && self.scratch_c1.len() >= n && self.scratch_cm.len() >= n
             && self.scratch_min_d.len() >= n && self.scratch_cand_min_d.len() >= n
             && self.geom_bounds.len() >= num_geoms && self.sweep_slab.len() >= (MAX_CELLS_PER_SEGMENT + 2) * n
@@ -1632,8 +1632,14 @@ impl<'a> WorkspaceEvaluator<'a> {
 
     /// Gives any spilled heap vectors back to `bufs` for the next [`Self::new_with_tcp_in`].
     pub fn recycle(self, bufs: &mut EvalBufs) {
-        bufs.rt_fk_eval_count = bufs.rt_fk_eval_count.saturating_add(self.eval_calls.get());
-        bufs.rt_cert_cell_count = bufs.rt_cert_cell_count.saturating_add(self.cert_cells.get());
+        let fk = self.eval_calls.get();
+        let cc = self.cert_cells.get();
+        if fk > 0 {
+            RT_FK_EVAL_COUNT.with(|c| c.set(c.get().saturating_add(fk)));
+        }
+        if cc > 0 {
+            RT_CERT_CELL_COUNT.with(|c| c.set(c.get().saturating_add(cc)));
+        }
         self.end_locals.recycle_into(&mut bufs.end_locals);
         self.capsules.recycle_into(&mut bufs.capsules);
         self.cap_reaches.recycle_into(&mut bufs.cap_reaches);

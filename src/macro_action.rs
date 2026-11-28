@@ -864,6 +864,7 @@ impl MacroCtx {
         table_clearance: Option<(Vec<crate::kinematics::Vec3>, f64)>,
         contact: Option<ContactGuard>,
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
+        Box::pin(async {
         use crate::rt_core::requests::actions as req;
         const MAX_CHILD_PLAN_RETRIES: usize = 4;
         let before = |s: Stop| (s, false);
@@ -1001,18 +1002,10 @@ impl MacroCtx {
                 slot.return_cert = bound_cert;
                 slot.approach_cert = resolved.approach_leg.as_ref().and_then(|leg| {
                     bound_cert.as_ref().map(|c| {
-                        let mut a = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
-                        a[..dof].copy_from_slice(&resolved.path.last_slice()[..dof]);
-                        crate::chain::ApproachCertBinding {
-                            workspace_revision: c.workspace_revision,
-                            authority_epoch: c.authority_epoch,
-                            stop_generation: c.stop_generation,
-                            parent_id: self.id,
-                            child_seq: next_seq,
-                            start: a,
-                            target: leg.staged.target,
-                            duration_s: leg.staged.duration_s,
-                        }
+                        crate::chain::ApproachCertBinding::new(
+                            c.workspace_revision, c.authority_epoch, c.stop_generation, self.id, next_seq,
+                            &resolved.path.last_slice()[..dof], &leg.staged.target[..dof], leg.staged.duration_s,
+                        )
                     })
                 });
                 slot.static_restricted = input.static_restricted;
@@ -1135,6 +1128,7 @@ impl MacroCtx {
             }
         }
         sub_res.map(|done| (done, watch)).map_err(|s| (s, true))
+        }).await
     }
 
     /// Install an already-checked adaptive arm [`motion::JointPath`] (Cartesian TCP line or
@@ -1151,6 +1145,7 @@ impl MacroCtx {
         revisions: crate::grasp_select::AdaptiveRevisions,
         contact: Option<ContactGuard>,
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
+        Box::pin(async {
         use crate::rt_core::requests::actions as req;
         let before = |s: Stop| (s, false);
         if !self.alive().await {
@@ -1343,6 +1338,7 @@ impl MacroCtx {
         sub_res
             .map(|done| (done, watch))
             .map_err(|s| (tag_phase_stop(phase, s), true))
+        }).await
     }
 
     /// Install a joint-space quintic macro child through the single `install_macro_child` /
@@ -1384,6 +1380,7 @@ impl MacroCtx {
         workspace_rev_override: Option<u64>,
         calibration_rev: Option<u64>,
     ) -> Result<SubDone, (Stop, bool)> {
+        Box::pin(async {
         use crate::rt_core::requests::actions as req;
         let before = |s: Stop| (s, false);
         if !self.alive().await {
@@ -1565,6 +1562,7 @@ impl MacroCtx {
             }
         };
         self.wait_child(ticket).await.map_err(|s| (s, true))
+        }).await
     }
 
     /// Install a prepared replay macro child through the single `install_macro_child` /

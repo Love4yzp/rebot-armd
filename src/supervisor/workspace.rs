@@ -800,8 +800,7 @@ impl SupervisorInner {
         self.tracking.release_cert_budget = crate::chain::RtReleaseWsBudget::for_caps(caps);
         self.tracking.release_cert_active = true;
         self.tracking.last_tick_cert_cells = 0;
-        self.ws_eval_bufs.rt_fk_eval_count = 0;
-        self.ws_eval_bufs.rt_cert_cell_count = 0;
+        crate::chain::EvalBufs::reset_rt_eval_counts();
     }
 
     /// Closes the active release-scoped RT workspace budget after Step 5 output.
@@ -818,18 +817,18 @@ impl SupervisorInner {
         self.tracking.release_cert_budget.total_cells_used()
     }
 
-    /// Total RT FK evaluator calls recorded in `ws_eval_bufs` since the last
+    /// Total RT FK evaluator calls recorded on the current thread since the last
     /// [`Self::begin_release_cert_budget`].
     #[inline]
     pub fn release_fk_evals_used(&self) -> usize {
-        self.ws_eval_bufs.rt_fk_eval_count
+        crate::chain::EvalBufs::rt_fk_eval_count()
     }
 
-    /// Total raw `eval_cell_rt` calls recorded in `ws_eval_bufs` since the last
+    /// Total raw `eval_cell_rt` calls recorded on the current thread since the last
     /// [`Self::begin_release_cert_budget`].
     #[inline]
     pub fn release_raw_cert_cells_used(&self) -> usize {
-        self.ws_eval_bufs.rt_cert_cell_count
+        crate::chain::EvalBufs::rt_cert_cell_count()
     }
 
     #[inline]
@@ -896,7 +895,7 @@ impl SupervisorInner {
     pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
         if self.tracking.release_cert_active {
             let b = &self.tracking.release_cert_budget;
-            (b.lead_sweep_rem.min(caller_budget), b.caps.parity_sweep_fks)
+            (usize::from(b.lead_sweep_rem).min(caller_budget), usize::from(b.parity_sweep_fks))
         } else {
             let caps = self.rt_workspace_caps();
             (caller_budget.min(caps.lead_sweep_fks), caps.parity_sweep_fks)
@@ -906,9 +905,10 @@ impl SupervisorInner {
     #[inline]
     pub(crate) fn put_lead_sweep_budget(&mut self, used: usize) {
         if self.tracking.release_cert_active {
+            let u = used.min(usize::from(u16::MAX)) as u16;
             let b = &mut self.tracking.release_cert_budget;
-            b.lead_sweep_rem = b.lead_sweep_rem.saturating_sub(used);
-            b.lead_sweep_used = b.lead_sweep_used.saturating_add(used);
+            b.lead_sweep_rem = b.lead_sweep_rem.saturating_sub(u);
+            b.lead_sweep_used = b.lead_sweep_used.saturating_add(u);
         }
     }
 
@@ -919,7 +919,7 @@ impl SupervisorInner {
     pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
         if caller_budget == 0 {
             let max_b = if self.tracking.release_cert_active {
-                self.tracking.release_cert_budget.caps.parity_sweep_fks
+                usize::from(self.tracking.release_cert_budget.parity_sweep_fks)
             } else {
                 self.rt_workspace_caps().parity_sweep_fks
             };
@@ -927,8 +927,9 @@ impl SupervisorInner {
         }
         if self.tracking.release_cert_active {
             let b = &self.tracking.release_cert_budget;
-            let avail = b.fallback_sweep_rem.saturating_add(b.lead_sweep_rem).min(b.caps.parity_sweep_fks);
-            (avail, b.caps.parity_sweep_fks)
+            let parity = usize::from(b.parity_sweep_fks);
+            let avail = usize::from(b.fallback_sweep_rem).saturating_add(usize::from(b.lead_sweep_rem)).min(parity);
+            (avail, parity)
         } else {
             let caps = self.rt_workspace_caps();
             let lead_used_approx = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK.saturating_sub(caller_budget);
@@ -941,12 +942,12 @@ impl SupervisorInner {
     #[inline]
     pub(crate) fn put_fallback_sweep_budget(&mut self, used: usize) {
         if self.tracking.release_cert_active {
+            let u = used.min(usize::from(u16::MAX)) as u16;
             let b = &mut self.tracking.release_cert_budget;
-            // Draw from unused lead share first, preserving fallback_sweep_rem as the last floor.
-            let from_lead = used.min(b.lead_sweep_rem);
+            let from_lead = u.min(b.lead_sweep_rem);
             b.lead_sweep_rem -= from_lead;
-            b.fallback_sweep_rem = b.fallback_sweep_rem.saturating_sub(used - from_lead);
-            b.fallback_sweep_used = b.fallback_sweep_used.saturating_add(used);
+            b.fallback_sweep_rem = b.fallback_sweep_rem.saturating_sub(u - from_lead);
+            b.fallback_sweep_used = b.fallback_sweep_used.saturating_add(u);
         }
     }
 

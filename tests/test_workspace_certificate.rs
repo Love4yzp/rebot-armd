@@ -1680,7 +1680,7 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
         let traj_ok = TrajectoryPlanner::plan(&q0, &zeros, &q_up, &zeros, Some(0.4), &cfg.limits).unwrap();
         let cert = eval.certify_quintic_from_measured(Some(&q0), &traj_ok, 1, 1, "g4").unwrap();
         eval.recycle(&mut bufs);
-        bufs.rt_fk_eval_count = 0;
+        EvalBufs::reset_rt_eval_counts();
 
         let eval = WorkspaceEvaluator::new_with_tcp_in(
             &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut bufs,
@@ -1713,7 +1713,7 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
             "V3/G4: sweep_linear_step_rt with 0 budget must fail closed BudgetExceeded BEFORE endpoint FK, got {sw_res:?}"
         );
         eval.recycle(&mut bufs);
-        assert_eq!(bufs.rt_fk_eval_count, 0, "V3/G4: zero FK evaluations allowed when budgets are 0");
+        assert_eq!(EvalBufs::rt_fk_eval_count(), 0, "V3/G4: zero FK evaluations allowed when budgets are 0");
     }
 }
 

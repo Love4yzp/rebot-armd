@@ -2070,7 +2070,7 @@ impl crate::supervisor::SupervisorInner {
                 }));
             }
             *budget -= 1;
-            if let Err(f) = eval.eval_into_slice_rt(prev_q, &mut bufs.scratch_prev_c0, &mut bufs.world_caps, "tracking_lead") {
+            if let Err(f) = eval.eval_into_slice_rt(prev_q, &mut bufs.scratch_c0[n..2 * n], &mut bufs.world_caps, "tracking_lead") {
                 eval.recycle(bufs);
                 return Err(TrackingRejectRt::Workspace(f));
             }
@@ -2184,7 +2184,7 @@ impl crate::supervisor::SupervisorInner {
                 let mut committed_ws_min_d = None;
                 if let Some(eval) = ws_eval.as_ref() {
                     let n = eval.total_slots;
-                    bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_prev_c0[..n]);
+                    bufs.scratch_c0.copy_within(n..2 * n, 0);
                     match &self.tracking.ws_min_depths {
                         Some((rev, min_d)) if *rev == self.workspace_revision && min_d.as_slice().len() == n => {
                             bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
@@ -2214,13 +2214,13 @@ impl crate::supervisor::SupervisorInner {
                                 continue 'cand;
                             }
                             *budget -= 1;
-                            if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_meas_c0, &mut bufs.world_caps, "tracking_lead") {
+                            if let Err(f) = eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0[2 * n..3 * n], &mut bufs.world_caps, "tracking_lead") {
                                 if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
                                 continue 'cand;
                             }
                             meas_eval_done = true;
                         }
-                        bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_meas_c0[..n]);
+                        bufs.scratch_c0.copy_within(2 * n..3 * n, 0);
                         eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                         if let Err(f) = Self::rt_step_cert_or_sweep(
                             eval, &self.measured_positions, &q_cand[..dof], budget, max_sweep_budget, cert_budget, "tracking_lead", bufs,
@@ -3195,11 +3195,11 @@ impl crate::supervisor::SupervisorInner {
                         }));
                     }
                     *budget -= 1;
-                    eval.eval_into_slice_rt(pq, &mut bufs.scratch_prev_c0, &mut bufs.world_caps, "tracking_fallback")
+                    eval.eval_into_slice_rt(pq, &mut bufs.scratch_c0[n..2 * n], &mut bufs.world_caps, "tracking_fallback")
                         .map_err(FallbackStepErr::WorkspaceStartViolation)?;
                     *prev_eval_done = true;
                 }
-                bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_prev_c0[..n]);
+                bufs.scratch_c0.copy_within(n..2 * n, 0);
                 match prev_depths {
                     Some((rev, md)) if *rev == self.workspace_revision && md.as_slice().len() == n => bufs.scratch_cand_min_d[..n].copy_from_slice(md.as_slice()),
                     _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
@@ -3220,11 +3220,11 @@ impl crate::supervisor::SupervisorInner {
                     }));
                 }
                 *budget -= 1;
-                eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_meas_c0, &mut bufs.world_caps, "tracking_fallback")
+                eval.eval_into_slice_rt(&self.measured_positions, &mut bufs.scratch_c0[2 * n..3 * n], &mut bufs.world_caps, "tracking_fallback")
                     .map_err(FallbackStepErr::WorkspaceMeasuredViolation)?;
                 *meas_eval_done = true;
             }
-            bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_meas_c0[..n]);
+            bufs.scratch_c0.copy_within(2 * n..3 * n, 0);
             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
             Self::rt_step_cert_or_sweep(&eval, &self.measured_positions, q, budget, max_sweep_budget, cert_budget, "tracking_fallback", bufs)
                 .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;

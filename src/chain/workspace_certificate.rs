@@ -106,17 +106,80 @@ pub struct ReturnCertificate {
     pub intruding_slots: [(u16, f32); MAX_CERT_INTRUDING_SLOTS],
 }
 
-/// Off-thread identity binding for a pre-certified second-leg same-side approach quintic.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Compact (16-byte) off-thread identity & curve binding for a pre-certified second-leg same-side
+/// approach quintic. Binds `(workspace_revision, authority_epoch, stop_generation, parent_id,
+/// child_seq, dof, start[..dof], target[..dof], duration_s)` via a 128-bit digest (0 RT allocs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApproachCertBinding {
-    pub workspace_revision: u64,
-    pub authority_epoch: u64,
-    pub stop_generation: u64,
-    pub parent_id: u64,
-    pub child_seq: u32,
-    pub start: [f32; MAX_CHAIN_JOINTS],
-    pub target: [f32; MAX_CHAIN_JOINTS],
-    pub duration_s: f64,
+    pub digest: [u64; 2],
+}
+
+impl ApproachCertBinding {
+    #[inline]
+    fn mix(mut a: u64, mut b: u64, v: u64) -> (u64, u64) {
+        a ^= v;
+        a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        b = (b ^ (b >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (a, b)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workspace_revision: u64,
+        authority_epoch: u64,
+        stop_generation: u64,
+        parent_id: u64,
+        child_seq: u32,
+        start: &[f32],
+        target: &[f32],
+        duration_s: f64,
+    ) -> Self {
+        let dof = start.len().min(target.len()).min(MAX_CHAIN_JOINTS);
+        let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x243f_6a88_85a3_08d3u64);
+        for v in [
+            workspace_revision,
+            authority_epoch,
+            stop_generation,
+            parent_id,
+            u64::from(child_seq),
+            dof as u64,
+            duration_s.to_bits(),
+        ] {
+            (a, b) = Self::mix(a, b, v);
+        }
+        for i in 0..dof {
+            let s_bits = if start[i] == 0.0 { 0u32 } else { start[i].to_bits() };
+            let t_bits = if target[i] == 0.0 { 0u32 } else { target[i].to_bits() };
+            (a, b) = Self::mix(a, b, (u64::from(s_bits) << 32) | u64::from(t_bits));
+        }
+        Self { digest: [a, b] }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn matches(
+        self,
+        workspace_revision: u64,
+        authority_epoch: u64,
+        stop_generation: u64,
+        parent_id: u64,
+        child_seq: u32,
+        start: &[f32],
+        target: &[f32],
+        duration_s: f64,
+    ) -> bool {
+        self == Self::new(
+            workspace_revision,
+            authority_epoch,
+            stop_generation,
+            parent_id,
+            child_seq,
+            start,
+            target,
+            duration_s,
+        )
+    }
 }
 
 /// Full install-time identity binding tuple checked on RT before accepting a [`ReturnCertificate`].
@@ -321,14 +384,14 @@ impl RtWorkspaceCaps {
 /// - `fallback`: reserved braking-fallback cert cells + reserved braking sweep FKs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtReleaseWsBudget {
-    pub caps: RtWorkspaceCaps,
     pub install: RtCertBudget,
     pub lead: RtCertBudget,
     pub fallback: RtCertBudget,
-    pub lead_sweep_rem: usize,
-    pub fallback_sweep_rem: usize,
-    pub lead_sweep_used: usize,
-    pub fallback_sweep_used: usize,
+    pub parity_sweep_fks: u16,
+    pub lead_sweep_rem: u16,
+    pub fallback_sweep_rem: u16,
+    pub lead_sweep_used: u16,
+    pub fallback_sweep_used: u16,
 }
 
 impl Default for RtReleaseWsBudget {
@@ -339,13 +402,16 @@ impl Default for RtReleaseWsBudget {
 
 impl RtReleaseWsBudget {
     pub const fn for_caps(caps: RtWorkspaceCaps) -> Self {
+        const fn cap_u16(v: usize) -> u16 {
+            if v > u16::MAX as usize { u16::MAX } else { v as u16 }
+        }
         Self {
-            caps,
             install: RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof),
             lead: RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof),
             fallback: RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof),
-            lead_sweep_rem: caps.lead_sweep_fks,
-            fallback_sweep_rem: caps.fallback_sweep_fks,
+            parity_sweep_fks: cap_u16(caps.parity_sweep_fks),
+            lead_sweep_rem: cap_u16(caps.lead_sweep_fks),
+            fallback_sweep_rem: cap_u16(caps.fallback_sweep_fks),
             lead_sweep_used: 0,
             fallback_sweep_used: 0,
         }
@@ -358,7 +424,7 @@ impl RtReleaseWsBudget {
 
     #[inline]
     pub const fn total_sweep_used(&self) -> usize {
-        self.lead_sweep_used + self.fallback_sweep_used
+        (self.lead_sweep_used as usize) + (self.fallback_sweep_used as usize)
     }
 }
 

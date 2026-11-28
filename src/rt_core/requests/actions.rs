@@ -1995,13 +1995,10 @@ impl PreparedCartesianAction {
         slot.return_cert = self.return_cert.map(|c| c.with_identity(c.stop_generation, pid, cseq));
         slot.approach_cert = self.resolved.approach_leg.as_ref().and_then(|leg| {
             slot.return_cert.as_ref().map(|c| {
-                let mut a = [0.0f32; MAX_DOF];
-                a[..path.dof].copy_from_slice(&path.last_slice()[..path.dof]);
-                crate::chain::ApproachCertBinding {
-                    workspace_revision: c.workspace_revision, authority_epoch: c.authority_epoch,
-                    stop_generation: c.stop_generation, parent_id: pid, child_seq: cseq,
-                    start: a, target: leg.staged.target, duration_s: leg.staged.duration_s,
-                }
+                crate::chain::ApproachCertBinding::new(
+                    c.workspace_revision, c.authority_epoch, c.stop_generation, pid, cseq,
+                    &path.last_slice()[..path.dof], &leg.staged.target[..path.dof], leg.staged.duration_s,
+                )
             })
         });
         slot.static_restricted = self.input.static_restricted;
@@ -2067,10 +2064,11 @@ impl PreparedJointAction {
             m
         });
         slot.approach_cert = self.approach_leg.as_ref().and_then(|leg| {
-            slot.return_cert.as_ref().map(|c| crate::chain::ApproachCertBinding {
-                workspace_revision: c.workspace_revision, authority_epoch: c.authority_epoch,
-                stop_generation: c.stop_generation, parent_id: pid, child_seq: cseq,
-                start: target, target: leg.staged.target, duration_s: leg.staged.duration_s,
+            slot.return_cert.as_ref().map(|c| {
+                crate::chain::ApproachCertBinding::new(
+                    c.workspace_revision, c.authority_epoch, c.stop_generation, pid, cseq,
+                    &target[..dof], &leg.staged.target[..dof], leg.staged.duration_s,
+                )
             })
         });
         Ok(slot)
@@ -3558,11 +3556,12 @@ fn validate_approach_leg_rt(
     if inner.workspace_policy().is_some() {
         let Some(ac) = approach_cert else { return Err(CommitRefusal::code("PLAN_STALE")); };
         let (pid, cseq) = expected_child.unwrap_or((0, 0));
-        let ok = ac.workspace_revision == inner.workspace_revision && ac.authority_epoch == inner.safety.epoch_id()
-            && ac.stop_generation == inner.current_stop_gen() && ac.parent_id == pid && ac.child_seq == cseq
-            && (ac.duration_s - leg.duration_s).abs() <= 1e-6
-            && (0..dof).all(|i| (leg_start[i] - ac.start[i]).abs() <= 1e-6 && (leg.target[i] - ac.target[i]).abs() <= 1e-6);
-        if !ok { return Err(CommitRefusal::code("PLAN_STALE")); }
+        if !ac.matches(
+            inner.workspace_revision, inner.safety.epoch_id(), inner.current_stop_gen(), pid, cseq,
+            &leg_start[..dof], &leg.target[..dof], leg.duration_s,
+        ) {
+            return Err(CommitRefusal::code("PLAN_STALE"));
+        }
     }
     inner.check_static_load_endpoint_inline(&leg_start[..dof], &leg.target[..dof]).map_err(CommitRefusal::code)?;
     Ok((seg, leg))
@@ -5341,6 +5340,9 @@ fn install_macro_child_slot_rt(
             lock_j7_hold,
             ..
         } => {
+            if lock_j7_hold && approach_then.is_some() {
+                return Err(CommitRefusal::code("INVALID_COMMAND"));
+            }
             inner.validate_prepared_joint_path(dof, &slot.path, duration_s)?;
             let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
             let mut last_buf = [0.0f32; MAX_DOF];
