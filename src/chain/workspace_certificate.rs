@@ -115,7 +115,8 @@ impl ReturnCertificate {
 
     /// Builds a compact `Copy` certificate from per-slot entry minimum depths and per-slot required
     /// live entry floor (`req_entry_m[s]` = minimum `m_live` keeping every off-thread cell proof
-    /// sound). Works for arbitrary workspace slot counts up to `u16::MAX`.
+    /// sound). Returns `Err(overflow_slot)` when `> MAX_CERT_INTRUDING_SLOTS` (32) slots enter
+    /// intruding or entry depths are non-finite/oversized so callers fail closed at prepare time.
     pub fn from_entry_depths(
         curve: CertCurveKind,
         workspace_revision: u64,
@@ -124,25 +125,21 @@ impl ReturnCertificate {
         entry_min_depths: &[f64],
         req_entry_m: &[f64],
         start_outside: bool,
-    ) -> Self {
+    ) -> Result<Self, usize> {
         let mut cert = Self::empty(curve, workspace_revision, authority_epoch, dof);
         cert.start_outside = start_outside;
         if entry_min_depths.len() > usize::from(u16::MAX) {
-            cert.intruding_overflow = true;
-            cert.num_slots = u16::MAX;
-            return cert;
+            return Err(usize::from(u16::MAX));
         }
         cert.num_slots = entry_min_depths.len() as u16;
         let mut count = 0usize;
         for (i, &entry_d) in entry_min_depths.iter().enumerate() {
             if !entry_d.is_finite() {
-                cert.intruding_overflow = true;
-                break;
+                return Err(i);
             }
             if entry_d > k::WORKSPACE_EPS {
                 if count >= MAX_CERT_INTRUDING_SLOTS {
-                    cert.intruding_overflow = true;
-                    break;
+                    return Err(i);
                 }
                 let req = req_entry_m.get(i).copied().unwrap_or(entry_d).max(0.0);
                 let v = if req.is_finite() { req as f32 } else { f32::INFINITY };
@@ -152,7 +149,7 @@ impl ReturnCertificate {
             }
         }
         cert.num_intruding = count as u8;
-        cert
+        Ok(cert)
     }
 }
 
@@ -163,6 +160,12 @@ pub struct RtCertBudget {
     pub cells_used: usize,
 }
 
+impl Default for RtCertBudget {
+    fn default() -> Self {
+        Self::default_rt()
+    }
+}
+
 impl RtCertBudget {
     pub const fn new(max_work: usize) -> Self {
         Self { remaining_work: max_work, cells_used: 0 }
@@ -170,6 +173,12 @@ impl RtCertBudget {
 
     pub const fn default_rt() -> Self {
         Self::new(MAX_RT_CERT_WORK)
+    }
+
+    #[inline]
+    pub fn can_charge(&self, slots: usize, arm_dof: usize) -> bool {
+        let cost = slots.saturating_mul(arm_dof.max(1));
+        cost > 0 && self.remaining_work >= cost
     }
 
     #[inline]
@@ -349,11 +358,6 @@ impl Iv {
             hi: hi.next_up().next_up().min(1.0),
         }
     }
-
-    #[inline]
-    pub(crate) fn half_width(self) -> f64 {
-        (0.5 * (self.hi - self.lo)).next_up().max(0.0)
-    }
 }
 
 #[inline]
@@ -452,6 +456,27 @@ impl<'a> CurveRef<'a> {
         }
     }
 
+    fn sample_f64_into(&self, u: f64, out: &mut [f64]) {
+        match *self {
+            Self::Linear { a, b, dof } => {
+                let n = dof.min(out.len());
+                for j in 0..n {
+                    let qa = f64::from(a[j]);
+                    out[j] = qa + u * (f64::from(b[j]) - qa);
+                }
+            }
+            Self::Quintic { traj, t0, t1, dof } => {
+                let n = dof.min(out.len());
+                let t = t0 + u * (t1 - t0);
+                for (j, slot) in out.iter_mut().enumerate().take(n) {
+                    if let Some(p) = traj.polynomials.get(j) {
+                        *slot = ((((p.a5 * t + p.a4) * t + p.a3) * t + p.a2) * t + p.a1) * t + p.a0;
+                    }
+                }
+            }
+        }
+    }
+
     /// Outward-rounded joint position `q_iv` and derivative `qd_iv = dq/du` on `u in [u_a, u_b]`.
     fn enclose(
         &self,
@@ -507,7 +532,7 @@ fn enclose_quintic_poly(poly: &QuinticPolynomial, ta: f64, tb: f64) -> Option<(I
         return None;
     }
     let tm = 0.5 * (ta + tb);
-    let h = (0.5 * (tb - ta)).abs().next_up();
+    let h = (tb - tm).abs().max((tm - ta).abs()).next_up();
     let tau = Iv::new(-h, h);
     let tm_iv = Iv::point(tm);
     let c: [Iv; 6] = std::array::from_fn(|k| Iv::point(coeffs[k]));
@@ -535,7 +560,7 @@ fn enclose_quintic_poly(poly: &QuinticPolynomial, ta: f64, tb: f64) -> Option<(I
     }
     let p_taylor = b[0]
         .add(tau.mul(b[1].add(tau.mul(b[2].add(tau.mul(b[3].add(tau.mul(b[4].add(tau.mul(b[5]))))))))));
-    let p_iv = if dp_iv.lo >= 0.0 || dp_iv.hi <= 0.0 {
+    let p_exact = if dp_iv.lo >= 0.0 || dp_iv.hi <= 0.0 {
         let p0a = eval_poly_iv(&c, Iv::point(ta));
         let p0b = eval_poly_iv(&c, Iv::point(tb));
         let mono = Iv::new(p0a.lo.min(p0b.lo), p0a.hi.max(p0b.hi));
@@ -543,6 +568,13 @@ fn enclose_quintic_poly(poly: &QuinticPolynomial, ta: f64, tb: f64) -> Option<(I
     } else {
         p_taylor
     };
+    // Cover runtime `f64 -> f32` cast rounding in `sample_positions_into`.
+    let lo32 = (p_exact.lo as f32).next_down();
+    let hi32 = (p_exact.hi as f32).next_up();
+    let p_iv = Iv::new(
+        p_exact.lo.min(f64::from(lo32)).next_down(),
+        p_exact.hi.max(f64::from(hi32)).next_up(),
+    );
     (p_iv.is_finite() && dp_iv.is_finite()).then_some((p_iv, dp_iv))
 }
 
@@ -778,23 +810,25 @@ fn cap_keepout_iv(
     cap: &IvCap,
     mid_a: &[f64; 3],
     mid_b: &[f64; 3],
-    travel_half: f64,
+    travel_rad: f64,
     arc_half: f64,
+    qmid_err: f64,
     c_a: f64,
     c_b: f64,
     lo: &[f64; 3],
     hi: &[f64; 3],
 ) -> SlotIv {
     let c_mid = k::capsule_aabb_clearance(mid_a, mid_b, cap.r, lo, hi);
-    let slack = (travel_half + 1e-12).next_up();
+    let slack = ((travel_rad + 1e-12).next_up() + (1e-12 * travel_rad).next_up()).next_up();
     let mut clr = Iv::new((c_mid - slack).next_down(), (c_mid + slack).next_up());
-    if c_a.is_finite() && c_b.is_finite() && c_mid.is_finite() && arc_half.is_finite() {
-        let qmid_pad = 2e-6f64;
-        let lo_l = (0.5 * (c_a + (c_mid - qmid_pad) - arc_half)).next_down();
-        let lo_r = (0.5 * ((c_mid - qmid_pad) + c_b - arc_half)).next_down();
-        let hi_l = (0.5 * (c_a + (c_mid + qmid_pad) + arc_half)).next_up();
-        let hi_r = (0.5 * ((c_mid + qmid_pad) + c_b + arc_half)).next_up();
-        let bound_2h = Iv::new(lo_l.min(lo_r), hi_l.max(hi_r));
+    if c_a.is_finite() && c_b.is_finite() && c_mid.is_finite() && arc_half.is_finite() && qmid_err.is_finite() {
+        let cm_iv = Iv::new((c_mid - qmid_err).next_down(), (c_mid + qmid_err).next_up());
+        let arc_iv = Iv::point(arc_half);
+        let lo_l = Iv::point(c_a).add(cm_iv).sub(arc_iv).scale(0.5);
+        let lo_r = cm_iv.add(Iv::point(c_b)).sub(arc_iv).scale(0.5);
+        let hi_l = Iv::point(c_a).add(cm_iv).add(arc_iv).scale(0.5);
+        let hi_r = cm_iv.add(Iv::point(c_b)).add(arc_iv).scale(0.5);
+        let bound_2h = Iv::new(lo_l.lo.min(lo_r.lo), hi_l.hi.max(hi_r.hi));
         if let Some(t) = clr.intersect(bound_2h) { clr = t; }
     }
 
@@ -881,26 +915,32 @@ fn self_collision_iv(
     mid_a1: &[f64; 3],
     mid_b0: &[f64; 3],
     mid_b1: &[f64; 3],
-    rel_travel_half: f64,
+    rel_travel_rad: f64,
     min_clr: f64,
 ) -> SlotIv {
-    let pad = ca.r + cb.r + min_clr;
-    let c_mid = seg_seg_dist(mid_a0, mid_a1, mid_b0, mid_b1) - pad;
-    let slack = (rel_travel_half + 1e-12).next_up();
-    let mut clr = Iv::new((c_mid - slack).next_down(), (c_mid + slack).next_up());
+    let pad_lo = ((ca.r + cb.r).next_down() + min_clr).next_down();
+    let pad_hi = ((ca.r + cb.r).next_up() + min_clr).next_up();
+    let d_mid = seg_seg_dist(mid_a0, mid_a1, mid_b0, mid_b1);
+    let slack = ((rel_travel_rad + 1e-12).next_up() + (1e-12 * rel_travel_rad).next_up()).next_up();
+    let mut clr = Iv::new(
+        ((d_mid - pad_hi).next_down() - slack).next_down(),
+        ((d_mid - pad_lo).next_up() + slack).next_up(),
+    );
 
     let ba = iv3_hull(&ca.a, &ca.b);
     let bb = iv3_hull(&cb.a, &cb.b);
     let mut d_sq = Iv::zero();
     for ax in 0..3 {
-        let gap = ba[ax].lo.max(bb[ax].lo) - ba[ax].hi.min(bb[ax].hi);
-        if gap > 0.0 {
+        let gap_lo = ba[ax].lo.max(bb[ax].lo);
+        let gap_hi = ba[ax].hi.min(bb[ax].hi);
+        if gap_lo > gap_hi {
+            let gap = (gap_lo - gap_hi).next_down().max(0.0);
             let g = Iv::point(gap);
             d_sq = d_sq.add(g.sq());
         }
     }
     if d_sq.lo > 0.0 {
-        let d_box = d_sq.sqrt().sub(Iv::point(pad));
+        let d_box = d_sq.sqrt().sub(Iv::point(pad_hi));
         if d_box.lo > clr.lo { clr.lo = d_box.lo; }
     }
     // Check unique endpoint-endpoint smooth branch: if one endpoint pair (p_a, p_b) satisfies
@@ -1073,14 +1113,26 @@ impl WorkspaceEvaluator<'_> {
             return CellOutcome::Unresolved { slot: 0, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
         };
         let mut q_mid = [0.0f32; MAX_CHAIN_JOINTS];
+        let mut q_mid_f64 = [0.0f64; MAX_CHAIN_JOINTS];
         let u_mid = 0.5 * (u_a + u_b);
         curve.sample_into(u_mid, &mut q_mid[..arm_dof]);
+        curve.sample_f64_into(u_mid, &mut q_mid_f64[..arm_dof]);
         let mid_f = self.model.frames_f32(&q_mid[..arm_dof]);
-        let mut dq_half = [0.0f64; MAX_CHAIN_JOINTS];
-        for j in 0..arm_dof { dq_half[j] = q_iv[j].half_width(); }
+        let mut dq_rad = [0.0f64; MAX_CHAIN_JOINTS];
+        let mut dq_mid_cast = [0.0f64; MAX_CHAIN_JOINTS];
+        for j in 0..arm_dof {
+            let qm = f64::from(q_mid[j]);
+            dq_rad[j] = (q_iv[j].hi - qm).abs().next_up().max((qm - q_iv[j].lo).abs().next_up());
+            dq_mid_cast[j] = (q_mid_f64[j] - qm).abs().next_up();
+        }
 
-        let mut end_travel_half = 0.0f64;
-        for j in 0..arm_dof { end_travel_half += self.end_reach[j] * dq_half[j]; }
+        let mut end_travel_rad = 0.0f64;
+        let mut qmid_end_err = 1e-12f64;
+        for j in 0..arm_dof {
+            end_travel_rad = (end_travel_rad + (self.end_reach[j] * dq_rad[j]).next_up()).next_up();
+            qmid_end_err = (qmid_end_err + (self.end_reach[j] * dq_mid_cast[j]).next_up()).next_up();
+        }
+        let end_ball_pad = ((end_travel_rad + 1e-12).next_up() + (1e-12 * end_travel_rad).next_up()).next_up();
         let mut first_unresolved: Option<(usize, f64, f64, f64, f64)> = None;
         let any_cell_intruding = Self::any_outside(&m_in[..n]);
 
@@ -1125,9 +1177,8 @@ impl WorkspaceEvaluator<'_> {
             let mut p_iv = iv3_add(&ivf.end_p, &iv_mat_vec_const(&ivf.end_r, local));
             if let Some(ref mf) = mid_f {
                 let pm = mf.end.transform_point(local);
-                let pad = (end_travel_half + 1e-12).next_up();
                 for ax in 0..3 {
-                    let ball = Iv::new((pm[ax] - pad).next_down(), (pm[ax] + pad).next_up());
+                    let ball = Iv::new((pm[ax] - end_ball_pad).next_down(), (pm[ax] + end_ball_pad).next_up());
                     if let Some(tight) = p_iv[ax].intersect(ball) { p_iv[ax] = tight; }
                 }
             }
@@ -1171,41 +1222,45 @@ impl WorkspaceEvaluator<'_> {
                         g_axis[j] = k::norm(&mf.axes[j]).next_up();
                         qd_mid[j] = 0.5 * (qd_iv[j].lo + qd_iv[j].hi);
                         qd_max[j] = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
-                        dqd_half[j] = qd_iv[j].half_width();
+                        dqd_half[j] = (qd_iv[j].hi - qd_mid[j]).abs().next_up().max((qd_mid[j] - qd_iv[j].lo).abs().next_up());
                     }
                     for j in 0..arm_dof {
                         let mut sum_le = 0.0f64;
-                        for k_idx in 0..=j { sum_le += g_axis[k_idx] * dq_half[k_idx]; }
+                        for k_idx in 0..=j {
+                            sum_le = (sum_le + (g_axis[k_idx] * dq_rad[k_idx]).next_up()).next_up();
+                        }
                         let mut sum_gt = 0.0f64;
-                        for k_idx in (j + 1)..arm_dof { sum_gt += self.end_reach[k_idx] * dq_half[k_idx]; }
-                        dj_bound[j] = (self.end_reach[j] * sum_le + g_axis[j] * sum_gt).next_up();
+                        for k_idx in (j + 1)..arm_dof {
+                            sum_gt = (sum_gt + (self.end_reach[k_idx] * dq_rad[k_idx]).next_up()).next_up();
+                        }
+                        dj_bound[j] = ((self.end_reach[j] * sum_le).next_up() + (g_axis[j] * sum_gt).next_up()).next_up();
                     }
                 }
             }
             let (_, mut v_iv) = ivf.transform_frame_point(FrameRef::End, local, &qd_iv);
             if let Some(ref mf) = mid_f {
                 let pm = mf.end.transform_point(local);
-                let mut vm = [0.0f64; 3];
+                let mut vm_iv = [Iv::zero(); 3];
                 let mut verr = [1e-12f64; 3];
                 for j in 0..arm_dof {
                     let r_m = k::sub(&pm, &mf.origins[j]);
                     let jj = k::cross(&mf.axes[j], &r_m);
                     let dj_term = (dj_bound[j] * qd_max[j]).next_up();
                     for ax in 0..3 {
-                        vm[ax] += jj[ax] * qd_mid[j];
-                        verr[ax] += dj_term + (jj[ax].abs() * dqd_half[j]).next_up();
+                        vm_iv[ax] = vm_iv[ax].add(Iv::point(jj[ax]).mul(Iv::point(qd_mid[j])));
+                        let j_err = (dj_term + (jj[ax].abs() * dqd_half[j]).next_up()).next_up();
+                        verr[ax] = (verr[ax] + j_err).next_up();
                     }
                 }
-                let half_du = (0.5 * du).next_up();
+                let half_du = (u_b - u_mid).abs().max((u_mid - u_a).abs()).next_up();
                 let hdu_iv = Iv::new(-half_du, half_du);
-                let qmid_pad = 2e-6f64;
                 for ax in 0..3 {
-                    let vpad = (verr[ax] * (1.0 + 1e-12)).next_up();
-                    let vball = Iv::new((vm[ax] - vpad).next_down(), (vm[ax] + vpad).next_up());
+                    let vpad = (verr[ax] + (1e-12 * verr[ax]).next_up()).next_up();
+                    let vball = Iv::new((vm_iv[ax].lo - vpad).next_down(), (vm_iv[ax].hi + vpad).next_up());
                     if let Some(tight) = v_iv[ax].intersect(vball) { v_iv[ax] = tight; }
                     // Sound MVT tightening directly on each coordinate p[ax](u) around u_mid
                     // (eliminates isotropic-ball overlap near keepout box corners/edges).
-                    let pm_iv = Iv::new((pm[ax] - qmid_pad).next_down(), (pm[ax] + qmid_pad).next_up());
+                    let pm_iv = Iv::new((pm[ax] - qmid_end_err).next_down(), (pm[ax] + qmid_end_err).next_up());
                     let mvt_p = pm_iv.add(hdu_iv.mul(v_iv[ax]));
                     if let Some(tight) = p_iv[ax].intersect(mvt_p) { p_iv[ax] = tight; }
                 }
@@ -1238,13 +1293,17 @@ impl WorkspaceEvaluator<'_> {
             };
             let (mut a_iv, va_iv) = ivf.transform_frame_point(fr, a_loc, &qd_iv);
             let (mut b_iv, vb_iv) = ivf.transform_frame_point(fr, b_loc, &qd_iv);
-            let mut tr_half = 0.0f64;
-            for j in 0..arm_dof { tr_half += self.cap_reaches[ci][j] * dq_half[j]; }
+            let mut tr_rad = 0.0f64;
+            let mut qmid_cap_err = 1e-12f64;
+            for j in 0..arm_dof {
+                tr_rad = (tr_rad + (self.cap_reaches[ci][j] * dq_rad[j]).next_up()).next_up();
+                qmid_cap_err = (qmid_cap_err + (self.cap_reaches[ci][j] * dq_mid_cast[j]).next_up()).next_up();
+            }
             if let Some(ref mf) = mid_f {
                 let mp = fr.pose(mf);
                 let (ma, mb) = (mp.transform_point(a_loc), mp.transform_point(b_loc));
                 mcaps[ci] = (ma, mb, *radius);
-                let pad = (tr_half + 1e-12).next_up();
+                let pad = ((tr_rad + 1e-12).next_up() + (1e-12 * tr_rad).next_up()).next_up();
                 for ax in 0..3 {
                     let ba = Iv::new((ma[ax] - pad).next_down(), (ma[ax] + pad).next_up());
                     let bb = Iv::new((mb[ax] - pad).next_down(), (mb[ax] + pad).next_up());
@@ -1274,15 +1333,16 @@ impl WorkspaceEvaluator<'_> {
                 let mut arc_reach = 0.0f64;
                 for j in 0..arm_dof {
                     let qdm = qd_iv[j].lo.abs().max(qd_iv[j].hi.abs()).next_up();
-                    arc_reach += (self.cap_reaches[ci][j] * qdm).next_up();
+                    arc_reach = (arc_reach + (self.cap_reaches[ci][j] * qdm).next_up()).next_up();
                 }
-                let arc_half_reach = (0.5 * du * arc_reach).next_up();
-                let arc_half_vel = (0.5 * du * iv3_norm_hi(&va_iv).max(iv3_norm_hi(&vb_iv))).next_up();
+                let half_du = (u_b - u_mid).abs().max((u_mid - u_a).abs()).next_up();
+                let arc_half_reach = (half_du * arc_reach).next_up();
+                let arc_half_vel = (half_du * iv3_norm_hi(&va_iv).max(iv3_norm_hi(&vb_iv))).next_up();
                 let arc_half = (arc_half_reach.min(arc_half_vel) + 1e-12).next_up();
                 for (bi, (kb_lo, kb_hi)) in self.keepouts.iter().enumerate() {
                     let slot = base + 7 + bi;
                     let siv = cap_keepout_iv(
-                        &icaps[ci], &mcaps[ci].0, &mcaps[ci].1, tr_half, arc_half,
+                        &icaps[ci], &mcaps[ci].0, &mcaps[ci].1, tr_rad, arc_half, qmid_cap_err,
                         c_a[slot], c_b[slot], kb_lo, kb_hi,
                     );
                     if let Some(v) = apply(slot, siv) { return v; }
@@ -1294,14 +1354,16 @@ impl WorkspaceEvaluator<'_> {
         if let Some(max_r) = self.max_reach {
             let rbase = self.num_geoms * self.slots_per_geom;
             let base_z0 = ivf.base_z_axis_joint0();
-            let mut reach_travel_half = 0.0f64;
-            for j in usize::from(base_z0)..arm_dof { reach_travel_half += self.end_reach[j] * dq_half[j]; }
+            let mut reach_travel_rad = 0.0f64;
+            for j in usize::from(base_z0)..arm_dof {
+                reach_travel_rad = (reach_travel_rad + (self.end_reach[j] * dq_rad[j]).next_up()).next_up();
+            }
+            let reach_ball_pad = ((reach_travel_rad + 1e-12).next_up() + (1e-12 * reach_travel_rad).next_up()).next_up();
             let eval_reach_pt = |local: &[f64; 3], mid_p: Option<[f64; 3]>| -> SlotIv {
                 let (mut pt, _) = ivf.transform_frame_point(FrameRef::End, local, &qd_iv);
                 if let Some(mp) = mid_p {
-                    let pad = (end_travel_half + 1e-12).next_up();
                     for ax in 0..3 {
-                        let ball = Iv::new((mp[ax] - pad).next_down(), (mp[ax] + pad).next_up());
+                        let ball = Iv::new((mp[ax] - end_ball_pad).next_down(), (mp[ax] + end_ball_pad).next_up());
                         if let Some(t) = pt[ax].intersect(ball) { pt[ax] = t; }
                     }
                 }
@@ -1309,8 +1371,7 @@ impl WorkspaceEvaluator<'_> {
                 let mut siv = reach_iv(&pt, &vt, &self.shoulder, max_r);
                 if let Some(mp) = mid_p {
                     let c_mid = max_r - k::shoulder_reach_from(&mp, &self.shoulder);
-                    let pad = (reach_travel_half + 1e-12).next_up();
-                    let ball = Iv::new((c_mid - pad).next_down(), (c_mid + pad).next_up());
+                    let ball = Iv::new((c_mid - reach_ball_pad).next_down(), (c_mid + reach_ball_pad).next_up());
                     if let Some(t) = siv.clr.intersect(ball) { siv.clr = t; }
                 }
                 siv
@@ -1329,12 +1390,14 @@ impl WorkspaceEvaluator<'_> {
             let Some(&(ia, ib, ref rel_r)) = pair.as_ref() else {
                 return CellOutcome::Unresolved { slot, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
             };
-            let mut rel_half = 0.0f64;
-            for j in 0..arm_dof { rel_half += rel_r[j] * dq_half[j]; }
+            let mut rel_rad = 0.0f64;
+            for j in 0..arm_dof {
+                rel_rad = (rel_rad + (rel_r[j] * dq_rad[j]).next_up()).next_up();
+            }
             let siv = self_collision_iv(
                 &icaps[ia], &icaps[ib],
                 &mcaps[ia].0, &mcaps[ia].1, &mcaps[ib].0, &mcaps[ib].1,
-                rel_half, self.self_collision_min_clearance,
+                rel_rad, self.self_collision_min_clearance,
             );
             if let Some(v) = apply(slot, siv) { return v; }
         }
@@ -1354,10 +1417,11 @@ impl WorkspaceEvaluator<'_> {
         budget: &mut RtCertBudget,
         phase: &'static str,
         bufs: &mut EvalBufs,
+        precharged_first: bool,
     ) -> Result<(), WorkspaceFailureRt> {
         let n = self.total_slots.min(bufs.scratch_cand_min_d.len());
         let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
-        self.certify_segment_bufs_with_req_rt(curve, segment, start_outside, budget, phase, bufs, None)
+        self.certify_segment_bufs_with_req_rt(curve, segment, start_outside, budget, phase, bufs, None, precharged_first)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1370,6 +1434,7 @@ impl WorkspaceEvaluator<'_> {
         phase: &'static str,
         bufs: &mut EvalBufs,
         mut req_entry: Option<&mut [f64]>,
+        precharged_first: bool,
     ) -> Result<(), WorkspaceFailureRt> {
         let n = self.total_slots;
         let arm_dof = self.model.arm_dof();
@@ -1392,7 +1457,8 @@ impl WorkspaceEvaluator<'_> {
         let m_out_off = MAX_CELLS_PER_SEGMENT * n;
 
         loop {
-            if seg_cells >= MAX_CELLS_PER_SEGMENT || !budget.charge_cell(n, arm_dof) {
+            let need_charge = !(precharged_first && seg_cells == 0);
+            if seg_cells >= MAX_CELLS_PER_SEGMENT || (need_charge && !budget.charge_cell(n, arm_dof)) {
                 let (slot, clr, d_lo, d_hi, allow) = last_unres.unwrap_or((0, 0.0, f64::NAN, f64::NAN, f64::NAN));
                 return Err(WorkspaceFailureRt {
                     kind: WorkspaceFailureKindRt::ReturnCertificate {
@@ -1532,16 +1598,38 @@ impl WorkspaceEvaluator<'_> {
         bufs: &mut EvalBufs,
     ) -> Result<(), WorkspaceFailureRt> {
         let n = self.total_slots;
+        let arm_dof = self.model.arm_dof();
         let dof = a.len().min(b.len()).min(MAX_CHAIN_JOINTS);
-        if dof < self.model.arm_dof()
+        if dof < arm_dof
             || bufs.scratch_c0.len() < n
             || bufs.scratch_c1.len() < n
             || bufs.scratch_cand_min_d.len() < n
         {
             return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("certificate input slice short"), phase });
         }
-        self.eval_into_slice_rt(b, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
         let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
+        // F7: Charge cell 0 against the tick budget BEFORE evaluating endpoint `b` so exhausted
+        // budgets fail closed immediately with zero uncharged endpoint FK work.
+        if n > 0 && !budget.charge_cell(n, arm_dof) {
+            return Err(WorkspaceFailureRt {
+                kind: WorkspaceFailureKindRt::ReturnCertificate {
+                    witness: ReturnWitness {
+                        kind: ReturnWitnessKind::ReturnUnverified,
+                        slot: 0,
+                        segment,
+                        u_lo: 0.0,
+                        u_hi: 1.0,
+                        depth_lo_m: None,
+                        depth_hi_m: None,
+                        allowance_m: None,
+                    },
+                    clr: 0.0,
+                    start_outside,
+                },
+                phase,
+            });
+        }
+        self.eval_into_slice_rt(b, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
         if let Some((slot, depth, _min_d, allow)) = k::first_workspace_rejection_with_slot_tol(
             &bufs.scratch_c1[..n], &bufs.scratch_cand_min_d[..n], |s| self.slot_escape_tol(s),
         ) {
@@ -1564,7 +1652,7 @@ impl WorkspaceEvaluator<'_> {
             });
         }
         let curve = CurveRef::Linear { a, b, dof };
-        self.certify_segment_bufs_rt(&curve, segment, budget, phase, bufs)
+        self.certify_segment_bufs_rt(&curve, segment, budget, phase, bufs, n > 0)
     }
 
     /// Zero-allocation RT certification of a single linear joint step `a -> b`.
@@ -1641,7 +1729,7 @@ impl WorkspaceEvaluator<'_> {
                 .map_err(|f| self.materialize_failure_rt(&f))?;
             let curve = CurveRef::Quintic { traj, t0: t_prev, t1: t_next, dof };
             bufs.scratch_cand_min_d[..n].copy_from_slice(&min_depths[..n]);
-            if let Err(f) = self.certify_segment_bufs_with_req_rt(&curve, seg as u16, start_outside, &mut budget, phase, &mut bufs, Some(&mut req_entry_m)) {
+            if let Err(f) = self.certify_segment_bufs_with_req_rt(&curve, seg as u16, start_outside, &mut budget, phase, &mut bufs, Some(&mut req_entry_m), false) {
                 if matches!(f.kind, WorkspaceFailureKindRt::ReturnCertificate { witness: ReturnWitness { kind: ReturnWitnessKind::ReturnUnverified, .. }, .. }) {
                     // Prefer a proved knot violation on any remaining knot over an earlier unverified cell.
                     for rem in (seg + 1)..QUINTIC_CERT_SEGMENTS {
@@ -1695,7 +1783,7 @@ impl WorkspaceEvaluator<'_> {
                 }
                 f
             })?;
-        Ok(ReturnCertificate::from_entry_depths(
+        ReturnCertificate::from_entry_depths(
             CertCurveKind::Quintic,
             workspace_revision,
             authority_epoch,
@@ -1703,7 +1791,29 @@ impl WorkspaceEvaluator<'_> {
             &entry_min_depths,
             &req_entry_m,
             start_outside,
-        ))
+        )
+        .map_err(|ovf_slot| {
+            let slot = ovf_slot.min(n.saturating_sub(1));
+            let d = entry_min_depths.get(slot).copied().unwrap_or(f64::NAN);
+            let vf = WorkspaceFailureRt {
+                kind: WorkspaceFailureKindRt::ReturnCertificate {
+                    witness: ReturnWitness {
+                        kind: ReturnWitnessKind::ReturnUnverified,
+                        slot: slot.min(u16::MAX as usize) as u16,
+                        segment: 0,
+                        u_lo: 0.0,
+                        u_hi: 0.0,
+                        depth_lo_m: d.is_finite().then_some(d),
+                        depth_hi_m: d.is_finite().then_some(d),
+                        allowance_m: None,
+                    },
+                    clr: if d.is_finite() { -d } else { f64::NAN },
+                    start_outside,
+                },
+                phase,
+            };
+            self.materialize_failure_rt(&vf)
+        })
     }
 
     /// Off-thread continuous certification of a Cartesian straight-line IK segment sequence
@@ -1777,14 +1887,14 @@ impl WorkspaceEvaluator<'_> {
                 return Err((s_frac, self.materialize_failure_rt(&vf)));
             }
             let curve = CurveRef::Linear { a, b, dof };
-            if let Err(f) = self.certify_segment_bufs_with_req_rt(&curve, seg as u16, start_outside, &mut budget, phase, &mut bufs, Some(&mut req_entry_m)) {
+            if let Err(f) = self.certify_segment_bufs_with_req_rt(&curve, seg as u16, start_outside, &mut budget, phase, &mut bufs, Some(&mut req_entry_m), false) {
                 return Err((s_frac, self.materialize_failure_rt(&f)));
             }
             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
         }
         self.check_terminal_progress(&start_depths, &bufs.scratch_c0[..n], phase)
             .map_err(|f| (1.0, f))?;
-        Ok(ReturnCertificate::from_entry_depths(
+        ReturnCertificate::from_entry_depths(
             CertCurveKind::Linear,
             workspace_revision,
             authority_epoch,
@@ -1792,19 +1902,43 @@ impl WorkspaceEvaluator<'_> {
             &entry_min_depths,
             &req_entry_m,
             start_outside,
-        ))
+        )
+        .map_err(|ovf_slot| {
+            let slot = ovf_slot.min(n.saturating_sub(1));
+            let d = entry_min_depths.get(slot).copied().unwrap_or(f64::NAN);
+            let vf = WorkspaceFailureRt {
+                kind: WorkspaceFailureKindRt::ReturnCertificate {
+                    witness: ReturnWitness {
+                        kind: ReturnWitnessKind::ReturnUnverified,
+                        slot: slot.min(u16::MAX as usize) as u16,
+                        segment: 0,
+                        u_lo: 0.0,
+                        u_hi: 0.0,
+                        depth_lo_m: d.is_finite().then_some(d),
+                        depth_hi_m: d.is_finite().then_some(d),
+                        allowance_m: None,
+                    },
+                    clr: if d.is_finite() { -d } else { f64::NAN },
+                    start_outside,
+                },
+                phase,
+            };
+            (0.0, self.materialize_failure_rt(&vf))
+        })
     }
 
-    /// Bounded RT inline quintic certification (capped at [`MAX_RT_CERT_WORK`], zero heap allocs).
-    /// Refuses admission if proof cannot complete within the tick budget.
+    /// Bounded RT inline quintic certification sharing the caller's per-tick [`RtCertBudget`]
+    /// (zero heap allocs). Refuses admission if proof cannot complete within the tick budget.
     pub fn certify_quintic_inline_rt(
         &self,
         measured: Option<&[f32]>,
         traj: &MultiJointQuinticTrajectory,
+        budget: &mut RtCertBudget,
         phase: &'static str,
         bufs: &mut EvalBufs,
     ) -> Result<(), WorkspaceFailureRt> {
         let n = self.total_slots;
+        let arm_dof = self.model.arm_dof();
         let dof = traj.polynomials.len();
         if dof == 0 || dof > MAX_CHAIN_JOINTS
             || bufs.scratch_c0.len() < n || bufs.scratch_c1.len() < n
@@ -1814,14 +1948,33 @@ impl WorkspaceEvaluator<'_> {
         }
         let mut q0 = [0.0f32; MAX_CHAIN_JOINTS];
         traj.sample_positions_into(0.0, &mut q0[..dof]);
-        let mut budget = RtCertBudget::default_rt();
         if let Some(m) = Self::valid_distinct_measured(measured, &q0[..dof]) {
             self.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
             self.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_min_d);
             bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
+            let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
+            if n > 0 && !budget.charge_cell(n, arm_dof) {
+                return Err(WorkspaceFailureRt {
+                    kind: WorkspaceFailureKindRt::ReturnCertificate {
+                        witness: ReturnWitness {
+                            kind: ReturnWitnessKind::ReturnUnverified,
+                            slot: 0,
+                            segment: 0,
+                            u_lo: 0.0,
+                            u_hi: 1.0,
+                            depth_lo_m: None,
+                            depth_hi_m: None,
+                            allowance_m: None,
+                        },
+                        clr: 0.0,
+                        start_outside,
+                    },
+                    phase,
+                });
+            }
             self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
             let curve = CurveRef::Linear { a: m, b: &q0[..dof], dof };
-            self.certify_segment_bufs_rt(&curve, 0, &mut budget, phase, bufs)?;
+            self.certify_segment_bufs_rt(&curve, 0, budget, phase, bufs, n > 0)?;
             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
         } else {
             self.eval_into_slice_rt(&q0[..dof], &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
@@ -1831,11 +1984,31 @@ impl WorkspaceEvaluator<'_> {
         let mut q_next = [0.0f32; MAX_CHAIN_JOINTS];
         let mut t_prev = 0.0f64;
         for seg in 0..QUINTIC_CERT_SEGMENTS {
+            let start_outside = Self::any_outside(&bufs.scratch_cand_min_d[..n]);
+            if n > 0 && !budget.charge_cell(n, arm_dof) {
+                return Err(WorkspaceFailureRt {
+                    kind: WorkspaceFailureKindRt::ReturnCertificate {
+                        witness: ReturnWitness {
+                            kind: ReturnWitnessKind::ReturnUnverified,
+                            slot: 0,
+                            segment: seg as u16,
+                            u_lo: 0.0,
+                            u_hi: 1.0,
+                            depth_lo_m: None,
+                            depth_hi_m: None,
+                            allowance_m: None,
+                        },
+                        clr: 0.0,
+                        start_outside,
+                    },
+                    phase,
+                });
+            }
             let t_next = traj.duration * (seg + 1) as f64 / QUINTIC_CERT_SEGMENTS as f64;
             traj.sample_positions_into(t_next, &mut q_next[..dof]);
             self.eval_into_slice_rt(&q_next[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)?;
             let curve = CurveRef::Quintic { traj, t0: t_prev, t1: t_next, dof };
-            self.certify_segment_bufs_rt(&curve, seg as u16, &mut budget, phase, bufs)?;
+            self.certify_segment_bufs_rt(&curve, seg as u16, budget, phase, bufs, n > 0)?;
             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
             t_prev = t_next;
         }
@@ -1843,23 +2016,30 @@ impl WorkspaceEvaluator<'_> {
     }
 
     /// Zero-allocation install-time verification of the live `live_measured -> cmd_start` bridge
-    /// against `cert`'s entry slot history, followed by exact terminal progress check against
-    /// `live_measured` vs `endpoint`.
-    /// Returns `BridgeVerifyErr::PlanStale` whenever bridge certification fails or slot history
-    /// is incompatible with `cert`'s entry assumptions.
+    /// against `cert`'s binding tuple (`curve`, `workspace_revision`, `authority_epoch`, `dof`)
+    /// and entry slot history, followed by exact terminal progress check against `live_measured`
+    /// vs `endpoint`.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_live_bridge_for_certificate_rt(
         &self,
         cert: &ReturnCertificate,
+        expected_curve: CertCurveKind,
         live_measured: &[f32],
         cmd_start: &[f32],
         endpoint: &[f32],
         workspace_revision: u64,
+        authority_epoch: u64,
+        expected_dof: usize,
+        budget: &mut RtCertBudget,
         phase: &'static str,
         bufs: &mut EvalBufs,
     ) -> Result<(), BridgeVerifyErr> {
         let n = self.total_slots;
+        let arm_dof = self.model.arm_dof();
         if cert.workspace_revision != workspace_revision
+            || cert.authority_epoch != authority_epoch
+            || cert.curve != expected_curve
+            || usize::from(cert.dof) != expected_dof
             || usize::from(cert.num_slots) != n
             || cert.intruding_overflow
         {
@@ -1887,9 +2067,11 @@ impl WorkspaceEvaluator<'_> {
         self.check_terminal_progress_rt(&bufs.scratch_min_d, &bufs.scratch_c1, phase)
             .map_err(BridgeVerifyErr::WorkspaceViolation)?;
 
-        // 3. If live_measured differs from cmd_start, certify the live bridge within RT cap.
+        // 3. If live_measured differs from cmd_start, charge cell 0 first and certify the live bridge.
         if Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some() {
-            let mut budget = RtCertBudget::default_rt();
+            if n > 0 && !budget.charge_cell(n, arm_dof) {
+                return Err(BridgeVerifyErr::PlanStale);
+            }
             let dof = live_measured.len().min(cmd_start.len()).min(MAX_CHAIN_JOINTS);
             self.eval_into_slice_rt(cmd_start, &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
                 .map_err(BridgeVerifyErr::WorkspaceViolation)?;
@@ -1900,7 +2082,7 @@ impl WorkspaceEvaluator<'_> {
                 return Err(BridgeVerifyErr::PlanStale);
             }
             let curve = CurveRef::Linear { a: live_measured, b: cmd_start, dof };
-            if self.certify_segment_bufs_rt(&curve, 0, &mut budget, phase, bufs).is_err() {
+            if self.certify_segment_bufs_rt(&curve, 0, budget, phase, bufs, n > 0).is_err() {
                 return Err(BridgeVerifyErr::PlanStale);
             }
         }

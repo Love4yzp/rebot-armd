@@ -218,30 +218,31 @@ impl SupervisorInner {
         self.servo_hold(MotionLimitReason::Workspace, None);
         if self.motion_limit.as_ref().is_some_and(|m| m.reason == MotionLimitReason::Workspace) {
             let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-            let mut detail = self
+            let mut detail_slot = self
                 .workspace_violation
                 .take()
-                .or_else(|| self.workspace_violation_spare.take())
-                .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-            if let Some((ws, cam)) = self.workspace_policy() {
-                if !self.rt_executor_owned
-                    || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false)
-                {
-                    let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
-                        &self.config.arm_model,
-                        ws,
-                        cam,
-                        self.config.tcp_offset,
-                        &mut bufs,
-                    );
-                    eval.write_failure_detail_rt(&f, &mut detail);
-                    eval.recycle(&mut bufs);
-                } else {
-                    crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, &mut detail);
+                .or_else(|| self.workspace_violation_spare.take());
+            if let Some(detail) = Self::ws_detail_mut_for_write(self.rt_executor_owned, &mut detail_slot) {
+                if let Some((ws, cam)) = self.workspace_policy() {
+                    if !self.rt_executor_owned
+                        || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false)
+                    {
+                        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
+                            &self.config.arm_model,
+                            ws,
+                            cam,
+                            self.config.tcp_offset,
+                            &mut bufs,
+                        );
+                        eval.write_failure_detail_rt(&f, detail);
+                        eval.recycle(&mut bufs);
+                    } else {
+                        crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, detail);
+                    }
                 }
             }
             self.ws_eval_bufs = bufs;
-            self.workspace_violation = Some(detail);
+            self.workspace_violation = detail_slot;
         }
     }
 
@@ -288,6 +289,9 @@ impl SupervisorInner {
     /// enters `SCHED_FIFO` so the very first servo or braking tick performs zero heap allocations.
     pub fn prewarm_rt_buffers(&mut self) {
         self.prepare_workspace_eval_bufs();
+        if self.workspace_violation.is_none() && self.workspace_violation_spare.is_none() {
+            self.workspace_violation_spare = Some(crate::kinematics::WorkspaceViolationDetail::preallocated_rt());
+        }
         // Populate `JointLimit::name` String buffers once off-RT so `copy_limits` on the first
         // servo or fallback braking tick reuses them in place via `clone_from` (0 heap allocs).
         crate::rt_core::scratch::copy_limits(&mut self.scratch.step_limits, &self.config.limits);

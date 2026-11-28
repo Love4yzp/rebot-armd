@@ -1465,6 +1465,7 @@ impl SupervisorInner {
             Some(p) if p.checked_workspace => {
                 match self.check_measured_start_bridge_rt(
                     p.return_cert.as_ref(),
+                    crate::chain::CertCurveKind::Quintic,
                     &p.measured,
                     &p.start,
                     &p.target,

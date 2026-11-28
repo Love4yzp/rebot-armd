@@ -775,6 +775,20 @@ impl SupervisorInner {
     /// refusal; preserves the structured refusal witness (`constraint_id`, `geometry_id`,
     /// `violation_phase`, `reason`) in the preallocated `self.workspace_violation` buffer and
     /// fails closed without allocating on oversized/undersized inputs on RT.
+    /// Returns a mutable reference to the refusal detail buffer without allocating on RT when both
+    /// `workspace_violation` and `workspace_violation_spare` are absent (F7: fixed buffers only).
+    #[inline]
+    pub(super) fn ws_detail_mut_for_write<'a>(
+        rt_owned: bool,
+        slot: &'a mut Option<crate::kinematics::WorkspaceViolationDetail>,
+    ) -> Option<&'a mut crate::kinematics::WorkspaceViolationDetail> {
+        if rt_owned {
+            slot.as_mut()
+        } else {
+            Some(slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt))
+        }
+    }
+
     pub(crate) fn check_workspace_quintic_inline_rt(
         &mut self,
         traj: &MultiJointQuinticTrajectory,
@@ -789,10 +803,11 @@ impl SupervisorInner {
         {
             if self.rt_executor_owned {
                 let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("dof exceeds inline sweep capacity"), phase: "sweep" };
-                let mut detail = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take())
-                    .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, &mut detail);
-                self.workspace_violation = Some(detail);
+                let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
+                if let Some(detail) = detail_slot.as_mut() {
+                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, detail);
+                }
+                self.workspace_violation = detail_slot;
                 return Err("WORKSPACE_VIOLATION");
             }
             let meas = check_measured.then_some(self.measured_positions.as_slice());
@@ -806,13 +821,15 @@ impl SupervisorInner {
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
+        let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
             if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if self.rt_executor_owned {
+                if rt_owned {
                     let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"), phase: "sweep" };
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
+                        WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    }
                     return Err("WORKSPACE_VIOLATION");
                 }
                 bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
@@ -822,11 +839,13 @@ impl SupervisorInner {
             )
             .with_escape_tol(crate::kinematics::WORKSPACE_EPS);
             let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let checked = match eval.certify_quintic_inline_rt(meas, traj, "sweep", &mut bufs) {
+            let mut budget = crate::chain::RtCertBudget::default_rt();
+            let checked = match eval.certify_quintic_inline_rt(meas, traj, &mut budget, "sweep", &mut bufs) {
                 Ok(()) => Ok(()),
                 Err(f) => {
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    eval.write_failure_detail_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                        eval.write_failure_detail_rt(&f, d);
+                    }
                     Err("WORKSPACE_VIOLATION")
                 }
             };
@@ -845,11 +864,13 @@ impl SupervisorInner {
     }
 
     /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live
-    /// `measured_positions -> cmd_start` bridge against `cert`'s entry slot history (returning
-    /// `PlanStale` if history compatibility cannot be established), and rechecking terminal progress.
+    /// `measured_positions -> cmd_start` bridge against `cert`'s binding tuple & entry slot history
+    /// (returning `PlanStale` if binding or history compatibility cannot be established), and
+    /// rechecking terminal progress.
     pub(crate) fn check_measured_start_bridge_rt(
         &mut self,
         cert: Option<&crate::chain::ReturnCertificate>,
+        expected_curve: crate::chain::CertCurveKind,
         certified_measured: &[f32],
         cmd_start: &[f32],
         endpoint: &[f32],
@@ -879,16 +900,19 @@ impl SupervisorInner {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
         let ws_rev = self.workspace_revision;
+        let auth_epoch = self.safety.epoch_id();
+        let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
             if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if self.rt_executor_owned {
+                if rt_owned {
                     let f = crate::chain::WorkspaceFailureRt {
                         kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
                         phase,
                     };
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
+                        crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    }
                     return Err(MeasuredStartFenceErr::WorkspaceViolation);
                 }
                 bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
@@ -896,14 +920,17 @@ impl SupervisorInner {
             let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
                 &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
             );
+            let mut budget = crate::chain::RtCertBudget::default_rt();
             let out = match eval.verify_live_bridge_for_certificate_rt(
-                cert, &self.measured_positions, cmd_start, endpoint, ws_rev, phase, &mut bufs,
+                cert, expected_curve, &self.measured_positions, cmd_start, endpoint,
+                ws_rev, auth_epoch, dof, &mut budget, phase, &mut bufs,
             ) {
                 Ok(()) => Ok(()),
                 Err(crate::chain::BridgeVerifyErr::PlanStale) => Err(MeasuredStartFenceErr::PlanStale),
                 Err(crate::chain::BridgeVerifyErr::WorkspaceViolation(f)) => {
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    eval.write_failure_detail_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                        eval.write_failure_detail_rt(&f, d);
+                    }
                     Err(MeasuredStartFenceErr::WorkspaceViolation)
                 }
             };
@@ -960,18 +987,18 @@ impl SupervisorInner {
             .workspace_violation
             .take()
             .or_else(|| self.workspace_violation_spare.take());
+        let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
             if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if self.rt_executor_owned {
+                if rt_owned {
                     let f = WorkspaceFailureRt {
                         kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
                         phase,
                     };
-                    let d = detail_slot.get_or_insert_with(
-                        crate::kinematics::WorkspaceViolationDetail::preallocated_rt,
-                    );
-                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
+                        WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    }
                     return Err(MeasuredStartFenceErr::WorkspaceViolation);
                 }
                 bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
@@ -997,10 +1024,9 @@ impl SupervisorInner {
             let out = match checked {
                 Ok(()) => Ok(()),
                 Err(f) => {
-                    let d = detail_slot.get_or_insert_with(
-                        crate::kinematics::WorkspaceViolationDetail::preallocated_rt,
-                    );
-                    eval.write_failure_detail_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                        eval.write_failure_detail_rt(&f, d);
+                    }
                     Err(MeasuredStartFenceErr::WorkspaceViolation)
                 }
             };
@@ -1028,37 +1054,32 @@ impl SupervisorInner {
     /// `workspace_violation` and on the running Park action, fails that Park action with
     /// `WORKSPACE_VIOLATION`, clears Park/motion state without latching a fault, and leaves torque
     /// on in `SafetyState::Armed` so the operator can jog away and Park again.
-    ///
-    /// Leaves `self.tracking` intact for the caller's `apply_tracking_fallback_step_inline` to
-    /// emit the hold frame at the last certified target (`last_issued`) and preserve park escape
-    /// depths. Known limitation: when Park is refused while moving and every bounded braking
-    /// candidate violates the workspace, the shared fallback (`src/tracking.rs:3077-3150`) still
-    /// latches `ServoNoBrake`.
     pub(super) fn enter_park_workspace_hold_rt(&mut self, f: crate::chain::WorkspaceFailureRt) {
         use crate::chain::{WorkspaceEvaluator, WorkspaceFailureRt};
         let f_park = WorkspaceFailureRt { kind: f.kind, phase: "park" };
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut detail = self
+        let mut detail_slot = self
             .workspace_violation
             .take()
-            .or_else(|| self.workspace_violation_spare.take())
-            .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-        if let Some((ws, cam)) = self.workspace_policy() {
-            if !self.rt_executor_owned
-                || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, true)
-            {
-                let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
-                    &self.config.arm_model,
-                    ws,
-                    cam,
-                    self.config.tcp_offset,
-                    &mut bufs,
-                    true,
-                );
-                eval.write_failure_detail_rt(&f_park, &mut detail);
-                eval.recycle(&mut bufs);
-            } else {
-                WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f_park, &mut detail);
+            .or_else(|| self.workspace_violation_spare.take());
+        if let Some(detail) = Self::ws_detail_mut_for_write(self.rt_executor_owned, &mut detail_slot) {
+            if let Some((ws, cam)) = self.workspace_policy() {
+                if !self.rt_executor_owned
+                    || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, true)
+                {
+                    let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
+                        &self.config.arm_model,
+                        ws,
+                        cam,
+                        self.config.tcp_offset,
+                        &mut bufs,
+                        true,
+                    );
+                    eval.write_failure_detail_rt(&f_park, detail);
+                    eval.recycle(&mut bufs);
+                } else {
+                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f_park, detail);
+                }
             }
         }
         self.ws_eval_bufs = bufs;
@@ -1073,61 +1094,63 @@ impl SupervisorInner {
                     .map(|a| a.id)
             });
         if let Some(id) = park_action_id {
-            if self.rt_executor_owned {
-                let copy_capped = |dst: &mut String, src: &str| {
-                    dst.clear();
-                    let cap = dst.capacity();
-                    if src.len() <= cap {
-                        dst.push_str(src);
+            if let Some(detail) = detail_slot.as_ref() {
+                if self.rt_executor_owned {
+                    let copy_capped = |dst: &mut String, src: &str| {
+                        dst.clear();
+                        let cap = dst.capacity();
+                        if src.len() <= cap {
+                            dst.push_str(src);
+                        } else {
+                            let mut end = cap;
+                            while end > 0 && !src.is_char_boundary(end) { end -= 1; }
+                            dst.push_str(&src[..end]);
+                        }
+                    };
+                    let cid_b = detail.constraint_id.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(160));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let gid_b = detail.geometry_id.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(128));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let ph_b = detail.violation_phase.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(64));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let rsn_b = detail.reason.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(384));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let mut old = [None, None, None, None];
+                    if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
+                        old[0] = std::mem::replace(&mut a.constraint_id, cid_b);
+                        old[1] = std::mem::replace(&mut a.geometry_id, gid_b);
+                        old[2] = std::mem::replace(&mut a.violation_phase, ph_b);
+                        old[3] = std::mem::replace(&mut a.reason, rsn_b);
                     } else {
-                        let mut end = cap;
-                        while end > 0 && !src.is_char_boundary(end) { end -= 1; }
-                        dst.push_str(&src[..end]);
+                        old = [cid_b, gid_b, ph_b, rsn_b];
                     }
-                };
-                let cid_b = detail.constraint_id.as_deref().map(|s| {
-                    let mut b = self.take_action_msg_buf(0, s.len().max(160));
-                    copy_capped(&mut b, s);
-                    b
-                });
-                let gid_b = detail.geometry_id.as_deref().map(|s| {
-                    let mut b = self.take_action_msg_buf(0, s.len().max(128));
-                    copy_capped(&mut b, s);
-                    b
-                });
-                let ph_b = detail.violation_phase.as_deref().map(|s| {
-                    let mut b = self.take_action_msg_buf(0, s.len().max(64));
-                    copy_capped(&mut b, s);
-                    b
-                });
-                let rsn_b = detail.reason.as_deref().map(|s| {
-                    let mut b = self.take_action_msg_buf(0, s.len().max(384));
-                    copy_capped(&mut b, s);
-                    b
-                });
-                let mut old = [None, None, None, None];
-                if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
-                    old[0] = std::mem::replace(&mut a.constraint_id, cid_b);
-                    old[1] = std::mem::replace(&mut a.geometry_id, gid_b);
-                    old[2] = std::mem::replace(&mut a.violation_phase, ph_b);
-                    old[3] = std::mem::replace(&mut a.reason, rsn_b);
-                } else {
-                    old = [cid_b, gid_b, ph_b, rsn_b];
+                    for b in old.into_iter().flatten() {
+                        self.recycle_action_msg_spare(b);
+                    }
+                } else if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
+                    a.constraint_id.clone_from(&detail.constraint_id);
+                    a.geometry_id.clone_from(&detail.geometry_id);
+                    a.violation_phase.clone_from(&detail.violation_phase);
+                    a.reason.clone_from(&detail.reason);
                 }
-                for b in old.into_iter().flatten() {
-                    self.recycle_action_msg_spare(b);
-                }
-            } else if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
-                a.constraint_id.clone_from(&detail.constraint_id);
-                a.geometry_id.clone_from(&detail.geometry_id);
-                a.violation_phase.clone_from(&detail.violation_phase);
-                a.reason.clone_from(&detail.reason);
             }
             let mut msg = self.take_action_msg_buf(id, 384);
             msg.clear();
-            let reason_text = detail
-                .reason
-                .as_deref()
+            let reason_text = detail_slot
+                .as_ref()
+                .and_then(|d| d.reason.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Park stopped by workspace violation");
             if self.rt_executor_owned {
@@ -1152,7 +1175,7 @@ impl SupervisorInner {
                 None,
             );
         }
-        self.workspace_violation = Some(detail);
+        self.workspace_violation = detail_slot;
         self.replace_active_trajectory(None);
         self.pending_normal_unload = false;
         self.clear_unload_settle();

@@ -3575,7 +3575,7 @@ fn install_move_cartesian_slot_rt(
     let mut last_buf = [0.0f32; MAX_DOF];
     last_buf[..dof].copy_from_slice(last_slice);
     if let Some(m) = measured_start {
-        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), &m[..dof], &start[..dof], &last_buf[..dof], "plan")
+        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &m[..dof], &start[..dof], &last_buf[..dof], "plan")
             .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
     }
     check_cartesian_path_planning_rt(inner, dof, &post_q[..post_dof], slot.path.samples())?;
@@ -3981,7 +3981,7 @@ fn install_move_joint_rt(
             }
             let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
             inner
-                .check_measured_start_bridge_rt(Some(cert), cert_meas, &post_q[..dof], &tgt[..dof], "sweep")
+                .check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &post_q[..dof], &tgt[..dof], "sweep")
                 .map_err(|e| match e {
                     crate::supervisor::MeasuredStartFenceErr::PlanStale => CommitRefusal::code("PLAN_STALE"),
                     crate::supervisor::MeasuredStartFenceErr::WorkspaceViolation => CommitRefusal::code("WORKSPACE_VIOLATION"),
@@ -5344,7 +5344,7 @@ fn install_macro_child_slot_rt(
             last_buf[..dof].copy_from_slice(last_slice);
             if has_measured_start {
                 let mut cmd_buf = [0.0f32; MAX_DOF]; cmd_buf[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
-                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], "plan")
+                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], "plan")
                     .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
             }
             check_cartesian_path_planning_rt(inner, dof, &inner.commanded_positions, slot.path.samples())?;

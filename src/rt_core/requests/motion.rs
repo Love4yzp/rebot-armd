@@ -908,6 +908,7 @@ fn verify_motion_measured_terminal(inner: &mut SupervisorInner, slot: &PreparedM
     inner
         .check_measured_start_bridge_rt(
             slot.return_cert.as_ref(),
+            crate::chain::CertCurveKind::Quintic,
             &slot.measured_start[..dof],
             &slot.start[..dof],
             &slot.target[..dof],
