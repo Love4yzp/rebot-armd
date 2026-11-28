@@ -825,6 +825,13 @@ impl SupervisorInner {
         self.ws_eval_bufs.rt_fk_eval_count
     }
 
+    /// Total raw `eval_cell_rt` calls recorded in `ws_eval_bufs` since the last
+    /// [`Self::begin_release_cert_budget`].
+    #[inline]
+    pub fn release_raw_cert_cells_used(&self) -> usize {
+        self.ws_eval_bufs.rt_cert_cell_count
+    }
+
     #[inline]
     pub(crate) fn take_install_cert_budget(&mut self) -> crate::chain::RtCertBudget {
         if self.tracking.release_cert_active {
@@ -1010,6 +1017,31 @@ impl SupervisorInner {
             &mut bufs.geom_bounds,
             &mut bufs.world_caps,
         )
+    }
+
+    /// Test hook exposing [`Self::rt_step_cert_or_sweep`] directly for differential testing (T3).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_rt_step_cert_or_sweep(
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        a: &[f32],
+        b: &[f32],
+        c_a: &[f64],
+        min_depths: &mut [f64],
+        sweep_budget: &mut usize,
+        max_sweep_budget: usize,
+        cert_budget: &mut crate::chain::RtCertBudget,
+        phase: &'static str,
+        bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        bufs.scratch_c0[..n].copy_from_slice(&c_a[..n]);
+        bufs.scratch_cand_min_d[..n].copy_from_slice(&min_depths[..n]);
+        let r = Self::rt_step_cert_or_sweep(eval, a, b, sweep_budget, max_sweep_budget, cert_budget, phase, bufs);
+        if r.is_ok() {
+            min_depths[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+        }
+        r
     }
 
     /// Test hook clearing both `workspace_violation` and `workspace_violation_spare` to verify F7

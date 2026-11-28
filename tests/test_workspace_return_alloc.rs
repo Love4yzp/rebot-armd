@@ -543,6 +543,19 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         approach_then: None,
         checked_joints: None,
     });
+    let ev_slots = armd::chain::WorkspaceEvaluator::new_with_tcp(
+        &cfg.arm_model, cfg.workspace.as_ref().unwrap(), &cfg.camera_mount, cfg.tcp_offset,
+    ).total_slots as u16;
+    let mut cert = armd::chain::ReturnCertificate::empty(
+        armd::chain::CertCurveKind::Quintic,
+        inner.workspace_revision,
+        inner.safety.epoch_id(),
+        7,
+    )
+    .with_identity(snap.stamp.admission.stop_gen, 0, 0);
+    cert.num_slots = ev_slots;
+    slot.return_cert = Some(cert);
+    slot.measured_start = Some(start_arr);
     let (mut pw, pr) = plan_slots(1, PlanSlot::default);
     let h = pw.stage(|dst| *dst = slot).unwrap();
     let slot_ref = pr.pin(h).unwrap();

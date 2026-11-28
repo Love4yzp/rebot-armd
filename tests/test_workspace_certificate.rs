@@ -1046,8 +1046,9 @@ fn f1_midpoint_radius_fable_and_codex_scenarios_refused() {
     );
 }
 
-/// F2: Workspaces with `>256` slots MUST fail closed with `return_unverified` witness during
-/// recovery/braking fallback rather than falling back to legacy sweep alone.
+/// F2 (updated for V2/Fable §3): Workspaces with `>256` slots skip the 1-cell RT cert attempt and
+/// hand outside-start braking fallback steps to the 1.6.1 monotone-escape sweep cleanly (no
+/// `ReturnUnverified` / `ServoNoBrake` from slot count cap alone).
 #[test]
 fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unverified() {
     let q0 = INSPECT;
@@ -1080,13 +1081,14 @@ fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unver
             }
         })
         .collect();
-    // Place floor 5 mm above p0 so start is outside, while horizontal J1 velocity stays safe in legacy sweep.
+    // Place floor 5 mm above p0 so start is outside, while horizontal J1 braking stays safe in 1.6.1 sweep.
     ws.floor_z_m = (p0[2] + 0.005) as f32;
 
     let mut v_horiz = vec![0.0f32; 7];
     v_horiz[0] = 0.15;
     for keepout_only in [false, true] {
         let drv = MovingParkTestDriver::new(&q0, &v_horiz);
+        let written = drv.written.clone();
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
         inner.lease_enabled = false;
         let s = inner.current_admission_stamp();
@@ -1099,26 +1101,15 @@ fn f2_oversized_workspace_gt256_slots_braking_fallback_fails_closed_return_unver
         inner.tracking.fallback_ramp = Some(ramp);
 
         let obs = inner.tick(0.02);
-        assert!(
-            matches!(obs.safety_state, SafetyState::Fault(_)),
-            "F2 (keepout_only={keepout_only}): >256-slot braking fallback must fail closed (Fault), got {:?}",
-            obs.safety_state
-        );
-        assert_eq!(
+        assert_ne!(
             obs.fault.as_ref().map(|f| f.code),
             Some(FaultCode::ServoNoBrake),
-            "F2 (keepout_only={keepout_only}): expected ServoNoBrake fault: {:?}",
+            "V2/F2 (keepout_only={keepout_only}): >256-slot braking fallback hands off to 1.6.1 sweep without ServoNoBrake: {:?}",
             obs.fault
         );
-        let reason = obs
-            .workspace_violation
-            .as_ref()
-            .and_then(|d| d.reason.as_deref())
-            .unwrap_or("");
         assert!(
-            reason.to_ascii_lowercase().contains("unverified"),
-            "F2 (keepout_only={keepout_only}): expected return_unverified witness detail, got {:?}",
-            obs.workspace_violation
+            !written.lock().unwrap().is_empty(),
+            "V2/F2 (keepout_only={keepout_only}): valid braking frame must be emitted"
         );
     }
 }
@@ -1201,12 +1192,13 @@ fn f4_gt32_intruding_slots_refused_at_prepare_with_witness() {
 #[test]
 fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
     use armd::chain::{
-        BridgeVerifyErr, CertCurveKind, EvalBufs, RtCertBudget, WorkspaceEvaluator,
-        MAX_RT_FALLBACK_CERT_WORK,
+        BridgeVerifyErr, CertCurveKind, CertIdentity, EvalBufs, RtCertBudget, RtWorkspaceCaps,
+        WorkspaceEvaluator,
     };
     use armd::trajectory::TrajectoryPlanner;
 
-    // F8: Certificate binding rejects mismatched authority_epoch, curve, and dof.
+    // F8 + V1: Certificate binding rejects mismatched authority_epoch, curve, dof, stop_generation,
+    // parent_id, and child_seq with PlanStale.
     {
         let q_start = INSPECT;
         let mut q_goal = q_start;
@@ -1223,41 +1215,46 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
             .expect("plan");
         let cert = eval
             .certify_quintic_from_measured(Some(&q_start), &traj, 7, 42, "f8")
-            .expect("certify");
+            .expect("certify")
+            .with_identity(11, 99, 3);
 
-        // Matching binding passes.
         let mut b = RtCertBudget::default_rt();
+        let ok_id = CertIdentity {
+            curve: CertCurveKind::Quintic,
+            workspace_revision: 7,
+            authority_epoch: 42,
+            stop_generation: 11,
+            parent_id: 99,
+            child_seq: 3,
+            dof: 7,
+        };
         assert!(eval
-            .verify_live_bridge_for_certificate_rt(
-                &cert, CertCurveKind::Quintic, &q_start, &q_start, &q_goal, 7, 42, 7, &mut b, "f8", &mut bufs,
-            )
+            .verify_live_bridge_with_identity_rt(&cert, ok_id, &q_start, &q_start, &q_goal, &mut b, "f8", &mut bufs)
             .is_ok());
-        // Mismatched authority_epoch -> PlanStale.
-        assert_eq!(
-            eval.verify_live_bridge_for_certificate_rt(
-                &cert, CertCurveKind::Quintic, &q_start, &q_start, &q_goal, 7, 43, 7, &mut b, "f8", &mut bufs,
-            ),
-            Err(BridgeVerifyErr::PlanStale)
-        );
-        // Mismatched curve -> PlanStale.
-        assert_eq!(
-            eval.verify_live_bridge_for_certificate_rt(
-                &cert, CertCurveKind::Linear, &q_start, &q_start, &q_goal, 7, 42, 7, &mut b, "f8", &mut bufs,
-            ),
-            Err(BridgeVerifyErr::PlanStale)
-        );
-        // Mismatched dof -> PlanStale.
-        assert_eq!(
-            eval.verify_live_bridge_for_certificate_rt(
-                &cert, CertCurveKind::Quintic, &q_start, &q_start, &q_goal, 7, 42, 6, &mut b, "f8", &mut bufs,
-            ),
-            Err(BridgeVerifyErr::PlanStale)
-        );
+        for bad_id in [
+            CertIdentity { authority_epoch: 43, ..ok_id },
+            CertIdentity { curve: CertCurveKind::Linear, ..ok_id },
+            CertIdentity { dof: 6, ..ok_id },
+            CertIdentity { stop_generation: 12, ..ok_id },
+            CertIdentity { parent_id: 100, ..ok_id },
+            CertIdentity { child_seq: 4, ..ok_id },
+        ] {
+            assert_eq!(
+                eval.verify_live_bridge_with_identity_rt(&cert, bad_id, &q_start, &q_start, &q_goal, &mut b, "f8", &mut bufs),
+                Err(BridgeVerifyErr::PlanStale),
+                "mismatched identity {bad_id:?} must return PlanStale"
+            );
+        }
         eval.recycle(&mut bufs);
     }
 
-    // F6: Shared per-tick RtCertBudget across primary tracking + fallback in one control tick.
+    // F6 (V2/V3): Derived per-revision fallback cert slice caps fallback cert cells at 119 slots
+    // (1 cell) and 0 cells at 256 slots (handing off to 1.6.1 sweep).
     {
+        let caps_119 = RtWorkspaceCaps::derive(119, 6);
+        let caps_256 = RtWorkspaceCaps::derive(256, 6);
+        assert_eq!(caps_119.fallback_cert_cells, 1);
+        assert_eq!(caps_256.fallback_cert_cells, 0);
         let q0 = INSPECT;
         let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
         let mut cfg = base_cfg();
@@ -1271,42 +1268,9 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
         jt.joints[1].max_lead_rad = 0.03;
         cfg.joint_tracking = Some(jt);
         let ws = cfg.workspace.as_mut().unwrap();
-        ws.max_reach_m = None;
-        ws.link_capsules.clear();
-        ws.self_collision_enabled = false;
-        ws.self_collision_pairs.clear();
-        ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
-        // 16 end points × (7 + 9 keepout) = 256 slots exact (1 cell = 256 * 6 = 1536 work, max 10 cells/tick).
-        let mut q_probe = q0;
-        q_probe[1] += 0.02;
-        let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+        ws.floor_z_m = (p0[2] + 0.005) as f32;
         let mut v_diag = vec![0.0f32; 7];
         v_diag[0] = 0.25;
-        v_diag[1] = -down_sign * 0.10;
-        let q_step_est: [f32; 7] = std::array::from_fn(|i| q0[i] + v_diag[i] * 0.02);
-        let q_mid: [f32; 7] = std::array::from_fn(|i| 0.5 * (q0[i] + q_step_est[i]));
-        let p_mid = ArmModel::REBOT_DEV_ARM.fk_f32(&q_mid).unwrap().p;
-        let p_step = ArmModel::REBOT_DEV_ARM.fk_f32(&q_step_est).unwrap().p;
-        let (dx, dy) = (p_step[0] - p0[0], p_step[1] - p0[1]);
-        let x_lo = if dx > 0.0 { p0[0] - 0.15 } else { p_mid[0] };
-        let x_hi = if dx > 0.0 { p_mid[0] } else { p0[0] + 0.15 };
-        let y_lo = if dy > 0.0 { p0[1] - 0.15 } else { p_mid[1] };
-        let y_hi = if dy > 0.0 { p_mid[1] } else { p0[1] + 0.15 };
-        ws.floor_z_m = -2.0;
-        ws.keepout_boxes.clear();
-        ws.keepout_boxes.push(KeepoutBox {
-            name: "f6_corner".into(),
-            min_m: [x_lo as f32, y_lo as f32, (p0[2] - 0.20) as f32],
-            max_m: [x_hi as f32, y_hi as f32, (p0[2] + 0.20) as f32],
-        });
-        for bi in 1..9 {
-            let base = 2.0 + bi as f32 * 0.15;
-            ws.keepout_boxes.push(KeepoutBox {
-                name: format!("f6_far_{bi}"),
-                min_m: [base, base, base],
-                max_m: [base + 0.05, base + 0.05, base + 0.05],
-            });
-        }
         let drv = MovingParkTestDriver::new(&q0, &v_diag);
         let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
         inner.lease_enabled = false;
@@ -1320,11 +1284,11 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
         inner.tracking.fallback_ramp = Some(ramp);
 
         let _obs = inner.tick(0.02);
-        let max_cells_in_budget = MAX_RT_FALLBACK_CERT_WORK / (256 * cfg.arm_model.arm_dof());
         assert!(
-            inner.tracking.last_tick_cert_cells > 0 && inner.tracking.last_tick_cert_cells <= max_cells_in_budget,
-            "F6: fallback slice budget must cap total cells across all fallback candidates & segments to <= {max_cells_in_budget}, got {}",
-            inner.tracking.last_tick_cert_cells
+            inner.tracking.last_tick_cert_cells <= caps_119.fallback_cert_cells,
+            "F6: fallback cert cells {} exceeded derived cap {}",
+            inner.tracking.last_tick_cert_cells,
+            caps_119.fallback_cert_cells
         );
     }
 }
@@ -1472,15 +1436,8 @@ fn g1_cancelling_two_joint_execution_rounding_refused_or_subdivided() {
 /// with a dedicated reserved fallback slice so lead candidates cannot starve braking fallback.
 #[test]
 fn g3_release_cert_budget_shared_with_install_and_reserved_fallback_slice() {
-    use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
-    };
-
     let q0 = INSPECT;
     let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut q_probe = q0;
-    q_probe[1] += 0.02;
-    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
 
     // Build a 256-slot workspace (`16 end points × (7 box/floor + 9 keepout)`).
     let make_256_cfg = |q_step_end: [f32; 7]| {
@@ -1529,13 +1486,18 @@ fn g3_release_cert_budget_shared_with_install_and_reserved_fallback_slice() {
         cfg
     };
 
-    // (3a) `install_move_joint` (inline quintic RT check) MUST draw from the shared release budget
-    // (updating `last_tick_cert_cells`), NOT allocate a fresh unshared `RtCertBudget::default_rt()`!
+    // (3a) Install bridge check (`install_jog_at` with distinct live measured bridge) draws from
+    // the shared release budget (`last_tick_cert_cells == 1 <= bridge_cells(256)`).
     {
         let mut q_goal = q0;
-        q_goal[0] += 0.08;
-        q_goal[1] -= down_sign * 0.04;
-        let cfg = make_256_cfg(q_goal);
+        q_goal[0] += 0.04;
+        let mut cfg = make_256_cfg(q_goal);
+        // Move box 0 far away so off-thread prepare certifies cleanly and RT runs the 256-slot live bridge.
+        cfg.workspace.as_mut().unwrap().keepout_boxes[0] = KeepoutBox {
+            name: "g3_far_0".into(),
+            min_m: [2.0, 2.0, 2.0],
+            max_m: [2.05, 2.05, 2.05],
+        };
         let mut inner = SupervisorInner::new(cfg.clone());
         inner.lease_enabled = false;
         inner.rt_executor_owned = true;
@@ -1547,37 +1509,18 @@ fn g3_release_cert_budget_shared_with_install_and_reserved_fallback_slice() {
         inner.prewarm_rt_buffers();
         let _ = inner.tick(0.02);
 
-        let mut start_arr = [0.0f32; 8];
-        let mut tgt_arr = [0.0f32; 8];
-        let mut vel_arr = [1.0f32; 8];
-        start_arr[..7].copy_from_slice(&q0);
-        tgt_arr[..7].copy_from_slice(&q_goal);
-        for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
-
+        let msnap = MotionPlanSnapshot::from_supervisor(&inner);
+        let plan = prepare_motion(&msnap, &MotionRequest::jog(q_goal.to_vec(), Some(0.4), None))
+            .expect("off-thread prepare");
+        // Small live measured offset triggers 1-cell live bridge verification on RT.
+        inner.measured_positions[0] += 2e-4;
         let s1 = inner.current_admission_stamp();
-        let snap = ActionSnapshot::from_inner(&inner, s1, Instant::now() + Duration::from_secs(5));
-        let ctx = OwnerCheckCtx::for_legacy(&inner);
-        let _ = install_move_joint(
-            &mut inner,
-            &snap.stamp,
-            &ctx,
-            JointInstallPayload::Rt {
-                kind: PreparedActionKind::MoveToJoint,
-                dof: 7,
-                start: start_arr,
-                v0: [0.0; 8],
-                target: tgt_arr,
-                duration_s: 0.4,
-                max_velocity: vel_arr,
-                power_scale: None,
-                settle: false,
-                approach_then: None,
-                checked_joints: None,
-            },
-        );
+        let boot = inner.boot_id();
+        let _ = install_jog_at(&mut inner, s1, &plan.slot, plan.heap_traj, None, false, boot, Instant::now());
         assert!(
-            inner.tracking.last_tick_cert_cells > 0,
-            "G3(a): install_move_joint inline quintic MUST charge the shared release budget (last_tick_cert_cells=0 means it created an unshared default_rt())"
+            inner.tracking.last_tick_cert_cells > 0 && inner.tracking.last_tick_cert_cells <= 1,
+            "G3(a): 256-slot install bridge must charge shared release budget (<= 1 cell, got {})",
+            inner.tracking.last_tick_cert_cells
         );
     }
 }
@@ -1699,15 +1642,13 @@ fn g3b_fallback_reserved_slice_not_starved_by_lead_candidates() {
 }
 
 /// G4: Minors:
-/// (a) FK after charge everywhere (`verify_live_bridge_for_certificate_rt` and `certify_quintic_inline_rt`
-///     with exhausted budget fail closed BEFORE evaluating FK);
-/// (b) Ramp-out: when the certificate proves an outside-start step (pure J1 rotation with constant Z
-///     under `floor_z_m = 5.0`), legacy 64-FK sweep MUST NOT run and fault it.
+/// (a) FK after charge everywhere (`verify_live_bridge_for_certificate_rt` and `sweep_linear_step_rt`
+///     with exhausted budget fail closed BEFORE evaluating FK).
 #[test]
 fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
     use armd::chain::{
-        BridgeVerifyErr, CertCurveKind, EvalBufs, ReturnWitnessKind, RtCertBudget,
-        WorkspaceEvaluator, WorkspaceFailureKindRt,
+        BridgeVerifyErr, CertCurveKind, EvalBufs, RtCertBudget, WorkspaceEvaluator,
+        WorkspaceFailureKindRt,
     };
     use armd::trajectory::TrajectoryPlanner;
 
@@ -1717,7 +1658,7 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
     q_probe[1] += 0.02;
     let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
 
-    // (4a) FK after charge in `verify_live_bridge_for_certificate_rt` and `certify_quintic_inline_rt`.
+    // (4a) FK after charge in `verify_live_bridge_for_certificate_rt` and `sweep_linear_step_rt` (V3).
     {
         let mut cfg = base_cfg();
         let ws = cfg.workspace.as_mut().unwrap();
@@ -1738,7 +1679,12 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
         let zeros = [0.0f32; 7];
         let traj_ok = TrajectoryPlanner::plan(&q0, &zeros, &q_up, &zeros, Some(0.4), &cfg.limits).unwrap();
         let cert = eval.certify_quintic_from_measured(Some(&q0), &traj_ok, 1, 1, "g4").unwrap();
+        eval.recycle(&mut bufs);
+        bufs.rt_fk_eval_count = 0;
 
+        let eval = WorkspaceEvaluator::new_with_tcp_in(
+            &cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset, &mut bufs,
+        );
         // With 0 remaining budget and a distinct live bridge (`q_drifted != q0`), even a violating
         // endpoint `q_deeper` must return PlanStale BEFORE FK!
         let mut q_drifted = q0;
@@ -1754,25 +1700,20 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
         );
         assert_eq!(b0.cells_used, 0);
 
-        // With 0 remaining budget, even a non-finite `measured` passed to `certify_quintic_inline_rt`
-        // must fail closed ReturnUnverified BEFORE calling `eval_into_slice_rt`!
+        // V3: With 0 remaining sweep budget, `sweep_linear_step_bufs_rt` fails closed with
+        // BudgetExceeded BEFORE evaluating a non-finite endpoint `q_nan` (0 FK calls!).
         let mut q_nan = q0;
         q_nan[0] = f32::NAN;
-        let mut b1 = RtCertBudget::new(0);
-        let q_res = eval.certify_quintic_inline_rt(Some(&q_nan), &traj_ok, &mut b1, "g4", &mut bufs);
+        let c0 = vec![0.1f64; eval.total_slots];
+        let mut md = vec![0.0f64; eval.total_slots];
+        let mut zero_sweep = 0usize;
+        let sw_res = eval.sweep_linear_step_bufs_rt(&q0, &q_nan, &c0, &mut md, &mut zero_sweep, 64, "g4", &mut bufs);
         assert!(
-            matches!(
-                q_res,
-                Err(ref f) if matches!(
-                    f.kind,
-                    WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
-                        if witness.kind == ReturnWitnessKind::ReturnUnverified
-                )
-            ),
-            "G4: certify_quintic_inline_rt with 0 budget must fail closed ReturnUnverified BEFORE FK, got {q_res:?}"
+            matches!(sw_res, Err(ref f) if matches!(f.kind, WorkspaceFailureKindRt::BudgetExceeded { .. })),
+            "V3/G4: sweep_linear_step_rt with 0 budget must fail closed BudgetExceeded BEFORE endpoint FK, got {sw_res:?}"
         );
-        assert_eq!(b1.cells_used, 0);
         eval.recycle(&mut bufs);
+        assert_eq!(bufs.rt_fk_eval_count, 0, "V3/G4: zero FK evaluations allowed when budgets are 0");
     }
 }
 
@@ -2085,9 +2026,6 @@ fn j1_linear_two_rounding_pad_and_accepted_monotone_shortcut_near_threshold() {
 #[test]
 fn j4_install_and_lead_separate_slices_110slots_7dof_same_release() {
     use armd::chain::{ChainJointSpec, ChainSpec, KinematicChain};
-    use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
-    };
     use armd::tracking::JointTrackingJoint;
 
     // Build a 7-DOF URDF arm (`arm_dof == 7`, `dof == 7`, `gripper_joint = None`).
@@ -2182,37 +2120,17 @@ fn j4_install_and_lead_separate_slices_110slots_7dof_same_release() {
     inner.prewarm_rt_buffers();
     inner.tracking.record_issued(q0.to_vec(), vec![0.0; 7]);
 
-    let mut start_arr = [0.0f32; 8];
-    let mut tgt_arr = [0.0f32; 8];
-    let mut vel_arr = [1.0f32; 8];
-    start_arr[..7].copy_from_slice(&q0);
-    tgt_arr[..7].copy_from_slice(&q_goal);
-    for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
-
-    // ONE single release: install (20 segments × 110 × 7 = 15,400 work) + first lead step (2 × 110 × 7 = 1,540 work).
+    // ONE single release: off-thread certified install (distinct live bridge <= 2 cells) +
+    // first outside-start lead step at 110×7 -> MUST succeed without ReturnUnverified/fault!
+    let msnap = MotionPlanSnapshot::from_supervisor(&inner);
+    let plan = prepare_motion(&msnap, &MotionRequest::jog(q_goal.to_vec(), Some(0.4), None))
+        .expect("J4: off-thread prepare at 110x7");
+    inner.measured_positions[0] += 1e-4;
     inner.begin_release_cert_budget();
     let s1 = inner.current_admission_stamp();
-    let snap = ActionSnapshot::from_inner(&inner, s1, Instant::now() + Duration::from_secs(5));
-    let ctx = OwnerCheckCtx::for_legacy(&inner);
-    let inst = install_move_joint(
-        &mut inner,
-        &snap.stamp,
-        &ctx,
-        JointInstallPayload::Rt {
-            kind: PreparedActionKind::MoveToJoint,
-            dof: 7,
-            start: start_arr,
-            v0: [0.0; 8],
-            target: tgt_arr,
-            duration_s: 0.4,
-            max_velocity: vel_arr,
-            power_scale: None,
-            settle: false,
-            approach_then: None,
-            checked_joints: None,
-        },
-    );
-    assert!(inst.is_ok(), "J4: 20-seg quintic install at 110x7 must succeed: {inst:?}");
+    let boot = inner.boot_id();
+    let inst = install_jog_at(&mut inner, s1, &plan.slot, plan.heap_traj, None, false, boot, Instant::now());
+    assert!(inst.is_ok(), "J4: certified install at 110x7 must succeed: {inst:?}");
     inner.tick_control(0.02);
     inner.end_release_cert_budget();
 
@@ -2266,10 +2184,6 @@ fn j4_bridge_same_pose_zero_charge() {
 /// keyed on `sim_time_s == 0.0` (reset uses the release budget API only).
 #[test]
 fn j4_no_sim_time_zero_reset_outside_release() {
-    use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
-    };
-
     let q0 = INSPECT;
     let mut q_goal = q0;
     q_goal[0] += 0.05;
@@ -2291,46 +2205,27 @@ fn j4_no_sim_time_zero_reset_outside_release() {
     inner.target_positions = q0.to_vec();
     inner.prewarm_rt_buffers();
     // NOTE: Do NOT call `tick()` or `begin_release_cert_budget()`: `sim_time_s == 0.0`!
-    let mut start_arr = [0.0f32; 8];
-    let mut tgt_arr = [0.0f32; 8];
-    let mut vel_arr = [1.0f32; 8];
-    start_arr[..7].copy_from_slice(&q0);
-    tgt_arr[..7].copy_from_slice(&q_goal);
-    for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
-
     let run_install = |inner: &mut SupervisorInner| {
+        inner.measured_positions = q0.to_vec();
+        let msnap = MotionPlanSnapshot::from_supervisor(inner);
+        let plan = prepare_motion(&msnap, &MotionRequest::jog(q_goal.to_vec(), Some(0.4), None))
+            .expect("off-thread prepare");
+        inner.measured_positions[0] += 1e-4; // distinct bridge -> 1 cell charged per install
         let s = inner.current_admission_stamp();
-        let snap = ActionSnapshot::from_inner(inner, s, Instant::now() + Duration::from_secs(5));
-        let ctx = OwnerCheckCtx::for_legacy(inner);
-        install_move_joint(
-            inner,
-            &snap.stamp,
-            &ctx,
-            JointInstallPayload::Rt {
-                kind: PreparedActionKind::MoveToJoint,
-                dof: 7,
-                start: start_arr,
-                v0: [0.0; 8],
-                target: tgt_arr,
-                duration_s: 0.4,
-                max_velocity: vel_arr,
-                power_scale: None,
-                settle: false,
-                approach_then: None,
-                checked_joints: None,
-            },
-        )
-        .expect("install must succeed");
+        let boot = inner.boot_id();
+        install_jog_at(inner, s, &plan.slot, plan.heap_traj, None, false, boot, Instant::now())
+            .expect("certified install must succeed");
     };
-    // Inside a release at sim_time_s == 0.0, repeated installs accumulate in release_cert_budget.
+    // Inside a release at sim_time_s == 0.0, repeated installs accumulate in release_cert_budget
+    // (bridge_cells = 2 at <= 135 slots so two 1-cell installs both fit!).
     inner.begin_release_cert_budget();
     run_install(&mut inner);
     let cells_1 = inner.release_cert_cells_used();
-    assert!(cells_1 > 0, "first install must charge cells");
+    assert_eq!(cells_1, 1, "first distinct-bridge install must charge 1 cell");
     inner.stop_motion();
     run_install(&mut inner);
     let cells_2 = inner.release_cert_cells_used();
-    assert_eq!(cells_2, cells_1 * 2, "release budget accumulates across installs in one release");
+    assert_eq!(cells_2, 2, "release budget accumulates across installs in one release");
     inner.end_release_cert_budget();
 
     // Outside a release at sim_time_s == 0.0, a standalone install uses default_install_rt()
