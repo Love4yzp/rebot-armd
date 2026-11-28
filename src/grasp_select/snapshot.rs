@@ -228,6 +228,8 @@ pub struct Snapshot {
     pub evidence: Evidence,
     pub open_rad: f32,
     pub closed_rad: f32,
+    /// Whether `gripper_policy.jaw_opening` is calibrated (`calibrated == true`).
+    pub gripper_calibrated: bool,
     /// End_link points kept above the table ([`grasp::envelope_with_contact`]).
     pub envelope: Vec<Vec3>,
     pub tool: ToolVolumes,
@@ -362,7 +364,8 @@ fn capture_from_parts(
             .map(|r| (r.iter().take(6).map(|d| 0.5 * f64::from(d.t_max)).collect(), "damiao_ranges.t_max x 0.5")));
     let mut snap = Snapshot {
         id: String::new(), input, setup, cam, camera_down, label: request.label.clone(), box_norm: request.box_norm,
-        frame_id: request.frame_id, evidence, open_rad: pending.open_rad, closed_rad: policy.closed_rad, envelope,
+        frame_id: request.frame_id, evidence, open_rad: pending.open_rad, closed_rad: policy.closed_rad,
+        gripper_calibrated: policy.is_calibrated(), envelope,
         tool: ToolVolumes::b601dm_assumed_with_cap(open_width, max_w, max_w_cap), torque_limits, prefs,
         budget: Budget { wall_ms, cancel: None },
         calib: super::margin::quality_for(calibration, Some(accept_ctx)),
@@ -392,7 +395,7 @@ pub fn snapshot_id(s: &Snapshot) -> String {
         f64::from(u8::from(st.align_j6)), st.align_min_angle_conf,
     ] { eat(v); }
     for p in &s.envelope { p.iter().for_each(|v| eat(*v)); }
-    for v in [s.tool.open_width_m, s.tool.max_grasp_width_m, f64::from(s.open_rad), f64::from(s.closed_rad)] { eat(v); }
+    for v in [s.tool.open_width_m, s.tool.max_grasp_width_m, f64::from(s.open_rad), f64::from(s.closed_rad), f64::from(u8::from(s.gripper_calibrated))] { eat(v); }
     if let Some((lim, _)) = &s.torque_limits {
         eat(lim.len() as f64);
         for v in lim { eat(*v); }

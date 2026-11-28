@@ -316,12 +316,55 @@ impl Orchestrator {
         scale_e.max(he_e) + contour_e
     }
 
+    /// Convert a completed gripper sub-motion's reported `gripper_gap_rad` back to the achieved
+    /// jaw opening (m) using the stored `GripperPolicy` opening calibration curve.
+    pub(super) fn achieved_opening_m(
+        policy: &crate::model::GripperPolicy,
+        done: SubDone,
+    ) -> Option<f64> {
+        let gap = done.gripper_gap_rad?;
+        if !gap.is_finite() {
+            return None;
+        }
+        let dir = if policy.closed_rad >= policy.open_rad { 1.0_f32 } else { -1.0_f32 };
+        let measured_j7 = policy.closed_rad - gap * dir;
+        let w = f64::from(policy.opening_m(measured_j7));
+        w.is_finite().then_some(w)
+    }
+
+    /// Effective jaw opening (m) after a J7 open or pre-open move completes:
+    /// - When `policy` is calibrated: `min(commanded_m, achieved_m)` from `done.gripper_gap_rad`
+    ///   (fails closed with `NO_WIDTH_EVIDENCE` if measured J7 position is missing/non-finite).
+    /// - When `policy` is uncalibrated (or absent): keeps `commanded_m` and returns `true` for
+    ///   `uncalibrated` so callers label `unverified:gripper_uncalibrated` in tracing.
+    pub(super) fn effective_opening_m(
+        policy: Option<&crate::model::GripperPolicy>,
+        commanded_m: f64,
+        done: SubDone,
+    ) -> Result<(f64, bool), Stop> {
+        let Some(p) = policy else {
+            return Ok((commanded_m, true));
+        };
+        if !p.is_calibrated() {
+            return Ok((commanded_m, true));
+        }
+        let Some(achieved_m) = Self::achieved_opening_m(p, done) else {
+            return Err(fail(
+                "NO_WIDTH_EVIDENCE",
+                "calibrated gripper move completed without a finite measured jaw position",
+            ));
+        };
+        Ok((commanded_m.min(achieved_m), false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_live_jaw_gate(
         &self,
         planned: &PlannedGrasp,
         views: &[View],
         span: HeightSpan,
         open_width_m: f64,
+        gripper_uncalibrated: bool,
         max_w_cap: Option<f64>,
         stage: &'static str,
     ) -> Result<JawGatePass, Stop> {
@@ -332,6 +375,13 @@ impl Orchestrator {
                 self.id
             );
             return Ok(pass);
+        }
+        if gripper_uncalibrated {
+            tracing::warn!(
+                "Grasp {}: live jaw gate ({stage}) unverified:gripper_uncalibrated — calibrate gripper_policy.jaw_opening to verify achieved jaw opening (using commanded {:.4} m)",
+                self.id,
+                open_width_m,
+            );
         }
         let tcp_now = self.tcp_pose().await;
         let u3 = kinematics::column(&tcp_now.r, 1);
@@ -378,8 +428,7 @@ impl Orchestrator {
 
     async fn run(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         let s = &self.setup;
-        let open = self.gripper_phase("open", 0.02, GripperCommand::Open).await?;
-        let _ = open;
+        let open_done = self.gripper_phase("open", 0.02, GripperCommand::Open).await?;
 
         // coarse approach: tool axis down, or (camera-down) optical axis down with the camera
         // centre above the estimate
@@ -677,11 +726,16 @@ impl Orchestrator {
 
         // Frame-bound live jaw gate over settled TCP and closing axis `u` (before pre-open/descend).
         let policy = self.gripper_policy().await;
-        let full_open_width_m = policy
+        let commanded_full_open_m = policy
             .as_ref()
             .map(|p| f64::from(p.opening_m(p.open_rad)))
             .or_else(|| planned.jaw.as_ref().map(|j| j.open_width_m()))
             .unwrap_or(f64::NAN);
+        let (full_open_width_m, gripper_uncalibrated) = if self.lens_known {
+            Self::effective_opening_m(policy.as_ref(), commanded_full_open_m, open_done)?
+        } else {
+            (commanded_full_open_m, policy.as_ref().is_none_or(|p| !p.is_calibrated()))
+        };
         let max_w = self.max_grasp_width().await;
         let max_w_cap = (max_w > 0.0).then_some(max_w);
         let mut gate_views = Vec::with_capacity(2);
@@ -692,13 +746,21 @@ impl Orchestrator {
             gate_views.push(v);
         }
         let mut gate_pass = self
-            .run_live_jaw_gate(planned, &gate_views, height_span, full_open_width_m, max_w_cap, "pre_descend")
+            .run_live_jaw_gate(
+                planned,
+                &gate_views,
+                height_span,
+                full_open_width_m,
+                gripper_uncalibrated,
+                max_w_cap,
+                "pre_descend",
+            )
             .await?;
         let mut active_open_width_m = full_open_width_m;
 
         // width-based pre-open before descend (floored by live geometric fit.min_opening_m)
         let (pre_open_decision, pre_open_target) = {
-            match policy {
+            match policy.as_ref() {
                 None => (Some("skipped:no_policy".to_string()), None),
                 Some(policy) => {
                     let calibrated = policy.is_calibrated();
@@ -764,8 +826,21 @@ impl Orchestrator {
         if let Some((fraction, target_w)) = pre_open_target {
             gate_pass = gate_pass.recheck_opening(f64::from(target_w))?;
             self.phase("preopen", 0.6).await?;
-            self.gripper_move("preopen", fraction).await?;
-            active_open_width_m = f64::from(target_w);
+            let pre_done = self.gripper_move("preopen", fraction).await?;
+            let (effective_w, pre_uncalibrated) = if self.lens_known {
+                Self::effective_opening_m(policy.as_ref(), f64::from(target_w), pre_done)?
+            } else {
+                (f64::from(target_w), policy.as_ref().is_none_or(|p| !p.is_calibrated()))
+            };
+            if self.lens_known && pre_uncalibrated {
+                tracing::warn!(
+                    "Grasp {}: preopen jaw opening unverified:gripper_uncalibrated — calibrate gripper_policy.jaw_opening to verify achieved jaw opening (using commanded {:.4} m)",
+                    self.id,
+                    effective_w,
+                );
+            }
+            gate_pass = gate_pass.recheck_opening(effective_w)?;
+            active_open_width_m = effective_w;
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::PreOpen {
                 decision: crate::rt_core::action_diag::DiagStr::Inline(
                     crate::rt_core::action_diag::ShortLabel::new_truncated("done"),
@@ -829,6 +904,7 @@ impl Orchestrator {
                                 std::slice::from_ref(&rc_view),
                                 height_span,
                                 active_open_width_m,
+                                gripper_uncalibrated,
                                 max_w_cap,
                                 "post_recentre",
                             )

@@ -58,6 +58,12 @@ fn mounted() -> (ArmConfig, GraspSetup) {
         offset_m: Some([-0.0731, 0.0005, 0.0660]),
         ..CameraMount::default()
     };
+    if let Some(ref mut p) = c.gripper_policy {
+        p.jaw_opening = Some(armd::model::JawOpening {
+            points: armd::model::JawOpening::SIM_DEFAULT_POINTS.to_vec(),
+            calibrated: true,
+        });
+    }
     let s = GraspSetup { fx_px: 824.0, fy_px: 824.0, camera_tilt_deg: -38.0, ..GraspSetup::default() };
     (c, s)
 }

@@ -775,8 +775,14 @@ async fn unknown_lens_centre_keeps_161_behaviour_and_labels_unverified_in_dry_ru
     assert_eq!(ad_dry["reachable"], json!(true), "{ad_dry:?}");
     assert_eq!(ad_dry["legacy"]["jaw"]["evidence"], json!("unverified:no_lens_centre"), "{ad_dry:?}");
 
-    // Calibrated mount: jaw.hint MUST be omitted (keeps ws_replay and calibrated dry-run unchanged)
+    // Calibrated mount + calibrated gripper opening: jaw.hint MUST be omitted (keeps ws_replay and calibrated dry-run unchanged)
     cfg.camera_mount.offset_m = Some([-0.06, 0.0, 0.0]);
+    if let Some(ref mut p) = cfg.gripper_policy {
+        p.jaw_opening = Some(armd::model::JawOpening {
+            points: armd::model::JawOpening::SIM_DEFAULT_POINTS.to_vec(),
+            calibrated: true,
+        });
+    }
     let sup_cal = Arc::new(ArmSupervisor::new(cfg.clone()));
     {
         let mut inner = sup_cal.inner().write().await;

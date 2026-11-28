@@ -235,6 +235,7 @@ impl Orchestrator {
         pose_end: &Pose,
         since: Instant,
         after: &mut Option<u64>,
+        open_width_override: Option<f64>,
     ) -> Result<(Detection, AdaptiveJawEvidence), Stop> {
         let s = &self.setup;
         let z_mid = route.target_table_z + (route.target_height[0] + route.target_height[1]) / 4.0;
@@ -575,12 +576,15 @@ impl Orchestrator {
                 }
             };
             let cap = self.effective_max_grasp_width_cap().await;
-            let open_w = match (route.pre_open_fraction, self.gripper_policy().await) {
-                (Some(frac), Some(pol)) => {
-                    let j7 = pol.closed_rad + (frac as f32) * (pol.open_rad - pol.closed_rad);
-                    f64::from(pol.opening_m(j7))
-                }
-                _ => route.plan.jaw_opening_m,
+            let open_w = match open_width_override {
+                Some(w) => w,
+                None => match (route.pre_open_fraction, self.gripper_policy().await) {
+                    (Some(frac), Some(pol)) => {
+                        let j7 = pol.closed_rad + (frac as f32) * (pol.open_rad - pol.closed_rad);
+                        f64::from(pol.opening_m(j7))
+                    }
+                    _ => route.plan.jaw_opening_m,
+                },
             };
             let jaw_ev = AdaptiveJawEvidence {
                 poly: fresh_poly,
@@ -835,6 +839,7 @@ impl Orchestrator {
                 &pose0_end,
                 Instant::now(),
                 &mut after,
+                None,
             )
             .await?;
         let confirmed_at = Instant::now();
@@ -901,8 +906,8 @@ impl Orchestrator {
             .await
             .map_err(|(stop, _)| stop)?;
 
-        // Open jaws at pre-grasp strictly via J7 intent.
-        let _ = self
+        // Open jaws at pre-grasp strictly via J7 intent and gate on achieved opening.
+        let pre_open_done = self
             .ctx
             .run_gripper_fenced(
                 "pre_open",
@@ -914,6 +919,24 @@ impl Orchestrator {
             )
             .await?;
         let pre_open_done_at = Instant::now();
+        let policy = self.gripper_policy().await;
+        let cmd_open_w = match (route.pre_open_fraction, policy.as_ref()) {
+            (Some(frac), Some(pol)) => {
+                let j7 = pol.closed_rad + (frac as f32) * (pol.open_rad - pol.closed_rad);
+                f64::from(pol.opening_m(j7))
+            }
+            _ => route.plan.jaw_opening_m,
+        };
+        let (effective_open_w, gripper_uncalibrated) =
+            Self::effective_opening_m(policy.as_ref(), cmd_open_w, pre_open_done)?;
+        if gripper_uncalibrated {
+            tracing::warn!(
+                "Adaptive grasp {}: pre_open jaw opening unverified:gripper_uncalibrated — calibrate gripper_policy.jaw_opening to verify achieved jaw opening (using commanded {:.4} m)",
+                self.id,
+                effective_open_w,
+            );
+        }
+        jaw_ev.open_w = effective_open_w;
 
         // ---- Stage 2: Revalidate at pre-grasp (when visible) + Straight TCP insertion ----
         self.phase("revalidate", 0.45).await?;
@@ -966,6 +989,7 @@ impl Orchestrator {
                     &actual_pre_end,
                     pre_open_done_at,
                     &mut after,
+                    Some(effective_open_w),
                 )
                 .await?;
             jaw_ev = rev_jaw_ev;
