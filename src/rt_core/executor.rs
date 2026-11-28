@@ -33,7 +33,7 @@ use super::ops::{
     MAX_SERVICE_WAKES, SUB_RELEASE_SHADOW_MARGIN,
 };
 use super::publish::{Snapshot, StateHub};
-use super::sched::{self, MemoryLock, RtReadiness, RtSchedConfig};
+use super::sched::{MemoryLock, RtReadiness, RtSchedConfig};
 use super::urgent::{
     urgent_stop_channel, RetiredStopPayloads, StopRequests, UrgentStop, UrgentStopClient,
     UrgentStopError, UrgentStopOutcome, URGENT_STOP_CAPACITY,
@@ -93,9 +93,13 @@ mod maintenance;
 pub use maintenance::{BaselineIdentity, BaselineTakeReply, MaintenanceOp, MaintenanceResult, OwnerError};
 pub(crate) use maintenance::MaintClient;
 use maintenance::{MaintReply, MaintRequest};
+#[cfg(test)]
+use maintenance::{MaintClientInner, MaintWaiter};
 mod estop;
 pub use estop::EstopAck;
-pub(crate) use estop::{EstopRegistry, EstopWait, ESTOP_REGISTRY_CAPACITY};
+pub(crate) use estop::{EstopRegistry, EstopWait};
+#[cfg(test)]
+use estop::ESTOP_REGISTRY_CAPACITY;
 mod hooks;
 pub use hooks::{ExecutorClock, ParkedAlloc, PersistTestHooks, TailAllocProbe};
 mod sinks;
@@ -116,17 +120,19 @@ pub(crate) use broker_dispatch::BrokerDispatcher;
 use broker_dispatch::{truncate_rt_diagnostic, ZeroCheckContextStore, ZeroCheckStageError};
 pub(crate) use lifecycle::{
     HandbackFailure, LifecycleControl, LC_OWNER_DISARMED_EXITED, LC_OWNER_HANDED_BACK,
-    LC_OWNER_PROCESS_EXIT_DONE, LC_OWNER_RUNNING, LC_OWNER_SAFE_HOLD, LC_REQ_COMMIT_SHUTDOWN,
-    LC_REQ_HANDBACK, LC_REQ_NONE, LC_REQ_ORDINARY_STOP, LC_REQ_PROCESS_EXIT,
+    LC_OWNER_PROCESS_EXIT_DONE, LC_OWNER_SAFE_HOLD, LC_REQ_COMMIT_SHUTDOWN, LC_REQ_HANDBACK,
+    LC_REQ_ORDINARY_STOP, LC_REQ_PROCESS_EXIT,
 };
 use lifecycle::{
     join_or_detach_until, ControlExitState, PublishGate, RtExecutorShared, SerialDrainGuard,
-    DEFAULT_HANDBACK_PUBLISH_GATE_TIMEOUT, RT_STATE_DETACHED, RT_STATE_JOINED, RT_STATE_RUNNING,
+    COMMIT_ACCEPTED, COMMIT_REFUSED, COMMIT_TIMED_OUT, DEFAULT_HANDBACK_PUBLISH_GATE_TIMEOUT,
+    HB_HANDED_BACK, HB_SAFE_HOLD, HB_TIMED_OUT, RT_STATE_RUNNING,
 };
 pub(crate) use servo_dispatch::{
     ServoCommandOutcome, ServoCommandSubmitError, ServoCommandWaiter, ServoTargetDispatcher,
 };
 pub use servo_dispatch::{TargetWriterGuard, TargetWriterHandle};
+use servo_dispatch::ServoStreamReplySink;
 pub use handle::RtExecutorHandle;
 pub(crate) use startup::{spawn_executor, SpawnExecutorError, StartupReadyPayload};
 pub(crate) use startup::StartupGate;
