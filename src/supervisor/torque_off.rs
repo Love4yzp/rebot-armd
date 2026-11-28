@@ -365,19 +365,15 @@ impl SupervisorInner {
     pub(crate) fn may_disable_torque_while_stopped_nonblocking(
         &mut self,
     ) -> Result<Result<(), StoppedTorqueOffRefusal>, ()> {
-        if self.driver.is_some() {
+        if let Some(d) = self.driver.as_ref() {
             let mut states_buf = std::mem::take(&mut self.scratch.states);
-            let res = self
-                .driver
-                .as_ref()
-                .expect("checked is_some")
-                .try_with_ref(|drv| {
-                    Self::check_stopped_torque_off_with_driver_scratch(
-                        &self.config,
-                        drv,
-                        Some(&mut states_buf),
-                    )
-                });
+            let res = d.try_with_ref(|drv| {
+                Self::check_stopped_torque_off_with_driver_scratch(
+                    &self.config,
+                    drv,
+                    Some(&mut states_buf),
+                )
+            });
             self.scratch.states = states_buf;
             return match res {
                 Ok(r) => Ok(r),
