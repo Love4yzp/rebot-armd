@@ -4,3 +4,13 @@
 //! cleanup, scratch handoffs, and fences remain in `tick_control_inner`.
 
 mod gripper;
+mod reconcile;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OutputAccept {
+    pub(super) allow_output_accepted: bool,
+    pub(super) driverless_accepted: bool,
+    pub(super) gravity_exiting_or_failed: bool,
+    pub(super) gravity_driverless_ok: bool,
+    pub(super) gravity_handback_ran: bool,
+}
