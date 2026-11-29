@@ -436,3 +436,108 @@ fn direct_waypoint_cartesian_child_keeps_live_j7() {
     let endpoint = inner.target_positions.clone();
     assert_child_output(&mut inner, spec.ticket, &endpoint, live_j7);
 }
+
+#[test]
+fn both_owners_follow_j7_when_the_gripper_reference_ends_mid_path() {
+    for owner in [Owner::Legacy, Owner::Executor] {
+        let (mut inner, parent, input, path) = fixture(false);
+        inner.rt_executor_owned = matches!(owner, Owner::Executor);
+        let spec = child_spec(parent, 1);
+        let endpoint = path.last();
+        let g = inner.config.gripper_index().unwrap();
+        let payload = staged(owner, &inner.commanded_positions, input, path, spec, false);
+        let ctx = OwnerCheckCtx {
+            require_rt_feedback: inner.rt_executor_owned,
+            ..OwnerCheckCtx::for_legacy(&inner)
+        };
+        let deadline = ctx.now + Duration::from_secs(10);
+        let stamp = ActionSnapshot::from_inner(&inner, inner.current_admission_stamp(), deadline)
+            .stamp
+            .for_child(parent, deadline);
+        inner.commanded_positions[g] = -0.5;
+        install_macro_child(&mut inner, &stamp, &ctx, true, payload).unwrap();
+
+        assert_eq!(inner.tick(0.02).commanded_positions[g], -0.5);
+        assert_eq!(
+            inner.macro_child_state(spec.ticket),
+            Some(SubState::Running)
+        );
+        assert_ne!(inner.commanded_positions[..g], endpoint[..g]);
+
+        // The prior gripper reference ended. Let the real tick replace its leading command
+        // with measured feedback before stepping the already-running Cartesian reference.
+        inner.measured_positions[g] = -0.8;
+        inner.gripper_ref_prev = true;
+        inner.gripper_ref_done = true;
+        inner.gripper_ref_holding = false;
+        assert_eq!(inner.tick(0.02).commanded_positions[g], -0.8, "{owner:?}");
+        assert_child_output(&mut inner, spec.ticket, &endpoint, -0.8);
+    }
+}
+
+#[test]
+fn both_owners_refuse_composite_cartesian_child_with_j7_only_drift() {
+    use armd::rt_core::requests::actions::{PreparedApproachLeg, StagedQuinticLeg};
+    use armd::trajectory::MultiJointQuinticTrajectory;
+
+    for owner in [Owner::Legacy, Owner::Executor] {
+        let (mut inner, parent, input, path) = fixture(false);
+        inner.rt_executor_owned = matches!(owner, Owner::Executor);
+        let spec = child_spec(parent, 1);
+        let mut target = path.last();
+        target[0] += 0.001;
+        let seg =
+            MultiJointQuinticTrajectory::new(path.last_slice(), &target, &[0.0; 7], &[0.0; 7], 0.5)
+                .unwrap();
+        let mut target_arr = [0.0; armd::rt_core::mailbox::MAX_DOF];
+        target_arr[..path.dof].copy_from_slice(&target);
+        let leg = StagedQuinticLeg {
+            target: target_arr,
+            duration_s: 0.5,
+            power_scale: None,
+        };
+        let start = &inner.commanded_positions;
+        let payload = match owner {
+            Owner::Legacy => MacroChildPayload::LegacyCartesian {
+                spec,
+                start: start.clone(),
+                input,
+                resolved: ResolvedCartesianLegs {
+                    expected_duration_s: path.duration + 1.0,
+                    path,
+                    approach_leg: Some(PreparedApproachLeg {
+                        seg,
+                        target: target.to_vec(),
+                        power_scale: None,
+                        staged: leg,
+                    }),
+                    outcome: None,
+                },
+                lock_j7_hold: false,
+            },
+            Owner::Executor => pin(prepare_child_cartesian_slot_with_options(
+                start,
+                &path,
+                None,
+                Some(leg),
+                false,
+                spec,
+            )
+            .unwrap()),
+        };
+        let ctx = OwnerCheckCtx {
+            require_rt_feedback: inner.rt_executor_owned,
+            ..OwnerCheckCtx::for_legacy(&inner)
+        };
+        let deadline = ctx.now + Duration::from_secs(10);
+        let stamp = ActionSnapshot::from_inner(&inner, inner.current_admission_stamp(), deadline)
+            .stamp
+            .for_child(parent, deadline);
+        let g = inner.config.gripper_index().unwrap();
+        inner.commanded_positions[g] = -0.5;
+        let target_before = inner.target_positions.clone();
+        let result = install_macro_child(&mut inner, &stamp, &ctx, true, payload);
+        assert_stale(&inner, parent, result, owner);
+        assert_eq!(inner.target_positions, target_before);
+    }
+}
