@@ -30,7 +30,7 @@ impl SupervisorInner {
             budget.max_rx_frames,
             self.release_tx_budget_limit(),
         );
-        self.poll_hardware_with_budget_inner(&mut ledger, Some(budget.deadline), release_deadline.is_some(), now_fn)
+        self.poll_hardware_scoped(&mut ledger, Some(budget.deadline), release_deadline.is_some(), now_fn)
     }
 
     /// Ledger-threaded Step-2 hardware poll owned by [`crate::rt_core::ops::ReleaseEngine`].
@@ -39,10 +39,25 @@ impl SupervisorInner {
         budget: &mut crate::rt_core::budget::ReleaseBudget,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> crate::rt_core::ops::HardwarePoll {
-        self.poll_hardware_with_budget_inner(budget, None, true, now_fn)
+        self.poll_hardware_scoped(budget, None, true, now_fn)
     }
 
-    pub(super) fn poll_hardware_with_budget_inner(
+    fn poll_hardware_scoped(
+        &mut self,
+        budget: &mut crate::rt_core::budget::ReleaseBudget,
+        rx_deadline_override: Option<Instant>,
+        install_tx_cap: bool,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> crate::rt_core::ops::HardwarePoll {
+        let opened = self.begin_driver_release_accounting();
+        let poll = self.poll_hardware_with_budget_inner(budget, rx_deadline_override, install_tx_cap, now_fn);
+        if opened {
+            self.end_driver_release_accounting();
+        }
+        poll
+    }
+
+    fn poll_hardware_with_budget_inner(
         &mut self,
         budget: &mut crate::rt_core::budget::ReleaseBudget,
         rx_deadline_override: Option<Instant>,
@@ -193,9 +208,6 @@ impl SupervisorInner {
         // over-temperature sample arriving on the same poll as confirmed disable or enabling
         // cannot suppress `ThermalTrip`.
         self.check_thermal_protection_inner(was_thermal_active, true);
-        if applied_step2_tx_cap {
-            self.end_driver_step2_release();
-        }
         let _ = self.confirm_background_disable_if_ready();
         let budget_exhausted =
             release_cap_expired || budget.deadline_exceeded(step_now) || rx_exhausted || budget.rx_exhausted();

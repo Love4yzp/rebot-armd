@@ -1060,6 +1060,8 @@ pub trait CoreOps {
     ) -> f64 {
         self.advance_output_with_clock(dt, generation, now_fn, budget.deadline())
     }
+    fn begin_driver_release_accounting(&mut self) {}
+    fn end_driver_release_accounting(&mut self) {}
     /// Resets the single per-release RT workspace certification budget at the release boundary.
     fn begin_release_cert_budget(&mut self) {}
     /// Closes the release-scoped RT workspace certification budget after Step 5 output.
@@ -2243,6 +2245,8 @@ impl CoreOps for SupervisorInner {
         self.charge_driver_budget_after(budget, before, 0, false, 0);
         ts
     }
+    fn begin_driver_release_accounting(&mut self) { SupervisorInner::begin_driver_release_accounting(self); }
+    fn end_driver_release_accounting(&mut self) { SupervisorInner::end_driver_release_accounting(self); }
     fn begin_release_cert_budget(&mut self) { SupervisorInner::begin_release_cert_budget(self); }
     fn end_release_cert_budget(&mut self) { SupervisorInner::end_release_cert_budget(self); }
 
@@ -2858,13 +2862,13 @@ impl ReleaseEngine {
         publish_generation: u64,
         mut pre_commit: impl FnMut(&mut O, &CommitCtx) -> bool,
     ) -> ReleaseReport {
-        self.step_with_pre_commit_budget_with_now(
+        self.step_with_pre_commit_budget(
             core,
             now_fn,
             dt,
             release_deadline,
             publish_generation,
-            |core, ctx, _budget, _now| pre_commit(core, ctx),
+            |core, ctx, _budget| pre_commit(core, ctx),
         )
     }
 
@@ -2880,17 +2884,21 @@ impl ReleaseEngine {
         publish_generation: u64,
         mut pre_commit: impl FnMut(&mut O, &CommitCtx, &mut ReleaseBudget) -> bool,
     ) -> ReleaseReport {
-        self.step_with_pre_commit_budget_with_now(
+        core.begin_driver_release_accounting();
+        let report = self.step_with_pre_commit_budget_with_now(
             core,
             now_fn,
             dt,
             release_deadline,
             publish_generation,
             |core, ctx, budget, _now| pre_commit(core, ctx, budget),
-        )
+        );
+        core.end_driver_release_accounting();
+        report
     }
 
-    fn step_with_pre_commit_budget_with_now<O: CoreOps>(
+    /// Window 1. The caller owns driver accounting through any Window 2 wake.
+    pub(crate) fn step_with_pre_commit_budget_with_now<O: CoreOps>(
         &mut self,
         core: &mut O,
         mut now_fn: impl FnMut() -> Instant,
@@ -3475,6 +3483,7 @@ impl<O: CoreOps> ReleaseFixture<O> {
         let owner_started = now_fn();
         let owner_deadline = owner_started + period;
         let next_gen = self.engine.releases() + 1;
+        self.core.begin_driver_release_accounting();
         #[cfg(not(target_arch = "wasm32"))]
         let mut report = self.engine.step_with_pre_commit_budget_with_now(
             &mut self.core,
@@ -3488,7 +3497,9 @@ impl<O: CoreOps> ReleaseFixture<O> {
             },
         );
         #[cfg(target_arch = "wasm32")]
-        let mut report = self.engine.step(&mut self.core, &mut now_fn, self.dt, owner_deadline, next_gen);
+        let mut report = self.engine.step_with_pre_commit_budget_with_now(
+            &mut self.core, &mut now_fn, self.dt, owner_deadline, next_gen, |_, _, _, _| false,
+        );
         // Extra sub-release hardware services in Window 2 (bounded to MAX_SERVICE_WAKES = 1):
         // - Transition and watchdog-hold polls run only if sleep + poll + tail can complete before
         //   `owner_deadline - margin` (`wake_budget.transition_start_cutoff`, bounded by
@@ -3538,6 +3549,7 @@ impl<O: CoreOps> ReleaseFixture<O> {
                 }
             }
         }
+        self.core.end_driver_release_accounting();
         // Sample `now_fn` strictly AFTER Window 2 wakes and BEFORE advancing to `fixture_deadline`
         // so callers timing full release duration observe all Window 2 sleep + poll work.
         let _ = now_fn();

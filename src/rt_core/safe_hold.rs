@@ -446,15 +446,24 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
+        if let Some(rt) = drv.rt_ext_mut() {
+            rt.begin_release_accounting();
+        }
         let dof = self.dof.min(MAX_DOF);
         // 1. Conservative driver-clock-first release cap; reject expired cutoffs before staging.
         let Some(owner_cap) = release_deadline.checked_sub(self.tx_publish_margin) else {
+            if let Some(rt) = drv.rt_ext_mut() {
+                rt.end_release_accounting();
+            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };
         let Ok((drv_now, _, drv_cap)) =
             translate_driver_cutoff_conservative(drv, owner_cap, now_fn)
         else {
+            if let Some(rt) = drv.rt_ext_mut() {
+                rt.end_release_accounting();
+            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };

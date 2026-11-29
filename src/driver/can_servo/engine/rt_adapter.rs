@@ -73,7 +73,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.rt_tx_used.motion = self.rt_tx_used.motion.saturating_add(1);
             return true;
         };
-        if !self.rt_tx_used.accounting_active && !self.in_active_control_release() {
+        if !self.rt_tx_used.accounting_active {
             return true;
         }
         let limit = self.exempt_tx_limit(class);
@@ -83,6 +83,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
         *attempts += 1;
         true
+    }
+
+    /// Per-axis acceptance bit written by the legacy feedback correlator.
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn legacy_disarm_sample_accepted(&self, axis: usize) -> bool {
+        self.motor_disarmed_after_enable[axis]
     }
 
     fn torque_observation(&self, axis: usize) -> TorqueEvidence {
@@ -167,10 +174,22 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         }
     }
 
-    fn begin_release(&mut self, io: ReleaseIo) {
-        self.begin_control_release(io.release_seq);
-        self.rt_tx_used.accounting_active = true;
+    fn begin_release_accounting(&mut self) -> bool {
+        if self.rt_tx_used.accounting_active {
+            return false;
+        }
+        self.rt_tx_used = TxUsed { accounting_active: true, ..TxUsed::default() };
         self.rt_begin_rx_empty_seq = self.rx_empty_seq;
+        true
+    }
+
+    fn end_release_accounting(&mut self) {
+        self.rt_tx_used.accounting_active = false;
+    }
+
+    fn begin_release(&mut self, io: ReleaseIo) {
+        self.begin_release_accounting();
+        self.begin_control_release(io.release_seq);
         self.set_tx_release_deadline(Some(io.tx_cutoff));
         self.sync_release_budget_limits(io.rx_remaining, io.tx_remaining);
     }
@@ -182,7 +201,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
             exempt_tx: self.rt_tx_used.exempt,
             rx_drained: self.last_read_drained && self.rx_empty_seq > self.rt_begin_rx_empty_seq,
         };
-        self.rt_tx_used.accounting_active = false;
+        self.end_release_accounting();
         self.set_tx_release_deadline(None);
         used
     }

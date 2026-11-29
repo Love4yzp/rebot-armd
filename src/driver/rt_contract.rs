@@ -108,6 +108,13 @@ pub enum StopOutput {
 pub trait RtDriverExt {
     fn rt_io_bounds(&self) -> RtIoBounds;
 
+    /// Opens exemption accounting before any owner I/O. Returns whether this
+    /// caller opened the scope, so nested polling can leave it to the owner.
+    fn begin_release_accounting(&mut self) -> bool { false }
+
+    /// Closes exemption accounting without touching the TX cutoff.
+    fn end_release_accounting(&mut self) {}
+
     /// Begins a release. Each TX started, including a failed attempt, and each
     /// RX unit processed or discarded consumes an allowance. A zero allowance
     /// permits no new budgeted I/O. Declared exempt TX classes have their own

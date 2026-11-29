@@ -1395,7 +1395,6 @@ impl SupervisorInner {
         let Some(owner_cap) = release_deadline.checked_sub(margin) else {
             return DriverTxCapOutcome::Expired;
         };
-        let release_seq = self.control_release_seq;
         let Some(d) = self.driver.as_mut() else {
             return DriverTxCapOutcome::NotInstalled;
         };
@@ -1403,13 +1402,11 @@ impl SupervisorInner {
             match translate_driver_cutoff_conservative(driver, owner_cap, now_fn) {
                 Ok((_, _, cap)) => {
                     if let Some(budget) = budget {
-                        if let Some(rt) = driver.rt_ext_mut() {
-                            rt.begin_release(crate::driver::rt_contract::ReleaseIo {
-                                release_seq,
-                                tx_cutoff: cap,
-                                rx_remaining: budget.rx_remaining(),
-                                tx_remaining: budget.tx_remaining(),
-                            });
+                        if driver.rt_ext().is_some() {
+                            driver.set_tx_release_deadline(Some(cap));
+                            driver.tx_mut().sync_release_budget_limits(
+                                budget.rx_remaining(), budget.tx_remaining(),
+                            );
                             return DriverTxCapOutcome::Installed;
                         }
                     }
@@ -1422,11 +1419,19 @@ impl SupervisorInner {
         .unwrap_or(DriverTxCapOutcome::NotInstalled)
     }
 
-    pub(crate) fn end_driver_step2_release(&mut self) {
+    pub(crate) fn begin_driver_release_accounting(&mut self) -> bool {
+        self.driver.as_mut().is_some_and(|d| {
+            d.try_with_mut(|driver| {
+                driver.rt_ext_mut().is_some_and(|rt| rt.begin_release_accounting())
+            }).unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn end_driver_release_accounting(&mut self) {
         if let Some(d) = self.driver.as_mut() {
             let _ = d.try_with_mut(|driver| {
                 if let Some(rt) = driver.rt_ext_mut() {
-                    let _ = rt.end_release();
+                    rt.end_release_accounting();
                 }
             });
         }

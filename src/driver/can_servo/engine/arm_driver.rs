@@ -125,7 +125,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         if self.control_release_id != release_seq {
             self.control_release_id = release_seq;
             self.release_rx_frames = 0;
-            self.rt_tx_used = Default::default();
+            self.rt_tx_used.motion = 0;
             self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
             self.release_tx_limit = None;
             self.begin_tx_tick();
