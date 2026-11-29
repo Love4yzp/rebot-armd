@@ -10,6 +10,9 @@ use armd::SupervisorInner;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+#[cfg(all(target_os = "linux", feature = "testing"))]
+mod mock_startup_driver;
+
 #[derive(Debug, Default)]
 struct CliArgs {
     follower: Option<String>,
@@ -1340,7 +1343,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 info!("Mounted sim follower (physics simulator at {addr}, B601-DM semantics)");
             }
         }
-        "mock" => info!("Follower configured as mock simulation"),
+        "mock" => {
+            #[cfg(all(target_os = "linux", feature = "testing"))]
+            if let Some(dir) = std::env::var_os("ARMD_MOCK_TEST_STARTUP_DIR") {
+                let disables = std::path::Path::new(&dir).join("disables");
+                if disables.is_file() {
+                    let driver = mock_startup_driver::MockStartupDriver::open(&disables, config_dof)?;
+                    supervisor.try_set_driver(Box::new(driver)).await?;
+                }
+            }
+            info!("Follower configured as mock simulation");
+        }
         _ => unreachable!(),
     }
     let gripper_calib_path = armd::gripper_calib::path_from_env();

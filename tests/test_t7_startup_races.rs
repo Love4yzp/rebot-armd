@@ -755,6 +755,76 @@ mod daemon_socket_tests {
         );
     }
 
+    #[tokio::test]
+    async fn second_sigterm_disables_detached_safe_hold_once_with_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let disables = dir.path().join("disables");
+        File::create(&disables).unwrap();
+        let mut daemon = spawn_held_daemon(dir.path(), true);
+        let listening = "armd API server listening on ";
+        wait_for(dir.path(), || log(dir.path()).contains(listening));
+        assert!(dir.path().join("entered").exists());
+        fs::write(dir.path().join("release"), "").unwrap();
+
+        let daemon_log = log(dir.path());
+        let (_, base_url) = daemon_log.split_once(listening).unwrap();
+        let base_url = base_url.lines().next().unwrap().trim();
+        let url = format!("{base_url}/api/v1/owner/status");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let owner_status = || async {
+            client
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = owner_status().await;
+            if status["safe_hold_state"] == "active" {
+                assert_eq!(status["owner_state"], "failed");
+                assert_eq!(status["detached_safe_hold"], true);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status}: {}", log(dir.path()));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fs::read_to_string(&disables).unwrap(), "");
+
+        let pid = daemon.0.id() as i32;
+        let term = || {
+            // SAFETY: this unreaped child owns the PID.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        };
+        term();
+        wait_for(dir.path(), || log(dir.path()).contains("arm stays held"));
+        let status = owner_status().await;
+        assert_eq!(status["owner_state"], "failed");
+        assert_eq!(status["detached_safe_hold"], true);
+        assert_eq!(status["safe_hold_state"], "active");
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&disables).unwrap(), "");
+
+        term();
+        let status = wait_exit(dir.path(), &mut daemon);
+        assert_eq!(status.code(), Some(1), "{}", log(dir.path()));
+        assert_eq!(
+            fs::read_to_string(&disables).unwrap(),
+            "DisableProtective { reason: ProcessExit }\n",
+            "{}",
+            log(dir.path()),
+        );
+    }
+
     #[test]
     fn late_disarmed_daemon_exits_and_k92_restart_starts_a_new_owner() {
         let dir = tempfile::tempdir().unwrap();
