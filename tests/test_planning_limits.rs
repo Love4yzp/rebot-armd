@@ -598,8 +598,9 @@ fn quintic_certificate_handles_boundaries_overshoot_and_tampered_coeffs() {
 /// passes with `v0 = 0` at `J3 = 0.03998`, then an allowed live state change occurs before commit —
 /// (a) sub-threshold live velocity `v0 = +0.0008 < 1e-3` at the SAME starting position causing
 /// quintic overshoot past `0.04`, and (b) start drift `+8e-5 < START_TOLERANCE` moving live start
-/// to `0.04006 > 0.04`. BOTH Legacy and RT Executor commit paths refuse with `IK_UNREACHABLE`
-/// naming `joint_3` and `0.04` and start zero motion.
+/// to `0.04006 > 0.04`. Legacy rebuilds from live state and refuses with `IK_UNREACHABLE`.
+/// With workspace certification enabled, the RT executor installs the staged curve with its
+/// original start and velocity.
 #[test]
 fn commit_time_velocity_drift_uses_owner_specific_start() {
     let mut cfg = ArmConfig::rebot_dm();
