@@ -47,6 +47,13 @@ function setText(el, txt) { if (el.textContent !== txt) el.textContent = txt; }
 function setCls(el, cls) { if (el.className !== cls) el.className = cls; }
 const fmtDeg = (rad) => { const d = rad * DEG; return (d >= 0 ? '+' : '−') + Math.abs(d).toFixed(1); };
 let lastUi = 0;
+// Text of the release notice: why control was released (reconnect, lease timeout, armd restart), the arm state
+// from fresh telemetry, and what to do next; `holder` is another client holding the lease now, or null.
+function leaseReleasedText(holder) {
+  const reason = S.leaseReleased?.reason, arm = connArmText(S.obs);
+  if (holder != null) return t(reason === 'restart' ? 'lease.released.restart_other' : 'lease.released.other', { who: leaseHolderDetail(holder), arm });
+  return t(reason === 'restart' ? 'lease.released.restart' : reason === 'expired' ? 'lease.released.expired' : 'lease.released.reconnect', { arm });
+}
 function frame(ts) {
   requestAnimationFrame(frame);
   const live = isLive();
@@ -109,7 +116,7 @@ function frame(ts) {
   const showReleased = fresh && !leaseOp && S.leaseGeneration == null && S.leaseReleased != null;
   $('lease-released').hidden = !showReleased;
   if (showReleased) {
-    setText($('lease-released-txt'), holder != null ? t('lease.released.other', { who: leaseHolderDetail(holder), arm: connArmText(S.obs) }) : t(S.leaseReleased.reason === 'expired' ? 'lease.released.expired' : 'lease.released.reconnect', { arm: connArmText(S.obs) }));
+    setText($('lease-released-txt'), leaseReleasedText(holder));
     $('btn-retake').disabled = holder != null || !fresh || !!leaseOp;
   }
 

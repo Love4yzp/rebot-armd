@@ -14,7 +14,9 @@
 // - observations without a boolean is_torqued are not accepted: the warning stays, no arm-state notice,
 //   the backoff is not reset;
 // - the lost status counts down to the next retry and "reconnect now" retries at once;
-// - phone expert layout (400 px): the header badge carries the warning.
+// - phone expert layout (400 px): the header badge carries the warning;
+// - armd restart on the same port (new boot_id): the release notice names the restart for the page that held
+//   control and for a read-only viewer, from fresh telemetry, and no acquire_lease is sent before "Take control".
 // Screenshots (zh) and the page console go to SHOT_DIR (default: a temp dir).
 // Run: cargo build --bin armd && node tests/test_cockpit_reconnect_playwright.js
 'use strict';
@@ -103,8 +105,13 @@ async function startArmd(port) {
 async function openCockpit(browser, port, viewport = { width: 1280, height: 800 }) {
   const ctx = await browser.newContext({ viewport, locale: 'zh-CN', hasTouch: viewport.width < 1000 });
   const page = await ctx.newPage();
-  const consoleLines = [], pageErrors = [];
-  page.on('console', (m) => consoleLines.push(`${m.type()}: ${m.text()}`));
+  // consoleUrls[i] is the source URL of consoleLines[i] (for a failed load: the resource that failed).
+  const consoleLines = [], consoleUrls = [], pageErrors = [], failedRequests = [];
+  page.on('console', (m) => { consoleLines.push(`${m.type()}: ${m.text()}`); consoleUrls.push(m.location()?.url || ''); });
+  // Request start times as seen here (Playwright's timing().startTime is 0 for routed requests that fail).
+  const startedAt = new WeakMap();
+  page.on('request', (r) => startedAt.set(r, Date.now()));
+  page.on('requestfailed', (r) => failedRequests.push({ url: r.url(), startedAt: startedAt.get(r) ?? 0, error: r.failure()?.errorText || '' }));
   page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
   page.on('dialog', (d) => { pageErrors.push(`dialog: ${d.message()}`); d.dismiss().catch(() => {}); });
   await page.route('**/*', (route) => {
@@ -141,7 +148,7 @@ async function openCockpit(browser, port, viewport = { width: 1280, height: 800 
     if (p) { await p.server.close().catch(() => {}); await p.ws.close().catch(() => {}); }
   };
   const acquires = (since) => sent.filter((f) => f.ts >= since && f.json?.type === 'acquire_lease');
-  return { ctx, page, link, attempts, acquires, consoleLines, pageErrors };
+  return { ctx, page, link, attempts, acquires, consoleLines, consoleUrls, failedRequests, pageErrors };
 }
 
 const live = (page, timeout = 15000) => page.waitForFunction(
@@ -155,8 +162,27 @@ const releaseNotice = (page) => page.evaluate(() => ({
   txt: document.getElementById('lease-released-txt').textContent.trim(),
 }));
 
+// Box of `sel` once it is the same on two consecutive animation frames (layout settled after a render).
+// Fails when the box still moves after `maxFrames` frames (about 2 s at 60 Hz).
+const settledBox = (page, sel, maxFrames = 120) => page.evaluate(([s, max]) => new Promise((resolve, reject) => {
+  let prev = null, n = 0;
+  const step = () => {
+    const r = document.querySelector(s).getBoundingClientRect(), cur = `${r.x},${r.y},${r.width},${r.height}`;
+    if (cur === prev) resolve({ x: r.x, y: r.y, width: r.width, height: r.height });
+    else if (++n > max) reject(new Error(`${s} still moving after ${max} frames (last box ${cur})`));
+    else { prev = cur; requestAnimationFrame(step); }
+  };
+  requestAnimationFrame(step);
+}), [sel, maxFrames]);
+// The release notice sits above the enable button: wait until it is hidden and takes no space.
+const releaseCollapsed = (page, timeout = 5000) => page.waitForFunction(() => {
+  const e = document.getElementById('lease-released');
+  return e.hidden && e.getBoundingClientRect().height === 0;
+}, null, { timeout });
+
 async function holdEnable(page) {
-  const b = await (await page.waitForSelector('#btn-enable', { state: 'visible' })).boundingBox();
+  await page.waitForSelector('#btn-enable', { state: 'visible' });
+  const b = await settledBox(page, '#btn-enable');
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
   await page.mouse.down(); await sleep(750); await page.mouse.up();
   await page.waitForFunction(() => S.state === 'Armed' && S.leaseGeneration != null && S.obs?.is_torqued === true, null, { timeout: 6000 });
@@ -177,24 +203,33 @@ const gapsOf = (times) => times.slice(1).map((t, i) => t - times[i]);
 async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   const port = await freePort();
-  const armd = await startArmd(port);
+  const armd = { cur: await startArmd(port) };
+  // Stops armd and starts a new armd process (a new boot_id) on the same port.
+  // Returns the window [downAt, upAt] (ms since epoch) in which no armd answered on the port.
+  armd.restart = async () => {
+    const old = armd.cur; armd.cur = null;
+    const downAt = Date.now();
+    await old.stop();
+    armd.cur = await startArmd(port);
+    return { downAt, upAt: Date.now() };
+  };
   let browser = null, cp = null;
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROME || undefined, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     cp = await openCockpit(browser, port);
-    await scenarios(browser, port, cp);
+    await scenarios(browser, port, cp, armd);
   } finally {
     if (cp) await cp.ctx.close().catch(() => {});
     if (browser) await browser.close().catch(() => {});
-    await armd.stop();
+    if (armd.cur) await armd.cur.stop();
   }
 }
 
-// ONLY=silent,resume,torque,countdown,phone,armtext runs just those cases (skips 1-4); default: all.
+// ONLY=silent,resume,torque,countdown,phone,armtext,restart runs just those cases (skips 1-4); default: all.
 const ONLY = process.env.ONLY ? new Set(process.env.ONLY.split(',')) : null;
 const want = (name) => !ONLY || ONLY.has(name);
 
-async function scenarios(browser, port, cp) {
+async function scenarios(browser, port, cp, armd) {
   const { page, link, attempts } = cp;
   if (ONLY) await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
   if (!ONLY) {
@@ -241,8 +276,8 @@ async function scenarios(browser, port, cp) {
     assert(ls2.cls.includes('is-released') && !ls2.cls.includes('is-lost'), `after recovery: ${JSON.stringify(ls2)}`);
     await page.screenshot({ path: path.join(SHOT_DIR, 's3_reconnected_released_zh.png') });
     await sleep(2000);
-    assert.equal(cp.acquires(tCut).length, 0, 'acquire_lease before explicit retake');
     assert.equal(await page.evaluate(() => S.leaseGeneration), null);
+    assert.equal(cp.acquires(tCut).length, 0, 'acquire_lease before explicit retake');
     const tRetake = Date.now();
     await page.click('#btn-retake');
     await page.waitForFunction(() => S.leaseGeneration != null && document.getElementById('lease-released').hidden, null, { timeout: 5000 });
@@ -252,6 +287,8 @@ async function scenarios(browser, port, cp) {
     log(`PASS recovery: read-only, notice "${rel.txt}", retake sent 1 acquire_lease`);
 
     // 3. Retry counter reset by the valid observation; a quick clean reconnect while torqued says so.
+    // The enable button moves up when the notice collapses: press it only after the collapse.
+    await releaseCollapsed(page);
     await holdEnable(page);
     const tDrop = Date.now(), n1 = attempts.length;
     await link.pair.ws.close();
@@ -267,6 +304,7 @@ async function scenarios(browser, port, cp) {
     log(`PASS reset: first retry after ${firstGap} ms; notice "${rel3.txt}" matches telemetry (torqued=${obs3.t})`);
 
     // 4. A park this page asked for (action park done, torque off) is the evidence for "parked".
+    assert.equal(cp.acquires(tDrop).length, 0, 'acquire_lease after the drop before explicit retake');
     await page.click('#btn-retake');
     await page.waitForFunction(() => S.leaseGeneration != null, null, { timeout: 5000 });
     await page.evaluate(() => api('/api/v1/motion/unload', undefined, { quiet: true }));
@@ -287,6 +325,7 @@ async function scenarios(browser, port, cp) {
   if (want('countdown')) await countdownAndReconnectNow(page, link, attempts, cp.acquires);
   if (want('phone')) await phoneExpert(browser, port);
   if (want('armtext')) { await live(page); await armTextCases(page, port, link); }
+  if (want('restart')) await armdRestart(browser, port, cp, armd);
 
   assert.deepEqual(cp.pageErrors, [], 'page errors');
   const errors = cp.consoleLines.filter((l) => l.startsWith('error:'));
@@ -444,6 +483,113 @@ async function armTextCases(page, port, link) {
   } finally {
     otherWs.close();
     await waitFor(async () => (await getObs(port)).lease_holder === null, { timeoutMs: 5000, intervalMs: 50, label: 'other client lease released' }).catch(() => {});
+  }
+}
+
+// 10. armd restarts on the same port. The page that held control and a read-only viewer both get the restart
+//     notice once the new armd's telemetry arrives (its boot_id differs from the one they saw first); the
+//     arm state comes from the new armd; no acquire_lease is sent until "Take control" (exactly one then).
+const RESTART_ZH = 'armd 已重启，之前的控制权已释放。', RESTART_EN = 'armd restarted. Any previous control was released.';
+async function armdRestart(browser, port, cp, armd) {
+  const { page } = cp;
+  await live(page);
+  await page.evaluate(() => setLang('zh'));
+  if (await page.evaluate(() => S.leaseGeneration == null)) {
+    await page.evaluate(() => acquireLeaseDirect());
+    await page.waitForFunction(() => S.leaseGeneration != null, null, { timeout: 5000 });
+  }
+  const viewer = await openCockpit(browser, port);
+  try {
+    await viewer.page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    await live(viewer.page);
+    await viewer.page.evaluate(() => setLang('en'));
+    const before = await page.evaluate(() => S.bootId);
+    assert.match(before || '', /^[0-9a-f]{16}$/, `boot id before restart: ${before}`);
+    assert.equal(await viewer.page.evaluate(() => S.bootId), before, 'viewer saw the same armd run');
+    assert.equal(await viewer.page.evaluate(() => S.leaseReleased), null, 'viewer: no notice before the restart');
+
+    // Toast history of the page that held control: [text, added at, removed at].
+    await page.evaluate(() => {
+      window.__toastLog = [];
+      new MutationObserver((recs) => {
+        for (const r of recs) {
+          for (const n of r.addedNodes) window.__toastLog.push([n._toastMsg, Date.now(), null, n]);
+          for (const n of r.removedNodes) { const e = window.__toastLog.find((x) => x[3] === n && x[2] == null); if (e) e[2] = Date.now(); }
+        }
+      }).observe(document.getElementById('toasts'), { childList: true });
+    });
+    const tRestart = Date.now(), c0 = [cp.consoleLines.length, viewer.consoleLines.length];
+    const down = await armd.restart();
+    const fresh = await getObs(port);
+    for (const p of [page, viewer.page]) {
+      await live(p, 30000);
+      await p.waitForFunction(() => !document.getElementById('lease-released').hidden, null, { timeout: 4000 });
+    }
+    // A local REST request a page started while no armd listened fails with "connection refused" and Chrome logs
+    // it; such a console line is dropped only when its URL matches one of those failed requests (each request
+    // excuses one line). Every other console error stays and fails the run.
+    const refused = 'error: Failed to load resource: net::ERR_CONNECTION_REFUSED';
+    const api = `http://127.0.0.1:${port}/api/`;
+    [cp, viewer].forEach((c, i) => {
+      const excused = c.failedRequests.filter((r) => r.url.startsWith(api) && r.error === 'net::ERR_CONNECTION_REFUSED'
+        && r.startedAt >= down.downAt && r.startedAt <= down.upAt).map((r) => r.url);
+      const keepLines = [], keepUrls = [];
+      for (let j = c0[i]; j < c.consoleLines.length; j++) {
+        const k = c.consoleLines[j] === refused ? excused.indexOf(c.consoleUrls[j]) : -1;
+        if (k >= 0) { excused.splice(k, 1); continue; }
+        keepLines.push(c.consoleLines[j]); keepUrls.push(c.consoleUrls[j]);
+      }
+      c.consoleLines.splice(c0[i], c.consoleLines.length - c0[i], ...keepLines);
+      c.consoleUrls.splice(c0[i], c.consoleUrls.length - c0[i], ...keepUrls);
+    });
+    const after = await page.evaluate(() => S.bootId);
+    assert(after && after !== before, `boot id after restart: ${before} -> ${after}`);
+    assert.equal(await viewer.page.evaluate(() => S.bootId), after);
+
+    // The disconnect toast (it predicts what the old armd does with a torqued arm) was shown when the socket
+    // dropped and is gone once the restart is detected: the restart notice is the only message.
+    const toasts = await page.evaluate(() => ({
+      key: t('toast.lease_expired'),
+      log: window.__toastLog.map(([m, a, r]) => [m, a, r]),
+      now: [...document.getElementById('toasts').children].map((x) => x._toastMsg),
+    }));
+    const drop = toasts.log.find(([m]) => m === toasts.key);
+    assert(drop, `no disconnect toast when the socket dropped: ${JSON.stringify(toasts.log)}`);
+    assert(!toasts.now.includes(toasts.key), `disconnect toast still shown after the restart: ${JSON.stringify(toasts.now)}`);
+    assert(drop[2] != null && drop[2] - drop[1] < 4000, `disconnect toast not removed by the restart (it would time out after 4.2 s): ${JSON.stringify(drop)}`);
+    const rel = await releaseNotice(page);
+    const wantArm = fresh.is_torqued ? TORQUED_ZH : TORQUE_OFF_ZH;
+    assert(rel.txt.startsWith(RESTART_ZH) && rel.txt.includes(wantArm) && rel.txt.includes('重新获取控制权'), `restart notice (zh): ${rel.txt}`);
+    const ls = await leaseStatus(page);
+    assert(ls.cls.includes('is-released') && !ls.cls.includes('is-lost'), `lease status after restart: ${JSON.stringify(ls)}`);
+    assert.equal(await page.evaluate(() => document.getElementById('btn-retake').disabled), false, 'retake enabled after restart');
+    await page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_zh.png') });
+    await page.evaluate(() => setLang('en'));
+    await page.waitForFunction((t) => document.getElementById('lease-released-txt').textContent.trim().startsWith(t), RESTART_EN, { timeout: 2000 });
+    const relEn = await releaseNotice(page);
+    assert(relEn.txt.includes('Check the arm, then click "Take control"'), `restart notice (en): ${relEn.txt}`);
+    await page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_en.png') });
+    await page.evaluate(() => setLang('zh'));
+
+    const relV = await releaseNotice(viewer.page);
+    assert(!relV.hidden && relV.txt.startsWith(RESTART_EN), `read-only viewer restart notice: ${JSON.stringify(relV)}`);
+    await viewer.page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_viewer_en.png') });
+
+    await sleep(2000);
+    assert.equal(await page.evaluate(() => S.leaseGeneration), null);
+    assert.equal(viewer.acquires(tRestart).length, 0, 'viewer acquire_lease after the restart');
+    assert.equal(cp.acquires(tRestart).length, 0, 'acquire_lease after the restart before explicit retake');
+    const tRetake = Date.now();
+    await page.click('#btn-retake');
+    await page.waitForFunction(() => S.leaseGeneration != null && document.getElementById('lease-released').hidden, null, { timeout: 5000 });
+    const acq = cp.acquires(tRetake);
+    assert.equal(acq.length, 1, 'one acquire_lease after explicit retake');
+    assert.equal(acq[0].json.force, false);
+    assert.deepEqual(viewer.pageErrors, [], 'viewer page errors');
+    assert.deepEqual(viewer.consoleLines.filter((l) => l.startsWith('error:')), [], 'viewer console errors');
+    log(`PASS armd restart: disconnect toast removed ${drop[2] - drop[1]} ms after it appeared; boot ${before} -> ${after}, notice "${rel.txt}", viewer "${relV.txt}", 0 acquire_lease until retake, then 1`);
+  } finally {
+    await viewer.ctx.close().catch(() => {});
   }
 }
 

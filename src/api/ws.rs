@@ -13,13 +13,13 @@ use crate::api::rest::ApiError;
 use axum::http::StatusCode;
 
 // ws leaf modules (armd 1.6 RT-core foundation)
+mod boot;
 mod lease;
 mod wire_epoch;
 use wire_epoch::enforce_monotonic_epoch;
 #[doc(hidden)]
 pub mod refusal_log;
-#[allow(unused_imports)]
-use lease::*;
+#[allow(unused_imports)] use lease::*;
 mod motion;
 #[allow(unused_imports)]
 use motion::*;
@@ -2381,7 +2381,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             deferred_losses.push_back((loss_gen, Message::Text(val.to_string().into())));
                             continue;
                         }
-                        let is_control_msg = val.get("type").is_some();
+                        let is_control_msg = boot::stamp(&mut val);
                         let acked_action_id = if val.get("type").and_then(Value::as_str) == Some("command_ack") {
                             val.get("action_id").and_then(Value::as_u64)
                         } else {
@@ -2459,7 +2459,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             last_sent = Some(obs.timestamp);
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
-                        if let Ok(text) = serde_json::to_string(&obs) {
+                        if let Some(text) = boot::observation_text(&obs) {
                             if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                                 if e == WriteErr::Timeout {
                                     let fatal = fatal_rx.try_recv().unwrap_or_else(|_| FatalClose::write_timeout());

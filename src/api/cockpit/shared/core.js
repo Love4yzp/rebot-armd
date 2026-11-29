@@ -215,7 +215,8 @@ const S = {
   obsTs: -Infinity,           // last accepted observation timestamp
   minObsTs: -Infinity,        // post-release monotonic floor so pre-release WS frames cannot overwrite REST snapshot
   controlEpoch: 0,            // monotonic local control-intent epoch
-  leaseReleased: null,        // null | { reason: 'reconnect' | 'expired' }
+  leaseReleased: null,        // null | { reason: 'reconnect' | 'expired' | 'restart' }
+  bootId: null,               // armd boot_id of the last socket's first observation; kept across sockets (page memory only)
   connLost: false,            // a live socket dropped; true until a new socket delivers a valid observation
   lastIntentAt: 0,            // Date.now() of the last control input (idle lease release)
   preemptCooldownUntil: 0,    // Date.now() until which the preempt confirm button stays disabled
@@ -314,6 +315,12 @@ function toast(msg, kind = '', code = '', opts = null) {
   el._toastTimer = setTimeout(() => el.remove(), ms);
   while (box.children.length > 3) { clearTimeout(box.firstChild._toastTimer); box.firstChild.remove(); }
   return el;
+}
+// Removes the toasts showing `msg` (a toast whose statement no longer holds).
+function dismissToast(msg) {
+  const box = $('toasts');
+  if (!box) return;
+  for (const x of [...box.children]) if (x._toastMsg === String(msg)) { clearTimeout(x._toastTimer); x.remove(); }
 }
 function buzz(ms) { if (navigator.vibrate) try { navigator.vibrate(ms); } catch (_) {} }
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (_) {} return null; }
