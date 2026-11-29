@@ -163,15 +163,17 @@ const releaseNotice = (page) => page.evaluate(() => ({
 }));
 
 // Box of `sel` once it is the same on two consecutive animation frames (layout settled after a render).
-const settledBox = (page, sel) => page.evaluate((s) => new Promise((resolve) => {
-  let prev = null;
+// Fails when the box still moves after `maxFrames` frames (about 2 s at 60 Hz).
+const settledBox = (page, sel, maxFrames = 120) => page.evaluate(([s, max]) => new Promise((resolve, reject) => {
+  let prev = null, n = 0;
   const step = () => {
     const r = document.querySelector(s).getBoundingClientRect(), cur = `${r.x},${r.y},${r.width},${r.height}`;
     if (cur === prev) resolve({ x: r.x, y: r.y, width: r.width, height: r.height });
+    else if (++n > max) reject(new Error(`${s} still moving after ${max} frames (last box ${cur})`));
     else { prev = cur; requestAnimationFrame(step); }
   };
   requestAnimationFrame(step);
-}), sel);
+}), [sel, maxFrames]);
 // The release notice sits above the enable button: wait until it is hidden and takes no space.
 const releaseCollapsed = (page, timeout = 5000) => page.waitForFunction(() => {
   const e = document.getElementById('lease-released');
@@ -274,8 +276,8 @@ async function scenarios(browser, port, cp, armd) {
     assert(ls2.cls.includes('is-released') && !ls2.cls.includes('is-lost'), `after recovery: ${JSON.stringify(ls2)}`);
     await page.screenshot({ path: path.join(SHOT_DIR, 's3_reconnected_released_zh.png') });
     await sleep(2000);
-    assert.equal(cp.acquires(tCut).length, 0, 'acquire_lease before explicit retake');
     assert.equal(await page.evaluate(() => S.leaseGeneration), null);
+    assert.equal(cp.acquires(tCut).length, 0, 'acquire_lease before explicit retake');
     const tRetake = Date.now();
     await page.click('#btn-retake');
     await page.waitForFunction(() => S.leaseGeneration != null && document.getElementById('lease-released').hidden, null, { timeout: 5000 });
@@ -302,6 +304,7 @@ async function scenarios(browser, port, cp, armd) {
     log(`PASS reset: first retry after ${firstGap} ms; notice "${rel3.txt}" matches telemetry (torqued=${obs3.t})`);
 
     // 4. A park this page asked for (action park done, torque off) is the evidence for "parked".
+    assert.equal(cp.acquires(tDrop).length, 0, 'acquire_lease after the drop before explicit retake');
     await page.click('#btn-retake');
     await page.waitForFunction(() => S.leaseGeneration != null, null, { timeout: 5000 });
     await page.evaluate(() => api('/api/v1/motion/unload', undefined, { quiet: true }));
@@ -573,9 +576,9 @@ async function armdRestart(browser, port, cp, armd) {
     await viewer.page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_viewer_en.png') });
 
     await sleep(2000);
-    assert.equal(cp.acquires(tRestart).length, 0, 'acquire_lease after the restart before explicit retake');
-    assert.equal(viewer.acquires(tRestart).length, 0, 'viewer acquire_lease after the restart');
     assert.equal(await page.evaluate(() => S.leaseGeneration), null);
+    assert.equal(viewer.acquires(tRestart).length, 0, 'viewer acquire_lease after the restart');
+    assert.equal(cp.acquires(tRestart).length, 0, 'acquire_lease after the restart before explicit retake');
     const tRetake = Date.now();
     await page.click('#btn-retake');
     await page.waitForFunction(() => S.leaseGeneration != null && document.getElementById('lease-released').hidden, null, { timeout: 5000 });
