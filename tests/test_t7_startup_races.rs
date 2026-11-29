@@ -587,6 +587,66 @@ async fn blocked_restore_returning_after_deadline_does_not_start_another_exchang
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_watchdog_fences_blocked_commissioning_and_keeps_driver_custody() {
+    use armd::rt_core::executor::STARTUP_RESTORE_BUDGET;
+
+    let barrier = Arc::new(Barrier::default());
+    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()), true);
+    let caller = {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move {
+            supervisor
+                .start_executor_with_hooks(
+                    ExecutorConfig::for_tests(Duration::from_millis(20)),
+                    PersistTestHooks {
+                        // Give the real watchdog time to diagnose the blocked
+                        // restore before the caller's startup deadline fires.
+                        panic_disable_timeout: Some(Duration::from_secs(3)),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+    };
+    until(|| barrier.entered.load(Ordering::Acquire)).await;
+    let observation = tokio::time::timeout(STARTUP_RESTORE_BUDGET + Duration::from_secs(2), async {
+        loop {
+            let axum::Json(status) =
+                armd::api::rest::get_owner_status(axum::extract::State(supervisor.clone())).await;
+            if status.writer_hung {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let fenced_while_blocked = supervisor.internal_fault_fenced();
+    let estop_while_blocked = supervisor.test_estop_latched();
+    let caller_waiting = !caller.is_finished();
+    barrier.release();
+    let status = observation.expect("watchdog reports the blocked commissioning exchange");
+    assert_eq!(status.effective_owner, "transferring");
+    assert!(status.hold_unconfirmed);
+    assert!(fenced_while_blocked);
+    assert!(estop_while_blocked);
+    assert!(caller_waiting);
+
+    assert!(caller.await.unwrap().is_err());
+    until(|| supervisor.is_detached_safe_hold_active()).await;
+    assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
+    assert_no_commands(&counts);
+    assert_eq!(
+        supervisor
+            .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(1))
+            .await,
+        armd::supervisor::PanicDisableOutcome::Confirmed,
+    );
+    assert_eq!(counts.disable.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.process_exit.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() {
     use axum::http::StatusCode;
     let (supervisor, counts, _) = fixture(None, false, true);

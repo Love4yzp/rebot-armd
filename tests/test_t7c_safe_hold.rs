@@ -23,10 +23,43 @@ struct Feedback {
     writes: AtomicU32,
     foreign_writes: AtomicU32,
     disarm_probes: AtomicU32,
+    transport_opens: AtomicU32,
+    transport_closes: AtomicU32,
+    ordinary_batches: AtomicU32,
+    measured_batches: AtomicU32,
+    held_position: AtomicU32,
+    held_mask: AtomicU32,
+    hold_connection: AtomicU32,
+}
+
+struct ScriptedTransport {
+    script: Arc<Feedback>,
+    connection: u32,
+}
+
+impl ScriptedTransport {
+    fn open(script: Arc<Feedback>) -> Self {
+        let connection = script.transport_opens.fetch_add(1, Ordering::Relaxed) + 1;
+        Self { script, connection }
+    }
+
+    fn record_write(&self) {
+        self.script.writes.fetch_add(1, Ordering::Relaxed);
+        if std::thread::current().name() != Some("armd-control") {
+            self.script.foreign_writes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ScriptedTransport {
+    fn drop(&mut self) {
+        self.script.transport_closes.fetch_add(1, Ordering::Release);
+    }
 }
 
 struct Driver {
     shared: Arc<Feedback>,
+    transport: ScriptedTransport,
     enabled: bool,
 }
 
@@ -94,10 +127,8 @@ impl ArmDriver for Driver {
     }
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
-        self.shared.writes.fetch_add(1, Ordering::Relaxed);
-        if std::thread::current().name() != Some("armd-control") {
-            self.shared.foreign_writes.fetch_add(1, Ordering::Relaxed);
-        }
+        self.transport.record_write();
+        self.transport.script.ordinary_batches.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -106,7 +137,12 @@ impl ArmDriver for Driver {
         mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
-        self.write_joint_targets(targets)?;
+        self.transport.record_write();
+        let trace = &self.transport.script;
+        trace.held_position.store(targets[0].position.to_bits(), Ordering::Relaxed);
+        trace.held_mask.store(mask as u32, Ordering::Relaxed);
+        trace.hold_connection.store(self.transport.connection, Ordering::Relaxed);
+        trace.measured_batches.fetch_add(1, Ordering::Release);
         let mut report = HoldPassReport::empty(targets.len());
         for (axis, status) in report.joint_status.iter_mut().take(report.dof).enumerate() {
             if mask & (1 << axis) != 0 {
@@ -170,10 +206,18 @@ fn fixture_driver() -> (Arc<ArmSupervisor>, Arc<Feedback>) {
         writes: AtomicU32::new(0),
         foreign_writes: AtomicU32::new(0),
         disarm_probes: AtomicU32::new(0),
+        transport_opens: AtomicU32::new(0),
+        transport_closes: AtomicU32::new(0),
+        ordinary_batches: AtomicU32::new(0),
+        measured_batches: AtomicU32::new(0),
+        held_position: AtomicU32::new(0),
+        held_mask: AtomicU32::new(0),
+        hold_connection: AtomicU32::new(0),
     });
     let supervisor = Arc::new(
         ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(Driver {
             shared: shared.clone(),
+            transport: ScriptedTransport::open(shared.clone()),
             enabled: true,
         })),
     );
@@ -429,6 +473,10 @@ async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer(
     shared.paused.store(true, Ordering::Release);
     until(|| shared.entered.load(Ordering::Acquire)).await;
     let disarm_probes_at_block = shared.disarm_probes.load(Ordering::Acquire);
+    let ordinary_at_block = shared.ordinary_batches.load(Ordering::Acquire);
+    let measured_at_block = shared.measured_batches.load(Ordering::Acquire);
+    let late_position = 0.375f32.to_bits();
+    shared.position.store(late_position, Ordering::Release);
     let shutdown_result = {
         let mut request = std::pin::pin!(
             handle.request_shutdown_until(Instant::now() + Duration::from_secs(2))
@@ -453,6 +501,13 @@ async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer(
     assert!(supervisor.internal_fault_fenced());
     assert!(supervisor.test_estop_latched());
     assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+    until(|| shared.measured_batches.load(Ordering::Acquire) > measured_at_block).await;
+    assert_eq!(shared.ordinary_batches.load(Ordering::Acquire), ordinary_at_block);
+    assert_eq!(shared.held_position.load(Ordering::Acquire), late_position);
+    assert_eq!(shared.held_mask.load(Ordering::Acquire), 0b11_1111);
+    assert_eq!(shared.hold_connection.load(Ordering::Acquire), 1);
+    assert_eq!(shared.transport_opens.load(Ordering::Acquire), 1);
+    assert_eq!(shared.transport_closes.load(Ordering::Acquire), 0);
     shutdown(&supervisor, Some(handle)).await;
 }
 
