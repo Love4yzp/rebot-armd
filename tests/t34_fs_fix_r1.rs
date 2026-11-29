@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -14,8 +14,42 @@ use armd::protocol::fashionstar as wire;
 use armd::rt_core::urgent::EstopGate;
 use armd::transport::{DriverClock, MockClock, Transport, TransportError};
 
-struct Line {
+#[derive(Clone)]
+struct ParseClock {
     clock: MockClock,
+    reads_until_tick: Arc<AtomicUsize>,
+}
+
+impl DriverClock for ParseClock {
+    fn clock_id(&self) -> u64 {
+        self.clock.clock_id()
+    }
+
+    fn now(&self) -> Instant {
+        if self
+            .reads_until_tick
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |reads| {
+                reads.checked_sub(1)
+            })
+            == Ok(1)
+        {
+            self.clock.advance(Duration::from_millis(1));
+        }
+        self.clock.now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.clock.sleep(duration);
+    }
+
+    fn yield_now(&self) {
+        self.clock.yield_now();
+    }
+}
+
+struct Line {
+    clock: ParseClock,
+    tick_during_parse: bool,
     input: Vec<u8>,
     next_release: Vec<u8>,
     delay_replies: bool,
@@ -58,6 +92,10 @@ impl Line {
         let n = out.len().min(self.input.len());
         out[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
+        if n != 0 && self.tick_during_parse {
+            self.tick_during_parse = false;
+            self.clock.reads_until_tick.store(3, Ordering::SeqCst);
+        }
         Ok(n)
     }
 
@@ -123,7 +161,11 @@ fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
     let clock = MockClock::new();
     let mut driver = FashionStarArmDriver::new(
         Line {
-            clock: clock.clone(),
+            clock: ParseClock {
+                clock: clock.clone(),
+                reads_until_tick: Arc::new(AtomicUsize::new(0)),
+            },
+            tick_during_parse: false,
             input: Vec::new(),
             next_release: Vec::new(),
             delay_replies: false,
@@ -376,6 +418,34 @@ fn missing_hold_pose_can_be_polled_and_expired_replies_are_discarded() {
     );
     assert_eq!(states[1].position, 0.0);
     assert_eq!(driver.feedback_ages()[1], None);
+    assert_eq!(driver.end_release().rx, 1);
+}
+
+#[test]
+fn angle_expiry_and_feedback_use_the_same_parse_timestamp() {
+    let (mut driver, clock, _) = rig(1);
+    driver.transport_mut().angle = Some(500);
+    let cutoff = begin(&mut driver, &clock, 1, 1);
+    let mut states = Vec::with_capacity(1);
+    driver
+        .read_joint_states_budgeted(&mut states, cutoff, 16)
+        .unwrap();
+    assert_eq!(driver.end_release().tx, 1);
+
+    clock.advance(Duration::from_millis(99));
+    driver.transport_mut().tick_during_parse = true;
+    let cutoff = begin(&mut driver, &clock, 2, 0);
+    assert_eq!(
+        driver
+            .read_joint_states_budgeted(&mut states, cutoff, 16)
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(states[0].position, wire::tenth_deg_to_rad(500));
+    // The reply passed the age check at 99 ms. A later clock read crossed
+    // expiry, so the sample must still be dated at the parse time.
+    assert_eq!(driver.feedback_ages()[0], Some(Duration::from_millis(1)));
     assert_eq!(driver.end_release().rx, 1);
 }
 

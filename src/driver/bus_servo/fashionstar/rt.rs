@@ -770,7 +770,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
 
         let before = self.rt.used.rx;
-        self.rt_expire_angle_queries();
+        self.rt_expire_angle_queries(self.now());
         self.rt.used.rx_drained = false;
         self.rt_drain_input(deadline, before + limit)?;
         if poll_angle
@@ -847,8 +847,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             })
     }
 
-    fn rt_expire_angle_queries(&mut self) {
-        let now = self.now();
+    fn rt_expire_angle_queries(&mut self, now: Instant) {
         let mut expired = false;
         for pending in &mut self.rt.angle_pending {
             if pending.is_some_and(|sent| now.saturating_duration_since(sent) >= STALL_LIMIT) {
@@ -863,10 +862,14 @@ impl<T: Transport> FashionStarArmDriver<T> {
 
     fn rt_drain_input(&mut self, deadline: Instant, rx_cap: u16) -> Result<(), ArmDriverError> {
         let read = self.bounded_io.as_ref().expect("bounded serial").read;
-        while self.rt.used.rx < rx_cap && self.now() < deadline && self.rt.parse_steps < 256 {
+        while self.rt.used.rx < rx_cap && self.rt.parse_steps < 256 {
+            let now = self.now();
+            if now >= deadline {
+                break;
+            }
             self.rt.parse_steps += 1;
-            self.rt_expire_angle_queries();
-            if self.rt_parse_input() {
+            self.rt_expire_angle_queries(now);
+            if self.rt_parse_input(now) {
                 continue;
             }
             if self.rt.read_calls >= MAX_READ_CALLS || self.rt.read_bytes == 256 {
@@ -904,7 +907,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
 
     /// Consume one byte of noise or one whole packet. Incomplete packets remain
     /// in the fixed buffer across releases.
-    fn rt_parse_input(&mut self) -> bool {
+    fn rt_parse_input(&mut self, now: Instant) -> bool {
         let buf = &self.rt.input[..self.rt.input_len];
         if buf.len() < 2 {
             return false;
@@ -914,7 +917,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             && header != fashionstar::FASHIONSTAR_RESPONSE_HEADER
         {
             self.rt_consume(1);
-            self.poison_line(self.now());
+            self.poison_line(now);
             return true;
         }
         if buf.len() < 4 {
@@ -931,7 +934,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 != buf[size - 1]
         {
             self.rt_consume(1);
-            self.poison_line(self.now());
+            self.poison_line(now);
             return true;
         }
         let sample = if length == 3
@@ -951,9 +954,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt_consume(size);
         if let Some((axis, issued, angle)) = sample {
             self.rt.angle_pending[axis] = None;
-            self.rt_accept_angle(axis, issued, angle);
+            self.rt_accept_angle(axis, issued, angle, now);
         } else if header != fashionstar::FASHIONSTAR_REQUEST_HEADER {
-            self.poison_line(self.now());
+            self.poison_line(now);
         }
         true
     }
@@ -963,8 +966,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt.input_len -= size;
     }
 
-    fn rt_accept_angle(&mut self, axis: usize, issued: Instant, angle: i16) {
-        let at = self.now();
+    fn rt_accept_angle(&mut self, axis: usize, issued: Instant, angle: i16, at: Instant) {
         let position = fashionstar::tenth_deg_to_rad(angle);
         if self.last_feedback_instant[axis].is_none_or(|prev| {
             at.saturating_duration_since(prev) > STOPPED_DISABLE_FEEDBACK_MAX_AGE
