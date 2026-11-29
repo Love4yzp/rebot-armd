@@ -34,7 +34,7 @@ use crate::rt_core::ids::ArmId;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::{
     static_code, tool_digest_hash, CommitCtx, CommitRefusal, Committed, EpisodeRef, PathKind,
-    PlanSlot, Primitive, START_TOLERANCE,
+    PlanSlot, Primitive,
 };
 use crate::rt_core::publish::{PublishedOwnerMeta, Snapshot};
 use crate::safety::{BoundedText, SafetyError, SafetyState};
@@ -1052,15 +1052,9 @@ fn check_action_authority_ex(
     Ok(())
 }
 
-/// **Single entry point for start-position freshness** (finite full-DOF check across arm and
-/// gripper against [`START_TOLERANCE`]), shared by BOTH Legacy and RT Executor owners.
+/// Strict start-position freshness for both owners.
 pub fn check_start_fresh(commanded: &[f32], prepared_start: &[f32]) -> Result<(), ActionRefusal> {
-    if prepared_start.len() != commanded.len()
-        || prepared_start.iter().zip(commanded).any(|(s, c)| !s.is_finite() || !c.is_finite() || (s - c).abs() >= START_TOLERANCE)
-    {
-        return Err(ActionRefusal::new("PLAN_STALE"));
-    }
-    Ok(())
+    SupervisorInner::start_matches(prepared_start, commanded, None).then_some(()).ok_or(ActionRefusal::new("PLAN_STALE"))
 }
 
 /// Fences the certified `measured_positions` baseline at install when a workspace policy is active:
@@ -4775,17 +4769,9 @@ pub struct InstalledMacroChild {
 
 /// **6. ONE owner-side install for `InstallChild` (A7)**.
 ///
-/// Enforces IN EXACT ORDER before ANY mutation:
-/// 1. `check_action_authority` (arm, boot, child deadline, stop, epoch, lease, revisions,
-///    `parent_generation`, `config_inhibited`, RT feedback, A1 `ClosedConnections`/`ClosedBitset`/`ConsumedStamps`).
-/// 2. Parent identity (`spec.ticket.parent.0 == stamp.parent_generation != 0`) and live parent (`macro_alive`).
-/// 3. Parent macro deadline (`run.deadline.is_some_and(|d| ctx.now > d)` -> `DEADLINE_EXPIRED` BEFORE A1 consumption!).
-/// 4. Strict monotonic child sequence (`run.next_child_seq() == Some(spec.ticket.child_seq)` -> else `PLAN_STALE`, never wraps!).
-/// 5. No child currently running or settling (`!inner.macro_child_running(parent_id)` -> else `MOTION_BUSY`).
-/// 6. Start-position freshness (`check_start_fresh` -> else `PLAN_STALE`).
-/// 7. Structural payload validation.
-/// 8. Single-use A1 admission consumption (`consume_action_admission`).
-/// 9. Child installation + contact guard + RT child deadline bounded by parent deadline.
+/// Authority, parent identity and deadline, child sequence, quiescence, start freshness,
+/// and payload are checked in order before consuming admission and installing the child.
+/// The child deadline is bounded by the parent's deadline.
 pub fn install_macro_child(
     inner: &mut SupervisorInner,
     stamp: &ActionStamp,
@@ -4803,11 +4789,13 @@ pub fn install_macro_child(
         MacroChildPayload::LegacyCartesian {
             spec,
             start,
-            input,
-            resolved,
+            mut input,
+            mut resolved,
             lock_j7_hold,
         } => {
-            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start)
+            let hold_j7 = (!lock_j7_hold && resolved.approach_leg.is_none())
+                .then(|| inner.cartesian_child_hold_j7(&start, &resolved.path.q)).flatten();
+            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, hold_j7)
                 .map_err(|r| r.into_arm_error(inner))?;
             check_cartesian_path_planning_legacy(inner, &inner.commanded_positions, &resolved.path)?;
             if let Some(leg) = resolved.approach_leg.as_ref() {
@@ -4844,6 +4832,12 @@ pub fn install_macro_child(
                     return Err(ActionRefusal::new("INVALID_COMMAND").into_arm_error(inner));
                 }
             }
+            if let Some(g) = hold_j7 {
+                if !input.j7.is_finite() { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(inner)); }
+                // The legacy path installer rechecks PlanInput and validates the sampled endpoint.
+                input.j7 = inner.commanded_positions[g];
+                resolved.path.q.last_mut().expect("hold requires path samples")[g] = input.j7;
+            }
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,
@@ -4862,7 +4856,7 @@ pub fn install_macro_child(
                 resolved.path,
                 approach_seg,
                 resolved.outcome.as_ref(),
-                lock_j7_hold,
+                lock_j7_hold || hold_j7.is_some(),
             ) {
                 Ok(d) => d,
                 Err(e) => {
@@ -4891,7 +4885,7 @@ pub fn install_macro_child(
             prepared,
             checked_joints,
         } => {
-            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start)
+            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, None)
                 .map_err(|r| r.into_arm_error(inner))?;
             if prepared
                 .as_ref()
@@ -5077,7 +5071,7 @@ pub fn install_macro_child(
             max_budget_s,
             extend_pos_force_close_timeout,
         } => {
-            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start)
+            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, None)
                 .map_err(|r| r.into_arm_error(inner))?;
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
@@ -5122,7 +5116,7 @@ pub fn install_macro_child(
             plan,
             tool_digest,
         } => {
-            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start)
+            let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, None)
                 .map_err(|r| r.into_arm_error(inner))?;
             if tool_digest_hash(&inner.config.active_tool.config_digest) != tool_digest {
                 return Err(ActionRefusal::new("TOOL_MISMATCH").into_arm_error(inner));
@@ -5187,6 +5181,7 @@ fn precheck_macro_child(
     ctx: &OwnerCheckCtx,
     spec: &ChildSpec,
     start: &[f32],
+    hold_j7: Option<usize>,
 ) -> Result<u64, ActionRefusal> {
     let id = spec.ticket.parent.0;
     if id == 0 || id != stamp.parent_generation {
@@ -5212,7 +5207,7 @@ fn precheck_macro_child(
     if inner.macro_child_running(id) {
         return Err(ActionRefusal::new("MOTION_BUSY"));
     }
-    check_start_fresh(&inner.commanded_positions, start)?;
+    if !SupervisorInner::start_matches(start, &inner.commanded_positions, hold_j7) { return Err(ActionRefusal::new("PLAN_STALE")); }
     Ok(id)
 }
 
@@ -5262,7 +5257,13 @@ fn install_macro_child_slot_rt(
     if dof == 0 || dof > MAX_DOF {
         return Err(CommitRefusal::code("INVALID_COMMAND"));
     }
-    let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start_arr[..dof])
+    let start = &start_arr[..dof];
+    let hold_j7 = match staged {
+        StagedAction::Cartesian { approach_then: None, lock_j7_hold: false, .. } =>
+            inner.cartesian_child_hold_j7(start, slot.path.samples()),
+        _ => None,
+    };
+    let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, start, hold_j7)
         .map_err(|r| CommitRefusal::code(r.code))?;
     if !matches!(
         staged,
@@ -5288,8 +5289,7 @@ fn install_macro_child_slot_rt(
             }
             inner.validate_prepared_joint_path(dof, &slot.path, duration_s)?;
             let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
-            let mut last_buf = [0.0f32; MAX_DOF];
-            last_buf[..dof].copy_from_slice(last_slice);
+            let last_buf = inner.cartesian_child_endpoint(last_slice, hold_j7);
             let child_id = Some((parent_id, spec.ticket.child_seq));
             if inner.workspace_policy().is_some() {
                 if !has_measured_start { return Err(CommitRefusal::code("PLAN_STALE")); }
@@ -5301,9 +5301,6 @@ fn install_macro_child_slot_rt(
             check_cartesian_path_planning_rt(inner, dof, &inner.commanded_positions, slot.path.samples())?;
             inner.check_prepared_fresh_static(stamp.admission.estop_epoch)?;
             if lock_j7_hold {
-                if approach_then.is_some() {
-                    return Err(CommitRefusal::code("INVALID_COMMAND"));
-                }
                 if inner.torque_guard.hold.is_some() || inner.power.gov.hold.is_some() {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
@@ -5360,7 +5357,7 @@ fn install_macro_child_slot_rt(
                 this.note_action_power_scale(parent_id, s);
             }
             let arm_dof = this.config.arm_dof();
-            let hold_j7 = if lock_j7_hold { this.config.gripper_index() } else { None };
+            let hold_j7 = if lock_j7_hold { this.config.gripper_index() } else { hold_j7 };
             let base_ref = Reference::Path(
                 motion::PathTrajectory::from_plan_slot(slot, dof, arm_dof, duration_s)
                     .with_hold_j7(hold_j7),

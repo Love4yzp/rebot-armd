@@ -382,11 +382,6 @@ pub fn outcome_of(state: &str, code: Option<&str>) -> Option<Outcome> {
     })
 }
 
-/// The prepared start of a primitive matches `commanded` (every joint, gripper included).
-fn start_matches(start: &[f32], commanded: &[f32]) -> bool {
-    start.len() == commanded.len() && start.iter().zip(commanded).all(|(s, c)| (s - c).abs() < START_TOLERANCE)
-}
-
 /// The state a worker plans from: an owned copy, stamped with the publication sequence and
 /// the authority it is valid under.
 #[derive(Debug, Clone)]
@@ -1575,7 +1570,8 @@ impl CoreOps for SupervisorInner {
         let committed = |r: Result<u64, ArmError>| r.map(|id| Committed::authorized(d, Some(ActionId(id)))).map_err(static_code);
         match kind {
             PathKind::Cartesian => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], path.samples()));
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7) {
                     return Err("PLAN_STALE");
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1592,14 +1588,14 @@ impl CoreOps for SupervisorInner {
                         let admitted = self.check_admission(stamp).map_err(|e| static_code(ArmError::Safety(e)))?;
                         committed(SupervisorInner::install_prepared_path(admitted, epoch, joint_path, power_scale.is_some()).map(|(id, _)| id))
                     }
-                    Some(spec) => self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                    Some(spec) => self.commit_child_install(spec, &start[..n], hold_j7, ctx.now, move |this, id| {
                         let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
-                        SupervisorInner::install_macro_prepared_path(admitted, id, joint_path, power_scale.is_some()).map(drop)
+                        SupervisorInner::install_macro_prepared_path(admitted, id, joint_path, power_scale.is_some(), hold_j7).map(drop)
                     }).map(|parent| Committed::authorized(d, Some(parent))),
                 }
             }
             PathKind::Replay { .. } => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, None) {
                     return Err("PLAN_STALE");
                 }
                 match child {
@@ -1610,9 +1606,9 @@ impl CoreOps for SupervisorInner {
                         committed(SupervisorInner::install_prepared_replay(admitted, prepared).map(|(id, _)| id))
                     }
                     Some(spec) => {
-                        self.commit_child_checks(&spec, &start[..n])?;
+                        self.commit_child_checks(&spec, &start[..n], None)?;
                         let _ = self.validate_prepared_replay(n, path, kind, duration_s, epoch)?;
-                        self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        self.commit_child_install(spec, &start[..n], None, ctx.now, move |this, id| {
                             let prepared = this.prepared_replay_motion(n, path, kind, duration_s, power_scale, epoch)?;
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
                             SupervisorInner::install_macro_prepared_replay(admitted, id, prepared).map(drop)
@@ -1656,7 +1652,8 @@ impl CoreOps for SupervisorInner {
         };
         match kind {
             PathKind::Cartesian => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], slot.path.samples()));
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1678,16 +1675,16 @@ impl CoreOps for SupervisorInner {
                             .map_err(CommitRefusal::code)
                     }
                     Some(spec) => self
-                        .commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        .commit_child_install(spec, &start[..n], hold_j7, ctx.now, move |this, id| {
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
-                            SupervisorInner::install_macro_prepared_path_slot(admitted, id, n, slot, duration_s, power_scale).map(drop)
+                            SupervisorInner::install_macro_prepared_path_slot(admitted, id, n, slot, duration_s, power_scale, hold_j7).map(drop)
                         })
                         .map(|parent| Committed::authorized(d, Some(parent)))
                         .map_err(CommitRefusal::code),
                 }
             }
             PathKind::Replay { approach_duration_s, approach_power_scale, .. } => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, None) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
                 match child {
@@ -1709,7 +1706,7 @@ impl CoreOps for SupervisorInner {
                         committed(SupervisorInner::install_prepared_replay(admitted, prepared).map(|(id, _)| id))
                     }
                     Some(spec) => {
-                        self.commit_child_checks(&spec, &start[..n])?;
+                        self.commit_child_checks(&spec, &start[..n], None)?;
                         let checked = self.validate_prepared_replay(n, &slot.path, kind, duration_s, epoch)?;
                         let prepared = self.prepared_replay_from_slot_preplanned(
                             n,
@@ -1721,7 +1718,7 @@ impl CoreOps for SupervisorInner {
                             approach_duration_s,
                             approach_power_scale,
                         )?;
-                        self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        self.commit_child_install(spec, &start[..n], None, ctx.now, move |this, id| {
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
                             SupervisorInner::install_macro_prepared_replay(admitted, id, prepared).map(drop)
                         })
@@ -3589,8 +3586,8 @@ mod tests {
     fn the_commit_start_check_uses_the_plan_start_threshold() {
         assert_eq!(START_TOLERANCE, crate::motion::PLAN_START_TOL_RAD as f32);
         let t = START_TOLERANCE;
-        assert!(start_matches(&[0.0, 0.0], &[t * 0.5, 0.0]));
-        assert!(!start_matches(&[0.0, 0.0], &[0.0, t]));
+        assert!(SupervisorInner::start_matches(&[0.0, 0.0], &[t * 0.5, 0.0], None));
+        assert!(!SupervisorInner::start_matches(&[0.0, 0.0], &[0.0, t], None));
     }
 
     #[test]

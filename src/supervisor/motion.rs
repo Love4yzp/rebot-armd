@@ -1849,6 +1849,29 @@ impl SupervisorInner {
         limits
     }
 
+    /// Validate the whole start vector, with an optional live-held joint exempt from displacement.
+    pub(crate) fn start_matches(start: &[f32], commanded: &[f32], hold_j7: Option<usize>) -> bool {
+        let tolerance = crate::rt_core::ops::START_TOLERANCE;
+        start.len() == commanded.len() && start.iter().zip(commanded).enumerate().all(|(i, (s, c))| {
+            s.is_finite() && c.is_finite() && (hold_j7 == Some(i) || (s - c).abs() < tolerance)
+        })
+    }
+
+    /// A sampled Cartesian child preserves live J7 only when every sample keeps its staged jaw.
+    pub(crate) fn cartesian_child_hold_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> Option<usize> {
+        self.config.gripper_index().filter(|&g| {
+            g < N && start.get(g).is_some_and(|j7| !samples.is_empty() && samples.iter().all(|q| q[g] == *j7))
+        })
+    }
+
+    /// Copy a path endpoint for safety validation and the owner's target state.
+    pub(crate) fn cartesian_child_endpoint(&self, last: &[f32], hold_j7: Option<usize>) -> [f32; crate::rt_core::mailbox::MAX_DOF] {
+        let mut endpoint = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        endpoint[..last.len()].copy_from_slice(last);
+        if let Some(g) = hold_j7 { endpoint[g] = self.commanded_positions[g]; }
+        endpoint
+    }
+
     /// PLAN_STALE checks shared by every installed plan.
     pub(crate) fn check_plan_fresh(&self, input: &PlanInput) -> Result<(), ArmError> {
         if self.safety.epoch_id() != input.epoch {
