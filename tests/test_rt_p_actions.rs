@@ -204,6 +204,8 @@ fn cert_child_cartesian(snap: &ActionSnapshot, path: &armd::motion::JointPath, p
 #[test]
 fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let (mut fx, mut b, _clock, _stop) = fixture();
+    fx.core.rt_executor_owned = true;
+    fx.core.prewarm_rt_buffers();
 
     // Save a named pose so move_to_pose can resolve it from the snapshot.
     let mut target_pose = INSPECT.to_vec();
@@ -2786,6 +2788,8 @@ async fn review_m11_m12_m13_m14_production_adapters_detached_shell_and_same_side
 
         // Install the SAME prepared slot on RT Executor and run to completion.
         let (mut fx, mut b, _clk, _st) = fixture();
+        fx.core.rt_executor_owned = true;
+        fx.core.prewarm_rt_buffers();
         fx.core.config.backlash_approach = Some(armd::backlash::BacklashApproach::default());
         armd::poses::save(&mut fx.core, &json!({"name": "ss_pose", "positions": target_pose})).unwrap();
         let snap_rt = snap_of(&fx);
