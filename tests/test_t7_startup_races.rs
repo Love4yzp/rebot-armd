@@ -22,7 +22,6 @@ struct Barrier {
 
 impl Barrier {
     fn park(&self) {
-        assert_eq!(std::thread::current().name(), Some("armd-control"));
         self.entered.store(true, Ordering::Release);
         let guard = self.open.lock().unwrap();
         drop(self.ready.wait_while(guard, |open| !*open).unwrap());
@@ -41,6 +40,7 @@ struct Counts {
     motion: AtomicUsize,
     enable: AtomicUsize,
     disable: AtomicUsize,
+    exchanges: AtomicUsize,
 }
 
 struct Driver {
@@ -48,7 +48,16 @@ struct Driver {
     barrier: Option<Arc<Barrier>>,
     refuse_preflight: bool,
     energized: bool,
+    restore: Option<Restore>,
+    _custody: Option<std::fs::File>,
 }
+
+enum Restore {
+    Panic,
+    Block(Arc<Barrier>),
+}
+
+impl armd::driver::CommissioningExt for Driver {}
 
 impl Drop for Driver {
     fn drop(&mut self) {
@@ -57,6 +66,33 @@ impl Drop for Driver {
 }
 
 impl ArmDriver for Driver {
+    fn commissioning_ext(&self) -> Option<&dyn armd::driver::CommissioningExt> {
+        self.restore
+            .as_ref()
+            .map(|_| self as &dyn armd::driver::CommissioningExt)
+    }
+
+    fn reconcile_startup_timeout(
+        &mut self,
+        joint: usize,
+        _: u32,
+        check: &mut dyn FnMut() -> Result<(), ArmDriverError>,
+    ) -> Result<armd::driver::StartupTimeoutOutcome, ArmDriverError> {
+        use armd::driver::StartupTimeoutOutcome;
+        assert_eq!(std::thread::current().name(), Some("armd-control"));
+        self.counts.exchanges.fetch_add(1, Ordering::Relaxed);
+        check()?;
+        match self.restore.as_ref().unwrap() {
+            Restore::Panic => panic!("injected panic inside restore exchange"),
+            Restore::Block(barrier) if joint == 0 => {
+                barrier.park();
+                // Model an exchange that completed despite expiring while blocked.
+                Ok(StartupTimeoutOutcome::AlreadyMatches)
+            }
+            Restore::Block(_) => panic!("another exchange started after the deadline"),
+        }
+    }
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,
@@ -134,6 +170,8 @@ fn fixture(
             barrier,
             refuse_preflight,
             energized,
+            restore: None,
+            _custody: None,
         })),
     );
     (supervisor, counts, MockClock::new())
@@ -165,6 +203,25 @@ async fn until(check: impl Fn() -> bool) {
     }
 }
 
+async fn route(
+    supervisor: &Arc<ArmSupervisor>,
+    method: &str,
+    uri: &str,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    armd::create_router(supervisor.clone(), armd::OperatorAuth::disabled())
+        .oneshot(
+            axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
 async fn rejected(supervisor: Arc<ArmSupervisor>, panic: bool) {
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg.panic_policy = PanicPolicy::StopExecutor;
@@ -191,7 +248,36 @@ fn assert_no_commands(counts: &Counts) {
 
 async fn time_out_driver(refuse_preflight: bool, inspect_hung: bool) {
     let barrier = Arc::new(Barrier::default());
-    let (supervisor, counts, clock) = fixture(Some(barrier.clone()), refuse_preflight, false);
+    #[cfg(target_os = "linux")]
+    let lock_dir = tempfile::tempdir().unwrap();
+    let (supervisor, counts, clock) = if inspect_hung {
+        let counts = Arc::new(Counts::default());
+        #[cfg(target_os = "linux")]
+        let custody = Some(
+            armd::rt_core::executor::StartupDeviceLock::serial_at_for_test(
+                lock_dir.path(),
+                "/dev/null",
+            )
+            .unwrap()
+            .into_file(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let custody = None;
+        counts.opens.fetch_add(1, Ordering::Relaxed);
+        let driver = Driver {
+            counts: counts.clone(),
+            barrier: Some(barrier.clone()),
+            refuse_preflight,
+            energized: false,
+            restore: None,
+            _custody: custody,
+        };
+        let supervisor =
+            Arc::new(ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(driver)));
+        (supervisor, counts, MockClock::new())
+    } else {
+        fixture(Some(barrier.clone()), refuse_preflight, false)
+    };
     hooks(&supervisor, clock.clone(), |_| {
         panic!("late worker settled readiness")
     });
@@ -207,6 +293,11 @@ async fn time_out_driver(refuse_preflight: bool, inspect_hung: bool) {
         assert_eq!(hold.hold_tx_count(), 0);
         assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
         assert_no_commands(&counts);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            contender_open(lock_dir.path()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     barrier.release();
     tokio::time::timeout(
@@ -218,6 +309,17 @@ async fn time_out_driver(refuse_preflight: bool, inspect_hung: bool) {
     assert!(!supervisor.has_detached_safe_hold());
     assert_eq!(counts.closes.load(Ordering::Relaxed), 1);
     assert_no_commands(&counts);
+    #[cfg(target_os = "linux")]
+    if inspect_hung {
+        contender_open(lock_dir.path()).expect("contender opens after writer closes");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn contender_open(directory: &std::path::Path) -> std::io::Result<()> {
+    armd::rt_core::executor::StartupDeviceLock::serial_at_for_test(directory, "/dev/null")?
+        .open(|| std::fs::File::open("/dev/null"))?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -253,16 +355,29 @@ async fn settled_ready_expires_before_activation() {
 async fn activation_refusal_after_staging_never_publishes_admission_endpoint() {
     let (supervisor, counts, clock) = fixture(None, false, false);
     let advancing = clock.clone();
-    let weak = Arc::downgrade(&supervisor);
+    let staged = Arc::new(Barrier::default());
+    let hook_staged = staged.clone();
     hooks(&supervisor, clock, move |final_check| {
         if final_check {
-            let supervisor = weak.upgrade().unwrap();
-            assert_eq!(supervisor.owner_mode(), OWNER_TRANSFERRING);
-            assert!(supervisor.executor_handle().is_none());
+            hook_staged.park();
             advancing.advance(Duration::from_secs(1));
         }
     });
-    rejected(supervisor.clone(), false).await;
+    let caller = tokio::spawn(rejected(supervisor.clone(), false));
+    until(|| staged.entered.load(Ordering::Acquire)).await;
+    assert_eq!(supervisor.owner_mode(), OWNER_TRANSFERRING);
+    assert!(supervisor.executor_handle().is_none());
+    let response = route(&supervisor, "POST", "/api/v1/torque").await;
+    assert_eq!(
+        response.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("EXECUTOR_UNAVAILABLE"));
+    staged.release();
+    caller.await.unwrap();
     until(|| !supervisor.has_detached_safe_hold()).await;
     assert_no_commands(&counts);
 }
@@ -298,13 +413,344 @@ async fn safety_fence_during_transfer_prevents_activation_without_disable() {
     until(|| barrier.entered.load(Ordering::Acquire)).await;
     assert!(supervisor.request_shutdown().await.is_err());
     assert_no_commands(&counts);
-    // Startup observes the same fence set by the shutdown coordinator; the existing
-    // ordinary shutdown entry returns unavailable while the writer is transferring.
-    supervisor
-        .internal_fault_lane()
-        .latch_control_safe_hold_fence();
+    supervisor.revoke_startup_activation();
     barrier.release();
     caller.await.unwrap();
     until(|| !supervisor.has_detached_safe_hold()).await;
     assert_no_commands(&counts);
+}
+
+fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Arc<Counts>) {
+    let counts = Arc::new(Counts::default());
+    counts.opens.store(1, Ordering::Relaxed);
+    let mut config = ArmConfig::default();
+    config.expected_timeout_counts = Some(vec![Some(150); config.dof]);
+    let supervisor = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(Driver {
+        counts: counts.clone(),
+        barrier: None,
+        refuse_preflight: false,
+        energized,
+        restore: Some(restore),
+        _custody: None,
+    })));
+    supervisor
+        .legacy_safe_hold_control()
+        .request_startup_timeout_restore();
+    (supervisor, counts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_panic_keeps_custody_and_second_shutdown_signal_permits_process_exit() {
+    let (supervisor, counts) = restore_fixture(Restore::Panic, true);
+    rejected(supervisor.clone(), false).await;
+    until(|| supervisor.is_detached_safe_hold_active()).await;
+    assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
+    assert!(supervisor
+        .legacy_safe_hold_control()
+        .startup_timeout_restore
+        .get()
+        .is_none());
+
+    let mut signal_seen = false;
+    let deadline = || Instant::now() + Duration::from_secs(1);
+    assert!(!supervisor
+        .request_daemon_shutdown_until(deadline(), &mut signal_seen)
+        .await
+        .unwrap());
+    assert!(supervisor.has_detached_safe_hold());
+    assert_no_commands(&counts);
+    assert!(supervisor
+        .request_daemon_shutdown_until(deadline(), &mut signal_seen)
+        .await
+        .unwrap());
+    assert_eq!(
+        supervisor
+            .emergency_process_exit_disable_until(deadline())
+            .await,
+        armd::supervisor::PanicDisableOutcome::Confirmed,
+    );
+    assert_eq!(counts.disable.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_restore_returning_after_deadline_does_not_start_another_exchange() {
+    let barrier = Arc::new(Barrier::default());
+    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()), false);
+    let clock = MockClock::new();
+    hooks(&supervisor, clock.clone(), |_| {
+        panic!("expired restore activated")
+    });
+    let caller = tokio::spawn(rejected(supervisor.clone(), false));
+    until(|| barrier.entered.load(Ordering::Acquire)).await;
+    clock.advance(Duration::from_secs(5));
+    barrier.release();
+    caller.await.unwrap();
+    until(|| counts.closes.load(Ordering::Relaxed) == 1).await;
+    assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
+    assert_no_commands(&counts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() {
+    use axum::http::StatusCode;
+    let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::default()));
+    supervisor.force_owner_failed_for_mock_test().await.unwrap();
+    // An incomplete handshake reaches Axum's extractor and fails there.
+    assert_eq!(
+        route(&supervisor, "GET", "/api/v1/ws").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        route(&supervisor, "POST", "/api/v1/torque").await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let before = supervisor.estop_state.snapshot().0;
+    let _ = route(&supervisor, "POST", "/api/v1/safety/e_stop").await;
+    assert_eq!(supervisor.estop_state.snapshot(), (before + 1, true));
+}
+
+const K92: &str =
+    include_str!("../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
+
+fn k92_launcher() -> &'static str {
+    let start = K92.find("launch_armd() {").unwrap();
+    let end = K92.find("\nstart() {").unwrap();
+    &K92[start..end]
+}
+
+#[test]
+fn k92_replaces_inherited_config_off_in_the_armd_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("saved.json");
+    let log = dir.path().join("armd.log");
+    std::fs::write(&config, r#"{"arm":{"armd_owner":"legacy"}}"#).unwrap();
+    let script = format!(
+        r#"
+start-stop-daemon() {{
+    while [ "$1" != -a ]; do shift; done
+    shift
+    launcher=$1
+    shift 2
+    "$launcher" "$@"
+}}
+{}
+launch_armd --follower rebot-dm --port 0 --log-dir off --blackbox-dir off --episodes-dir off
+"#,
+        k92_launcher()
+    );
+    let status = std::process::Command::new("bash")
+        .args(["-c", &script])
+        .env("DAEMON", env!("CARGO_BIN_EXE_armd"))
+        .env("LOGFILE", &log)
+        .env("CONFIG_JSON", &config)
+        .env("ARMD_APP_CONFIG", "off")
+        .env_remove("ARMD_RT_OWNER")
+        .env("ARMD_BIND_HOST", "invalid-before-bind")
+        .env("RUST_LOG", "info")
+        .status()
+        .unwrap();
+    assert!(!status.success());
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains("effective=legacy reason=explicit_config"),
+        "{log}"
+    );
+    assert!(log.contains("Invalid ARMD_BIND_HOST"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+mod daemon_socket_tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus};
+
+    struct Daemon(Child);
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn spawn_held_daemon(dir: &Path, refuse: bool) -> Daemon {
+        let log = File::create(dir.join("armd.log")).unwrap();
+        if refuse {
+            fs::write(dir.join("refuse"), "").unwrap();
+        }
+        let child = Command::new(env!("CARGO_BIN_EXE_armd"))
+            .args([
+                "--follower",
+                "mock",
+                "--port",
+                "0",
+                "--log-dir",
+                "off",
+                "--blackbox-dir",
+                "off",
+                "--episodes-dir",
+                "off",
+                "--owner",
+                "executor",
+            ])
+            .env("ARMD_MOCK_TEST_STARTUP_DIR", dir)
+            .env_remove("ARMD_MOCK_TEST_OWNER_MODE")
+            .env("ARMD_APP_CONFIG", "off")
+            .env("ARMD_BIND_HOST", "127.0.0.1")
+            .env("RUST_LOG", "info")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        Daemon(child)
+    }
+
+    fn wait_for(dir: &Path, check: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !check() {
+            assert!(Instant::now() < deadline, "daemon log: {}", log(dir));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn log(dir: &Path) -> String {
+        fs::read_to_string(dir.join("armd.log")).unwrap_or_default()
+    }
+
+    fn wait_exit(dir: &Path, daemon: &mut Daemon) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon stayed alive: {}",
+                log(dir)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn real_sigterm_during_startup_revokes_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = spawn_held_daemon(dir.path(), false);
+        wait_for(dir.path(), || dir.path().join("entered").exists());
+        // SAFETY: the unreaped child owns this PID.
+        assert_eq!(
+            unsafe { libc::kill(daemon.0.id() as i32, libc::SIGTERM) },
+            0
+        );
+        wait_for(dir.path(), || {
+            log(dir.path()).contains("activation revoked")
+        });
+        fs::write(dir.path().join("release"), "").unwrap();
+        let status = wait_exit(dir.path(), &mut daemon);
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), None, "{}", log(dir.path()));
+        assert!(
+            !log(dir.path()).contains("RT executor owns ArmCore"),
+            "{}",
+            log(dir.path())
+        );
+    }
+
+    #[test]
+    fn late_disarmed_daemon_exits_and_k92_restart_starts_a_new_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = spawn_held_daemon(dir.path(), true);
+        let pidfile = dir.path().join("armd.pid");
+        fs::write(&pidfile, daemon.0.id().to_string()).unwrap();
+        wait_for(dir.path(), || {
+            log(dir.path()).contains("armd API server listening")
+        });
+        assert!(dir.path().join("entered").exists());
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        fs::write(dir.path().join("release"), "").unwrap();
+        assert!(
+            wait_exit(dir.path(), &mut daemon).success(),
+            "{}",
+            log(dir.path())
+        );
+        assert!(log(dir.path()).contains("Startup writer closed the confirmed-disarmed transport"));
+
+        let start =
+            &K92[K92.find("\nstart() {").unwrap()..K92.find("\n# Stop only the video").unwrap()];
+        let stop = &K92[K92.find("\nstop() {").unwrap()..K92.find("\nstatus() {").unwrap()];
+        let restart = K92
+            .lines()
+            .find(|line| line.trim_start().starts_with("restart) lock"))
+            .unwrap();
+        let script = format!(
+            r#"
+start-stop-daemon() {{
+    while [ "$1" != -a ]; do shift; done
+    shift
+    launcher=$1
+    shift 2
+    "$launcher" "$@" &
+    echo "$!" > "$PIDFILE"
+}}
+lock() {{ :; }}
+pidof() {{ return 1; }}
+start_wifi() {{ :; }}
+stop_companions() {{ :; }}
+stop_video() {{ :; }}
+start_vision() {{ :; }}
+apply_rt_priorities() {{ :; }}
+register_active_app() {{ :; }}
+cleanup() {{
+    if [ -r "$PIDFILE" ]; then
+        child=$(cat "$PIDFILE")
+        kill -TERM "$child" 2>/dev/null || true
+    fi
+}}
+trap cleanup EXIT
+{launcher}
+{start}
+{stop}
+case restart in
+{restart}
+esac
+"#,
+            launcher = k92_launcher()
+        );
+        let restart_log = dir.path().join("restart.log");
+        let status = Command::new("bash")
+            .args(["-c", &script])
+            .env("NAME", "test-armd")
+            .env("DAEMON", env!("CARGO_BIN_EXE_armd"))
+            .env("PIDFILE", pidfile)
+            .env("LOGFILE", &restart_log)
+            .env("CONFIG_JSON", dir.path().join("config.json"))
+            .env("PROFILE", dir.path().join("no-profile"))
+            .env("FOLLOWER_MODEL", "mock")
+            .env("FOLLOWER_PORT", "/dev/null")
+            .env("PORT", "0")
+            .env("PERSIST_LOG_DIR", dir.path().join("logs"))
+            .env("BLACKBOX_DIR", dir.path().join("blackbox"))
+            .env("EPISODES_DIR", dir.path().join("episodes"))
+            .env("ARMD_RT_OWNER", "executor")
+            .env("ARMD_BIND_HOST", "127.0.0.1")
+            .env("RUST_LOG", "info")
+            .env_remove("ARMD_MOCK_TEST_STARTUP_DIR")
+            .env_remove("ARMD_MOCK_TEST_OWNER_MODE")
+            .status()
+            .unwrap();
+        let restarted = fs::read_to_string(restart_log).unwrap_or_default();
+        assert!(status.success(), "{status}: {restarted}");
+        assert!(
+            restarted.contains("RT executor owns ArmCore"),
+            "{restarted}"
+        );
+        assert!(
+            restarted.contains("armd API server listening"),
+            "{restarted}"
+        );
+    }
 }
