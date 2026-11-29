@@ -9,7 +9,7 @@
 #   - Pushes binary to /userdata/rt-bench via ~/.rpty/bin/fleet push and deletes it on EXIT.
 #   - Verifies armd is running and torque is OFF before benchmarking.
 #   - Runs at normal priority (nice -n 0) with --iters 1000 --period-ms 20 (50 Hz release pacing).
-#   - `--rt-fifo` runs under `chrt -f 79`: ONLY use during a joint session with the user present.
+#   - `--rt-fifo` uses FIFO 79 around each measured release: ONLY use during a joint session with the user present.
 #   - Fails on any RT allocation/free, or if non-sweep workspace work p99 > 5.0 ms.
 #   - Per V5, total composite p99 > 5.0 ms is recorded as a known 1.6.2 V3 parity-sweep overrun
 #     unless `--strict-5ms` is passed (1.6.3 gate).
@@ -35,7 +35,7 @@ Options:
   --iters N         Measured iterations per case (default: 1000)
   --warmup N        Warmup iterations per case (default: 50)
   --period-ms MS    Release pacing period in ms for composites (default: 20)
-  --rt-fifo         Run with `chrt -f 79` (joint session with user present ONLY)
+  --rt-fifo         Use FIFO 79 around measured releases (joint session with user present ONLY)
   --strict-5ms      Fail if total composite p99 > 5.0 ms (incl. parity sweep; 1.6.3 gate)
   --armd-url URL    On-device armd HTTP base URL for torque/diag checks (default: http://127.0.0.1:8080)
   --out FILE        Save raw JSONL output to FILE (default: temporary file)
@@ -184,8 +184,8 @@ echo "[rt-bench] pushing binary to $DEVICE:$REMOTE_BIN..."
 PUSHED=1
 
 if [[ "$RT_FIFO" -eq 1 ]]; then
-    echo "[rt-bench] WARNING: --rt-fifo enabled (chrt -f 79); use only with user present"
-    RUN_CMD="chmod +x $REMOTE_BIN && chrt -f 79 $REMOTE_BIN --iters $ITERS --warmup $WARMUP --period-ms $PERIOD_MS"
+    echo "[rt-bench] WARNING: --rt-fifo enabled (FIFO 79 around measured releases); use only with user present"
+    RUN_CMD="chmod +x $REMOTE_BIN && $REMOTE_BIN --rt-fifo --iters $ITERS --warmup $WARMUP --period-ms $PERIOD_MS"
     SCHED_DESC="SCHED_FIFO prio 79"
 else
     RUN_CMD="chmod +x $REMOTE_BIN && nice -n 0 $REMOTE_BIN --iters $ITERS --warmup $WARMUP --period-ms $PERIOD_MS"

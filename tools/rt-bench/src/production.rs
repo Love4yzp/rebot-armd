@@ -5,7 +5,7 @@ use armd::chain::{
 };
 use armd::kinematics::WorkspaceViolationDetail;
 use armd::model::{ArmConfig, JointLimit, KinematicsModel};
-use armd::rt_core::broker::{BootId, Capacities, ClientId, Submit};
+use armd::rt_core::broker::{BootId, Broker, Capacities, ClientId, RequestId, Submit};
 use armd::rt_core::ops::{Checkpoint, CommitCtx, CoreOps, PlanSlot, ReleaseFixture};
 use armd::rt_core::requests::motion::{
     prepare_motion, stage_jog, MotionPlanSnapshot, MotionRequest,
@@ -173,74 +173,6 @@ impl<'a> ProductionProbe<'a> {
         }
     }
 
-    pub(super) fn sample_release(
-        fixture: &Fixture,
-        caps: RtWorkspaceCaps,
-        pace: impl FnOnce(),
-        work: impl FnOnce() -> WorkSample,
-    ) -> (f64, WorkSample, usize, usize) {
-        let boot = BootId::fresh();
-        let (mut release, mut broker, _, _) =
-            ReleaseFixture::new(owner(fixture), boot, Capacities::default());
-        for _ in 0..4 {
-            release.step();
-        }
-        let snapshot = MotionPlanSnapshot::from_supervisor(&release.core);
-        let mut target = fixture.q_in_a.clone();
-        target[0] += 1e-4;
-        let plan = prepare_motion(&snapshot, &MotionRequest::jog(target, Some(0.4), None))
-            .expect("prewarm jog certification");
-        let now = release.now();
-        let ctx = CommitCtx {
-            arm: release.core.core.id(),
-            boot,
-            now,
-            stop_generation: release.core.current_stop_gen(),
-        };
-        let write = |slot: &mut PlanSlot| stage_jog(slot, &plan.slot);
-        let request = broker
-            .submit(
-                ClientId(0),
-                1,
-                release.core.authority(&ctx),
-                now + Duration::from_secs(5),
-                Submit::Install(&write),
-            )
-            .unwrap();
-        release.core.measured_positions[0] += 1e-4;
-        // Use the deterministic release fixture's output checkpoint to exercise the
-        // calibrated kernel workload inside the measured production release.
-        let output = Arc::new(AtomicBool::new(false));
-        let checkpoint = output.clone();
-        release.on_checkpoint(move |point| {
-            if point == Checkpoint::BeforeOutput {
-                checkpoint.store(true, Ordering::Relaxed);
-            }
-        });
-        let clock = release.clock().clone();
-        let mut work = Some(work);
-        let mut measured_work = None;
-        pace();
-        let ((report, elapsed_us), allocs, frees) = counted(|| {
-            let start = Instant::now();
-            let report = release.step_with_clock(|| {
-                if output.swap(false, Ordering::Relaxed) {
-                    measured_work = Some(work.take().expect("one output checkpoint")());
-                }
-                clock.now()
-            });
-            (report, start.elapsed().as_secs_f64() * 1e6)
-        });
-        assert!(
-            matches!(report.command, Some((id, Ok(_))) if id == request),
-            "{}: prewarmed release must install the jog ({report:?})",
-            fixture.name
-        );
-        assert!((1..=caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
-        assert!(release.core.release_fk_evals_used() >= 3);
-        (elapsed_us, measured_work.expect("output workload ran"), allocs, frees)
-    }
-
     pub(super) fn run(&mut self, input: &mut StepInputs<'_>) -> WorkSample {
         let fx = self.fixture;
         let caps = self.caps;
@@ -368,6 +300,136 @@ impl<'a> ProductionProbe<'a> {
             reserve: caps.fallback_sweep_fks - reserve,
             components: timing,
         }
+    }
+}
+
+pub(super) struct PreparedRelease {
+    release: ReleaseFixture<SupervisorInner>,
+    _broker: Broker<PlanSlot>,
+    request: RequestId,
+    output: Arc<AtomicBool>,
+}
+
+impl PreparedRelease {
+    pub(super) fn new(fixture: &Fixture) -> Self {
+        let boot = BootId::fresh();
+        let (mut release, mut broker, _, _) =
+            ReleaseFixture::new(owner(fixture), boot, Capacities { commands: 1, plans: 1, replies: 2 });
+        for _ in 0..4 {
+            release.step();
+        }
+        let snapshot = MotionPlanSnapshot::from_supervisor(&release.core);
+        let mut target = fixture.q_in_a.clone();
+        target[0] += 1e-4;
+        let plan = prepare_motion(&snapshot, &MotionRequest::jog(target, Some(0.4), None))
+            .expect("prewarm jog certification");
+        let now = release.now();
+        let ctx = CommitCtx {
+            arm: release.core.core.id(),
+            boot,
+            now,
+            stop_generation: release.core.current_stop_gen(),
+        };
+        let write = |slot: &mut PlanSlot| stage_jog(slot, &plan.slot);
+        let request = broker
+            .submit(
+                ClientId(0),
+                1,
+                release.core.authority(&ctx),
+                now + Duration::from_secs(5),
+                Submit::Install(&write),
+            )
+            .unwrap();
+        release.core.measured_positions[0] += 1e-4;
+        // Use the deterministic release fixture's output checkpoint to exercise the
+        // calibrated kernel workload inside the measured production release.
+        let output = Arc::new(AtomicBool::new(false));
+        let checkpoint = output.clone();
+        release.on_checkpoint(move |point| {
+            if point == Checkpoint::BeforeOutput {
+                checkpoint.store(true, Ordering::Relaxed);
+            }
+        });
+        Self { release, _broker: broker, request, output }
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        fixture_name: &str,
+        caps: RtWorkspaceCaps,
+        fifo: bool,
+        work: impl FnOnce() -> WorkSample,
+    ) -> (f64, WorkSample, usize, usize) {
+        let Self { release, request, output, .. } = self;
+        let clock = release.clock().clone();
+        let mut work = Some(work);
+        let mut measured_work = None;
+        let priority = fifo.then(ReleasePriority::raise);
+        let ((report, elapsed_us), allocs, frees) = counted(|| {
+            let start = Instant::now();
+            let report = release.step_with_clock(|| {
+                if output.swap(false, Ordering::Relaxed) {
+                    measured_work = Some(work.take().expect("one output checkpoint")());
+                }
+                clock.now()
+            });
+            (report, start.elapsed().as_secs_f64() * 1e6)
+        });
+        drop(priority);
+        assert!(
+            matches!(report.command, Some((id, Ok(_))) if id == *request),
+            "{}: prewarmed release must install the jog ({report:?})",
+            fixture_name
+        );
+        assert!((1..=caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
+        assert!(release.core.release_fk_evals_used() >= 3);
+        (elapsed_us, measured_work.expect("output workload ran"), allocs, frees)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ReleasePriority {
+    policy: libc::c_int,
+    param: libc::sched_param,
+}
+
+#[cfg(target_os = "linux")]
+impl ReleasePriority {
+    fn raise() -> Self {
+        // PID 0 targets the calling thread. Both parameter pointers refer to initialized structs.
+        unsafe {
+            let policy = libc::sched_getscheduler(0);
+            let mut param = libc::sched_param { sched_priority: 0 };
+            if policy < 0 || libc::sched_getparam(0, &mut param) != 0 {
+                panic!("read scheduler: {}", std::io::Error::last_os_error());
+            }
+            let fifo = libc::sched_param { sched_priority: 79 };
+            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &fifo) != 0 {
+                panic!("enable FIFO for benchmark release: {}", std::io::Error::last_os_error());
+            }
+            Self { policy, param }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ReleasePriority {
+    fn drop(&mut self) {
+        // Restore the calling thread before pacing, assertions or JSON output.
+        if unsafe { libc::sched_setscheduler(0, self.policy, &self.param) } != 0 {
+            eprintln!("restore benchmark scheduler: {}", std::io::Error::last_os_error());
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct ReleasePriority;
+
+#[cfg(not(target_os = "linux"))]
+impl ReleasePriority {
+    fn raise() -> Self {
+        panic!("--rt-fifo requires Linux");
     }
 }
 

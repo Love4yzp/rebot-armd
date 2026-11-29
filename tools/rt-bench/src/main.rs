@@ -142,6 +142,7 @@ struct Cli {
     iters: usize,
     warmup: usize,
     period_ms: u64,
+    rt_fifo: bool,
     case_filter: Option<String>,
 }
 
@@ -150,6 +151,7 @@ fn parse_cli() -> Cli {
         iters: 200,
         warmup: 20,
         period_ms: 0,
+        rt_fifo: false,
         case_filter: None,
     };
     let mut args = std::env::args().skip(1);
@@ -174,6 +176,7 @@ fn parse_cli() -> Cli {
                     .and_then(|s| s.parse().ok())
                     .expect("--period-ms requires a non-negative integer");
             }
+            "--rt-fifo" => cli.rt_fifo = true,
             "--quick" => {
                 cli.iters = 30;
                 cli.warmup = 5;
@@ -184,7 +187,7 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--case SUBSTR]"
+                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--rt-fifo] [--case SUBSTR]"
                 );
                 std::process::exit(0);
             }
@@ -1010,31 +1013,33 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
         let mut non_sweep_us = Vec::with_capacity(cli.iters);
         let mut wake_late_us = Vec::with_capacity(cli.iters);
         let mut comp_samples: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(cli.iters));
+        // Bound the live fixture pool. Each batch's setup and destruction happen outside its
+        // pacing window, which starts only after all of its releases are prewarmed.
+        const RELEASE_BATCH_SIZE: usize = 16;
         let period = Duration::from_millis(cli.period_ms);
-        let mut next_release = Instant::now() + period;
-
-        // Each sample prepares and prewarms its own owner outside the measured release.
-        for _ in 0..cli.iters {
-            let (elapsed, work, release_allocs, release_frees) =
-                production::ProductionProbe::sample_release(
-                    fx,
-                    caps,
-                    || {
-                        if cli.period_ms > 0 {
-                            wake_late_us.push(pace_next(&mut next_release, period));
-                        }
-                    },
-                    || run_one(&mut component_bufs, &mut min_d, &mut detail),
-                );
-            allocs += release_allocs;
-            frees += release_frees;
-            let sample = (work.cells, work.sweep, work.reserve);
-            assert_eq!(*counts.get_or_insert(sample), sample);
-            let comps = work.components;
-            total_us.push(elapsed);
-            non_sweep_us.push((elapsed - comps[3]).max(0.0));
-            for (i, &v) in comps.iter().enumerate() {
-                comp_samples[i].push(v);
+        for first in (0..cli.iters).step_by(RELEASE_BATCH_SIZE) {
+            let mut releases: Vec<_> = (0..(cli.iters - first).min(RELEASE_BATCH_SIZE))
+                .map(|_| production::PreparedRelease::new(fx))
+                .collect();
+            let mut next_release = Instant::now() + period;
+            for release in &mut releases {
+                if cli.period_ms > 0 {
+                    wake_late_us.push(pace_next(&mut next_release, period));
+                }
+                let (elapsed, work, release_allocs, release_frees) =
+                    release.sample(fx.name, caps, cli.rt_fifo, || {
+                        run_one(&mut component_bufs, &mut min_d, &mut detail)
+                    });
+                allocs += release_allocs;
+                frees += release_frees;
+                let sample = (work.cells, work.sweep, work.reserve);
+                assert_eq!(*counts.get_or_insert(sample), sample);
+                let comps = work.components;
+                total_us.push(elapsed);
+                non_sweep_us.push((elapsed - comps[3]).max(0.0));
+                for (i, &v) in comps.iter().enumerate() {
+                    comp_samples[i].push(v);
+                }
             }
         }
         ok &= allocs == 0 && frees == 0;

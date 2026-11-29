@@ -1230,6 +1230,7 @@ name = "rt-bench"
 version = "0.1.0"
 dependencies = [
  "armd",
+ "libc",
  "serde",
  "serde_json",
 ]
