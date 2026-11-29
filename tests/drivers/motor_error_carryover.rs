@@ -1,6 +1,7 @@
 //! Integration tests for clearing carried-over Damiao motor errors latched in motor RAM
 //! across an `armd` restart (FakeBus + DamiaoArmDriver, legacy + RT executor + WS/operator auth).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::collections::VecDeque;

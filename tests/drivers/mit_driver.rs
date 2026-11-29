@@ -2,6 +2,7 @@
 //! deadline fence, and destructive transport faults, on the real `DamiaoArmDriver` over a
 //! fake CAN bus with a deterministic clock. Every transmitted frame is inspected.
 
+#[path = "../mit_support/mod.rs"]
 mod mit_support;
 
 use std::time::Duration;

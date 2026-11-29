@@ -1,6 +1,7 @@
 //! Motor zero calibration (`/api/v1/calibration/motor_zero`, src/motor_zero.rs): checks,
 //! dry run, the run on the mock and sim followers, the log and the invalidation of the
 //! kinematic correction and the camera calibration.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::net::UdpSocket;

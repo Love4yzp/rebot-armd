@@ -31,7 +31,7 @@ fn rs_profile_loads() {
 #[test]
 fn rs_chain_matches_mjcf_fk_and_urdf_energy() {
     let c = profile();
-    let fixture: serde_json::Value = serde_json::from_str(include_str!("fixtures/rs_reference.json")).unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../fixtures/rs_reference.json")).unwrap();
     let (mut dp, mut dr, mut dg) = (0.0f64, 0.0f64, 0.0f64);
     for s in fixture["samples"].as_array().unwrap() {
         let q: Vec<f64> = s["q"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();

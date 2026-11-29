@@ -2,6 +2,7 @@
 //! on the real `DamiaoArmDriver` over the fake CAN bus with a virtual clock. Every transmitted
 //! frame and its fake time is inspected.
 
+#[path = "../mit_support/mod.rs"]
 mod mit_support;
 
 use std::sync::atomic::{AtomicU64, Ordering};
