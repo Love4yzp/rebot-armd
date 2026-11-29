@@ -215,7 +215,8 @@ const S = {
   obsTs: -Infinity,           // last accepted observation timestamp
   minObsTs: -Infinity,        // post-release monotonic floor so pre-release WS frames cannot overwrite REST snapshot
   controlEpoch: 0,            // monotonic local control-intent epoch
-  leaseReleased: null,        // null | { reason: 'reconnect' | 'expired' }
+  leaseReleased: null,        // null | { reason: 'reconnect' | 'expired' | 'restart' }
+  bootId: null,               // armd boot_id of the last socket's first observation; kept across sockets (page memory only)
   connLost: false,            // a live socket dropped; true until a new socket delivers a valid observation
   lastIntentAt: 0,            // Date.now() of the last control input (idle lease release)
   preemptCooldownUntil: 0,    // Date.now() until which the preempt confirm button stays disabled
