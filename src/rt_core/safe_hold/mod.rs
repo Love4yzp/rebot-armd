@@ -77,6 +77,8 @@ pub use crate::model::SafeHoldReason;
 /// Callers off-control read status atomics and may request an explicit `ProcessExit` protective
 /// disable through [`Self::request_process_exit_disable`].
 pub struct SafeHoldControl {
+    pub(crate) progress: std::sync::Arc<super::writer_monitor::WriterProgress>,
+    pub(crate) starting_writer: arc_swap::ArcSwapOption<super::writer_monitor::WriterProgress>,
     pub(crate) endpoint: endpoint::SafeHoldEndpoint,
     epoch: Instant,
     active: AtomicBool,
@@ -121,6 +123,8 @@ impl Default for SafeHoldControl {
 impl SafeHoldControl {
     pub fn new() -> Self {
         Self {
+            progress: std::sync::Arc::new(super::writer_monitor::WriterProgress::new()),
+            starting_writer: arc_swap::ArcSwapOption::empty(),
             endpoint: endpoint::SafeHoldEndpoint::new(),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
@@ -221,8 +225,12 @@ impl SafeHoldControl {
             && self.ticks() == 0
     }
 
+    pub fn writer_hung(&self) -> bool {
+        self.progress.hung()
+    }
+
     pub fn holding_unconfirmed(&self) -> bool {
-        self.startup_worker_hung() || self.holding_unconfirmed.load(Ordering::Acquire)
+        self.writer_hung() || self.startup_worker_hung() || self.holding_unconfirmed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -517,6 +525,7 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
+        ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
         if let Some(estop) = &self.estop_state {
             estop.enter_safe_hold();
         }

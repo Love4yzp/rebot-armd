@@ -30,6 +30,7 @@ pub mod publish;
 pub mod executor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod safe_hold;
+pub(crate) mod writer_monitor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reply_router;
 #[cfg(not(target_arch = "wasm32"))]

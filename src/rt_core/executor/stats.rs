@@ -551,11 +551,23 @@ impl ExecutorStats {
 
     /// A normal-priority thread that logs late steps, at most once per second.
     pub fn spawn_monitor(self: &Arc<Self>, stop: Arc<AtomicBool>) -> std::io::Result<JoinHandle<()>> {
+        self.spawn_monitor_with(move || stop.load(Ordering::Acquire))
+    }
+
+    pub(super) fn spawn_monitor_with(
+        self: &Arc<Self>,
+        mut done: impl FnMut() -> bool + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
         let stats = self.clone();
         thread::Builder::new().name("armd-rt-monitor".into()).spawn(move || {
+            let mut last_log = Instant::now();
             let mut seen = stats.late.load(Ordering::Acquire);
-            while !stop.load(Ordering::Acquire) {
-                thread::park_timeout(Duration::from_secs(1));
+            while !done() {
+                thread::park_timeout(crate::rt_core::writer_monitor::POLL_INTERVAL);
+                if last_log.elapsed() < Duration::from_secs(1) {
+                    continue;
+                }
+                last_log = Instant::now();
                 let late = stats.late.load(Ordering::Acquire);
                 if late != seen {
                     let ms = stats.last_late_us.load(Ordering::Relaxed) as f64 / 1000.0;

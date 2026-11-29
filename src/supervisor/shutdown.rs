@@ -473,6 +473,12 @@ impl ArmSupervisor {
         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn test_estop_latched(&self) -> bool {
+        self.estop_state.is_latched()
+    }
+
     /// Test-only accessor for the monotonic lock-free E-stop request counter.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]

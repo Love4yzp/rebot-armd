@@ -20,6 +20,8 @@ struct Feedback {
     position: AtomicU32,
     paused: AtomicBool,
     entered: AtomicBool,
+    writes: AtomicU32,
+    foreign_writes: AtomicU32,
 }
 
 struct Driver {
@@ -59,6 +61,16 @@ impl ArmDriver for Driver {
         Ok(vec![JointState::default(); 6])
     }
 
+    fn read_joint_states_budgeted(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        max_rx: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        out.resize(6, JointState::default());
+        self.read_joint_states_safe_hold(out, deadline, max_rx)
+    }
+
     fn read_joint_states_safe_hold(
         &mut self,
         out: &mut Vec<JointState>,
@@ -81,6 +93,10 @@ impl ArmDriver for Driver {
     }
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
+        self.shared.writes.fetch_add(1, Ordering::Relaxed);
+        if std::thread::current().name() != Some("armd-control") {
+            self.shared.foreign_writes.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -140,11 +156,13 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     .expect("SAFE-HOLD fixture did not progress");
 }
 
-async fn fixture(startup: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>, Option<RtExecutorHandle>) {
+fn fixture_driver() -> (Arc<ArmSupervisor>, Arc<Feedback>) {
     let shared = Arc::new(Feedback {
         position: AtomicU32::new(0.25f32.to_bits()),
         paused: AtomicBool::new(false),
         entered: AtomicBool::new(false),
+        writes: AtomicU32::new(0),
+        foreign_writes: AtomicU32::new(0),
     });
     let supervisor = Arc::new(
         ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(Driver {
@@ -152,6 +170,11 @@ async fn fixture(startup: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>, Option<Rt
             enabled: true,
         })),
     );
+    (supervisor, shared)
+}
+
+async fn fixture(startup: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>, Option<RtExecutorHandle>) {
+    let (supervisor, shared) = fixture_driver();
     let tail_panic = Arc::new(AtomicBool::new(false));
     let mut config = ExecutorConfig::for_tests(Duration::from_millis(20));
     config.panic_policy = PanicPolicy::StopExecutor;
@@ -344,4 +367,112 @@ async fn safe_hold_panic_fixtures_publish_and_ack_without_sockets() {
         assert!(obs.safe_hold.unwrap().estop_applied > 0);
         shutdown(&supervisor, handle).await;
     }
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_hold_writer_watchdog_fences_a_blocked_tick_and_keeps_original_writer() {
+    for startup in [true, false] {
+        let (supervisor, shared, handle) = fixture(startup).await;
+        let control = supervisor.active_safe_hold_control();
+        if !startup {
+            // The injected release panic already fences this variant.
+            assert!(supervisor.internal_fault_fenced());
+        }
+        shared.paused.store(true, Ordering::Release);
+        until(|| shared.entered.load(Ordering::Acquire)).await;
+        let writes_at_block = shared.writes.load(Ordering::Acquire);
+        until(|| control.writer_hung()).await;
+
+        let axum::Json(status) = armd::api::rest::get_owner_status(
+            axum::extract::State(supervisor.clone()),
+        ).await;
+        assert!(status.writer_hung);
+        assert!(status.hold_unconfirmed);
+        assert_eq!(status.safe_hold_reason, Some("writer_hung"));
+        assert!(supervisor.test_estop_latched());
+        assert!(supervisor.internal_fault_fenced());
+        let restart = supervisor.start_executor_with_hooks(
+            ExecutorConfig::for_tests(Duration::from_millis(20)),
+            PersistTestHooks::default(),
+        ).await;
+        assert!(restart.is_err());
+        assert!(Arc::ptr_eq(&control, &supervisor.active_safe_hold_control()));
+        assert_eq!(shared.writes.load(Ordering::Acquire), writes_at_block);
+        assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+
+        shared.paused.store(false, Ordering::Release);
+        until(|| !control.writer_hung() && shared.writes.load(Ordering::Acquire) > writes_at_block).await;
+        assert!(supervisor.internal_fault_fenced());
+        assert!(supervisor.test_estop_latched());
+        assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+        shutdown(&supervisor, handle).await;
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer() {
+    let (supervisor, shared) = fixture_driver();
+    let handle = supervisor.start_executor_with_hooks(
+        ExecutorConfig::for_tests(Duration::from_millis(20)),
+        PersistTestHooks::default(),
+    ).await.unwrap();
+    let control = handle.safe_hold_control();
+    shared.paused.store(true, Ordering::Release);
+    until(|| shared.entered.load(Ordering::Acquire)).await;
+    let writes_at_block = shared.writes.load(Ordering::Acquire);
+    until(|| control.writer_hung()).await;
+    assert!(supervisor.internal_fault_fenced());
+    assert_eq!(shared.writes.load(Ordering::Acquire), writes_at_block);
+    assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+    assert!(!supervisor.is_detached_safe_hold_active());
+
+    shared.paused.store(false, Ordering::Release);
+    until(|| control.ticks() > 0 && !control.writer_hung()).await;
+    assert!(Arc::ptr_eq(&control, &supervisor.active_safe_hold_control()));
+    assert!(supervisor.is_detached_safe_hold_active());
+    assert!(supervisor.internal_fault_fenced());
+    assert!(supervisor.test_estop_latched());
+    assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+    shutdown(&supervisor, Some(handle)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_hold_writer_watchdog_reports_a_startup_stall_before_readiness_timeout() {
+    use std::sync::{Condvar, Mutex};
+    let (supervisor, shared) = fixture_driver();
+    let pause = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
+    let startup = {
+        let supervisor = supervisor.clone();
+        let pause = pause.clone();
+        tokio::spawn(async move {
+            supervisor.start_executor_with_hooks(
+                ExecutorConfig::for_tests(Duration::from_millis(20)),
+                PersistTestHooks {
+                    pause_in_startup_init: Some(pause),
+                    panic_disable_timeout: Some(Duration::from_secs(2)),
+                    ..Default::default()
+                },
+            ).await
+        })
+    };
+    until(|| pause.0.load(Ordering::Acquire)).await;
+    until(|| supervisor.internal_fault_fenced()).await;
+    let axum::Json(status) = armd::api::rest::get_owner_status(
+        axum::extract::State(supervisor.clone()),
+    ).await;
+    assert_eq!(status.effective_owner, "transferring");
+    assert!(status.writer_hung);
+    assert!(status.hold_unconfirmed);
+    assert!(!startup.is_finished());
+    assert_eq!(shared.writes.load(Ordering::Acquire), 0);
+
+    *pause.1.lock().unwrap() = true;
+    pause.2.notify_all();
+    assert!(startup.await.unwrap().is_err());
+    until(|| supervisor.is_detached_safe_hold_active()).await;
+    assert!(supervisor.test_estop_latched());
+    assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+    shutdown(&supervisor, None).await;
 }

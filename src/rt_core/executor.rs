@@ -462,7 +462,7 @@ fn control_thread_main(
                 outer_lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
                 drop(core);
                 mark_control_exited(&outer_exited, &outer_control_exited_cv, &outer_hub);
-                if matches!(outer_panic_policy, PanicPolicy::AbortProcess) {
+                if !outer_lifecycle.safe_hold.progress.tripped() && matches!(outer_panic_policy, PanicPolicy::AbortProcess) {
                     crate::diagnostics::logwriter::flush_all(Duration::from_millis(500));
                     std::process::exit(1);
                 }
@@ -612,6 +612,8 @@ fn control_thread_main_inner(
     // `catch_unwind`. Zero shared `hub`, `control_sched`, or `sched::set_readiness` mutation
     // occurs here — all shared publications commit atomically with `OWNER_EXECUTOR` on the
     // caller AFTER `StartupGate::try_settle_ready` wins (R5 Major 2 / M2).
+    use super::writer_monitor::Phase;
+    let progress = &lifecycle.safe_hold.progress;
     let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let core = core_slot.as_deref_mut().expect("core owned during startup init");
         if let Some(ref gate) = hooks.pause_in_startup_init {
@@ -643,14 +645,18 @@ fn control_thread_main_inner(
         let mut cached_pos = [None; crate::rt_core::mailbox::MAX_DOF];
         if let Some(ref d) = core.driver {
             let dof = core.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
-            let cap_res = d
+            let (cap_res, bounds) = d
                 .with_ref(|drv| {
                     for (i, slot) in cached_pos.iter_mut().take(dof).enumerate() {
                         *slot = drv.position_limits(i);
                     }
-                    drv.supports_rt_executor()
+                    (drv.supports_rt_executor(), drv.rt_ext().map(|ext| ext.rt_io_bounds()))
                 })
-                .unwrap_or(Err("driver unavailable"));
+                .unwrap_or((Err("driver unavailable"), None));
+            progress.set_driver_bounds(bounds);
+            if progress.tripped() {
+                return StartupStepOutcome::TimedOut;
+            }
             if let Err(reason) = cap_res {
                 return StartupStepOutcome::Recoverable {
                     unsupported_reason: Some(reason),
@@ -661,10 +667,11 @@ fn control_thread_main_inner(
         if startup_gate.is_timed_out() {
             return StartupStepOutcome::TimedOut;
         }
-        startup_gate.restore_timeout(core);
-        if startup_gate.is_timed_out() {
+        startup_gate.restore_timeout(core, progress);
+        if startup_gate.is_timed_out() || progress.tripped() {
             return StartupStepOutcome::TimedOut;
         }
+        progress.enter(Phase::Staging);
         core.cached_driver_pos_limits = cached_pos;
         let staged_motion_cfg = Arc::new(
             super::requests::motion::MotionConfigSnapshot::from_supervisor(core),
@@ -806,6 +813,13 @@ fn control_thread_main_inner(
             return;
         }
         Ok(StartupStepOutcome::TimedOut) => {
+            if progress.tripped() {
+                let _ = startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
+                    msg: "RT executor startup writer stalled".into(),
+                    safe_hold: lifecycle.safe_hold.clone(),
+                    control_stop: control_stop.clone(),
+                });
+            }
             *startup_settled = true;
             teardown_timeout_loser(
                 core_slot,
@@ -857,7 +871,7 @@ fn control_thread_main_inner(
                     drop(c);
                 }
                 mark_control_exited(&exited, &control_exited_cv, &hub);
-                if matches!(cfg.panic_policy, PanicPolicy::AbortProcess) {
+                if !progress.tripped() && matches!(cfg.panic_policy, PanicPolicy::AbortProcess) {
                     crate::diagnostics::logwriter::flush_all(Duration::from_millis(500));
                     std::process::exit(1);
                 }
@@ -880,7 +894,7 @@ fn control_thread_main_inner(
         }
     };
 
-    if startup_gate.try_settle_ready(ready_payload).is_err() || !startup_gate.wait_activation() {
+    if startup_gate.try_settle_ready(ready_payload).is_err() || !startup_gate.wait_activation() || progress.tripped() {
         *startup_settled = true;
         // Caller timed out or failed activation before `OWNER_EXECUTOR` was published:
         // retire warmed observations off-thread (0 RT frees) and keep energized/unknown driver in SAFE-HOLD.
@@ -986,6 +1000,7 @@ fn control_thread_main_inner(
             self.0.finalize_loop_exit(0);
         }
     }
+    progress.enter(Phase::Release);
     stats.mark_loop_active();
     let _loop_active = LoopActiveGuard(&stats);
 
@@ -1027,6 +1042,10 @@ fn control_thread_main_inner(
                 break;
             }
         };
+        progress.enter(Phase::Release);
+        if progress.tripped() {
+            break;
+        }
         ran_any_release = true;
 
         // Sample actual wake time FIRST — right after sleep returns and stop check,
@@ -1501,7 +1520,7 @@ fn control_thread_main_inner(
                         .min(u128::from(u64::MAX)) as u64,
                 );
                 let mut wake_err: Option<Box<dyn Any + Send>> = None;
-                if MAX_SERVICE_WAKES >= 1 && !control_stop.load(Ordering::Acquire) {
+                if MAX_SERVICE_WAKES >= 1 && !control_stop.load(Ordering::Acquire) && !progress.tripped() {
                     if let Some((wake, kind)) = wake_budget.admit_next_wake(
                         now_inst(),
                         engine.has_pending_urgent(&*core),
@@ -1529,7 +1548,7 @@ fn control_thread_main_inner(
                                 step_wake_sleep_ns = step_wake_sleep_ns
                                     .saturating_add(now_ns_fn().saturating_sub(sleep_t0_ns));
                             }
-                            if !control_stop.load(Ordering::Acquire) {
+                            if !control_stop.load(Ordering::Acquire) && !progress.tripped() {
                                 let post_now = now_inst();
                                 let urgent_stop_now = urgent_stop_pending
                                     || engine.has_pending_urgent(&*core);
@@ -1874,6 +1893,7 @@ fn control_thread_main_inner(
             }
         }
         stats.completed_releases.fetch_add(1, Ordering::Release);
+        progress.enter(Phase::Release);
 
         if let Err(err) = step_res {
             panicked = true;
@@ -1885,7 +1905,7 @@ fn control_thread_main_inner(
         } else {
             safe_hold_bufs.mirror_from_core(core);
             session_uncertain_safe_hold = core.sessions.take_safe_hold_requested();
-            if post_output_failed || session_uncertain_safe_hold {
+            if post_output_failed || session_uncertain_safe_hold || progress.tripped() {
                 estop_state.request_and_latch();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 break;
@@ -1971,7 +1991,10 @@ fn control_thread_main_inner(
     // 5. Ordinary stop / `Drop` while energized or unknown -> retain exclusive driver in SAFE-HOLD
     //    (NEVER disable torque away from rest and NEVER destroy an energized driver!).
     let req_kind = lifecycle.current_request();
-    if session_uncertain_safe_hold || post_output_failed {
+    let writer_stalled = progress.tripped()
+        && req_kind != LC_REQ_PROCESS_EXIT
+        && !teardown_disable.requested.load(Ordering::Acquire);
+    if session_uncertain_safe_hold || post_output_failed || writer_stalled {
         if !core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
             let reason = if session_uncertain_safe_hold {
                 super::safe_hold::SafeHoldReason::SessionUncertainState
@@ -1999,6 +2022,9 @@ fn control_thread_main_inner(
         if let Some(mut c) = core_slot.take() {
             c.shutdown_committed = true;
             drop(c);
+        }
+        if writer_stalled {
+            lifecycle.safe_hold.mark_exited();
         }
         mark_control_exited(&exited, &control_exited_cv, &hub);
         return;
@@ -2028,7 +2054,7 @@ fn control_thread_main_inner(
             drop(c);
         }
         mark_control_exited(&exited, &control_exited_cv, &hub);
-        if matches!(cfg.panic_policy, PanicPolicy::AbortProcess) {
+        if !progress.tripped() && matches!(cfg.panic_policy, PanicPolicy::AbortProcess) {
             crate::diagnostics::logwriter::flush_all(Duration::from_millis(500));
             std::process::exit(1);
         }
@@ -2036,6 +2062,7 @@ fn control_thread_main_inner(
     }
 
     if req_kind == LC_REQ_PROCESS_EXIT || teardown_disable.requested.load(Ordering::Acquire) {
+        progress.enter(Phase::ProtectiveDisable);
         let explicit_dl = lifecycle
             .safe_hold
             .process_exit_requested()
@@ -2181,7 +2208,7 @@ fn control_thread_main_inner(
             true
         }));
         let commit_ok = match prep_ok {
-            Ok(true) => {
+            Ok(true) if progress.pause_for_handback() => {
                 let taken = core_slot.take().expect("core owned for handback");
                 match lifecycle.try_commit_handback(taken) {
                     Ok(()) => true,
@@ -2191,7 +2218,7 @@ fn control_thread_main_inner(
                     }
                 }
             }
-            Ok(false) => {
+            Ok(_) => {
                 lifecycle.abort_handback_to_safe_hold();
                 false
             }

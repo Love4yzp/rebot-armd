@@ -157,6 +157,7 @@ pub(crate) fn spawn_executor(
     let persist_exited_cv = Arc::new((Mutex::new(false), Condvar::new()));
     let teardown_disable = Arc::new(TeardownDisable::default());
     let safe_hold_ctrl = Arc::new(super::safe_hold::SafeHoldControl::new());
+    safe_hold_ctrl.progress.configure(cfg.period);
     let lifecycle = Arc::new(LifecycleControl::new(Arc::clone(&safe_hold_ctrl)));
     let stats = Arc::new(ExecutorStats::default());
 
@@ -242,7 +243,10 @@ pub(crate) fn spawn_executor(
     };
     let persist_park_thread = persist_thread.thread().clone();
 
-    let startup_gate = StartupGate::with_deadline(startup_deadline, startup_status);
+    let _startup_monitor = crate::rt_core::writer_monitor::StartupWatch::new(
+        &startup_status.starting_writer, safe_hold_ctrl.progress.clone(),
+    );
+    let startup_gate = StartupGate::with_deadline(startup_deadline, startup_status.clone());
     let (core_tx, core_rx) = mpsc::sync_channel::<Box<SupervisorInner>>(1);
     let estop_state_caller = Arc::clone(&estop_state);
     let control_thread = {
@@ -271,9 +275,12 @@ pub(crate) fn spawn_executor(
                 let _lock_counter_guard =
                     super::rt_gate::bind_executor_lock_counter(Arc::clone(&stats));
                 let _panic_scope = crate::panic_coord::ControlPanicScope::enter();
+                let monitor_control = lifecycle_ctrl.safe_hold.clone();
+                let _writer_exit = crate::rt_core::writer_monitor::WriterExit(&monitor_control.progress);
                 let Ok(mut core) = core_rx.recv() else {
                     return;
                 };
+                monitor_control.progress.enter(crate::rt_core::writer_monitor::Phase::Probe);
                 if let Some(slot) = core.driver.as_mut() {
                     slot.bind_current_thread();
                 }
@@ -341,6 +348,24 @@ pub(crate) fn spawn_executor(
                 });
             }
         }
+    };
+    let monitor_thread = {
+        let hold = safe_hold_ctrl.clone();
+        let estop = estop_state_caller.clone();
+        let fence = internal_fault_lane.clone();
+        let mut hung_since = None;
+        stats.spawn_monitor_with(move || {
+            if hold.progress.finished.load(Ordering::Acquire) {
+                return true;
+            }
+            if hold.progress.poll(&estop, &fence) {
+                hung_since = Some(Instant::now());
+            } else if let Some(at) = hung_since.take_if(|_| !hold.writer_hung()) {
+                tracing::warn!(hung_for_ms = at.elapsed().as_millis() as u64,
+                    "armd control writer resumed after hang detection");
+            }
+            false
+        }).inspect_err(|error| tracing::error!(%error, "Failed to start armd-rt-monitor")).ok()
     };
     if let Err(mpsc::SendError(mut core)) = core_tx.send(core) {
         stop_and_join_persist_bounded(
@@ -416,8 +441,6 @@ pub(crate) fn spawn_executor(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .attach_executor(estop_ack_rx, estop_overflow_gen, exited.clone());
-
-    let monitor_thread = stats.spawn_monitor(control_stop.clone()).ok();
 
     let shared = Arc::new(RtExecutorShared {
         boot: cfg.boot,
@@ -517,8 +540,8 @@ impl StartupGate {
         }))
     }
 
-    pub(super) fn restore_timeout(&self, core: &mut SupervisorInner) {
-        super::startup_restore::run(core, &self.0.startup_status, self.0.deadline, &|| self.expired());
+    pub(super) fn restore_timeout(&self, core: &mut SupervisorInner, progress: &crate::rt_core::writer_monitor::WriterProgress) {
+        super::startup_restore::run_monitored(core, &self.0.startup_status, self.0.deadline, &|| self.expired() || progress.tripped(), Some(progress));
     }
 
     fn remaining(&self) -> Duration {

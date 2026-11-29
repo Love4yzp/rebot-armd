@@ -390,6 +390,7 @@ pub(super) fn run_executor_safe_hold(
                 Some(&mut core_ref.torque_shadow),
             )
         };
+        lifecycle.safe_hold.progress.enter(crate::rt_core::writer_monitor::Phase::ProtectiveDisable);
         let outcome = run_bounded_teardown_disable(
             core_slot.as_deref_mut().expect("core retained in slot"),
             teardown_disable,

@@ -20,6 +20,16 @@ pub(crate) fn run(
     deadline: Instant,
     expired: &dyn Fn() -> bool,
 ) {
+    run_monitored(core, status, deadline, expired, None);
+}
+
+pub(crate) fn run_monitored(
+    core: &mut SupervisorInner,
+    status: &SafeHoldControl,
+    deadline: Instant,
+    expired: &dyn Fn() -> bool,
+    progress: Option<&crate::rt_core::writer_monitor::WriterProgress>,
+) {
     if !pending(status) {
         return;
     }
@@ -29,7 +39,7 @@ pub(crate) fn run(
             ..Default::default()
         }
     } else {
-        core.startup_restore_motor_timeout_until(Some(deadline), expired)
+        core.startup_restore_motor_timeout_until(Some(deadline), expired, progress)
     };
     let _ = status.startup_timeout_restore.set(report);
 }

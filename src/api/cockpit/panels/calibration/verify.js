@@ -964,6 +964,8 @@ async function loadOwnerDiagnostics() {
         owner_state: typeof d.owner_state === 'string' ? d.owner_state : d.effective_owner,
         owner_reason: typeof d.owner_reason === 'string' ? d.owner_reason : '',
         detached_safe_hold: !!d.detached_safe_hold,
+        writer_hung: !!d.writer_hung,
+        writer_exited: d.safe_hold_state === 'exited',
         legacy_only_routes: nextRoutes,
       };
       renderOwnerStatus();
@@ -975,7 +977,7 @@ async function loadOwnerDiagnostics() {
         if (typeof gtRender === 'function' && $('gtool') && !$('gtool').hidden) gtRender();
         if (typeof cwRender === 'function' && typeof CWZ !== 'undefined' && CWZ.open) cwRender();
       }
-      if (S.ownerDiag.effective_owner === 'transferring' || S.ownerDiag.effective_owner === 'failed') {
+      if (S.ownerDiag.effective_owner !== 'legacy') {
         scheduleOwnerDiagRetry(2000);
       }
     } else {
@@ -989,6 +991,7 @@ function renderOwnerStatus() {
   const badge = $('owner-badge');
   const banner = $('owner-banner');
   const { owner, reason, detachedSafeHold } = effectiveOwnerState();
+  const writerFault = S.ownerDiag?.writer_hung ? "hung" : S.ownerDiag?.writer_exited ? "exited" : null;
   if (!owner) {
     if (badge) badge.hidden = true;
     if (banner) banner.hidden = true;
@@ -1008,7 +1011,13 @@ function renderOwnerStatus() {
     badge.setAttribute('aria-label', detail);
   }
   if (banner) {
-    if (failed) {
+    if (writerFault) {
+      banner.hidden = false;
+      setCls(banner, 'owner-banner is-danger');
+      banner.setAttribute('role', 'alert');
+      setText($('owner-banner-title'), t('owner.banner.writer_' + writerFault + '.title'));
+      setText($('owner-banner-sub'), t('owner.banner.writer_' + writerFault + '.sub'));
+    } else if (failed) {
       banner.hidden = false;
       setCls(banner, 'owner-banner is-danger');
       banner.setAttribute('role', 'alert');
