@@ -725,7 +725,7 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                                 session: 1,
                                 seq,
                                 applied_seq: ack,
-                                enable_seq: enable_seq,
+                                enable_seq,
                                 modes: vec![armd::sim_driver::SimMode::PosVel; 7],
                                 mode_seq: vec![0; 7],
                                 enabled,
