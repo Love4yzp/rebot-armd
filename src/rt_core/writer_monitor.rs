@@ -28,12 +28,14 @@ pub(crate) enum Phase {
 }
 
 // The phase and timestamp are one CAS operand. A sampled phase cannot trip a
-// newer phase, and writer progress clears the live alarm while retaining TRIPPED.
+// newer phase. TRIPPING reserves the sample before setting the safety latches.
+// Writer progress clears the live alarm while retaining TRIPPED.
 const HUNG: u64 = 1;
 const TRIPPED: u64 = 2;
-const PHASE_SHIFT: u32 = 2;
+const TRIPPING: u64 = 4;
+const PHASE_SHIFT: u32 = 3;
 const PHASE_MASK: u64 = 0xf;
-const TIME_SHIFT: u32 = 6;
+const TIME_SHIFT: u32 = PHASE_SHIFT + 4;
 
 pub(crate) struct WriterProgress {
     origin: Instant,
@@ -178,6 +180,25 @@ impl WriterProgress {
         }
     }
 
+    fn claim_hang(&self, sample: u64) -> Option<u64> {
+        let claimed = sample | TRIPPED | TRIPPING;
+        self.state
+            .compare_exchange(sample, claimed, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| claimed)
+    }
+
+    fn publish_hang(&self, claimed: u64) {
+        // The writer may already have advanced or exited while the monitor
+        // latched safety. Keep that progress and publish only a current alarm.
+        let _ = self.state.compare_exchange(
+            claimed,
+            (claimed & !TRIPPING) | HUNG,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
     fn trip_sample(
         &self,
         sample: u64,
@@ -188,25 +209,17 @@ impl WriterProgress {
         let phase = (sample >> PHASE_SHIFT) & PHASE_MASK;
         let entered = Duration::from_nanos(sample >> TIME_SHIFT);
         if phase == 0
-            || sample & HUNG != 0
+            || sample & (HUNG | TRIPPING) != 0
             || !self.sample_expired(phase, entered, elapsed)
         {
             return false;
         }
-        if self
-            .state
-            .compare_exchange(
-                sample,
-                sample | HUNG | TRIPPED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
+        let Some(claimed) = self.claim_hang(sample) else {
             return false;
-        }
+        };
         estop.request_and_latch();
         fence.latch_control_safe_hold_fence();
+        self.publish_hang(claimed);
         tracing::error!(phase, "armd control writer stopped making progress");
         true
     }
@@ -319,6 +332,23 @@ mod tests {
         assert!(!fence.is_fenced());
         assert!(progress.trip_sample(sample, deadline, &estop, &fence));
         assert!(progress.hung());
+    }
+
+    #[test]
+    fn claimed_hang_blocks_handback_without_republishing_after_writer_progress() {
+        let progress = WriterProgress::new();
+        let entered = Duration::from_secs(1);
+        progress.enter_at(Phase::Release, entered);
+        let sample = progress.state.load(Ordering::Acquire);
+        let claimed = progress.claim_hang(sample).unwrap();
+        assert!(!progress.pause_for_handback());
+        assert!(progress.tripped());
+        assert!(!progress.hung());
+
+        progress.enter_at(Phase::SafeHold, entered + Duration::from_millis(400));
+        progress.publish_hang(claimed);
+        assert!(!progress.hung());
+        assert!(progress.tripped());
     }
 
     #[test]

@@ -458,12 +458,21 @@ async fn safe_hold_writer_watchdog_reports_a_startup_stall_before_readiness_time
         })
     };
     until(|| pause.0.load(Ordering::Acquire)).await;
-    until(|| supervisor.internal_fault_fenced()).await;
-    let axum::Json(status) = armd::api::rest::get_owner_status(
-        axum::extract::State(supervisor.clone()),
-    ).await;
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let axum::Json(status) = armd::api::rest::get_owner_status(
+                axum::extract::State(supervisor.clone()),
+            ).await;
+            if status.writer_hung {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("startup watchdog did not publish the hang");
     assert_eq!(status.effective_owner, "transferring");
     assert!(status.writer_hung);
+    assert!(supervisor.internal_fault_fenced());
+    assert!(supervisor.test_estop_latched());
     assert!(status.hold_unconfirmed);
     assert!(!startup.is_finished());
     assert_eq!(shared.writes.load(Ordering::Acquire), 0);
