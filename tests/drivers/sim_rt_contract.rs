@@ -274,7 +274,8 @@ fn torque_evidence_requires_the_specific_applied_command_and_session() {
 fn sim_mit_identity_readback_is_unsupported() {
     let (_, mut driver) = Peer::connect();
     let error = driver
-        .commissioning_mut()
+        .commissioning_ext_mut()
+        .unwrap()
         .read_motor_identity(&[0])
         .unwrap_err();
     assert!(
@@ -287,5 +288,10 @@ fn sim_mit_identity_readback_is_unsupported() {
 #[test]
 fn sim_mit_nonblocking_commissioning_is_unsupported() {
     let (_, driver) = Peer::connect();
-    assert!(!driver.commissioning().supports_nonblocking_commissioning());
+    assert!(
+        !driver
+            .commissioning_ext()
+            .unwrap()
+            .supports_nonblocking_commissioning()
+    );
 }
