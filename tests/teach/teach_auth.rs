@@ -1,6 +1,7 @@
 //! OperatorAuth classification of the rc9 commands (teach v1, motor / software zero,
 //! calibration sessions, depth measurement) and the two-phase writes of sequences.json and
 //! the pose rename.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::net::SocketAddr;

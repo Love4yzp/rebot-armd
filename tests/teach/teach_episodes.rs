@@ -1,6 +1,7 @@
 //! Teach v1 episode store through the supervisor and the API: ULID episodes with sidecars,
 //! REST listing / download, lease-free WS commands, disk guard, length cap, boot recovery,
 //! replay of a new-store episode, tick timing while recording.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -5,6 +5,7 @@
 //! fixed 20 ms per control tick (deterministic tests) or the wall time between reads (the
 //! record-and-replay test, whose timestamps are wall time like on the device). The numbers
 //! printed here are simulation results, not hardware measurements.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};

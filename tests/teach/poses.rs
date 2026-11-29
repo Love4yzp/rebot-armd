@@ -1,5 +1,6 @@
 //! Named poses: store, persistence, WS save/delete and the move_to_pose action.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

@@ -1,4 +1,5 @@
 //! Episode directory (`src/recording/store.rs`): recording paths, size cap, REST listing.
+#[path = "../common/mod.rs"]
 mod common;
 
 use armd::api::rest::ApiError;

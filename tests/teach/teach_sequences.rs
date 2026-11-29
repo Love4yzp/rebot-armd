@@ -1,4 +1,5 @@
 //! Teach v1: pose ids, IN_USE, sequences and the run_sequence action on the mock follower.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
