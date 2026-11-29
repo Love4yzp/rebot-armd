@@ -1,5 +1,6 @@
 //! Per-connection observation rate (`/api/v1/ws?obs_hz=N`).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};

@@ -3,6 +3,7 @@
 //! slot's preallocated buffer; the RT commit installs them without IK or file I/O. Production
 //! adapter (`SupervisorInner`, mock follower) stepped one release at a time.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};

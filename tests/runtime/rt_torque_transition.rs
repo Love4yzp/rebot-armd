@@ -5,6 +5,7 @@
 //! the supervisor state when it ends. Real `DamiaoArmDriver` on the fake CAN bus, driver time
 //! on a `MockClock` advanced one release at a time.
 
+#[path = "../mit_support/mod.rs"]
 mod mit_support;
 
 use std::time::Duration;
