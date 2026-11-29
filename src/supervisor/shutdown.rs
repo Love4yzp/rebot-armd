@@ -11,6 +11,26 @@ pub(crate) struct CheckedEstopTicket {
     mode: u8,
 }
 
+pub(crate) struct CheckedEstopAck {
+    pub(crate) state: SafetyState,
+    pub(crate) epoch: u64,
+    pub(crate) from_safe_hold_sample: bool,
+}
+
+impl CheckedEstopAck {
+    pub(super) fn from_owner((state, epoch): (SafetyState, u64)) -> Self {
+        Self {
+            state,
+            epoch,
+            from_safe_hold_sample: false,
+        }
+    }
+
+    fn into_state_epoch(self) -> (SafetyState, u64) {
+        (self.state, self.epoch)
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum LegacyPanicDisableStep {
     Outcome(PanicDisableOutcome),
@@ -392,13 +412,28 @@ impl ArmSupervisor {
         inner.is_at_safe_resting_pose()
     }
 
+    #[cfg(test)]
     pub(super) async fn await_estop_waiter(
         &self,
-        mut rx: tokio::sync::oneshot::Receiver<Result<(SafetyState, u64), ArmError>>,
+        req: u64,
+        rx: tokio::sync::oneshot::Receiver<Result<(SafetyState, u64), ArmError>>,
     ) -> Result<(SafetyState, u64), ArmError> {
+        self.await_estop_ack(req, rx)
+            .await
+            .map(CheckedEstopAck::into_state_epoch)
+    }
+
+    async fn await_estop_ack(
+        &self,
+        req: u64,
+        mut rx: tokio::sync::oneshot::Receiver<Result<(SafetyState, u64), ArmError>>,
+    ) -> Result<CheckedEstopAck, ArmError> {
         loop {
+            if let Some(route) = self.safety_route() {
+                return self.wait_safe_hold_estop(route, req).await;
+            }
             match tokio::time::timeout(Duration::from_millis(2), &mut rx).await {
-                Ok(Ok(res)) => return res,
+                Ok(Ok(res)) => return res.map(CheckedEstopAck::from_owner),
                 Ok(Err(_)) => {
                     return Err(ArmError::Rejected {
                         status: 503,
@@ -460,7 +495,19 @@ impl ArmSupervisor {
         &self,
         ticket: CheckedEstopTicket,
     ) -> Result<(SafetyState, u64), ArmError> {
+        self.finish_e_stop_checked_with_source(ticket)
+            .await
+            .map(CheckedEstopAck::into_state_epoch)
+    }
+
+    pub(crate) async fn finish_e_stop_checked_with_source(
+        &self,
+        ticket: CheckedEstopTicket,
+    ) -> Result<CheckedEstopAck, ArmError> {
         let CheckedEstopTicket { req, mode } = ticket;
+        if let Some(route) = self.safety_route() {
+            return self.wait_safe_hold_estop(route, req).await;
+        }
         // Off-reader waiter registration / early-ACK resolution (never runs on WS reader).
         let wait = self
             .estop_reg
@@ -468,41 +515,46 @@ impl ArmSupervisor {
             .unwrap_or_else(|e| e.into_inner())
             .register_or_resolve(req);
         let mut rx = match wait {
-            crate::rt_core::executor::EstopWait::Resolved(res) => return res,
+            crate::rt_core::executor::EstopWait::Resolved(res) => {
+                return res.map(CheckedEstopAck::from_owner);
+            }
             crate::rt_core::executor::EstopWait::Pending(rx) => rx,
         };
         match mode {
             OWNER_EXECUTOR => {
                 self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).drain();
-                self.await_estop_waiter(rx).await
+                self.await_estop_ack(req, rx).await
             }
             OWNER_LEGACY | OWNER_TRANSFERRING => {
                 if let Ok(res) = rx.try_recv() {
-                    return res;
+                    return res.map(CheckedEstopAck::from_owner);
                 }
                 let inner = Arc::clone(&self.inner);
                 let mut guard = inner.write().await;
                 if let Ok(res) = rx.try_recv() {
                     drop(guard);
-                    return res;
+                    return res.map(CheckedEstopAck::from_owner);
                 }
                 if !guard.detached {
                     guard.consume_pending_estop();
                     Self::flush_legacy_estop_acks_into(&self.estop_reg, &mut guard);
                     let fallback = (guard.safety.state().clone(), guard.safety.epoch_id());
                     drop(guard);
-                    return rx.try_recv().unwrap_or(Ok(fallback));
+                    return rx.try_recv().unwrap_or(Ok(fallback)).map(CheckedEstopAck::from_owner);
                 }
                 drop(guard);
                 // Ownership changed while waiting on `inner.write()`: if a concurrent legacy
                 // call or the newly attached executor already applied `req`, return that pinned result.
                 if let Ok(res) = rx.try_recv() {
-                    return res;
+                    return res.map(CheckedEstopAck::from_owner);
+                }
+                if let Some(route) = self.safety_route() {
+                    return self.wait_safe_hold_estop(route, req).await;
                 }
                 match self.owner_mode() {
                     OWNER_EXECUTOR => {
                         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).drain();
-                        self.await_estop_waiter(rx).await
+                        self.await_estop_ack(req, rx).await
                     }
                     _ => {
                         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).cancel_waiter(
@@ -512,7 +564,7 @@ impl ArmSupervisor {
                             "RT executor ownership unavailable while applying E-stop",
                         );
                         if let Ok(res) = rx.try_recv() {
-                            return res;
+                            return res.map(CheckedEstopAck::from_owner);
                         }
                         Err(executor_unavailable())
                     }
@@ -561,6 +613,9 @@ impl ArmSupervisor {
         ArmError,
     > {
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::try_enqueue_executor_urgent_stop");
+        if self.safety_route().is_some() {
+            return Ok(None);
+        }
         match self.owner_mode() {
             OWNER_LEGACY => Ok(None),
             OWNER_EXECUTOR => {
@@ -583,7 +638,7 @@ impl ArmSupervisor {
         &self,
         stop: crate::rt_core::urgent::UrgentStop,
     ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
-        self.urgent_stop_with_legacy_hook(stop, |_, _| {}).await
+        self.urgent_stop_with_legacy_hook(stop, true, |_, _| {}).await
     }
 
     /// Like [`Self::urgent_stop`], running `on_legacy_applied(epoch, stop_gen)` strictly inside
@@ -591,10 +646,29 @@ impl ArmSupervisor {
     pub(crate) async fn urgent_stop_with_legacy_hook(
         &self,
         stop: crate::rt_core::urgent::UrgentStop,
+        safe_hold_authorized: bool,
         on_legacy_applied: impl FnOnce(u64, u64),
+    ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
+        self.urgent_stop_with_receipts(stop, safe_hold_authorized, &SafeHoldStopReceipts::default(), |epoch, generation, safe_hold| {
+            if !safe_hold {
+                on_legacy_applied(epoch, generation);
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn urgent_stop_with_receipts(
+        &self,
+        stop: crate::rt_core::urgent::UrgentStop,
+        safe_hold_authorized: bool,
+        receipts: &SafeHoldStopReceipts,
+        on_applied: impl FnOnce(u64, u64, bool),
     ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
         use crate::rt_core::urgent::UrgentStopOutcome;
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::urgent_stop");
+        if let Some(route) = self.safety_route() {
+            return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
+        }
         match self.owner_mode() {
             OWNER_EXECUTOR => {
                 let h = self.executor_handle().ok_or_else(executor_unavailable)?;
@@ -627,7 +701,7 @@ impl ArmSupervisor {
                         guard.advance_stop_generation()
                     };
                     let applied_epoch = guard.safety.epoch_id();
-                    on_legacy_applied(applied_epoch, stop_gen);
+                    on_applied(applied_epoch, stop_gen, false);
                     return Ok(UrgentStopOutcome::Applied {
                         stop_generation: stop_gen,
                         applied_to_motion,
@@ -638,6 +712,9 @@ impl ArmSupervisor {
                     });
                 }
                 drop(guard);
+                if let Some(route) = self.safety_route() {
+                    return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
+                }
                 if self.owner_mode() == OWNER_EXECUTOR {
                     let h = self.executor_handle().ok_or_else(executor_unavailable)?;
                     h.urgent_stop_async(stop).await.map_err(ArmError::from)

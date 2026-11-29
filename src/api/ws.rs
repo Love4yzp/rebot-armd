@@ -39,6 +39,12 @@ mod servo;
 #[allow(unused_imports)]
 use servo::*;
 pub(crate) mod dispatch;
+mod urgent_stop;
+#[cfg(test)]
+mod urgent_estop_tests;
+use urgent_stop::{CancelSignal, InFlightStopState};
+mod writer;
+use writer::{extract_lease_loss_gen, extract_lease_loss_gen_value, flush_urgent_then_fatal_and_close, write_ws_frame_bounded, WriteErr};
 use dispatch::{
     AdmissionClass, AuthRequirement, DispatchHandler, ExecutorWsRoute, FrameKind, LeaseFreeCtx,
     LeaseRequirement, OwnerDispatchCtx, ReplyPolicy, UrgentEStopCtx, UrgentStopCtx,
@@ -572,315 +578,6 @@ impl Drop for CommandReplyGateGuard {
     }
 }
 
-fn extract_lease_loss_gen_value(v: &Value) -> Option<u64> {
-    if v.get("type").and_then(Value::as_str) == Some("lease_lost") {
-        v.get("generation").and_then(Value::as_u64)
-    } else {
-        None
-    }
-}
-
-fn extract_lease_loss_gen(msg: &Message) -> Option<u64> {
-    let Message::Text(t) = msg else { return None; };
-    let v: Value = serde_json::from_str(t).ok()?;
-    extract_lease_loss_gen_value(&v)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WriteErr {
-    Timeout,
-    Closed,
-}
-
-async fn write_ws_frame(
-    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-    connection_id: &str,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: Message,
-    timeout_dur: Duration,
-) -> Result<(), WriteErr> {
-    tokio::time::timeout(timeout_dur, async {
-        #[cfg(any(test, feature = "testing"))]
-        if TEST_WS_WRITE_HOOKS_ACTIVE.load(Ordering::Acquire) {
-            record_test_ws_write_attempt(connection_id, &msg);
-            let stall_once = {
-                let mut set = TEST_WS_WRITE_STALL_ONCE_CONNS.lock().unwrap_or_else(|e| e.into_inner());
-                set.remove(connection_id)
-            };
-            if stall_once {
-                refresh_write_hooks_active();
-                struct OnceBlockedGuard(String);
-                impl Drop for OnceBlockedGuard {
-                    fn drop(&mut self) {
-                        let mut map = TEST_WS_WRITE_PAUSED_CONNS.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(c) = map.get_mut(&self.0) {
-                            *c = c.saturating_sub(1);
-                            if *c == 0 {
-                                map.remove(&self.0);
-                            }
-                        }
-                        drop(map);
-                        refresh_write_hooks_active();
-                    }
-                }
-                {
-                    let mut map = TEST_WS_WRITE_PAUSED_CONNS.lock().unwrap_or_else(|e| e.into_inner());
-                    *map.entry(connection_id.to_owned()).or_insert(0) += 1;
-                }
-                let _guard = OnceBlockedGuard(connection_id.to_owned());
-                std::future::pending::<()>().await;
-            }
-            let is_paused = || {
-                TEST_WS_WRITE_PAUSED_CONNS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(connection_id)
-            };
-            if is_paused() {
-                struct BlockedGuard(String);
-                impl Drop for BlockedGuard {
-                    fn drop(&mut self) {
-                        let mut map = TEST_WS_WRITE_PAUSED_CONNS.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(c) = map.get_mut(&self.0) {
-                            *c = c.saturating_sub(1);
-                        }
-                    }
-                }
-                {
-                    let mut map = TEST_WS_WRITE_PAUSED_CONNS.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(c) = map.get_mut(connection_id) {
-                        *c += 1;
-                    }
-                }
-                let _guard = BlockedGuard(connection_id.to_owned());
-                while is_paused() {
-                    let notified = TEST_WS_WRITE_UNPAUSE.notified();
-                    if !is_paused() {
-                        break;
-                    }
-                    notified.await;
-                }
-            }
-        }
-        sender.send(msg).await
-    })
-    .await
-    .map_err(|_| WriteErr::Timeout)?
-    .map_err(|_| WriteErr::Closed)
-}
-
-async fn write_ws_frame_bounded(
-    connection_id: &str,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: Message,
-    timeout_dur: Duration,
-    fatal_triggered: &AtomicBool,
-    fatal_notify: &tokio::sync::Notify,
-) -> Result<(), WriteErr> {
-    let write_fut = write_ws_frame(connection_id, sender, msg, timeout_dur);
-    // Keep fatal abandonment grace short so abandoning a stalled in-progress write leaves ample
-    // bounded budget to attempt queued urgent replies, the fatal frame, and Close.
-    let fatal_grace = timeout_dur
-        .min(Duration::from_millis(120))
-        .max(Duration::from_millis(20));
-    tokio::select! {
-        res = write_fut => res,
-        _ = async {
-            if !fatal_triggered.load(Ordering::Acquire) {
-                fatal_notify.notified().await;
-            }
-            tokio::time::sleep(fatal_grace).await;
-        } => Err(WriteErr::Timeout),
-    }
-}
-
-async fn send_best_effort_close(
-    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
-    connection_id: &str,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    frame: CloseFrame,
-) {
-    let msg = Message::Close(Some(frame));
-    #[cfg(any(test, feature = "testing"))]
-    if TEST_WS_WRITE_HOOKS_ACTIVE.load(Ordering::Acquire) {
-        record_test_ws_write_attempt(connection_id, &msg);
-    }
-    let _ = tokio::time::timeout(Duration::from_millis(50), async {
-        let _ = sender.send(msg).await;
-        let _ = sender.flush().await;
-        let _ = sender.close().await;
-    })
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn flush_urgent_then_fatal_and_close(
-    connection_id: &str,
-    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    fatal: &FatalClose,
-    fatal_triggered: &AtomicBool,
-    fatal_notify: &tokio::sync::Notify,
-    last_wire_epoch: &mut Option<(u64, Option<Value>)>,
-    estop_out_rx: &mut mpsc::Receiver<Value>,
-    stop_out_rx: &mut mpsc::Receiver<Value>,
-    estop_admitted_count: &AtomicU64,
-    estop_replies_delivered: &mut u64,
-    in_flight_estops: &AtomicUsize,
-    in_flight_stops: &AtomicUsize,
-    urgent_done_notify: &tokio::sync::Notify,
-    refusal_log: &mut refusal_log::RefusalLog,
-) {
-    // Always publish the fatal flag before starting the urgent flush and close.
-    fatal_triggered.store(true, Ordering::Release);
-    fatal_notify.notify_waiters();
-    let total_grace = ws_write_timeout(connection_id).min(WS_FATAL_FLUSH_TIMEOUT);
-    // Give each urgent reply and the fatal frame its own short bounded budget so a single stalled
-    // write never starves subsequent urgent replies, the fatal error frame, or Close.
-    let per_frame_budget = (total_grace / 4).clamp(Duration::from_millis(20), Duration::from_millis(80));
-    let fatal_budget = per_frame_budget.min(total_grace.max(Duration::from_millis(20)));
-    let urgent_budget = total_grace.saturating_sub(fatal_budget).max(per_frame_budget);
-    let urgent_deadline = tokio::time::Instant::now() + urgent_budget;
-    let urgent_rem = || urgent_deadline.saturating_duration_since(tokio::time::Instant::now());
-    let mut socket_closed = false;
-
-    // 1. Attempt all already-queued urgent E-stop and Stop replies BEFORE fatal error + Close.
-    //    Always check the remaining urgent budget BEFORE dequeuing a reply.
-    while !socket_closed {
-        let r = urgent_rem();
-        if r.is_zero() {
-            break;
-        }
-        if let Ok(mut val) = estop_out_rx.try_recv() {
-            enforce_monotonic_epoch(last_wire_epoch, &mut val);
-            refusal_log.note(connection_id, &val);
-            match write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r)).await {
-                Ok(()) => { *estop_replies_delivered += 1; }
-                Err(WriteErr::Timeout) => {}
-                Err(WriteErr::Closed) => { socket_closed = true; }
-            }
-        } else if let Ok(mut val) = stop_out_rx.try_recv() {
-            enforce_monotonic_epoch(last_wire_epoch, &mut val);
-            refusal_log.note(connection_id, &val);
-            if matches!(
-                write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r)).await,
-                Err(WriteErr::Closed)
-            ) {
-                socket_closed = true;
-            }
-        } else {
-            break;
-        }
-    }
-
-    // 2. If urgent E-stop/Stop replies admitted before close are still in-flight, wait within
-    //    the bounded urgent budget so they are attempted BEFORE the fatal error frame and Close.
-    //    Check the deadline arm first under `biased;` so an expired budget never dequeues a reply.
-    while !socket_closed
-        && (in_flight_estops.load(Ordering::SeqCst) > 0 || in_flight_stops.load(Ordering::SeqCst) > 0)
-    {
-        if urgent_rem().is_zero() {
-            break;
-        }
-        tokio::select! {
-            biased;
-            _ = tokio::time::sleep_until(urgent_deadline) => { break; }
-            msg = estop_out_rx.recv() => match msg {
-                Some(mut val) => {
-                    let r2 = urgent_rem().max(Duration::from_millis(1));
-                    enforce_monotonic_epoch(last_wire_epoch, &mut val);
-                    refusal_log.note(connection_id, &val);
-                    match write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r2)).await {
-                        Ok(()) => { *estop_replies_delivered += 1; }
-                        Err(WriteErr::Timeout) => {}
-                        Err(WriteErr::Closed) => { socket_closed = true; }
-                    }
-                }
-                None => break,
-            },
-            msg = stop_out_rx.recv() => match msg {
-                Some(mut val) => {
-                    let r2 = urgent_rem().max(Duration::from_millis(1));
-                    enforce_monotonic_epoch(last_wire_epoch, &mut val);
-                    refusal_log.note(connection_id, &val);
-                    if matches!(
-                        write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r2)).await,
-                        Err(WriteErr::Closed)
-                    ) {
-                        socket_closed = true;
-                    }
-                }
-                None => break,
-            },
-            _ = urgent_done_notify.notified() => {}
-        }
-    }
-
-    // Drain any final urgent reply pushed right before the in-flight guard dropped (check budget
-    // BEFORE dequeuing).
-    while !socket_closed {
-        let r = urgent_rem();
-        if r.is_zero() {
-            break;
-        }
-        if let Ok(mut val) = estop_out_rx.try_recv() {
-            enforce_monotonic_epoch(last_wire_epoch, &mut val);
-            refusal_log.note(connection_id, &val);
-            match write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r)).await {
-                Ok(()) => { *estop_replies_delivered += 1; }
-                Err(WriteErr::Timeout) => {}
-                Err(WriteErr::Closed) => { socket_closed = true; }
-            }
-        } else if let Ok(mut val) = stop_out_rx.try_recv() {
-            enforce_monotonic_epoch(last_wire_epoch, &mut val);
-            refusal_log.note(connection_id, &val);
-            if matches!(
-                write_ws_frame(connection_id, sender, Message::Text(val.to_string().into()), per_frame_budget.min(r)).await,
-                Err(WriteErr::Closed)
-            ) {
-                socket_closed = true;
-            }
-        } else {
-            break;
-        }
-    }
-
-    let undelivered_estop = estop_admitted_count.load(Ordering::SeqCst) > *estop_replies_delivered;
-    let close_frame = fatal.close_frame(undelivered_estop);
-
-    // 3. Always attempt the fatal error frame with its own short bounded budget BEFORE Close
-    //    (unless the underlying socket is already closed).
-    if !socket_closed
-        && matches!(
-            write_ws_frame(
-                connection_id,
-                sender,
-                Message::Text(fatal.error_value(undelivered_estop).to_string().into()),
-                fatal_budget,
-            )
-            .await,
-            Err(WriteErr::Closed)
-        )
-    {
-        socket_closed = true;
-    }
-
-    // 4. Finally send Close (trying normal bounded write first, then best-effort direct Close
-    //    so any undelivered E-stop remains visible in the CloseFrame reason).
-    if !socket_closed
-        && write_ws_frame(connection_id, sender, Message::Close(Some(close_frame.clone())), fatal_budget)
-            .await
-            .is_ok()
-    {
-        let _ = tokio::time::timeout(Duration::from_millis(50), async {
-            let _ = sender.flush().await;
-            let _ = sender.close().await;
-        })
-        .await;
-        return;
-    }
-    send_best_effort_close(connection_id, sender, close_frame).await;
-}
-
 /// Dedicated latest-wins heartbeat handoff isolated from the bounded ordinary queue and slow worker tasks.
 #[derive(Clone, Default)]
 struct HeartbeatSlot {
@@ -1120,148 +817,6 @@ impl OrdinaryQueue {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct CancelSignal {
-    gen: u64,
-    code: &'static str,
-    epoch: Option<u64>,
-}
-
-struct CoalescedStopWaiter {
-    raw_request_id: Value,
-    parsed_request_id: Option<u64>,
-    request_id_valid: bool,
-    body_error: Option<&'static str>,
-    permit: Option<mpsc::OwnedPermit<Value>>,
-}
-
-struct ActiveStopBatch {
-    leader_id: u64,
-    lease_generation: u64,
-    epoch: Option<u64>,
-    pending_max_request_id: Option<u64>,
-    waiters: Vec<CoalescedStopWaiter>,
-}
-
-#[derive(Default)]
-struct InFlightStopState {
-    next_leader_id: u64,
-    active: Option<ActiveStopBatch>,
-}
-
-fn last_request_get(lr: &Mutex<Option<u64>>) -> Option<u64> {
-    *lr.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn last_request_advance(lr: &Mutex<Option<u64>>, id: Option<u64>) {
-    let Some(new_id) = id else { return; };
-    let mut g = lr.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(g.map_or(new_id, |prev| prev.max(new_id)));
-}
-
-fn format_urgent_stop_outcome(
-    raw_request_id: &Value,
-    parsed_request_id: Option<u64>,
-    last_request: &Mutex<Option<u64>>,
-    outcome: Result<&crate::rt_core::urgent::UrgentStopOutcome, &ApiError>,
-) -> Value {
-    use crate::rt_core::urgent::{UrgentStopError, UrgentStopOutcome};
-    let reject_api = |api: &ApiError| {
-        json!({"type":"command_reject", "request_id":raw_request_id, "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message})
-    };
-    match outcome {
-        Ok(UrgentStopOutcome::Applied { stop_generation, epoch, safety_state, is_torqued, control_mode_gravity_comp, .. }) => {
-            last_request_advance(last_request, parsed_request_id);
-            let mode = if *control_mode_gravity_comp { "gravity_comp" } else { "position" };
-            let mut ack = json!({"type":"command_ack", "request_id":raw_request_id, "status":"accepted", "epoch_id":epoch, "safety_state":&**safety_state, "is_torqued":is_torqued, "control_mode":mode});
-            if *stop_generation > 0 { ack["stop_generation"] = json!(stop_generation); }
-            ack
-        }
-        Ok(UrgentStopOutcome::LeaseLost { epoch }) => json!({
-            "type":"command_reject", "request_id":raw_request_id, "status":409, "code":"LEASE_LOST",
-            "message":"This connection does not own an active lease", "error":"LEASE_LOST", "epoch_id":epoch
-        }),
-        Ok(UrgentStopOutcome::EpochMismatch { epoch }) => json!({
-            "type":"command_reject", "request_id":raw_request_id, "status":409, "code":"EPOCH_MISMATCH",
-            "message":"Command epoch is no longer current", "error":"EPOCH_MISMATCH", "epoch_id":epoch
-        }),
-        Ok(UrgentStopOutcome::InvalidRequestId) => json!({
-            "type":"command_reject", "request_id":raw_request_id, "status":400, "code":"INVALID_COMMAND",
-            "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"
-        }),
-        Ok(UrgentStopOutcome::InvalidBody { message, epoch }) => {
-            last_request_advance(last_request, parsed_request_id);
-            let mut reply = rejection(invalid_command(message), "command_reject", *epoch);
-            reply["request_id"] = raw_request_id.clone();
-            reply
-        }
-        Ok(UrgentStopOutcome::ExecutorStopped) => {
-            let api = ApiError::from(ArmError::from(UrgentStopError::Stopped));
-            reject_api(&api)
-        }
-        Err(api) => reject_api(api),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn deliver_urgent_stop_batch(
-    waiters: Vec<CoalescedStopWaiter>,
-    stop_res: Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError>,
-    pre_drained: Option<Vec<Value>>,
-    last_request: &Mutex<Option<u64>>,
-    cancel_tx: &tokio::sync::watch::Sender<Option<CancelSignal>>,
-    ordinary_queue: &OrdinaryQueue,
-    writer: &WsWriterHandle,
-) {
-    use crate::rt_core::urgent::UrgentStopOutcome;
-    let stop_res: Result<UrgentStopOutcome, ApiError> = stop_res.map_err(ApiError::from);
-    let applied = match &stop_res {
-        Ok(UrgentStopOutcome::Applied { epoch, stop_generation, .. }) => Some((*epoch, *stop_generation)),
-        _ => None,
-    };
-    let cancelled = if let Some(drained) = pre_drained {
-        // Legacy path already advanced owner `stop_gen`, signalled `cancel_tx`, and drained
-        // `ordinary_queue` atomically under `inner.write()`.
-        drained
-    } else if let Some((epoch, stop_gen)) = applied {
-        let _ = cancel_tx.send(Some(CancelSignal { gen: stop_gen, code: "STOPPED", epoch: Some(epoch) }));
-        ordinary_queue.drain_cancellable("STOPPED", Some(epoch))
-    } else {
-        Vec::new()
-    };
-    for waiter in waiters {
-        let invalid_req = UrgentStopOutcome::InvalidRequestId;
-        let invalid_body;
-        let per_waiter = match &stop_res {
-            Ok(UrgentStopOutcome::Applied { .. }) if !waiter.request_id_valid => Ok(&invalid_req),
-            Ok(UrgentStopOutcome::Applied { epoch, .. }) if waiter.body_error.is_some() => {
-                invalid_body = UrgentStopOutcome::InvalidBody {
-                    message: waiter.body_error.expect("checked above"),
-                    epoch: *epoch,
-                };
-                Ok(&invalid_body)
-            }
-            Ok(other) => Ok(other),
-            Err(api) => Err(api),
-        };
-        let reply = format_urgent_stop_outcome(
-            &waiter.raw_request_id,
-            waiter.parsed_request_id,
-            last_request,
-            per_waiter,
-        );
-        match waiter.permit {
-            Some(permit) => { permit.send(reply); }
-            None => { let _ = writer.try_send_stop_best_effort(reply); }
-        }
-    }
-    for reply in cancelled {
-        if !writer.send_ordinary_control(reply).await {
-            break;
-        }
-    }
-}
-
 pub(super) struct AckSnapshot {
     pub(super) epoch_id: u64,
     pub(super) safety_state: crate::safety::SafetyState,
@@ -1385,18 +940,23 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
     let writer_c = ctx.reader_writer.clone();
     ctx.reader_tasks.spawn(async move {
         let _estop_guard = estop_guard;
-        let (reply, cancel_epoch) = match sup.finish_e_stop_checked(ticket).await {
-            Ok((state, epoch)) => (
-                json!({"type":"epoch_sync", "epoch_id":epoch, "safety_state":state}),
-                Some(epoch),
-            ),
+        let (reply, cancel_epoch) = match sup.finish_e_stop_checked_with_source(ticket).await {
+            Ok(ack) => {
+                let mut reply = json!({"type":"epoch_sync", "epoch_id":ack.epoch, "safety_state":ack.state});
+                if ack.from_safe_hold_sample {
+                    if let Some(id) = req_id {
+                        reply["request_id"] = id;
+                    }
+                }
+                (reply, Some(ack.epoch))
+            }
             Err(err) => {
                 let api: ApiError = err.into();
-                let mut r = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
+                let mut reply = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
                 if let Some(id) = req_id {
-                    r["request_id"] = id;
+                    reply["request_id"] = id;
                 }
-                (r, sup.hub().latest().map(|s| s.obs.epoch_id))
+                (reply, sup.hub().latest().map(|s| s.obs.epoch_id))
             }
         };
         match reserved {
@@ -1412,220 +972,10 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
             gen: sup.stop_generation(),
             code: "ESTOP_ACTIVE",
             epoch: cancel_epoch,
+            safe_hold: false,
         }));
     });
     closed
-}
-
-/// Bound urgent Stop reader transition handler (`/api/v1/motion/stop`).
-/// Non-blocking handoff with coalescing; returns `true` iff the writer stop channel is closed.
-fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
-    let permit = match ctx.reader_writer.try_reserve_stop() {
-        Ok(p) => Some(p),
-        Err(mpsc::error::TrySendError::Full(())) => {
-            ctx.reader_writer.trigger_fatal(FatalClose::urgent_queue_full());
-            None
-        }
-        Err(mpsc::error::TrySendError::Closed(())) => return true,
-    };
-    let local_gen = ctx.reader_generation.load(Ordering::SeqCst);
-    let supplied_gen = ctx.value.get("generation").and_then(Value::as_u64).unwrap_or(0);
-    let label_ok = {
-        let lbl = ctx
-            .reader_client_label
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ctx.value
-            .get("client_id")
-            .is_none_or(|id| id.as_str() == lbl.as_deref())
-    };
-    let conn_label = crate::model::HolderLabel::try_new(ctx.reader_connection);
-    let effective_gen = if conn_label.is_some()
-        && local_gen != 0
-        && supplied_gen == local_gen
-        && label_ok
-    {
-        local_gen
-    } else {
-        0
-    };
-    let raw_request_id = ctx.value.get("request_id").cloned().unwrap_or(Value::Null);
-    let parsed_request_id = ctx.value.get("request_id").and_then(Value::as_u64);
-    let epoch = ctx.value.get("epoch_id").and_then(Value::as_u64);
-    let body_error = validate_command_body_common(&ctx.value["body"]).err();
-
-    let dispatch = {
-        let last_req = last_request_get(ctx.reader_last_request);
-        let mut st = ctx
-            .reader_in_flight_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let high_water = match (
-            last_req,
-            st.active.as_ref().and_then(|a| a.pending_max_request_id),
-        ) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        let request_id_valid =
-            parsed_request_id.is_some_and(|id| high_water.is_none_or(|last| id > last));
-        let waiter = CoalescedStopWaiter {
-            raw_request_id,
-            parsed_request_id,
-            request_id_valid,
-            body_error,
-            permit,
-        };
-        if let Some(active) = st.active.as_mut() {
-            if active.lease_generation == effective_gen && active.epoch == epoch {
-                if request_id_valid {
-                    active.pending_max_request_id =
-                        match (active.pending_max_request_id, parsed_request_id) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
-                }
-                if waiter.permit.is_some() || active.waiters.len() < URGENT_OUT_CAPACITY {
-                    active.waiters.push(waiter);
-                }
-                None
-            } else {
-                let stop = crate::rt_core::urgent::UrgentStop {
-                    connection: conn_label.unwrap_or_default(),
-                    lease_generation: effective_gen,
-                    epoch,
-                    request_id: parsed_request_id.unwrap_or(0),
-                    request_id_valid,
-                    body_error,
-                };
-                Some((None, stop, Some(waiter)))
-            }
-        } else {
-            let stop = crate::rt_core::urgent::UrgentStop {
-                connection: conn_label.unwrap_or_default(),
-                lease_generation: effective_gen,
-                epoch,
-                request_id: parsed_request_id.unwrap_or(0),
-                request_id_valid,
-                body_error,
-            };
-            let can_lead = effective_gen != 0 && request_id_valid && body_error.is_none();
-            if can_lead {
-                st.next_leader_id += 1;
-                let leader_id = st.next_leader_id;
-                st.active = Some(ActiveStopBatch {
-                    leader_id,
-                    lease_generation: effective_gen,
-                    epoch,
-                    pending_max_request_id: parsed_request_id,
-                    waiters: vec![waiter],
-                });
-                Some((Some(leader_id), stop, None))
-            } else {
-                Some((None, stop, Some(waiter)))
-            }
-        }
-    };
-
-    if let Some((leader_id, stop, single_waiter)) = dispatch {
-        let take_waiters = |state: &Mutex<InFlightStopState>,
-                            lid: Option<u64>,
-                            single: Option<CoalescedStopWaiter>|
-         -> Vec<CoalescedStopWaiter> {
-            if let Some(id) = lid {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.active.as_ref().is_some_and(|a| a.leader_id == id) {
-                    return st.active.take().map(|b| b.waiters).unwrap_or_default();
-                }
-                Vec::new()
-            } else {
-                single.into_iter().collect()
-            }
-        };
-        match ctx.reader_supervisor.try_enqueue_executor_urgent_stop(stop) {
-            Ok(Some((client, mut rx))) => {
-                let stop_guard = ctx.reader_writer.enter_in_flight_stop();
-                let in_flight_c = ctx.reader_in_flight_stop.clone();
-                let last_req_c = ctx.reader_last_request.clone();
-                let cancel_tx_c = ctx.reader_cancel_tx.clone();
-                let ord_q_c = ctx.reader_ordinary_queue.clone();
-                let writer_c = ctx.reader_writer.clone();
-                ctx.reader_tasks.spawn(async move {
-                    let _stop_guard = stop_guard;
-                    let stop_res = client.await_ticket(&mut rx).await.map_err(ArmError::from);
-                    let waiters = take_waiters(&in_flight_c, leader_id, single_waiter);
-                    deliver_urgent_stop_batch(
-                        waiters,
-                        stop_res,
-                        None,
-                        &last_req_c,
-                        &cancel_tx_c,
-                        &ord_q_c,
-                        &writer_c,
-                    )
-                    .await;
-                });
-            }
-            Ok(None) => {
-                let stop_guard = ctx.reader_writer.enter_in_flight_stop();
-                let sup_c = ctx.reader_supervisor.clone();
-                let in_flight_c = ctx.reader_in_flight_stop.clone();
-                let last_req_c = ctx.reader_last_request.clone();
-                let cancel_tx_c = ctx.reader_cancel_tx.clone();
-                let ord_q_c = ctx.reader_ordinary_queue.clone();
-                let writer_c = ctx.reader_writer.clone();
-                ctx.reader_tasks.spawn(async move {
-                    let _stop_guard = stop_guard;
-                    let mut pre_drained: Option<Vec<Value>> = None;
-                    let stop_res = sup_c
-                        .urgent_stop_with_legacy_hook(stop, |applied_epoch, next_gen| {
-                            // Owner `stop_gen` was already advanced under `inner.write()`;
-                            // notify macro cancellation and drain the ordinary queue atomically.
-                            let _ = cancel_tx_c.send(Some(CancelSignal {
-                                gen: next_gen,
-                                code: "STOPPED",
-                                epoch: Some(applied_epoch),
-                            }));
-                            pre_drained =
-                                Some(ord_q_c.drain_cancellable("STOPPED", Some(applied_epoch)));
-                        })
-                        .await;
-                    let waiters = take_waiters(&in_flight_c, leader_id, single_waiter);
-                    deliver_urgent_stop_batch(
-                        waiters,
-                        stop_res,
-                        pre_drained,
-                        &last_req_c,
-                        &cancel_tx_c,
-                        &ord_q_c,
-                        &writer_c,
-                    )
-                    .await;
-                });
-            }
-            Err(err) => {
-                let api = ApiError::from(err);
-                let waiters = take_waiters(ctx.reader_in_flight_stop, leader_id, single_waiter);
-                for w in waiters {
-                    let reply = format_urgent_stop_outcome(
-                        &w.raw_request_id,
-                        w.parsed_request_id,
-                        ctx.reader_last_request,
-                        Err(&api),
-                    );
-                    match w.permit {
-                        Some(permit) => {
-                            permit.send(reply);
-                        }
-                        None => {
-                            let _ = ctx.reader_writer.try_send_stop_best_effort(reply);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 /// `command_ack` carrying the fields of `reply`.
@@ -2012,6 +1362,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
         let mut max_granted_gen: u64 = 0;
         let mut estop_replies_delivered: u64 = 0;
         let mut deferred_losses: VecDeque<(u64, Message)> = VecDeque::new();
+        let mut hold_updates = tokio::time::interval(writer_supervisor.safe_hold_poll_period());
+        hold_updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_latest_telemetry: Option<crate::model::ArmObservation> = None;
         let (mut rev_closed, mut estop_closed, mut stop_closed, mut auth_closed, mut ord_closed) =
             (false, false, false, false, false);
@@ -2235,6 +1587,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 },
                 _ = std::future::ready(()), if pending_latest_telemetry.is_some() => {
                     if let Some(mut obs) = pending_latest_telemetry.take() {
+                        if obs.safe_hold.is_none() && writer_supervisor.safety_route().is_some() {
+                            continue;
+                        }
                         // Suppress any buffered or lag-resynced `running` snapshot whose action
                         // already terminated via a synthetic post-publish terminal frame.
                         if obs.action.as_ref().is_some_and(|a| {
@@ -2244,8 +1599,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             continue;
                         }
                         if let Some(rate) = obs_rate {
-                            if !rate.due(last_sent, obs.timestamp) { continue; }
-                            last_sent = Some(obs.timestamp);
+                            let stamp = if obs.safe_hold.is_some() {
+                                writer_supervisor.observation_elapsed()
+                            } else {
+                                obs.timestamp
+                            };
+                            if !rate.due(last_sent, stamp) { continue; }
+                            last_sent = Some(stamp);
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
                         if let Some(text) = boot::observation_text(&obs) {
@@ -2262,6 +1622,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 break;
                             }
                         }
+                    }
+                },
+                _ = hold_updates.tick() => {
+                    if let Some(obs) = writer_supervisor.safe_hold_observation() {
+                        pending_latest_telemetry = Some(obs);
                     }
                 },
                 observation = telemetry.recv() => match observation {
@@ -2325,6 +1690,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             unreachable!("FrameKind::Heartbeat must bind DispatchHandler::Heartbeat");
         };
         while let Some(value) = hb_slot.pop().await {
+            if hb_supervisor.safety_route().is_some() {
+                continue;
+            }
             if hb_reg_rx.borrow().is_none() {
                 let _ = hb_reg_rx.wait_for(|v| v.is_some()).await;
             }
@@ -2355,6 +1723,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     let reader_in_flight_stop = in_flight_stop.clone();
     let reader_ordinary_queue = ordinary_queue.clone();
     let reader_heartbeat_slot = heartbeat_slot.clone();
+    let reader_ws_auth = ws_auth.clone();
     let reader_auth_in_tx = auth_in_tx;
     let reader_tasks = tasks.clone();
     let reader_cancel_tx = cancel_tx.clone();
@@ -2426,6 +1795,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 let mut ctx = UrgentStopCtx {
                     value: &value,
                     reader_supervisor: &reader_supervisor,
+                    reader_ws_auth: &reader_ws_auth,
+                    reader_conn_id,
                     reader_connection: &reader_connection,
                     reader_generation: &reader_generation,
                     reader_client_label: &reader_client_label,
@@ -2518,7 +1889,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 Ok(()) = cancel_rx.changed() => {
                     let sig = *cancel_rx.borrow_and_update();
                     if let Some(sig) = sig {
-                        if macro_check.as_ref().is_some_and(|c| sig.code == "ESTOP_ACTIVE" || sig.gen > c.stamp.stop_gen) {
+                        if macro_check.as_ref().is_some_and(|c| sig.safe_hold || sig.code == "ESTOP_ACTIVE" || sig.gen > c.stamp.stop_gen) {
                             let check = macro_check.take().expect("checked above");
                             check.abort.0.abort();
                             let mut r = json!({"type":"command_reject", "request_id":check.request_id, "status":409, "code":sig.code, "error":sig.code, "message":"Stopped before the action began"});
@@ -2613,8 +1984,10 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             let raw_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
             let (frame_kind, entry) = dispatch::classify(&value);
             let fault_avail = entry.map_or(crate::api::routes::FaultAvailability::Fenced, |e| e.fault);
-            if recv_supervisor.internal_fault_fenced()
-                && fault_avail == crate::api::routes::FaultAvailability::Fenced
+            let safe_hold_fenced = recv_supervisor.safety_route().is_some()
+                && entry.is_none_or(|e| e.safe_hold() == crate::api::routes::SafeHoldAvailability::Fenced);
+            if safe_hold_fenced || (recv_supervisor.internal_fault_fenced()
+                && fault_avail == crate::api::routes::FaultAvailability::Fenced)
             {
                 let mut reply = json!({
                     "type": "command_reject",

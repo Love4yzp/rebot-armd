@@ -32,6 +32,9 @@ use crate::supervisor::{
     PANIC_DISABLE_TIMEOUT, THERMAL_FEEDBACK_FRESHNESS_LIMIT,
 };
 
+mod endpoint;
+pub(crate) use endpoint::SafeHoldSample;
+
 struct SafeHoldDriverRelease<'a> {
     driver: &'a mut dyn ArmDriver,
     adapter_release: Option<AdapterRelease>,
@@ -66,29 +69,7 @@ pub fn mutations_fenced(lane: &crate::panic_coord::InternalFaultLane) -> bool {
 }
 
 /// Why the control thread entered SAFE-HOLD.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafeHoldReason {
-    None = 0,
-    ControlPanic = 1,
-    TeardownWhileEnergized = 2,
-    StartupTimeoutLoser = 3,
-    HandbackStalled = 4,
-    SessionUncertainState = 5,
-}
-
-impl SafeHoldReason {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::ControlPanic,
-            2 => Self::TeardownWhileEnergized,
-            3 => Self::StartupTimeoutLoser,
-            4 => Self::HandbackStalled,
-            5 => Self::SessionUncertainState,
-            _ => Self::None,
-        }
-    }
-}
+pub use crate::model::SafeHoldReason;
 
 /// Shared lock-free control and observability block for a SAFE-HOLD control thread.
 ///
@@ -96,6 +77,7 @@ impl SafeHoldReason {
 /// Callers off-control read status atomics and may request an explicit `ProcessExit` protective
 /// disable through [`Self::request_process_exit_disable`].
 pub struct SafeHoldControl {
+    pub(crate) endpoint: endpoint::SafeHoldEndpoint,
     epoch: Instant,
     active: AtomicBool,
     reason: AtomicU8,
@@ -139,6 +121,7 @@ impl Default for SafeHoldControl {
 impl SafeHoldControl {
     pub fn new() -> Self {
         Self {
+            endpoint: endpoint::SafeHoldEndpoint::new(),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
             reason: AtomicU8::new(SafeHoldReason::None as u8),
@@ -350,10 +333,14 @@ pub struct SafeHoldBuffers {
     pub gripper_index: Option<usize>,
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
+    feedback_sequences: Vec<u64>,
+    feedback_loads: Vec<f32>,
     rx_states: Vec<JointState>,
     ages_buf: Vec<Option<Duration>>,
     pos_buf: [f32; 1],
     thermal_disable_started: bool,
+    confirmed_estop: u64,
+    hold_tail_max: Duration,
     j7_stamp: PosForceIntentStamp,
     estop_state: Option<std::sync::Arc<EstopState>>,
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
@@ -382,10 +369,14 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
+            feedback_sequences: Vec::with_capacity(MAX_DOF),
+            feedback_loads: Vec::with_capacity(MAX_DOF),
             rx_states,
             ages_buf,
             pos_buf: [0.0; 1],
             thermal_disable_started: false,
+            confirmed_estop: 0,
+            hold_tail_max: Duration::ZERO,
             j7_stamp: PosForceIntentStamp {
                 stop_gen: 0,
                 estop_epoch: 0,
@@ -609,6 +600,9 @@ impl SafeHoldBuffers {
 
         // 3. Zero-alloc feedback ages and fresh measured position capture.
         drv.feedback_ages_into(&mut self.ages_buf);
+        let captured_at = now_fn();
+        let stop_request = ctrl.endpoint.stops.current();
+        let estop_request = self.estop_state.as_ref().map_or(0, |state| state.requested_count());
         let has_fresh_api = drv.has_driver_fresh_position_api();
         for j in 0..dof {
             let age_fresh = self
@@ -733,11 +727,14 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
+            ctrl.unheld_axis_mask.store((1u64 << dof) - 1, Ordering::Release);
+            let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
             self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
+            self.publish_sample(ctrl, sample, stop_request);
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         }
@@ -788,6 +785,7 @@ impl SafeHoldBuffers {
             .map_or(0u64, |j| 1u64 << j);
         let arm_hold_mask = hold_mask & !j7_bit;
         let has_arm_axes = (0..dof).any(|j| self.gripper_index != Some(j));
+        let hold_started_at = now_fn();
         let mut sent_hold_mask = 0u64;
         let mut sent_arm_hold_mask = 0u64;
         let mut stale_hold_mask = 0u64;
@@ -795,12 +793,13 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
+        let mut estop_hold_sent = false;
         let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
             // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
-            stopped_this_release = self.acknowledge_stops_for_safe_hold();
+            stopped_this_release |= self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
             hold_tx_failed = hold_res.is_err();
@@ -842,6 +841,17 @@ impl SafeHoldBuffers {
                         _ => {}
                     }
                 }
+                // A completed report must attest to an actual arm hold frame
+                // when the arm has axes apart from the gripper.
+                let held_relevant_axis = if has_arm_axes {
+                    sent_arm_hold_mask != 0
+                } else {
+                    sent_hold_mask != 0
+                };
+                estop_hold_sent = report.sent_any
+                    && outcome_complete
+                    && held_relevant_axis
+                    && (unverified_mask & arm_hold_mask) == 0;
                 // Fallback only for minimal drivers that do not populate `joint_status` when the
                 // batch completed with frames transmitted; never mask a deferred/expired outcome.
                 if sent_hold_mask == 0 && report.sent_any && outcome_complete {
@@ -881,6 +891,9 @@ impl SafeHoldBuffers {
             }
         }
         ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !sent_hold_mask, Ordering::Release);
+        if estop_hold_sent && !hold_tx_failed {
+            self.confirmed_estop = self.confirmed_estop.max(estop_request);
+        }
         if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
@@ -913,8 +926,11 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
+        let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
+        self.hold_tail_max = self.hold_tail_max.max(now_fn().saturating_duration_since(hold_started_at));
+        self.publish_sample(ctrl, sample, stop_request);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

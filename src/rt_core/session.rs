@@ -1400,6 +1400,7 @@ impl SupervisorInner {
     }
 
     pub(crate) fn on_safe_hold_enter(&mut self, reason: &'static str) {
+        self.cancel_park_continuation_on_stop();
         self.cancel_active_commissioning_on_stop(reason);
         self.reconcile_mode_switch_on_revocation(reason);
         if let Some(pending) = self.pending_gravity_enter.take() {

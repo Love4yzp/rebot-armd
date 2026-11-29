@@ -156,6 +156,12 @@ pub enum OwnerUnavailableAvailability {
     Fenced,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafeHoldAvailability {
+    Allowed,
+    Fenced,
+}
+
 /// Canonical capability specification stored in the route registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteSpec {
@@ -165,6 +171,7 @@ pub struct RouteSpec {
     pub lease: LeasePolicy,
     pub fault: FaultAvailability,
     pub owner_unavailable: OwnerUnavailableAvailability,
+    pub safe_hold: SafeHoldAvailability,
 }
 
 /// Concrete REST route binding registered into Axum from [`REST_ROUTES`].
@@ -242,7 +249,7 @@ where
 }
 
 macro_rules! rr {
-    (GET_ALWAYS $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (GET_ALWAYS $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Get,
             template: $path,
@@ -252,12 +259,13 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Allowed,
             },
             build_method: || rest_get($h, OperatorPolicy::$op),
         }
     };
-    (GET $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (GET $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Get,
             template: $path,
@@ -267,12 +275,13 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Fenced,
             },
             build_method: || rest_get($h, OperatorPolicy::$op),
         }
     };
-    (POST $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (POST $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Post,
             template: $path,
@@ -282,12 +291,13 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Fenced,
             },
             build_method: || rest_post($h, OperatorPolicy::$op),
         }
     };
-    (DELETE $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (DELETE $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Delete,
             template: $path,
@@ -297,12 +307,13 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Fenced,
             },
             build_method: || rest_delete($h, OperatorPolicy::$op),
         }
     };
-    (POST_LIMIT $limit:expr, $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (POST_LIMIT $limit:expr, $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Post,
             template: $path,
@@ -312,12 +323,13 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Fenced,
             },
             build_method: || rest_post_limit($h, $limit, OperatorPolicy::$op),
         }
     };
-    (POST_UPLOAD $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident) => {
+    (POST_UPLOAD $path:expr, $h:path, $own:ident, $op:ident, $lease:ident, $fault:ident, $hold:ident) => {
         RestRouteEntry {
             method: RestMethod::Post,
             template: $path,
@@ -327,6 +339,7 @@ macro_rules! rr {
                 operator: OperatorPolicy::$op,
                 lease: LeasePolicy::$lease,
                 fault: FaultAvailability::$fault,
+                safe_hold: SafeHoldAvailability::$hold,
                 owner_unavailable: OwnerUnavailableAvailability::Fenced,
             },
             build_method: || rest_post_sandbox_upload($h, OperatorPolicy::$op),
@@ -337,129 +350,129 @@ macro_rules! rr {
 /// Complete declarative table of every REST route served by `armd`.
 static REST_ROUTES: &[RestRouteEntry] = &[
     // Auth
-    rr!(GET    "/api/v1/auth/status", rest::auth_status, OwnerAgnostic, None, None, Allowed),
-    rr!(POST   "/api/v1/auth/unlock", rest::auth_unlock, OwnerAgnostic, None, None, Allowed),
-    rr!(POST   "/api/v1/auth/lock",   rest::auth_lock,   OwnerAgnostic, None, None, Allowed),
+    rr!(GET    "/api/v1/auth/status", rest::auth_status, OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(POST   "/api/v1/auth/unlock", rest::auth_unlock, OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(POST   "/api/v1/auth/lock",   rest::auth_lock,   OwnerAgnostic, None, None, Allowed, Allowed),
     // Calibration
-    rr!(GET    "/api/v1/calibration",               rest::get_calibration,                 ExecutorRequest, None,     None, Allowed),
-    rr!(GET    "/api/v1/calibration/hover",         crate::calib_hover::get_jobs,          ExecutorRequest, None,     None, Allowed),
-    rr!(GET    "/api/v1/calibration/hover/{id}",    crate::calib_hover::get_job,           ExecutorRequest, None,     None, Allowed),
-    rr!(GET    "/api/v1/calibration/sessions",      crate::calibration_sessions::get_sessions, OwnerAgnostic, None,   None, Allowed),
+    rr!(GET    "/api/v1/calibration",               rest::get_calibration,                 ExecutorRequest, None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/calibration/hover",         crate::calib_hover::get_jobs,          ExecutorRequest, None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/calibration/hover/{id}",    crate::calib_hover::get_job,           ExecutorRequest, None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/calibration/sessions",      crate::calibration_sessions::get_sessions, OwnerAgnostic, None,   None, Allowed, Allowed),
     rr!(POST_LIMIT crate::calibration_sessions::MAX_BODY_BYTES,
-               "/api/v1/calibration/sessions",      crate::calibration_sessions::post_session, OwnerAgnostic, Required, None, Fenced),
-    rr!(GET    "/api/v1/calibration/sessions/{id}", crate::calibration_sessions::get_session,  OwnerAgnostic, None,   None, Allowed),
-    rr!(DELETE "/api/v1/calibration/sessions/{id}", crate::calibration_sessions::delete_session, OwnerAgnostic, Required, None, Fenced),
+               "/api/v1/calibration/sessions",      crate::calibration_sessions::post_session, OwnerAgnostic, Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/calibration/sessions/{id}", crate::calibration_sessions::get_session,  OwnerAgnostic, None,   None, Allowed, Allowed),
+    rr!(DELETE "/api/v1/calibration/sessions/{id}", crate::calibration_sessions::delete_session, OwnerAgnostic, Required, None, Fenced, Fenced),
     // Cockpit / static assets (read-only UI shell + static bundles; always readable so a fresh
     // browser load under OWNER_FAILED / OWNER_TRANSFERRING has zero 503 asset errors).
-    rr!(GET_ALWAYS "/",                         super::serve_index,         OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/favicon.ico",              super::serve_favicon,       OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/assets/jmuxer.min.js",     super::serve_jmuxer,        OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/assets/calib_wizard.js",   super::serve_calib_wizard,  OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/assets/three-urdf.min.js", super::assets::serve_three, OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/assets/model/{*path}",     super::assets::serve_model, OwnerAgnostic, None, None, Allowed),
-    rr!(GET_ALWAYS "/assets/wasm/{*path}",      super::assets::serve_wasm,  OwnerAgnostic, None, None, Allowed),
+    rr!(GET_ALWAYS "/",                         super::serve_index,         OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/favicon.ico",              super::serve_favicon,       OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/jmuxer.min.js",     super::serve_jmuxer,        OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/calib_wizard.js",   super::serve_calib_wizard,  OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/three-urdf.min.js", super::assets::serve_three, OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/model/{*path}",     super::assets::serve_model, OwnerAgnostic, None, None, Allowed, Allowed),
+    rr!(GET_ALWAYS "/assets/wasm/{*path}",      super::assets::serve_wasm,  OwnerAgnostic, None, None, Allowed, Allowed),
     // Sandbox
-    rr!(GET    "/api/v1/sandbox/catalog",                   sandbox::get_catalog,       ExecutorRequest, None,     None, Allowed),
-    rr!(POST_UPLOAD "/api/v1/sandbox/scenes",               sandbox::upload_scene,      OwnerAgnostic,   Required, None, Fenced),
-    rr!(GET    "/api/v1/sandbox/scenes/{id}",               sandbox::get_scene,         OwnerAgnostic,   None,     None, Allowed),
-    rr!(GET    "/api/v1/sandbox/scenes/{id}/files/{*path}", sandbox::serve_scene_file,  OwnerAgnostic,   None,     None, Allowed),
-    rr!(POST_UPLOAD "/api/v1/sandbox/tools",                sandbox::upload_tool,       OwnerAgnostic,   Required, None, Fenced),
-    rr!(GET    "/api/v1/sandbox/tools/{id}",                sandbox::get_tool,          OwnerAgnostic,   None,     None, Allowed),
-    rr!(GET    "/api/v1/sandbox/tools/{id}/files/{*path}",  sandbox::serve_tool_file,   OwnerAgnostic,   None,     None, Allowed),
-    rr!(POST_UPLOAD "/api/v1/sandbox/policies",             sandbox::upload_policy,     OwnerAgnostic,   Required, None, Fenced),
-    rr!(GET    "/api/v1/sandbox/policies/{id}",             sandbox::get_policy,        OwnerAgnostic,   None,     None, Allowed),
-    rr!(DELETE "/api/v1/sandbox/policies/{id}",             sandbox::delete_policy,     ExecutorRequest, Required, None, Fenced),
-    rr!(GET    "/api/v1/sandbox/policies/{id}/files/{*path}", sandbox::serve_policy_file, OwnerAgnostic, None,     None, Allowed),
-    rr!(GET    "/api/v1/sandbox/base-assets/{*path}",       sandbox::serve_base_asset,  OwnerAgnostic,   None,     None, Allowed),
-    rr!(POST   "/api/v1/sandbox/activate",                  sandbox::activate,          ExecutorRequest, Required, None, Fenced),
-    rr!(POST   "/api/v1/sandbox/recover-split",             sandbox::recover_split,     ExecutorRequest, Required, None, Fenced),
-    rr!(GET    "/api/v1/sandbox/bundle",                    sandbox::get_bundle,        ExecutorRequest, None,     None, Allowed),
-    rr!(GET    "/api/v1/sandbox/state",                     sandbox::get_state,         OwnerAgnostic,   None,     None, Allowed),
-    rr!(POST   "/api/v1/sandbox/reset",                     sandbox::reset,             OwnerAgnostic,   Required, None, Fenced),
-    rr!(POST   "/api/v1/sandbox/io",                        sandbox::set_io,            OwnerAgnostic,   Required, None, Fenced),
-    rr!(POST   "/api/v1/sandbox/telemetry",                 sandbox::post_telemetry,    OwnerAgnostic,   Required, None, Fenced),
+    rr!(GET    "/api/v1/sandbox/catalog",                   sandbox::get_catalog,       ExecutorRequest, None,     None, Allowed, Allowed),
+    rr!(POST_UPLOAD "/api/v1/sandbox/scenes",               sandbox::upload_scene,      OwnerAgnostic,   Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/sandbox/scenes/{id}",               sandbox::get_scene,         OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/sandbox/scenes/{id}/files/{*path}", sandbox::serve_scene_file,  OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(POST_UPLOAD "/api/v1/sandbox/tools",                sandbox::upload_tool,       OwnerAgnostic,   Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/sandbox/tools/{id}",                sandbox::get_tool,          OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/sandbox/tools/{id}/files/{*path}",  sandbox::serve_tool_file,   OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(POST_UPLOAD "/api/v1/sandbox/policies",             sandbox::upload_policy,     OwnerAgnostic,   Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/sandbox/policies/{id}",             sandbox::get_policy,        OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(DELETE "/api/v1/sandbox/policies/{id}",             sandbox::delete_policy,     ExecutorRequest, Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/sandbox/policies/{id}/files/{*path}", sandbox::serve_policy_file, OwnerAgnostic, None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/sandbox/base-assets/{*path}",       sandbox::serve_base_asset,  OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(POST   "/api/v1/sandbox/activate",                  sandbox::activate,          ExecutorRequest, Required, None, Fenced, Fenced),
+    rr!(POST   "/api/v1/sandbox/recover-split",             sandbox::recover_split,     ExecutorRequest, Required, None, Fenced, Fenced),
+    rr!(GET    "/api/v1/sandbox/bundle",                    sandbox::get_bundle,        ExecutorRequest, None,     None, Allowed, Allowed),
+    rr!(GET    "/api/v1/sandbox/state",                     sandbox::get_state,         OwnerAgnostic,   None,     None, Allowed, Allowed),
+    rr!(POST   "/api/v1/sandbox/reset",                     sandbox::reset,             OwnerAgnostic,   Required, None, Fenced, Fenced),
+    rr!(POST   "/api/v1/sandbox/io",                        sandbox::set_io,            OwnerAgnostic,   Required, None, Fenced, Fenced),
+    rr!(POST   "/api/v1/sandbox/telemetry",                 sandbox::post_telemetry,    OwnerAgnostic,   Required, None, Fenced, Fenced),
     // Core observation, torque, heartbeat, motion, actions
-    rr!(GET    "/api/v1/observation",               rest::get_observation,        ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/observation/schema",        rest::get_observation_schema, ExecutorRequest, None,      None,              Allowed),
-    rr!(GET_ALWAYS "/api/v1/owner/status",          rest::get_owner_status,       OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/cell/status",               rest::get_cell_status,        OwnerAgnostic,   None,      None,              Allowed),
-    rr!(POST   "/api/v1/torque",                    rest::set_torque,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/arm",                       rest::set_torque,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/heartbeat",                 rest::heartbeat,              ExecutorRequest, None,      None,              Fenced),
-    rr!(POST   "/api/v1/motion/jog",                rest::motion_jog,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/motion/home",               rest::motion_home,            ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/motion/unload",             rest::motion_unload,          ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/motion/servo",              rest::motion_servo,           ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/move_to",            rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/move_relative",      rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/gripper",            rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/gripper_zero_check", rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/grasp",              rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/move_to_pose",       rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/place",              rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/action/replay",             rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   crate::measure_multiview::PATH,      rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/mode/gravity_comp",         rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
+    rr!(GET    "/api/v1/observation",               rest::get_observation,        ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/observation/schema",        rest::get_observation_schema, ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET_ALWAYS "/api/v1/owner/status",          rest::get_owner_status,       OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/cell/status",               rest::get_cell_status,        OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/torque",                    rest::set_torque,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/arm",                       rest::set_torque,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/heartbeat",                 rest::heartbeat,              ExecutorRequest, None,      None,              Fenced, Fenced),
+    rr!(POST   "/api/v1/motion/jog",                rest::motion_jog,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/motion/home",               rest::motion_home,            ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/motion/unload",             rest::motion_unload,          ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/motion/servo",              rest::motion_servo,           ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/move_to",            rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/move_relative",      rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/gripper",            rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/gripper_zero_check", rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/grasp",              rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/move_to_pose",       rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/place",              rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/action/replay",             rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   crate::measure_multiview::PATH,      rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/mode/gravity_comp",         rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
     #[cfg(feature = "policy-runtime")]
-    rr!(POST   "/api/v1/action/policy/start",       rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
+    rr!(POST   "/api/v1/action/policy/start",       rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
     #[cfg(feature = "policy-runtime")]
-    rr!(POST   "/api/v1/action/policy/stop",        rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
+    rr!(POST   "/api/v1/action/policy/stop",        rest::action_requires_lease,  ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
     // Config, safety, poses, measure, recording, episodes, sequences, diagnostics, WS upgrade
-    rr!(GET    "/api/v1/gripper/calibration",       rest::get_gripper_calibration,      ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/tool/commissioning",        rest::get_tool_commissioning,       ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   "/api/v1/tool/commissioning/confirm", rest::post_tool_commissioning_confirm, ExecutorRequest, Required, None,           Fenced),
-    rr!(GET    "/api/v1/grasp/setup",               rest::get_grasp_setup,              ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   crate::depth_measure::PATH,          rest::post_grasp_measure,           ExecutorRequest, Required,  None,              Fenced),
-    rr!(GET    "/api/v1/workspace/keepout",         rest::get_keepout,                  ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/safety/collision",          rest::get_collision,                ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/safety/describe",           rest::get_safety_describe,          ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/poses",                     rest::get_poses,                    ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   "/api/v1/safety/e_stop",             rest::safety_e_stop,                ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   "/api/v1/safety/clear_fault",        rest::safety_clear_fault,           ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(POST   "/api/v1/dataset/record/start",      rest::dataset_record_start,         ExecutorRequest, Required,  None,              Fenced),
-    rr!(POST   "/api/v1/dataset/record/save",       rest::dataset_record_save,          ExecutorRequest, Required,  None,              Fenced),
-    rr!(POST   "/api/v1/dataset/record/discard",    rest::dataset_record_discard,       ExecutorRequest, Required,  None,              Fenced),
-    rr!(GET    "/api/v1/dataset/episodes",          rest::dataset_episodes,             ExecutorRequest, None,      None,              Allowed),
-    rr!(DELETE "/api/v1/dataset/episodes/{id}",     rest::dataset_episode_delete,       ExecutorRequest, Required,  None,              Fenced),
-    rr!(GET    "/api/v1/episodes",                  rest::get_episodes,                 ExecutorRequest, None,      None,              Allowed),
+    rr!(GET    "/api/v1/gripper/calibration",       rest::get_gripper_calibration,      ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/tool/commissioning",        rest::get_tool_commissioning,       ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/tool/commissioning/confirm", rest::post_tool_commissioning_confirm, ExecutorRequest, Required, None,           Fenced, Fenced),
+    rr!(GET    "/api/v1/grasp/setup",               rest::get_grasp_setup,              ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   crate::depth_measure::PATH,          rest::post_grasp_measure,           ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/workspace/keepout",         rest::get_keepout,                  ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/safety/collision",          rest::get_collision,                ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/safety/describe",           rest::get_safety_describe,          ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/poses",                     rest::get_poses,                    ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/safety/e_stop",             rest::safety_e_stop,                ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/safety/clear_fault",        rest::safety_clear_fault,           ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/dataset/record/start",      rest::dataset_record_start,         ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(POST   "/api/v1/dataset/record/save",       rest::dataset_record_save,          ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(POST   "/api/v1/dataset/record/discard",    rest::dataset_record_discard,       ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/dataset/episodes",          rest::dataset_episodes,             ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(DELETE "/api/v1/dataset/episodes/{id}",     rest::dataset_episode_delete,       ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/episodes",                  rest::get_episodes,                 ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST_LIMIT super::IMPORT_BODY_LIMIT,
-               "/api/v1/episodes/import",           rest::episodes_import,              ExecutorRequest, Required,  None,              Fenced),
-    rr!(GET    "/api/v1/episodes/{id}",             rest::get_episode,                  ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/episodes/{id}/data",        rest::get_episode_data,             ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/datasets",                  rest::get_datasets,                 ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/sequences",                 rest::get_sequences,                ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/sequences/{id}",            rest::get_sequence,                 ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   "/api/v1/action/run_sequence",       rest::action_requires_lease,        ExecutorRequest, InHandler, RestNoActiveLease, Fenced),
-    rr!(GET    "/api/v1/diagnostics",               diagnostics::get_diagnostics,       ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/diagnostics/boots",         diagnostics::get_boots,             OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/diagnostics/blackbox",      diagnostics::get_blackbox,          OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/diagnostics/tick",          diagnostics::get_tick,              ExecutorRequest, None,      None,              Allowed),
-    rr!(POST   "/api/v1/diagnostics/tick/mark",     diagnostics::post_tick_mark,        ExecutorRequest, Required,  None,              Fenced),
-    rr!(GET    "/api/v1/diagnostics/power",         diagnostics::get_power,             ExecutorRequest, None,      None,              Allowed),
-    rr!(GET    "/api/v1/ws",                        super::ws::ws_handler,              ExecutorRequest, None,      None,              Allowed),
+               "/api/v1/episodes/import",           rest::episodes_import,              ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/episodes/{id}",             rest::get_episode,                  ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/episodes/{id}/data",        rest::get_episode_data,             ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/datasets",                  rest::get_datasets,                 ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/sequences",                 rest::get_sequences,                ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/sequences/{id}",            rest::get_sequence,                 ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/action/run_sequence",       rest::action_requires_lease,        ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(GET    "/api/v1/diagnostics",               diagnostics::get_diagnostics,       ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/diagnostics/boots",         diagnostics::get_boots,             OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/diagnostics/blackbox",      diagnostics::get_blackbox,          OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/diagnostics/tick",          diagnostics::get_tick,              ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/diagnostics/tick/mark",     diagnostics::post_tick_mark,        ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/diagnostics/power",         diagnostics::get_power,             ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/ws",                        super::ws::ws_handler,              ExecutorRequest, None,      None,              Allowed, Allowed),
     // Reverse proxy & vision routes
-    rr!(GET    "/api/v1/detection/ws",              proxy::proxy_detection_ws,          OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/results",                          proxy::proxy_detection_ws,          OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/detection/inference",       proxy::get_detection_inference,     OwnerAgnostic,   None,      None,              Allowed),
-    rr!(POST   "/api/v1/detection/inference",       proxy::post_detection_inference,    OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(GET    "/api/v1/detection/latest",          proxy::get_detection_latest,        OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/camera/snapshot",           proxy::get_camera_snapshot,         OwnerAgnostic,   None,      None,              Allowed),
-    rr!(POST   "/api/v1/detection/trigger",         proxy::post_detection_trigger,      OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(GET    "/api/v1/detection/mask_focus",      proxy::get_detection_mask_focus,    OwnerAgnostic,   None,      None,              Allowed),
-    rr!(POST   "/api/v1/detection/mask_focus",      proxy::post_detection_mask_focus,   OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(GET    "/api/v1/vision/mode",               proxy::get_vision_mode,             OwnerAgnostic,   None,      None,              Allowed),
-    rr!(POST   "/api/v1/vision/mode",               proxy::post_vision_mode,            OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(POST   crate::vision_detector::PATH,        rest::post_vision_detector,         ExecutorRequest, Required,  None,              Fenced),
-    rr!(POST   crate::vision_detector::MODELS_PATH, rest::post_vision_models,           ExecutorRequest, Required,  None,              Fenced),
-    rr!(POST   "/api/v1/vision/subscribe",          proxy::post_vision_subscribe,       OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(DELETE "/api/v1/vision/subscribe/{id}",     proxy::delete_vision_subscribe,     OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(POST   "/api/v1/vision/subscribe/{id}/keepalive", proxy::post_vision_keepalive, OwnerAgnostic,   Required,  None,              Fenced),
-    rr!(GET    "/api/v1/vision/subscriptions",      proxy::get_vision_subscriptions,    OwnerAgnostic,   None,      None,              Allowed),
-    rr!(GET    "/api/v1/vision/depth",              proxy::get_vision_depth,            OwnerAgnostic,   Required,  None,              Allowed),
+    rr!(GET    "/api/v1/detection/ws",              proxy::proxy_detection_ws,          OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/results",                          proxy::proxy_detection_ws,          OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/detection/inference",       proxy::get_detection_inference,     OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/detection/inference",       proxy::post_detection_inference,    OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/detection/latest",          proxy::get_detection_latest,        OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/camera/snapshot",           proxy::get_camera_snapshot,         OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/detection/trigger",         proxy::post_detection_trigger,      OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/detection/mask_focus",      proxy::get_detection_mask_focus,    OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/detection/mask_focus",      proxy::post_detection_mask_focus,   OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/vision/mode",               proxy::get_vision_mode,             OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/vision/mode",               proxy::post_vision_mode,            OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(POST   crate::vision_detector::PATH,        rest::post_vision_detector,         ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(POST   crate::vision_detector::MODELS_PATH, rest::post_vision_models,           ExecutorRequest, Required,  None,              Fenced, Fenced),
+    rr!(POST   "/api/v1/vision/subscribe",          proxy::post_vision_subscribe,       OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(DELETE "/api/v1/vision/subscribe/{id}",     proxy::delete_vision_subscribe,     OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(POST   "/api/v1/vision/subscribe/{id}/keepalive", proxy::post_vision_keepalive, OwnerAgnostic,   Required,  None,              Fenced, Fenced),
+    rr!(GET    "/api/v1/vision/subscriptions",      proxy::get_vision_subscriptions,    OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/vision/depth",              proxy::get_vision_depth,            OwnerAgnostic,   Required,  None,              Allowed, Allowed),
     #[cfg(feature = "policy-runtime")]
-    rr!(POST   "/api/v1/vision/clock-handshake",    super::post_vision_clock_handshake, ExecutorRequest, Required,  None,              Fenced),
+    rr!(POST   "/api/v1/vision/clock-handshake",    super::post_vision_clock_handshake, ExecutorRequest, Required,  None,              Fenced, Fenced),
     #[cfg(feature = "policy-runtime")]
-    rr!(POST   "/api/v1/vision/embedding",          super::post_vision_embedding,       ExecutorRequest, Required,  None,              Fenced),
+    rr!(POST   "/api/v1/vision/embedding",          super::post_vision_embedding,       ExecutorRequest, Required,  None,              Fenced, Fenced),
 ];
 
 struct RouteRegistry {
@@ -738,8 +751,20 @@ fn rest_gate_rejection(
     let spec = matched_rest_spec(request);
 
     let owner = supervisor.owner_mode();
-    if router_fallback && owner == crate::supervisor::OWNER_EXECUTOR {
+    let safe_hold = supervisor.safety_route().is_some();
+    if router_fallback && (owner == crate::supervisor::OWNER_EXECUTOR || safe_hold) {
         return None;
+    }
+    if safe_hold {
+        return (!spec.is_some_and(|s| {
+            s.safe_hold == SafeHoldAvailability::Allowed
+                && matches!(s.ownership, RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest)
+        }))
+            .then(|| rest::ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SAFE-HOLD active; commands and rearm are fenced".into(),
+                "INTERNAL_FAULT".into(),
+            ).into_response());
     }
 
     if supervisor.internal_fault_fenced() {
@@ -771,11 +796,6 @@ fn rest_gate_rejection(
         _ => {
             let allowed = spec.is_some_and(|s| {
                 s.owner_unavailable == OwnerUnavailableAvailability::Allowed
-                    || (owner == crate::supervisor::OWNER_FAILED
-                        && supervisor.has_detached_safe_hold()
-                        && s.fault == FaultAvailability::Allowed
-                        && ((*method == Method::GET && s.ownership == RouteOwnership::ExecutorRequest)
-                            || path == "/api/v1/safety/e_stop"))
             });
             (!allowed).then(|| rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -788,6 +808,33 @@ fn rest_gate_rejection(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn safe_hold_registry_fences_ordinary_mutations() {
+        for route in REST_ROUTES {
+            let expected = if route.spec.fault == FaultAvailability::Allowed
+                && (route.method == RestMethod::Get
+                    || route.template.starts_with("/api/v1/auth/")
+                    || route.template == "/api/v1/safety/e_stop")
+            {
+                SafeHoldAvailability::Allowed
+            } else {
+                SafeHoldAvailability::Fenced
+            };
+            assert_eq!(route.spec.safe_hold, expected, "{}", route.template);
+        }
+        use crate::api::ws::dispatch::{all_entries, FrameKind};
+        for route in all_entries() {
+            let expected = match (route.key.kind, route.key.path) {
+                (FrameKind::EStop | FrameKind::Auth, None)
+                | (FrameKind::Command, Some("/api/v1/motion/stop")) => SafeHoldAvailability::Allowed,
+                _ => SafeHoldAvailability::Fenced,
+            };
+            assert_eq!(route.route_spec().safe_hold, expected, "{:?}", route.key);
+        }
+        assert!(resolve_rest(&Method::POST, "/api/v1/motion/stop").is_none());
+    }
+
     use super::*;
     use std::collections::HashSet;
 

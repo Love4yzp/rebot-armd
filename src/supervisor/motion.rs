@@ -160,9 +160,7 @@ impl SupervisorInner {
         }
     }
 
-    /// Explicit user release uses the same bounded deceleration as a stream timeout.
-    /// In RT executor mode, heap-owning motion payloads are retired off-thread (zero RT frees).
-    pub fn stop_motion(&mut self) {
+    pub(crate) fn cancel_park_continuation_on_stop(&mut self) {
         // a STOP cancels a deferred park continuation and any in-flight ParkRearm before disable
         let cancelled_continuation = self.park_continuation.take();
         if let Some(cont) = cancelled_continuation {
@@ -184,6 +182,12 @@ impl SupervisorInner {
                 self.finish_action(id, "cancelled", Some("STOPPED"), Some(msg), None, None, None);
             }
         }
+    }
+
+    /// Explicit user release uses the same bounded deceleration as a stream timeout.
+    /// In RT executor mode, heap-owning motion payloads are retired off-thread (zero RT frees).
+    pub fn stop_motion(&mut self) {
+        self.cancel_park_continuation_on_stop();
         // (the message is built only when a run ends: a stop without one does not allocate)
         #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
         if self.policy_load_reservation.take().is_some() {

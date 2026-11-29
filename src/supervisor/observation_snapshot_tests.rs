@@ -332,7 +332,7 @@ use super::*;
             body_error: None,
         };
         // Refused stop (wrong epoch / wrong lease) must NOT advance stop_gen or invoke the hook.
-        let r_refused = sup.urgent_stop_with_legacy_hook(mk(gen, ep + 1), |_, _| { policy_stop_gen.fetch_add(1, Ordering::SeqCst); }).await.unwrap();
+        let r_refused = sup.urgent_stop_with_legacy_hook(mk(gen, ep + 1), true, |_, _| { policy_stop_gen.fetch_add(1, Ordering::SeqCst); }).await.unwrap();
         assert!(matches!(r_refused, crate::rt_core::urgent::UrgentStopOutcome::EpochMismatch { .. }));
         assert_eq!(policy_stop_gen.load(Ordering::SeqCst), 0);
         assert_eq!(sup.stop_generation(), 0);
@@ -343,7 +343,7 @@ use super::*;
         let release = Arc::new(tokio::sync::Notify::new());
         let (s1, p1, e1, r1) = (sup.clone(), policy_stop_gen.clone(), entered.clone(), release.clone());
         let stop_task = tokio::spawn(async move {
-            s1.urgent_stop_with_legacy_hook(mk(gen, ep), |_, stop_gen| {
+            s1.urgent_stop_with_legacy_hook(mk(gen, ep), true, |_, stop_gen| {
                 p1.store(stop_gen, Ordering::SeqCst);
                 e1.notify_one();
                 // Yield briefly while still holding `inner.write()` so the installer task queues on the lock.

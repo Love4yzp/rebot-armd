@@ -1,6 +1,13 @@
 use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use crate::safety::SafetyState;
+
+mod motion_limit;
+pub use motion_limit::{MotionLimit, MotionLimitReason};
+
+mod safe_hold;
+pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
+
 /// Hardware enable state confirmed by fresh telemetry, not by a successful write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnableState {
@@ -4005,6 +4012,8 @@ impl OwnerReason {
 /// Full arm telemetry / observation
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ArmObservation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safe_hold: Option<SafeHoldObservation>,
     pub timestamp: f64,
     pub positions: Vec<f32>,
     pub velocities: Vec<f32>,
@@ -4120,6 +4129,7 @@ impl ArmObservation {
     /// An observation with every field empty (filled by `SupervisorInner::fill_observation`).
     pub fn blank() -> Self {
         Self {
+            safe_hold: None,
             timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
@@ -4270,7 +4280,7 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, safety_text_spare, workspace_violation_spare });
 
 /// Policy runtime execution state published in `observation.policy`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -4338,56 +4348,6 @@ pub struct MotorError {
 }
 
 crate::fieldwise_clone!(MotorError { code, name });
-
-/// Why armd is shaping or refusing the requested motion (`observation.motion_limit`).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionLimitReason {
-    /// The servo speed cap (`servo_max_velocity`) bounds the commanded velocity.
-    Speed,
-    /// The servo lead cap (`servo_max_lead_rad`) holds the command back.
-    Lead,
-    /// A servo target at or beyond a joint limit.
-    JointLimit,
-    /// A servo frame rejected by the Cartesian workspace check.
-    Workspace,
-    /// The stream ended in a hold: a joint could not follow (no Fault).
-    Blocked,
-    /// Torque guard: a joint's |torque| stayed at or above its threshold; motion stopped and
-    /// the joint is held (no Fault). Targets pushing further in are clamped.
-    Torque,
-    /// Power governor (`src/power.rs`): the estimated supply current is above the soft
-    /// fraction (motion slowed) or a power hold is in force (`observation.power.hold`).
-    Power,
-    /// Gripper torque cap (`gripper_policy.max_close_torque_nm`): the jaw stopped closing and
-    /// holds its measured position. Targets closing further are held.
-    GripperForce,
-}
-
-impl MotionLimitReason {
-    /// Higher wins when several limits apply at once.
-    pub fn priority(self) -> u8 {
-        match self {
-            Self::Speed => 0,
-            Self::Lead => 1,
-            Self::Workspace => 2,
-            Self::JointLimit => 3,
-            Self::Blocked | Self::GripperForce => 4,
-            Self::Power => 5,
-            Self::Torque => 6,
-        }
-    }
-}
-
-/// `observation.motion_limit`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MotionLimit {
-    pub reason: MotionLimitReason,
-    /// 0-based joint index; null when the limit is not tied to one joint (workspace).
-    pub joint: Option<usize>,
-    /// Observation clock (`timestamp`, in ms) when this limit started.
-    pub since_ms: u64,
-}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -110,7 +110,7 @@ impl Drop for TransferGuard<'_> {
         if self.armed {
             {
                 let mut slot = self.sup.owner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut w = self.sup.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                let mut w = self.sup.update_safe_hold_routing();
                 if matches!(*slot, OwnerSlot::Transferring) {
                     *slot = OwnerSlot::Legacy;
                     self.sup.owner_mode.store(OWNER_LEGACY, Ordering::Release);
@@ -196,7 +196,7 @@ impl Drop for ArmSupervisor {
                         guard.detached = true;
                         {
                             let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut w = self.update_safe_hold_routing();
                             *slot = OwnerSlot::Failed;
                             self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                             *w = WriterEndpoint::DetachedSafeHold {
@@ -435,6 +435,9 @@ impl ArmSupervisor {
             cell: std::sync::RwLock::new(None),
             internal_fault_lane,
             legacy_safe_hold: Arc::clone(&legacy_safe_hold),
+            safe_hold_routing: arc_swap::ArcSwap::from_pointee(
+                super::safe_hold_route::SafeHoldRouting::legacy(Arc::clone(&legacy_safe_hold)),
+            ),
             active_writer: std::sync::Mutex::new(WriterEndpoint::Legacy {
                 control_stop: None,
                 safe_hold: legacy_safe_hold,
@@ -506,7 +509,7 @@ impl ArmSupervisor {
 
     /// Registers the active legacy control loop's stop flag on the authoritative writer endpoint.
     pub fn register_legacy_control_stop(&self, stop: Arc<AtomicBool>) {
-        let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self.update_safe_hold_routing();
         if matches!(*w, WriterEndpoint::Legacy { .. }) {
             *w = WriterEndpoint::Legacy {
                 control_stop: Some(stop),
@@ -677,7 +680,7 @@ impl ArmSupervisor {
     /// DRV-F1 handback to legacy.
     pub async fn set_owner_reason(&self, reason: crate::model::OwnerReason) {
         {
-            let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _writer = self.update_safe_hold_routing();
             self.owner_reason.store(reason as u8, Ordering::Release);
         }
         if self.owner_mode() == OWNER_LEGACY {
@@ -700,7 +703,7 @@ impl ArmSupervisor {
         self.published_config.set_available(false);
         {
             let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-            let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _writer = self.update_safe_hold_routing();
             self.owner_reason.store(
                 crate::model::OwnerReason::StartupFailedDetachedSafeHold as u8,
                 Ordering::Release,
@@ -801,7 +804,7 @@ impl ArmSupervisor {
                 });
             }
             *slot = OwnerSlot::Transferring;
-            let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = self.update_safe_hold_routing();
             let prev_stop = match &*w {
                 WriterEndpoint::Legacy { control_stop, .. } => control_stop.clone(),
                 _ => None,
@@ -822,7 +825,7 @@ impl ArmSupervisor {
         let restore_legacy = |rollback: &mut TransferGuard<'_>| {
             {
                 let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                let mut w = self.update_safe_hold_routing();
                 if matches!(*slot, OwnerSlot::Transferring) {
                     *slot = OwnerSlot::Legacy;
                     self.owner_mode.store(OWNER_LEGACY, Ordering::Release);
@@ -1027,7 +1030,7 @@ impl ArmSupervisor {
                     self.published_config.set_available(false);
                     {
                         let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut w = self.update_safe_hold_routing();
                         *slot = OwnerSlot::Failed;
                         self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                         *w = WriterEndpoint::DetachedSafeHold {
@@ -1075,7 +1078,7 @@ impl ArmSupervisor {
                 startup_gate.check_commit_hook(true);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut writer = self.update_safe_hold_routing();
                     let activated = startup_gate.mark_activated(|| {
                         if self.startup_mutations_fenced() {
                             return false;
@@ -1164,7 +1167,7 @@ impl ArmSupervisor {
                     exited_sh.record_process_exit_outcome_lockfree(&PanicDisableOutcome::NoDriver);
                     exited_sh.mark_exited();
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = self.update_safe_hold_routing();
                     *slot = OwnerSlot::Failed;
                     self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                     *w = WriterEndpoint::DetachedSafeHold {
@@ -1191,7 +1194,7 @@ impl ArmSupervisor {
                 self.published_config.set_available(false);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = self.update_safe_hold_routing();
                     *slot = OwnerSlot::Failed;
                     self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                     *w = WriterEndpoint::DetachedSafeHold {
@@ -1283,7 +1286,7 @@ impl ArmSupervisor {
             let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
             match std::mem::replace(&mut *slot, OwnerSlot::Transferring) {
                 OwnerSlot::Executor(h) => {
-                    let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _writer = self.update_safe_hold_routing();
                     self.owner_mode.store(OWNER_TRANSFERRING, Ordering::Release);
                     h
                 }
@@ -1308,7 +1311,7 @@ impl ArmSupervisor {
                     let mut slot = self.sup.owner.lock().unwrap_or_else(|e| e.into_inner());
                     if matches!(*slot, OwnerSlot::Transferring) {
                         *slot = OwnerSlot::Executor(h);
-                        let _writer = self.sup.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                        let _writer = self.sup.update_safe_hold_routing();
                         self.sup.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
                     }
                 }
@@ -1379,7 +1382,7 @@ impl ArmSupervisor {
                 *self.sinks.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = self.update_safe_hold_routing();
                     *slot = OwnerSlot::Legacy;
                     self.owner_mode.store(OWNER_LEGACY, Ordering::Release);
                     *w = WriterEndpoint::Legacy {
@@ -1405,7 +1408,7 @@ impl ArmSupervisor {
                 self.published_config.set_available(false);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut w = self.update_safe_hold_routing();
                     *slot = OwnerSlot::Failed;
                     self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                     *w = WriterEndpoint::DetachedSafeHold {
@@ -1426,7 +1429,7 @@ impl ArmSupervisor {
                 self.published_config.set_available(false);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let _writer = self.update_safe_hold_routing();
                     *slot = OwnerSlot::Failed;
                     self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                 }

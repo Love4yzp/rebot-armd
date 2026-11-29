@@ -990,6 +990,9 @@ impl ArmSupervisor {
 
     async fn fresh_min_gen(&self, count: bool, min_gen: Option<u64>) -> Result<Fresh<'_>, ArmError> {
         use crate::rt_core::publish::Poll;
+        if let Some(hold) = self.safety_route() {
+            return Ok(Fresh::Sample(self.safe_hold_snapshot(&hold)));
+        }
         let mode = self.owner_mode();
         if mode == OWNER_TRANSFERRING || mode == OWNER_FAILED {
             if count { self.obs_unavailable.fetch_add(1, Ordering::Relaxed); }
@@ -1115,6 +1118,12 @@ impl ArmSupervisor {
         &self,
         mut req: crate::rt_core::publish::ReadRequirements,
     ) -> Result<Arc<crate::rt_core::publish::ServiceSnapshot>, ArmError> {
+        if let Some(hold) = self.safety_route() {
+            let identity = self.hub.service_identity().ok_or_else(observation_unavailable)?;
+            return crate::rt_core::publish::StateHub::build_service_snapshot_from(
+                self.safe_hold_snapshot(&hold), identity, None, req, Instant::now(),
+            ).map_err(ArmError::from);
+        }
         match self.owner_mode() {
             OWNER_EXECUTOR => {
                 if self.executor_handle().is_none_or(|h| h.is_exited()) {
@@ -1181,6 +1190,10 @@ impl ArmSupervisor {
     /// executor mode when no fresh snapshot or matching cached schema is available, and overlays
     /// live `zero_convention` from `OwnerStateSnapshot` without RT allocations).
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
+        if self.safety_route().is_some() {
+            return self.hub.latest_cached_schema().map(|schema| (*schema).clone())
+                .ok_or_else(observation_unavailable);
+        }
         if self.owner_mode() == OWNER_LEGACY {
             let inner = self.inner.read().await;
             if self.check_legacy_under_guard(&inner).is_ok() {
