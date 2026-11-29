@@ -31,6 +31,15 @@ impl StartupDeviceLock {
         )
     }
 
+    pub fn sim(peer: std::net::SocketAddr) -> io::Result<Self> {
+        let peer = match peer {
+            std::net::SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped()
+                .map_or(peer, |ip| std::net::SocketAddr::new(ip.into(), v6.port())),
+            _ => peer,
+        };
+        Self::acquire(&format!("sim-{peer}"), &peer.to_string())
+    }
+
     pub fn serial(path: &str) -> io::Result<Self> {
         let metadata = std::fs::metadata(path)?;
         if !metadata.file_type().is_char_device() {
@@ -80,6 +89,10 @@ impl StartupDeviceLock {
         file.set_len(0)?;
         writeln!(file, "{}", std::process::id())?;
         Ok(Self(file))
+    }
+
+    pub fn into_file(self) -> File {
+        self.0
     }
 
     pub fn open<T, E>(self, open: impl FnOnce() -> Result<T, E>) -> Result<LockedTransport<T>, E> {

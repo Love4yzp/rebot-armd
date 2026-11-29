@@ -1276,8 +1276,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sim" => {
             let addr = cli.follower_port.as_deref().unwrap_or(armd::sim_driver::DEFAULT_SIM_ADDR);
             let is_feetech = feetech_config.is_some();
-            let driver = armd::sim_driver::SimArmDriver::connect(addr, config_dof)?
-                .with_load_only_feedback(is_feetech);
+            #[cfg(target_os = "linux")]
+            let driver = armd::sim_driver::SimArmDriver::connect_locked(addr, config_dof, |peer| {
+                armd::rt_core::executor::StartupDeviceLock::sim(peer).map(|lock| lock.into_file())
+            })?;
+            #[cfg(not(target_os = "linux"))]
+            let driver = armd::sim_driver::SimArmDriver::connect(addr, config_dof)?;
+            let driver = driver.with_load_only_feedback(is_feetech);
             supervisor.set_driver(Box::new(driver)).await;
             if is_feetech {
                 info!("Mounted sim follower (physics simulator at {addr}, SO-ARM Feetech load-only feedback semantics)");

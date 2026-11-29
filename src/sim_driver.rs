@@ -244,12 +244,30 @@ pub struct SimArmDriver {
     last_shadow_sample: Option<(u64, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
+    _startup_lock: Option<std::fs::File>,
 }
 
 impl SimArmDriver {
     /// Connect to the simulator at `addr` (`udp://host:port` or `host:port`).
     pub fn connect(addr: &str, dof: usize) -> std::io::Result<Self> {
+        Self::connect_inner(resolve(addr)?, dof, None)
+    }
+
+    /// Acquire custody of the resolved peer before opening the UDP socket.
+    pub fn connect_locked(
+        addr: &str,
+        dof: usize,
+        lock_peer: impl FnOnce(SocketAddr) -> std::io::Result<std::fs::File>,
+    ) -> std::io::Result<Self> {
         let peer = resolve(addr)?;
+        Self::connect_inner(peer, dof, Some(lock_peer(peer)?))
+    }
+
+    fn connect_inner(
+        peer: SocketAddr,
+        dof: usize,
+        lock: Option<std::fs::File>,
+    ) -> std::io::Result<Self> {
         let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().expect("literal");
         let socket = UdpSocket::bind(bind)?;
         socket.connect(peer)?;
@@ -327,6 +345,7 @@ impl SimArmDriver {
             last_shadow_sample: None,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
+            _startup_lock: lock,
         })
     }
 
