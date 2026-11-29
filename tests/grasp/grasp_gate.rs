@@ -9,6 +9,7 @@
 //! - `-top` sim dispatch parity across mounts, checked/deferred, and recentre (< 1e-6 rad).
 #![allow(clippy::too_many_arguments)]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::io;

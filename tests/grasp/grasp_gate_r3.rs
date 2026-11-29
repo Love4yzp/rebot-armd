@@ -1,6 +1,7 @@
 //! W1-GRASP R3 review regression tests (K1 conservative settle fence).
 #![allow(clippy::too_many_arguments)]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

@@ -1,6 +1,7 @@
 //! W1-GRASP R2 review regression tests (H1, H2, H3).
 #![allow(clippy::too_many_arguments)]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::io;

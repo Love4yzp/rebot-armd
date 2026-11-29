@@ -3,6 +3,7 @@
 //! The controller's camera model is the truth here (no calibration error): a banana-like
 //! footprint is projected through `CamModel::assumed` at the start pose to make the request's
 //! box and contour.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

@@ -1,6 +1,7 @@
 //! W1-GRASP R1 review regression tests (M1, M2, M3, m1).
 #![allow(clippy::too_many_arguments)]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

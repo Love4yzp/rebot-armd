@@ -8,6 +8,7 @@
 //!    rotated settled wrist, plus adaptive wrist-settle re-gate between `snap_rev` and `snap_ins`.
 #![allow(clippy::too_many_arguments)]
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
