@@ -58,6 +58,12 @@ fn mounted() -> (ArmConfig, GraspSetup) {
         offset_m: Some([-0.0731, 0.0005, 0.0660]),
         ..CameraMount::default()
     };
+    if let Some(ref mut p) = c.gripper_policy {
+        p.jaw_opening = Some(armd::model::JawOpening {
+            points: armd::model::JawOpening::SIM_DEFAULT_POINTS.to_vec(),
+            calibrated: true,
+        });
+    }
     let s = GraspSetup { fx_px: 824.0, fy_px: 824.0, camera_tilt_deg: -38.0, ..GraspSetup::default() };
     (c, s)
 }
@@ -838,7 +844,8 @@ async fn dispatch_parity_in_sim_forced_top_down_matches_legacy() {
         .await;
     }
 
-    // (3) Deferred box-only forced -top (no evidence, wide box defers admission, scalar width passes live gate)
+    // (3) Deferred box-only forced -top (no evidence, wide start box defers admission, live
+    // close-range 36 mm geometry passes frame-bound live jaw gate identically on legacy and -top)
     {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.camera_mount = CameraMount { offset_m: Some([-0.06, 0.0, 0.0]), ..CameraMount::default() };
@@ -852,7 +859,7 @@ async fn dispatch_parity_in_sim_forced_top_down_matches_legacy() {
         let q0 = solve_look_down(&cfg, [0.30, 0.0, 0.24]);
         let cam_cfg = LiveCamCfg {
             object_xy: [0.30, 0.0],
-            half_xy: [0.030, 0.030],
+            half_xy: [0.018, 0.018],
             height_m: 0.030,
             width_px: Some(90.0),
             angle: None,
@@ -866,9 +873,12 @@ async fn dispatch_parity_in_sim_forced_top_down_matches_legacy() {
             setup,
             q0,
             cam_cfg,
-            |_body, _cam, _start| {},
+            |body, _cam, _start| {
+                body["box_norm"] = json!([0.32, 0.22, 0.68, 0.78]);
+            },
             |body, _cam, _start| {
                 body["strategy"] = json!("adaptive");
+                body["box_norm"] = json!([0.32, 0.22, 0.68, 0.78]);
             },
             false,
             true,

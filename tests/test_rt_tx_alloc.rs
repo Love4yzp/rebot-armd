@@ -1,5 +1,5 @@
-//! Zero-allocation verification for the bounded CAN TX send path and per-frame TX
-//! instrumentation (counting global allocator harness matching `tests/test_rt_tick_alloc.rs`).
+//! Zero-allocation verification for bounded RT TX, admission, and per-frame instrumentation.
+#[path = "rt_tx_alloc_support/j7_handoff.rs"] mod j7_handoff;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

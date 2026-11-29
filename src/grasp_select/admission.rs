@@ -27,6 +27,18 @@ use crate::supervisor::ArmError;
 pub const TOP_DOWN_INDEX: usize = 99_999;
 /// Floating-point slack of the jaw predicate (an exact-threshold width passes).
 const JAW_EPS_M: f64 = 1e-9;
+/// Dry-run / live evidence label when `camera_mount.offset_m` is unset (no known lens centre).
+pub const UNVERIFIED_NO_LENS_CENTRE: &str = "unverified:no_lens_centre";
+/// Operator hint included in dry-run `jaw.hint` ONLY when `camera_mount.offset_m` is unset.
+pub const CALIBRATE_MOUNT_HINT: &str =
+    "calibrate camera_mount.offset_m to enable live jaw width verification";
+/// Dry-run / live evidence label when `gripper_policy.jaw_opening` is not calibrated
+/// (`calibrated == false`): achieved opening cannot be verified from measured J7.
+pub const UNVERIFIED_GRIPPER_UNCALIBRATED: &str = "unverified:gripper_uncalibrated";
+/// Operator hint included in dry-run `jaw.hint` when `camera_mount.offset_m` is set but
+/// `gripper_policy.jaw_opening` is uncalibrated.
+pub const CALIBRATE_GRIPPER_HINT: &str =
+    "calibrate gripper_policy.jaw_opening to verify achieved jaw opening";
 
 /// Advisory result when adaptive whole-route preflight of `-top` fails or runs out of optional
 /// search budget. Reported in `selection.top_advisory` only — never added to `rejected` or
@@ -200,6 +212,10 @@ pub struct JawAdmission {
     closing_axis: g::V2,
     /// The error budget behind `hard_error_m` (active fallback, reported measured budget).
     error_margin: ErrorMargin,
+    /// Whether `camera_mount.offset_m` is set (known lens centre for live verification).
+    lens_known: bool,
+    /// Whether `gripper_policy.jaw_opening` is calibrated (measured J7 opening can be verified).
+    gripper_calibrated: bool,
 }
 
 impl JawAdmission {
@@ -236,7 +252,13 @@ impl JawAdmission {
     }
 
     pub fn evidence(&self) -> &'static str {
-        self.evidence
+        if !self.lens_known {
+            UNVERIFIED_NO_LENS_CENTRE
+        } else if !self.gripper_calibrated {
+            UNVERIFIED_GRIPPER_UNCALIBRATED
+        } else {
+            self.evidence
+        }
     }
 
     pub fn closing_axis(&self) -> g::V2 {
@@ -256,9 +278,9 @@ impl JawAdmission {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut out = json!({
             "candidate_id": self.candidate_id,
-            "evidence": self.evidence,
+            "evidence": self.evidence(),
             "lo_m": self.fit.map(|f| f.lo_m),
             "hi_m": self.fit.map(|f| f.hi_m),
             "width_m": self.fit.map(|f| f.width_m),
@@ -274,7 +296,13 @@ impl JawAdmission {
             "status": if self.deferred.is_some() { "deferred" } else { "checked" },
             "deferred_reason": self.deferred,
             "error_margin": self.error_margin.to_json(),
-        })
+        });
+        if !self.lens_known {
+            out["hint"] = json!(CALIBRATE_MOUNT_HINT);
+        } else if !self.gripper_calibrated {
+            out["hint"] = json!(CALIBRATE_GRIPPER_HINT);
+        }
+        out
     }
 }
 
@@ -639,6 +667,8 @@ pub fn plan_legacy_top_down(
         },
     };
     let id = top_down_id(s);
+    let lens_known = s.input.cam.offset_m.is_some();
+    let gripper_calibrated = s.gripper_calibrated;
     let make_deferred = |margin: ErrorMargin, closing_axis: g::V2, why: String| JawAdmission {
         candidate_id: id.clone(),
         fit: None,
@@ -650,6 +680,8 @@ pub fn plan_legacy_top_down(
         evidence: "deferred",
         closing_axis,
         error_margin: margin,
+        lens_known,
+        gripper_calibrated,
     };
     let t = match t_res {
         Ok(t) => t,
@@ -707,6 +739,8 @@ pub fn plan_legacy_top_down(
                 evidence: fit.evidence,
                 closing_axis,
                 error_margin: t.margin.clone(),
+                lens_known,
+                gripper_calibrated,
             };
             TopDownOutcome {
                 route: Ok(TopDownRoute {
@@ -932,11 +966,26 @@ mod interval_admission_tests {
             evidence: "contour",
             closing_axis: [0.0, 1.0],
             error_margin: super::super::margin::margin(&super::super::margin::quality(None), 0.010, 0.001, 0.25, 0.5),
+            lens_known: true,
+            gripper_calibrated: true,
         };
         assert_eq!(adm.to_json()["evidence"], "contour");
         assert!(adm.to_json().get("evidence_age").is_none());
+        assert!(adm.to_json().get("hint").is_none());
         assert!(adm.axis_within_deg([0.0, 1.0], 5.0));
         assert!(adm.axis_within_deg([0.0, -1.0], 5.0));
         assert!(!adm.axis_within_deg([1.0, 0.0], 5.0));
+
+        let uncal_gripper = JawAdmission { gripper_calibrated: false, ..adm.clone() };
+        assert_eq!(uncal_gripper.evidence(), UNVERIFIED_GRIPPER_UNCALIBRATED);
+        let ug = uncal_gripper.to_json();
+        assert_eq!(ug["evidence"], UNVERIFIED_GRIPPER_UNCALIBRATED);
+        assert_eq!(ug["hint"], CALIBRATE_GRIPPER_HINT);
+
+        let unverified = JawAdmission { lens_known: false, ..adm };
+        assert_eq!(unverified.evidence(), UNVERIFIED_NO_LENS_CENTRE);
+        let uj = unverified.to_json();
+        assert_eq!(uj["evidence"], UNVERIFIED_NO_LENS_CENTRE);
+        assert_eq!(uj["hint"], CALIBRATE_MOUNT_HINT);
     }
 }
