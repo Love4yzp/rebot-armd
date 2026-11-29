@@ -92,8 +92,8 @@ fn malformed_datagrams_are_ignored() {
     settle();
     assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.5);
     assert_eq!(drv.rejected_datagrams(), 3);
-    assert!(matches!(decode_state(br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":false,"q":[1,2,3],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#, 3), Err(StateError::V1)));
-    assert_eq!(UPDATE_PEER, "update rebot-sim to protocol v2");
+    let error = decode_state(br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":false,"q":[1,2,3],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#, 3).unwrap_err();
+    assert_eq!(error.to_string(), "update rebot-sim to protocol v2");
 }
 
 #[test]

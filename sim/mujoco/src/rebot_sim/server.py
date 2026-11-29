@@ -479,6 +479,11 @@ class Simulator:
         """Last applied command sequence for in-process callers."""
         return self.applied_seq
 
+    def _invalidate_motor_evidence(self) -> None:
+        """Motor replacement invalidates attribution without reopening the sequence window."""
+        self.enable_seq = 0
+        self.mode_seq = [0] * self.motors.dof
+
     def handle(self, payload: bytes, addr) -> None:
         """Apply one datagram. Malformed packets change nothing and are counted in `rejected`."""
         try:
@@ -1318,6 +1323,7 @@ class Simulator:
                 "code": "PHYSICS_COMMIT_FAILED",
                 "state": "ABORTED",
             }
+        self._invalidate_motor_evidence()
         return self._tx_active_summary(tx_val=tx_id)
 
     def _tx_mark_degraded_locked(self, params: dict) -> dict:
@@ -1445,6 +1451,7 @@ class Simulator:
                 }
         snap = staged["prev_snapshot"]
         self._restore_snapshot_locked(snap)
+        self._invalidate_motor_evidence()
         if staged.get("new_shared") is not None and staged["new_shared"] is not self.shared:
             try:
                 staged["new_shared"].close()
@@ -1684,6 +1691,7 @@ class Simulator:
             p["motors"],
             p["scene"],
         )
+        self._invalidate_motor_evidence()
         self.scene_pack, self.tool_pack, self.objects = (
             p["scene_pack"],
             p["tool_pack"],

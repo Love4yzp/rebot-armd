@@ -66,8 +66,11 @@ pub fn parse_state(bytes: &[u8], dof: usize) -> Option<SimState> {
     decode_state(bytes, dof).ok()
 }
 
+#[derive(Debug, thiserror::Error)]
 pub(super) enum StateError {
+    #[error("{UPDATE_PEER}")]
     V1,
+    #[error("invalid simulator state datagram")]
     Invalid,
 }
 
