@@ -170,7 +170,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             tx_release_deadline: None,
             rt_tx_used: Default::default(),
             rt_begin_rx_empty_seq: 0,
-            rt_torque_tx: vec![None; dof],
+            rt_torque_tx_seq: vec![None; dof],
+            rt_feedback_boundary_seq: vec![0; dof],
             rt_expired_hold_axis: None,
             enable_tx_deadline: None,
             enable_lease_gen: None,
@@ -1217,7 +1218,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) tx_release_deadline: Option<Instant>,
     rt_tx_used: rt_adapter::TxUsed,
     rt_begin_rx_empty_seq: u64,
-    rt_torque_tx: Vec<Option<(u64, Instant)>>,
+    rt_torque_tx_seq: Vec<Option<u64>>,
+    pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,
     rt_expired_hold_axis: Option<usize>,
     /// Optional absolute driver-clock authority ceiling (`min(lease_expiry, request_deadline)`)
     /// checked immediately before transmitting every `CMD_ENABLE` frame.

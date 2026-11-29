@@ -509,7 +509,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 if let Some(axis) = enable_motor_idx.or(disable_motor_idx)
                     .or(pre_enable_pf_hold_idx).or(mode_write_idx)
                 {
-                    self.rt_torque_tx[axis] = Some((tx_seq_mark, tx_started_mark));
+                    self.rt_torque_tx_seq[axis] = Some(tx_seq_mark);
                 }
             }
             if res.is_ok() {

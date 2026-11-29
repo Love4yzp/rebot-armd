@@ -87,10 +87,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     fn torque_observation(&self, axis: usize) -> TorqueEvidence {
         // CAN status carries the motor identity. The existing decoder admits it
         // after its RX boundary and advances the per-axis feedback sequence.
-        // Also require a timestamp after the latest potentially applied torque
-        // TX, including a retry or mode write. There is no separate read request.
+        // The boundary must already have been crossed at decode time. A later
+        // empty read cannot retroactively qualify a status queued during TX.
         let mut evidence = TorqueEvidence::UNKNOWN;
-        let Some((tx_seq, tx_at)) = self.rt_torque_tx[axis] else {
+        let Some(tx_seq) = self.rt_torque_tx_seq[axis] else {
             return evidence;
         };
         evidence.last_torque_tx_seq = tx_seq;
@@ -100,7 +100,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let seq = self.last_feedback_seq[axis];
         if self.awaiting_rx_boundary
             || seq <= tx_seq.max(self.motor_enable_seq[axis])
-            || at < tx_at
+            || self.rt_feedback_boundary_seq[axis] <= tx_seq
             || self.since(at) > DAMIAO_FEEDBACK_VALID_WINDOW
         {
             return evidence;

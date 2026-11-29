@@ -24,6 +24,7 @@ struct ForwardingTestBus {
     tx: Arc<Mutex<Vec<CanFrame>>>,
     rx: Arc<Mutex<VecDeque<(CanFrame, Option<Instant>)>>>,
     motor_states: Arc<Mutex<[u8; 2]>>,
+    disable_tx_delay: Duration,
     motor_pos: Arc<Mutex<[f32; 2]>>,
 }
 
@@ -35,6 +36,7 @@ impl ForwardingTestBus {
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
             motor_states: Arc::new(Mutex::new([0, 0])),
+            disable_tx_delay: Duration::ZERO,
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -100,9 +102,17 @@ impl CanTransport for ForwardingTestBus {
             rx.push_back((Self::feedback_frame(frame.id as u8, 1, pos), Some(now)));
         } else if (frame.id == 1 || frame.id == 2) && frame.data == CMD_DISABLE {
             let idx = (frame.id - 1) as usize;
-            self.motor_states.lock().unwrap()[idx] = 0;
             let pos = self.motor_pos.lock().unwrap()[idx];
-            rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(now)));
+            if !self.disable_tx_delay.is_zero() {
+                self.clock.advance(self.disable_tx_delay);
+                // Inject an already queued Off status before applying the command.
+                rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(self.clock.now())));
+                self.clock.advance(self.disable_tx_delay);
+            }
+            self.motor_states.lock().unwrap()[idx] = 0;
+            if self.disable_tx_delay.is_zero() {
+                rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(now)));
+            }
         } else if frame.id == u32::from(POS_VEL_BASE_ID + 1) || frame.id == u32::from(POS_VEL_BASE_ID + 2) {
             let mid = (frame.id - u32::from(POS_VEL_BASE_ID)) as u8;
             let idx = (mid - 1) as usize;

@@ -71,66 +71,69 @@ fn damiao_ordinary_hold_respects_zero_tx_and_shared_rx_allowance() {
 }
 
 #[test]
-fn damiao_evidence_rejects_cached_and_pre_retry_feedback_per_axis() {
-    let mut rig = DamiaoRig::enabled();
-    let mut samples = [TorqueEvidence::UNKNOWN; 2];
-    assert_eq!(rig.adapter().torque_evidence_into(&mut samples[..1]), 1);
-    assert_observed(samples[0], TorqueReg::On, 1);
-    assert_eq!(samples[1].state, TorqueReg::Unknown);
+fn damiao_evidence_rejects_status_queued_during_disable_and_retry() {
+    for retry in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.disable_tx_delay = Duration::from_micros(100);
+        let driver = enable_two_joint_driver(&bus, &clock);
+        let mut rig = DamiaoRig { bus, clock, driver };
+        let mut samples = [TorqueEvidence::UNKNOWN; 2];
+        let now = rig.now();
+        rig.sample(1, 1, now);
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().torque_evidence_into(&mut samples[..1]), 1);
+        assert_observed(samples[0], TorqueReg::On, 1);
 
-    let old_at = rig.now();
-    rig.clock.advance(Duration::from_millis(5));
-    let cutoff = rig.now();
-    rig.adapter().begin_release(ReleaseIo {
-        release_seq: 1,
-        tx_cutoff: cutoff,
-        rx_remaining: 0,
-        tx_remaining: 0,
-    });
-    rig.driver
-        .begin_disable_torque_budgeted(
-            DisableKind::DisableProtective {
-                reason: DisableProtectiveReason::ProcessExit,
-            },
-            0,
-        )
-        .unwrap();
-    assert_eq!(rig.adapter().torque_evidence_into(&mut samples), 2);
-    assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
-    let used = rig.adapter().end_release();
-    assert_eq!(used.tx, 0);
-    assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
+        let cutoff = rig.now();
+        rig.adapter().begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: cutoff,
+            rx_remaining: 0,
+            tx_remaining: 0,
+        });
+        rig.driver
+            .begin_disable_torque_budgeted(
+                DisableKind::DisableProtective {
+                    reason: DisableProtectiveReason::ProcessExit,
+                },
+                0,
+            )
+            .unwrap();
+        let used = rig.adapter().end_release();
+        assert_eq!(used.tx, 0);
+        assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
 
-    // Replace transport replies with a stale wrong-axis observation and a
-    // causal status for axis 1. A stale packet dequeued now proves nothing.
-    rig.bus.rx.lock().unwrap().clear();
-    rig.sample(2, 0, old_at);
-    rig.sample(1, 0, rig.now());
-    rig.driver.read_joint_states().unwrap();
-    rig.adapter().torque_evidence_into(&mut samples);
-    assert_observed(samples[0], TorqueReg::Off, 1);
-    assert!(samples[0].request_seq > samples[0].last_torque_tx_seq);
-    assert_eq!(samples[1].state, TorqueReg::Unknown);
+        if retry {
+            rig.bus.rx.lock().unwrap().clear();
+            rig.clock.advance(Duration::from_millis(20));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            rig.adapter().begin_release(ReleaseIo {
+                release_seq: 2,
+                tx_cutoff: cutoff,
+                rx_remaining: 0,
+                tx_remaining: 0,
+            });
+            rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+            let used = rig.adapter().end_release();
+            assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
+        }
 
-    let before_retry = samples[0].at.unwrap();
-    rig.clock.advance(Duration::from_millis(20));
-    let cutoff = rig.now() + Duration::from_millis(10);
-    rig.adapter().begin_release(ReleaseIo {
-        release_seq: 2,
-        tx_cutoff: cutoff,
-        rx_remaining: 0,
-        tx_remaining: 0,
-    });
-    rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
-    let used = rig.adapter().end_release();
-    assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
-    rig.bus.rx.lock().unwrap().clear();
-    rig.sample(1, 0, before_retry);
-    rig.sample(2, 0, rig.now());
-    rig.driver.read_joint_states().unwrap();
-    rig.adapter().torque_evidence_into(&mut samples);
-    assert_eq!(samples[0].state, TorqueReg::Unknown);
-    assert_observed(samples[1], TorqueReg::Off, 1);
+        // The scripted bus queues Off statuses inside transmit(), after
+        // submission and before applying the command.
+        assert_eq!(rig.bus.rx.lock().unwrap().len(), 2);
+        assert_eq!(rig.adapter().torque_evidence_into(&mut samples), 2);
+        assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
+
+        rig.sample(1, 0, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert_observed(samples[0], TorqueReg::Off, 1);
+        assert!(samples[0].request_seq > samples[0].last_torque_tx_seq);
+        assert_eq!(samples[1].state, TorqueReg::Unknown);
+    }
 }
 
 #[test]
