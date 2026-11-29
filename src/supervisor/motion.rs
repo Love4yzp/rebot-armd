@@ -148,25 +148,7 @@ impl SupervisorInner {
     /// Pure read-only preview of torque-guard and power-governor hold clamping without
     /// mutating `self.motion_limit`. Returns `(torque_clamped_joint, power_clamped_joint)`.
     pub(crate) fn preview_hold_filters(&self, targets: &mut [f32]) -> (Option<usize>, Option<usize>) {
-        let mut torque_clamped = None;
-        if let Some(h) = self.torque_guard.hold {
-            if let Some(t) = targets.get_mut(h.joint) {
-                if (*t - h.hold_q) * h.sign > 0.0 {
-                    *t = h.hold_q;
-                    torque_clamped = Some(h.joint);
-                }
-            }
-        }
-        let mut power_clamped = None;
-        if let Some(h) = self.power.gov.hold {
-            for (j, t) in targets.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
-                if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 {
-                    *t = h.hold_q[j];
-                    power_clamped.get_or_insert(j);
-                }
-            }
-        }
-        (torque_clamped, power_clamped)
+        crate::rt_core::requests::motion::filter_hold_targets(self.torque_guard.hold, self.power.gov.hold, targets)
     }
 
     pub(crate) fn commit_hold_filter_notes(&mut self, torque_clamped: Option<usize>, power_clamped: Option<usize>) {

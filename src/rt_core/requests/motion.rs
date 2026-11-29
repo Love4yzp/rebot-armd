@@ -258,8 +258,8 @@ impl MotionPlanSnapshot {
             commanded_positions: snap.obs.commanded_positions.clone(),
             commanded_velocities: snap.rt.commanded_velocities.clone(),
             measured_positions: snap.obs.positions.clone(),
-            torque_hold: None,
-            power_hold: None,
+            torque_hold: snap.rt.owner.torque_hold,
+            power_hold: snap.rt.owner.power_hold,
             static_restricted: snap.rt.owner.static_restricted,
             holding_after_clear: snap.rt.holding_after_clear,
             mit_active: false,
@@ -540,14 +540,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
     };
     let requested_unfiltered = target.clone();
     if !is_park {
-        if let Some(h) = snap.torque_hold {
-            if let Some(t) = target.get_mut(h.joint) { if (*t - h.hold_q) * h.sign > 0.0 { *t = h.hold_q; } }
-        }
-        if let Some(h) = snap.power_hold {
-            for (j, t) in target.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
-                if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 { *t = h.hold_q[j]; }
-            }
-        }
+        filter_hold_targets(snap.torque_hold, snap.power_hold, &mut target);
     }
 
     let zeros = vec![0.0f32; dof];
@@ -817,6 +810,54 @@ pub fn verify_motion_authority(inner: &SupervisorInner, kind: MotionKind, speed_
         }
     }
     Ok(())
+}
+
+/// Applies torque then power hold and returns the first clamped joint for each hold.
+pub(crate) fn filter_hold_targets(
+    torque_hold: Option<crate::torque_guard::TorqueHold>,
+    power_hold: Option<crate::power::PowerHold>,
+    targets: &mut [f32],
+) -> (Option<usize>, Option<usize>) {
+    let mut torque_clamped = None;
+    if let Some(h) = torque_hold {
+        if let Some(t) = targets.get_mut(h.joint) {
+            if (*t - h.hold_q) * h.sign > 0.0 {
+                *t = h.hold_q;
+                torque_clamped = Some(h.joint);
+            }
+        }
+    }
+    let mut power_clamped = None;
+    if let Some(h) = power_hold {
+        for (j, t) in targets.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
+            if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 {
+                *t = h.hold_q[j];
+                power_clamped.get_or_insert(j);
+            }
+        }
+    }
+    (torque_clamped, power_clamped)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn verify_staged_hold_target(
+    inner: &SupervisorInner,
+    stamp: &super::actions::ActionStamp,
+    dof: usize,
+    requested: &[f32; MAX_DOF],
+    staged: &[f32; MAX_DOF],
+) -> Result<([f32; MAX_DOF], Option<usize>, Option<usize>), crate::rt_core::ops::CommitRefusal> {
+    use crate::rt_core::ops::CommitRefusal;
+    inner.safety.validate_motion_command(Some(stamp.admission.estop_epoch), &requested[..dof], &inner.config.limits)
+        .map_err(|err| CommitRefusal::code(crate::rt_core::ops::static_code(err.into())))?;
+    let mut effective = *requested;
+    let (torque, power) = inner.preview_hold_filters(&mut effective[..dof]);
+    if effective[..dof] != staged[..dof] {
+        return Err(CommitRefusal::code("PLAN_STALE"));
+    }
+    inner.safety.validate_motion_command(Some(stamp.admission.estop_epoch), &effective[..dof], &inner.config.limits)
+        .map_err(|err| CommitRefusal::code(crate::rt_core::ops::static_code(err.into())))?;
+    Ok((effective, torque, power))
 }
 
 /// Zero-allocation exact freshness check separating `StartDrifted` from `PlanStale`.

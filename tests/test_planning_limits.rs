@@ -21,6 +21,7 @@
 //! - `f32` Cartesian interpolation endpoint clamping (no overshoot past `0.04f32`).
 #![allow(clippy::approx_constant)]
 mod common;
+mod workspace_rt_support;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1097,6 +1098,7 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
             start: s,
             v0: [0.0; MAX_DOF],
             target: t,
+            requested_target: t,
             duration_s: 0.5,
             max_velocity: [2.0; MAX_DOF],
             power_scale: None,
@@ -1118,6 +1120,7 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
             start: s,
             v0: [0.0; MAX_DOF],
             target: t,
+            requested_target: t,
             duration_s: 0.5,
             max_velocity: [2.0; MAX_DOF],
             power_scale: None,
@@ -1228,10 +1231,8 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
     assert!(mc.contains("joint_3") && mc.contains("0.04"), "prepared Cartesian must report joint_3/0.04: {mc}");
 }
 
-/// Codex R2 Majors 2 & 3: torque hold activated after preparation on a two-leg same-side scoped
-/// move (`move_to path="joint" precise=true`) clamps leg 1, rebuilds leg 2 continuously from the
-/// clamped leg-1 endpoint (zero jump), and preserves `MotionLimitReason::Torque` bookkeeping
-/// identically on BOTH Legacy and RT Executor owners.
+/// Legacy joins both legs continuously after a clamp. RT refuses the stale slot and
+/// installs a direct clamped quintic after replanning under each hold.
 #[test]
 fn post_prepare_hold_preserves_leg2_continuity_and_clamp_bookkeeping_dual_owner() {
     let cfg = ArmConfig::rebot_dm();
@@ -1287,49 +1288,56 @@ fn post_prepare_hold_preserves_leg2_continuity_and_clamp_bookkeeping_dual_owner(
         "Legacy leg 2 must start continuously at clamped leg 1 end: leg1_end={leg1_end_j0}, leg2_start={leg2_start_j0}"
     );
 
-    // RT Executor owner:
-    let mut rt = common::sim_at(cfg, &start_q);
-    let adm_rt = rt.current_admission_stamp();
-    let snap_rt = ActionSnapshot::from_inner(&rt, adm_rt, Instant::now() + DEFAULT_ACTION_DEADLINE);
-    let PreparedMoveAction::Joint(prep_rt) = prepare_move_to(&snap_rt, &move_body).unwrap() else {
-        panic!("expected PreparedMoveAction::Joint");
+    use armd::model::MotionLimitReason;
+    use workspace_rt_support::commit_joint_action;
+
+    let run_rt_hold_case = |reason, hold_q, set_hold: &dyn Fn(&mut SupervisorInner)| {
+        let mut rt = common::sim_at(cfg.clone(), &start_q);
+        rt.rt_executor_owned = true;
+        rt.prewarm_rt_buffers();
+        let admission = rt.current_admission_stamp();
+        let deadline = Instant::now() + DEFAULT_ACTION_DEADLINE;
+        let prepare = |rt: &SupervisorInner| {
+            let snap = ActionSnapshot::from_inner(rt, admission, deadline);
+            let PreparedMoveAction::Joint(prep) = prepare_move_to(&snap, &move_body).unwrap() else {
+                panic!("expected joint action");
+            };
+            prep
+        };
+        let stale = prepare(&rt);
+        assert!(stale.approach_leg.is_some());
+        set_hold(&mut rt);
+        let refusal = commit_joint_action(&mut rt, stale.stamp, stale.to_plan_slot(None).unwrap())
+            .err().expect("pre-hold slot should be stale");
+        assert_eq!(refusal.code, "PLAN_STALE");
+        assert!(rt.active_trajectory.is_none());
+        assert!(rt.motion_limit.is_none());
+
+        let fresh = prepare(&rt);
+        assert!(fresh.approach_leg.is_none());
+        if let Err(err) = commit_joint_action(&mut rt, fresh.stamp, fresh.to_plan_slot(None).unwrap()) {
+            panic!("{reason:?} replan should install, got {}", err.code);
+        }
+        assert_eq!(rt.motion_limit.as_ref().map(|m| (m.reason, m.joint)), Some((reason, Some(0))));
+        let active = rt.active_trajectory.as_ref().expect("installed quintic");
+        assert!(active.then.is_none());
+        let motion::Reference::Quintic(traj) = &active.reference else {
+            panic!("expected quintic");
+        };
+        assert_eq!(traj.polynomials[0].p0, f64::from(start_q[0]));
+        assert_eq!(traj.polynomials[0].p1, f64::from(hold_q));
     };
-    rt.torque_guard.hold = Some(hold);
-    let slot = prep_rt.to_plan_slot(None).unwrap();
-    let armd::rt_core::ops::Primitive::Action(armd::rt_core::requests::actions::StagedAction::Joint {
-        kind, dof, start, v0, target, duration_s, max_velocity, power_scale, settle, approach_then, checked_joints, ..
-    }) = slot.primitive else {
-        panic!("expected StagedAction::Joint");
-    };
-    let ctx_rt = OwnerCheckCtx::for_legacy(&rt);
-    install_move_joint(
-        &mut rt,
-        &prep_rt.stamp,
-        &ctx_rt,
-        JointInstallPayload::Rt {
-            kind, dof: usize::from(dof), start, v0, target, duration_s, max_velocity, power_scale, settle, approach_then, checked_joints,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        rt.motion_limit.as_ref().map(|m| m.reason),
-        Some(armd::model::MotionLimitReason::Torque),
-        "RT accepted move must record Torque clamp bookkeeping"
-    );
-    let active_rt = rt.active_trajectory.as_ref().expect("active trajectory installed");
-    let rt_leg1_end_j0 = match &active_rt.reference {
-        motion::Reference::Quintic(q) => q.polynomials[0].p1,
-        _ => panic!("expected quintic leg 1"),
-    };
-    let rt_leg2_start_j0 = active_rt.then.as_ref().expect("leg 2 installed").polynomials[0].p0;
-    assert!(
-        (rt_leg1_end_j0 - 0.10).abs() < 1e-5 && (rt_leg2_start_j0 - rt_leg1_end_j0).abs() < 1e-6,
-        "RT leg 2 must start continuously at clamped leg 1 end: leg1_end={rt_leg1_end_j0}, leg2_start={rt_leg2_start_j0}"
-    );
-    assert!(
-        (leg2_start_j0 - rt_leg2_start_j0).abs() < 1e-6,
-        "Legacy and RT leg 2 start must match identically"
-    );
+    run_rt_hold_case(MotionLimitReason::Torque, hold.hold_q, &|owner| {
+        owner.torque_guard.hold = Some(hold);
+    });
+
+    let mut push = [0.0; armd::power::MAX_JOINTS];
+    let mut hold_q = [0.0; armd::power::MAX_JOINTS];
+    push[0] = 1.0;
+    hold_q[0] = 0.12;
+    run_rt_hold_case(MotionLimitReason::Power, hold_q[0], &|owner| {
+        owner.power.gov.hold = Some(armd::power::PowerHold { push, hold_q, bus_a: 15.0, since_s: 0.0 });
+    });
 }
 
 /// Codex R1 Major 5 & Minor 3: with driver narrowing emptying J2's planning intersection,

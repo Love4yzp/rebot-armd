@@ -536,6 +536,7 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         start: start_arr,
         v0: [0.0; 8],
         target: tgt_arr,
+        requested_target: tgt_arr,
         duration_s: 0.4,
         max_velocity: vel_arr,
         power_scale: None,

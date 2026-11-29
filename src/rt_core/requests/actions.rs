@@ -297,6 +297,7 @@ pub enum StagedAction {
         start: [f32; MAX_DOF],
         v0: [f32; MAX_DOF],
         target: [f32; MAX_DOF],
+        requested_target: [f32; MAX_DOF],
         duration_s: f64,
         max_velocity: [f32; MAX_DOF],
         power_scale: Option<f64>,
@@ -1259,6 +1260,8 @@ impl ActionPrepEnv {
 #[derive(Debug, Clone)]
 pub struct ActionSnapshot {
     pub(crate) executor: bool,
+    pub torque_hold: Option<crate::torque_guard::TorqueHold>,
+    pub power_hold: Option<crate::power::PowerHold>,
     pub env: Arc<ActionPrepEnv>,
     pub owner: PublishedOwnerMeta,
     pub safety_state: SafetyState,
@@ -1311,6 +1314,8 @@ impl ActionSnapshot {
         };
         Ok(Self {
             executor: true,
+            torque_hold: owner.torque_hold,
+            power_hold: owner.power_hold,
             env,
             owner,
             safety_state: snap.obs.safety_state.clone(),
@@ -1346,6 +1351,8 @@ impl ActionSnapshot {
         };
         Self {
             executor: inner.rt_executor_owned,
+            torque_hold: owner.torque_hold,
+            power_hold: owner.power_hold,
             env,
             owner,
             safety_state: inner.safety.state().clone(),
@@ -2048,13 +2055,15 @@ impl PreparedJointAction {
         let v0_n = self.prepared_quintic.v0.len().min(dof);
         v0[..v0_n].copy_from_slice(&self.prepared_quintic.v0[..v0_n]);
         target[..dof].copy_from_slice(&self.prepared_quintic.target);
+        let mut requested_target = target;
+        requested_target[..dof].copy_from_slice(&self.prepared_quintic.requested_target);
         for (i, l) in self.limits.iter().enumerate() { max_velocity[i] = l.max_velocity; }
         let duration_s = self.prepared_quintic.traj.duration;
         let power_scale = self.prepared_quintic.power_scale;
         let approach_then = self.approach_leg.as_ref().map(|l| l.staged);
         let mut slot = PlanSlot::default();
         slot.set(Primitive::Action(StagedAction::Joint {
-            child, kind: self.kind, dof: dof as u8, start, v0, target, duration_s,
+            child, kind: self.kind, dof: dof as u8, start, v0, target, requested_target, duration_s,
             max_velocity, power_scale, settle: self.settle, approach_then,
             checked_joints: self.checked_joints.map(|s| s.mask),
         }));
@@ -3173,7 +3182,7 @@ pub fn prepare_child_joint_slot_scoped(
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Joint {
         child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8,
-        start: s, v0: [0.0; MAX_DOF], target: t, duration_s, max_velocity: mv, power_scale,
+        start: s, v0: [0.0; MAX_DOF], target: t, requested_target: t, duration_s, max_velocity: mv, power_scale,
         settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
     }));
     Ok(slot)
@@ -3191,10 +3200,12 @@ pub fn prepare_child_joint_slot_certified(
     let v0_n = prepared.v0.len().min(dof);
     v0[..v0_n].copy_from_slice(&prepared.v0[..v0_n]);
     t[..dof].copy_from_slice(&prepared.target);
+    let mut requested_target = t;
+    requested_target[..dof].copy_from_slice(&prepared.requested_target);
     for (i, l) in limits.iter().enumerate() { mv[i] = l.max_velocity; }
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Joint {
-        child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8, start: s, v0, target: t,
+        child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8, start: s, v0, target: t, requested_target,
         duration_s: prepared.traj.duration, max_velocity: mv, power_scale: prepared.power_scale,
         settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
     }));
@@ -3357,6 +3368,12 @@ pub(crate) fn build_prepared_quintic_off_lock(
             .into());
         }
     }
+    let requested_target = target.to_vec();
+    let mut effective_target = requested_target.clone();
+    if snap.executor {
+        crate::rt_core::requests::motion::filter_hold_targets(snap.torque_hold, snap.power_hold, &mut effective_target);
+    }
+    let target = effective_target.as_slice();
     if let Some(sc) = scope {
         motion::check_start_planning_limits_f32(&snap.commanded_positions, &cfg.limits, sc, Some(0.0))?;
         motion::check_planning_limits_f32(target, &cfg.limits, sc, None)?;
@@ -3396,7 +3413,7 @@ pub(crate) fn build_prepared_quintic_off_lock(
     } else { None };
     Ok(PreparedQuintic {
         start: snap.commanded_positions.clone(), measured: snap.measured_positions.clone(), v0: snap.commanded_velocities.clone(),
-        target: target.to_vec(), limits: limits.to_vec(), workspace_revision: snap.env.workspace_revision, tcp_offset: cfg.tcp_offset,
+        target: effective_target, requested_target, limits: limits.to_vec(), workspace_revision: snap.env.workspace_revision, tcp_offset: cfg.tcp_offset,
         power: snap.env.power_budget.clone(), static_restricted: snap.owner.static_restricted, checked_workspace: snap.env.workspace_policy.is_some(),
         return_cert, traj, power_scale,
     })
@@ -3574,6 +3591,8 @@ fn validate_approach_leg_rt(
     inner.check_static_load_endpoint_inline(&leg_start[..dof], &leg.target[..dof]).map_err(CommitRefusal::code)?;
     Ok((seg, leg))
 }
+
+use crate::rt_core::requests::motion::verify_staged_hold_target;
 
 fn bridge_refusal(err: crate::supervisor::MeasuredStartFenceErr) -> CommitRefusal {
     use crate::supervisor::MeasuredStartFenceErr::*;
@@ -3870,7 +3889,7 @@ pub fn install_move_joint(
             kind, dof, start, v0, target, duration_s, max_velocity,
             power_scale, settle, approach_then, checked_joints,
         } => install_move_joint_rt(
-            inner, stamp, ctx, kind, dof, &start, None, &v0, &target,
+            inner, stamp, ctx, kind, dof, &start, None, &v0, &target, &target,
             duration_s, max_velocity, power_scale, settle, approach_then, checked_joints, None, None,
         )
         .map_err(|r| commit_refusal_to_arm_error(inner, r)),
@@ -3907,6 +3926,7 @@ fn install_move_joint_rt(
     measured_start: Option<&[f32; MAX_DOF]>,
     staged_v0: &[f32; MAX_DOF],
     target: &[f32; MAX_DOF],
+    requested_target: &[f32; MAX_DOF],
     duration_s: f64,
     max_velocity: [f32; MAX_DOF],
     power_scale: Option<f64>,
@@ -3943,12 +3963,11 @@ fn install_move_joint_rt(
             limits_buf[i].max_velocity = limits_buf[i].max_velocity.min(max_velocity[i]);
         }
     }
-    let mut tgt = [0.0f32; MAX_DOF];
-    tgt[..dof].copy_from_slice(&target[..dof]);
-    inner
-        .safety
-        .validate_motion_command(Some(stamp.admission.estop_epoch), &tgt[..dof], &inner.config.limits)
-        .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
+    let (tgt, torque_clamped, power_clamped) =
+        verify_staged_hold_target(inner, stamp, dof, requested_target, target)?;
+    if approach_then.is_some() && (inner.torque_guard.hold.is_some() || inner.power.gov.hold.is_some()) {
+        return Err(CommitRefusal::code("PLAN_STALE"));
+    }
     if inner.config.gripper_index().is_some_and(|g| {
         g < dof
             && ((tgt[g] - post_q[g]).abs() > 1e-4
@@ -3956,8 +3975,6 @@ fn install_move_joint_rt(
     }) {
         inner.check_pos_force_gripper_fresh_static()?;
     }
-    let torque_clamped = inner.preview_torque_hold_filter(&mut tgt[..dof]);
-    let power_clamped = inner.preview_power_hold_filter(&mut tgt[..dof]);
     let zeros = [0.0f32; MAX_DOF];
     let mut start_vel = [0.0f32; MAX_DOF];
     start_vel[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
@@ -3967,13 +3984,10 @@ fn install_move_joint_rt(
         }
     }
     let scope = checked_joints.map(crate::model::PlanningScope::from_mask);
-    // O(1) exact-input fence when static admission or restriction is active: if a hold filter
-    // mutated an arm joint target or start velocity drifted from the off-thread certified curve,
-    // reject PLAN_STALE so the full curve is re-certified off-thread (never running a multi-sample
-    // gravity loop on `armd-control`).
+    // A static-load proof also requires the prepared arm velocity to remain fresh.
     if inner.static_load_check_active() {
         let arm_n = inner.config.arm_dof().min(dof);
-        if (0..arm_n).any(|i| (tgt[i] - target[i]).abs() > 1e-6 || (start_vel[i] - staged_v0[i]).abs() > 1e-3) {
+        if (0..arm_n).any(|i| (start_vel[i] - staged_v0[i]).abs() > 1e-3) {
             return Err(CommitRefusal::code("PLAN_STALE"));
         }
         inner
@@ -4010,12 +4024,7 @@ fn install_move_joint_rt(
         .map_err(|e| CommitRefusal::code(static_code(e.into())))?;
     this.check_terminal_fifo_for_new_action()
         .map_err(|e| CommitRefusal::code(static_code(e.into())))?;
-    if let Some(j) = torque_clamped {
-        this.note_motion_limit(crate::model::MotionLimitReason::Torque, Some(j));
-    }
-    if let Some(j) = power_clamped {
-        this.note_motion_limit(crate::model::MotionLimitReason::Power, Some(j));
-    }
+    this.commit_hold_filter_notes(torque_clamped, power_clamped);
     if let Some(old_id) = this.macro_run.as_ref().map(|m| m.id) {
         let _ = this.quiesce_macro_children_rt(old_id);
     }
@@ -5452,6 +5461,7 @@ fn install_macro_child_slot_rt(
         StagedAction::Joint {
             v0: staged_v0,
             target,
+            requested_target,
             duration_s,
             max_velocity,
             power_scale,
@@ -5473,16 +5483,8 @@ fn install_macro_child_slot_rt(
                     limits_buf[i].max_velocity = limits_buf[i].max_velocity.min(max_velocity[i]);
                 }
             }
-            let mut tgt = [0.0f32; MAX_DOF];
-            tgt[..dof].copy_from_slice(&target[..dof]);
-            inner
-                .safety
-                .validate_motion_command(
-                    Some(stamp.admission.estop_epoch),
-                    &tgt[..dof],
-                    &inner.config.limits,
-                )
-                .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
+            let (tgt, torque_clamped, power_clamped) =
+                verify_staged_hold_target(inner, stamp, dof, &requested_target, &target)?;
             if inner.config.gripper_index().is_some_and(|g| {
                 g < dof
                     && g < inner.commanded_positions.len()
@@ -5490,14 +5492,11 @@ fn install_macro_child_slot_rt(
             }) {
                 inner.check_pos_force_gripper_fresh_static()?;
             }
-            let torque_clamped = inner.preview_torque_hold_filter(&mut tgt[..dof]);
-            let power_clamped = inner.preview_power_hold_filter(&mut tgt[..dof]);
             let scope = checked_joints.map(crate::model::PlanningScope::from_mask);
             if inner.static_load_check_active() {
                 let arm_n = inner.config.arm_dof().min(dof);
                 if (0..arm_n).any(|i| {
-                    (tgt[i] - target[i]).abs() > 1e-6
-                        || (inner.commanded_velocities[i] - staged_v0[i]).abs() > 1e-3
+                    (inner.commanded_velocities[i] - staged_v0[i]).abs() > 1e-3
                 }) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
@@ -5538,12 +5537,7 @@ fn install_macro_child_slot_rt(
             let (this, _proof) = admitted
                 .consume()
                 .map_err(|e| CommitRefusal::code(static_code(e.into())))?;
-            if let Some(j) = torque_clamped {
-                this.note_motion_limit(crate::model::MotionLimitReason::Torque, Some(j));
-            }
-            if let Some(j) = power_clamped {
-                this.note_motion_limit(crate::model::MotionLimitReason::Power, Some(j));
-            }
+            this.commit_hold_filter_notes(torque_clamped, power_clamped);
             this.release_servo_target();
             this.servo_settled_ticks.fill(0);
             crate::rt_core::scratch::copy_into(&mut this.target_positions, &tgt[..dof]);
@@ -5908,11 +5902,11 @@ pub fn commit_action(
                     has_measured_start.then_some(&measured_start), slot, duration_s, power_scale, approach_then,
                 )?,
                 StagedAction::Joint {
-                    dof, start, v0, target, duration_s, max_velocity, power_scale, settle,
+                    dof, start, v0, target, requested_target, duration_s, max_velocity, power_scale, settle,
                     approach_then, checked_joints, ..
                 } => install_move_joint_rt(
                     inner, &stamp, &owner_ctx, kind, usize::from(dof), &start,
-                    slot.measured_start.as_ref(), &v0, &target, duration_s, max_velocity,
+                    slot.measured_start.as_ref(), &v0, &target, &requested_target, duration_s, max_velocity,
                     power_scale, settle, approach_then, checked_joints,
                     slot.return_cert.as_ref(), slot.approach_cert,
                 )?,

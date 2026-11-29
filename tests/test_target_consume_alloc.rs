@@ -761,6 +761,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
             start: jog_start,
             v0: [0.0; MAX_DOF],
             target: jog_goal,
+            requested_target: jog_goal,
             duration_s: 0.5,
             max_velocity: jog_vmax,
             power_scale: None,
