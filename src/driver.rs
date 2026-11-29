@@ -14,6 +14,7 @@ use crate::transport::{TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
 pub mod ext;
 pub mod zero_offset;
 pub mod handshake;
+pub(crate) mod common;
 pub(crate) mod bus_servo;
 pub use bus_servo::FashionStarArmDriver;
 pub use bus_servo::FeetechArmDriver;

@@ -433,126 +433,38 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
+        let evidence = self.sample_rest_evidence();
         if let Some(env) = self.rest_envelope {
-            if self.motor_ids.is_empty() || env.check_capabilities(caps).is_err() {
-                return RestPoseGateStatus::RefusedNonRest;
-            }
-            let arm_joints = env.arm_joint_indices();
-            let mut missing_fresh = false;
-            let mut total_dev = 0.0f32;
-            for &i in arm_joints {
-                if i >= self.motor_ids.len() {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-                let Some(s) = self.cached_states.get(i) else {
-                    return RestPoseGateStatus::RefusedNonRest;
-                };
-                let fresh_pose = self
-                    .pose_feedback_instant
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|t| now.saturating_duration_since(t) <= env.feedback_max_age)
-                    && self
-                        .feedback_queue_bound
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|b| now.saturating_duration_since(b) <= env.feedback_max_age);
-                if fresh_pose {
-                    if !joint_state_valid(s, caps) {
-                        return RestPoseGateStatus::RefusedNonRest;
-                    }
-                    let Ok(dev) = env.check_joint(i, s, caps, None) else {
-                        return RestPoseGateStatus::RefusedNonRest;
-                    };
-                    total_dev += dev;
-                } else {
-                    missing_fresh = true;
-                }
-            }
-            if !missing_fresh && (!total_dev.is_finite() || total_dev > env.max_total_deviation) {
-                return RestPoseGateStatus::RefusedNonRest;
-            }
-            return if drain_incomplete {
-                RestPoseGateStatus::PendingDrainOrWindow
-            } else if missing_fresh {
-                RestPoseGateStatus::StaleOrMissing
-            } else if !self
-                .whole_arm_rest_window
-                .is_confirmed(now, env.feedback_max_age)
-            {
-                RestPoseGateStatus::PendingDrainOrWindow
-            } else {
-                RestPoseGateStatus::Confirmed
-            };
+            return common::rest::envelope(
+                &env,
+                self.motor_ids.len(),
+                common::rest::RestEvidence { age_limit: env.feedback_max_age, ..evidence },
+                &self.whole_arm_rest_window,
+            );
         }
+        // The scalar path samples the clock independently when selected here.
         self.evaluate_scalar_rest_pose_gate()
     }
 
-    /// Scalar-only (`stopped_disable_gate` / `rest_pose_tolerance_rad`) K=3 rest-pose gate used
-    /// by motor-zero commissioning paths (`M3`, independent of `RestPoseEnvelope`).
+    /// Scalar-only K=3 rest gate used by motor-zero commissioning.
     pub(in crate::driver::can_servo) fn evaluate_scalar_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
-        let Some(ref gate) = self.stopped_disable_gate else {
-            return RestPoseGateStatus::RefusedNonRest;
-        };
-        if !gate.has_resting_pose {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let arm_joints = gate.arm_joint_indices();
-        if arm_joints.is_empty() || self.motor_ids.is_empty() {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let mut missing_fresh = false;
-        let mut window_incomplete = false;
-        for &i in arm_joints {
-            if i >= self.motor_ids.len() {
-                return RestPoseGateStatus::RefusedNonRest;
-            }
-            let Some(s) = self.cached_states.get(i) else {
-                return RestPoseGateStatus::RefusedNonRest;
-            };
-            let fresh_pose = self
-                .pose_feedback_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|t| now.saturating_duration_since(t) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE)
-                && self
-                    .feedback_queue_bound
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|b| now.saturating_duration_since(b) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh_pose {
-                if !joint_state_valid(s, caps) || !gate.joint_at_rest(i, s.position) {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-            } else {
-                missing_fresh = true;
-            }
-            if !self
-                .rest_pose_window
-                .get(i)
-                .is_some_and(|w| w.is_confirmed(now, STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-            {
-                window_incomplete = true;
-            }
-        }
-        if drain_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else if missing_fresh {
-            RestPoseGateStatus::StaleOrMissing
-        } else if window_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else {
-            RestPoseGateStatus::Confirmed
+        common::rest::scalar(
+            self.stopped_disable_gate.as_ref(),
+            self.motor_ids.len(),
+            self.sample_rest_evidence(),
+            &self.rest_pose_window,
+        )
+    }
+
+    fn sample_rest_evidence(&self) -> common::rest::RestEvidence<'_> {
+        common::rest::RestEvidence {
+            now: self.now(),
+            caps: self.capabilities(),
+            drain_incomplete: self.awaiting_rx_boundary || !self.last_read_drained,
+            states: &self.cached_states,
+            pose_times: &self.pose_feedback_instant,
+            queue_bounds: &self.feedback_queue_bound,
+            age_limit: STOPPED_DISABLE_FEEDBACK_MAX_AGE,
         }
     }
 
