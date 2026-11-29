@@ -465,6 +465,12 @@ impl ArmSupervisor {
         crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
+    fn startup_mutations_fenced(&self) -> bool {
+        // Explicit ProcessExit already latched E-stop and needs the writer endpoint for
+        // protective disable. Ordinary daemon signals do not authorize that handoff.
+        self.internal_fault_fenced() && !self.process_exit_requested.load(Ordering::Acquire)
+    }
+
     /// Revokes startup activation when the daemon receives a shutdown signal.
     /// The writer lock orders shutdown intent against the executor's final activation commit.
     pub fn revoke_startup_activation(&self) {
@@ -987,7 +993,7 @@ impl ArmSupervisor {
                 // published_config and sinks before releasing `armd-control`. Publish the executor
                 // endpoint at the activation commit, with both routing locks held.
                 startup_gate.check_commit_hook(false);
-                if startup_gate.expired() || self.internal_fault_fenced() {
+                if startup_gate.expired() || self.startup_mutations_fenced() {
                     startup_gate.mark_aborted();
                     let mut any_settled = false;
                     for slot in &handoff_slots {
@@ -1048,7 +1054,7 @@ impl ArmSupervisor {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
                     let mut writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
                     let activated = startup_gate.mark_activated(|| {
-                        if self.internal_fault_fenced() {
+                        if self.startup_mutations_fenced() {
                             return false;
                         }
                         if let Some(readiness) = staged_readiness {
