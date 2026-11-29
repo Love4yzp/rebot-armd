@@ -262,3 +262,6 @@ fn write_joint_targets_bounded_forwarding_contract() {
     assert_eq!(f32::from_le_bytes(tx[0].data[0..4].try_into().unwrap()), 0.75);
     assert_eq!(f32::from_le_bytes(tx[1].data[0..4].try_into().unwrap()), -0.25);
 }
+
+#[path = "driver_common_contract.rs"]
+mod driver_common_contract;
