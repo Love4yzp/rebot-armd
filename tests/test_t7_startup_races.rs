@@ -13,6 +13,10 @@ use armd::supervisor::{OWNER_FAILED, OWNER_TRANSFERRING};
 use armd::transport::MockClock;
 use armd::ArmSupervisor;
 
+#[cfg(target_os = "linux")]
+#[path = "../src/mock_startup_driver.rs"]
+mod mock_startup_driver;
+
 #[derive(Default)]
 struct Barrier {
     entered: AtomicBool,
@@ -657,6 +661,7 @@ launch_armd --follower rebot-dm --port 0 --log-dir off --blackbox-dir off --epis
 #[cfg(target_os = "linux")]
 mod daemon_socket_tests {
     use super::*;
+    use armd::model::RestingPosePolicy;
     use std::fs::{self, File};
     use std::path::Path;
     use std::process::{Child, Command, ExitStatus};
@@ -672,12 +677,16 @@ mod daemon_socket_tests {
         }
     }
 
-    fn spawn_held_daemon(dir: &Path, refuse: bool) -> Daemon {
+    fn spawn_held_daemon(dir: &Path, refuse: bool, profile: Option<&Path>) -> Daemon {
         let log = File::create(dir.join("armd.log")).unwrap();
         if refuse {
             fs::write(dir.join("refuse"), "").unwrap();
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_armd"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_armd"));
+        if let Some(profile) = profile {
+            command.arg("--config").arg(profile);
+        }
+        let child = command
             .args([
                 "--follower",
                 "mock",
@@ -734,7 +743,7 @@ mod daemon_socket_tests {
     #[test]
     fn real_sigterm_during_startup_revokes_activation() {
         let dir = tempfile::tempdir().unwrap();
-        let mut daemon = spawn_held_daemon(dir.path(), false);
+        let mut daemon = spawn_held_daemon(dir.path(), false, None);
         wait_for(dir.path(), || dir.path().join("entered").exists());
         // SAFETY: the unreaped child owns this PID.
         assert_eq!(
@@ -760,7 +769,21 @@ mod daemon_socket_tests {
         let dir = tempfile::tempdir().unwrap();
         let disables = dir.path().join("disables");
         File::create(&disables).unwrap();
-        let mut daemon = spawn_held_daemon(dir.path(), true);
+        let mut config = ArmConfig::default();
+        config.resting_pose = Some(RestingPosePolicy {
+            positions: Some(vec![0.0; config.dof]),
+            position_tolerances: vec![0.1; config.dof],
+            max_total_deviation: 0.6,
+            max_velocity: 0.5,
+            joint_max_velocities: vec![],
+            support_torque_limits: vec![],
+            support_load_limits: vec![],
+            feedback_max_age_ms: 100,
+        });
+        config.validate().unwrap();
+        let profile = dir.path().join("profile.json");
+        fs::write(&profile, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut daemon = spawn_held_daemon(dir.path(), true, Some(&profile));
         let listening = "armd API server listening on ";
         wait_for(dir.path(), || log(dir.path()).contains(listening));
         assert!(dir.path().join("entered").exists());
@@ -814,6 +837,18 @@ mod daemon_socket_tests {
         assert!(daemon.0.try_wait().unwrap().is_none());
         assert_eq!(fs::read_to_string(&disables).unwrap(), "");
 
+        let fixture_pose = mock_startup_driver::MockStartupDriver::open(&disables, config.dof)
+            .unwrap()
+            .read_joint_states()
+            .unwrap();
+        let rest = config.resting_positions()[0];
+        let tolerance = config.resting_pose.as_ref().unwrap().position_tolerances[0];
+        let position = fixture_pose[0].position;
+        assert!(
+            (position - rest).abs() > tolerance,
+            "fixture joint 1 at {position} rad must be outside {rest} ± {tolerance} rad"
+        );
+
         term();
         let status = wait_exit(dir.path(), &mut daemon);
         assert_eq!(status.code(), Some(1), "{}", log(dir.path()));
@@ -828,7 +863,7 @@ mod daemon_socket_tests {
     #[test]
     fn late_disarmed_daemon_exits_and_k92_restart_starts_a_new_owner() {
         let dir = tempfile::tempdir().unwrap();
-        let mut daemon = spawn_held_daemon(dir.path(), true);
+        let mut daemon = spawn_held_daemon(dir.path(), true, None);
         let pidfile = dir.path().join("armd.pid");
         fs::write(&pidfile, daemon.0.id().to_string()).unwrap();
         wait_for(dir.path(), || {
