@@ -13,11 +13,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::driver::rt_contract::ReleaseIo;
 use crate::driver::{
     ArmDriver, DisableKind, DisableProtectiveReason, JointTarget, PosForceIntentStamp,
     TorqueProgress, STOPPED_DISABLE_FEEDBACK_MAX_AGE,
 };
 use crate::model::{ArmConfig, DamiaoGripperMode, JointState};
+use crate::rt_core::executor::driver_release::{
+    begin_driver_release, begin_legacy_release_if_needed, end_driver_release,
+};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
 use crate::rt_core::urgent::{EstopState, StopRequests};
@@ -503,8 +507,8 @@ impl SafeHoldBuffers {
             return;
         };
         let release_seq = ctrl.ticks.load(Ordering::Acquire).saturating_add(1);
-        drv.begin_control_release(0x8000_0000_0000_0000u64 | release_seq);
-        drv.set_tx_release_deadline(Some(drv_cap));
+        let driver_release_seq = 0x8000_0000_0000_0000u64 | release_seq;
+        begin_legacy_release_if_needed(drv, driver_release_seq);
         let tx_cap = drv
             .tx().tx_budget_max_frames()
             .unwrap_or(super::budget::DEFAULT_TX_ATTEMPT_BUDGET);
@@ -527,7 +531,19 @@ impl SafeHoldBuffers {
 
         // 2. Zero-alloc live RX intake across all supported drivers (Damiao, RobStride, Feetech).
         let rx_deadline = drv_cap.min(drv_now + crate::rt_core::ops::RX_TIME_BUDGET);
-        drv.tx_mut().sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
+        let adapter_meters_io = begin_driver_release(
+            drv,
+            ReleaseIo {
+                release_seq: driver_release_seq,
+                tx_cutoff: drv_cap,
+                rx_remaining: ledger.rx_remaining(),
+                tx_remaining: ledger.tx_remaining(),
+            },
+            true,
+        );
+        if !adapter_meters_io {
+            drv.tx_mut().sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
+        }
         let before_rx = drv.tx().release_budget_consumed();
         let rx_ok = match drv.read_joint_states_safe_hold(
             &mut self.rx_states,
@@ -673,7 +689,7 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            drv.set_tx_release_deadline(None);
+            end_driver_release(drv);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
@@ -847,7 +863,7 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        drv.set_tx_release_deadline(None);
+        end_driver_release(drv);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

@@ -82,6 +82,8 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
     + 2;
 
 mod owner;
+pub(crate) mod driver_release;
+pub use owner::{executor_admission, AdapterStatus, AdmissionRefusal, ADAPTER_STATUS};
 #[cfg(unix)]
 pub use owner::StartupDeviceLock;
 pub use owner::{
@@ -1036,6 +1038,7 @@ fn control_thread_main_inner(
         stats.mark_release_started();
         let wake_skipped;
         let step_num;
+        let previous_release_seq = core.control_release_seq;
 
         // ---- Window 1: Whole release (disjoint from sub-release wakes) ----
         let release_res = {
@@ -1629,6 +1632,15 @@ fn control_thread_main_inner(
 
         // ---- Single release-completion point (full wall time from wake through all release work) ----
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
+        let step_res = if core.control_release_seq != previous_release_seq {
+            let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = ReleaseGuard::enter();
+                driver_release::end_executor_release(core);
+            }));
+            step_res.and(end_res)
+        } else {
+            step_res
+        };
         if let Some(delay) = state
             .hooks
             .post_publish_delay_once

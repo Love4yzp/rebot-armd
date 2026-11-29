@@ -3,6 +3,11 @@
 #[allow(unused_imports)]
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::rt_core::executor::driver_release::{
+    begin_legacy_release_if_needed, begin_step2_adapter_release,
+};
+
 impl SupervisorInner {
 
     /// Shared Step-2 hardware poll implementation for [`crate::rt_core::ops::CoreOps::poll_hardware`]
@@ -55,9 +60,22 @@ impl SupervisorInner {
         // Notify the driver of the new control release BEFORE transition polling so Step 2
         // transition polls, Step 2 RX recovery/refresh, Step 3 commits, and Step 5 output all
         // share a single per-release TX budget and per-motor control-frame coalescing mask.
+        #[cfg(not(target_arch = "wasm32"))]
+        let adapter_release = install_tx_cap
+            && self.rt_executor_owned
+            && crate::rt_core::executor::on_rt_control_thread();
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
-            let _ = d.try_with_mut(|drv| drv.begin_control_release(seq));
+            #[cfg(not(target_arch = "wasm32"))]
+            let adapter_release = adapter_release && d.is_exclusive();
+            let _ = d.try_with_mut(|drv| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if adapter_release {
+                    begin_legacy_release_if_needed(drv, seq);
+                    return;
+                }
+                drv.begin_control_release(seq);
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.torque_shadow
@@ -76,7 +94,15 @@ impl SupervisorInner {
         // If the release cutoff has already expired, stage ZERO driver deadline and skip budgeted
         // Step-2 TX/poll work cleanly (`budget_exhausted = true`).
         let cap_outcome = if install_tx_cap {
-            self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
+            #[cfg(not(target_arch = "wasm32"))]
+            let adapter_cap = adapter_release
+                .then(|| begin_step2_adapter_release(self, budget, now_fn))
+                .flatten();
+            #[cfg(target_arch = "wasm32")]
+            let adapter_cap = None;
+            adapter_cap.unwrap_or_else(|| {
+                self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
+            })
         } else {
             DriverTxCapOutcome::NotInstalled
         };

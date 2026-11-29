@@ -1,0 +1,102 @@
+//! Writer release dispatch shared by the executor and detached SAFE-HOLD.
+
+use std::time::Instant;
+
+use crate::driver::rt_contract::ReleaseIo;
+use crate::driver::ArmDriver;
+use crate::supervisor::{translate_driver_cutoff_conservative, DriverTxCapOutcome};
+use crate::SupervisorInner;
+
+use crate::rt_core::budget::ReleaseBudget;
+
+/// Establish the legacy marker for pending drivers and in-memory fixtures
+/// that instrument the old hooks.
+pub(crate) fn begin_legacy_release_if_needed(drv: &mut dyn ArmDriver, seq: u64) {
+    if !has_metered_adapter(drv) {
+        drv.begin_control_release(seq);
+    }
+}
+
+fn has_metered_adapter(drv: &dyn ArmDriver) -> bool {
+    drv.rt_ext().is_some_and(|rt| {
+        !cfg!(any(test, feature = "testing")) || rt.rt_io_bounds().max_tx_per_release != 0
+    })
+}
+
+/// Start an adapter with the intersection of the owner ledger and driver bounds.
+/// Pending drivers and fixture probes retain the legacy deadline hook.
+pub(crate) fn begin_driver_release(drv: &mut dyn ArmDriver, mut io: ReleaseIo, live: bool) -> bool {
+    if let Some(rt) = drv.rt_ext_mut() {
+        let bounds = rt.rt_io_bounds();
+        io.rx_remaining = io.rx_remaining.min(bounds.max_rx_per_release);
+        io.tx_remaining = io.tx_remaining.min(bounds.max_tx_per_release);
+        rt.begin_release(io);
+        if !cfg!(any(test, feature = "testing")) || bounds.max_tx_per_release != 0 {
+            return true;
+        }
+    }
+    if live {
+        drv.set_tx_release_deadline(Some(io.tx_cutoff));
+    }
+    false
+}
+
+pub(crate) fn begin_step2_adapter_release(
+    core: &mut SupervisorInner,
+    budget: &ReleaseBudget,
+    now_fn: &mut dyn FnMut() -> Instant,
+) -> Option<DriverTxCapOutcome> {
+    let owner_cap = budget
+        .deadline()
+        .checked_sub(core.tx_release_publish_margin());
+    let release_seq = core.control_release_seq;
+    let drv = core.driver.as_mut()?.as_exclusive_mut()?;
+    drv.rt_ext()?;
+    let (tx_cutoff, live) = match owner_cap {
+        Some(cap) => match translate_driver_cutoff_conservative(drv, cap, now_fn) {
+            Ok((_, _, cutoff)) => (cutoff, true),
+            Err((drv_now, _)) => (drv_now, false),
+        },
+        None => (drv.clock_now(), false),
+    };
+    begin_driver_release(
+        drv,
+        ReleaseIo {
+            release_seq,
+            tx_cutoff,
+            rx_remaining: budget.rx_remaining(),
+            tx_remaining: budget.tx_remaining(),
+        },
+        live,
+    );
+    Some(if live {
+        DriverTxCapOutcome::Installed
+    } else {
+        DriverTxCapOutcome::Expired
+    })
+}
+
+pub(crate) fn end_driver_release(drv: &mut dyn ArmDriver) {
+    if let Some(rt) = drv.rt_ext_mut() {
+        let _ = rt.end_release();
+    }
+    // Preserve the legacy cleanup for pending drivers and fixture probes.
+    if !has_metered_adapter(drv) {
+        drv.set_tx_release_deadline(None);
+    }
+}
+
+pub(crate) fn end_executor_release(core: &mut SupervisorInner) {
+    if let Some(drv) = core
+        .driver
+        .as_mut()
+        .and_then(|slot| slot.as_exclusive_mut())
+    {
+        if let Some(rt) = drv.rt_ext_mut() {
+            let _ = rt.end_release();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
