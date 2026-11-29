@@ -1,5 +1,148 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CancelSignal {
+    pub(super) gen: u64,
+    pub(super) code: &'static str,
+    pub(super) epoch: Option<u64>,
+}
+
+struct CoalescedStopWaiter {
+    raw_request_id: Value,
+    parsed_request_id: Option<u64>,
+    request_id_valid: bool,
+    body_error: Option<&'static str>,
+    permit: Option<mpsc::OwnedPermit<Value>>,
+}
+
+struct ActiveStopBatch {
+    leader_id: u64,
+    lease_generation: u64,
+    epoch: Option<u64>,
+    pending_max_request_id: Option<u64>,
+    waiters: Vec<CoalescedStopWaiter>,
+}
+
+#[derive(Default)]
+pub(super) struct InFlightStopState {
+    next_leader_id: u64,
+    active: Option<ActiveStopBatch>,
+}
+
+fn last_request_get(lr: &Mutex<Option<u64>>) -> Option<u64> {
+    *lr.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn last_request_advance(lr: &Mutex<Option<u64>>, id: Option<u64>) {
+    let Some(new_id) = id else { return; };
+    let mut g = lr.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(g.map_or(new_id, |prev| prev.max(new_id)));
+}
+
+fn format_urgent_stop_outcome(
+    raw_request_id: &Value,
+    parsed_request_id: Option<u64>,
+    last_request: &Mutex<Option<u64>>,
+    outcome: Result<&crate::rt_core::urgent::UrgentStopOutcome, &ApiError>,
+) -> Value {
+    use crate::rt_core::urgent::{UrgentStopError, UrgentStopOutcome};
+    let reject_api = |api: &ApiError| {
+        json!({"type":"command_reject", "request_id":raw_request_id, "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message})
+    };
+    match outcome {
+        Ok(UrgentStopOutcome::Applied { stop_generation, epoch, safety_state, is_torqued, control_mode_gravity_comp, .. }) => {
+            last_request_advance(last_request, parsed_request_id);
+            let mode = if *control_mode_gravity_comp { "gravity_comp" } else { "position" };
+            let mut ack = json!({"type":"command_ack", "request_id":raw_request_id, "status":"accepted", "epoch_id":epoch, "safety_state":&**safety_state, "is_torqued":is_torqued, "control_mode":mode});
+            if *stop_generation > 0 { ack["stop_generation"] = json!(stop_generation); }
+            ack
+        }
+        Ok(UrgentStopOutcome::LeaseLost { epoch }) => json!({
+            "type":"command_reject", "request_id":raw_request_id, "status":409, "code":"LEASE_LOST",
+            "message":"This connection does not own an active lease", "error":"LEASE_LOST", "epoch_id":epoch
+        }),
+        Ok(UrgentStopOutcome::EpochMismatch { epoch }) => json!({
+            "type":"command_reject", "request_id":raw_request_id, "status":409, "code":"EPOCH_MISMATCH",
+            "message":"Command epoch is no longer current", "error":"EPOCH_MISMATCH", "epoch_id":epoch
+        }),
+        Ok(UrgentStopOutcome::InvalidRequestId) => json!({
+            "type":"command_reject", "request_id":raw_request_id, "status":400, "code":"INVALID_COMMAND",
+            "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"
+        }),
+        Ok(UrgentStopOutcome::InvalidBody { message, epoch }) => {
+            last_request_advance(last_request, parsed_request_id);
+            let mut reply = rejection(invalid_command(message), "command_reject", *epoch);
+            reply["request_id"] = raw_request_id.clone();
+            reply
+        }
+        Ok(UrgentStopOutcome::ExecutorStopped) => {
+            let api = ApiError::from(ArmError::from(UrgentStopError::Stopped));
+            reject_api(&api)
+        }
+        Err(api) => reject_api(api),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_urgent_stop_batch(
+    waiters: Vec<CoalescedStopWaiter>,
+    stop_res: Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError>,
+    pre_drained: Option<Vec<Value>>,
+    last_request: &Mutex<Option<u64>>,
+    cancel_tx: &tokio::sync::watch::Sender<Option<CancelSignal>>,
+    ordinary_queue: &OrdinaryQueue,
+    writer: &WsWriterHandle,
+) {
+    use crate::rt_core::urgent::UrgentStopOutcome;
+    let stop_res: Result<UrgentStopOutcome, ApiError> = stop_res.map_err(ApiError::from);
+    let applied = match &stop_res {
+        Ok(UrgentStopOutcome::Applied { epoch, stop_generation, .. }) => Some((*epoch, *stop_generation)),
+        _ => None,
+    };
+    let cancelled = if let Some(drained) = pre_drained {
+        // Legacy path already advanced owner `stop_gen`, signalled `cancel_tx`, and drained
+        // `ordinary_queue` atomically under `inner.write()`.
+        drained
+    } else if let Some((epoch, stop_gen)) = applied {
+        let _ = cancel_tx.send(Some(CancelSignal { gen: stop_gen, code: "STOPPED", epoch: Some(epoch) }));
+        ordinary_queue.drain_cancellable("STOPPED", Some(epoch))
+    } else {
+        Vec::new()
+    };
+    for waiter in waiters {
+        let invalid_req = UrgentStopOutcome::InvalidRequestId;
+        let invalid_body;
+        let per_waiter = match &stop_res {
+            Ok(UrgentStopOutcome::Applied { .. }) if !waiter.request_id_valid => Ok(&invalid_req),
+            Ok(UrgentStopOutcome::Applied { epoch, .. }) if waiter.body_error.is_some() => {
+                invalid_body = UrgentStopOutcome::InvalidBody {
+                    message: waiter.body_error.expect("checked above"),
+                    epoch: *epoch,
+                };
+                Ok(&invalid_body)
+            }
+            Ok(other) => Ok(other),
+            Err(api) => Err(api),
+        };
+        let reply = format_urgent_stop_outcome(
+            &waiter.raw_request_id,
+            waiter.parsed_request_id,
+            last_request,
+            per_waiter,
+        );
+        match waiter.permit {
+            Some(permit) => { permit.send(reply); }
+            None => { let _ = writer.try_send_stop_best_effort(reply); }
+        }
+    }
+    for reply in cancelled {
+        if !writer.send_ordinary_control(reply).await {
+            break;
+        }
+    }
+}
+
+
 pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
     let permit = match ctx.reader_writer.try_reserve_stop() {
         Ok(p) => Some(p),

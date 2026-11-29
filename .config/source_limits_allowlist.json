@@ -5,7 +5,6 @@
     "crates/mview-stereo/src/pose.rs": 3238,
     "sim/mujoco/src/rebot_sim/perception.py": 3656,
     "src/api/sandbox.rs": 8656,
-    "src/api/ws.rs": 3741,
     "src/calibration.rs": 3787,
     "src/chain.rs": 3125,
     "src/diagnostics/tick.rs": 3337,
