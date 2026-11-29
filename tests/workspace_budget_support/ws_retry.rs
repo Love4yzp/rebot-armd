@@ -104,7 +104,18 @@ async fn ws_cartesian_drift_retries_the_same_request() {
         "stale WS plan must retry and install: {reply}"
     );
     assert!(sup.hub().latest().unwrap().rt.owner.motion_active);
+
+    let epoch = sup.get_observation().await.epoch_id;
+    common::rpc(&mut ws, generation, epoch, "/api/v1/motion/stop", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while sup.hub().latest().unwrap().rt.owner.motion_active {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retried motion did not stop during teardown");
+
     server.abort();
     drop(ws);
-    exec.shutdown_and_join().unwrap();
+    exec.stop_and_join();
 }
