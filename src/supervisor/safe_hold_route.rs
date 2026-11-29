@@ -5,10 +5,67 @@ use crate::rt_core::publish::{SampleMeta, Snapshot};
 use crate::rt_core::safe_hold::{SafeHoldControl, SafeHoldSample};
 use crate::rt_core::urgent::{UrgentStop, UrgentStopOutcome};
 
+#[derive(Clone)]
 pub(crate) struct SafeHoldRoute {
     control: Arc<SafeHoldControl>,
     owner: crate::model::EffectiveOwner,
     owner_reason: crate::model::OwnerReason,
+}
+
+/// Non-RT ownership code publishes the control and metadata together under
+/// the writer mutex. The API reads a single cached Arc.
+pub(super) struct SafeHoldRouting {
+    route: Option<SafeHoldRoute>,
+    detached: bool,
+}
+
+impl SafeHoldRouting {
+    pub(super) fn legacy(control: Arc<SafeHoldControl>) -> Self {
+        Self {
+            route: Some(SafeHoldRoute {
+                control,
+                owner: crate::model::EffectiveOwner::Legacy,
+                owner_reason: crate::model::OwnerReason::Default,
+            }),
+            detached: false,
+        }
+    }
+}
+
+pub(super) struct SafeHoldRoutingUpdate<'a> {
+    supervisor: &'a ArmSupervisor,
+    writer: std::sync::MutexGuard<'a, WriterEndpoint>,
+}
+
+impl std::ops::Deref for SafeHoldRoutingUpdate<'_> {
+    type Target = WriterEndpoint;
+
+    fn deref(&self) -> &WriterEndpoint {
+        &self.writer
+    }
+}
+
+impl std::ops::DerefMut for SafeHoldRoutingUpdate<'_> {
+    fn deref_mut(&mut self) -> &mut WriterEndpoint {
+        &mut self.writer
+    }
+}
+
+impl Drop for SafeHoldRoutingUpdate<'_> {
+    fn drop(&mut self) {
+        let owner = self.supervisor.effective_owner();
+        let owner_reason = self.supervisor.owner_reason();
+        let (control, detached) = match &*self.writer {
+            WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (Some(safe_hold.clone()), true),
+            WriterEndpoint::Executor(handle) => (Some(handle.safe_hold_control()), false),
+            WriterEndpoint::Legacy { safe_hold, .. } => (Some(safe_hold.clone()), false),
+            WriterEndpoint::Transferring => (None, false),
+        };
+        self.supervisor.safe_hold_routing.store(Arc::new(SafeHoldRouting {
+            route: control.map(|control| SafeHoldRoute { control, owner, owner_reason }),
+            detached,
+        }));
+    }
 }
 
 /// At most one unacknowledged SAFE-HOLD Stop receipt per connection.
@@ -35,19 +92,32 @@ impl SafeHoldStopReceipts {
 }
 
 impl ArmSupervisor {
+    pub(super) fn update_safe_hold_routing(&self) -> SafeHoldRoutingUpdate<'_> {
+        SafeHoldRoutingUpdate {
+            supervisor: self,
+            writer: self.active_writer.lock().unwrap_or_else(|e| e.into_inner()),
+        }
+    }
+
     pub(crate) fn safety_route(&self) -> Option<SafeHoldRoute> {
-        let (owner, owner_reason, endpoint) = self.owner_routing_snapshot();
-        let (control, detached) = match endpoint {
-            WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (safe_hold, true),
-            WriterEndpoint::Executor(handle) => (handle.safe_hold_control(), false),
-            WriterEndpoint::Legacy { safe_hold, .. } => (safe_hold, false),
-            WriterEndpoint::Transferring => return None,
-        };
-        ((detached || control.is_active()) && !control.is_exited()).then_some(SafeHoldRoute {
-            control,
-            owner,
-            owner_reason,
-        })
+        use crate::model::EffectiveOwner;
+
+        let routing = self.safe_hold_routing.load();
+        let route = routing.route.as_ref()?;
+        let owner = self.effective_owner();
+        if owner == EffectiveOwner::Transferring || route.control.is_exited() {
+            return None;
+        }
+        // Legacy detaches using the same preallocated control even if its
+        // release cannot publish a new routing snapshot.
+        let legacy_detached = owner == EffectiveOwner::Failed
+            && route.owner == EffectiveOwner::Legacy
+            && route.control.is_active();
+        if legacy_detached || (owner == route.owner && (routing.detached || route.control.is_active())) {
+            Some(SafeHoldRoute { owner, ..route.clone() })
+        } else {
+            None
+        }
     }
 
     fn render_hold_observation(

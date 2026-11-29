@@ -111,6 +111,7 @@ pub struct ArmSupervisor {
     /// Authoritative active bus-writer lifecycle endpoint (Legacy, Executor, or DetachedSafeHold)
     /// so daemon shutdown and deliberate process-exit always reach the actual writer (B4).
     pub(super) active_writer: std::sync::Mutex<WriterEndpoint>,
+    pub(super) safe_hold_routing: arc_swap::ArcSwap<safe_hold_route::SafeHoldRouting>,
     /// Supervisor-wide sticky flag set when deliberate `ProcessExit` protective disable is
     /// requested so concurrent ownership handback never strands the driver without disable (B3).
     pub(super) process_exit_requested: AtomicBool,

@@ -242,3 +242,24 @@ async fn safe_hold_rest_gate_keeps_observation_and_leaves_stop_unregistered() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn cached_route_follows_legacy_detach_with_writer_mutex_contended() {
+    let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::default()));
+    let control = supervisor.legacy_safe_hold_control();
+    control.mark_active(SafeHoldReason::ControlPanic);
+    let writer = supervisor.active_writer.lock().unwrap();
+    supervisor.owner_mode.store(OWNER_FAILED, Ordering::Release);
+
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn({
+        let supervisor = supervisor.clone();
+        move || send.send(supervisor.safety_route().map(|route| (route.owner, route.control)))
+    });
+    let result = receive.recv_timeout(Duration::from_secs(1));
+    drop(writer);
+    let _ = reader.join().unwrap();
+    let (owner, routed_control) = result.expect("routing waited for writer mutex").unwrap();
+    assert_eq!(owner, crate::model::EffectiveOwner::Failed);
+    assert!(Arc::ptr_eq(&control, &routed_control));
+}
