@@ -72,7 +72,9 @@ impl SimArmDriver {
         let allowance_exhausted = self.release_tx_allowance_exhausted();
         if let Some(release) = &mut self.release {
             match gate {
-                SendGate::DisableRequested { .. } if !release.requested_disable => {
+                SendGate::DisableRequested { .. }
+                    if self.release_tx_limit.is_some() && !release.requested_disable =>
+                {
                     release.requested_disable = true;
                 }
                 SendGate::DisableProtective { .. } if !release.protective_disable => {
@@ -93,20 +95,30 @@ impl SimArmDriver {
                     self.release_tx_attempts += 1;
                 }
             }
-        } else if command
-            && matches!(gate, SendGate::Target | SendGate::Enable)
-            && staged_cutoff_expired
-        {
-            return Err(ArmDriverError::Transport(
-                crate::transport::TransportError::Timeout,
-            ));
-        } else if !command && self.writer.is_rt() {
-            // The expired Step 2 path keeps legacy feedback polling without
-            // entering the adapter. Its poll still consumes an owner TX attempt.
-            if allowance_exhausted || staged_cutoff_expired {
-                return Err(ArmDriverError::TxDeferred { pending: 1 });
+        } else {
+            match (gate, poll) {
+                (_, Some(FeedbackPoll::ExecutorStep2(_))) if !allowance_exhausted => {
+                    // The publication-margin fallback supplies an owner grant
+                    // without opening the adapter.
+                    self.release_tx_attempts += 1;
+                }
+                (_, Some(_)) => return Err(ArmDriverError::TxDeferred { pending: 1 }),
+                (SendGate::DisableProtective { .. }, None) => {}
+                // The supervisor attaches the gate before transferring the writer,
+                // so startup and teardown also require a grant for ordinary commands.
+                (_, None)
+                    if self.writer.is_rt()
+                        && (self.estop_gate.is_some() || self.control_release_seq.is_some()) =>
+                {
+                    return Err(ArmDriverError::TxDeferred { pending: 1 });
+                }
+                (SendGate::Target | SendGate::Enable, None) if staged_cutoff_expired => {
+                    return Err(ArmDriverError::Transport(
+                        crate::transport::TransportError::Timeout,
+                    ));
+                }
+                (_, None) => {}
             }
-            self.release_tx_attempts = self.release_tx_attempts.saturating_add(1);
         }
 
         #[cfg(feature = "testing")]
@@ -136,7 +148,7 @@ impl SimArmDriver {
 
     fn release_tx_allowance_exhausted(&self) -> bool {
         self.release_tx_limit
-            .is_some_and(|limit| self.release_tx_attempts >= limit)
+            .is_none_or(|limit| self.release_tx_attempts >= limit)
     }
 
     pub(super) fn maybe_send_keepalive(&mut self, poll: FeedbackPoll) {

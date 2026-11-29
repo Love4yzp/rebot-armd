@@ -301,6 +301,75 @@ fn expired_step2_feedback_checks_owner_tx_allowance_without_adapter_entry() {
     assert_eq!(peer.recv().kind, "poll");
 }
 
+#[tokio::test]
+async fn process_exit_sends_protective_disable_without_keepalives_during_delayed_ack() {
+    use crate::rt_core::executor::{ExecutorConfig, PersistTestHooks};
+    use crate::{ArmConfig, ArmSupervisor};
+
+    const PERIOD: Duration = Duration::from_millis(20);
+    let config = ArmConfig::rebot_dm();
+    let mut peer = Peer::with_dof(config.dof);
+    let mut drv = peer.connect(7);
+    let rx_writer = drv.test_hold_rx_keepalive();
+    peer.send_state(7, 1, 0, true, 0.0);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while drv.enable_state() != EnableState::Enabled {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drv.set_rt_mode(true);
+    drop(rx_writer);
+    drv.last_send_ms.store(u64::MAX, Ordering::Relaxed);
+
+    let driver_clock = Arc::new(WriterClock::new(PERIOD));
+    drv.test_clock = Some(driver_clock.clone());
+    let sends = Arc::new(AtomicU64::new(0));
+    let count_send = sends.clone();
+    drv.at_socket_send_hook = Some(Arc::new(move || {
+        count_send.fetch_add(1, Ordering::Relaxed);
+        // Keep the ACK window open during a real-time delay beyond the 20 ms
+        // keepalive interval, without racing the driver's 25 ms ACK timeout.
+        driver_clock.now_ns.store(
+            (driver_clock.origin.elapsed() + Duration::from_secs(1)).as_nanos() as u64,
+            Ordering::Relaxed,
+        );
+    }));
+
+    let sup = ArmSupervisor::new(config).with_driver(Box::new(drv));
+    let handle = sup
+        .start_executor_with_hooks(
+            ExecutorConfig::for_tests(PERIOD),
+            PersistTestHooks {
+                clock: Some(Arc::new(WriterClock::new(PERIOD))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.stats().completed_releases.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+
+    let cleanup = tokio::task::spawn_blocking(move || handle.emergency_disable_and_join());
+    let disable = peer.recv();
+    assert_eq!(disable.kind, "cmd");
+    assert_eq!(disable.enable, Some(false));
+    tokio::time::sleep(KEEPALIVE * 2).await;
+    peer.send_state(7, 2, disable.seq, false, 0.0);
+    assert!(matches!(
+        cleanup.await.unwrap(),
+        crate::supervisor::PanicDisableOutcome::Confirmed
+    ));
+    assert_eq!(sends.load(Ordering::Relaxed), 1, "only protective disable was sent");
+}
+
 #[test]
 fn safe_hold_feedback_respects_cutoff_but_executor_step2_feedback_can_send() {
     use crate::driver::rt_contract::{ReleaseIo, RtDriverExt};
