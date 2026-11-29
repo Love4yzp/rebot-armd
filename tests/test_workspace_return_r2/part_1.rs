@@ -915,6 +915,7 @@ async fn gripper_zero_check_and_macro_gripper_do_not_reset_arm_stream_minima() {
         };
         let mut slot = PlanSlot::default();
         slot.primitive = Primitive::Action(StagedAction::Gripper {
+            learn: armd::rt_core::requests::actions::StagedLearn::Opening,
             child: Some(child),
             dof: 7,
             start: start_arr,

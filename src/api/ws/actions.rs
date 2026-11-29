@@ -134,8 +134,9 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
         fault: FaultAvailability::Fenced,
         executor_route: ExecutorWsRoute::Action,
     },
+    #[cfg(any(test, feature = "testing"))]
     DispatchEntry {
-        key: DispatchKey::command(crate::gripper_calib::CALIBRATE_PATH),
+        key: DispatchKey::command(crate::api::routes::LEGACY_ONLY_WS_PROBE),
         handler: DispatchHandler::Owner(dispatch_action_entry),
         handler_name: "ws::actions::dispatch_action_entry",
         admission: AdmissionClass::Ordinary,
@@ -145,6 +146,18 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
         ownership: RouteOwnership::LegacyOnly,
         fault: FaultAvailability::Fenced,
         executor_route: ExecutorWsRoute::None,
+    },
+    DispatchEntry {
+        key: DispatchKey::command(crate::gripper_calib::CALIBRATE_PATH),
+        handler: DispatchHandler::Owner(dispatch_action_entry),
+        handler_name: "ws::actions::dispatch_action_entry",
+        admission: AdmissionClass::Ordinary,
+        lease: LeaseRequirement::Required,
+        auth: AuthRequirement::Operator(Some("gripper_calibrate")),
+        reply: ReplyPolicy::CommandImmediate,
+        ownership: RouteOwnership::ExecutorRequest,
+        fault: FaultAvailability::Fenced,
+        executor_route: ExecutorWsRoute::Action,
     },
     DispatchEntry {
         key: DispatchKey::command(crate::measure_multiview::PATH),
@@ -832,6 +845,7 @@ pub(super) async fn handle_executor_ws_action(
     let is_macro = path == "/api/v1/action/grasp"
         || path == "/api/v1/action/place"
         || path == "/api/v1/action/run_sequence"
+        || path == crate::gripper_calib::CALIBRATE_PATH
         || path == crate::calib_hover::PATH
         || path == crate::measure_multiview::PATH;
     if !is_prepared && !is_gripper_zero_check && !is_macro {
@@ -1371,6 +1385,42 @@ pub(super) async fn handle_executor_ws_action(
                         ack_guard: Some(ack_guard),
                     })
                 }
+                Err(error) => {
+                    drop(gate);
+                    let cur_epoch = recv_supervisor.hub().latest().map_or(epoch, |s| s.obs.epoch_id);
+                    immediate(off_lock_action_reject(&request_id_val, cur_epoch, error.into()))
+                }
+            }
+        }
+        crate::gripper_calib::CALIBRATE_PATH => {
+            let tag = match crate::motion::tag(body) {
+                Ok(tag) => tag,
+                Err(error) => {
+                    return immediate(off_lock_action_reject(
+                        &request_id_val,
+                        epoch,
+                        ArmError::from(error).into(),
+                    ));
+                }
+            };
+            let gate = CommandReplyGateGuard::enter_with_tracker(
+                command_reply_pending,
+                recv_supervisor.hub(),
+                wire_ack_tracker,
+            );
+            match crate::gripper_calib::begin_calibration_executor_ws(
+                recv_supervisor,
+                snap,
+                tag,
+                Arc::clone(wire_ack_tracker),
+            )
+            .await
+            {
+                Ok((started, ack_guard)) => Some(ExecutorActionDispatch::Reply {
+                    reply: off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), epoch),
+                    gate: Some(gate),
+                    ack_guard: Some(ack_guard),
+                }),
                 Err(error) => {
                     drop(gate);
                     let cur_epoch = recv_supervisor.hub().latest().map_or(epoch, |s| s.obs.epoch_id);

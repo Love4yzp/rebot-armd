@@ -251,14 +251,13 @@ async fn stale_and_foreign_callers_rest_restrictions_and_legacy_semantics() {
     let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(5))).await.unwrap();
 
     // REST `/api/v1/torque` and `/api/v1/motion/jog` serve the connection-lease conflict from
-    // StateHub (409 LEASE_ACTIVE while ws_owner holds the lease); unmigrated REST
-    // `LEGACY_ONLY_REST_PROBE` still returns 503 EXECUTOR_ROUTING_PENDING.
+    // StateHub (409 LEASE_ACTIVE while ws_owner holds the lease).
     let r_rest = http.post(format!("http://{addr}/api/v1/torque")).json(&json!({"enable": true})).send().await.unwrap();
     assert_eq!((r_rest.status(), r_rest.json::<serde_json::Value>().await.unwrap()["code"].as_str()), (reqwest::StatusCode::CONFLICT, Some("LEASE_ACTIVE")));
     let r_jog = http.post(format!("http://{addr}/api/v1/motion/jog")).json(&json!({"target_positions": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]})).send().await.unwrap();
     assert_eq!((r_jog.status(), r_jog.json::<serde_json::Value>().await.unwrap()["code"].as_str()), (reqwest::StatusCode::CONFLICT, Some("LEASE_ACTIVE")));
     let r_legacy = common::send_legacy_only_rest_probe(&http, &format!("http://{addr}"), None).await;
-    assert_eq!((r_legacy.status(), r_legacy.json::<serde_json::Value>().await.unwrap()["code"].as_str()), (reqwest::StatusCode::SERVICE_UNAVAILABLE, Some("EXECUTOR_ROUTING_PENDING")));
+    assert_eq!(r_legacy.status(), reqwest::StatusCode::NOT_FOUND);
 
     let (mut ws_foreign, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
     // PR L1 routes `acquire_lease` through the RT executor: foreign acquire sees `controller_busy`

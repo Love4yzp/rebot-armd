@@ -134,6 +134,7 @@ async fn m2_raw_broker_rejects_unregistered_client_ids_and_binds_client_to_lease
             j7_intent_only: false,
             task: armd::model::HolderLabel::new(""),
             tag: armd::model::HolderLabel::new(""),
+            tag_present: false,
         };
         assert!(matches!(
             submit_raw(ClientId(999), 5, Submit::Action(ActionSubmit::BeginMacro(macro_spec))),

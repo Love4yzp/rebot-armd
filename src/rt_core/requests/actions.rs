@@ -186,6 +186,7 @@ pub enum MacroKind {
     Sequence,
     CalibHover,
     MeasureMultiview,
+    GripperCalibrate,
 }
 
 impl MacroKind {
@@ -196,6 +197,7 @@ impl MacroKind {
             Self::Sequence => "sequence",
             Self::CalibHover => "calib_hover",
             Self::MeasureMultiview => "measure_multiview",
+            Self::GripperCalibrate => "gripper_calibrate",
         }
     }
 }
@@ -270,6 +272,14 @@ pub struct StagedQuinticLeg {
     pub power_scale: Option<f64>,
 }
 
+/// Learning destination for a staged gripper motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StagedLearn {
+    #[default]
+    Opening,
+    Calibration,
+}
+
 /// Fixed-size action payload staged into [`PlanSlot`] (`Primitive::Action(StagedAction)`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StagedAction {
@@ -310,6 +320,7 @@ pub enum StagedAction {
     },
     /// Prepared standalone or macro-child gripper motion.
     Gripper {
+        learn: StagedLearn,
         child: Option<ChildSpec>,
         dof: u8,
         start: [f32; MAX_DOF],
@@ -375,71 +386,8 @@ impl StagedAction {
     }
 }
 
-/// Request descriptor payload for `BeginMacro` (A7). Reserves a parent terminal independently
-/// of any subsequent `InstallChild` commands.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeginMacroSpec {
-    pub kind: MacroKind,
-    pub prepared_boot: BootId,
-    /// Original A1 admission `request_id` (`0` = fall back to broker `RequestId`).
-    pub admission_request_id: u64,
-    pub check_start: bool,
-    pub dof: u8,
-    pub start: [f32; MAX_DOF],
-    pub check_workspace_revision: bool,
-    pub calibration_revision: Option<u64>,
-    pub poses_revision: Option<u64>,
-    pub sequences_revision: Option<u64>,
-    pub grasp_setup_revision: Option<u64>,
-    pub gripper_calib_revision: Option<u64>,
-    pub power_budget_revision: Option<u64>,
-    pub macro_deadline: Option<Instant>,
-    pub timeout_code: BoundedText<48>,
-    pub orientation_levelled: bool,
-    /// Adaptive grasp owner-side invariant: requires all 5 revision checks + start freshness at
-    /// `BeginMacro` commit, and restricts J7 `PosForceIntent::Target` permission strictly to
-    /// active `GripperMotion` children.
-    pub j7_intent_only: bool,
-    pub task: HolderLabel,
-    pub tag: HolderLabel,
-}
-
-impl BeginMacroSpec {
-    pub fn new(kind: MacroKind, prepared_boot: BootId) -> Self {
-        Self {
-            kind,
-            prepared_boot,
-            admission_request_id: 0,
-            check_start: false,
-            dof: 0,
-            start: [0.0; MAX_DOF],
-            check_workspace_revision: false,
-            calibration_revision: None,
-            poses_revision: None,
-            sequences_revision: None,
-            grasp_setup_revision: None,
-            gripper_calib_revision: None,
-            power_budget_revision: None,
-            macro_deadline: None,
-            timeout_code: BoundedText::empty(),
-            orientation_levelled: false,
-            j7_intent_only: false,
-            task: HolderLabel::default(),
-            tag: HolderLabel::default(),
-        }
-    }
-
-    pub fn with_start(mut self, start: &[f32]) -> Result<Self, &'static str> {
-        if start.is_empty() || start.len() > MAX_DOF || start.iter().any(|v| !v.is_finite()) {
-            return Err("INVALID_COMMAND");
-        }
-        self.check_start = true;
-        self.dof = start.len() as u8;
-        self.start = [0.0; MAX_DOF];
-        self.start[..start.len()].copy_from_slice(start);
-        Ok(self)
-    }
-}
+mod begin_macro;
+pub use begin_macro::BeginMacroSpec;
 
 /// Request descriptor payload for `FinishMacro` (A7). Reserves ACK/Refused only; triggers
 /// emission of the parent's independently reserved terminal after physical quiescence.
@@ -2088,6 +2036,7 @@ impl PreparedGripperAction {
         start[..dof].copy_from_slice(&self.start);
         let mut slot = PlanSlot::default();
         slot.set(Primitive::Action(StagedAction::Gripper {
+            learn: StagedLearn::Opening,
             child,
             dof: dof as u8,
             start,
@@ -3161,6 +3110,7 @@ pub fn prepare_child_gripper_slot(
     max_budget_s: Option<f64>,
     extend_pos_force_close_timeout: bool,
     child: ChildSpec,
+    learn: StagedLearn,
 ) -> Result<PlanSlot, &'static str> {
     let dof = start.len();
     if dof == 0 || dof > MAX_DOF {
@@ -3170,6 +3120,7 @@ pub fn prepare_child_gripper_slot(
     s[..dof].copy_from_slice(start);
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Gripper {
+        learn,
         child: Some(child),
         dof: dof as u8,
         start: s,
@@ -4509,6 +4460,14 @@ pub fn install_begin_macro(
 ) -> Result<u64, ActionRefusal> {
     check_adaptive_begin_fence(spec)?;
     check_action_authority(inner, stamp, ctx, spec.check_workspace_revision, true)?;
+    if spec.kind == MacroKind::GripperCalibrate {
+        if !inner.rt_executor_owned {
+            return Err(ActionRefusal::new("INVALID_COMMAND"));
+        }
+        if !inner.can_admit_macro_run() || inner.macro_run.as_ref().is_some_and(|run| run.calibration.is_some()) {
+            return Err(ActionRefusal::new("CALIBRATION_BUSY"));
+        }
+    }
     if spec.check_start {
         let dof = usize::from(spec.dof);
         if dof == 0 || dof > MAX_DOF {
@@ -4593,8 +4552,9 @@ pub(crate) fn install_begin_macro_with_proof(
     legacy_tag: Option<String>,
     legacy_task: Option<String>,
 ) -> Result<u64, ArmError> {
-    if spec.j7_intent_only
-        && (check_adaptive_begin_fence(spec).is_err() || expected_workspace_revision.is_none())
+    if spec.kind == MacroKind::GripperCalibrate
+        || (spec.j7_intent_only
+            && (check_adaptive_begin_fence(spec).is_err() || expected_workspace_revision.is_none()))
     {
         return Err(ActionRefusal::new("INVALID_COMMAND").into_arm_error(this));
     }
@@ -4662,15 +4622,19 @@ fn install_begin_macro_committed(
         let _ = this.quiesce_macro_children_rt(old_id);
     }
     let id = if this.rt_executor_owned {
-        this.begin_action_rt(spec.kind.action_kind_str())
+        this.begin_action_rt_tagged(spec.kind.action_kind_str(),
+            (spec.kind == MacroKind::GripperCalibrate && spec.tag_present).then_some(spec.tag))
     } else {
-        let tag = legacy_tag.or_else(|| {
-            (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned())
-        });
+        let tag = legacy_tag.or_else(|| (!spec.tag.is_empty()).then(|| spec.tag.as_str().to_owned()));
         this.begin_action(spec.kind.action_kind_str(), tag)
     };
     let mut run = MacroRun::new(id, proof.stamp().estop_epoch, proof.stamp());
     run.j7_intent_only = spec.j7_intent_only;
+    if spec.kind == MacroKind::GripperCalibrate {
+        let mut calibration = crate::gripper_calib::executor::CalibrationRun::default();
+        calibration.revisions = (this.calibration_revision, this.gripper_calib_revision);
+        run.calibration = Some(calibration);
+    }
     if spec.j7_intent_only {
         // Adaptive macros restrict J7 PosForce Target permission strictly to active GripperMotion
         // children; BeginMacro never grants J7 Target permission.
@@ -5503,6 +5467,7 @@ fn install_macro_child_slot_rt(
             })
         }
         StagedAction::Gripper {
+            learn,
             command,
             fraction,
             grasp,
@@ -5573,6 +5538,17 @@ fn install_macro_child_slot_rt(
                     return Err(CommitRefusal::code("INVALID_COMMAND"));
                 }
             }
+            let calibration = inner.macro_run.as_ref().and_then(|run| run.calibration.as_ref());
+            let learn = match (learn, calibration) {
+                (StagedLearn::Opening, None) => LearnMode::Opening,
+                (StagedLearn::Calibration, Some(run)) if run.stroke.is_none() => {
+                    if inner.move_samples_spares.is_empty() {
+                        return Err(CommitRefusal::code("LEARN_BUFFER_UNAVAILABLE"));
+                    }
+                    LearnMode::Calibration
+                }
+                _ => return Err(CommitRefusal::code("INVALID_COMMAND")),
+            };
             let target_g = motion.target;
             let is_open = matches!(motion.request.command, GripperCommand::Open);
             let wire_vel = motion.wire_velocity_ceiling();
@@ -5599,7 +5575,7 @@ fn install_macro_child_slot_rt(
             };
             // Infallible commit tail: take and attach a learning-buffer spare ONLY after final
             // admission, motion-start, and parent-child checks all succeed.
-            motion = this.attach_gripper_learning_rt(motion, baseline_data, LearnMode::Opening);
+            motion = this.attach_gripper_learning_rt(motion, baseline_data, learn);
             this.releasing = is_open;
             this.gripper_hold_vel_ceiling = Some(wire_vel);
             this.release_servo_target();
@@ -5692,89 +5668,9 @@ fn install_macro_child_slot_rt(
     }
 }
 
-/// **7. ONE owner-side install for `FinishMacro` (A7)**.
-///
-/// Stop/finish operation (never starts actuator motion, so exempt from A1 motion-start
-/// consumption while strictly enforcing authority, finish submission deadline, and live
-/// parent identity).
-///
-/// - Checks authority (`arm`, `boot`, finish submission `deadline`, `stop`, `epoch`, `lease`,
-///   `parent_generation`, `ClosedConnections`/`ClosedBitset`).
-/// - Refuses delayed/duplicate finishes from replaced/ended parents with `PARENT_REPLACED`
-///   before ANY mutation to motion, `held`, or `last_action`.
-/// - Normal finish (`FinishState::Done`): enforces physical quiescence — refuses `MOTION_BUSY`
-///   if any child trajectory, settle, or deferred TX completion is still active; applies
-///   optional `held` update only after passing the gate.
-/// - Forced finish (`FinishState::Failed | Cancelled`): quiesces active child motion
-///   (preserving gripper measured-position hold!); when a child was actively moving/settling
-///   under a physical driver on RT, defers final terminal commit through `pending_deferred_done`
-///   (`DeferredCompletionTarget::MacroFinish`) until Step 5's replacement hold output is accepted.
-pub fn install_finish_macro(
-    inner: &mut SupervisorInner,
-    stamp: &ActionStamp,
-    ctx: &OwnerCheckCtx,
-    spec: &FinishMacroSpec,
-    legacy_message: Option<String>,
-) -> Result<ActionId, ActionRefusal> {
-    let is_stop_finish = spec.state != FinishState::Done;
-    check_action_authority_ex(
-        inner,
-        stamp,
-        ctx,
-        spec.check_workspace_revision && !is_stop_finish,
-        false,
-        is_stop_finish,
-    )?;
-    let id = spec.parent.0;
-    let Some(run) = inner
-        .macro_run
-        .as_ref()
-        .filter(|m| id != 0 && id == stamp.parent_generation && m.id == id && inner.macro_alive(id))
-    else {
-        return Err(ActionRefusal::new("PARENT_REPLACED"));
-    };
-    check_macro_parent_authority(run, stamp)?;
-    // Enforce parent whole-macro deadline precedence before allowing Done completion.
-    if spec.state == FinishState::Done && run.deadline.is_some_and(|d| ctx.now > d) {
-        return Err(ActionRefusal::new("DEADLINE_EXPIRED"));
-    }
-    let child_active = inner.macro_child_running(id);
-    if spec.state == FinishState::Done && child_active {
-        return Err(ActionRefusal::new("MOTION_BUSY"));
-    }
-    let code_opt = (!spec.code.is_empty()).then_some(spec.code.as_str());
-    let clear_held = match spec.state {
-        FinishState::Done => matches!(spec.held, HeldUpdate::Clear),
-        FinishState::Failed | FinishState::Cancelled => {
-            spec.held == HeldUpdate::Clear || spec.holding == Some(false)
-        }
-    };
-    if spec.state == FinishState::Done {
-        if let HeldUpdate::Set { label, spill_safe } = spec.held {
-            if !inner.rt_executor_owned {
-                inner.held = Some(HeldObject {
-                    label: label.as_str().to_owned(),
-                    spill_safe,
-                });
-            } else {
-                inner.set_held_rt(label, spill_safe);
-            }
-        }
-    }
-    inner
-        .enter_macro_finish_rt(
-            id,
-            spec.state.as_str(),
-            code_opt,
-            spec.message,
-            legacy_message,
-            spec.holding,
-            spec.gripper_gap_rad,
-            clear_held,
-        )
-        .map_err(ActionRefusal::new)?;
-    Ok(ActionId(id))
-}
+mod finish;
+pub use finish::install_finish_macro;
+pub(crate) use finish::recheck_calibration_finish;
 
 // ---------------------------------------------------------------------------------------
 // Single RT broker dispatcher called from `CoreOps::commit_action` in `ops.rs`
@@ -5845,6 +5741,7 @@ pub fn commit_action(
                     slot.return_cert.as_ref(), slot.approach_cert,
                 )?,
                 StagedAction::Gripper {
+                    learn: StagedLearn::Opening,
                     dof,
                     start,
                     command,
@@ -5867,6 +5764,7 @@ pub fn commit_action(
                     timeout_s,
                     speed_scale,
                 )?,
+                StagedAction::Gripper { .. } => return Err(CommitRefusal::code("INVALID_COMMAND")),
                 StagedAction::GripperZeroCheck {
                     dof,
                     start,

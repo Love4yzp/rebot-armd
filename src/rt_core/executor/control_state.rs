@@ -228,6 +228,19 @@ impl ControlState {
     /// retired stop payloads / retired trajectories / retired macro runs into their reclaim rings
     /// or lock-free `offload_reclaim_tx` so nothing drops on RT.
     pub(super) fn drain_estop_and_retired_stopped(&mut self, core: &mut SupervisorInner, now: Instant) {
+        if core.move_samples_spares.len() > crate::gripper_calib::executor::MOVE_SAMPLES_SPARE_LIMIT {
+            // The maintenance client reserves one reply slot for this teardown payload.
+            self.push_maint_reply_or_offload(MaintReply {
+                id: 0,
+                result: MaintenanceResult::Stopped,
+                returned_offsets: None,
+                returned_probe: None,
+                returned_driver_config_error: None,
+                returned_pending: None,
+                returned_samples: Some(std::mem::take(&mut core.move_samples_spares)),
+                returned_baseline: None,
+            });
+        }
         self.emit_estop_ack_if_advanced(core);
         while let Some(ack) = core.pending_estop_acks.pop_front() {
             self.estop_overflow_gen.fetch_max(ack.last_gen, Ordering::Release);
@@ -448,6 +461,9 @@ impl ControlState {
         use super::requests::motion as req;
         const MAX_DRIFT_RETRIES: u8 = 5;
         let Ok(wp) = self.watchdog_plan_rx.pop() else { return; };
+        if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+            return;
+        }
         if !core.watchdog_park_pending.is_some_and(|p| p.generation == wp.generation && p.attempt == wp.attempt) {
             return;
         }
@@ -490,7 +506,7 @@ impl ControlState {
         let Ok(req) = self.maint_req_rx.pop() else { return; };
         *maint_req_id = req.id;
         let mut returned_offsets = None;
-        let mut returned_probe = None;
+        let mut returned_probe: Option<Box<dyn std::any::Any + Send>> = None;
         let mut returned_pending = None;
         let mut returned_samples = None;
         let mut returned_baseline = None;
@@ -625,7 +641,20 @@ impl ControlState {
             MaintenanceOp::SetMotorZero { .. } => MaintenanceResult::MotorZeroSet(Err(
                 "EXECUTOR_UNSUPPORTED: set_motor_zero is not available while the RT executor owns the arm; use the legacy owner",
             )),
-            MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples, clear_dirty } => {
+            MaintenanceOp::TakeBaselinePending { fresh_pending, fresh_samples, .. }
+                if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) =>
+            {
+                returned_pending = Some(fresh_pending);
+                returned_samples = Some(fresh_samples);
+                MaintenanceResult::BaselineTaken(BaselineTakeReply {
+                    moves: Vec::new(),
+                    current: None,
+                    policy: None,
+                    generation: core.gripper_baseline_generation,
+                    dirty: false,
+                })
+            }
+            MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples } => {
                 let moves = if core.gripper_baseline_pending.is_empty() {
                     returned_pending = Some(fresh_pending);
                     Vec::new()
@@ -633,10 +662,7 @@ impl ControlState {
                     std::mem::replace(&mut core.gripper_baseline_pending, fresh_pending)
                 };
                 // Replenish preallocated `MoveSamples` spares without RT allocation or deallocation.
-                while core.move_samples_spares.len() < core.move_samples_spares.capacity() {
-                    let Some(s) = fresh_samples.pop() else { break; };
-                    core.move_samples_spares.push(s);
-                }
+                core.refill_move_samples_spares(&mut fresh_samples);
                 returned_samples = Some(fresh_samples);
                 let tool = &core.config.active_tool;
                 let stroke = core
@@ -655,12 +681,6 @@ impl ControlState {
                     })
                     .map(crate::gripper_baseline::FreeTorqueBaseline::data_snapshot);
                 let dirty = core.gripper_baseline_dirty;
-                // Only clear `dirty` here when draining an idle dirty flush (`moves.is_empty()`)
-                // with a matching baseline to persist; non-empty `moves` clear `dirty` atomically
-                // in `StoreBaseline` so transient maintenance/policy errors never drop dirty state.
-                if moves.is_empty() && dirty && clear_dirty && current.is_some() {
-                    core.gripper_baseline_dirty = false;
-                }
                 let policy = core.config.gripper_policy.as_ref().map(|p| {
                     (
                         p.closed_rad,
@@ -677,11 +697,13 @@ impl ControlState {
                     dirty,
                 })
             }
-            MaintenanceOp::StoreBaseline { baseline, expected_generation, mark_dirty } => {
-                if core.gripper_baseline_generation == expected_generation {
+            MaintenanceOp::StoreBaseline { baseline, expected_generation } => {
+                if core.gripper_baseline_generation == expected_generation
+                    && !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane)
+                {
                     returned_baseline = core.gripper_baseline.replace(baseline);
                     core.gripper_baseline_generation += 1;
-                    core.gripper_baseline_dirty = mark_dirty;
+                    core.gripper_baseline_dirty = true;
                     MaintenanceResult::BaselineStored(true)
                 } else {
                     returned_baseline = Some(baseline);
@@ -689,8 +711,43 @@ impl ControlState {
                 }
             }
             MaintenanceOp::MarkBaselineDirty => {
-                core.gripper_baseline_dirty = true;
+                if !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    core.gripper_baseline_dirty = true;
+                }
                 MaintenanceResult::BaselineDirtyMarked
+            }
+            MaintenanceOp::AcknowledgeBaselineWrite { generation } => {
+                let current = core.gripper_baseline_generation == generation
+                    && !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane);
+                if current {
+                    core.gripper_baseline_dirty = false;
+                }
+                MaintenanceResult::BaselineWriteAcknowledged(current)
+            }
+            MaintenanceOp::BaselineGeneration => MaintenanceResult::BaselineGeneration(core.gripper_baseline_generation),
+            MaintenanceOp::TakeCalibrationStroke { action, child_seq, mut fresh_samples } => {
+                let stroke = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    Err("SAFE_HOLD")
+                } else {
+                    Ok(core.take_executor_calibration_stroke(action, child_seq))
+                };
+                if matches!(stroke, Ok(Some(_))) {
+                    core.refill_move_samples_spares(&mut fresh_samples);
+                }
+                returned_samples = Some(fresh_samples);
+                MaintenanceResult::CalibrationStrokeTaken(stroke)
+            }
+            MaintenanceOp::StageCalibrationBaseline { action, candidate } => {
+                let result = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    returned_probe = Some(candidate);
+                    Err("SAFE_HOLD")
+                } else if let Some(candidate) = core.stage_executor_calibration(action, candidate) {
+                    returned_probe = Some(candidate);
+                    Err("CALIBRATION_INCOMPLETE")
+                } else {
+                    Ok(())
+                };
+                MaintenanceResult::CalibrationBaselineStaged(result)
             }
             MaintenanceOp::Config(mut ex) => {
                 super::requests::config::handle_config_exchange(core, ctx, &mut ex);
@@ -761,6 +818,9 @@ impl ControlState {
                 MaintenanceResult::BaselineTaken(taken) if !taken.moves.is_empty() => {
                     (MaintenanceResult::Stopped, Some(taken.moves))
                 }
+                MaintenanceResult::CalibrationStrokeTaken(Ok(Some(stroke))) => {
+                    (MaintenanceResult::StoppedWithCalibrationStroke(stroke), reply.returned_pending)
+                }
                 MaintenanceResult::Config(ex) | MaintenanceResult::StoppedWithConfig(ex) => {
                     (MaintenanceResult::StoppedWithConfig(ex), reply.returned_pending)
                 }
@@ -790,6 +850,12 @@ impl ControlState {
                 }
                 MaintenanceOp::StoreBaseline { baseline, .. } => {
                     (MaintenanceResult::Stopped, None, None, None, None, Some(baseline))
+                }
+                MaintenanceOp::TakeCalibrationStroke { fresh_samples, .. } => {
+                    (MaintenanceResult::Stopped, None, None, None, Some(fresh_samples), None)
+                }
+                MaintenanceOp::StageCalibrationBaseline { candidate, .. } => {
+                    (MaintenanceResult::Stopped, None, Some(candidate as Box<dyn std::any::Any + Send>), None, None, None)
                 }
                 MaintenanceOp::Config(ex) => {
                     (MaintenanceResult::StoppedWithConfig(ex), None, None, None, None, None)

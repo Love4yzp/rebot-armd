@@ -88,14 +88,23 @@ pub enum MaintenanceOp {
     TakeBaselinePending {
         fresh_pending: Vec<crate::gripper_baseline::MoveRecord>,
         fresh_samples: Vec<crate::gripper_baseline::MoveSamples>,
-        clear_dirty: bool,
     },
     StoreBaseline {
         baseline: crate::gripper_baseline::FreeTorqueBaseline,
         expected_generation: u64,
-        mark_dirty: bool,
     },
     MarkBaselineDirty,
+    AcknowledgeBaselineWrite { generation: u64 },
+    BaselineGeneration,
+    TakeCalibrationStroke {
+        action: u64,
+        child_seq: u32,
+        fresh_samples: Vec<crate::gripper_baseline::MoveSamples>,
+    },
+    StageCalibrationBaseline {
+        action: u64,
+        candidate: Box<crate::gripper_calib::executor::CalibrationCandidate>,
+    },
     Config(Box<super::requests::config::ConfigExchange>),
     RecorderStart {
         op_id: u64,
@@ -129,6 +138,11 @@ pub enum MaintenanceResult {
     BaselineTaken(BaselineTakeReply),
     BaselineStored(bool),
     BaselineDirtyMarked,
+    BaselineWriteAcknowledged(bool),
+    BaselineGeneration(u64),
+    CalibrationStrokeTaken(Result<Option<crate::gripper_calib::executor::CalibrationStroke>, &'static str>),
+    CalibrationBaselineStaged(Result<(), &'static str>),
+    StoppedWithCalibrationStroke(crate::gripper_calib::executor::CalibrationStroke),
     Config(Box<super::requests::config::ConfigExchange>),
     StoppedWithConfig(Box<super::requests::config::ConfigExchange>),
     RecorderStarted(Result<super::recorder::RecorderStartAck, super::recorder::RecorderStartError>),
@@ -181,7 +195,9 @@ pub(super) struct MaintClientInner {
 impl MaintClientInner {
     pub(super) fn pop_all_replies(&mut self) {
         while let Ok(reply) = self.rep_rx.pop() {
-            self.in_flight = self.in_flight.saturating_sub(1);
+            if reply.id != 0 {
+                self.in_flight = self.in_flight.saturating_sub(1);
+            }
             // Explicitly drop returned payloads here on the off-RT caller/dispatcher thread.
             drop(reply.returned_offsets);
             drop(reply.returned_probe);
@@ -191,7 +207,8 @@ impl MaintClientInner {
             drop(reply.returned_baseline);
             if let Some(waiter) = self.waiters.remove(&reply.id) {
                 let res = match reply.result {
-                    MaintenanceResult::Stopped | MaintenanceResult::StoppedWithConfig(_) => {
+                    MaintenanceResult::Stopped | MaintenanceResult::StoppedWithConfig(_)
+                    | MaintenanceResult::StoppedWithCalibrationStroke(_) => {
                         Err(OwnerError::Stopped)
                     }
                     MaintenanceResult::Observation(mut obs) => {
@@ -234,6 +251,9 @@ impl MaintClientInner {
 pub(crate) struct MaintClient {
     pub(super) inner: super::rt_gate::RtGuardedMutex<MaintClientInner>,
 }
+
+// Keep one reply credit available for the owner's retired sample pool at teardown.
+const MAINT_REQUEST_LIMIT: usize = MAINT_QUEUE_CAPACITY - 1;
 
 impl MaintClient {
     pub(super) fn new(
@@ -302,7 +322,7 @@ impl MaintClient {
                 drop(op);
                 return Err(OwnerError::Stopped);
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 drop(op);
                 return Err(OwnerError::QueueFull);
             }
@@ -371,7 +391,7 @@ impl MaintClient {
                 drop(op);
                 return Err(OwnerError::Stopped);
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 drop(op);
                 return Err(OwnerError::QueueFull);
             }
@@ -420,7 +440,7 @@ impl MaintClient {
             if g.closed || g.exited.load(Ordering::Acquire) || g.req_tx.is_abandoned() {
                 return Err((op, OwnerError::Stopped));
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 return Err((op, OwnerError::QueueFull));
             }
             let id = g.next_id;

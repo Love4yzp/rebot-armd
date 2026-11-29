@@ -142,29 +142,17 @@ function gbRender(body, o) {
   body.appendChild(cwEl('p', '', t('gb.lead')));
   row(t('gb.state'), t('gb.st.' + b.state) + ' · ' + t('gb.moves', { c: b.close_moves, o: b.open_moves }));
   body.appendChild(sec);
-  const legacyWhy = legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only');
   const torqued = !!o.is_torqued;
-  if (legacyWhy) {
-    const whyEl = cwEl('div', 'cwiz-msg', legacyWhy);
-    whyEl.id = 'gb-owner-why';
-    body.appendChild(whyEl);
-  } else if (!torqued) {
-    body.appendChild(cwEl('div', 'cwiz-msg', t('gb.torque')));
-  }
-  const armed = !legacyWhy && Date.now() < GB.armedUntil;
+  if (!torqued) body.appendChild(cwEl('div', 'cwiz-msg', t('gb.torque')));
+  const armed = Date.now() < GB.armedUntil;
   const acts = cwEl('div', 'cwiz-acts');
-  const runBtn = cwBtn(t(armed ? 'gb.confirm' : 'gb.run'), gbRun, { cls: armed ? 'btn-primary' : '', disabled: !!legacyWhy || GB.busy || GT.busy || !torqued, id: 'gb-run', op: '/api/v1/action/gripper_calibrate' });
-  runBtn.dataset.route = '/api/v1/action/gripper_calibrate';
-  runBtn.dataset.legacyOnlyKey = 'gb.legacy_only';
-  if (legacyWhy) { runBtn.title = legacyWhy; runBtn.setAttribute('aria-disabled', 'true'); }
+  const runBtn = cwBtn(t(armed ? 'gb.confirm' : 'gb.run'), gbRun, { cls: armed ? 'btn-primary' : '', disabled: GB.busy || GT.busy || !torqued, id: 'gb-run', op: '/api/v1/action/gripper_calibrate' });
   acts.append(runBtn);
   body.appendChild(acts);
   if (GB.status) body.appendChild(cwEl('div', 'cwiz-msg' + (GB.ok ? ' ok' : ''), GB.status));
 }
 async function gbRun() {
   if (GB.busy || GT.busy) return;
-  const legacyWhy = legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only');
-  if (legacyWhy) { GB.ok = false; GB.status = legacyWhy; gtRender(); return; }
   if (Date.now() >= GB.armedUntil) { GB.armedUntil = Date.now() + 4000; gtRender(); setTimeout(gtRender, 4100); return; }
   GB.armedUntil = 0; GB.busy = true; GB.ok = false; GB.status = t('gb.start'); gtRender();
   try {
@@ -189,7 +177,6 @@ async function gbRun() {
   } catch (e) {
     if (isCancelledErr(e)) { GB.status = ''; return; }
     GB.status = e.code === 'OPERATOR_REQUIRED' ? t('gb.op')
-      : e.code === 'EXECUTOR_ROUTING_PENDING' ? t('gb.legacy_only')
       : e.code === 'CALIBRATION_OBSTRUCTED' ? t('gb.obst', { m: e.message })
       : t('gb.err', { m: (e.code ? e.code + ': ' : '') + e.message });
   } finally { GB.busy = false; gtRender(); }

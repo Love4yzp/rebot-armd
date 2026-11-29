@@ -1,5 +1,10 @@
 //! Runtime gripper calibration (`/api/v1/gripper/calibration`), persisted to `ARMD_GRIPPER_CALIB`.
 
+pub(crate) mod executor;
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub use executor::begin_calibration_executor_with_finish_gate;
+pub use executor::{begin_calibration_executor_ws, CalibrationCandidate};
+
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
@@ -301,14 +306,37 @@ pub fn take_baseline_snapshot(inner: &mut SupervisorInner) -> Option<(PathBuf, c
 /// (zero-alloc/zero-free maintenance handoff through [`crate::rt_core::executor::RtExecutorHandle`]).
 /// Returns `false` once an executor owner has permanently stopped (or ownership transfer failed).
 pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
+    step_baseline_persister(supervisor, || {}, async {}).await
+}
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub async fn step_baseline_persister_with_write_gate(
+    supervisor: &ArmSupervisor,
+    before_lock: impl FnOnce() + Send,
+    before_write: impl std::future::Future<Output = ()> + Send,
+) -> bool {
+    step_baseline_persister(supervisor, before_lock, before_write).await
+}
+
+// The process-wide disk writer is already serial. Serialize executor baseline authorization
+// with dispatch so a queued old snapshot cannot overwrite a newer baseline even if the
+// newer write renamed the file and then failed to sync its directory.
+static BASELINE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn step_baseline_persister(
+    supervisor: &ArmSupervisor,
+    before_lock: impl FnOnce() + Send,
+    before_write: impl std::future::Future<Output = ()> + Send,
+) -> bool {
     if let Some(handle) = supervisor.executor_handle() {
         let id = handle.baseline_identity().clone();
-        let taken = match handle.take_baseline_pending_async(id.path.is_some()).await {
+        let taken = match handle.take_baseline_pending_async().await {
             Ok(t) => t,
             Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
             Err(_) => return true,
         };
-        let mut to_persist: Option<(PathBuf, crate::gripper_baseline::FreeTorqueBaseline)> = None;
+        let mut to_persist = None;
         if !taken.moves.is_empty() {
             if let Some((closed_rad, open_rad, init_max, calib_init_max)) = taken.policy {
                 let lo = closed_rad.min(open_rad);
@@ -336,9 +364,8 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                 let mut job = (taken.moves, base, taken.generation, (init_max, calib_init_max));
                 if run_learn_job(&mut job) {
                     base = job.1;
-                    let persist_copy = id.path.as_ref().map(|p| (p.clone(), base.clone()));
-                    let mark_dirty = id.path.is_none();
-                    match handle.store_baseline_async(base, taken.generation, mark_dirty).await {
+                    let persist_copy = id.path.as_ref().map(|p| (p.clone(), base.clone(), taken.generation + 1));
+                    match handle.store_baseline_async(base, taken.generation).await {
                         Ok(true) => to_persist = persist_copy,
                         Ok(false) => {}
                         Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
@@ -346,7 +373,8 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                     }
                 }
             }
-        } else if taken.dirty {
+        }
+        if to_persist.is_none() && taken.dirty {
             if let (Some(path), Some(data)) = (id.path.clone(), taken.current) {
                 let base = crate::gripper_baseline::FreeTorqueBaseline::from_data(
                     data,
@@ -354,21 +382,37 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                     Some(id.tool_config_digest.clone()),
                     id.follower.clone(),
                 );
-                to_persist = Some((path, base));
+                to_persist = Some((path, base, taken.generation));
             }
         }
-        if let Some((path, b)) = to_persist {
-            match serde_json::to_string_pretty(&b) {
-                Ok(text) => {
-                    if let Err(e) = PendingWrite::new(path.clone(), text).run().await {
-                        tracing::warn!("Failed to write gripper baseline {}: {e}", path.display());
-                        let _ = handle.mark_baseline_dirty_async().await;
-                    }
+        if let Some((path, baseline, generation)) = to_persist {
+            use crate::rt_core::executor::{MaintenanceOp, MaintenanceResult, OwnerError};
+            let text = match serde_json::to_string_pretty(&baseline) {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::warn!("Failed to serialize gripper baseline {}: {err}", path.display());
+                    return true;
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to serialize gripper baseline {}: {e}", path.display());
-                    let _ = handle.mark_baseline_dirty_async().await;
-                }
+            };
+            before_lock();
+            let write_guard = BASELINE_WRITE_LOCK.lock().await;
+            match handle.call_maintenance_async(MaintenanceOp::BaselineGeneration).await {
+                Ok(MaintenanceResult::BaselineGeneration(current)) if current == generation => {}
+                Err(OwnerError::Stopped) => return false,
+                _ => return true,
+            }
+            before_write.await;
+            if let Err(err) = PendingWrite::new(path.clone(), text).run().await {
+                tracing::warn!("Failed to write gripper baseline {}: {err}", path.display());
+                return true;
+            }
+            drop(write_guard);
+            // Dirty stays set through serialization, write and acknowledgement failures.
+            // An acknowledgement cannot clear the dirty flag for a newer generation.
+            match handle.acknowledge_baseline_write(generation).await {
+                Ok(_) => {}
+                Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
+                Err(err) => tracing::warn!("Gripper baseline write acknowledgement failed: {err}"),
             }
         }
         return true;
@@ -544,6 +588,8 @@ pub const CALIBRATION_MAX_TORQUE_NM: f32 = 0.85;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stroke { pub fraction: f64, pub speed: f64 }
 
+pub(crate) const CALIBRATION_STROKE_COUNT: u32 = 14;
+
 /// The strokes: close to 5 %, then 4 x (open to 95 % at 1.0 rad/s, close to 5 %), 2 x (open at
 /// 0.3 rad/s, close to 5 %), and a final open at 1.0 rad/s. Every close runs at `close_speed`
 /// (`gripper_policy.close_speed_rad_s`, 0.3 rad/s by default), the first one included: the fast
@@ -702,35 +748,50 @@ async fn calibration_strokes(ctx: &crate::macro_action::MacroCtx) -> Result<crat
             let at = inner.measured_positions.get(g).copied().unwrap_or(f32::NAN);
             (at, inner.gripper_calibration.as_ref().and_then(|c| c.records.get(before).cloned()))
         };
-        if !(at - target).abs().le(&CALIBRATION_TARGET_TOL_RAD) {
-            return Err(obstructed(format!("stroke {n}: the jaw stopped at {at:.3} rad, {:.3} rad short of {target:.3} rad; check that nothing is in or against the jaws", (at - target).abs())));
-        }
-        let Some(rec) = rec else {
-            return Err(obstructed(format!("stroke {n}: a stall or torque cap trip on the way; check that nothing is in or against the jaws")));
-        };
-        // free motion: the jaw kept up with the stroke speed away from its ends
-        let sign = if rec.end_rad >= rec.start_rad { 1.0 } else { -1.0 };
-        let (mut mid, mut slow) = (0usize, 0usize);
-        for &(q, _, v) in rec.samples.iter() {
-            let (from_start, to_end) = ((q - rec.start_rad) * sign, (rec.end_rad - q) * sign);
-            if from_start < crate::gripper_baseline::LEARN_START_GUARD_RAD || to_end < crate::gripper_baseline::LEARN_END_GUARD_RAD { continue; }
-            mid += 1;
-            if v < CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32 { slow += 1; }
-        }
-        if mid > 0 && slow as f32 > CALIBRATION_SLOW_SHARE_MAX * mid as f32 {
-            return Err(obstructed(format!("stroke {n}: the jaw moved slower than {:.2} rad/s for {slow} of {mid} samples", CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32)));
-        }
-        let p95 = torque_quantile(&rec, 0.95);
-        if p95 > limit_nm {
-            return Err(obstructed(format!("stroke {n}: |torque| p95 {p95:.2} N·m above {limit_nm:.2} N·m")));
-        }
-        let out = scratch.learn(&rec, limit_nm);
-        if out.bins_rejected > 0 {
-            return Err(obstructed(format!("stroke {n}: torque above the free-motion profile of the earlier strokes in {} position bins", out.bins_rejected)));
-        }
+        check_calibration_stroke(&mut scratch, n, target, at, rec.as_ref(), stroke_speed, limit_nm)?;
     }
     scratch.ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     Ok(scratch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_calibration_stroke(
+    scratch: &mut crate::gripper_baseline::FreeTorqueBaseline,
+    n: usize,
+    target: f32,
+    at: f32,
+    rec: Option<&crate::gripper_baseline::MoveRecord>,
+    stroke_speed: f64,
+    limit_nm: f32,
+) -> Result<(), crate::macro_action::Stop> {
+    let obstructed = |msg| crate::macro_action::fail("CALIBRATION_OBSTRUCTED", msg);
+    if !(at - target).abs().le(&CALIBRATION_TARGET_TOL_RAD) {
+        return Err(obstructed(format!("stroke {n}: the jaw stopped at {at:.3} rad, {:.3} rad short of {target:.3} rad; check that nothing is in or against the jaws", (at - target).abs())));
+    }
+    let Some(rec) = rec else {
+        return Err(obstructed(format!("stroke {n}: a stall or torque cap trip on the way; check that nothing is in or against the jaws")));
+    };
+    // free motion: the jaw kept up with the stroke speed away from its ends
+    let sign = if rec.end_rad >= rec.start_rad { 1.0 } else { -1.0 };
+    let (mut mid, mut slow) = (0usize, 0usize);
+    for &(q, _, v) in rec.samples.iter() {
+        let (from_start, to_end) = ((q - rec.start_rad) * sign, (rec.end_rad - q) * sign);
+        if from_start < crate::gripper_baseline::LEARN_START_GUARD_RAD || to_end < crate::gripper_baseline::LEARN_END_GUARD_RAD { continue; }
+        mid += 1;
+        if v < CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32 { slow += 1; }
+    }
+    if mid > 0 && slow as f32 > CALIBRATION_SLOW_SHARE_MAX * mid as f32 {
+        return Err(obstructed(format!("stroke {n}: the jaw moved slower than {:.2} rad/s for {slow} of {mid} samples", CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32)));
+    }
+    let p95 = torque_quantile(rec, 0.95);
+    if p95 > limit_nm {
+        return Err(obstructed(format!("stroke {n}: |torque| p95 {p95:.2} N·m above {limit_nm:.2} N·m")));
+    }
+    let out = scratch.learn(rec, limit_nm);
+    if out.bins_rejected > 0 {
+        return Err(obstructed(format!("stroke {n}: torque above the free-motion profile of the earlier strokes in {} position bins", out.bins_rejected)));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

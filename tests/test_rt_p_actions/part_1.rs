@@ -737,6 +737,7 @@ fn a7_macro_begin_children_and_finish_lifecycle_with_independent_terminal() {
         None,
         false,
         c2_spec,
+        armd::rt_core::requests::actions::StagedLearn::Opening,
     )
     .unwrap();
     submit_child(&mut b, ClientId(1), 3, auth(&fx), dl, BOOT, c2_slot, false).unwrap();

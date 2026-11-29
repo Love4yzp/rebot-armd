@@ -81,6 +81,7 @@ pub enum SubState {
 /// Supervisor-side record of the running macro action.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacroRun {
+    pub(crate) calibration: Option<crate::gripper_calib::executor::CalibrationRun>,
     pub id: u64,
     pub epoch: u64,
     /// Admission stamp captured ONCE when the parent macro was admitted; checked on every child.
@@ -120,7 +121,7 @@ impl MacroRun {
             hold_pending_bus_accept: false, phase: None, phase_start: None,
             deadline: None, timeout_code: crate::safety::BoundedText::empty(),
             children: 0, child: ChildRecord::default(), next_guard: None,
-            j7_intent_only: false }
+            j7_intent_only: false, calibration: None }
     }
 
     /// Sets an owner-enforced whole-macro deadline and timeout failure code.
@@ -716,7 +717,7 @@ impl MacroCtx {
             {
                 Ok(_) => return Ok(()),
                 Err(Stop::Cancelled) => return Ok(()),
-                Err(Stop::Fail(c, _)) if fence.is_some() => {
+                Err(Stop::Fail(c, _)) => {
                     let code: &'static str = crate::rt_core::ops::TERMINAL_CODES
                         .iter()
                         .copied()
@@ -727,11 +728,11 @@ impl MacroCtx {
                             "MOTION_BUSY" => "MOTION_BUSY",
                             "DEADLINE_EXPIRED" => "DEADLINE_EXPIRED",
                             "CALIBRATION_CHANGED" => "CALIBRATION_CHANGED",
-                            _ => "PLAN_STALE",
+                            _ if fence.is_some() => "PLAN_STALE",
+                            _ => "FAILED",
                         });
                     return Err(code);
                 }
-                Err(_) => return Ok(()),
             }
         }
         let mut inner = self.sup.inner().write().await;
@@ -1780,6 +1781,7 @@ impl MacroCtx {
                 Some(remaining_s),
                 true,
                 child_spec,
+                req::StagedLearn::Opening,
             )
             .map_err(|c| fail(c, format!("failed to stage gripper child for {phase}: {c}")))?;
             self.submit_child_slot_executor(&child_stamp, slot, false, None)
@@ -1835,7 +1837,7 @@ impl MacroCtx {
 
     /// Helper to submit a staged child `PlanSlot` to `OWNER_EXECUTOR` via the shared bounded FIFO
     /// reply router (`ActionReplyRouter`) without leaking heap memory or blocking unrelated replies.
-    async fn submit_child_slot_executor(
+    pub(crate) async fn submit_child_slot_executor(
         &self,
         stamp: &crate::rt_core::requests::actions::ActionStamp,
         slot: crate::rt_core::ops::PlanSlot,
@@ -2046,6 +2048,7 @@ impl MacroCtx {
                 Some(remaining_s),
                 true,
                 child_spec,
+                req::StagedLearn::Opening,
             )
             .map_err(|c| fail(c, format!("[{phase}] failed to stage gripper child: {c}")))?;
             self.submit_child_slot_executor(

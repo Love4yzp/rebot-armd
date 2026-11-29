@@ -87,6 +87,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
     s_arr[..start_q.len()].copy_from_slice(&start_q);
     let mut standalone_slot = PlanSlot::default();
     standalone_slot.set(Primitive::Action(StagedAction::Gripper {
+        learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: start_q.len() as u8,
         start: s_arr,
@@ -140,6 +141,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
     };
     let mut child_bad_budget_slot = PlanSlot::default();
     child_bad_budget_slot.set(Primitive::Action(StagedAction::Gripper {
+        learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: Some(child_bad_budget),
         dof: start_q.len() as u8,
         start: s_arr,
@@ -155,6 +157,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
 
     let mut child_ok_slot = PlanSlot::default();
     child_ok_slot.set(Primitive::Action(StagedAction::Gripper {
+        learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: Some(child_bad_budget),
         dof: start_q.len() as u8,
         start: s_arr,
@@ -515,6 +518,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         Some(20.0),
         true,
         c2_spec,
+        armd::rt_core::requests::actions::StagedLearn::Opening,
     )
     .expect("stage fenced gripper slot");
     let mut c2_auth = snap.owner.authority;

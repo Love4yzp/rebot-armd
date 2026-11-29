@@ -560,7 +560,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     // Child 3: Gripper
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let c3 = ChildSpec { ticket: ChildTicket { parent, child_seq: 3 }, timeout_s: 10.0, timeout_code: "GRASP_TIMEOUT", contact: None };
-    let c3_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Open, None, false, 1.0, Some(8.0), None, false, c3).unwrap();
+    let c3_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Open, None, false, 1.0, Some(8.0), None, false, c3, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
     {
         let write = |dst: &mut PlanSlot| *dst = c3_slot.clone();
         handle.broker().lock().unwrap().submit(ClientId(1), 8, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE,
@@ -604,7 +604,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     }).unwrap();
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let cg = ChildSpec { ticket: ChildTicket { parent: parent2, child_seq: 1 }, timeout_s: 10.0, timeout_code: "PLACE_TIMEOUT", contact: None };
-    let cg_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Move, Some(0.1), false, 0.4, Some(8.0), None, false, cg).unwrap();
+    let cg_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Move, Some(0.1), false, 0.4, Some(8.0), None, false, cg, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
     {
         let write = |dst: &mut PlanSlot| *dst = cg_slot.clone();
         handle.broker().lock().unwrap().submit(ClientId(1), 11, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE,
@@ -668,7 +668,6 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         maint_handle.call_maintenance(armd::rt_core::executor::MaintenanceOp::TakeBaselinePending {
             fresh_pending: Vec::with_capacity(8),
             fresh_samples: vec![armd::gripper_baseline::MoveSamples::default(); 2],
-            clear_dirty: false,
         })
     });
     // Drive the scripted clock on the main test task while the maintenance op drains on RT!
@@ -753,6 +752,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
     s_arr[..snap.commanded_positions.len()].copy_from_slice(&snap.commanded_positions);
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Gripper {
+        learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: snap.commanded_positions.len() as u8,
         start: s_arr,
@@ -847,6 +847,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
     s_arr2[..snap2.commanded_positions.len()].copy_from_slice(&snap2.commanded_positions);
     let mut slot2 = PlanSlot::default();
     slot2.set(Primitive::Action(StagedAction::Gripper {
+        learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: snap2.commanded_positions.len() as u8,
         start: s_arr2,

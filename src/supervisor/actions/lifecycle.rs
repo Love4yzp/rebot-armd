@@ -79,7 +79,7 @@ impl SupervisorInner {
 
     /// Start a new action record; a running one is cancelled as SUPERSEDED.
     pub fn begin_action(&mut self, kind: &str, tag: Option<String>) -> u64 {
-        self.begin_action_inner(kind, tag, true)
+        self.begin_action_inner(kind, tag.map(crate::ActionTag::Legacy), true)
     }
 
     /// Returns the `ActionId` that the next `begin_action` / `begin_action_rt` call will allocate.
@@ -88,13 +88,26 @@ impl SupervisorInner {
         self.next_action_id + 1
     }
 
-    /// RT-safe [`Self::begin_action`]: no tag and no heap-formatted superseded message, so
-    /// starting or superseding an RT action performs zero allocations and zero frees.
+    /// Start an untagged RT action without formatting a superseded message.
     pub(crate) fn begin_action_rt(&mut self, kind: &str) -> u64 {
-        self.begin_action_inner(kind, None, false)
+        self.begin_action_rt_tagged(kind, None)
     }
 
-    pub(in crate::supervisor) fn begin_action_inner(&mut self, kind: &str, tag: Option<String>, format_superseded_msg: bool) -> u64 {
+    /// Start an RT action with an inline tag that can be copied and dropped on the control thread.
+    pub(crate) fn begin_action_rt_tagged(
+        &mut self,
+        kind: &str,
+        tag: Option<crate::model::HolderLabel>,
+    ) -> u64 {
+        self.begin_action_inner(kind, tag.map(crate::ActionTag::Inline), false)
+    }
+
+    fn begin_action_inner(
+        &mut self,
+        kind: &str,
+        tag: Option<crate::ActionTag>,
+        format_superseded_msg: bool,
+    ) -> u64 {
         self.bump_motion_generation();
         let now = self.now_s();
         // Clean up old macro bookkeeping without overwriting the newly prepared motion's

@@ -53,16 +53,13 @@ impl RestMethod {
     }
 }
 
-/// Canonical fail-closed REST probe rejected with `503 EXECUTOR_ROUTING_PENDING` on
-/// `OWNER_EXECUTOR` (`(method, path)`). All registered REST routes are migrated
-/// (`OwnerAgnostic` / `ExecutorRequest`), so this targets an unregistered REST path
-/// matching [`LEGACY_ONLY_WS_PROBE`].
+/// Unregistered REST request used to exercise the router's 404 fallback.
 pub const LEGACY_ONLY_REST_PROBE: (RestMethod, &str) =
     (RestMethod::Post, crate::gripper_calib::CALIBRATE_PATH);
 
-/// Canonical remaining `RouteOwnership::LegacyOnly` WS command probe.
-/// Centralized so future executor migrations update a single location.
-pub const LEGACY_ONLY_WS_PROBE: &str = crate::gripper_calib::CALIBRATE_PATH;
+/// Test-only WS command used to exercise the LegacyOnly refusal.
+#[cfg(any(test, feature = "testing"))]
+pub const LEGACY_ONLY_WS_PROBE: &str = "/api/v1/test/legacy_only";
 
 /// Builds an Axum HTTP request targeting [`LEGACY_ONLY_REST_PROBE`] with a method-appropriate body.
 pub fn build_legacy_only_rest_probe_request() -> Request<Body> {
@@ -679,18 +676,71 @@ pub(super) fn build_rest_router() -> Router<Arc<ArmSupervisor>> {
     router
 }
 
-/// Registry-driven REST fault fence and owner gate (replaces the hardcoded `gate_executor_owner`
-/// allowlist in `src/api/mod.rs`). Runs as a router-level `.layer(...)` inside `same_origin` so
-/// fallback 404/405/`Allow` semantics on `OWNER_LEGACY` and fail-closed `503` semantics on
-/// `OWNER_EXECUTOR` / `OWNER_TRANSFERRING` / `OWNER_FAILED` remain exact.
-pub(super) async fn dispatch_rest_gate(
+/// Layer the gate over every handler, then install Axum's two fallback endpoints.
+pub(super) fn gate_rest_router(
+    router: Router<Arc<ArmSupervisor>>,
+    supervisor: Arc<ArmSupervisor>,
+) -> Router<Arc<ArmSupervisor>> {
+    router
+        .layer(middleware::from_fn_with_state(supervisor, dispatch_rest_gate))
+        .fallback(rest_not_found)
+        .method_not_allowed_fallback(rest_method_not_allowed)
+}
+
+async fn rest_not_found(
+    axum::extract::State(supervisor): axum::extract::State<Arc<ArmSupervisor>>,
+    request: Request<Body>,
+) -> Response {
+    rest_gate_rejection(&supervisor, &request, true)
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+}
+
+async fn rest_method_not_allowed(
+    axum::extract::State(supervisor): axum::extract::State<Arc<ArmSupervisor>>,
+    request: Request<Body>,
+) -> Response {
+    // Axum adds the matched MethodRouter's Allow header.
+    rest_gate_rejection(&supervisor, &request, true)
+        .unwrap_or_else(|| StatusCode::METHOD_NOT_ALLOWED.into_response())
+}
+
+async fn dispatch_rest_gate(
     axum::extract::State(supervisor): axum::extract::State<Arc<ArmSupervisor>>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    match rest_gate_rejection(&supervisor, &request, false) {
+        Some(response) => response,
+        None => next.run(request).await,
+    }
+}
+
+fn matched_rest_spec(request: &Request<Body>) -> Option<&'static RouteSpec> {
+    request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .and_then(|matched| {
+            Some(matched.as_str()).zip(RestMethod::from_http(request.method()))
+        })
+        .and_then(|(template, method)| {
+            REST_ROUTES.iter().find(|entry| entry.template == template && entry.method == method)
+        })
+        .map(|entry| &entry.spec)
+}
+
+fn rest_gate_rejection(
+    supervisor: &ArmSupervisor,
+    request: &Request<Body>,
+    router_fallback: bool,
+) -> Option<Response> {
     let method = request.method();
     let path = request.uri().path();
-    let spec = resolve_rest(method, path);
+    let spec = matched_rest_spec(request);
+
+    let owner = supervisor.owner_mode();
+    if router_fallback && owner == crate::supervisor::OWNER_EXECUTOR {
+        return None;
+    }
 
     if supervisor.internal_fault_fenced() {
         let allowed_under_fault = match spec {
@@ -698,56 +748,40 @@ pub(super) async fn dispatch_rest_gate(
             None => matches!(*method, Method::GET | Method::HEAD),
         };
         if !allowed_under_fault {
-            return rest::ApiError(
+            return Some(rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Internal fault or SAFE-HOLD active; commands and rearm are fenced".into(),
                 "INTERNAL_FAULT".into(),
-            )
-            .into_response();
+            ).into_response());
         }
     }
 
-    match supervisor.owner_mode() {
-        crate::supervisor::OWNER_LEGACY => next.run(request).await,
+    match owner {
+        crate::supervisor::OWNER_LEGACY => None,
         crate::supervisor::OWNER_EXECUTOR => {
             let allowed = spec.is_some_and(|s| {
-                matches!(
-                    s.ownership,
-                    RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest
-                )
+                matches!(s.ownership, RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest)
             });
-            if allowed {
-                next.run(request).await
-            } else {
-                rest::ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!(
-                        "Route {method} {path} is disabled while RT executor owns ArmCore in stage 3 step 1"
-                    ),
-                    "EXECUTOR_ROUTING_PENDING".into(),
-                )
-                .into_response()
-            }
+            (!allowed).then(|| rest::ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Route {method} {path} is disabled while RT executor owns ArmCore in stage 3 step 1"),
+                "EXECUTOR_ROUTING_PENDING".into(),
+            ).into_response())
         }
         _ => {
             let allowed = spec.is_some_and(|s| {
                 s.owner_unavailable == OwnerUnavailableAvailability::Allowed
-                    || (supervisor.owner_mode() == crate::supervisor::OWNER_FAILED
+                    || (owner == crate::supervisor::OWNER_FAILED
                         && supervisor.has_detached_safe_hold()
                         && s.fault == FaultAvailability::Allowed
                         && ((*method == Method::GET && s.ownership == RouteOwnership::ExecutorRequest)
                             || path == "/api/v1/safety/e_stop"))
             });
-            if allowed {
-                next.run(request).await
-            } else {
-                rest::ApiError(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "RT executor ownership is transitioning or unavailable".into(),
-                    "EXECUTOR_UNAVAILABLE".into(),
-                )
-                .into_response()
-            }
+            (!allowed).then(|| rest::ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "RT executor ownership is transitioning or unavailable".into(),
+                "EXECUTOR_UNAVAILABLE".into(),
+            ).into_response())
         }
     }
 }
@@ -874,6 +908,10 @@ mod tests {
         // fails closed on the executor (checked below), so no REST route is LegacyOnly.
         assert!(legacy_only_rest_routes().is_empty(), "{:?}", legacy_only_rest_routes());
         assert!(legacy_only_ws_commands().contains(&LEGACY_ONLY_WS_PROBE));
+        assert_eq!(
+            lookup(RouteKey::ws_command(crate::gripper_calib::CALIBRATE_PATH)).unwrap().ownership,
+            RouteOwnership::ExecutorRequest
+        );
         assert_eq!(
             lookup(RouteKey::rest(RestMethod::Post, crate::vision_detector::MODELS_PATH)).unwrap().ownership,
             RouteOwnership::ExecutorRequest
@@ -1044,21 +1082,13 @@ mod tests {
             .unwrap();
         assert_eq!(post_mode.status(), StatusCode::FORBIDDEN);
 
-        // Unmigrated LegacyOnly route (`LEGACY_ONLY_REST_PROBE`) still returns 503 EXECUTOR_ROUTING_PENDING.
         let legacy_rec = router
             .clone()
             .oneshot(build_legacy_only_rest_probe_request())
             .await
             .unwrap();
-        assert_eq!(legacy_rec.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let legacy_body = axum::body::to_bytes(legacy_rec.into_body(), 4096).await.unwrap();
-        assert!(
-            String::from_utf8_lossy(&legacy_body).contains("EXECUTOR_ROUTING_PENDING"),
-            "{} must remain LegacyOnly: {legacy_body:?}",
-            LEGACY_ONLY_REST_PROBE.1
-        );
+        assert_eq!(legacy_rec.status(), StatusCode::NOT_FOUND);
 
-        // Executor: OPTIONS /api/v1/observation fails closed with 503 EXECUTOR_ROUTING_PENDING.
         let opt_exec = router
             .clone()
             .oneshot(
@@ -1070,7 +1100,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(opt_exec.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(opt_exec.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(opt_exec.headers()[header::ALLOW], opt_legacy.headers()[header::ALLOW]);
 
         // Cross-origin control POST and WS upgrade are rejected by same_origin (403) before the gate.
         let xorigin_post = router
@@ -1231,7 +1262,7 @@ mod tests {
         assert_eq!(st_leg["is_fallback"], true);
         assert_eq!(st_leg["detached_safe_hold"], false);
         assert!(
-            st_leg["legacy_only_routes"]["ws"]
+            !st_leg["legacy_only_routes"]["ws"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1336,3 +1367,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/api/rest_router_fallback.rs"]
+mod rest_router_fallback_tests;

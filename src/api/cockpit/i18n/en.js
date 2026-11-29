@@ -383,8 +383,6 @@ Object.assign(I18N.en, {
   'gb.run': 'Calibrate empty gripper', 'gb.confirm': 'Nothing in the jaws? Tap again to start', 'gb.torque': 'The calibration needs the arm enabled.',
   'gb.prog': 'Stroke {i}/{n}', 'gb.start': 'Starting…', 'gb.done': 'Done: {st}', 'gb.err': 'Stopped: {m}', 'gb.op': 'Needs the operator unlock; unlock, then tap "Calibrate empty gripper" again.',
   'gb.obst': 'The jaw was obstructed; nothing learned: {m}',
-  'gb.legacy_only': 'Full gripper stroke calibration requires legacy maintenance mode (RT executor currently owns the arm): set arm.armd_owner to "legacy" in app config (rebot-teleop.config.json) (or start with --owner legacy) and restart armd.',
-  'gb.owner_unavailable': 'Control owner is unavailable; follow the top banner to resolve and restart armd before calibrating.',
 });
 // motor zero tool (mz*)
 Object.assign(I18N.en, {

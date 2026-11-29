@@ -347,7 +347,7 @@ impl TerminalCaptureRecord {
             Some(w) => (true, BoundedText::<256>::new(w)),
             None => (false, BoundedText::empty()),
         };
-        let tag = opt_label(action.tag.as_ref());
+        let tag = action.tag.as_deref().map(HolderLabel::new);
         let task = opt_label(action.task.as_ref());
         let sequence_id = opt_label(action.sequence_id.as_ref());
         let step_type = opt_label(action.step_type.as_ref());
@@ -607,7 +607,7 @@ impl TerminalCaptureRecord {
         let mut a = ActionStatus::blank();
         a.id = self.action_id;
         a.kind = self.kind;
-        a.tag = self.tag.map(|l| l.as_str().to_owned());
+        a.tag = self.tag.map(crate::ActionTag::Inline);
         a.state = self.state;
         a.code = self.code;
         a.message = self.has_message.then(|| self.message.as_str().to_owned());

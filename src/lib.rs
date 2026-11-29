@@ -29,6 +29,8 @@ pub mod kinematics;
 #[cfg(not(target_arch = "wasm32"))] pub use ::mview_stereo;
 pub mod mjcf_compose;
 pub mod model;
+mod action_tag;
+pub use action_tag::ActionTag;
 pub mod motion;
 pub mod motor_mode;
 #[cfg(not(target_arch = "wasm32"))] pub mod persist;

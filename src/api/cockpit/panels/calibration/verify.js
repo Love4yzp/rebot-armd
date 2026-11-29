@@ -884,7 +884,6 @@ function ownerReasonLabel(reason) {
   const translated = t(k);
   return translated === k ? String(reason) : translated;
 }
-const DEFAULT_LEGACY_ONLY_ROUTES = { rest: ['/api/v1/diagnostics/power'], ws: ['/api/v1/action/gripper_calibrate'] };
 function effectiveOwnerState() {
   const obs = S.obs;
   const diag = S.ownerDiag;
@@ -900,7 +899,7 @@ function effectiveOwnerState() {
       : (obs && typeof obs.owner_reason === 'string' ? obs.owner_reason : ''));
   const routes = diag && diag.legacy_only_routes && typeof diag.legacy_only_routes === 'object'
     ? diag.legacy_only_routes
-    : DEFAULT_LEGACY_ONLY_ROUTES;
+    : { rest: [], ws: [] };
   const detachedSafeHold = !useObs && !!(diag && diag.detached_safe_hold);
   return { owner, reason, routes, detachedSafeHold };
 }
@@ -916,7 +915,7 @@ function legacyOnlyRouteBlock(routePath, specificKey) {
   const { owner } = effectiveOwnerState();
   if (!owner || owner === 'legacy') return null;
   if (owner === 'failed' || owner === 'transferring') {
-    return t(specificKey === 'gb.legacy_only' ? 'gb.owner_unavailable' : 'owner.unavailable.generic');
+    return t('owner.unavailable.generic');
   }
   return t(specificKey || 'owner.legacy_only.generic');
 }
@@ -1015,20 +1014,20 @@ function renderOwnerStatus() {
       banner.setAttribute('role', 'alert');
       setText($('owner-banner-title'), t('owner.banner.failed.title'));
       const subKey = (detachedSafeHold || reason === 'startup_failed_detached_safe_hold') ? 'owner.banner.failed.sub' : 'owner.banner.failed.sub_generic';
-      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }));
+      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
     } else if (transferring) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');
       banner.setAttribute('role', 'status');
       setText($('owner-banner-title'), t('owner.banner.transferring.title'));
-      setText($('owner-banner-sub'), t('owner.banner.transferring.sub', { reason: reasonTxt }));
+      setText($('owner-banner-sub'), t('owner.banner.transferring.sub', { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
     } else if (owner === 'legacy' && isOwnerFallbackReason(reason)) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');
       banner.setAttribute('role', 'status');
       const isStartup = reason === 'startup_fallback_to_legacy';
       setText($('owner-banner-title'), t(isStartup ? 'owner.banner.startup_fallback.title' : 'owner.banner.auto_fallback.title', { reason: reasonTxt }));
-      setText($('owner-banner-sub'), t(isStartup ? 'owner.banner.startup_fallback.sub' : 'owner.banner.auto_fallback.sub'));
+      setText($('owner-banner-sub'), t(isStartup ? 'owner.banner.startup_fallback.sub' : 'owner.banner.auto_fallback.sub') + (isStartup ? '' : ' ' + t('owner.shutdown.warning')));
     } else {
       banner.hidden = true;
     }
