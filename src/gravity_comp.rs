@@ -241,7 +241,10 @@ impl SupervisorInner {
         #[cfg(not(target_arch = "wasm32"))]
         if rt_executor_owned && self.driver.is_some() {
             let Some(driver) = self.read_driver_for_tick() else {
-                return Err(reason("UNSUPPORTED", "driver lock unavailable"));
+                return Err(reason(
+                    "UNSUPPORTED",
+                    "Gravity compensation on the RT executor requires a driver supporting non-blocking mode switching",
+                ));
             };
             if !driver.mode_switch().supports_nonblocking_mode_switch() {
                 let message = if driver.rt_ext().is_some_and(|rt| {
