@@ -52,6 +52,15 @@ fn invalid_scalar_rest_refuses_without_sending() {
         driver.scalar_rest_pose_gate_status(),
         RestPoseGateStatus::RefusedNonRest
     );
+    assert!(matches!(
+        driver.begin_disable_torque_budgeted(
+            armd::driver::DisableKind::DisableRequested {
+                started_at: clock.now(),
+            },
+            64,
+        ),
+        Err(ArmDriverError::TorqueOffWouldDrop)
+    ));
     assert!(bus.take_tx().is_empty());
 }
 
