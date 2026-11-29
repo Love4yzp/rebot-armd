@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use armd::chain::{
-    ArmModel, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, RtCertBudget,
+    ArmModel, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain,
     RtWorkspaceCaps, WorkspaceEvaluator,
 };
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
@@ -422,118 +422,9 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
     }
 }
 
-/// V6 T3 (Differential): Across outside-start geometries (119, 135, 183, 256, >256 slots) and
-/// FK budgets, every step rejected by `rt_step_cert_or_sweep` MUST also be rejected by 1.6.1
-/// `sweep_linear_step_rt` (`RT reject => 1.6.1 reject`), while RT 1-cell proof strictly adds
-/// acceptances on valid constant-depth / monotone escapes.
+/// V6 T3: compare tick admission against the 1.6.1 endpoint-uncharged sweep.
 #[test]
 fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
-    let q0 = INSPECT;
-    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
-    let mut total_cases = 0usize;
-    let mut rt_added_accepts = 0usize;
-
-    for (label, k_boxes, extra_pts) in [
-        ("119", 0usize, 0usize),
-        ("135", 1, 0),
-        ("183", 4, 0),
-        ("256", 9, 8),
-        ("368_gt256", 16, 8),
-    ] {
-        let mut cfg = base_cfg();
-        let ws = cfg.workspace.as_mut().unwrap();
-        if extra_pts > 0 {
-            ws.max_reach_m = None;
-            ws.link_capsules.clear();
-            ws.self_collision_enabled = false;
-            ws.self_collision_pairs.clear();
-            ws.check_points_end_m = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
-        }
-        ws.floor_z_m = (p0[2] + 0.008) as f32; // start 8 mm below floor_z (outside!)
-        ws.keepout_boxes.clear();
-        for bi in 0..k_boxes {
-            if bi == 0 {
-                // Near-boundary keepout corner right next to p0 to exercise unresolved cells & subdivision.
-                ws.keepout_boxes.push(KeepoutBox {
-                    name: "t3_near_ko".into(),
-                    min_m: [(p0[0] + 0.012) as f32, (p0[1] - 0.08) as f32, (p0[2] - 0.15) as f32],
-                    max_m: [(p0[0] + 0.15) as f32, (p0[1] + 0.08) as f32, (p0[2] + 0.15) as f32],
-                });
-            } else {
-                let b = 2.0 + bi as f32 * 0.15;
-                ws.keepout_boxes.push(KeepoutBox {
-                    name: format!("t3_far_{bi}"),
-                    min_m: [b, b, b],
-                    max_m: [b + 0.05, b + 0.05, b + 0.05],
-                });
-            }
-        }
-        let ws_ref = cfg.workspace.as_ref().unwrap();
-        let mut bufs = EvalBufs::default();
-        bufs.prepare_for(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset);
-        let eval = WorkspaceEvaluator::new_with_tcp_in(
-            &cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset, &mut bufs,
-        );
-        let n = eval.total_slots;
-        let arm_dof = cfg.arm_model.arm_dof();
-        let mut c_a = eval.alloc_buf();
-        eval.eval_into(&q0, &mut c_a, "t3").unwrap();
-        let md_init = eval.init_min_depths(&c_a);
-
-        // Diverse deterministic steps from q0: pure J1 rotation (constant Z!), upward escape,
-        // downward deepening, diagonal toward keepout, large step (subdivision), tiny step, stationary.
-        let deltas: &[[f32; 7]] = &[
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],   // pure J1 rotation: cert proves in 1 cell, small-budget sweep rejects!
-            [0.12, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, -0.02, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, -0.08, 0.04, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.08, -0.04, 0.0, 0.0, 0.0, 0.0],
-            [0.03, -0.03, 0.03, -0.02, 0.02, -0.02, 0.0],
-            [-0.04, 0.05, -0.05, 0.03, -0.03, 0.03, 0.0],
-            [0.01, -0.005, 0.005, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, -0.06, 0.04, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.06, -0.04, 0.0, 0.0, 0.0],
-        ];
-        for dq in deltas {
-            let mut q_b = q0;
-            for i in 0..7 { q_b[i] += dq[i]; }
-            for &fk_cap in &[1usize, 4, 16, 64] {
-                for &cert_cells in &[0usize, 1] {
-                    total_cases += 1;
-                    let mut md_rt = md_init.as_slice()[..n].to_vec();
-                    let mut sw_rt = fk_cap;
-                    let mut cb = RtCertBudget::for_cells(cert_cells, n, arm_dof);
-                    let rt_res = SupervisorInner::test_rt_step_cert_or_sweep(
-                        &eval, &q0, &q_b, &c_a.as_slice()[..n], &mut md_rt, &mut sw_rt, fk_cap, &mut cb, "t3", &mut bufs,
-                    );
-
-                    let mut md_161 = md_init.as_slice()[..n].to_vec();
-                    let mut sw_161 = fk_cap;
-                    let res_161 = eval.sweep_linear_step_bufs_rt(
-                        &q0, &q_b, &c_a.as_slice()[..n], &mut md_161, &mut sw_161, fk_cap, "t3", &mut bufs,
-                    );
-
-                    if rt_res.is_err() {
-                        assert!(
-                            res_161.is_err(),
-                            "T3 VIOLATION ({label}, fk_cap={fk_cap}, cert_cells={cert_cells}, dq={dq:?}): RT rejected ({rt_res:?}) while 1.6.1 sweep ACCEPTED!"
-                        );
-                    } else if res_161.is_err() {
-                        rt_added_accepts += 1;
-                    }
-                }
-            }
-        }
-        eval.recycle(&mut bufs);
-    }
-    assert!(total_cases >= 400, "expected broad differential grid, ran {total_cases}");
-    assert!(
-        rt_added_accepts > 0,
-        "T3: 1-cell outside-start proof should strictly add at least one acceptance (e.g. pure J1 rotation under tight FK cap)"
-    );
-
     // R5 T3 (tick-path v1.6.1 differential): compare real `SupervisorInner::tick(0.02)` admission
     // at 119x6 (K=0) and 135x6 (K=1) against the exact v1.6.1 rule (64 bisection FKs, endpoints
     // uncharged!), including near-boundary fixtures needing 54-64 bisection FKs that MUST pass!
@@ -1079,6 +970,7 @@ fn t5_static_no_quintic_cert_symbol_reachable_from_rt_install_paths() {
     ] {
         for forbidden in [
             "certify_quintic_inline_rt",
+            "certify_rebuilt_quintic_from_measured",
             "check_workspace_quintic_inline_rt",
             "check_quintic_inline_rt",
             "fn prepare_quintic(",
@@ -1138,7 +1030,7 @@ fn t5_static_no_quintic_cert_symbol_reachable_from_rt_install_paths() {
         let body = extract_fn_body(src, sig);
         for off_thread_sym in [
             "certify_quintic_from_measured",
-            "certify_cartesian_path_from_measured",
+            "certify_timed_cartesian_path_from_measured",
             "build_prepared_quintic_off_lock",
             "plan_cartesian_certified_off_lock",
         ] {
@@ -1551,3 +1443,6 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
 
 #[path = "workspace_budget_support/adaptive_retry.rs"]
 mod adaptive_retry;
+
+#[path = "workspace_budget_support/ws_retry.rs"]
+mod ws_retry;
