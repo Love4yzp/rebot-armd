@@ -923,9 +923,9 @@ impl SupervisorInner {
         let n = eval.total_slots;
         let arm_dof = eval.model.arm_dof().max(1);
         let mut reuse_c1 = false;
-        if crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
-            && n <= crate::chain::MAX_RT_CERT_SLOTS
+        if n <= crate::chain::MAX_RT_CERT_SLOTS
             && cert_budget.can_charge(n, arm_dof)
+            && crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
         {
             bufs.scratch_min_d[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
             let cell_cost = n.saturating_mul(arm_dof);
