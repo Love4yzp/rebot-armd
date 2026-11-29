@@ -6,16 +6,16 @@ use armd::chain::{
 use armd::kinematics::WorkspaceViolationDetail;
 use armd::model::{ArmConfig, JointLimit, KinematicsModel};
 use armd::rt_core::broker::{BootId, Capacities, ClientId, Submit};
-use armd::rt_core::ops::{CommitCtx, CoreOps, PlanSlot, ReleaseFixture};
+use armd::rt_core::ops::{Checkpoint, CommitCtx, CoreOps, PlanSlot, ReleaseFixture};
 use armd::rt_core::requests::motion::{
     prepare_motion, stage_jog, MotionPlanSnapshot, MotionRequest,
 };
 use armd::SupervisorInner;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) struct StepInputs<'a> {
-    pub outside_clearance: &'a [f64],
-    pub outside_depths: &'a [f64],
     pub grazing_clearance: &'a [f64],
     pub grazing_depths: &'a [f64],
     pub failure: &'a WorkspaceFailureRt,
@@ -24,10 +24,20 @@ pub(super) struct StepInputs<'a> {
     pub detail: &'a mut WorkspaceViolationDetail,
 }
 
+pub(super) struct WorkSample {
+    pub cells: usize,
+    pub sweep: usize,
+    pub reserve: usize,
+    pub components: [f64; 6],
+}
+
 pub(super) struct ProductionProbe<'a> {
     fixture: &'a Fixture,
     caps: RtWorkspaceCaps,
-    outside_target: Vec<f32>,
+    outside_start: Vec<f32>,
+    outside_targets: [Vec<f32>; 2],
+    outside_clearance: Vec<f64>,
+    outside_depths: Vec<f64>,
     grazing_target: Vec<f32>,
     grazing_bisections: usize,
 }
@@ -110,8 +120,37 @@ impl<'a> ProductionProbe<'a> {
     ) -> Self {
         // Keep sweep subdivision out of the lead/fallback timing components.
         // The separate grazing fixture accounts for the permitted sweep overrun.
-        let (outside_target, _) =
-            reference_step(eval, bufs, &fixture.q_a, &fixture.q_b, outside, 0, 0);
+        let (outside_start, outside_end, outside_clearance, outside_depths) =
+            if caps.lead_cert_cells > 0 && !WorkspaceEvaluator::any_outside(outside.1) {
+                let mut clearances = eval.alloc_buf();
+                let (start, depths) = [0.01, -0.01, 0.04, -0.04, 0.10, -0.10, 0.20, -0.20]
+                    .into_iter()
+                    .flat_map(|delta| (0..3).map(move |joint| (joint, delta)))
+                    .find_map(|(joint, delta)| {
+                        let mut start = fixture.q_in_a.clone();
+                        start[joint] += delta;
+                        eval.eval_into(&start, &mut clearances, "bench").ok()?;
+                        let depths = eval.init_min_depths(&clearances);
+                        WorkspaceEvaluator::any_outside(depths.as_slice())
+                            .then_some((start, depths))
+                    })
+                    .expect("outside-start lead fixture");
+                (
+                    start,
+                    &fixture.q_in_a,
+                    clearances.as_slice().to_vec(),
+                    depths.as_slice().to_vec(),
+                )
+            } else {
+                (fixture.q_a.clone(), &fixture.q_b, outside.0.to_vec(), outside.1.to_vec())
+            };
+        let (outside_target, _) = reference_step(
+            eval, bufs, &outside_start, outside_end, (&outside_clearance, &outside_depths), 0, 0, None,
+        );
+        let (second_target, _) = reference_step(
+            eval, bufs, &outside_start, outside_end, (&outside_clearance, &outside_depths),
+            0, 0, Some(&outside_target),
+        );
         let (grazing_target, grazing_bisections) = reference_step(
             eval,
             bufs,
@@ -120,17 +159,26 @@ impl<'a> ProductionProbe<'a> {
             grazing,
             55,
             caps.parity_sweep_fks,
+            None,
         );
         Self {
             fixture,
             caps,
-            outside_target,
+            outside_start,
+            outside_targets: [outside_target, second_target],
+            outside_clearance,
+            outside_depths,
             grazing_target,
             grazing_bisections,
         }
     }
 
-    pub(super) fn sample_release(fixture: &Fixture, caps: RtWorkspaceCaps) -> (f64, usize, usize) {
+    pub(super) fn sample_release(
+        fixture: &Fixture,
+        caps: RtWorkspaceCaps,
+        pace: impl FnOnce(),
+        work: impl FnOnce() -> WorkSample,
+    ) -> (f64, WorkSample, usize, usize) {
         let boot = BootId::fresh();
         let (mut release, mut broker, _, _) =
             ReleaseFixture::new(owner(fixture), boot, Capacities::default());
@@ -160,12 +208,29 @@ impl<'a> ProductionProbe<'a> {
             )
             .unwrap();
         release.core.measured_positions[0] += 1e-4;
-        let (report, allocs, frees) = counted(|| {
+        // Use the deterministic release fixture's output checkpoint to exercise the
+        // calibrated kernel workload inside the measured production release.
+        let output = Arc::new(AtomicBool::new(false));
+        let checkpoint = output.clone();
+        release.on_checkpoint(move |point| {
+            if point == Checkpoint::BeforeOutput {
+                checkpoint.store(true, Ordering::Relaxed);
+            }
+        });
+        let clock = release.clock().clone();
+        let mut work = Some(work);
+        let mut measured_work = None;
+        pace();
+        let ((report, elapsed_us), allocs, frees) = counted(|| {
             let start = Instant::now();
-            let report = release.step();
+            let report = release.step_with_clock(|| {
+                if output.swap(false, Ordering::Relaxed) {
+                    measured_work = Some(work.take().expect("one output checkpoint")());
+                }
+                clock.now()
+            });
             (report, start.elapsed().as_secs_f64() * 1e6)
         });
-        let (report, elapsed_us) = report;
         assert!(
             matches!(report.command, Some((id, Ok(_))) if id == request),
             "{}: prewarmed release must install the jog ({report:?})",
@@ -173,14 +238,13 @@ impl<'a> ProductionProbe<'a> {
         );
         assert!((1..=caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
         assert!(release.core.release_fk_evals_used() >= 3);
-        (elapsed_us, allocs, frees)
+        (elapsed_us, measured_work.expect("output workload ran"), allocs, frees)
     }
 
-    pub(super) fn run(&mut self, input: &mut StepInputs<'_>) -> (usize, usize, usize, [f64; 6]) {
+    pub(super) fn run(&mut self, input: &mut StepInputs<'_>) -> WorkSample {
         let fx = self.fixture;
         let caps = self.caps;
         let mut timing = [0.0; 6];
-        EvalBufs::reset_rt_eval_counts();
         let start = Instant::now();
         let eval = WorkspaceEvaluator::new_with_tcp_in(
             &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
@@ -203,16 +267,16 @@ impl<'a> ProductionProbe<'a> {
             let mut cert = RtCertBudget::for_cells(cap, caps.total_slots, caps.arm_dof);
             let mut remaining = caps.parity_sweep_fks;
             let before = EvalBufs::rt_fk_eval_count();
-            for _ in 0..candidates {
+            for target in &self.outside_targets[..candidates] {
                 let eval = WorkspaceEvaluator::new_with_tcp_in(
                     &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
                 );
-                input.min_d.copy_from_slice(input.outside_depths);
+                input.min_d.copy_from_slice(&self.outside_depths);
                 SupervisorInner::test_rt_step_cert_or_sweep(
                     &eval,
-                    &fx.q_a,
-                    &self.outside_target,
-                    input.outside_clearance,
+                    &self.outside_start,
+                    target,
+                    &self.outside_clearance,
                     input.min_d,
                     &mut remaining,
                     caps.parity_sweep_fks,
@@ -225,7 +289,7 @@ impl<'a> ProductionProbe<'a> {
             }
             assert_eq!(remaining, caps.parity_sweep_fks);
             let expected_cells = if caps.total_slots <= MAX_RT_CERT_SLOTS
-                && WorkspaceEvaluator::any_outside(input.outside_depths)
+                && WorkspaceEvaluator::any_outside(&self.outside_depths)
             {
                 cap.min(candidates)
             } else {
@@ -298,11 +362,17 @@ impl<'a> ProductionProbe<'a> {
         eval.write_failure_detail_rt(input.failure, input.detail);
         eval.recycle(input.bufs);
         timing[5] = start.elapsed().as_secs_f64() * 1e6;
-        (cells, sweep_used, caps.fallback_sweep_fks - reserve, timing)
+        WorkSample {
+            cells,
+            sweep: sweep_used,
+            reserve: caps.fallback_sweep_fks - reserve,
+            components: timing,
+        }
     }
 }
 
 /// Select an accepted segment with the desired amount of bisection work.
+#[allow(clippy::too_many_arguments)]
 fn reference_step(
     eval: &WorkspaceEvaluator<'_>,
     bufs: &mut EvalBufs,
@@ -311,8 +381,9 @@ fn reference_step(
     (clearance, depths): (&[f64], &[f64]),
     min_bisections: usize,
     cap: usize,
+    skip: Option<&[f32]>,
 ) -> (Vec<f32>, usize) {
-    for fraction in (0..30).map(|i| 0.8_f32.powi(i)).chain([0.0]) {
+    for fraction in (0..64).map(|i| 0.8_f32.powi(i)).chain([0.0]) {
         let target: Vec<_> = start
             .iter()
             .zip(end)
@@ -320,6 +391,9 @@ fn reference_step(
             .collect();
         if target == start && min_bisections != 0 {
             break;
+        }
+        if skip == Some(target.as_slice()) {
+            continue;
         }
         let mut min_depths = depths.to_vec();
         let mut remaining = cap + 1; // This standalone kernel also counts the endpoint.
