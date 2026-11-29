@@ -62,10 +62,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             && self.can.flush_is_noop()
     }
 
-    // Type 2 carries motor/master IDs, faults and telemetry. There is no
-    // decoded torque state, request ID, or application-order fence for type 2.
-    // Passive intake is the only supported read-only probe on this backend.
-    pub(super) fn rt_probe_disarmed(&mut self, deadline: Instant) -> bool {
+    /// Bounded passive startup intake. Type 2 provides IDs, faults and telemetry,
+    /// so the probe always returns false for physical disarm confirmation.
+    pub fn rt_startup_probe(&mut self, deadline: Instant) -> bool {
         if self.rt_active() || !self.rt_available() || self.now() >= deadline {
             return false;
         }

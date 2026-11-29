@@ -625,10 +625,6 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 
 impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
-    fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
-        self.rt_probe_disarmed(deadline)
-    }
-
     fn torque_transition_pending(&self) -> bool {
         self.rt.enable.is_some()
     }
