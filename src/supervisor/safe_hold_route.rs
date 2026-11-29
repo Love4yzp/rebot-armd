@@ -103,6 +103,27 @@ impl ArmSupervisor {
         rt.owner.feedback_valid = obs.feedback_valid;
         rt.owner.is_torqued = obs.is_torqued;
         rt.owner.motion_active = false;
+        rt.owner.gravity_comp_active = false;
+        rt.owner.policy_busy = false;
+        rt.owner.calibration_busy = false;
+        rt.owner.held = None;
+        rt.owner.macro_state = Default::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Mode-switch waiters still need the published terminal outcome
+            // after an ambiguous handover. Only a running flag is stale.
+            rt.owner.mode_switch = rt.owner.mode_switch.filter(|mode| !mode.running);
+        }
+        rt.owner.collision_hold = false;
+        rt.owner.pending_rearm = false;
+        rt.owner.pending_normal_unload = false;
+        rt.owner.watchdog_park_active = false;
+        rt.calibration_busy = false;
+        rt.holding_after_clear = false;
+        rt.watchdog_park_pending_gen = 0;
+        rt.watchdog_park_pending_attempt = 0;
+        rt.commanded_positions.clear();
+        rt.commanded_velocities.clear();
         rt.owner.active_lease_present = false;
         rt.owner.authority.epoch = epoch;
         rt.owner.authority.lease_generation = 0;
@@ -112,7 +133,9 @@ impl ArmSupervisor {
         rt.feedback_instants.clear();
         rt.feedback_seqs.clear();
         rt.feedback_queue_bounds.clear();
-        rt.stop_generation = sample.map_or(0, |s| s.stop_applied);
+        rt.stop_generation = rt.stop_generation
+            .max(self.stop_generation())
+            .max(previous.as_ref().map_or(0, |s| s.owner.stop_generation));
         rt.owner.authority.stop_generation = rt.stop_generation;
         if let Some(s) = sample {
             rt.feedback_instants.extend(
@@ -134,6 +157,13 @@ impl ArmSupervisor {
         owner.epoch = epoch;
         owner.is_torqued = obs.is_torqued;
         owner.motion_active = false;
+        owner.disable_pending = false;
+        owner.torque_transition_pending = false;
+        owner.handover_settling = false;
+        owner.calibration_busy = false;
+        owner.gravity_comp_active = false;
+        owner.commanded_positions.fill(0.0);
+        owner.residual_torques = None;
         owner.e_stop_latched = true;
         owner.safety_stopped = true;
         owner.safety_recoverable = false;
