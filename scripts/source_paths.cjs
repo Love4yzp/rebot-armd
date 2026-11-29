@@ -74,7 +74,7 @@ function resolveCockpitInDir(dir) {
 
 // The cockpit page as armd serves it. An explicit file (override or ARMD_COCKPIT_HTML) is read as is;
 // otherwise the shell (`cockpit_html`) is assembled with its fragments by the Node assembler under
-// `cockpit_fragments_dir` (same bytes as build.rs, tests/test_cockpit_assembly.rs).
+// `cockpit_fragments_dir` (same bytes as build.rs, tests/test_cockpit_assembly/main.rs).
 function readCockpitHtml(override) {
   if (override || process.env.ARMD_COCKPIT_HTML) return fs.readFileSync(cockpitHtmlPath(override), 'utf8');
   return assembleCockpitDir(path.dirname(cockpitHtmlPath()));

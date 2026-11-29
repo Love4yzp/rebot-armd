@@ -3,7 +3,7 @@
 // same validation (path grammar, non-empty fragments ending in LF, no nested splice line incl. CRLF,
 // each fragment once, no orphan fragments) and the same error texts. Strict UTF-8, BOM kept.
 // Library: require(...).assemble(apiDir) -> page string. CLI: node assemble.cjs [out.html] (default stdout).
-// tests/test_cockpit_assembly.rs checks that this output equals the page armd serves, and both
+// tests/test_cockpit_assembly/main.rs checks that this output equals the page armd serves, and both
 // assemblers run the shared cases in tests/fixtures/cockpit_assembly/cases.json.
 const fs = require('node:fs');
 const path = require('node:path');

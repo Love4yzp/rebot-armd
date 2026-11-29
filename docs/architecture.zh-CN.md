@@ -85,7 +85,7 @@ tip 坐标系是工作空间检查点和笛卡尔目标所在的坐标系；使�
 - 抓取设置也可来自 `ARMD_GRASP_SETUP`（运行时修改并持久化）。
 - 运行时禁入盒（`ARMD_KEEPOUT`，默认 `/userdata/rebot-teleop/keepout.json`）存在时追加到 `workspace.keepout_boxes`（不能删除 profile 中的禁入盒）；命名姿态保存在 `ARMD_POSES`（默认 `/userdata/rebot-teleop/poses.json`）；运行时碰撞保护设置保存在 `ARMD_COLLISION`（默认 `/userdata/rebot-teleop/collision.json`），存在时替换 `collision.enabled`。这些文件由单个写入线程按顺序写入（唯一临时文件、fsync、重命名、目录 fsync；旧状态不会覆盖新状态）；启动时文件无效则记录日志并重命名为 `<name>.bad-<unix 秒>`。
 
-官方套件把 B601-DM profile 以数据形式提供：`kits/recamera-b601dm/profile/rebot-b601dm.json`；与 `rebot_dm()` 不一致时 `tests/test_arm_profile.rs` 失败。
+官方套件把 B601-DM profile 以数据形式提供：`kits/recamera-b601dm/profile/rebot-b601dm.json`；与 `rebot_dm()` 不一致时 `tests/test_arm_profile/main.rs` 失败。
 
 ### 2. 感知服务 API
 

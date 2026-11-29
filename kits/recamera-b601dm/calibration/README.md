@@ -1,7 +1,7 @@
 # Calibration defaults
 
 Starting values for the reCamera B601-DM kit. None of them is a measurement of a specific
-camera or arm; `tests/test_arm_profile.rs` keeps them consistent with the arm profile.
+camera or arm; `tests/test_arm_profile/main.rs` keeps them consistent with the arm profile.
 
 | File | Contents | Status |
 |---|---|---|

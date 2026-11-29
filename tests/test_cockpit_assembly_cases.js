@@ -1,5 +1,5 @@
 // Shared cockpit assembly cases (tests/fixtures/cockpit_assembly/cases.json) through the Node assembler
-// (src/api/cockpit/assembler/assemble.cjs); tests/test_cockpit_assembly.rs runs the same cases through
+// (src/api/cockpit/assembler/assemble.cjs); tests/test_cockpit_assembly/main.rs runs the same cases through
 // assemble.rs (build.rs) and runs this file. Run: node tests/test_cockpit_assembly_cases.js
 'use strict';
 

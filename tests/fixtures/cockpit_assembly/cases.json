@@ -1,5 +1,5 @@
 {
- "_comment": "Shared cockpit assembly cases: tests/test_cockpit_assembly.rs runs them with assemble.rs and (through node) tests/test_cockpit_assembly_cases.js with assemble.cjs. files: path -> text or {hex}; page: exact output; error: substring of the error.",
+ "_comment": "Shared cockpit assembly cases: tests/test_cockpit_assembly/main.rs runs them with assemble.rs and (through node) tests/test_cockpit_assembly_cases.js with assemble.cjs. files: path -> text or {hex}; page: exact output; error: substring of the error.",
  "cases": [
   {
    "name": "splice_in_order",

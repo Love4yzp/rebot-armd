@@ -117,7 +117,7 @@ hardware), template [`kits/_template/profile/example_urdf.json`](../kits/_templa
   logged at start and renamed to `<name>.bad-<unix seconds>`.
 
 The official kit ships the B601-DM profile as data,
-`kits/recamera-b601dm/profile/rebot-b601dm.json`; `tests/test_arm_profile.rs` fails when it
+`kits/recamera-b601dm/profile/rebot-b601dm.json`; `tests/test_arm_profile/main.rs` fails when it
 differs from `rebot_dm()`.
 
 ### 2. Perception provider API

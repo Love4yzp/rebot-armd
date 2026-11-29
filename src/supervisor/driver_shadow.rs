@@ -123,7 +123,7 @@ impl SupervisorInner {
 
     /// Test-only helper: initializes RT executor mode, preallocated `PolicyRun` spare, and
     /// triple-buffer observation prewarm on a standalone `SupervisorInner` for counting-allocator
-    /// tests (`tests/test_target_consume_alloc.rs`).
+    /// tests (`tests/test_target_consume_alloc/main.rs`).
     #[doc(hidden)]
     #[cfg(feature = "policy-runtime")]
     pub fn init_rt_policy_spare_for_test(
