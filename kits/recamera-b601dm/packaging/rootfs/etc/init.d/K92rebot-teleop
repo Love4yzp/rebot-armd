@@ -791,7 +791,7 @@ launch_armd() {
         else
             unset ARMD_OPERATOR_PIN
         fi
-        start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
+        ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
     )
 }
 
