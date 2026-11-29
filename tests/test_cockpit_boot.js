@@ -28,7 +28,7 @@ function i18nSource() {
   return html.slice(start, end + 1);
 }
 
-const context = vm.createContext({ console });
+const context = vm.createContext({ console, clearTimeout });
 vm.runInContext(`
 ${i18nSource()}
 let LANG = 'en', I18N_VARIANT = '', I18N_VIEW = false;
@@ -36,6 +36,12 @@ ${fnSource('t')}
 let S = { bootId: null, leaseReleased: null, obs: { is_torqued: false, action: null } };
 const connArmText = (o) => (o && o.is_torqued === false ? t('conn.arm.off') : '');
 const leaseHolderDetail = (h) => h;
+// Toast container: children carry _toastMsg like the cockpit's toast().
+const toastBox = { children: [] };
+const $ = (id) => (id === 'toasts' ? toastBox : null);
+const addToast = (msg) => { const el = { _toastMsg: String(msg), _toastTimer: 0, remove() { toastBox.children = toastBox.children.filter((x) => x !== el); } }; toastBox.children.push(el); return el; };
+const toastMsgs = () => toastBox.children.map((x) => x._toastMsg);
+${fnSource('dismissToast')}
 ${lineMatching('const BOOT_ID_RE = ')}
 ${fnSource('noteBootId')}
 ${fnSource('leaseReleasedText')}
@@ -49,9 +55,11 @@ assert.equal(run(`noteBootId('${A}')`), 'first');
 assert.equal(run('S.bootId'), A);
 assert.equal(run('S.leaseReleased'), null);
 
-// 2. Equal id on a later socket: a reconnect to the same armd run, no notice.
+// 2. Equal id on a later socket: a reconnect to the same armd run, no notice; the disconnect toast stays.
+run("addToast(t('toast.lease_expired'))");
 assert.equal(run(`noteBootId('${A}')`), 'same');
 assert.equal(run('S.leaseReleased'), null);
+assert.deepEqual(run('JSON.stringify(toastMsgs())'), JSON.stringify([run("t('toast.lease_expired')")]), 'disconnect toast kept on a reconnect');
 
 // 3. Missing or malformed id (older armd, garbage): unknown, baseline kept, no notice.
 for (const bad of ['undefined', 'null', '42', "''", "'0123456789ABCDEF'", "'0123456789abcde'", "'0123456789abcdef0'", "'g123456789abcdef'"]) {
@@ -60,14 +68,26 @@ for (const bad of ['undefined', 'null', '42', "''", "'0123456789ABCDEF'", "'0123
   assert.equal(run('S.leaseReleased'), null, bad);
 }
 
+// 3b. ... and on an unknown id.
+assert.equal(run('toastMsgs().length'), 1, 'disconnect toast kept on an unknown id');
+
 // 4. A different id: armd restarted. The notice is set even when this page held no lease (read-only viewer).
+//    The disconnect toast (its watchdog prediction was about the old armd) is removed; other toasts stay.
+run("addToast('other toast')");
 assert.equal(run(`noteBootId('${B}')`), 'restart');
+assert.deepEqual(run('JSON.stringify(toastMsgs())'), JSON.stringify(['other toast']), 'disconnect toast removed after a restart');
 assert.equal(run('S.bootId'), B);
 assert.deepEqual(run('JSON.stringify(S.leaseReleased)'), JSON.stringify({ reason: 'restart' }));
 // ... and the new id is the baseline for the next socket.
 run('S.leaseReleased = null');
 assert.equal(run(`noteBootId('${B}')`), 'same');
 assert.equal(run('S.leaseReleased'), null);
+
+// 4b. In English too: the toast text is the current language's, as toast() created it.
+run("LANG = 'en'; S.bootId = '" + A + "'; toastBox.children = []; addToast(t('toast.lease_expired'))");
+assert.equal(run(`noteBootId('${B}')`), 'restart');
+assert.equal(run('toastMsgs().length'), 0, 'en disconnect toast removed after a restart');
+run("LANG = 'zh'");
 
 // 5. Notice text: cause, arm state from telemetry, what to do (en and zh), no holder / other holder.
 run("S.leaseReleased = { reason: 'restart' }");

@@ -493,6 +493,16 @@ async function armdRestart(browser, port, cp, armd) {
     assert.equal(await viewer.page.evaluate(() => S.bootId), before, 'viewer saw the same armd run');
     assert.equal(await viewer.page.evaluate(() => S.leaseReleased), null, 'viewer: no notice before the restart');
 
+    // Toast history of the page that held control: [text, added at, removed at].
+    await page.evaluate(() => {
+      window.__toastLog = [];
+      new MutationObserver((recs) => {
+        for (const r of recs) {
+          for (const n of r.addedNodes) window.__toastLog.push([n._toastMsg, Date.now(), null, n]);
+          for (const n of r.removedNodes) { const e = window.__toastLog.find((x) => x[3] === n && x[2] == null); if (e) e[2] = Date.now(); }
+        }
+      }).observe(document.getElementById('toasts'), { childList: true });
+    });
     const tRestart = Date.now(), c0 = [cp.consoleLines.length, viewer.consoleLines.length];
     await armd.restart();
     const fresh = await getObs(port);
@@ -510,6 +520,17 @@ async function armdRestart(browser, port, cp, armd) {
     assert(after && after !== before, `boot id after restart: ${before} -> ${after}`);
     assert.equal(await viewer.page.evaluate(() => S.bootId), after);
 
+    // The disconnect toast (it predicts what the old armd does with a torqued arm) was shown when the socket
+    // dropped and is gone once the restart is detected: the restart notice is the only message.
+    const toasts = await page.evaluate(() => ({
+      key: t('toast.lease_expired'),
+      log: window.__toastLog.map(([m, a, r]) => [m, a, r]),
+      now: [...document.getElementById('toasts').children].map((x) => x._toastMsg),
+    }));
+    const drop = toasts.log.find(([m]) => m === toasts.key);
+    assert(drop, `no disconnect toast when the socket dropped: ${JSON.stringify(toasts.log)}`);
+    assert(!toasts.now.includes(toasts.key), `disconnect toast still shown after the restart: ${JSON.stringify(toasts.now)}`);
+    assert(drop[2] != null && drop[2] - drop[1] < 4000, `disconnect toast not removed by the restart (it would time out after 4.2 s): ${JSON.stringify(drop)}`);
     const rel = await releaseNotice(page);
     const wantArm = fresh.is_torqued ? TORQUED_ZH : TORQUE_OFF_ZH;
     assert(rel.txt.startsWith(RESTART_ZH) && rel.txt.includes(wantArm) && rel.txt.includes('重新获取控制权'), `restart notice (zh): ${rel.txt}`);
@@ -540,7 +561,7 @@ async function armdRestart(browser, port, cp, armd) {
     assert.equal(acq[0].json.force, false);
     assert.deepEqual(viewer.pageErrors, [], 'viewer page errors');
     assert.deepEqual(viewer.consoleLines.filter((l) => l.startsWith('error:')), [], 'viewer console errors');
-    log(`PASS armd restart: boot ${before} -> ${after}, notice "${rel.txt}", viewer "${relV.txt}", 0 acquire_lease until retake, then 1`);
+    log(`PASS armd restart: disconnect toast removed ${drop[2] - drop[1]} ms after it appeared; boot ${before} -> ${after}, notice "${rel.txt}", viewer "${relV.txt}", 0 acquire_lease until retake, then 1`);
   } finally {
     await viewer.ctx.close().catch(() => {});
   }

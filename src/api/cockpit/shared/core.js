@@ -316,6 +316,12 @@ function toast(msg, kind = '', code = '', opts = null) {
   while (box.children.length > 3) { clearTimeout(box.firstChild._toastTimer); box.firstChild.remove(); }
   return el;
 }
+// Removes the toasts showing `msg` (a toast whose statement no longer holds).
+function dismissToast(msg) {
+  const box = $('toasts');
+  if (!box) return;
+  for (const x of [...box.children]) if (x._toastMsg === String(msg)) { clearTimeout(x._toastTimer); x.remove(); }
+}
 function buzz(ms) { if (navigator.vibrate) try { navigator.vibrate(ms); } catch (_) {} }
 function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (_) {} return null; }
 

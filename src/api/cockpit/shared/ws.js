@@ -112,13 +112,16 @@ function applyObservation(o, fromWs) {
 // armd restart detection on the first valid observation of each socket: the first boot_id the page sees is the
 // baseline, an equal one is a reconnect to the same armd run, a missing or malformed one is unknown (no notice,
 // baseline kept), and a different one means armd restarted: any previous control is gone, so the release notice
-// says so, also for a read-only viewer. Retaking control stays manual.
+// says so, also for a read-only viewer. Retaking control stays manual. The disconnect toast shown when the old
+// socket dropped predicts what the old armd does with a torqued arm; after a restart that no longer holds, so it is
+// removed and the restart notice is the only message.
 const BOOT_ID_RE = /^[0-9a-f]{16}$/;
 function noteBootId(id) {
   if (typeof id !== 'string' || !BOOT_ID_RE.test(id)) return 'unknown';
   if (S.bootId == null) { S.bootId = id; return 'first'; }
   if (id === S.bootId) return 'same';
   S.bootId = id; S.leaseReleased = { reason: 'restart' };
+  dismissToast(t('toast.lease_expired'));
   return 'restart';
 }
 function acceptObservation(o, fromWs, ws = S.ws) {
