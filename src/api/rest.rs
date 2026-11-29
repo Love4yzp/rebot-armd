@@ -519,6 +519,18 @@ pub struct OwnerStatusResponse {
     pub owner_reason: &'static str,
     pub is_fallback: bool,
     pub detached_safe_hold: bool,
+    pub alias_reason: Option<&'static str>,
+    pub source_file: Option<std::path::PathBuf>,
+    pub source_key: Option<&'static str>,
+    pub start_state: &'static str,
+    pub safe_hold_state: &'static str,
+    pub safe_hold_reason: Option<&'static str>,
+    pub hold_unconfirmed: bool,
+    pub bus_loss_latched: bool,
+    pub thermal_state: &'static str,
+    pub unheld_axis_mask: u64,
+    pub hung_worker: bool,
+    pub timeout_restore: Option<serde_json::Value>,
     pub legacy_only_routes: LegacyOnlyRoutes,
 }
 
@@ -530,12 +542,71 @@ pub async fn get_owner_status(
     let effective = supervisor.effective_owner();
     let reason = supervisor.owner_reason();
     let owner_str = effective.as_str();
+    let hold = supervisor.active_safe_hold_control();
+    let startup = supervisor.legacy_safe_hold_control();
+    let source = startup.startup_owner_source.get();
+    let restore = startup.startup_timeout_restore.get();
+    let detached = supervisor.has_detached_safe_hold();
+    use crate::rt_core::safe_hold::SafeHoldReason;
+    let hold_reason = match hold.reason() {
+        SafeHoldReason::None => None,
+        SafeHoldReason::ControlPanic => Some("control_panic"),
+        SafeHoldReason::TeardownWhileEnergized => Some("teardown_while_energized"),
+        SafeHoldReason::StartupTimeoutLoser => Some("startup_timeout"),
+        SafeHoldReason::HandbackStalled => Some("handback_stalled"),
+        SafeHoldReason::SessionUncertainState => Some("session_uncertain_state"),
+    };
     Json(OwnerStatusResponse {
         effective_owner: owner_str,
         owner_state: owner_str,
         owner_reason: reason.as_str(),
         is_fallback: reason.is_fallback() || effective == crate::model::EffectiveOwner::Failed,
-        detached_safe_hold: supervisor.has_detached_safe_hold(),
+        detached_safe_hold: detached,
+        alias_reason: None,
+        source_file: source.and_then(|source| source.file.clone()),
+        source_key: source.and_then(|source| source.key),
+        start_state: if restore.is_some_and(|report| report.disarmed_confirmed) {
+            "disarmed_confirmed"
+        } else {
+            "unclassified"
+        },
+        safe_hold_state: if hold.is_exited() {
+            "exited"
+        } else if hold.is_active() {
+            "active"
+        } else if detached {
+            "pending"
+        } else {
+            "inactive"
+        },
+        safe_hold_reason: hold_reason,
+        hold_unconfirmed: hold.holding_unconfirmed(),
+        bus_loss_latched: hold.bus_loss_latched(),
+        thermal_state: if hold.thermal_disable_confirmed() {
+            "disable_confirmed"
+        } else if hold.thermal_tripped() {
+            "tripped"
+        } else {
+            "clear"
+        },
+        unheld_axis_mask: hold.unheld_axis_mask(),
+        hung_worker: hold.startup_worker_hung(),
+        timeout_restore: restore.map(|report| serde_json::json!({
+            "disarmed_confirmed": report.disarmed_confirmed,
+            "skipped_reason": report.skipped_reason,
+            "overwritten": report.overwritten,
+            "uncertain": report.uncertain,
+            "failed": report.failed,
+            "written": report.written.iter().map(|write| serde_json::json!({
+                "joint": write.joint,
+                "joint_name": write.joint_name,
+                "motor_id": write.motor_id,
+                "counts": write.counts,
+                "before": write.before,
+                "ack": write.ack,
+                "readback": write.readback,
+            })).collect::<Vec<_>>(),
+        })),
         legacy_only_routes: LegacyOnlyRoutes {
             rest: crate::api::routes::legacy_only_rest_routes(),
             ws: crate::api::routes::legacy_only_ws_commands(),

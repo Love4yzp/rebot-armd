@@ -1347,7 +1347,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !pending_calib_commit {
         armd::gripper_calib::load_into(&supervisor, &gripper_calib_path).await;
         if follower == "rebot-dm" {
-            let _ = supervisor.startup_restore_motor_timeout().await;
+            let report = supervisor.startup_restore_motor_timeout().await;
+            let _ = supervisor.legacy_safe_hold_control().startup_timeout_restore.set(report);
         }
     } else {
         armd::gripper_calib::cleanup_staged_artifacts(&gripper_calib_path);

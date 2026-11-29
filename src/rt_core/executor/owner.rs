@@ -60,6 +60,13 @@ impl OwnerSource {
     }
 }
 
+/// Provenance of the startup selection, captured before the control worker starts.
+pub struct StartupOwnerSource {
+    pub source: OwnerSource,
+    pub file: Option<std::path::PathBuf>,
+    pub key: Option<&'static str>,
+}
+
 /// Resolved startup owner decision, including effective owner, structured reason, and optional
 /// single-line fallback detail when `Auto` resolved to `Legacy`.
 #[derive(Debug, Clone, PartialEq, Eq)]

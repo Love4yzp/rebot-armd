@@ -391,6 +391,7 @@ pub(crate) fn spawn_executor(
                 persist_thread,
                 startup_deadline,
             );
+            safe_hold_ctrl.mark_startup_worker_overdue();
             drop(control_thread);
             return Err(SpawnExecutorError::FatalDetachedSafeHold {
                 msg: "RT executor startup timed out".into(),

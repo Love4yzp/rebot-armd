@@ -75,6 +75,10 @@ pub struct SafeHoldControl {
     thermal_disable_confirmed: AtomicBool,
     bus_loss_latched: AtomicBool,
     holding_unconfirmed: AtomicBool,
+    startup_worker_overdue: AtomicBool,
+    unheld_axis_mask: AtomicU64,
+    pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
+    pub startup_timeout_restore: std::sync::OnceLock<crate::driver::StartupTimeoutRestoreReport>,
     process_exit_requested: AtomicBool,
     process_exit_deadline_ns: AtomicU64,
     exited: AtomicBool,
@@ -110,6 +114,10 @@ impl SafeHoldControl {
             thermal_disable_confirmed: AtomicBool::new(false),
             bus_loss_latched: AtomicBool::new(false),
             holding_unconfirmed: AtomicBool::new(false),
+            startup_worker_overdue: AtomicBool::new(false),
+            unheld_axis_mask: AtomicU64::new(0),
+            startup_owner_source: std::sync::OnceLock::new(),
+            startup_timeout_restore: std::sync::OnceLock::new(),
             process_exit_requested: AtomicBool::new(false),
             process_exit_deadline_ns: AtomicU64::new(0),
             exited: AtomicBool::new(false),
@@ -170,8 +178,22 @@ impl SafeHoldControl {
     }
 
     #[inline]
+    pub fn unheld_axis_mask(&self) -> u64 {
+        self.unheld_axis_mask.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_startup_worker_overdue(&self) {
+        self.startup_worker_overdue.store(true, Ordering::Release);
+    }
+
+    pub fn startup_worker_hung(&self) -> bool {
+        self.startup_worker_overdue.load(Ordering::Acquire)
+            && !self.is_exited()
+            && self.ticks() == 0
+    }
+
     pub fn holding_unconfirmed(&self) -> bool {
-        self.holding_unconfirmed.load(Ordering::Acquire)
+        self.startup_worker_hung() || self.holding_unconfirmed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -777,6 +799,7 @@ impl SafeHoldBuffers {
                 sh.drain_from_driver(drv);
             }
         }
+        ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !sent_hold_mask, Ordering::Release);
         if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),

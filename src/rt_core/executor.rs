@@ -86,7 +86,7 @@ mod owner;
 pub use owner::StartupDeviceLock;
 pub use owner::{
     check_executor_profile_eligibility, is_executor_qualified_follower, resolve_startup_owner,
-    validate_startup_owner, OwnerSource, RequestedRtOwner, ResolvedStartupOwner, RtOwner,
+    validate_startup_owner, OwnerSource, RequestedRtOwner, ResolvedStartupOwner, RtOwner, StartupOwnerSource,
 };
 
 mod stats;
