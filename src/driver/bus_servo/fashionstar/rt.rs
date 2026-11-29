@@ -1,0 +1,711 @@
+use super::*;
+use crate::driver::rt_contract::*;
+
+const MAX_TX: u16 = 8;
+const MAX_RX: u16 = 16;
+// Software cutoff for congestion reporting. Hardware timing is unqualified.
+const STALL_LIMIT: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+enum Output {
+    Motion((u64, u64)),
+    Hold((u64, u64)),
+    Disable {
+        kind: DisableKind,
+        stamp: (u64, u64),
+        park: bool,
+    },
+    Read,
+}
+
+pub(super) struct ReleaseState {
+    io: Option<ReleaseIo>,
+    used: ReleaseIoUsed,
+    protective_attempts: u16,
+    debt: Vec<Option<Instant>>,
+    // A protective disable owns its targets even if the first submission is congested.
+    protective_mask: u64,
+    enable: Option<((u64, u64), usize)>,
+    partial_write: bool,
+    recovery_attempted: bool,
+    read_calls: u16,
+    read_bytes: usize,
+    parse_steps: u16,
+    input: [u8; 261],
+    input_len: usize,
+    poll: Option<(usize, Instant)>,
+}
+
+impl ReleaseState {
+    pub(super) fn new(dof: usize) -> Self {
+        Self {
+            io: None,
+            used: ReleaseIoUsed {
+                rx: 0,
+                tx: 0,
+                rx_drained: false,
+            },
+            protective_attempts: 0,
+            debt: vec![None; dof],
+            protective_mask: 0,
+            enable: None,
+            partial_write: false,
+            recovery_attempted: false,
+            read_calls: 0,
+            read_bytes: 0,
+            parse_steps: 0,
+            input: [0; 261],
+            input_len: 0,
+            poll: None,
+        }
+    }
+}
+
+impl<T: Transport> FashionStarArmDriver<T> {
+    pub(super) fn rt_available(&self) -> bool {
+        (1..=crate::rt_core::mailbox::MAX_DOF).contains(&self.servo_ids.len())
+            && self.bounded_io.is_some()
+    }
+
+    pub(super) fn rt_active(&self) -> bool {
+        self.rt.io.is_some()
+    }
+
+    fn axis_mask(&self) -> u64 {
+        (1_u64 << self.servo_ids.len()) - 1
+    }
+
+    fn hold_debt(&self) -> u64 {
+        self.rt
+            .debt
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (axis, since)| {
+                mask | (u64::from(since.is_some()) << axis)
+            })
+    }
+
+    fn rt_authorize(&self, output: Output) -> Result<(), ArmDriverError> {
+        match output {
+            Output::Motion(stamp) => self.strict_stop_check(Some(stamp)),
+            Output::Hold(stamp) => crate::driver::common::stop::check_stop(
+                || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                Some(stamp),
+                || self.current_stop_stamp(),
+            ),
+            Output::Disable { kind, stamp, park } => {
+                if park {
+                    self.strict_stop_check(Some(stamp))?;
+                }
+
+                if let DisableKind::DisableRequested { started_at } = kind {
+                    self.check_disable_requested(started_at)?;
+                    crate::driver::common::stop::check_stop(
+                        || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                        Some(stamp),
+                        || self.current_stop_stamp(),
+                    )?;
+                    if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
+                        return Err(TransportError::Timeout.into());
+                    }
+                }
+                Ok(())
+            }
+            Output::Read => crate::driver::common::stop::check_stop(
+                || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                None::<()>,
+                || (),
+            ),
+        }
+    }
+
+    fn rt_submit(&mut self, frame: &[u8], output: Output) -> Result<bool, ArmDriverError> {
+        self.rt_authorize(output)?;
+        let Some(io) = self.rt.io else {
+            return Err(ArmDriverError::ProtocolStatic("no active RT release"));
+        };
+        let protective = matches!(
+            output,
+            Output::Disable {
+                kind: DisableKind::DisableProtective { .. },
+                ..
+            }
+        );
+        if protective {
+            if self.rt.protective_attempts >= self.servo_ids.len() as u16 {
+                return Ok(false);
+            }
+        } else if self.rt.used.tx - self.rt.protective_attempts >= io.tx_remaining
+            || self.now() >= io.tx_cutoff
+        {
+            return Ok(false);
+        }
+        if !self.rt_serial_ready()? {
+            return Ok(false);
+        }
+        // Recheck after allowance and any backend recovery work.
+        self.rt_authorize(output)?;
+        if !protective && self.now() >= io.tx_cutoff {
+            return Ok(false);
+        }
+        self.rt.used.tx += 1;
+        self.rt.protective_attempts += u16::from(protective);
+        match self.rt_write_packet(frame) {
+            Ok(()) => Ok(true),
+            Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) fn rt_motion(
+        &mut self,
+        targets: &[JointTarget],
+    ) -> Result<TxBatchOutcome, ArmDriverError> {
+        self.rt_check_targets(targets)?;
+        let stamp = self.current_stop_stamp();
+        self.strict_stop_check(Some(stamp))?;
+        if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
+            return Ok(TxBatchOutcome::Deferred {
+                pending: targets.len(),
+            });
+        }
+        for (axis, target) in targets.iter().enumerate() {
+            if self.disable_dispatched_mask & (1 << axis) != 0 {
+                return Err(ArmDriverError::ProtocolStatic(
+                    "motion targets a disabled axis",
+                ));
+            }
+            let frame = self.rt_target(axis, target, false);
+            let submitted = self.rt_submit(frame.as_slice(), Output::Motion(stamp))?;
+            if !submitted {
+                return Ok(TxBatchOutcome::Deferred {
+                    pending: targets.len() - axis,
+                });
+            }
+            self.rt_record_motion(axis);
+        }
+        Ok(TxBatchOutcome::Complete)
+    }
+
+    fn rt_check_targets(&self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
+        if targets.len() != self.servo_ids.len() {
+            return Err(ArmDriverError::JointCountMismatch {
+                expected: self.servo_ids.len(),
+                actual: targets.len(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn rt_hold_pass(
+        &mut self,
+        mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<(StopOutput, HoldPassReport), ArmDriverError> {
+        self.rt_check_targets(targets)?;
+        self.rt.enable = None;
+        let mut report = HoldPassReport::empty(targets.len());
+        let stamp = self.current_stop_stamp();
+        self.rt_authorize(Output::Hold(stamp))?;
+        let mask =
+            mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
+        let now = self.now();
+        let debt = self.hold_debt();
+        for (axis, since) in self.rt.debt.iter_mut().enumerate() {
+            let bit = 1 << axis;
+            if mask & bit == 0 {
+                *since = None;
+            } else if debt & mask == 0 {
+                *since = Some(now);
+            }
+        }
+        let mut sent = 0;
+        while let Some((axis, since)) = self
+            .rt
+            .debt
+            .iter()
+            .enumerate()
+            .filter_map(|(axis, since)| since.map(|since| (axis, since)))
+            .min_by_key(|&(axis, since)| (since, axis))
+        {
+            if self.since(since) >= STALL_LIMIT {
+                report.outcome = TxBatchOutcome::Expired {
+                    dropped: 1,
+                    pending: self.hold_debt().count_ones() as usize - 1,
+                };
+                return Ok((StopOutput::Stalled { axis: axis as u8 }, report));
+            }
+            let fresh = self.fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+            let mut target = targets[axis].clone();
+            if !target.position.is_finite() {
+                let Some(position) = fresh else {
+                    report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+                    break;
+                };
+                target.position = position;
+            }
+            let frame = self.rt_target(axis, &target, true);
+            if !self.rt_submit(frame.as_slice(), Output::Hold(stamp))? {
+                break;
+            }
+            self.rt.debt[axis] = None;
+            self.rt_record_motion(axis);
+            sent |= 1 << axis;
+            report.sent_any = true;
+            report.joint_status[axis] = if fresh.is_some() {
+                JointHoldStatus::Held
+            } else {
+                JointHoldStatus::HeldStaleTarget
+            };
+        }
+        let unsent_mask = self.hold_debt();
+        if unsent_mask == 0 {
+            Ok((StopOutput::Sent { mask: sent }, report))
+        } else {
+            report.outcome = TxBatchOutcome::Deferred {
+                pending: unsent_mask.count_ones() as usize,
+            };
+            Ok((StopOutput::Deferred { unsent_mask }, report))
+        }
+    }
+
+    pub(super) fn rt_begin_torque(
+        &mut self,
+        enabled: bool,
+        rx: u16,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if !enabled {
+            return self.rt_disable(
+                DisableKind::DisableRequested {
+                    started_at: self.now(),
+                },
+                rx,
+                None,
+            );
+        }
+        let stamp = self.current_stop_stamp();
+        self.strict_stop_check(Some(stamp))?;
+        self.rt.enable = None;
+        if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
+            return Err(TransportError::WouldBlock.into());
+        }
+        self.rt.enable = Some((stamp, 0));
+        self.rt_service_enable(self.rt.io.expect("active release").tx_cutoff)
+    }
+
+    fn rt_service_enable(&mut self, deadline: Instant) -> Result<TorqueProgress, ArmDriverError> {
+        let Some((stamp, first)) = self.rt.enable.take() else {
+            return Err(ArmDriverError::ProtocolStatic(
+                "no torque transition pending",
+            ));
+        };
+        for axis in first..self.servo_ids.len() {
+            let frame = self.rt_torque_frame(axis, true);
+            self.strict_stop_check(Some(stamp))?;
+            if self.now() >= deadline || !self.rt_submit(frame.as_slice(), Output::Motion(stamp))? {
+                self.rt.enable = Some((stamp, axis));
+                return Ok(TorqueProgress::Pending { wake: self.now() });
+            }
+            self.disable_dispatched_mask &= !(1 << axis);
+            self.rt_record_motion(axis);
+        }
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    pub(super) fn rt_disable(
+        &mut self,
+        kind: DisableKind,
+        rx: u16,
+        park: Option<Option<u64>>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt.enable = None;
+        let (estop, current) = self.current_stop_stamp();
+        let stamp = (estop, park.flatten().unwrap_or(current));
+        let park = park.is_some();
+        let protective = matches!(kind, DisableKind::DisableProtective { .. });
+        if protective {
+            self.rt.debt.fill(None);
+            self.rt.protective_mask = self.axis_mask();
+        } else if rx > 0 {
+            self.rt_intake(self.rt.io.expect("active release").tx_cutoff, rx, false)?;
+        }
+        for axis in 0..self.servo_ids.len() {
+            let bit = 1 << axis;
+            if self.disable_dispatched_mask & bit != 0 {
+                continue;
+            }
+            let frame = self.rt_torque_frame(axis, false);
+            if !self.rt_submit(frame.as_slice(), Output::Disable { kind, stamp, park })? {
+                return Err(TransportError::WouldBlock.into());
+            }
+            self.disable_dispatched_mask |= bit;
+            self.rt.debt[axis] = None;
+        }
+        self.rt.protective_mask = 0;
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    pub(super) fn rt_poll_torque(
+        &mut self,
+        deadline: Instant,
+        _rx: u16,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if !self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic(
+                "no torque transition pending",
+            ));
+        }
+        self.rt_service_enable(deadline)
+    }
+
+    pub(super) fn rt_read_into(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        rx: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        let usage = self.rt_intake(deadline, rx, true)?;
+        out.clear();
+        out.extend_from_slice(&self.cached_states);
+        Ok(usage)
+    }
+}
+
+impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
+    fn rt_io_bounds(&self) -> RtIoBounds {
+        let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
+        exempt_tx[ExemptTxClass::ProtectiveDisable as usize] = ExemptTxBound {
+            max_attempts: self.servo_ids.len() as u16,
+            may_cross_cutoff: true,
+        };
+        RtIoBounds {
+            unit: IoUnit::SerialTransaction,
+            max_tx_per_release: MAX_TX,
+            max_rx_per_release: MAX_RX,
+            worst_unit_time: Duration::from_millis(3),
+            axis_watchdog: None,
+            stall_limit: STALL_LIMIT,
+            evidence_reads_required: 2,
+            exempt_tx,
+        }
+    }
+
+    fn begin_release(&mut self, mut io: ReleaseIo) {
+        if !self.rt_available() {
+            return;
+        }
+        io.tx_remaining = io.tx_remaining.min(MAX_TX);
+        io.rx_remaining = io.rx_remaining.min(MAX_RX);
+        self.begin_control_release(io.release_seq);
+        self.rt.io = Some(io);
+        self.rt.used = ReleaseIoUsed {
+            rx: 0,
+            tx: 0,
+            rx_drained: false,
+        };
+        self.rt.protective_attempts = 0;
+        self.rt.recovery_attempted = false;
+        self.rt.read_calls = 0;
+        self.rt.read_bytes = 0;
+        self.rt.parse_steps = 0;
+    }
+
+    fn end_release(&mut self) -> ReleaseIoUsed {
+        self.rt.io = None;
+        self.tx_release_deadline = None;
+        self.rt.used
+    }
+
+    fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
+        let count = out.len().min(self.servo_ids.len());
+        out[..count].fill(TorqueEvidence::UNKNOWN);
+        count
+    }
+
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        self.rt_hold_pass(self.axis_mask(), hold)
+            .map(|(output, _)| output)
+    }
+}
+
+pub(super) struct BoundedSerialIo<T> {
+    read: fn(&mut T, &mut [u8]) -> Result<usize, TransportError>,
+    write: fn(&mut T, &[u8]) -> Result<usize, TransportError>,
+    recover: fn(&mut T) -> Result<bool, TransportError>,
+}
+
+struct Request {
+    bytes: [u8; 12],
+    len: usize,
+}
+
+impl Request {
+    fn new(id: u8, cmd: u8, content: &[u8]) -> Self {
+        let mut bytes = [0; 12];
+        let len = fashionstar::encode_request(&mut bytes, id, cmd, content).len();
+        Self { bytes, len }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl<T: Transport> FashionStarArmDriver<T> {
+    /// Install single-attempt serial primitives. All three calls must be nonblocking.
+    /// Read zero (or WouldBlock) means the receive queue is empty. Write returns the
+    /// number of bytes accepted. A WouldBlock/NoBufferSpace write accepts no bytes.
+    /// Recovery may return false while a destructive framing reset is in progress.
+    /// True certifies that no partial request or pre-reset reply can survive in the
+    /// device parser or any host/adapter FIFO.
+    pub fn with_bounded_serial_io(
+        mut self,
+        read: fn(&mut T, &mut [u8]) -> Result<usize, TransportError>,
+        write: fn(&mut T, &[u8]) -> Result<usize, TransportError>,
+        recover: fn(&mut T) -> Result<bool, TransportError>,
+    ) -> Self {
+        self.bounded_io = Some(BoundedSerialIo {
+            read,
+            write,
+            recover,
+        });
+        self
+    }
+
+    fn rt_serial_ready(&mut self) -> Result<bool, TransportError> {
+        if !self.rt.partial_write {
+            return Ok(true);
+        }
+        if self.rt.recovery_attempted {
+            return Ok(false);
+        }
+        self.rt.recovery_attempted = true;
+        let recover = self.bounded_io.as_ref().expect("bounded serial").recover;
+        if !recover(&mut self.transport)? {
+            return Ok(false);
+        }
+        self.rt.partial_write = false;
+        self.rt.input_len = 0;
+        Ok(true)
+    }
+
+    fn rt_write_packet(&mut self, packet: &[u8]) -> Result<(), TransportError> {
+        let write = self.bounded_io.as_ref().expect("bounded serial").write;
+        match write(&mut self.transport, packet) {
+            Ok(n) if n == packet.len() => Ok(()),
+            Err(e @ (TransportError::WouldBlock | TransportError::NoBufferSpace)) => Err(e),
+            result => {
+                self.rt.partial_write = true;
+                self.rt.input_len = 0;
+                self.rt.poll = None;
+                self.last_feedback_instant.fill(None);
+                for epoch in &mut self.feedback_continuity_epoch {
+                    *epoch = epoch.wrapping_add(1);
+                }
+                self.poison_line(self.now());
+                Err(result.err().unwrap_or(TransportError::WouldBlock))
+            }
+        }
+    }
+
+    fn rt_target(&self, axis: usize, target: &JointTarget, _hold: bool) -> Request {
+        let angle = fashionstar::rad_to_tenth_deg(target.position);
+        Request::new(
+            self.servo_ids[axis],
+            fashionstar::CMD_SET_SERVO_ANGLE,
+            &fashionstar::angle_content(angle, 20, 1000),
+        )
+    }
+
+    fn rt_torque_frame(&self, axis: usize, enabled: bool) -> Request {
+        Request::new(
+            self.servo_ids[axis],
+            fashionstar::CMD_SET_TORQUE,
+            &[u8::from(enabled)],
+        )
+    }
+
+    fn rt_record_motion(&mut self, axis: usize) {
+        self.rest_pose_window[axis].reset();
+        self.last_motion_write_at[axis] = Some(self.now());
+        // Outstanding replies may still update telemetry, but cannot enter the
+        // post-motion rest window.
+    }
+
+    fn rt_intake(
+        &mut self,
+        deadline: Instant,
+        limit: u16,
+        poll_angle: bool,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        let io = self
+            .rt
+            .io
+            .ok_or(ArmDriverError::ProtocolStatic("no active RT release"))?;
+        let limit = limit.min(io.rx_remaining - self.rt.used.rx);
+        if limit == 0 {
+            return Ok((0, !self.rt.used.rx_drained));
+        }
+
+        let before = self.rt.used.rx;
+        self.rt.used.rx_drained = false;
+        let read = self.bounded_io.as_ref().expect("bounded serial").read;
+        while self.rt.used.rx - before < limit && self.now() < deadline && self.rt.parse_steps < 256
+        {
+            self.rt.parse_steps += 1;
+            if self.rt_parse_input() {
+                continue;
+            }
+            if self.rt.read_calls == 4 || self.rt.read_bytes == 256 {
+                break;
+            }
+            let start = self.rt.input_len;
+            let end = (start + 256 - self.rt.read_bytes).min(self.rt.input.len());
+            if end == start {
+                break;
+            }
+            self.rt.read_calls += 1;
+            match read(&mut self.transport, &mut self.rt.input[start..end]) {
+                Ok(0) | Err(TransportError::WouldBlock) => {
+                    self.rt.used.rx_drained = true;
+                    break;
+                }
+                Ok(n) if n <= end - start => {
+                    self.rt.input_len += n;
+                    self.rt.read_bytes += n;
+                }
+                Ok(_) => {
+                    return Err(ArmDriverError::ProtocolStatic(
+                        "invalid bounded UART read length",
+                    ))
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let now = self.now();
+        if self
+            .rt
+            .poll
+            .is_some_and(|(_, sent)| now.saturating_duration_since(sent) >= STALL_LIMIT)
+        {
+            self.rt.poll = None;
+            self.rt.input_len = 0;
+            self.poison_line(now);
+        }
+        if poll_angle
+            && self.hold_debt() == 0
+            && self.rt.protective_mask == 0
+            && self.rt.enable.is_none()
+            && self.rt.poll.is_none()
+            && self.rt.used.rx_drained
+            && self.rt.input_len == 0
+            && self.now() < deadline
+        {
+            let axis = self.poll_cursor % self.servo_ids.len();
+            let req = Request::new(
+                self.servo_ids[axis],
+                fashionstar::CMD_QUERY_SERVO_ANGLE,
+                &[],
+            );
+            if self.rt_submit(req.as_slice(), Output::Read)? {
+                self.rt.poll = Some((axis, self.now()));
+                self.poll_cursor = (axis + 1) % self.servo_ids.len();
+            }
+        }
+        Ok((self.rt.used.rx - before, !self.rt.used.rx_drained))
+    }
+
+    /// Consume one byte of noise or one whole packet. Incomplete packets remain
+    /// in the fixed buffer across releases.
+    fn rt_parse_input(&mut self) -> bool {
+        let buf = &self.rt.input[..self.rt.input_len];
+        if buf.len() < 2 {
+            return false;
+        }
+        let header = [buf[0], buf[1]];
+        if header != fashionstar::FASHIONSTAR_REQUEST_HEADER
+            && header != fashionstar::FASHIONSTAR_RESPONSE_HEADER
+        {
+            self.rt_consume(1);
+            self.poison_line(self.now());
+            return true;
+        }
+        if buf.len() < 4 {
+            return false;
+        }
+        let length = buf[3];
+        let size = 5 + usize::from(length);
+        if buf.len() < size {
+            return false;
+        }
+        self.rt.used.rx += 1;
+        if length == 0
+            || fashionstar::calculate_checksum(header, buf[2], length, buf[4], &buf[5..size - 1])
+                != buf[size - 1]
+        {
+            self.rt_consume(1);
+            self.poison_line(self.now());
+            return true;
+        }
+        let sample = if length == 3
+            && header == fashionstar::FASHIONSTAR_RESPONSE_HEADER
+            && buf[2] == fashionstar::CMD_QUERY_SERVO_ANGLE
+        {
+            self.rt
+                .poll
+                .filter(|&(axis, _)| self.servo_ids[axis] == buf[4])
+                .map(|(axis, sent)| (axis, sent, i16::from_le_bytes([buf[5], buf[6]])))
+        } else {
+            None
+        };
+        self.rt_consume(size);
+        if let Some((axis, issued, angle)) = sample {
+            self.rt.poll = None;
+            self.rt_accept_angle(axis, issued, angle);
+        } else {
+            self.poison_line(self.now());
+        }
+        true
+    }
+
+    fn rt_consume(&mut self, size: usize) {
+        self.rt.input.copy_within(size..self.rt.input_len, 0);
+        self.rt.input_len -= size;
+    }
+
+    fn rt_accept_angle(&mut self, axis: usize, issued: Instant, angle: i16) {
+        let at = self.now();
+        let position = fashionstar::tenth_deg_to_rad(angle);
+        if self.last_feedback_instant[axis].is_none_or(|prev| {
+            at.saturating_duration_since(prev) > STOPPED_DISABLE_FEEDBACK_MAX_AGE
+        }) {
+            self.feedback_continuity_epoch[axis] =
+                self.feedback_continuity_epoch[axis].wrapping_add(1);
+        }
+        self.cached_states[axis].position = position;
+        self.last_feedback_instant[axis] = Some(at);
+        self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
+        let quiet = self
+            .line_poison_quiet_until
+            .is_none_or(|until| issued >= until);
+        let settled = self.last_motion_write_at[axis].is_none_or(|last| {
+            issued.saturating_duration_since(last) > TORQUE_CAUSAL_SETTLE_WINDOW
+        });
+        if quiet
+            && settled
+            && self
+                .stopped_disable_gate
+                .as_ref()
+                .is_some_and(|gate| gate.is_arm_joint(axis) && gate.joint_at_rest(axis, position))
+        {
+            self.rest_pose_window[axis].record_agree(
+                at,
+                self.control_release_id,
+                STOPPED_DISABLE_FEEDBACK_MAX_AGE,
+                None,
+            );
+        } else {
+            self.rest_pose_window[axis].record_disagree();
+        }
+    }
+}

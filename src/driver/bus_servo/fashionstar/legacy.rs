@@ -11,6 +11,9 @@ use crate::model::JointState;
 use crate::protocol::fashionstar::{self, FashionStarPacket};
 use crate::transport::{Transport, TransportError};
 
+#[path = "rt.rs"]
+mod rt;
+
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
     servo_ids: Vec<u8>,
@@ -41,6 +44,8 @@ pub struct FashionStarArmDriver<T: Transport> {
     stopped_disable_gate: Option<StoppedDisableGate>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
+    rt: rt::ReleaseState,
+    bounded_io: Option<rt::BoundedSerialIo<T>>,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
 }
@@ -73,6 +78,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
+            rt: rt::ReleaseState::new(dof),
+            bounded_io: None,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
         }
@@ -258,6 +265,36 @@ impl<T: Transport> FashionStarArmDriver<T> {
 }
 
 impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
+
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_motion(targets)
+        } else {
+            self.write_joint_targets(targets)?;
+            Ok(TxBatchOutcome::Complete)
+        }
+    }
+
+    fn poll_torque_budgeted(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_poll_torque(deadline, max_rx_frames);
+        }
+        Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
+    }
+
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.extend_from_slice(&self.cached_states);
+        Some(())
+    }
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("FashionStar: armd implements no zero command for these servos")
     }
@@ -367,20 +404,23 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
 
     fn read_joint_states_budgeted(
         &mut self,
-        _out: &mut Vec<JointState>,
-        _deadline: Instant,
-        _max_rx_frames: u16,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_read_into(out, deadline, max_rx_frames);
+        }
         Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted RX".into()))
     }
 
-    fn begin_torque_budgeted(&mut self, _enabled: bool, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+    fn begin_torque_budgeted(&mut self, enabled: bool, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_begin_torque(enabled, max_rx_frames);
+        }
         Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
     }
 
-    fn poll_torque_budgeted(&mut self, _deadline: Instant, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
-        Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
-    }
 
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.clock.clone()
@@ -507,17 +547,23 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
     fn begin_disable_torque_budgeted(
         &mut self,
         kind: DisableKind,
-        _max_rx_frames: u16,
+        max_rx_frames: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames, None);
+        }
         self.begin_disable_torque(kind)
     }
 
     fn begin_client_park_disable_with_kind(
         &mut self,
         kind: DisableKind,
-        _max_rx_frames: Option<u16>,
+        max_rx_frames: Option<u16>,
         expected_stop_gen: Option<u64>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames.unwrap_or(0), Some(expected_stop_gen));
+        }
         let mut stamp = self.current_stop_stamp();
         if let Some(gen) = expected_stop_gen {
             stamp.1 = gen;
@@ -591,6 +637,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_hold_pass(hold_mask, targets).map(|(_, report)| report);
+        }
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.servo_ids.len(),
