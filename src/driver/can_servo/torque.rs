@@ -891,9 +891,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn poll_torque_inner(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.ensure_release_tx_tick();
         self.in_poll_torque = true;
         self.last_poll_rx = None;

@@ -170,6 +170,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             tx_release_deadline: None,
             rt_ordinary_tx_attempts: 0,
             rt_begin_rx_empty_seq: 0,
+            rt_release_adopted: false,
             rt_torque_tx_seq: vec![None; dof],
             rt_feedback_boundary_seq: vec![0; dof],
             rt_expired_hold_axis: None,
@@ -255,6 +256,25 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.discard_staged_ctrl_tx();
         self.release_recovery_tx_count = 0;
         self.release_tx_pass_release_id = self.control_release_id;
+    }
+
+    fn start_control_release(&mut self, release_seq: u64) {
+        self.control_release_id = release_seq;
+        self.release_rx_frames = 0;
+        self.rt_ordinary_tx_attempts = 0;
+        self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
+        self.release_tx_limit = None;
+        self.begin_tx_tick();
+        self.output_step_pending_in_release = true;
+    }
+
+    pub(in crate::driver::can_servo) fn note_release_poll(&mut self) {
+        if !self.in_active_control_release() {
+            self.rt_release_adopted = false;
+        }
+        if !self.control_release_managed {
+            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
+        }
     }
 
     /// True when executing inside an active owner-managed control release (both
@@ -1218,6 +1238,7 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) tx_release_deadline: Option<Instant>,
     rt_ordinary_tx_attempts: u16,
     rt_begin_rx_empty_seq: u64,
+    rt_release_adopted: bool,
     rt_torque_tx_seq: Vec<Option<u64>>,
     pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,
     rt_expired_hold_axis: Option<usize>,

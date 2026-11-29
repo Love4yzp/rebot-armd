@@ -122,14 +122,9 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn begin_control_release(&mut self, release_seq: u64) {
+        self.rt_release_adopted = false;
         if self.control_release_id != release_seq {
-            self.control_release_id = release_seq;
-            self.release_rx_frames = 0;
-            self.rt_ordinary_tx_attempts = 0;
-            self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
-            self.release_tx_limit = None;
-            self.begin_tx_tick();
-            self.output_step_pending_in_release = true;
+            self.start_control_release(release_seq);
         }
         self.control_release_managed = true;
     }
@@ -816,25 +811,19 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.receive_feedback()?;
         Ok(self.cached_states.clone())
     }
 
     fn read_joint_states_rx_only(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.drain_rx_only_record_registers()?;
         Ok(self.cached_states.clone())
     }
 
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.receive_feedback()?;
         out.clear();
         out.extend_from_slice(&self.cached_states);
@@ -852,9 +841,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
                 "UNSUPPORTED: CAN transport does not support non-blocking RT I/O",
             ));
         }
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.last_poll_rx = None;
         self.rx_deadline = Some(deadline);
         let effective_rx_limit = self.clamp_release_rx_limit(max_rx_frames);

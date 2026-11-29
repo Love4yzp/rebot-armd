@@ -254,3 +254,59 @@ fn damiao_known_limit_is_shared_by_legacy_and_rt_evidence() {
         assert_eq!(*rig.bus.motor_states.lock().unwrap(), [1, 1]);
     }
 }
+
+#[test]
+fn damiao_rt_adoption_reopens_a_matching_standalone_pass() {
+    use armd::driver::{BoundedTxExt, ModeSwitchExt};
+    use armd::motor_mode::ModeTxResult;
+
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.begin_control_release(100);
+    for (seq, grant) in [(101, 0), (102, 1)] {
+        rig.driver.reset_standalone_tx_pass();
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        let before = rig.driver.release_budget_consumed().1;
+        let cutoff = rig.now() + Duration::from_millis(10);
+        assert!(matches!(
+            rig.driver
+                .mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+            ModeTxResult::Sent { .. }
+        ));
+        assert_eq!(rig.driver.release_budget_consumed().1, before + 1);
+        assert_eq!(rig.attempted(), 1);
+
+        rig.clock.advance(Duration::from_millis(50));
+        rig.bus.clear_tx();
+        let cutoff = rig.now() + Duration::from_millis(10);
+        rig.adapter().begin_release(ReleaseIo {
+            release_seq: seq,
+            tx_cutoff: cutoff,
+            rx_remaining: 0,
+            tx_remaining: grant,
+        });
+        assert_eq!(rig.driver.release_budget_consumed(), (0, 0));
+        if grant > 0 {
+            assert!(matches!(
+                rig.driver
+                    .mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                ModeTxResult::Sent { .. }
+            ));
+        }
+        let used = rig.adapter().end_release();
+        assert_eq!((used.rx, used.tx), (0, grant));
+        assert_eq!(rig.attempted(), usize::from(grant));
+    }
+
+    // A poll after end_release() can open a standalone pass without advancing the ID.
+    rig.driver.read_joint_states().unwrap();
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 102,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
+    let used = rig.adapter().end_release();
+    assert_eq!((used.rx, used.tx), (0, 0));
+}

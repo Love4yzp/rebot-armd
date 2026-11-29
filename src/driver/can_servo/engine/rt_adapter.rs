@@ -132,7 +132,15 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
 
     fn begin_release(&mut self, io: ReleaseIo) {
         self.rt_begin_rx_empty_seq = self.rx_empty_seq;
-        self.begin_control_release(io.release_seq);
+        if !self.rt_release_adopted {
+            // A matching sequence can belong to the previous owner's TX pass.
+            self.control_release_managed = false;
+            self.start_control_release(io.release_seq);
+            self.rt_release_adopted = true;
+        } else if self.control_release_id != io.release_seq {
+            self.start_control_release(io.release_seq);
+        }
+        self.control_release_managed = true;
         self.set_tx_release_deadline(Some(io.tx_cutoff));
         self.sync_release_budget_limits(io.rx_remaining, io.tx_remaining);
     }
