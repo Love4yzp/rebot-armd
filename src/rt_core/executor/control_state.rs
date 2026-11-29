@@ -641,7 +641,7 @@ impl ControlState {
                     dirty: false,
                 })
             }
-            MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples, clear_dirty } => {
+            MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples } => {
                 let moves = if core.gripper_baseline_pending.is_empty() {
                     returned_pending = Some(fresh_pending);
                     Vec::new()
@@ -671,12 +671,6 @@ impl ControlState {
                     })
                     .map(crate::gripper_baseline::FreeTorqueBaseline::data_snapshot);
                 let dirty = core.gripper_baseline_dirty;
-                // Only clear `dirty` here when draining an idle dirty flush (`moves.is_empty()`)
-                // with a matching baseline to persist; non-empty `moves` clear `dirty` atomically
-                // in `StoreBaseline` so transient maintenance/policy errors never drop dirty state.
-                if moves.is_empty() && dirty && clear_dirty && current.is_some() {
-                    core.gripper_baseline_dirty = false;
-                }
                 let policy = core.config.gripper_policy.as_ref().map(|p| {
                     (
                         p.closed_rad,
@@ -693,13 +687,13 @@ impl ControlState {
                     dirty,
                 })
             }
-            MaintenanceOp::StoreBaseline { baseline, expected_generation, mark_dirty } => {
+            MaintenanceOp::StoreBaseline { baseline, expected_generation } => {
                 if core.gripper_baseline_generation == expected_generation
                     && !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane)
                 {
                     returned_baseline = core.gripper_baseline.replace(baseline);
                     core.gripper_baseline_generation += 1;
-                    core.gripper_baseline_dirty = mark_dirty;
+                    core.gripper_baseline_dirty = true;
                     MaintenanceResult::BaselineStored(true)
                 } else {
                     returned_baseline = Some(baseline);

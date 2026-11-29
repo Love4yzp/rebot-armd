@@ -1025,7 +1025,6 @@ impl RtExecutorHandle {
 
     pub async fn take_baseline_pending_async(
         &self,
-        clear_dirty: bool,
     ) -> Result<BaselineTakeReply, OwnerError> {
         let fresh_pending = Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX);
         let mut fresh_samples = Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX);
@@ -1036,7 +1035,6 @@ impl RtExecutorHandle {
             .call_maintenance_async(MaintenanceOp::TakeBaselinePending {
                 fresh_pending,
                 fresh_samples,
-                clear_dirty,
             })
             .await?
         {
@@ -1049,13 +1047,11 @@ impl RtExecutorHandle {
         &self,
         baseline: crate::gripper_baseline::FreeTorqueBaseline,
         expected_generation: u64,
-        mark_dirty: bool,
     ) -> Result<bool, OwnerError> {
         match self
             .call_maintenance_async(MaintenanceOp::StoreBaseline {
                 baseline,
                 expected_generation,
-                mark_dirty,
             })
             .await?
         {

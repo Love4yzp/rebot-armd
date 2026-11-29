@@ -668,7 +668,6 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         maint_handle.call_maintenance(armd::rt_core::executor::MaintenanceOp::TakeBaselinePending {
             fresh_pending: Vec::with_capacity(8),
             fresh_samples: vec![armd::gripper_baseline::MoveSamples::default(); 2],
-            clear_dirty: false,
         })
     });
     // Drive the scripted clock on the main test task while the maintenance op drains on RT!

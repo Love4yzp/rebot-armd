@@ -161,13 +161,13 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
     // Queue must now be empty on the executor owner, and a stale-generation StoreBaseline must
     // be refused without mutating live state.
     let taken_after = handle
-        .take_baseline_pending_async(false)
+        .take_baseline_pending_async()
         .await
         .unwrap();
     assert!(taken_after.moves.is_empty(), "queued records were not drained: {}", taken_after.moves.len());
     assert!(taken_after.generation >= 1, "expected generation bump after store");
     let stale_stored = handle
-        .store_baseline_async(persisted.clone(), taken_after.generation - 1, false)
+        .store_baseline_async(persisted.clone(), taken_after.generation - 1)
         .await
         .unwrap();
     assert!(!stale_stored, "stale generation StoreBaseline must be refused");

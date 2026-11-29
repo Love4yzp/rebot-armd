@@ -351,7 +351,7 @@ impl CalibrationLoopFixture {
 
         let initial = self
             .handle
-            .take_baseline_pending_async(false)
+            .take_baseline_pending_async()
             .await
             .unwrap();
         assert_eq!(initial.current.unwrap().open_moves, 42);
@@ -379,7 +379,7 @@ impl CalibrationLoopFixture {
             assert_eq!(terminal.kind.as_str(), "gripper_calibrate");
             let baseline = self
                 .handle
-                .take_baseline_pending_async(false)
+                .take_baseline_pending_async()
                 .await
                 .unwrap();
             assert_eq!(baseline.generation, initial.generation + 1, "{terminal:?}");

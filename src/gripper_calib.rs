@@ -313,7 +313,7 @@ async fn step_baseline_persister(
 ) -> bool {
     if let Some(handle) = supervisor.executor_handle() {
         let id = handle.baseline_identity().clone();
-        let taken = match handle.take_baseline_pending_async(false).await {
+        let taken = match handle.take_baseline_pending_async().await {
             Ok(t) => t,
             Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
             Err(_) => return true,
@@ -347,7 +347,7 @@ async fn step_baseline_persister(
                 if run_learn_job(&mut job) {
                     base = job.1;
                     let persist_copy = id.path.as_ref().map(|p| (p.clone(), base.clone(), taken.generation + 1));
-                    match handle.store_baseline_async(base, taken.generation, true).await {
+                    match handle.store_baseline_async(base, taken.generation).await {
                         Ok(true) => to_persist = persist_copy,
                         Ok(false) => {}
                         Err(crate::rt_core::executor::OwnerError::Stopped) => return false,

@@ -57,7 +57,6 @@ async fn fenced_owner_refuses_calibration_maintenance_and_keeps_baseline_generat
         .call_maintenance_async(MaintenanceOp::StoreBaseline {
             baseline,
             expected_generation: generation,
-            mark_dirty: true,
         })
         .await
         .unwrap();
@@ -102,7 +101,7 @@ async fn baseline_write_failure_retries_and_shutdown_keeps_last_successful_file(
     assert!(path.is_dir());
     assert!(
         handle
-            .take_baseline_pending_async(false)
+            .take_baseline_pending_async()
             .await
             .unwrap()
             .dirty
@@ -115,12 +114,12 @@ async fn baseline_write_failure_retries_and_shutdown_keeps_last_successful_file(
         previous
     );
 
-    let flushed = handle.take_baseline_pending_async(false).await.unwrap();
+    let flushed = handle.take_baseline_pending_async().await.unwrap();
     assert!(!flushed.dirty);
     let mut next = previous;
     next.open_moves = 15;
     assert!(handle
-        .store_baseline_async(next, flushed.generation, true)
+        .store_baseline_async(next, flushed.generation)
         .await
         .unwrap());
     let old_ack = handle
@@ -133,7 +132,7 @@ async fn baseline_write_failure_retries_and_shutdown_keeps_last_successful_file(
         old_ack,
         MaintenanceResult::BaselineWriteAcknowledged(false)
     ));
-    let unflushed = handle.take_baseline_pending_async(false).await.unwrap();
+    let unflushed = handle.take_baseline_pending_async().await.unwrap();
     assert_eq!(unflushed.generation, flushed.generation + 1);
     assert_eq!(unflushed.current.unwrap().open_moves, 15);
     assert!(unflushed.dirty);

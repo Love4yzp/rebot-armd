@@ -88,12 +88,10 @@ pub enum MaintenanceOp {
     TakeBaselinePending {
         fresh_pending: Vec<crate::gripper_baseline::MoveRecord>,
         fresh_samples: Vec<crate::gripper_baseline::MoveSamples>,
-        clear_dirty: bool,
     },
     StoreBaseline {
         baseline: crate::gripper_baseline::FreeTorqueBaseline,
         expected_generation: u64,
-        mark_dirty: bool,
     },
     MarkBaselineDirty,
     AcknowledgeBaselineWrite { generation: u64 },
