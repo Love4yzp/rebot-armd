@@ -727,6 +727,25 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         out.extend(self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))));
     }
 
+    fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
+        use crate::driver::common::feedback::{age, whole_ms};
+
+        out.clear();
+        out.extend(self.last_feedback_instant.iter().map(|&at| {
+            age(at, |at| self.since(at)).map(whole_ms)
+        }));
+    }
+
+    fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) {
+        out.clear();
+        out.extend_from_slice(&self.last_feedback_instant);
+    }
+
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend_from_slice(&self.feedback_seq);
+    }
+
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
         crate::driver::common::feedback::all_within(
             &self.last_feedback_instant, dof, max_age, |at| self.since(at),
@@ -743,6 +762,11 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn feedback_queue_bounds(&self) -> Vec<Option<Instant>> {
         self.feedback_queue_bound.clone()
+    }
+
+    fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) {
+        out.clear();
+        out.extend_from_slice(&self.feedback_queue_bound);
     }
 
     fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
