@@ -25,6 +25,7 @@ pub(super) struct ReleaseState {
     used: ReleaseIoUsed,
     protective_attempts: u16,
     debt: Vec<Option<Instant>>,
+    hold_cycle_mask: u64,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
     enable: Option<((u64, u64), usize)>,
@@ -44,6 +45,7 @@ impl ReleaseState {
             },
             protective_attempts: 0,
             debt: vec![None; dof],
+            hold_cycle_mask: 0,
             protective_mask: 0,
             enable: None,
             torque_tx_seq: 0,
@@ -226,21 +228,25 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         let mask =
             mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
         let now = self.now();
-        let debt = self.hold_debt();
+        let debt = self.hold_debt() & mask;
+        let newly_requested = mask & !self.rt.hold_cycle_mask;
+        self.rt.hold_cycle_mask = mask;
         for (axis, since) in self.rt.debt.iter_mut().enumerate() {
             let bit = 1 << axis;
             if mask & bit == 0 {
                 *since = None;
-            } else if debt & mask == 0 {
+            } else if debt == 0 || newly_requested & bit != 0 {
                 *since = Some(now);
             }
         }
         let mut sent = 0;
+        let mut eligible = mask;
         while let Some((axis, since)) = self
             .rt
             .debt
             .iter()
             .enumerate()
+            .filter(|(axis, _)| eligible & (1 << axis) != 0)
             .filter_map(|(axis, since)| since.map(|since| (axis, since)))
             .min_by_key(|&(axis, since)| (since, axis))
         {
@@ -256,7 +262,8 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             if !target.position.is_finite() {
                 let Some(position) = fresh else {
                     report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
-                    break;
+                    eligible &= !(1 << axis);
+                    continue;
                 };
                 target.position = position;
             }

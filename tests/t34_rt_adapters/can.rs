@@ -257,3 +257,23 @@ fn robstride_zero_offset_forwards_hold_and_usage() {
     assert_eq!(offset.rt_ext_mut().unwrap().end_release().tx, 2);
     unknown(&offset, 2);
 }
+
+#[test]
+fn robstride_prioritizes_older_debt_when_a_mask_adds_an_axis() {
+    let (mut driver, clock) = rig();
+    let hold = [JointTarget::position(0.25), JointTarget::position(-0.25)];
+    begin(&mut driver, 1, clock.now() + RELEASE, 0, 0);
+    assert_eq!(
+        driver.write_measured_hold_masked(2, &hold).unwrap().outcome,
+        armd::driver::TxBatchOutcome::Deferred { pending: 1 },
+    );
+    driver.end_release();
+    clock.advance(RELEASE);
+    begin(&mut driver, 2, clock.now() + RELEASE, 0, 1);
+    assert_eq!(
+        driver.write_stop_hold(&hold).unwrap(),
+        StopOutput::Deferred { unsent_mask: 1 }
+    );
+    assert_eq!(driver.end_release().tx, 1);
+    assert_eq!(driver.can_mut().attempts[0].id as u8, 2);
+}
