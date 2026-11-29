@@ -27,7 +27,7 @@ POSE = [0.0, -1.6, -1.2, 0.9, 0.0, 0.0]
 def test_sysid_recovers_sim_friction(tmp_path):
     udp, http = free_port(socket.SOCK_DGRAM), free_port()
     sim = subprocess.Popen([sys.executable, "-m", "rebot_sim.server", "--port", str(udp),
-                            "--torque-report", "mean", "--damping", ",".join(map(str, DAMPING)), "--frictionloss", ",".join(map(str, FRICTIONLOSS))],
+                            "--hold-start-pose", "--torque-report", "mean", "--damping", ",".join(map(str, DAMPING)), "--frictionloss", ",".join(map(str, FRICTIONLOSS))],
                            stdout=open(tmp_path / "sim.log", "w"), stderr=subprocess.STDOUT)
     env = dict(os.environ, ARMD_POSES=str(tmp_path / "poses.json"), ARMD_KEEPOUT=str(tmp_path / "keepout.json"),
                ARMD_GRASP_SETUP=str(tmp_path / "grasp.json"))
