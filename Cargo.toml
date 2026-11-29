@@ -230,6 +230,11 @@ path = "tests/test_grasp_phase_b/main.rs"
 required-features = ["testing"]
 
 [[test]]
+name = "test_gripper_baseline"
+path = "tests/test_gripper_baseline/main.rs"
+required-features = ["testing"]
+
+[[test]]
 name = "test_keepout"
 path = "tests/test_keepout/main.rs"
 required-features = ["testing"]
