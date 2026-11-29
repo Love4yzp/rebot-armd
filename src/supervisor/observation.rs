@@ -190,7 +190,27 @@ impl SupervisorInner {
             if drv.commissioning_ext().is_none() {
                 return;
             }
-            restore_startup_timeout_joints(config, drv, &targets, &check, &mut report);
+            if let Some(end) = deadline {
+                // Install the cutoff at the TX chokepoint, including between Damiao's
+                // internal identity and TIMEOUT reads. Driver clocks can differ from wall time.
+                let (_, _, cutoff) = match translate_driver_cutoff_conservative(drv, end, &mut Instant::now) {
+                    Ok(clocks) => clocks,
+                    Err(_) => {
+                        report.skipped_reason = Some("startup TIMEOUT restore deadline expired".into());
+                        return;
+                    }
+                };
+                drv.set_tx_release_deadline(Some(cutoff));
+            }
+            let restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                restore_startup_timeout_joints(config, drv, &targets, &check, &mut report);
+            }));
+            if deadline.is_some() {
+                drv.set_tx_release_deadline(None);
+            }
+            if let Err(panic) = restore {
+                std::panic::resume_unwind(panic);
+            }
             // Cold-boot proof requires a fresh all-axis read-only probe after commissioning.
             if check().is_ok() {
                 disarmed_confirmed = reverify_startup_disarm_proof(drv, deadline);
