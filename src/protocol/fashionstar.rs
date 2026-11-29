@@ -73,6 +73,26 @@ pub fn build_packet_with_header(header: [u8; 2], id: u8, cmd_id: u8, content: &[
     packet
 }
 
+/// Encode a small request into caller-owned storage.
+pub(crate) fn encode_request<'a>(
+    out: &'a mut [u8; 12], id: u8, cmd: u8, payload: &[u8],
+) -> &'a [u8] {
+    let header = FASHIONSTAR_REQUEST_HEADER;
+    let length = (payload.len() + 1) as u8;
+    let end = 5 + payload.len();
+    out[..5].copy_from_slice(&[header[0], header[1], cmd, length, id]);
+    out[5..end].copy_from_slice(payload);
+    out[end] = calculate_checksum(header, cmd, length, id, payload);
+    &out[..=end]
+}
+
+pub(crate) fn angle_content(angle: i16, interval: u16, power: u16) -> [u8; 6] {
+    let [a0, a1] = angle.to_le_bytes();
+    let [i0, i1] = interval.to_le_bytes();
+    let [p0, p1] = power.to_le_bytes();
+    [a0, a1, i0, i1, p0, p1]
+}
+
 /// Build a FashionStar request packet (default request header [0x12, 0x4C])
 pub fn build_packet(id: u8, cmd_id: u8, content: &[u8]) -> Vec<u8> {
     build_packet_with_header(FASHIONSTAR_REQUEST_HEADER, id, cmd_id, content)
@@ -111,15 +131,9 @@ pub fn build_batch_query(ids: &[u8]) -> Vec<u8> {
 
 /// Build Set Angle packet (angle in 0.1 degrees, interval in ms, power)
 pub fn build_set_angle(id: u8, angle_tenth_deg: i16, interval_ms: u16, power: u16) -> Vec<u8> {
-    let a_bytes = angle_tenth_deg.to_le_bytes();
-    let i_bytes = interval_ms.to_le_bytes();
-    let p_bytes = power.to_le_bytes();
-    let content = [
-        a_bytes[0], a_bytes[1],
-        i_bytes[0], i_bytes[1],
-        p_bytes[0], p_bytes[1],
-    ];
-    build_packet(id, CMD_SET_SERVO_ANGLE, &content)
+    build_packet(
+        id, CMD_SET_SERVO_ANGLE, &angle_content(angle_tenth_deg, interval_ms, power),
+    )
 }
 
 /// Parse a FashionStar packet from a byte stream, matching either request header [0x12, 0x4C] or response header [0x05, 0x1C]

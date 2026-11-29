@@ -13,6 +13,7 @@ pub(super) fn zero_tx_allowance(rig: &mut impl Rig, hold: &[JointTarget]) {
     let tx_cutoff = rig.now() + Duration::from_millis(10);
     let before = rig.attempted();
     let adapter = rig.adapter();
+    assert!(adapter.min_tx_per_release() <= u32::from(adapter.rt_io_bounds().max_tx_per_release));
     adapter.begin_release(ReleaseIo {
         release_seq: 1,
         tx_cutoff,
@@ -24,6 +25,7 @@ pub(super) fn zero_tx_allowance(rig: &mut impl Rig, hold: &[JointTarget]) {
         adapter.write_stop_hold(hold).unwrap(),
         StopOutput::Deferred { unsent_mask: mask }
     );
+    adapter.service_post_output().unwrap();
     let used = adapter.end_release();
     assert_eq!((used.rx, used.tx), (0, 0));
     assert_eq!(rig.attempted(), before);

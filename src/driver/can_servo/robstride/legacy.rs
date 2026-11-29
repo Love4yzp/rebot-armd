@@ -12,6 +12,9 @@ use crate::model::JointState;
 use crate::protocol::robstride::{self, RobStrideLimits};
 use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
+#[path = "rt.rs"]
+mod rt;
+
 pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,
     motor_ids: Vec<u8>,
@@ -55,6 +58,7 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     rest_envelope: Option<RestPoseEnvelope>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
+    rt: rt::ReleaseState,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
 }
@@ -93,6 +97,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             rest_envelope: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
+            rt: rt::ReleaseState::new(dof),
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
         }
@@ -109,9 +114,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     fn strict_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
         let latched = self.abort_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
         let pending = self.estop_gate.as_ref().is_some_and(|g| g.pending());
-        if latched || pending || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s) {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || latched || pending, expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -120,11 +125,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 
     #[inline]
     fn pending_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
-        if self.estop_gate.as_ref().is_some_and(|g| g.pending())
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+            expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -143,118 +147,33 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
         let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
         if let Some(env) = self.rest_envelope {
-            if env.check_capabilities(caps).is_err() {
-                return RestPoseGateStatus::RefusedNonRest;
-            }
-            let arm_joints = env.arm_joint_indices();
-            let mut missing_fresh = false;
-            let mut total_dev = 0.0f32;
-            for &i in arm_joints {
-                let Some(s) = self.cached_states.get(i) else {
-                    return RestPoseGateStatus::RefusedNonRest;
-                };
-                let fresh = self
-                    .pose_feedback_instant
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|t| now.saturating_duration_since(t) <= env.feedback_max_age)
-                    && self
-                        .feedback_queue_bound
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|b| now.saturating_duration_since(b) <= env.feedback_max_age);
-                if fresh {
-                    if !joint_state_valid(s, caps) {
-                        return RestPoseGateStatus::RefusedNonRest;
-                    }
-                    let Ok(dev) = env.check_joint(i, s, caps, None) else {
-                        return RestPoseGateStatus::RefusedNonRest;
-                    };
-                    total_dev += dev;
-                } else {
-                    missing_fresh = true;
-                }
-            }
-            if !missing_fresh && (!total_dev.is_finite() || total_dev > env.max_total_deviation) {
-                return RestPoseGateStatus::RefusedNonRest;
-            }
-            return if drain_incomplete {
-                RestPoseGateStatus::PendingDrainOrWindow
-            } else if missing_fresh {
-                RestPoseGateStatus::StaleOrMissing
-            } else if !self
-                .whole_arm_rest_window
-                .is_confirmed(now, env.feedback_max_age)
-            {
-                RestPoseGateStatus::PendingDrainOrWindow
-            } else {
-                RestPoseGateStatus::Confirmed
-            };
+            return crate::driver::common::rest::envelope(
+                &env, self.motor_ids.len(), self.rest_evidence(now, env.feedback_max_age),
+                &self.whole_arm_rest_window,
+            );
         }
         self.evaluate_scalar_rest_pose_gate()
     }
 
+    fn rest_evidence(&self, now: Instant, age_limit: Duration) -> crate::driver::common::rest::RestEvidence<'_> {
+        crate::driver::common::rest::RestEvidence {
+            states: &self.cached_states,
+            caps: self.capabilities(),
+            pose_times: &self.pose_feedback_instant,
+            queue_bounds: &self.feedback_queue_bound,
+            now,
+            age_limit,
+            drain_incomplete: self.awaiting_rx_boundary || !self.last_read_drained,
+        }
+    }
+
     fn evaluate_scalar_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let now = self.now();
-        let caps = self.capabilities();
-        let drain_incomplete = self.awaiting_rx_boundary || !self.last_read_drained;
-        let Some(ref gate) = self.stopped_disable_gate else {
-            return RestPoseGateStatus::RefusedNonRest;
-        };
-        if !gate.has_resting_pose {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let arm_joints = gate.arm_joint_indices();
-        if arm_joints.is_empty() {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let mut missing_fresh = false;
-        let mut window_incomplete = false;
-        for &i in arm_joints {
-            let Some(s) = self.cached_states.get(i) else {
-                return RestPoseGateStatus::RefusedNonRest;
-            };
-            let fresh = self
-                .pose_feedback_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|t| now.saturating_duration_since(t) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE)
-                && self
-                    .feedback_queue_bound
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|b| now.saturating_duration_since(b) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh {
-                if !joint_state_valid(s, caps) || !gate.joint_at_rest(i, s.position) {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-            } else {
-                missing_fresh = true;
-            }
-            if !self
-                .rest_pose_window
-                .get(i)
-                .is_some_and(|w| w.is_confirmed(now, STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-            {
-                window_incomplete = true;
-            }
-        }
-        if drain_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else if missing_fresh {
-            RestPoseGateStatus::StaleOrMissing
-        } else if window_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else {
-            RestPoseGateStatus::Confirmed
-        }
+        crate::driver::common::rest::scalar(
+            self.stopped_disable_gate.as_ref(), self.motor_ids.len(),
+            self.rest_evidence(self.now(), STOPPED_DISABLE_FEEDBACK_MAX_AGE),
+            &self.rest_pose_window,
+        )
     }
 
     fn check_disable_requested(&self, started_at: Instant) -> Result<(), ArmDriverError> {
@@ -344,6 +263,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             match self.can.receive_with_rx_time() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
+                    if self.rt_active() && frame.id as u8 != self.master_id {
+                        continue;
+                    }
                     if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits) {
                         if let Some(idx) = self.motor_ids.iter().position(|&id| id == feedback.motor_id) {
                             let decode_now = self.now();
@@ -610,6 +532,11 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                     }
                     break;
                 }
+                Err(TransportError::CanBusErrorFrame { .. }) if self.rt_active() => {
+                    frames_processed += 1;
+                    hit_err = true;
+                    break;
+                }
                 Err(_) => {
                     hit_err = true;
                     break;
@@ -697,6 +624,59 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 }
 
 impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
+
+    fn torque_transition_pending(&self) -> bool {
+        self.rt.enable.is_some()
+    }
+
+    fn abort_enable(&mut self) {
+        self.rt.enable = None;
+    }
+
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_motion(targets)
+        } else {
+            self.write_joint_targets(targets)?;
+            Ok(TxBatchOutcome::Complete)
+        }
+    }
+
+    fn poll_torque_budgeted(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_poll_torque(deadline, max_rx_frames)
+    }
+
+    fn begin_torque_budgeted(&mut self, enabled: bool, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_begin_torque(enabled, max_rx_frames)
+        } else {
+            self.begin_torque(enabled)
+        }
+    }
+
+    fn clear_fault_budgeted(&mut self, deadline: Instant) -> Result<(), ArmDriverError> {
+        self.rt_clear_fault(deadline)
+    }
+
+    fn begin_client_park_disable_with_kind(
+        &mut self, kind: DisableKind, max_rx_frames: Option<u16>, expected_stop_gen: Option<u64>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_disable(kind, max_rx_frames.unwrap_or(0), Some(expected_stop_gen))
+        } else if let Some(limit) = max_rx_frames {
+            self.begin_disable_torque_budgeted(kind, limit)
+        } else {
+            self.begin_disable_torque(kind)
+        }
+    }
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
             verified zero sequence: motorbridge, the SDK of the official reBotArm_control_py, lists RobStride zero calibration \
@@ -748,20 +728,37 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     }
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))).collect()
+        self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))).collect()
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.clear();
-        out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))));
+        out.extend(self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))));
+    }
+
+    fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
+        use crate::driver::common::feedback::{age, whole_ms};
+
+        out.clear();
+        out.extend(self.last_feedback_instant.iter().map(|&at| {
+            age(at, |at| self.since(at)).map(whole_ms)
+        }));
+    }
+
+    fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) {
+        out.clear();
+        out.extend_from_slice(&self.last_feedback_instant);
+    }
+
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend_from_slice(&self.feedback_seq);
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
-        self.last_feedback_instant.len() == dof
-            && self
-                .last_feedback_instant
-                .iter()
-                .all(|t| t.is_some_and(|t| self.since(t) <= max_age))
+        crate::driver::common::feedback::all_within(
+            &self.last_feedback_instant, dof, max_age, |at| self.since(at),
+        )
     }
 
     fn feedback_instants(&self) -> Vec<Option<Instant>> {
@@ -774,6 +771,11 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
     fn feedback_queue_bounds(&self) -> Vec<Option<Instant>> {
         self.feedback_queue_bound.clone()
+    }
+
+    fn feedback_queue_bounds_into(&self, out: &mut Vec<Option<Instant>>) {
+        out.clear();
+        out.extend_from_slice(&self.feedback_queue_bound);
     }
 
     fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
@@ -909,6 +911,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         deadline: Instant,
         max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_read_into(out, deadline, max_rx_frames);
+        }
         if !self.control_release_managed {
             self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
         }
@@ -1102,6 +1107,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         kind: DisableKind,
         max_rx_frames: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames, None);
+        }
         self.disable_torque_with_drain(kind, Some(max_rx_frames))
             .map(|()| TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
@@ -1123,6 +1131,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_hold_pass(hold_mask, targets).map(|(_, report)| report);
+        }
         if targets.len() != self.motor_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.motor_ids.len(),

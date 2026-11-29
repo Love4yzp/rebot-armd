@@ -11,6 +11,9 @@ use crate::model::JointState;
 use crate::protocol::fashionstar::{self, FashionStarPacket};
 use crate::transport::{Transport, TransportError};
 
+#[path = "rt.rs"]
+mod rt;
+
 pub struct FashionStarArmDriver<T: Transport> {
     transport: T,
     servo_ids: Vec<u8>,
@@ -41,6 +44,8 @@ pub struct FashionStarArmDriver<T: Transport> {
     stopped_disable_gate: Option<StoppedDisableGate>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
+    rt: rt::ReleaseState,
+    bounded_io: Option<rt::BoundedSerialIo<T>>,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
 }
@@ -73,6 +78,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
+            rt: rt::ReleaseState::new(dof),
+            bounded_io: None,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
         }
@@ -128,9 +135,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
     fn strict_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
         let latched = self.abort_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
         let pending = self.estop_gate.as_ref().is_some_and(|g| g.pending());
-        if latched || pending || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s) {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || latched || pending, expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -139,11 +146,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
 
     #[inline]
     fn pending_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
-        if self.estop_gate.as_ref().is_some_and(|g| g.pending())
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+            expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -161,52 +167,24 @@ impl<T: Transport> FashionStarArmDriver<T> {
     }
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let Some(ref gate) = self.stopped_disable_gate else {
-            return RestPoseGateStatus::RefusedNonRest;
-        };
-        if !gate.has_resting_pose {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let arm_joints = gate.arm_joint_indices();
-        if arm_joints.is_empty() {
+        if self.stopped_disable_gate.as_ref().is_none_or(|gate|
+            !gate.has_resting_pose || gate.arm_joint_indices().is_empty()
+        ) {
             return RestPoseGateStatus::RefusedNonRest;
         }
-        let now = self.now();
-        let caps = self.capabilities();
-        let mut missing_fresh = false;
-        let mut window_incomplete = false;
-        for &i in arm_joints {
-            let Some(s) = self.cached_states.get(i) else {
-                return RestPoseGateStatus::RefusedNonRest;
-            };
-            let fresh = self
-                .last_feedback_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|t| now.saturating_duration_since(t) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh {
-                if !joint_state_valid(s, caps) || !gate.joint_at_rest(i, s.position) {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-            } else {
-                missing_fresh = true;
-            }
-            if !self
-                .rest_pose_window
-                .get(i)
-                .is_some_and(|w| w.is_confirmed(now, STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-            {
-                window_incomplete = true;
-            }
-        }
-        if missing_fresh {
-            RestPoseGateStatus::StaleOrMissing
-        } else if window_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else {
-            RestPoseGateStatus::Confirmed
-        }
+        crate::driver::common::rest::scalar(
+            self.stopped_disable_gate.as_ref(), self.servo_ids.len(),
+            crate::driver::common::rest::RestEvidence {
+                states: &self.cached_states,
+                caps: self.capabilities(),
+                pose_times: &self.last_feedback_instant,
+                queue_bounds: &self.last_feedback_instant,
+                now: self.now(),
+                age_limit: STOPPED_DISABLE_FEEDBACK_MAX_AGE,
+                drain_incomplete: false,
+            },
+            &self.rest_pose_window,
+        )
     }
 
     fn check_disable_requested(&self, started_at: Instant) -> Result<(), ArmDriverError> {
@@ -287,6 +265,43 @@ impl<T: Transport> FashionStarArmDriver<T> {
 }
 
 impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
+
+    fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
+        self.rt_probe_disarmed(deadline)
+    }
+
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_motion(targets)
+        } else {
+            self.write_joint_targets(targets)?;
+            Ok(TxBatchOutcome::Complete)
+        }
+    }
+
+    fn poll_torque_budgeted(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_poll_torque(deadline, max_rx_frames);
+        }
+        Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
+    }
+
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        if !self.rt_available() {
+            return None;
+        }
+        out.clear();
+        out.extend_from_slice(&self.cached_states);
+        Some(())
+    }
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("FashionStar: armd implements no zero command for these servos")
     }
@@ -327,20 +342,37 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
     }
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))).collect()
+        self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))).collect()
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.clear();
-        out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))));
+        out.extend(self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))));
+    }
+
+    fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
+        use crate::driver::common::feedback::{age, whole_ms};
+
+        out.clear();
+        out.extend(self.last_feedback_instant.iter().map(|&at| {
+            age(at, |at| self.since(at)).map(whole_ms)
+        }));
+    }
+
+    fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) {
+        out.clear();
+        out.extend_from_slice(&self.last_feedback_instant);
+    }
+
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend_from_slice(&self.feedback_seq);
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
-        self.last_feedback_instant.len() == dof
-            && self
-                .last_feedback_instant
-                .iter()
-                .all(|t| t.is_some_and(|t| self.since(t) <= max_age))
+        crate::driver::common::feedback::all_within(
+            &self.last_feedback_instant, dof, max_age, |at| self.since(at),
+        )
     }
 
     fn feedback_instants(&self) -> Vec<Option<Instant>> {
@@ -353,6 +385,10 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
 
     fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
         self.last_feedback_instant.clone()
+    }
+
+    fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) {
+        self.feedback_instants_into(out);
     }
 
     fn fresh_joint_positions_into(
@@ -398,20 +434,23 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
 
     fn read_joint_states_budgeted(
         &mut self,
-        _out: &mut Vec<JointState>,
-        _deadline: Instant,
-        _max_rx_frames: u16,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_read_into(out, deadline, max_rx_frames);
+        }
         Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted RX".into()))
     }
 
-    fn begin_torque_budgeted(&mut self, _enabled: bool, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+    fn begin_torque_budgeted(&mut self, enabled: bool, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_begin_torque(enabled, max_rx_frames);
+        }
         Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
     }
 
-    fn poll_torque_budgeted(&mut self, _deadline: Instant, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
-        Err(ArmDriverError::Protocol("UNSUPPORTED: serial driver does not support budgeted torque transitions".into()))
-    }
 
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.clock.clone()
@@ -472,6 +511,14 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             }
             Ok(())
         }
+    }
+
+    fn torque_transition_pending(&self) -> bool {
+        self.rt_enable_pending()
+    }
+
+    fn abort_enable(&mut self) {
+        self.rt_abort_enable();
     }
 
     fn disable_frames_dispatched(&self) -> bool {
@@ -538,17 +585,23 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
     fn begin_disable_torque_budgeted(
         &mut self,
         kind: DisableKind,
-        _max_rx_frames: u16,
+        max_rx_frames: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames, None);
+        }
         self.begin_disable_torque(kind)
     }
 
     fn begin_client_park_disable_with_kind(
         &mut self,
         kind: DisableKind,
-        _max_rx_frames: Option<u16>,
+        max_rx_frames: Option<u16>,
         expected_stop_gen: Option<u64>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames.unwrap_or(0), Some(expected_stop_gen));
+        }
         let mut stamp = self.current_stop_stamp();
         if let Some(gen) = expected_stop_gen {
             stamp.1 = gen;
@@ -622,6 +675,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_hold_pass(hold_mask, targets).map(|(_, report)| report);
+        }
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.servo_ids.len(),
