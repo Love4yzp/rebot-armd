@@ -27,6 +27,13 @@ use crate::supervisor::{
     PANIC_DISABLE_TIMEOUT, THERMAL_FEEDBACK_FRESHNESS_LIMIT,
 };
 
+/// The shared admission fence for ordinary mutations. Safety and observation paths
+/// may still run while it is closed.
+#[inline]
+pub fn mutations_fenced(lane: &crate::panic_coord::InternalFaultLane) -> bool {
+    lane.is_fenced()
+}
+
 /// Why the control thread entered SAFE-HOLD.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

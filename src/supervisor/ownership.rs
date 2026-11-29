@@ -462,7 +462,7 @@ impl ArmSupervisor {
 
     #[inline]
     pub fn internal_fault_fenced(&self) -> bool {
-        self.internal_fault_lane.is_fenced()
+        crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
     pub fn legacy_safe_hold_control(&self) -> Arc<crate::rt_core::safe_hold::SafeHoldControl> {
@@ -936,7 +936,7 @@ impl ArmSupervisor {
                 // Commit staged hub snapshots, observation prewarm, scheduler readiness,
                 // published_config, sinks, and `OWNER_EXECUTOR` atomically strictly OUTSIDE the
                 // StartupGate mutex and strictly BEFORE releasing `armd-control` to Release #1.
-                if Instant::now() >= startup_gate.deadline() {
+                if Instant::now() >= startup_gate.deadline() || self.internal_fault_fenced() {
                     startup_gate.mark_aborted();
                     let mut any_settled = false;
                     for slot in &handoff_slots {
@@ -1003,7 +1003,8 @@ impl ArmSupervisor {
                     let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
                     *w = WriterEndpoint::Executor(handle.clone());
                 }
-                if !startup_gate.mark_activated() {
+                if self.internal_fault_fenced() || !startup_gate.mark_activated() {
+                    startup_gate.mark_aborted();
                     // `armd-control` already timed out waiting for activation: roll owner to
                     // `Failed` and record detached SAFE-HOLD endpoint.
                     self.published_config.set_available(false);
