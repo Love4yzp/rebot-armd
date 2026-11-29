@@ -256,8 +256,8 @@ fn damiao_known_limit_is_shared_by_legacy_and_rt_evidence() {
 }
 
 #[test]
-fn damiao_rt_adoption_reopens_a_matching_standalone_pass() {
-    use armd::driver::{BoundedTxExt, ModeSwitchExt};
+fn damiao_rt_begin_reopens_a_matching_release_pass() {
+    use armd::driver::{BoundedTxExt, BusRecoveryExt, ModeSwitchExt};
     use armd::motor_mode::ModeTxResult;
 
     let mut rig = DamiaoRig::enabled();
@@ -298,15 +298,61 @@ fn damiao_rt_adoption_reopens_a_matching_standalone_pass() {
         assert_eq!(rig.attempted(), usize::from(grant));
     }
 
-    // A poll after end_release() can open a standalone pass without advancing the ID.
-    rig.driver.read_joint_states().unwrap();
-    let cutoff = rig.now() + Duration::from_millis(10);
-    rig.adapter().begin_release(ReleaseIo {
-        release_seq: 102,
-        tx_cutoff: cutoff,
-        rx_remaining: 0,
-        tx_remaining: 0,
-    });
-    let used = rig.adapter().end_release();
-    assert_eq!((used.rx, used.tx), (0, 0));
+    for scenario in ["adapter release", "RX drain", "panic disable", "standalone poll and TX"] {
+        for grant in [0, 1] {
+            let mut rig = DamiaoRig::enabled();
+            let cutoff = rig.now() + Duration::from_millis(10);
+            let mut io = ReleaseIo {
+                release_seq: 103,
+                tx_cutoff: cutoff,
+                rx_remaining: 1,
+                tx_remaining: 1,
+            };
+            rig.adapter().begin_release(io);
+            assert!(matches!(
+                rig.driver.mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                ModeTxResult::Sent { .. }
+            ));
+            let used = rig.adapter().end_release();
+            assert_eq!((used.rx, used.tx), (0, 1));
+
+            rig.clock.advance(Duration::from_millis(50));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            match scenario {
+                "adapter release" => {}
+                "RX drain" => rig.driver.drain_rx_only_bounded(None).unwrap(),
+                "panic disable" => {
+                    let _ = rig.driver.panic_disable_step(true, cutoff);
+                    assert!(rig.bus.take_tx().iter().any(|f| f.data == CMD_DISABLE));
+                }
+                "standalone poll and TX" => {
+                    rig.driver.read_joint_states().unwrap();
+                    let before = rig.driver.release_budget_consumed().1;
+                    assert!(matches!(
+                        rig.driver.mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                        ModeTxResult::Sent { .. }
+                    ));
+                    assert_eq!(rig.driver.release_budget_consumed().1, before + 1);
+                }
+                _ => unreachable!(),
+            }
+
+            rig.clock.advance(Duration::from_millis(50));
+            rig.bus.clear_tx();
+            io.tx_cutoff = rig.now() + Duration::from_millis(10);
+            io.rx_remaining = 0;
+            io.tx_remaining = grant;
+            rig.adapter().begin_release(io);
+            assert_eq!(rig.driver.release_budget_consumed(), (0, 0), "{scenario}");
+            if grant == 1 {
+                let result = rig.driver.mode_switch_try_send_status_refresh(0, io.tx_cutoff, &mut || Ok(()));
+                assert!(matches!(result, ModeTxResult::Sent { .. }), "{scenario}: {result:?}");
+            }
+            let result = rig.driver.mode_switch_try_send_status_refresh(1, io.tx_cutoff, &mut || Ok(()));
+            assert!(matches!(result, ModeTxResult::Backpressure), "{scenario}: {result:?}");
+            let used = rig.adapter().end_release();
+            assert_eq!((used.rx, used.tx), (0, grant), "{scenario}");
+            assert_eq!(rig.attempted(), usize::from(grant), "{scenario}");
+        }
+    }
 }
