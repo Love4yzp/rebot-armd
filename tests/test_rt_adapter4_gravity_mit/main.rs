@@ -22,3 +22,5 @@ include!("part_5.rs");
 include!("part_6.rs");
 include!("part_7.rs");
 include!("part_8.rs");
+
+mod startup;
