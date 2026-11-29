@@ -361,10 +361,28 @@ pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut fault = TEST_ATOMIC_DIR_SYNC_EIO.lock().unwrap();
+            if fault.as_deref() == Some(path) {
+                *fault = None;
+                return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
         std::fs::File::open(dir)?.sync_all()
     })();
     if result.is_err() { let _ = std::fs::remove_file(&tmp); }
     result
+}
+
+#[cfg(any(test, feature = "testing"))]
+static TEST_ATOMIC_DIR_SYNC_EIO: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Fail the next directory sync for this target after the rename has succeeded.
+#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
+pub fn arm_test_atomic_dir_sync_eio(path: PathBuf) {
+    *TEST_ATOMIC_DIR_SYNC_EIO.lock().unwrap() = Some(path);
 }
 
 /// Removes the temp files a [`StagedWrite`] of `path` left behind when the process ended

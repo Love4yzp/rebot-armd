@@ -254,3 +254,77 @@ fn fenced_owner_refuses_lease_mutations_without_blocking_release() {
         "SAFE_HOLD"
     );
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn baseline_directory_sync_eio_keeps_dirty_and_rejects_a_stale_snapshot() {
+    use armd::gripper_calib::{step_baseline_persister_once, step_baseline_persister_with_write_gate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("baseline.json");
+    let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let previous = {
+        let mut inner = supervisor.inner().write().await;
+        let policy = inner.config.gripper_policy.as_ref().unwrap();
+        let mut baseline = FreeTorqueBaseline::new(
+            policy.closed_rad,
+            policy.open_rad,
+            Some(inner.config.active_tool.id.clone()),
+            Some(inner.config.active_tool.config_digest.clone()),
+            Some("calibration-test".into()),
+        );
+        baseline.open_moves = 14;
+        inner.follower = Some("calibration-test".into());
+        inner.gripper_baseline_path = Some(path.clone());
+        inner.gripper_baseline = Some(baseline.clone());
+        inner.gripper_baseline_dirty = true;
+        std::fs::write(&path, serde_json::to_string_pretty(&baseline).unwrap()).unwrap();
+        baseline
+    };
+    let handle = supervisor
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
+        .await
+        .unwrap();
+
+    let old = handle.take_baseline_pending_async().await.unwrap();
+    let (snapshot_ready, ready) = tokio::sync::oneshot::channel();
+    let (resume_stale, resume) = std::sync::mpsc::channel();
+    let sup = supervisor.clone();
+    let stale = tokio::spawn(async move {
+        step_baseline_persister_with_write_gate(
+            &sup,
+            move || {
+                snapshot_ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+            async { panic!("stale baseline was authorized for dispatch") },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready).await.unwrap().unwrap();
+
+    let mut next = previous;
+    next.open_moves = 15;
+    assert!(handle.store_baseline_async(next.clone(), old.generation).await.unwrap());
+    let expected = serde_json::to_string_pretty(&next).unwrap();
+    armd::persist::arm_test_atomic_dir_sync_eio(path.clone());
+    assert!(step_baseline_persister_once(&supervisor).await);
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    let failed = handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(failed.generation, old.generation + 1);
+    assert_eq!(failed.current, Some(next.data_snapshot()));
+    assert!(failed.dirty, "rename alone must not acknowledge the generation");
+
+    resume_stale.send(()).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), stale).await.unwrap().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    assert!(handle.take_baseline_pending_async().await.unwrap().dirty);
+
+    assert!(step_baseline_persister_once(&supervisor).await);
+    let retried = handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(retried.generation, failed.generation);
+    assert_eq!(retried.current, failed.current);
+    assert!(!retried.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), expected.as_bytes());
+    handle.stop_and_join();
+}
