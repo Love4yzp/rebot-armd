@@ -39,6 +39,7 @@ mod servo;
 #[allow(unused_imports)]
 use servo::*;
 pub(crate) mod dispatch;
+mod urgent_stop;
 use dispatch::{
     AdmissionClass, AuthRequirement, DispatchHandler, ExecutorWsRoute, FrameKind, LeaseFreeCtx,
     LeaseRequirement, OwnerDispatchCtx, ReplyPolicy, UrgentEStopCtx, UrgentStopCtx,
@@ -1385,20 +1386,20 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
     let writer_c = ctx.reader_writer.clone();
     ctx.reader_tasks.spawn(async move {
         let _estop_guard = estop_guard;
-        let (reply, cancel_epoch) = match sup.finish_e_stop_checked(ticket).await {
+        let (mut reply, cancel_epoch) = match sup.finish_e_stop_checked(ticket).await {
             Ok((state, epoch)) => (
                 json!({"type":"epoch_sync", "epoch_id":epoch, "safety_state":state}),
                 Some(epoch),
             ),
             Err(err) => {
                 let api: ApiError = err.into();
-                let mut r = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
-                if let Some(id) = req_id {
-                    r["request_id"] = id;
-                }
+                let r = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
                 (r, sup.hub().latest().map(|s| s.obs.epoch_id))
             }
         };
+        if let Some(id) = req_id {
+            reply["request_id"] = id;
+        }
         match reserved {
             Ok(permit) => {
                 permit.send(reply);
@@ -1415,217 +1416,6 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
         }));
     });
     closed
-}
-
-/// Bound urgent Stop reader transition handler (`/api/v1/motion/stop`).
-/// Non-blocking handoff with coalescing; returns `true` iff the writer stop channel is closed.
-fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
-    let permit = match ctx.reader_writer.try_reserve_stop() {
-        Ok(p) => Some(p),
-        Err(mpsc::error::TrySendError::Full(())) => {
-            ctx.reader_writer.trigger_fatal(FatalClose::urgent_queue_full());
-            None
-        }
-        Err(mpsc::error::TrySendError::Closed(())) => return true,
-    };
-    let local_gen = ctx.reader_generation.load(Ordering::SeqCst);
-    let supplied_gen = ctx.value.get("generation").and_then(Value::as_u64).unwrap_or(0);
-    let label_ok = {
-        let lbl = ctx
-            .reader_client_label
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ctx.value
-            .get("client_id")
-            .is_none_or(|id| id.as_str() == lbl.as_deref())
-    };
-    let conn_label = crate::model::HolderLabel::try_new(ctx.reader_connection);
-    let effective_gen = if conn_label.is_some()
-        && local_gen != 0
-        && supplied_gen == local_gen
-        && label_ok
-    {
-        local_gen
-    } else {
-        0
-    };
-    let raw_request_id = ctx.value.get("request_id").cloned().unwrap_or(Value::Null);
-    let parsed_request_id = ctx.value.get("request_id").and_then(Value::as_u64);
-    let epoch = ctx.value.get("epoch_id").and_then(Value::as_u64);
-    let body_error = validate_command_body_common(&ctx.value["body"]).err();
-
-    let dispatch = {
-        let last_req = last_request_get(ctx.reader_last_request);
-        let mut st = ctx
-            .reader_in_flight_stop
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let high_water = match (
-            last_req,
-            st.active.as_ref().and_then(|a| a.pending_max_request_id),
-        ) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        let request_id_valid =
-            parsed_request_id.is_some_and(|id| high_water.is_none_or(|last| id > last));
-        let waiter = CoalescedStopWaiter {
-            raw_request_id,
-            parsed_request_id,
-            request_id_valid,
-            body_error,
-            permit,
-        };
-        if let Some(active) = st.active.as_mut() {
-            if active.lease_generation == effective_gen && active.epoch == epoch {
-                if request_id_valid {
-                    active.pending_max_request_id =
-                        match (active.pending_max_request_id, parsed_request_id) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
-                }
-                if waiter.permit.is_some() || active.waiters.len() < URGENT_OUT_CAPACITY {
-                    active.waiters.push(waiter);
-                }
-                None
-            } else {
-                let stop = crate::rt_core::urgent::UrgentStop {
-                    connection: conn_label.unwrap_or_default(),
-                    lease_generation: effective_gen,
-                    epoch,
-                    request_id: parsed_request_id.unwrap_or(0),
-                    request_id_valid,
-                    body_error,
-                };
-                Some((None, stop, Some(waiter)))
-            }
-        } else {
-            let stop = crate::rt_core::urgent::UrgentStop {
-                connection: conn_label.unwrap_or_default(),
-                lease_generation: effective_gen,
-                epoch,
-                request_id: parsed_request_id.unwrap_or(0),
-                request_id_valid,
-                body_error,
-            };
-            let can_lead = effective_gen != 0 && request_id_valid && body_error.is_none();
-            if can_lead {
-                st.next_leader_id += 1;
-                let leader_id = st.next_leader_id;
-                st.active = Some(ActiveStopBatch {
-                    leader_id,
-                    lease_generation: effective_gen,
-                    epoch,
-                    pending_max_request_id: parsed_request_id,
-                    waiters: vec![waiter],
-                });
-                Some((Some(leader_id), stop, None))
-            } else {
-                Some((None, stop, Some(waiter)))
-            }
-        }
-    };
-
-    if let Some((leader_id, stop, single_waiter)) = dispatch {
-        let take_waiters = |state: &Mutex<InFlightStopState>,
-                            lid: Option<u64>,
-                            single: Option<CoalescedStopWaiter>|
-         -> Vec<CoalescedStopWaiter> {
-            if let Some(id) = lid {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.active.as_ref().is_some_and(|a| a.leader_id == id) {
-                    return st.active.take().map(|b| b.waiters).unwrap_or_default();
-                }
-                Vec::new()
-            } else {
-                single.into_iter().collect()
-            }
-        };
-        match ctx.reader_supervisor.try_enqueue_executor_urgent_stop(stop) {
-            Ok(Some((client, mut rx))) => {
-                let stop_guard = ctx.reader_writer.enter_in_flight_stop();
-                let in_flight_c = ctx.reader_in_flight_stop.clone();
-                let last_req_c = ctx.reader_last_request.clone();
-                let cancel_tx_c = ctx.reader_cancel_tx.clone();
-                let ord_q_c = ctx.reader_ordinary_queue.clone();
-                let writer_c = ctx.reader_writer.clone();
-                ctx.reader_tasks.spawn(async move {
-                    let _stop_guard = stop_guard;
-                    let stop_res = client.await_ticket(&mut rx).await.map_err(ArmError::from);
-                    let waiters = take_waiters(&in_flight_c, leader_id, single_waiter);
-                    deliver_urgent_stop_batch(
-                        waiters,
-                        stop_res,
-                        None,
-                        &last_req_c,
-                        &cancel_tx_c,
-                        &ord_q_c,
-                        &writer_c,
-                    )
-                    .await;
-                });
-            }
-            Ok(None) => {
-                let stop_guard = ctx.reader_writer.enter_in_flight_stop();
-                let sup_c = ctx.reader_supervisor.clone();
-                let in_flight_c = ctx.reader_in_flight_stop.clone();
-                let last_req_c = ctx.reader_last_request.clone();
-                let cancel_tx_c = ctx.reader_cancel_tx.clone();
-                let ord_q_c = ctx.reader_ordinary_queue.clone();
-                let writer_c = ctx.reader_writer.clone();
-                ctx.reader_tasks.spawn(async move {
-                    let _stop_guard = stop_guard;
-                    let mut pre_drained: Option<Vec<Value>> = None;
-                    let stop_res = sup_c
-                        .urgent_stop_with_legacy_hook(stop, |applied_epoch, next_gen| {
-                            // Owner `stop_gen` was already advanced under `inner.write()`;
-                            // notify macro cancellation and drain the ordinary queue atomically.
-                            let _ = cancel_tx_c.send(Some(CancelSignal {
-                                gen: next_gen,
-                                code: "STOPPED",
-                                epoch: Some(applied_epoch),
-                            }));
-                            pre_drained =
-                                Some(ord_q_c.drain_cancellable("STOPPED", Some(applied_epoch)));
-                        })
-                        .await;
-                    let waiters = take_waiters(&in_flight_c, leader_id, single_waiter);
-                    deliver_urgent_stop_batch(
-                        waiters,
-                        stop_res,
-                        pre_drained,
-                        &last_req_c,
-                        &cancel_tx_c,
-                        &ord_q_c,
-                        &writer_c,
-                    )
-                    .await;
-                });
-            }
-            Err(err) => {
-                let api = ApiError::from(err);
-                let waiters = take_waiters(ctx.reader_in_flight_stop, leader_id, single_waiter);
-                for w in waiters {
-                    let reply = format_urgent_stop_outcome(
-                        &w.raw_request_id,
-                        w.parsed_request_id,
-                        ctx.reader_last_request,
-                        Err(&api),
-                    );
-                    match w.permit {
-                        Some(permit) => {
-                            permit.send(reply);
-                        }
-                        None => {
-                            let _ = ctx.reader_writer.try_send_stop_best_effort(reply);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 /// `command_ack` carrying the fields of `reply`.
@@ -2012,6 +1802,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
         let mut max_granted_gen: u64 = 0;
         let mut estop_replies_delivered: u64 = 0;
         let mut deferred_losses: VecDeque<(u64, Message)> = VecDeque::new();
+        let mut hold_updates = tokio::time::interval(writer_supervisor.safe_hold_poll_period());
+        hold_updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pending_latest_telemetry: Option<crate::model::ArmObservation> = None;
         let (mut rev_closed, mut estop_closed, mut stop_closed, mut auth_closed, mut ord_closed) =
             (false, false, false, false, false);
@@ -2235,6 +2027,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 },
                 _ = std::future::ready(()), if pending_latest_telemetry.is_some() => {
                     if let Some(mut obs) = pending_latest_telemetry.take() {
+                        if obs.safe_hold.is_none() && writer_supervisor.safety_route().is_some() {
+                            continue;
+                        }
                         // Suppress any buffered or lag-resynced `running` snapshot whose action
                         // already terminated via a synthetic post-publish terminal frame.
                         if obs.action.as_ref().is_some_and(|a| {
@@ -2244,8 +2039,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             continue;
                         }
                         if let Some(rate) = obs_rate {
-                            if !rate.due(last_sent, obs.timestamp) { continue; }
-                            last_sent = Some(obs.timestamp);
+                            let stamp = if obs.safe_hold.is_some() {
+                                writer_supervisor.observation_elapsed()
+                            } else {
+                                obs.timestamp
+                            };
+                            if !rate.due(last_sent, stamp) { continue; }
+                            last_sent = Some(stamp);
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
                         if let Some(text) = boot::observation_text(&obs) {
@@ -2262,6 +2062,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 break;
                             }
                         }
+                    }
+                },
+                _ = hold_updates.tick() => {
+                    if let Some(obs) = writer_supervisor.safe_hold_observation() {
+                        pending_latest_telemetry = Some(obs);
                     }
                 },
                 observation = telemetry.recv() => match observation {
@@ -2325,6 +2130,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             unreachable!("FrameKind::Heartbeat must bind DispatchHandler::Heartbeat");
         };
         while let Some(value) = hb_slot.pop().await {
+            if hb_supervisor.safety_route().is_some() {
+                continue;
+            }
             if hb_reg_rx.borrow().is_none() {
                 let _ = hb_reg_rx.wait_for(|v| v.is_some()).await;
             }
@@ -2355,6 +2163,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     let reader_in_flight_stop = in_flight_stop.clone();
     let reader_ordinary_queue = ordinary_queue.clone();
     let reader_heartbeat_slot = heartbeat_slot.clone();
+    let reader_ws_auth = ws_auth.clone();
     let reader_auth_in_tx = auth_in_tx;
     let reader_tasks = tasks.clone();
     let reader_cancel_tx = cancel_tx.clone();
@@ -2426,6 +2235,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 let mut ctx = UrgentStopCtx {
                     value: &value,
                     reader_supervisor: &reader_supervisor,
+                    reader_ws_auth: &reader_ws_auth,
+                    reader_conn_id,
                     reader_connection: &reader_connection,
                     reader_generation: &reader_generation,
                     reader_client_label: &reader_client_label,
@@ -2613,8 +2424,10 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             let raw_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
             let (frame_kind, entry) = dispatch::classify(&value);
             let fault_avail = entry.map_or(crate::api::routes::FaultAvailability::Fenced, |e| e.fault);
-            if recv_supervisor.internal_fault_fenced()
-                && fault_avail == crate::api::routes::FaultAvailability::Fenced
+            let safe_hold_fenced = recv_supervisor.safety_route().is_some()
+                && entry.is_none_or(|e| e.safe_hold() == crate::api::routes::SafeHoldAvailability::Fenced);
+            if safe_hold_fenced || (recv_supervisor.internal_fault_fenced()
+                && fault_avail == crate::api::routes::FaultAvailability::Fenced)
             {
                 let mut reply = json!({
                     "type": "command_reject",

@@ -262,6 +262,9 @@ impl ArmSupervisor {
     /// in flight, waits up to a bounded 200 ms window for handoff to settle before registering.
     pub async fn register_ws_connection(&self, conn_id: u64) -> Result<(), ArmError> {
         use crate::rt_core::requests::lease::ConnLifecycleError;
+        if self.safety_route().is_some() {
+            return Err(executor_unavailable());
+        }
         let deadline = Instant::now() + Duration::from_millis(200);
         let mode = loop {
             let m = self.owner_mode();

@@ -1548,7 +1548,7 @@ impl StateHub {
         let _ = self.boot_instant.set(start_time);
     }
 
-    fn boot_instant(&self) -> Instant {
+    pub(crate) fn boot_instant(&self) -> Instant {
         self.boot_instant
             .get()
             .copied()

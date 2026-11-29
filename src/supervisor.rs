@@ -39,6 +39,7 @@ mod resting_thermal;
 mod shutdown_park;
 mod diagnostics;
 mod shutdown;
+mod safe_hold_route;
 mod ws_lease;
 mod ws_torque;
 mod j7_output;

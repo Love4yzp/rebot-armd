@@ -1,0 +1,322 @@
+use super::*;
+use crate::model::{ArmObservation, EnableState, SafeHoldObservation, SafeHoldTorqueEvidence};
+use crate::rt_core::publish::{SampleMeta, Snapshot};
+use crate::rt_core::safe_hold::{SafeHoldControl, SafeHoldSample};
+use crate::rt_core::urgent::{UrgentStop, UrgentStopOutcome};
+
+pub(crate) struct SafeHoldRoute {
+    control: Arc<SafeHoldControl>,
+    owner: crate::model::EffectiveOwner,
+    owner_reason: crate::model::OwnerReason,
+}
+
+impl ArmSupervisor {
+    pub(crate) fn safety_route(&self) -> Option<SafeHoldRoute> {
+        let (owner, owner_reason, endpoint) = self.owner_routing_snapshot();
+        let (control, detached) = match endpoint {
+            WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (safe_hold, true),
+            WriterEndpoint::Executor(handle) => (handle.safe_hold_control(), false),
+            WriterEndpoint::Legacy { safe_hold, .. } => (safe_hold, false),
+            WriterEndpoint::Transferring => return None,
+        };
+        ((detached || control.is_active()) && !control.is_exited()).then_some(SafeHoldRoute {
+            control,
+            owner,
+            owner_reason,
+        })
+    }
+
+    fn render_hold_observation(
+        &self,
+        route: &SafeHoldRoute,
+        sample: Option<SafeHoldSample>,
+        now: Instant,
+    ) -> ArmObservation {
+        let hold = &route.control;
+        let sample_valid = sample.is_some_and(|s| now <= s.at + s.period * 2);
+        let mut obs = ArmObservation::blank();
+        obs.timestamp = sample
+            .map_or(now, |s| s.at)
+            .saturating_duration_since(self.hub.boot_instant())
+            .as_secs_f64();
+        obs.safety_state = SafetyState::EStop;
+        obs.epoch_id = self.estop_epoch();
+        obs.is_torqued = sample.is_none_or(|s| !sample_valid || s.is_torqued_at(now));
+        obs.effective_owner = route.owner;
+        obs.owner_reason = route.owner_reason;
+        let mut diag = SafeHoldObservation {
+            reason: hold.reason(),
+            writer_sequence: sample.map_or(0, |s| s.tick),
+            sample_age_ms: sample.map(|s| millis(now.saturating_duration_since(s.at))),
+            sample_valid,
+            unheld_axis_mask: self.hub.service_identity().map_or(0, |id| {
+                (1u64 << id.dof.min(crate::rt_core::mailbox::MAX_DOF)) - 1
+            }),
+            stop_requested: hold.endpoint.stops.current(),
+            estop_requested: self.estop_state.requested_count(),
+            ..SafeHoldObservation::default()
+        };
+        if let Some(sample) = sample {
+            Self::apply_hold_sample(&mut obs, &mut diag, sample, now);
+        }
+        obs.safe_hold = Some(diag);
+        obs
+    }
+
+    pub(super) fn safe_hold_snapshot(&self, route: &SafeHoldRoute) -> Arc<Snapshot> {
+        let sample = route.control.endpoint.latest();
+        let now = Instant::now();
+        let at = sample.map_or(now, |s| s.at);
+        let valid_until = sample.map_or(at, |s| s.at + s.period * 2);
+        let obs = self.render_hold_observation(route, sample, now);
+        let epoch = obs.epoch_id;
+        let tick = sample.map_or(0, |s| s.tick);
+        let mut previous = self.hub.latest().as_deref().cloned();
+        let mut rt = previous
+            .as_mut()
+            .map_or_else(Default::default, |s| std::mem::take(&mut s.rt));
+        rt.owner.control_release_seq = tick;
+        rt.owner.feedback_valid = obs.feedback_valid;
+        rt.owner.is_torqued = obs.is_torqued;
+        rt.owner.motion_active = false;
+        rt.owner.active_lease_present = false;
+        rt.owner.authority.epoch = epoch;
+        rt.owner.authority.lease_generation = 0;
+        rt.lease_generation = 0;
+        rt.positions.clone_from(&obs.positions);
+        rt.velocities.clone_from(&obs.velocities);
+        rt.feedback_instants.clear();
+        rt.feedback_seqs.clear();
+        rt.feedback_queue_bounds.clear();
+        rt.stop_generation = sample.map_or(0, |s| s.stop_applied);
+        rt.owner.authority.stop_generation = rt.stop_generation;
+        if let Some(s) = sample {
+            rt.feedback_instants.extend(
+                s.ages[..s.dof]
+                    .iter()
+                    .map(|age| age.and_then(|age| s.at.checked_sub(age))),
+            );
+            rt.feedback_seqs.extend_from_slice(&s.sequences[..s.dof]);
+        }
+        if let Some(identity) = self.hub.service_identity() {
+            rt.owner.arm = identity.arm;
+            rt.owner.boot = identity.boot;
+            rt.boot_id = identity.boot;
+            rt.owner.tool_digest_hash = identity.tool_digest_hash;
+            rt.owner.calibration_revision = identity.calibration_revision;
+        }
+        let mut owner = previous.as_ref().map_or_else(Default::default, |s| s.owner);
+        owner.control_frequency_hz = self.control_frequency_hz;
+        owner.epoch = epoch;
+        owner.is_torqued = obs.is_torqued;
+        owner.motion_active = false;
+        owner.e_stop_latched = true;
+        owner.safety_stopped = true;
+        owner.safety_recoverable = false;
+        owner.lease_generation = 0;
+        owner.lease_owner = None;
+        owner.lease_owner_conn_id = 0;
+        owner.lease_label = None;
+        owner.lease_expires_at = None;
+        owner.stop_generation = rt.stop_generation;
+        Arc::new(Snapshot {
+            meta: SampleMeta {
+                seq: tick,
+                generation: previous.as_ref().map_or(0, |s| s.meta.generation),
+                sampled_at: at,
+                valid_until,
+            },
+            obs,
+            owner,
+            rt,
+            policy_diag_seq: 0,
+            action_diag_seq: 0,
+        })
+    }
+
+    fn apply_hold_sample(
+        obs: &mut ArmObservation,
+        diag: &mut SafeHoldObservation,
+        sample: SafeHoldSample,
+        now: Instant,
+    ) {
+        use crate::driver::{rt_contract::TorqueReg, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+        obs.driver_capabilities = sample.capabilities;
+        obs.loads = sample.loads.map(|loads| loads[..sample.dof].to_vec());
+        for (i, s) in sample.states[..sample.dof].iter().enumerate() {
+            obs.positions.push(s.position);
+            obs.velocities.push(s.velocity);
+            obs.torques.push(s.torque);
+            obs.temperatures.push(s.temperature);
+            let instant = sample.ages[i].and_then(|age| sample.at.checked_sub(age));
+            obs.feedback_age_ms
+                .push(instant.map(|at| millis(now.saturating_duration_since(at))));
+            let axis = sample.torque[i];
+            diag.torque_evidence.push(SafeHoldTorqueEvidence {
+                state: match axis.state {
+                    TorqueReg::On => EnableState::Enabled,
+                    TorqueReg::Off => EnableState::Disabled,
+                    TorqueReg::Unknown => EnableState::Unknown,
+                },
+                age_ms: axis.at.map(|at| millis(now.saturating_duration_since(at))),
+                request_sequence: axis.request_seq,
+                last_torque_tx_sequence: axis.last_torque_tx_seq,
+                reads: axis.reads,
+            });
+        }
+        diag.feedback_sequences
+            .extend_from_slice(&sample.sequences[..sample.dof]);
+        diag.held_axis_mask = sample.held_mask;
+        diag.unheld_axis_mask = ((1u64 << sample.dof) - 1) & !sample.held_mask;
+        diag.thermal_tripped = sample.thermal;
+        diag.thermal_disable_confirmed = sample.thermal_disable_confirmed;
+        diag.bus_loss = sample.bus_loss;
+        diag.stop_applied = sample.stop_applied;
+        diag.estop_applied = sample.estop_applied;
+        obs.feedback_valid = diag.sample_valid
+            && sample.feedback_valid
+            && sample.ages[..sample.dof].iter().all(|age| {
+                age.is_some_and(|age| {
+                    age.saturating_add(now.saturating_duration_since(sample.at))
+                        <= STOPPED_DISABLE_FEEDBACK_MAX_AGE
+                })
+            });
+        obs.enable_state = if diag
+            .torque_evidence
+            .iter()
+            .any(|a| a.state == EnableState::Enabled)
+        {
+            EnableState::Enabled
+        } else if obs.is_torqued {
+            EnableState::Unknown
+        } else {
+            EnableState::Disabled
+        };
+        if !diag.sample_valid {
+            obs.enable_state = EnableState::Unknown;
+        }
+    }
+
+    pub(crate) fn observation_elapsed(&self) -> f64 {
+        self.hub.boot_instant().elapsed().as_secs_f64()
+    }
+
+    pub(crate) fn safe_hold_poll_period(&self) -> Duration {
+        (self.wait_bound() / 2).max(Duration::from_millis(1))
+    }
+
+    pub(crate) fn safe_hold_observation(&self) -> Option<ArmObservation> {
+        let route = self.safety_route()?;
+        let sample = route.control.endpoint.latest();
+        Some(self.render_hold_observation(&route, sample, Instant::now()))
+    }
+
+    pub(super) async fn wait_safe_hold_estop(
+        &self,
+        route: SafeHoldRoute,
+        req: u64,
+    ) -> Result<(SafetyState, u64), ArmError> {
+        // Executor acknowledgements already pinned before the handover retain
+        // their original epoch. Pending requests follow the SAFE-HOLD writer.
+        let prior = self
+            .estop_reg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve_applied(req);
+        if let Some(result) = prior {
+            return result;
+        }
+        let bound = self.hold_ack_bound(&route);
+        self.wait_hold_sample(&route, bound, |s| s.estop_applied >= req).await
+            .map(|_| (SafetyState::EStop, self.estop_epoch()))
+            .ok_or_else(|| ArmError::Rejected {
+                status: 503,
+                code: "ESTOP_UNCONFIRMED".into(),
+                message: format!(
+                    "E-stop is latched. SAFE-HOLD writer did not acknowledge within {} ms. Support the arm and cut arm power.",
+                    millis(bound)
+                ),
+            })
+    }
+
+    pub(crate) async fn stop_in_safe_hold(
+        &self,
+        route: SafeHoldRoute,
+        stop: UrgentStop,
+        authenticated: bool,
+    ) -> Result<UrgentStopOutcome, ArmError> {
+        if !authenticated {
+            return Err(ArmError::Rejected {
+                status: 403,
+                code: "AUTH_REQUIRED".into(),
+                message: "Authentication required for Stop in SAFE-HOLD".into(),
+            });
+        }
+        if !stop.request_id_valid {
+            return Ok(UrgentStopOutcome::InvalidRequestId);
+        }
+        let epoch = self.estop_epoch();
+        if let Some(message) = stop.body_error {
+            return Ok(UrgentStopOutcome::InvalidBody { message, epoch });
+        }
+        let generation = route.control.endpoint.stops.request();
+        let sample = self
+            .wait_hold_sample(&route, self.hold_ack_bound(&route), |s| {
+                s.stop_applied >= generation
+            })
+            .await
+            .ok_or_else(|| ArmError::Rejected {
+                status: 503,
+                code: "STOP_UNCONFIRMED".into(),
+                message: format!(
+                    "SAFE-HOLD writer did not acknowledge Stop ({:?})",
+                    route.control.reason()
+                ),
+            })?;
+        Ok(UrgentStopOutcome::Applied {
+            stop_generation: generation,
+            applied_to_motion: false,
+            epoch,
+            safety_state: Arc::new(SafetyState::EStop),
+            is_torqued: sample.is_torqued_at(Instant::now()),
+            control_mode_gravity_comp: false,
+        })
+    }
+
+    fn hold_ack_bound(&self, route: &SafeHoldRoute) -> Duration {
+        let tick_bound = route
+            .control
+            .endpoint
+            .latest()
+            .map_or_else(|| self.wait_bound(), |s| s.period * 2);
+        tick_bound + crate::rt_core::ops::RX_TIME_BUDGET
+    }
+
+    async fn wait_hold_sample(
+        &self,
+        route: &SafeHoldRoute,
+        bound: Duration,
+        applied: impl Fn(crate::rt_core::safe_hold::SafeHoldSample) -> bool,
+    ) -> Option<crate::rt_core::safe_hold::SafeHoldSample> {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            if let Some(sample) = route.control.endpoint.latest().filter(|s| applied(*s)) {
+                return Some(sample);
+            }
+            if route.control.is_exited() || tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(1)),
+            )
+            .await;
+        }
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests;

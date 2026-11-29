@@ -72,6 +72,11 @@ impl EstopRegistry {
         None
     }
 
+    pub(crate) fn resolve_applied(&mut self, req: u64) -> Option<EstopResult> {
+        self.pop_acks_and_overflow();
+        self.check_resolved(req)
+    }
+
     pub(crate) fn register_or_resolve(&mut self, req: u64) -> EstopWait {
         self.pop_acks_and_overflow();
         if let Some(res) = self.check_resolved(req) {

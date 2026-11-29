@@ -261,6 +261,8 @@ pub(super) struct UrgentEStopCtx<'a> {
 pub(super) struct UrgentStopCtx<'a> {
     pub(super) value: &'a Value,
     pub(super) reader_supervisor: &'a Arc<ArmSupervisor>,
+    pub(super) reader_ws_auth: &'a super::WsAuth,
+    pub(super) reader_conn_id: u64,
     pub(super) reader_connection: &'a str,
     pub(super) reader_generation: &'a AtomicU64,
     pub(super) reader_client_label: &'a Mutex<Option<String>>,
@@ -583,6 +585,16 @@ pub(crate) struct DispatchEntry {
 }
 
 impl DispatchEntry {
+    pub(super) fn safe_hold(&self) -> crate::api::routes::SafeHoldAvailability {
+        use crate::api::routes::SafeHoldAvailability;
+        match self.handler {
+            DispatchHandler::UrgentEStop(_) | DispatchHandler::UrgentStop(_) | DispatchHandler::Auth(_) => {
+                SafeHoldAvailability::Allowed
+            }
+            _ => SafeHoldAvailability::Fenced,
+        }
+    }
+
     /// Projects this WS dispatch row into the unified [`crate::api::routes::RouteSpec`].
     pub(crate) fn route_spec(&self) -> crate::api::routes::RouteSpec {
         use crate::api::routes::{LeasePolicy, OperatorPolicy, RouteSpec};
@@ -611,6 +623,7 @@ impl DispatchEntry {
             lease,
             fault: self.fault,
             owner_unavailable: crate::api::routes::OwnerUnavailableAvailability::Fenced,
+            safe_hold: self.safe_hold(),
         }
     }
 }
@@ -643,7 +656,7 @@ const CORE_ENTRIES: &[DispatchEntry] = &[
     },
     DispatchEntry {
         key: DispatchKey::command("/api/v1/motion/stop"),
-        handler: DispatchHandler::UrgentStop(super::handle_urgent_stop_frame),
+        handler: DispatchHandler::UrgentStop(super::urgent_stop::handle_urgent_stop_frame),
         handler_name: "ws::handle_urgent_stop_frame",
         admission: AdmissionClass::UrgentStop,
         lease: LeaseRequirement::Required,

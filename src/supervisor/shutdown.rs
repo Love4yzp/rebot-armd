@@ -394,9 +394,13 @@ impl ArmSupervisor {
 
     pub(super) async fn await_estop_waiter(
         &self,
+        req: u64,
         mut rx: tokio::sync::oneshot::Receiver<Result<(SafetyState, u64), ArmError>>,
     ) -> Result<(SafetyState, u64), ArmError> {
         loop {
+            if let Some(route) = self.safety_route() {
+                return self.wait_safe_hold_estop(route, req).await;
+            }
             match tokio::time::timeout(Duration::from_millis(2), &mut rx).await {
                 Ok(Ok(res)) => return res,
                 Ok(Err(_)) => {
@@ -461,6 +465,9 @@ impl ArmSupervisor {
         ticket: CheckedEstopTicket,
     ) -> Result<(SafetyState, u64), ArmError> {
         let CheckedEstopTicket { req, mode } = ticket;
+        if let Some(route) = self.safety_route() {
+            return self.wait_safe_hold_estop(route, req).await;
+        }
         // Off-reader waiter registration / early-ACK resolution (never runs on WS reader).
         let wait = self
             .estop_reg
@@ -474,7 +481,7 @@ impl ArmSupervisor {
         match mode {
             OWNER_EXECUTOR => {
                 self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).drain();
-                self.await_estop_waiter(rx).await
+                self.await_estop_waiter(req, rx).await
             }
             OWNER_LEGACY | OWNER_TRANSFERRING => {
                 if let Ok(res) = rx.try_recv() {
@@ -499,10 +506,13 @@ impl ArmSupervisor {
                 if let Ok(res) = rx.try_recv() {
                     return res;
                 }
+                if let Some(route) = self.safety_route() {
+                    return self.wait_safe_hold_estop(route, req).await;
+                }
                 match self.owner_mode() {
                     OWNER_EXECUTOR => {
                         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).drain();
-                        self.await_estop_waiter(rx).await
+                        self.await_estop_waiter(req, rx).await
                     }
                     _ => {
                         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner()).cancel_waiter(
@@ -561,6 +571,9 @@ impl ArmSupervisor {
         ArmError,
     > {
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::try_enqueue_executor_urgent_stop");
+        if self.safety_route().is_some() {
+            return Ok(None);
+        }
         match self.owner_mode() {
             OWNER_LEGACY => Ok(None),
             OWNER_EXECUTOR => {
@@ -583,7 +596,7 @@ impl ArmSupervisor {
         &self,
         stop: crate::rt_core::urgent::UrgentStop,
     ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
-        self.urgent_stop_with_legacy_hook(stop, |_, _| {}).await
+        self.urgent_stop_with_legacy_hook(stop, true, |_, _| {}).await
     }
 
     /// Like [`Self::urgent_stop`], running `on_legacy_applied(epoch, stop_gen)` strictly inside
@@ -591,10 +604,14 @@ impl ArmSupervisor {
     pub(crate) async fn urgent_stop_with_legacy_hook(
         &self,
         stop: crate::rt_core::urgent::UrgentStop,
+        safe_hold_authorized: bool,
         on_legacy_applied: impl FnOnce(u64, u64),
     ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
         use crate::rt_core::urgent::UrgentStopOutcome;
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::urgent_stop");
+        if let Some(route) = self.safety_route() {
+            return self.stop_in_safe_hold(route, stop, safe_hold_authorized).await;
+        }
         match self.owner_mode() {
             OWNER_EXECUTOR => {
                 let h = self.executor_handle().ok_or_else(executor_unavailable)?;
@@ -638,6 +655,9 @@ impl ArmSupervisor {
                     });
                 }
                 drop(guard);
+                if let Some(route) = self.safety_route() {
+                    return self.stop_in_safe_hold(route, stop, safe_hold_authorized).await;
+                }
                 if self.owner_mode() == OWNER_EXECUTOR {
                     let h = self.executor_handle().ok_or_else(executor_unavailable)?;
                     h.urgent_stop_async(stop).await.map_err(ArmError::from)
