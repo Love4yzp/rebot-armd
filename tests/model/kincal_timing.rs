@@ -3,7 +3,7 @@
 //! (`ArmModel::with_correction`), so a correction must not make FK / IK slower.
 //!
 //! Numbers are meaningful in a release build:
-//! `cargo test --release --test test_kincal_timing -- --nocapture`. The debug build only
+//! `cargo test --release --features testing --test model kincal_timing:: -- --nocapture`. The debug build only
 //! prints them; the release build also checks the ratio.
 use std::hint::black_box;
 use std::time::Instant;

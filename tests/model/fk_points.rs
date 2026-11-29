@@ -1,6 +1,6 @@
 //! Forward-kinematics reference points shared with the cockpit 3D view check
 //! (scripts/view3d_shots.mjs compares the rendered end_link with these within 5 mm).
-//! Regenerate the fixture with `FK_FIXTURE_REGEN=1 cargo test --test test_fk_points`.
+//! Regenerate the fixture with `FK_FIXTURE_REGEN=1 cargo test --features testing --test model fk_points::`.
 use armd::kinematics::fk;
 
 const Q: [[f64; 6]; 5] = [

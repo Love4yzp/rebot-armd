@@ -1,7 +1,7 @@
 //! Release-build RT workspace budget host baseline regression and zero-allocation gate (V5).
 //!
 //! Run in release mode to measure host baseline timings and verify `(0, 0)` RT heap allocations:
-//! `cargo test --release --test test_workspace_certificate_bench -- --nocapture --test-threads=1`
+//! `cargo test --release --features testing --test test_workspace_certificate_bench -- --nocapture --test-threads=1`
 //!
 //! Device SG2002 latency gating lives in `tools/rt-bench/` + `scripts/rt_bench_device.sh` (V5);
 //! `host*4` proxy assertions have been removed.

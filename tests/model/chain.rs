@@ -210,7 +210,7 @@ fn chain_spec_errors_are_reported() {
 }
 
 /// Per-tick gravity cost, built-in vs chain. Run with
-/// `cargo test --release --test test_chain -- --ignored --nocapture gravity_cost`.
+/// `cargo test --release --features testing --test model chain:: -- --ignored --nocapture gravity_cost`.
 #[test]
 #[ignore]
 fn gravity_cost() {

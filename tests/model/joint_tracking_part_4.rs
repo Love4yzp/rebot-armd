@@ -964,7 +964,7 @@ fn tracking_rest_reference_age_spans_oldest_reference_reply() {
 // Reusable before a real-arm enable (docs/simulation.md, "Joint tracking A/B check"):
 //   scripts/tracking_lead_sim.sh [profile.json] [plant taus]
 // = REBOT_TRACKING_PROFILE=<profile.json> REBOT_TRACKING_PLANT_TAU=0.68,0.65,0.71,0.17,0,0,0 \
-//   cargo test --locked --test test_joint_tracking tracking_lead_b601_joint_move_ab -- --nocapture
+//   cargo test --locked --features testing --test model joint_tracking::tracking_lead_b601_joint_move_ab -- --nocapture
 // ---------------------------------------------------------------------------------------------
 
 const B601_PROFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/kits/recamera-b601dm/profile/rebot-b601dm.json");

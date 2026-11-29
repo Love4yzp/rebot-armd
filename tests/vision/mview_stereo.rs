@@ -168,7 +168,7 @@ fn repeated_texture_along_the_epipolar_lines_is_rejected_as_ambiguous() {
 }
 
 /// Compute time of one measurement (3 and 5 views) and of a 640x640 snapshot decode. On the
-/// host: `cargo test --release --test test_mview_stereo bench -- --ignored --nocapture`.
+/// host: `cargo test --release --features testing --test vision bench -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_compute_and_decode() {

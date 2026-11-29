@@ -1,5 +1,5 @@
 //! Pinhole ray-casting renderer of a textured table plane with boxes on it, for the
-//! motion-stereo tests (tests/test_mview_stereo.rs, tests/test_measure_multiview/main.rs).
+//! motion-stereo tests (tests/vision/mview_stereo.rs, tests/test_measure_multiview/main.rs).
 #![allow(dead_code)]
 use armd::kinematics::{self, Vec3};
 use armd::mview_stereo::{Camera, Gray};

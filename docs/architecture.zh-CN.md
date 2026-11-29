@@ -73,7 +73,7 @@ rebot-armd 分三层。核心可在任何受支持的控制器上运行；套件
 
 - 内置 URDF 校验：使用 `RebotDevArm` 时模型编译在 armd 内，armd 在固定路径（`assets/`、`/usr/share/rebot-teleop/assets/`、`/usr/share/rebot-teleop/`）校验 `reBot-DevArm_gripper.urdf` 的 sha256；reCamera 套件的 deb 负责安装该文件。该路径不是 profile 字段；需要从自定路径读取 URDF 的 profile 使用 `Urdf` + `urdf`。
 
-`Urdf` 的手臂模型（`src/urdf.rs`、`src/chain.rs`）：`base_link -> tip_link` 的链，含 1..8 个转动关节；固定关节并入相邻变换；挂在链外的连杆（手指）按关节位置 0 计入重力。链提供 FK、几何雅可比、阻尼最小二乘 IK 和重力力矩。`tests/test_chain.rs` 用 B601-DM 的 URDF 建链，在随机关节向量上与内置模型对比（FK 6e-16 m，IK 2e-12 rad，重力 1e-14 N·m）。各功能的要求：
+`Urdf` 的手臂模型（`src/urdf.rs`、`src/chain.rs`）：`base_link -> tip_link` 的链，含 1..8 个转动关节；固定关节并入相邻变换；挂在链外的连杆（手指）按关节位置 0 计入重力。链提供 FK、几何雅可比、阻尼最小二乘 IK 和重力力矩。`tests/model/chain.rs` 用 B601-DM 的 URDF 建链，在随机关节向量上与内置模型对比（FK 6e-16 m，IK 2e-12 rad，重力 1e-14 N·m）。各功能的要求：
 
 | 功能 | 要求 |
 |---|---|

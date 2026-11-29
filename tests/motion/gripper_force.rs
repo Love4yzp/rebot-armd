@@ -512,7 +512,7 @@ mod policy_stream {
 
     /// The incident profile through policy targets (stream contact regulator off): the cap
     /// latches, the jaw command stays at the latch position while the policy keeps asking for
-    /// closed, the finger survives. With the regulator: tests/test_gripper_force.rs
+    /// closed, the finger survives. With the regulator: tests/motion/gripper_force.rs
     /// rigid_policy_stream_is_regulated.
     #[test]
     fn incident_policy_stream_is_capped() {

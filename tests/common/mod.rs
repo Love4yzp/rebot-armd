@@ -1,4 +1,4 @@
-//! Shared WS helpers for the integration tests (same pattern as tests/test_api_and_mock.rs).
+//! Shared WS helpers for the integration tests (same pattern as tests/api/api_and_mock.rs).
 #![allow(dead_code)]
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};

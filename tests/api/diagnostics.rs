@@ -105,7 +105,7 @@ fn thread_cpu() -> Duration {
 
 /// CPU cost of the black box per second of a torqued arm: 50 observations taken from the
 /// broadcast (clone + sampler), 5 lines formatted, written and fdatasync'ed.
-/// `cargo test --release --test test_diagnostics -- --ignored --nocapture`
+/// `cargo test --release --features testing --test api diagnostics:: -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn blackbox_cpu_cost() {

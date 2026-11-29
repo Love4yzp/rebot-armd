@@ -2,7 +2,7 @@
 //! (assets/reBot-DevArm_gripper.urdf, base_link -> joint1..joint6 -> end_joint -> end_link).
 //!
 //! A faithful f64 port of the cockpit's `VIK` block (src/api/index.html, `/* VIEW-IK-BEGIN */`)
-//! and the `CALM` rotation helpers it uses; `tests/test_kinematics.rs` cross-checks it against
+//! and the `CALM` rotation helpers it uses; `tests/model/kinematics.rs` cross-checks it against
 //! values the JS produces (`tests/fixtures/vik_samples.json`).
 //!
 //! Conventions

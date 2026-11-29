@@ -226,7 +226,7 @@ later joint individually. All register writes are RAM only.
    feedback ages, clipping, current and temperature, and the worst-case loop latency
    (`worst_latency_ms`: scheduling, RX queue and TX to the wire; SocketCAN `flush` does not bound
    wire time, so measure it on the bus).
-4. **Gates** (design section 4, the same metrics as `tests/test_mit_plant.rs`):
+4. **Gates** (design section 4, the same metrics as `tests/drivers/mit_plant.rs`):
    - hold: within 2.0-4.5 s after each move, the maximum |Δq| over sample pairs at most 1 s apart
      ≤ 1.0 mrad for every creep3 pose and both repetitions; incomplete telemetry is a failure;
    - tracking: moving RMS nominal-vs-measured ≤ 50 % of the matched POS_VEL run;
@@ -251,7 +251,7 @@ A motor or software zero of the joint marks the record invalidated; requalify af
 
 ## What the plant model says (not a measurement)
 
-`tests/test_mit_plant.rs` models one wrist joint (gear 10, POS_VEL lag Gr/54, PI velocity loop,
+`tests/drivers/mit_plant.rs` models one wrist joint (gear 10, POS_VEL lag Gr/54, PI velocity loop,
 14-bit encoder, stiction, Coulomb and viscous friction) and compares POS_VEL with MIT PD at the
 J5 ceilings (kp 10, kd 0.3). Results depend on the assumed velocity-loop bandwidth and friction:
 

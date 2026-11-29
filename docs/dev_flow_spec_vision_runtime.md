@@ -620,7 +620,7 @@ C++ (`kits/recamera-b601dm/vision/tests`, no SDK; pattern of `aruco-detector/tes
 
 Rust:
 - `src/api/proxy.rs` tests for the new routes (parse/forward as `:421-464`).
-- grasp: `tests/test_grasp` simulated `DetectionSource` with `hold/release`, release on every outcome,
+- grasp: `tests/grasp/grasp.rs` simulated `DetectionSource` with `hold/release`, release on every outcome,
   404 fallback to enable/restore, 409 -> `DETECTION_UNAVAILABLE`.
 - observation `vision` fields present and `null` without a service; schema `capabilities.vision.modes`
   present (version 2).

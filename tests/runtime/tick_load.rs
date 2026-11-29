@@ -6,7 +6,7 @@
 //! reader can be preempted while it holds the supervisor lock. Prints
 //! `GET /api/v1/diagnostics/tick` as JSON. Timing dependent, so ignored by default:
 //!
-//! `cargo test --test test_tick_load -- --ignored --nocapture`
+//! `cargo test --features testing --test runtime tick_load:: -- --ignored --nocapture`
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

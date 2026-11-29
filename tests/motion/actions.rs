@@ -302,7 +302,7 @@ fn blocked_arm_fails_tracking_stall_without_a_fault() {
 }
 
 /// Planning time on this machine. On the device:
-/// cargo test --release --test test_actions bench_plan -- --ignored --nocapture
+/// cargo test --release --features testing --test motion bench_plan -- --ignored --nocapture
 #[test]
 #[ignore]
 fn bench_plan() {

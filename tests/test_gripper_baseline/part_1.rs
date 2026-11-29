@@ -43,7 +43,7 @@ enum Finger {
     /// New finger: the measured shape x 1.3 (0.6 N·m near open), closing 4 % higher, noise
     /// ±0.06 N·m per tick (peaks about 0.7 N·m).
     New,
-    /// Old finger (2026-11-20): 0.40 N·m whatever the position (as `test_gripper_force`).
+    /// Old finger (2026-11-20): 0.40 N·m whatever the position (as `motion::gripper_force`).
     Old,
     /// B601-DM 1.6.0-dev5 run (2026-11-24, 0.3 rad/s, empty jaws): opens peak 0.63-0.69 N·m,
     /// closes 0.72-0.79 N·m near open: the measured shape x 1.35 opening (0.66 at -6.0), closing
@@ -76,7 +76,7 @@ enum Load {
     /// Banana-like soft object from `.0`: the jaw keeps following the command into it; the
     /// object pushes back `k1` N·m/rad for the first 0.3 rad, then `k2` beyond.
     Soft(f32, f32, f32),
-    /// 2026-11-20 incident (test_gripper_force): from -1.75 rad the torque rises 0.85 -> 5.0 N·m
+    /// 2026-11-20 incident (motion::gripper_force): from -1.75 rad the torque rises 0.85 -> 5.0 N·m
     /// at -0.5 rad while the jaw keeps moving at ~1 rad/s; at 5 N·m the finger breaks.
     Incident,
     /// Rigid obstacle outside the jaws at `.0` while opening (stiffness `.1` N·m/rad).
@@ -355,7 +355,7 @@ fn new_finger_soft_object_is_detected_and_held_under_the_cap() {
                     "k1 {k1}: J7 {}", inner.measured_positions[6]);
             }
         }
-        // the cap latches after GRIPPER_FORCE_CAP_TICKS ticks (test_gripper_force CAP_MARGIN_NM)
+        // the cap latches after GRIPPER_FORCE_CAP_TICKS ticks (motion::gripper_force CAP_MARGIN_NM)
         assert!(peak < cap() + 0.25, "peak {peak:.3}");
         // and the grip settles at or below the cap
         rig.lock().unwrap().peak_tau = 0.0;
@@ -393,7 +393,7 @@ fn incident_still_stops_at_the_cap_with_a_baseline() {
                 assert_eq!((a.state.as_str(), a.holding), ("done", Some(true)), "{a:?}");
             } else {
                 // Non-grasp close stalled >= 0.25 rad short of closed fails GRIPPER_TIMEOUT
-                // (matching test_gripper_force::incident_close_without_grasp_detection_stops_at_the_cap).
+                // (matching motion::gripper_force::incident_close_without_grasp_detection_stops_at_the_cap).
                 assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("GRIPPER_TIMEOUT")), "{a:?}");
             }
             assert!(inner.measured_positions[6] < -1.0, "J7 {}", inner.measured_positions[6]);

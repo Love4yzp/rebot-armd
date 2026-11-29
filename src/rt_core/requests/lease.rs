@@ -1834,7 +1834,7 @@ pub fn renew_lease_heartbeat_at(
 
 /// Owner-side commit entry point for broker `ImmediateOp::Heartbeat`.
 ///
-/// Checks identity, deadline, `stop_generation` (preserving `test_rt_broker` semantics),
+/// Checks identity, deadline, `stop_generation` (preserving `runtime::rt_broker` semantics),
 /// connection liveness, lease ownership/validity (BEFORE epoch so expired leases report
 /// `LEASE_LOST` rather than `EPOCH_MISMATCH`), epoch, and config revision, then renews.
 pub fn install_broker_heartbeat(

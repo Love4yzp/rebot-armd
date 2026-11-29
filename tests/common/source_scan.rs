@@ -1,5 +1,5 @@
 //! Shared lexical cleaner, `#[cfg(test)]`-aware production corpus builder, and item extractors
-//! for the source-level invariant scanners in `test_rt_tx_budget` and
+//! for the source-level invariant scanners in `runtime::rt_tx_budget` and
 //! `test_torque_off_when_stopped`.
 //!
 //! Threat model: these scanners guard against accidental regressions in ordinary code, not

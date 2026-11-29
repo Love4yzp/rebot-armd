@@ -2,7 +2,7 @@
 //! auto-resume, escalation, runtime setting.
 //!
 //! Torques come from `common::TestArm`, a test `ArmDriver` (the public driver trait, as in
-//! tests/test_residual_torques.rs): an ideal position servo that reports the model gravity
+//! tests/model/residual_torques.rs): an ideal position servo that reports the model gravity
 //! torque plus a residual the test sets per joint. Nothing in armd's API can inject torque;
 //! the injection lives only in the tests.
 #[path = "../common/mod.rs"]

@@ -1,7 +1,7 @@
 //! The reCamera B601-DM kit ships the built-in `ArmConfig::rebot_dm()` as data
 //! (kits/recamera-b601dm/profile/rebot-b601dm.json). These tests keep the two equal.
 //! Regenerate the file after changing `rebot_dm()`:
-//! `UPDATE_PROFILE=1 cargo test --test test_arm_profile`.
+//! `UPDATE_PROFILE=1 cargo test --features testing --test test_arm_profile`.
 
 use armd::{ArmConfig, ARM_PROFILE_VERSION};
 

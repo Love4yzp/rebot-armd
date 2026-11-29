@@ -263,7 +263,7 @@ fn unreachable_and_invalid_goals_return_not_ok() {
     assert!(!r.ok && r.q == q0);
 }
 
-/// Per-call FK / IK time. Run on the device:  cargo test --release --test test_kinematics fk_ik_timing -- --nocapture
+/// Per-call FK / IK time. Run on the device:  cargo test --release --features testing --test model fk_ik_timing -- --nocapture
 #[test]
 fn fk_ik_timing() {
     let (lo, hi) = limits(0.02);

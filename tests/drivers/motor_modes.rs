@@ -1252,7 +1252,7 @@ fn damiao_pure_codec_pos_force_matches_payload_encoder_and_refuses_unsafe_inputs
         enc.data,
         damiao::encode_pos_force_payload(1.0, damiao::pos_force_vel_raw(0.30), 220)
     );
-    // Exact golden vector from tests/test_mit_gripper_posforce.rs:58.
+    // Exact golden vector from tests/drivers/mit_gripper_posforce_part_1.rs.
     assert_eq!(enc.data, [0x00, 0x00, 0x80, 0x3F, 0x1E, 0x00, 0xDC, 0x00]);
 
     // Current override above ceiling clamps to ceiling; speed above max_speed clamps to max_speed.

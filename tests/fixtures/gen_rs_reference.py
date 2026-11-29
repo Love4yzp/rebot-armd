@@ -1,4 +1,4 @@
-"""Reference values for tests/test_rs_profile.rs (B601-RS chain, src/chain.rs).
+"""Reference values for tests/drivers/rs_profile.rs (B601-RS chain, src/chain.rs).
 
 Independent of armd's code:
 - FK of gripper_end from the MuJoCo model rs_arm.xml (body pos / quat, hinge axes), a

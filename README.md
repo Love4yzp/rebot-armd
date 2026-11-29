@@ -97,7 +97,7 @@ the Debian package that installs it on the reCamera is `rebot-teleop` (init scri
 | Platform | Status |
 |---|---|
 | Seeed reCamera (SG2002, RISC-V, musl static build) with the B4 CAN board | verified with a reBot B601-DM (reference platform) |
-| x86_64 Linux | builds and passes `cargo test` in CI, with the `mock` follower; not run against a real arm |
+| x86_64 Linux | builds and passes `cargo test --features testing` in CI, with the `mock` follower; not run against a real arm |
 | Other Linux hosts with a SocketCAN interface (for example a USB-CAN adapter that appears as `can0`) or a serial bus | expected to work from the code; not verified |
 
 ### Arms
@@ -143,7 +143,7 @@ Requirements, options, the wire protocol and the measured simulation results are
 [docs/simulation.md](docs/simulation.md).
 
 The protocol encoders of the drivers under verification are covered by unit tests
-(`tests/test_protocol_vectors.rs`, `tests/test_driver_capabilities.rs`). They use the generic
+(`tests/api/protocol_vectors.rs`, `tests/drivers/driver_capabilities.rs`). They use the generic
 6-joint profile without kinematics or a workspace, so Cartesian actions return `UNSUPPORTED`.
 The Damiao driver also has an MIT mode with gravity feed-forward, but it can only be enabled
 from code (`DamiaoArmDriver::with_control_mode`), not from the CLI or a profile. The
@@ -314,7 +314,7 @@ self-tests.
 
 ```bash
 cargo build --release
-cargo test
+cargo test --features testing
 
 # Run with the simulated arm and open http://localhost:8765/
 cargo run --release -- --follower mock
@@ -789,13 +789,13 @@ compensation, in a collision hold and while another motion runs. Stop, E-stop an
 end it. An episode recorded with another joint zero is refused (`DATA_STALE`) unless
 `allow_stale: true`. Rules: [agent API](docs/agent_action_api.md#replay--回放),
 [safety contract](docs/control_safety_contract.md#episode-replay--片段回放). Tested in
-simulation (`tests/test_replay.rs`); not yet run on the arm.
+simulation (`tests/teach/replay.rs`); not yet run on the arm.
 
 ## Teach: episodes, recording ownership, sequences
 
 `capabilities.teach` = `{"version": 1, "episodes": true, "sequences": true}` (capabilities
 version 11). Full rules: [agent API, Teach v1](docs/agent_action_api.md#teach-v1-episodes-recording-sequences--示教-v1片段录制序列).
-Tested against the mock follower (`tests/test_teach_episodes.rs`, `tests/test_teach_sequences.rs`);
+Tested against the mock follower (`tests/teach/teach_episodes.rs`, `tests/teach/teach_sequences.rs`);
 not yet run on the arm.
 
 **Episodes.** Each episode is immutable: `<id>.parquet` (measured samples with armd monotonic
@@ -961,11 +961,11 @@ not certified safety functions.
 ## Development
 
 ```bash
-cargo test                                  # 316 tests (2 ignored), mock arm, no hardware
-cargo nextest run --workspace --profile quick  # iteration lane, excludes slow integration suites (10 s slow warning)
-cargo nextest run --workspace --profile fast   # day-to-day lane (cargo-nextest; see CONTRIBUTING.md, "Faster test runs")
-cargo nextest run --workspace --profile ci     # full suite, before a merge (default profile sets test-threads = "num-cpus")
-cargo clippy --all-targets -- -D warnings
+cargo test --features testing                                  # integration suite with mock arm
+cargo nextest run --workspace --features testing --profile quick  # iteration lane, excludes slow integration suites (10 s slow warning)
+cargo nextest run --workspace --features testing --profile fast   # day-to-day lane (cargo-nextest; see CONTRIBUTING.md, "Faster test runs")
+cargo nextest run --workspace --features testing --profile ci     # full suite, before a merge (default profile sets test-threads = "num-cpus")
+cargo clippy --all-targets --features testing -- -D warnings
 node scripts/view_ik_selftest.mjs          # cockpit view-frame IK
 node scripts/calib_selftest.mjs            # cockpit hand-eye calibration (part c needs ../rebot-companion and uv)
 node scripts/calib_wizard_selftest.mjs     # calibration wizard solvers and pose generator (synthetic data)
@@ -975,7 +975,7 @@ node tests/test_rpc_error_contract.js      # cockpit RPC error handling
 
 CI (`.github/workflows/ci.yml`) runs these, plus `sh -n` on the kit init scripts. `cargo fmt --check` is not enforced: the code is
 not rustfmt-formatted yet. The RISC-V cross build is not in CI because it needs the SG2002
-toolchain libraries. `test_damiao_smoothness::stale_posvel_gripper_recovery_uses_posvel_frame`
+toolchain libraries. `drivers::damiao_smoothness::stale_posvel_gripper_recovery_uses_posvel_frame`
 is timing-sensitive and can fail on a loaded machine; rerun it.
 
 Playwright scripts (`scripts/*_shots.mjs`, `scripts/ux_walkthrough.mjs`,

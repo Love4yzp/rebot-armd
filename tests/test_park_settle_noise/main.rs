@@ -266,7 +266,7 @@ const QUIET: Noise = Noise { vel_sigma_lsb: 0.0, vel_clip_lsb: 0.0, torque_sigma
 
 fn noise(sigma: f64) -> Noise { Noise { vel_sigma_lsb: sigma, vel_clip_lsb: 3.0, torque_sigma_lsb: 2.0 } }
 
-/// Settle time vs. velocity noise. `cargo test --test test_park_settle_noise -- --ignored --nocapture`
+/// Settle time vs. velocity noise. `cargo test --features testing --test test_park_settle_noise -- --ignored --nocapture`
 #[tokio::test]
 #[ignore]
 async fn report_settle_time_vs_noise() {
