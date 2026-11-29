@@ -20,7 +20,7 @@ use crate::driver::{
 };
 use crate::model::{ArmConfig, DamiaoGripperMode, JointState};
 use crate::rt_core::executor::driver_release::{
-    begin_driver_release, begin_legacy_release_if_needed, end_driver_release,
+    begin_driver_release, begin_legacy_release_if_needed, end_driver_release, service_post_output,
 };
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
@@ -33,13 +33,13 @@ use crate::supervisor::{
 
 struct SafeHoldDriverRelease<'a> {
     driver: &'a mut dyn ArmDriver,
-    adapter_release_entered: bool,
+    adapter_release: Option<ReleaseIo>,
     legacy_deadline_staged: bool,
 }
 
 impl Drop for SafeHoldDriverRelease<'_> {
     fn drop(&mut self) {
-        if self.adapter_release_entered || self.legacy_deadline_staged {
+        if self.adapter_release.is_some() || self.legacy_deadline_staged {
             if std::thread::panicking() {
                 // Preserve the original panic for the outer SAFE-HOLD boundary.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -554,7 +554,7 @@ impl SafeHoldBuffers {
         let rx_deadline = drv_cap.min(drv_now + crate::rt_core::ops::RX_TIME_BUDGET);
         let mut release = SafeHoldDriverRelease {
             driver: drv,
-            adapter_release_entered: false,
+            adapter_release: None,
             legacy_deadline_staged: false,
         };
         let adapter_meters_io = begin_driver_release(
@@ -565,7 +565,7 @@ impl SafeHoldBuffers {
                 rx_remaining: ledger.rx_remaining(),
                 tx_remaining: ledger.tx_remaining(),
             },
-            &mut release.adapter_release_entered,
+            &mut release.adapter_release,
         );
         release.legacy_deadline_staged = !adapter_meters_io;
         let drv = &mut *release.driver;
@@ -665,6 +665,7 @@ impl SafeHoldBuffers {
                     reason: DisableProtectiveReason::Thermal,
                 };
                 if !self.thermal_disable_started {
+                    let before_disable = drv.release_budget_consumed();
                     match drv.begin_disable_torque_budgeted(kind, 0) {
                         Ok(TorqueProgress::Done(crate::driver::TorqueOutcome::Confirmed))
                             if drv.is_hardware_disarmed_confirmed() =>
@@ -683,6 +684,9 @@ impl SafeHoldBuffers {
                             self.thermal_disable_started = false;
                         }
                     }
+                    let after_disable = drv.release_budget_consumed();
+                    ledger.charge_rx(after_disable.0.saturating_sub(before_disable.0), false);
+                    ledger.charge_tx(after_disable.1.saturating_sub(before_disable.1));
                 }
                 if self.thermal_disable_started
                     && !ctrl.thermal_disable_confirmed.load(Ordering::Acquire)
@@ -717,6 +721,7 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
+            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
@@ -779,6 +784,7 @@ impl SafeHoldBuffers {
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
+            let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
             // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
             self.acknowledge_stops_for_safe_hold();
@@ -854,6 +860,9 @@ impl SafeHoldBuffers {
                 // guessed-mode frame or letting the 100 ms motor watchdog expire.
                 let _ = drv.joint_mode_mut().request_mode_readback_budgeted(unverified_mask);
             }
+            let after_hold = drv.release_budget_consumed();
+            ledger.charge_rx(after_hold.0.saturating_sub(before_hold.0), false);
+            ledger.charge_tx(after_hold.1.saturating_sub(before_hold.1));
             if let Some(ref mut sh) = shadow {
                 sh.drain_from_driver(drv);
             }
@@ -891,6 +900,7 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
+        self.service_post_output(&mut release, ctrl, &ledger, owner_cap, now_fn);
         drop(release);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
@@ -1103,3 +1113,4 @@ impl SafeHoldBuffers {
 
 #[cfg(test)]
 mod release_tests;
+mod post_output;

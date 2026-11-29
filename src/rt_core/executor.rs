@@ -994,6 +994,7 @@ fn control_thread_main_inner(
     let mut publish_gen = initial_generation;
     let mut panicked = false;
     let mut session_uncertain_safe_hold = false;
+    let mut post_output_failed = false;
     {
         let core = core_slot.as_deref_mut().expect("core owned during control loop");
         let safe_hold_bufs = safe_hold_bufs_slot
@@ -1632,12 +1633,22 @@ fn control_thread_main_inner(
         #[cfg(test)]
         let before_tail = engine.last_release_budget();
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
-        let step_res = if core.core.adapter_release_entered {
+        let step_res = if core.core.adapter_release.is_some() {
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
-                driver_release::end_executor_release(core, &mut engine);
+                driver_release::end_executor_release(
+                    core, &mut engine, step_res.is_ok(), &control_stop, &mut || now_inst(),
+                )
             }));
-            step_res.and(end_res)
+            match end_res.and_then(|result| result) {
+                Ok(Ok(())) => step_res,
+                Ok(Err(err)) => {
+                    tracing::error!(error = %err, "RT driver post-output service failed");
+                    post_output_failed = true;
+                    step_res
+                }
+                Err(err) => step_res.and(Err(err)),
+            }
         } else {
             step_res
         };
@@ -1869,8 +1880,8 @@ fn control_thread_main_inner(
             break;
         } else {
             safe_hold_bufs.mirror_from_core(core);
-            if core.sessions.take_safe_hold_requested() {
-                session_uncertain_safe_hold = true;
+            session_uncertain_safe_hold = core.sessions.take_safe_hold_requested();
+            if post_output_failed || session_uncertain_safe_hold {
                 estop_state.request_and_latch();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 break;
@@ -1893,14 +1904,14 @@ fn control_thread_main_inner(
     let drain_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         core.revoke_sessions_on_stop(if panicked {
             "CONTROL_PANIC"
-        } else if session_uncertain_safe_hold {
+        } else if session_uncertain_safe_hold || post_output_failed {
             "SAFE_HOLD"
         } else {
             "STOPPED"
         });
         core.revoke_recorder_for_teardown(if panicked {
             "CONTROL_PANIC"
-        } else if session_uncertain_safe_hold {
+        } else if session_uncertain_safe_hold || post_output_failed {
             "SAFE_HOLD"
         } else {
             "SHUTDOWN"
@@ -1956,8 +1967,13 @@ fn control_thread_main_inner(
     // 5. Ordinary stop / `Drop` while energized or unknown -> retain exclusive driver in SAFE-HOLD
     //    (NEVER disable torque away from rest and NEVER destroy an energized driver!).
     let req_kind = lifecycle.current_request();
-    if session_uncertain_safe_hold {
+    if session_uncertain_safe_hold || post_output_failed {
         if !core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
+            let reason = if session_uncertain_safe_hold {
+                super::safe_hold::SafeHoldReason::SessionUncertainState
+            } else {
+                super::safe_hold::SafeHoldReason::TeardownWhileEnergized
+            };
             run_executor_safe_hold(
                 core_slot,
                 safe_hold_bufs,
@@ -1971,7 +1987,7 @@ fn control_thread_main_inner(
                 &hub,
                 &clock_hook,
                 &control_stop,
-                super::safe_hold::SafeHoldReason::SessionUncertainState,
+                reason,
             );
             return;
         }

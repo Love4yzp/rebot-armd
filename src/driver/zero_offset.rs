@@ -630,6 +630,10 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
     }
 
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        self.inner.rt_ext_mut().expect("RT adapter").service_post_output()
+    }
+
     fn end_release(&mut self) -> rt_contract::ReleaseIoUsed {
         self.inner.rt_ext_mut().expect("RT adapter").end_release()
     }

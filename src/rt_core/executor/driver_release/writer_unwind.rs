@@ -16,6 +16,7 @@ struct Calls {
     fired: AtomicBool,
     begin: AtomicUsize,
     end: AtomicUsize,
+    post_output: AtomicUsize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ enum UnwindAt {
     BeforeBegin,
     Begin,
     WakeAdmission,
+    PostOutput,
+    None,
 }
 
 struct WakeClock {
@@ -60,6 +63,8 @@ struct UnwindDriver {
     unwind_at: UnwindAt,
     active: Option<bool>,
     attempts: u16,
+    cutoff: Option<Instant>,
+    tail_tx_remaining: u16,
 }
 
 impl ArmDriver for UnwindDriver {
@@ -86,6 +91,10 @@ impl ArmDriver for UnwindDriver {
 
     fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> {
         Ok(())
+    }
+
+    fn set_tx_release_deadline(&mut self, cutoff: Option<Instant>) {
+        self.cutoff = cutoff;
     }
 
     fn enable_state(&self) -> EnableState {
@@ -158,6 +167,28 @@ impl RtDriverExt for UnwindDriver {
         }
     }
 
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        if self.active == Some(true) {
+            let previous = self.calls.post_output.fetch_add(1, Relaxed);
+            assert_eq!(self.calls.begin.load(Relaxed), previous + 1);
+            assert_eq!(self.calls.end.load(Relaxed), previous);
+            if self.unwind_at == UnwindAt::PostOutput {
+                assert!(self.tail_tx_remaining > 0);
+                assert!(self.cutoff.is_some_and(|cutoff| self.clock_now() < cutoff));
+                self.attempts += 1;
+                self.calls.fired.store(true, Relaxed);
+                panic!("injected unwind after post-output TX");
+            }
+            self.calls.fired.store(true, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn tighten_release_allowance(&mut self, _: u16, tx_remaining: u16) -> bool {
+        self.tail_tx_remaining = tx_remaining;
+        true
+    }
+
     fn torque_evidence_into(&self, _: &mut [TorqueEvidence]) -> usize {
         0
     }
@@ -167,7 +198,11 @@ impl RtDriverExt for UnwindDriver {
     }
 }
 
-async fn unwind_writer(unwind_at: UnwindAt, expected_pairs: usize, expected_tx: usize) {
+async fn unwind_writer(
+    unwind_at: UnwindAt,
+    expected_pairs: usize,
+    expected_tx: usize,
+) -> Arc<Calls> {
     let calls = Arc::new(Calls::default());
     let final_tx = Arc::new(AtomicUsize::new(usize::MAX));
     let observed_tx = final_tx.clone();
@@ -176,6 +211,8 @@ async fn unwind_writer(unwind_at: UnwindAt, expected_pairs: usize, expected_tx: 
         unwind_at,
         active: None,
         attempts: 0,
+        cutoff: None,
+        tail_tx_remaining: 0,
     }));
     let mut hooks = PersistTestHooks {
         after_release_ledger: Some(Arc::new(move |_, ledger| {
@@ -208,6 +245,7 @@ async fn unwind_writer(unwind_at: UnwindAt, expected_pairs: usize, expected_tx: 
     assert_eq!(calls.begin.load(Relaxed), expected_pairs);
     assert_eq!(calls.end.load(Relaxed), expected_pairs);
     assert_eq!(final_tx.load(Relaxed), expected_tx);
+    calls
 }
 
 #[tokio::test]
@@ -223,4 +261,47 @@ async fn writer_ends_adapter_once_when_begin_callback_unwinds() {
 #[tokio::test]
 async fn writer_ends_adapter_and_meters_tail_when_wake_admission_unwinds() {
     unwind_writer(UnwindAt::WakeAdmission, 1, 2).await;
+}
+
+#[tokio::test]
+async fn writer_skips_post_output_when_clock_panics_before_begin() {
+    let calls = unwind_writer(UnwindAt::BeforeBegin, 0, 0).await;
+    assert_eq!(calls.post_output.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn writer_ends_adapter_and_meters_hook_tx_when_hook_unwinds() {
+    let calls = unwind_writer(UnwindAt::PostOutput, 1, 3).await;
+    assert_eq!(calls.post_output.load(Relaxed), 1);
+}
+
+#[tokio::test]
+async fn writer_services_post_output_once_per_idle_release() {
+    let calls = Arc::new(Calls::default());
+    let sup = ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(UnwindDriver {
+        calls: calls.clone(),
+        unwind_at: UnwindAt::None,
+        active: None,
+        attempts: 0,
+        cutoff: None,
+        tail_tx_remaining: 0,
+    }));
+    let writer = sup
+        .start_executor_with_hooks(
+            ExecutorConfig::for_tests(Duration::from_millis(20)),
+            PersistTestHooks::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while calls.post_output.load(Relaxed) < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::task::spawn_blocking(move || writer.stop_and_join())
+        .await
+        .unwrap();
+    let hooks = calls.post_output.load(Relaxed);
+    assert!(hooks >= 2);
+    assert_eq!(calls.begin.load(Relaxed), hooks);
+    assert_eq!(calls.end.load(Relaxed), hooks);
 }

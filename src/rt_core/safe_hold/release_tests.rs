@@ -13,6 +13,8 @@ enum Callback {
     Begin,
     Read,
     FeedbackAges,
+    ThermalDisable,
+    PostOutput,
     End,
 }
 
@@ -20,6 +22,9 @@ struct ReleaseProbe {
     now: Instant,
     active: Option<ReleaseIo>,
     panic_at: Option<Callback>,
+    record_post_output: bool,
+    tail_allowance: Option<(u16, u16)>,
+    stop_on_thermal_disable: Option<crate::rt_core::urgent::StopRequests>,
     events: std::cell::RefCell<Vec<Callback>>,
 }
 
@@ -72,6 +77,22 @@ impl ArmDriver for ReleaseProbe {
         self.callback(Callback::FeedbackAges);
         out.fill(None);
     }
+
+    fn begin_disable_torque_budgeted(
+        &mut self,
+        _: crate::driver::DisableKind,
+        _: u16,
+    ) -> Result<crate::driver::TorqueProgress, ArmDriverError> {
+        self.callback(Callback::ThermalDisable);
+        self.stop_on_thermal_disable.as_ref().unwrap().request();
+        Ok(crate::driver::TorqueProgress::Done(
+            crate::driver::TorqueOutcome::Confirmed,
+        ))
+    }
+
+    fn is_hardware_disarmed_confirmed(&self) -> bool {
+        self.record_post_output
+    }
 }
 
 impl RtDriverExt for ReleaseProbe {
@@ -103,6 +124,21 @@ impl RtDriverExt for ReleaseProbe {
         }
     }
 
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        if self.record_post_output {
+            self.callback(Callback::PostOutput);
+            return Err(ArmDriverError::ProtocolStatic(
+                "post-output fixture failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn tighten_release_allowance(&mut self, rx: u16, tx: u16) -> bool {
+        self.tail_allowance = Some((rx, tx));
+        true
+    }
+
     fn torque_evidence_into(&self, _: &mut [TorqueEvidence]) -> usize {
         0
     }
@@ -123,6 +159,9 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
         now,
         active: None,
         panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        stop_on_thermal_disable: None,
         events: std::cell::RefCell::new(Vec::new()),
     };
 
@@ -155,4 +194,50 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
     );
     assert!(driver.active.is_none());
     assert_eq!(control.ticks(), 2);
+}
+
+#[test]
+fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
+    use std::sync::atomic::Ordering;
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let stops = crate::rt_core::urgent::StopRequests::default();
+    hold.attach_stop_mirrors(Default::default(), Default::default(), Some(stops.clone()));
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: true,
+        tail_allowance: None,
+        stop_on_thermal_disable: Some(stops),
+        events: std::cell::RefCell::new(Vec::new()),
+    };
+
+    hold.step_driver(&mut driver, &control, now, &mut || now);
+    assert!(driver.events.get_mut().is_empty());
+
+    for (thermal, expected, allowance) in [
+        (
+            false,
+            &[Begin, Read, FeedbackAges, PostOutput, End][..],
+            (3, 3),
+        ),
+        (
+            true,
+            &[Begin, Read, FeedbackAges, ThermalDisable, PostOutput, End][..],
+            (0, 0),
+        ),
+    ] {
+        control.thermal_tripped.store(thermal, Ordering::Release);
+        control.holding_unconfirmed.store(false, Ordering::Release);
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+        assert_eq!(driver.events.get_mut().as_slice(), expected);
+        assert_eq!(driver.tail_allowance, Some(allowance));
+        assert!(control.holding_unconfirmed());
+        assert!(driver.active.is_none());
+        driver.events.get_mut().clear();
+    }
 }

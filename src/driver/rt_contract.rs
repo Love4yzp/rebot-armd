@@ -122,6 +122,19 @@ pub trait RtDriverExt {
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
 
+    /// Services adapter work after the owner's last output call and before
+    /// end_release, including an idle release. The owner stages a cutoff no
+    /// later than the initial release cutoff through
+    /// [`ArmDriver::set_tx_release_deadline`]. The adapter must apply the
+    /// staged cutoff to both RX and TX in this hook. The owner tightens the
+    /// remaining allowances for both, setting them to zero if it blocks I/O.
+    /// Before each operation the adapter must independently check its live
+    /// stop/authorization gates, cutoff and allowance at the I/O boundary.
+    /// All I/O here is budgeted. No exempt operations are permitted.
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        Ok(())
+    }
+
     /// Reports consumption and clears the TX cutoff.
     fn end_release(&mut self) -> ReleaseIoUsed;
 
