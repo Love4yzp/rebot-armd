@@ -308,6 +308,7 @@ pub struct PreparedMotionSlot {
     pub static_restricted: bool,
     pub tcp_offset: [f64; 3],
     pub checked_workspace: bool,
+    pub(crate) retry_live_bridge: bool,
     pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub workspace_revision: u64,
     pub motion_config_revision: u64,
@@ -343,8 +344,10 @@ pub enum MotionInstallError {
     UnsupportedUnload, ConfigBusy, MotionBusy, CollisionHold, HandoverSettling,
     EStopActive, FaultActive, NotArmed, WrongTarget, DeadlineExpired,
     EpochMismatch, LeaseLost, Stopped, StampReused, TerminalsBusy,
-    FeedbackStale, J7FeedbackStale, StartDrifted, PlanStale, WorkspaceViolation, SoftLimitExceeded, ContinuationMismatch, EnableFailed,
+    FeedbackStale, J7FeedbackStale, StartDrifted, PlanStale, LiveBridgeStale, WorkspaceViolation, SoftLimitExceeded, ContinuationMismatch, EnableFailed,
 }
+
+pub(crate) const LIVE_BRIDGE_STALE: &str = "LIVE_BRIDGE_STALE";
 
 impl MotionInstallError {
     pub fn code(self) -> &'static str {
@@ -369,6 +372,7 @@ impl MotionInstallError {
             Self::FeedbackStale => "FEEDBACK_STALE",
             Self::J7FeedbackStale => "J7_FEEDBACK_STALE",
             Self::StartDrifted | Self::PlanStale | Self::ContinuationMismatch => "PLAN_STALE",
+            Self::LiveBridgeStale => LIVE_BRIDGE_STALE,
             Self::WorkspaceViolation => "WORKSPACE_VIOLATION",
             Self::SoftLimitExceeded => "JOINT_LIMIT",
             Self::EnableFailed => "ENABLE_FAILED",
@@ -405,7 +409,7 @@ impl MotionInstallError {
                 code: "J7_FEEDBACK_STALE",
                 message: "Gripper (J7) position-force feedback is stale (> 100 ms); new gripper targets are refused until fresh feedback returns",
             },
-            Self::StartDrifted | Self::PlanStale | Self::ContinuationMismatch => MotionError::PlanStale("arm state or motion configuration changed while planning".into()).into(),
+            Self::StartDrifted | Self::PlanStale | Self::LiveBridgeStale | Self::ContinuationMismatch => MotionError::PlanStale("arm state or motion configuration changed while planning".into()).into(),
             Self::WorkspaceViolation => {
                 let d = inner.workspace_violation.clone().unwrap_or_default();
                 let limit = d.constraint_id.clone().unwrap_or_else(|| "workspace".into());
@@ -508,7 +512,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
                 has_speed_scale: false, speed_scale: 1.0, polynomials: [zero_poly(); INLINE_POLYS],
                 duration: PARK_DURATION_S, power_scale: None, power_budget_hash: cfg.power_budget_hash,
                 static_restricted: snap.static_restricted,
-                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(), return_cert: None,
+                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, return_cert: None,
                 workspace_revision: snap.workspace_revision, motion_config_revision: snap.motion_config_revision,
                 authority: snap.authority,
                 for_holding_after_clear: snap.holding_after_clear,
@@ -642,7 +646,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
             has_speed_scale: req.speed_scale.is_some(), speed_scale: req.speed_scale.unwrap_or(1.0),
             polynomials: p_arr, duration: traj.duration, power_scale,
             power_budget_hash: cfg.power_budget_hash, static_restricted: snap.static_restricted, tcp_offset: arm_cfg.tcp_offset,
-            checked_workspace: cfg.workspace.is_some(), return_cert, workspace_revision: snap.workspace_revision,
+            checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, return_cert, workspace_revision: snap.workspace_revision,
             motion_config_revision: snap.motion_config_revision, authority: snap.authority,
             for_holding_after_clear: false,
             for_mit_deferral: false, continuation_action: None,
@@ -957,6 +961,7 @@ fn verify_motion_measured_terminal(inner: &mut SupervisorInner, slot: &PreparedM
             phase,
         )
         .map_err(|e| match e {
+            MeasuredStartFenceErr::PlanStale if slot.retry_live_bridge => MotionInstallError::LiveBridgeStale,
             MeasuredStartFenceErr::PlanStale => MotionInstallError::PlanStale,
             MeasuredStartFenceErr::WorkspaceViolation => MotionInstallError::WorkspaceViolation,
         })

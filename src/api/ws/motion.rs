@@ -14,6 +14,7 @@ use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::rt_core::requests::motion as req;
 
 const MAX_START_DRIFT_RETRIES: usize = 5;
+const MAX_LIVE_BRIDGE_ATTEMPTS: usize = 3;
 
 pub(super) const ENTRIES: &[DispatchEntry] = &[
     DispatchEntry {
@@ -736,6 +737,7 @@ enum ExecutorMotionSubmitOutcome {
         ack_guard: crate::rt_core::reply_router::AckCommitGuard,
     },
     StartDrifted,
+    LiveBridgeStale,
     Reject {
         epoch: u64,
         error: ArmError,
@@ -751,6 +753,7 @@ async fn submit_prepared_motion_executor_ws(
     plan: &req::PreparedMotionPlan,
     authority: crate::rt_core::broker::Authority,
     deadline: Instant,
+    retrying_bridge: bool,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
 ) -> ExecutorMotionSubmitOutcome {
     use crate::rt_core::broker::{AdmitError, ClientId, Reply, Submit};
@@ -775,14 +778,20 @@ async fn submit_prepared_motion_executor_ws(
     };
 
     let client = ClientId(conn_id);
-    let submit_deadline = deadline.max(Instant::now() + Duration::from_millis(50));
+    let submit_deadline = if retrying_bridge {
+        deadline
+    } else {
+        deadline.max(Instant::now() + Duration::from_millis(50))
+    };
     let retry_until = Instant::now() + Duration::from_millis(50);
 
     let (_req_id, mut rx, ack_guard) = loop {
+        let mut slot = plan.slot;
+        slot.retry_live_bridge = true;
         let write = |dst: &mut PlanSlot| match kind {
-            req::MotionKind::Jog => req::stage_jog(dst, &plan.slot),
-            req::MotionKind::Home => req::stage_home(dst, &plan.slot),
-            req::MotionKind::Park => req::stage_park(dst, &plan.slot),
+            req::MotionKind::Jog => req::stage_jog(dst, &slot),
+            req::MotionKind::Home => req::stage_home(dst, &slot),
+            req::MotionKind::Park => req::stage_park(dst, &slot),
         };
         let sub = match kind {
             req::MotionKind::Jog => Submit::Install(&write),
@@ -895,6 +904,10 @@ async fn submit_prepared_motion_executor_ws(
                     epoch: cur_epoch(),
                     error: ArmError::Internal("motion install ACK omitted ActionId".into()),
                 };
+            }
+            Ok(Ok(Ok(Reply::Refused { code: req::LIVE_BRIDGE_STALE, .. }))) => {
+                drop(ack_guard);
+                return ExecutorMotionSubmitOutcome::LiveBridgeStale;
             }
             Ok(Ok(Ok(Reply::Refused { code: "START_DRIFTED", .. }))) => {
                 drop(ack_guard);
@@ -1081,7 +1094,23 @@ pub(super) async fn handle_executor_ws_motion(
     };
 
     let deadline = Instant::now() + req::DEFAULT_MOTION_PLAN_DEADLINE;
+    let mut bridge_attempts = 0;
+    let mut bridge_authority = None;
     for attempt in 0..MAX_START_DRIFT_RETRIES {
+        if bridge_authority.is_some() {
+            // A refusal is delivered after its release publishes. Wait for the next
+            // feedback publication so a retry does not recertify the same stopped state.
+            let seq = recv_supervisor.hub().published_seq();
+            while recv_supervisor.hub().published_seq() == seq && Instant::now() < deadline {
+                if worker_closing.load(Ordering::Acquire) {
+                    return Some(actions::ExecutorActionDispatch::Closed);
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         let Some(latest) = recv_supervisor.hub().latest() else {
             return immediate(format_status_reject(
                 &reply_kind,
@@ -1124,6 +1153,10 @@ pub(super) async fn handle_executor_ws_motion(
         plan_snap.authority.stop_generation = stamp.stop_gen;
         plan_snap.authority.deadline = deadline;
 
+        let identity = (plan_snap.authority.boot, plan_snap.workspace_revision, plan_snap.motion_config_revision);
+        if bridge_authority.is_some_and(|original| original != identity) {
+            break;
+        }
         let config_revision = plan_snap.workspace_revision;
         let req_for_plan = request.clone();
         let cancel = Arc::clone(worker_closing);
@@ -1180,7 +1213,15 @@ pub(super) async fn handle_executor_ws_motion(
         let plan = match prepared {
             Ok(p) => p,
             Err(e) => {
-                return immediate(format_motion_reject_at(cur_epoch, &reply_kind, e.into()));
+                let error = ApiError::from(e);
+                if bridge_attempts > 0 && error.code.as_deref() == Some("WORKSPACE_VIOLATION") {
+                    bridge_attempts += 1;
+                    if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS {
+                        break;
+                    }
+                    continue;
+                }
+                return immediate(format_motion_reject_at(cur_epoch, &reply_kind, error));
             }
         };
 
@@ -1249,6 +1290,7 @@ pub(super) async fn handle_executor_ws_motion(
             &plan,
             broker_auth,
             deadline,
+            bridge_attempts > 0,
             Arc::clone(wire_ack_tracker),
         )
         .await
@@ -1282,6 +1324,21 @@ pub(super) async fn handle_executor_ws_motion(
                     gate: Some(gate),
                     ack_guard: Some(ack_guard),
                 });
+            }
+            ExecutorMotionSubmitOutcome::LiveBridgeStale => {
+                drop(gate);
+                bridge_attempts += 1;
+                if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS || Instant::now() >= deadline {
+                    break;
+                }
+                bridge_authority = Some(identity);
+            }
+            ExecutorMotionSubmitOutcome::StartDrifted if bridge_authority.is_some() => {
+                drop(gate);
+                bridge_attempts += 1;
+                if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS {
+                    break;
+                }
             }
             ExecutorMotionSubmitOutcome::StartDrifted
                 if attempt + 1 < MAX_START_DRIFT_RETRIES && Instant::now() <= deadline =>
@@ -1319,7 +1376,11 @@ pub(super) async fn handle_executor_ws_motion(
         ep,
         &reply_kind,
         ArmError::Motion(crate::motion::MotionError::PlanStale(
-            "arm position drifted across planning retries".into(),
+            if bridge_attempts > 0 {
+                "live measured-to-commanded bridge could not be certified".into()
+            } else {
+                "arm position drifted across planning retries".into()
+            },
         ))
         .into(),
     ))
