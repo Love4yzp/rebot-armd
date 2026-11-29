@@ -636,7 +636,7 @@ impl SimArmDriver {
                 };
             }
         }
-        Ok((report, held_mask))
+        Ok((report, if report.sent_any { held_mask } else { 0 }))
     }
 
     fn send_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(u64, MotorWriteOutcome), ArmDriverError> {

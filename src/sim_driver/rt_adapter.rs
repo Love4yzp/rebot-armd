@@ -3,7 +3,7 @@ use crate::driver::rt_contract::{
     ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
     StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriverError, HoldPassReport, JointTarget};
+use crate::driver::{ArmDriverError, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -202,7 +202,7 @@ impl RtDriverExt for SimArmDriver {
             release.stop_called = true;
         }
         let mask = axis_mask(self.dof);
-        let (HoldPassReport { sent_any, .. }, packet_mask) = self.send_measured_hold(mask, hold)?;
-        Ok(self.stop_output(packet_mask, if sent_any { packet_mask } else { 0 }))
+        let (_, sent) = self.send_measured_hold(mask, hold)?;
+        Ok(self.stop_output(mask, sent))
     }
 }

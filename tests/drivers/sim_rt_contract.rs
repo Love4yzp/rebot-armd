@@ -471,3 +471,33 @@ fn legacy_sim_modes_require_current_per_axis_application() {
     });
     assert!(!driver.joint_modes_uncertain());
 }
+
+#[test]
+fn empty_stop_hold_reports_all_axes_unsent_without_a_datagram_attempt() {
+    use armd::driver::{RtWriterState, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+
+    let (_peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
+    wait_until(|| {
+        (0..DOF).all(|axis| {
+            driver
+                .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+                .is_none()
+        })
+    });
+    release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
+    let before = driver.test_owner_send_attempts();
+    let unavailable: [JointTarget; DOF] =
+        std::array::from_fn(|_| JointTarget::position(f32::NAN));
+    assert_eq!(
+        driver
+            .rt_ext_mut()
+            .unwrap()
+            .write_stop_hold(&unavailable)
+            .unwrap(),
+        StopOutput::Deferred { unsent_mask: 0b111 }
+    );
+    assert_eq!(driver.test_owner_send_attempts(), before);
+    let _ = driver.rt_ext_mut().unwrap().end_release();
+}
