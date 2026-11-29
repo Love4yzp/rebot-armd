@@ -744,26 +744,39 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     assert_eq!(ages.len(), 7);
     assert_eq!(status, vec![0u8; 7]);
 
-    // (b2) Keepalive startup handoff synchronization: pause inside the RX keepalive window while
-    // `set_rt_mode(true)` runs on another thread -> waits cleanly on the condvar (no priority
-    // inversion spin) and returns immediately once RX releases the keepalive guard!
+    // (b2) Suspend the RX writer during a keepalive and request RT ownership.
     let mut drv_ka = SimArmDriver::connect(&sim_b.addr, 7).unwrap();
     let ka_guard = drv_ka.test_hold_rx_keepalive();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let handoff_thread = thread::spawn(move || {
         drv_ka.set_rt_mode(true);
-        let _ = done_tx.send(());
+        done_tx.send(drv_ka).ok();
     });
-    // While RX keepalive guard is held, `set_rt_mode(true)` MUST wait cleanly on the condvar.
-    assert!(
-        done_rx.recv_timeout(Duration::from_millis(25)).is_err(),
-        "set_rt_mode(true) must wait until in-flight RX keepalive completes"
-    );
-    drop(ka_guard);
-    done_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("set_rt_mode(true) must wake immediately after RX keepalive finishes");
+    let mut drv_ka = done_rx.recv_timeout(Duration::from_secs(1))
+        .expect("set_rt_mode(true) must return while RX keepalive is in flight");
     handoff_thread.join().unwrap();
+    use armd::driver::RtWriterState;
+    assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Unconfirmed);
+    let polls_before = drv_ka.rx_keepalives_sent();
+    assert!(matches!(
+        drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))),
+        Err(ArmDriverError::TxDeferred { .. })
+    ));
+    let _ = drv_ka.read_joint_states().unwrap();
+    assert_eq!(drv_ka.owner_keepalives_sent(), 0);
+    assert_eq!(drv_ka.rx_keepalives_sent(), polls_before);
+
+    drop(ka_guard);
+    assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Confirmed);
+    drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))).unwrap();
+    for _ in 0..3 {
+        drv_ka.set_rt_mode(false);
+        let guard = drv_ka.test_hold_rx_keepalive();
+        drv_ka.set_rt_mode(true);
+        assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Unconfirmed);
+        drop(guard);
+        assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Confirmed);
+    }
 
     // (c) Live RT executor releases continue advancing while the RX mutex is held continuously!
     let sim_c = PollCountingSim::start(7, init_q);

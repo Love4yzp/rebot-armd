@@ -18,7 +18,7 @@
 //!   `enable_seq` and per-axis `mode_seq` attribute applied state to the commands that set it.
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -39,6 +39,11 @@ const ENABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(80);
 const DISABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
 /// Velocity limit sent with POS_VEL targets, as the Damiao driver's default VLIM.
 const POS_VEL_VLIM: f32 = 2.0;
+mod writer;
+use writer::Writer;
+
+use crate::driver::RtWriterState;
+
 mod protocol;
 pub use protocol::{SimCommand, SimMode, SimState, SimTarget, parse_state};
 use protocol::{PROTOCOL_VERSION, StateError, StateStamp, UPDATE_PEER, decode_state};
@@ -66,17 +71,15 @@ impl SimRxLockHandle {
 }
 
 /// Opaque test guard simulating `armd-sim-rx` paused inside its keepalive send window,
-/// verifying that `set_rt_mode(true)` sleeps on the condvar rather than busy-yielding.
+/// verifying a non-blocking handoff while an RX send is in flight.
 #[doc(hidden)]
 #[cfg(any(test, feature = "testing"))]
-pub struct SimRxKeepaliveGuard(Arc<(Mutex<bool>, Condvar)>);
+pub struct SimRxKeepaliveGuard(Arc<Writer>);
 
 #[cfg(any(test, feature = "testing"))]
 impl Drop for SimRxKeepaliveGuard {
     fn drop(&mut self) {
-        let mut active = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
-        *active = false;
-        self.0 .1.notify_all();
+        self.0.end_rx_write();
     }
 }
 
@@ -145,8 +148,7 @@ pub struct SimArmDriver {
     shared: Arc<Mutex<Shared>>,
     rejected: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    rt_mode: Arc<AtomicBool>,
-    rx_keepalive_sync: Arc<(Mutex<bool>, Condvar)>,
+    writer: Arc<Writer>,
     rx_keepalives_sent: Arc<AtomicU64>,
     owner_keepalives_sent: u64,
     last_send_ms: Arc<AtomicU64>,
@@ -209,8 +211,7 @@ impl SimArmDriver {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let rejected = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let rt_mode = Arc::new(AtomicBool::new(false));
-        let rx_keepalive_sync = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer = Arc::new(Writer::default());
         let rx_keepalives_sent = Arc::new(AtomicU64::new(0));
         let last_send_ms = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
@@ -224,13 +225,12 @@ impl SimArmDriver {
         })
         .expect("serialisable");
         let thread = {
-            let (socket, shared, rejected, stop, rt_mode, rx_keepalive_sync, rx_keepalives_sent, last_send_ms, keepalive) = (
+            let (socket, shared, rejected, stop, writer, rx_keepalives_sent, last_send_ms, keepalive) = (
                 socket.try_clone()?,
                 shared.clone(),
                 rejected.clone(),
                 stop.clone(),
-                rt_mode.clone(),
-                rx_keepalive_sync.clone(),
+                writer.clone(),
                 rx_keepalives_sent.clone(),
                 last_send_ms.clone(),
                 keepalive_bytes.clone(),
@@ -242,8 +242,7 @@ impl SimArmDriver {
                     shared,
                     rejected,
                     stop,
-                    rt_mode,
-                    rx_keepalive_sync,
+                    writer,
                     rx_keepalives_sent,
                     last_send_ms,
                     epoch,
@@ -252,7 +251,7 @@ impl SimArmDriver {
             })?
         };
         Ok(Self {
-            socket, dof, shared, rejected, stop, rt_mode, rx_keepalive_sync, rx_keepalives_sent,
+            socket, dof, shared, rejected, stop, writer, rx_keepalives_sent,
             owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
             seq: 0, enable_requested: false, enable_seq: 0, enable_session: 0,
             modes: vec![JointMode::Position; dof],
@@ -315,15 +314,14 @@ impl SimArmDriver {
         SimRxLockHandle(Arc::clone(&self.shared))
     }
 
-    /// Test helper: mark the RX keepalive handshake active until the returned guard drops, so tests
-    /// can verify `set_rt_mode(true)` waits cleanly on the condvar without spinning.
+    /// Test helper: hold an RX send in flight until the guard drops.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
     pub fn test_hold_rx_keepalive(&self) -> SimRxKeepaliveGuard {
-        let mut active = self.rx_keepalive_sync.0.lock().unwrap_or_else(|e| e.into_inner());
-        *active = true;
-        drop(active);
-        SimRxKeepaliveGuard(Arc::clone(&self.rx_keepalive_sync))
+        while !self.writer.begin_rx_write() {
+            std::thread::yield_now();
+        }
+        SimRxKeepaliveGuard(Arc::clone(&self.writer))
     }
 
     /// Datagrams dropped as malformed, out of order or for the wrong joint count (lock-free).
@@ -456,6 +454,9 @@ impl SimArmDriver {
             }
             SendGate::DisableProtective { .. } => {}
         }
+        if self.writer.is_rt() && !self.writer.owner_ready() {
+            return Err(ArmDriverError::TxDeferred { pending: 1 });
+        }
         self.seq = next_seq;
         // Invalidate torque evidence BEFORE any torque-changing write that could reach the
         // simulator (deferred/refused writes exited above and left `enable_seq` intact).
@@ -518,7 +519,7 @@ impl SimArmDriver {
     /// In RT mode, the single RT owner transmits keepalive polls on idle periods instead of
     /// `armd-sim-rx`, preserving the single transport-writer invariant.
     fn maybe_send_owner_keepalive(&mut self) {
-        if !self.rt_mode.load(Ordering::Relaxed) {
+        if !self.writer.owner_ready() {
             return;
         }
         let now_ms = self.epoch.elapsed().as_millis() as u64;
@@ -532,7 +533,7 @@ impl SimArmDriver {
     /// Refreshes the owner-local coherent snapshot from the receiver cache. In RT mode uses
     /// strictly non-blocking `try_lock()`, retaining the last coherent snapshot if contended.
     fn refresh_from_rx(&mut self) {
-        let guard = if self.rt_mode.load(Ordering::Relaxed) {
+        let guard = if self.writer.is_rt() {
             self.shared.try_lock().ok()
         } else {
             self.shared.lock().ok()
@@ -611,7 +612,7 @@ impl SimArmDriver {
 
     /// In RT mode, use only metadata from the last coherent owner snapshot.
     fn rx_metadata(&self) -> (Option<StateStamp>, Option<Instant>, bool) {
-        if self.rt_mode.load(Ordering::Relaxed) {
+        if self.writer.is_rt() {
             return (self.cached_stamp, self.cached_received_at, self.cached_incompatible);
         }
         let Ok(s) = self.shared.lock() else { return (None, None, false); };
@@ -660,8 +661,7 @@ fn receiver_loop(
     shared: Arc<Mutex<Shared>>,
     rejected: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
-    rt_mode: Arc<AtomicBool>,
-    rx_keepalive_sync: Arc<(Mutex<bool>, Condvar)>,
+    writer: Arc<Writer>,
     rx_keepalives_sent: Arc<AtomicU64>,
     last_send_ms: Arc<AtomicU64>,
     epoch: Instant,
@@ -670,24 +670,14 @@ fn receiver_loop(
     let mut buf = [0u8; 4096];
     let mut v1_rejected = 0u64;
     while !stop.load(Ordering::SeqCst) {
-        if !rt_mode.load(Ordering::Acquire) {
-            let now_ms = epoch.elapsed().as_millis() as u64;
-            if now_ms.saturating_sub(last_send_ms.load(Ordering::Relaxed)) >= KEEPALIVE.as_millis() as u64 {
-                {
-                    let mut active = rx_keepalive_sync.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *active = true;
-                }
-                if !rt_mode.load(Ordering::SeqCst) {
-                    send_nonblocking(&socket, &keepalive);
-                    last_send_ms.store(now_ms, Ordering::Relaxed);
-                    rx_keepalives_sent.fetch_add(1, Ordering::Relaxed);
-                }
-                {
-                    let mut active = rx_keepalive_sync.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *active = false;
-                    rx_keepalive_sync.1.notify_all();
-                }
-            }
+        let now_ms = epoch.elapsed().as_millis() as u64;
+        if now_ms.saturating_sub(last_send_ms.load(Ordering::Relaxed)) >= KEEPALIVE.as_millis() as u64
+            && writer.begin_rx_write()
+        {
+            send_nonblocking(&socket, &keepalive);
+            last_send_ms.store(now_ms, Ordering::Relaxed);
+            rx_keepalives_sent.fetch_add(1, Ordering::Relaxed);
+            writer.end_rx_write();
         }
         let n = match socket.recv(&mut buf) {
             Ok(n) => n,
@@ -784,7 +774,7 @@ impl ArmDriver for SimArmDriver {
 
     fn fresh_measured_sample_for(&self, joint: usize, max_age: Duration) -> Option<(f32, u64)> {
         let pos = self.fresh_measured_position_for(joint, max_age)?;
-        let epoch = if self.rt_mode.load(Ordering::Relaxed) {
+        let epoch = if self.writer.is_rt() {
             self.cached_continuity_epoch
         } else {
             self.shared.lock().map_or(self.cached_continuity_epoch, |s| s.continuity_epoch)
@@ -821,7 +811,7 @@ impl ArmDriver for SimArmDriver {
         // so the send gate never acts on a superseded owner-local pose when `armd-sim-rx` already
         // holds a newer (e.g. raised) pose. In RT mode use strictly non-blocking `try_lock()` and
         // fail closed if contended (zero allocation, zero blocking).
-        let s = if self.rt_mode.load(Ordering::Relaxed) {
+        let s = if self.writer.is_rt() {
             match self.shared.try_lock() {
                 Ok(g) => g,
                 Err(_) => return false,
@@ -1223,16 +1213,17 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn set_rt_mode(&mut self, rt: bool) {
-        self.rt_mode.store(rt, Ordering::SeqCst);
+        self.writer.set_rt(rt);
         if rt {
-            // Sleep on the condvar (never busy-yield, avoiding single-CPU SCHED_FIFO priority
-            // inversion) until any in-flight `armd-sim-rx` keepalive finishes.
-            let mut active = self.rx_keepalive_sync.0.lock().unwrap_or_else(|e| e.into_inner());
-            while *active {
-                active = self.rx_keepalive_sync.1.wait(active).unwrap_or_else(|e| e.into_inner());
-            }
-            drop(active);
             self.refresh_from_rx();
+        }
+    }
+
+    fn rt_writer_state(&self) -> RtWriterState {
+        if self.writer.owner_ready() {
+            RtWriterState::Confirmed
+        } else {
+            RtWriterState::Unconfirmed
         }
     }
 
