@@ -25,13 +25,11 @@ function clearFault(opts) {
 /* Controlled stow: return to safe resting pose, wait until the arm settles,
    and safely cut power/torque. Never cuts torque while the arm is still moving. */
 function formatParkWorkspaceBlocked(d) {
-  const geom = (d && typeof d.geometry_id === 'string' && d.geometry_id)
-    || (d && typeof d.constraint_id === 'string' && d.constraint_id)
+  const constraint = (d && typeof d.constraint_id === 'string' && d.constraint_id)
+    || (d && typeof d.geometry_id === 'string' && d.geometry_id)
     || '';
-  if (!geom) return t('toast.ws_blocked_generic');
-  const cid = (d && typeof d.constraint_id === 'string' && d.constraint_id && d.constraint_id !== geom)
-    ? d.constraint_id : '';
-  return cid ? t('toast.park_ws_blocked_cid', { geom, cid }) : t('toast.park_ws_blocked', { geom });
+  if (!constraint) return t('toast.ws_blocked_generic');
+  return t('toast.park_blocked', { constraint });
 }
 let unloading = false;
 async function controlledUnload() {

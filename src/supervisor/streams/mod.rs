@@ -218,30 +218,31 @@ impl SupervisorInner {
         self.servo_hold(MotionLimitReason::Workspace, None);
         if self.motion_limit.as_ref().is_some_and(|m| m.reason == MotionLimitReason::Workspace) {
             let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-            let mut detail = self
+            let mut detail_slot = self
                 .workspace_violation
                 .take()
-                .or_else(|| self.workspace_violation_spare.take())
-                .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-            if let Some((ws, cam)) = self.workspace_policy() {
-                if !self.rt_executor_owned
-                    || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false)
-                {
-                    let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
-                        &self.config.arm_model,
-                        ws,
-                        cam,
-                        self.config.tcp_offset,
-                        &mut bufs,
-                    );
-                    eval.write_failure_detail_rt(&f, &mut detail);
-                    eval.recycle(&mut bufs);
-                } else {
-                    crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, &mut detail);
+                .or_else(|| self.workspace_violation_spare.take());
+            if let Some(detail) = Self::ws_detail_mut_for_write(self.rt_executor_owned, &mut detail_slot) {
+                if let Some((ws, cam)) = self.workspace_policy() {
+                    if !self.rt_executor_owned
+                        || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false)
+                    {
+                        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
+                            &self.config.arm_model,
+                            ws,
+                            cam,
+                            self.config.tcp_offset,
+                            &mut bufs,
+                        );
+                        eval.write_failure_detail_rt(&f, detail);
+                        eval.recycle(&mut bufs);
+                    } else {
+                        crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, detail);
+                    }
                 }
             }
             self.ws_eval_bufs = bufs;
-            self.workspace_violation = Some(detail);
+            self.workspace_violation = detail_slot;
         }
     }
 
@@ -288,11 +289,23 @@ impl SupervisorInner {
     /// enters `SCHED_FIFO` so the very first servo or braking tick performs zero heap allocations.
     pub fn prewarm_rt_buffers(&mut self) {
         self.prepare_workspace_eval_bufs();
+        if self.workspace_violation.is_none() && self.workspace_violation_spare.is_none() {
+            self.workspace_violation_spare = Some(crate::kinematics::WorkspaceViolationDetail::preallocated_rt());
+        }
         // Populate `JointLimit::name` String buffers once off-RT so `copy_limits` on the first
         // servo or fallback braking tick reuses them in place via `clone_from` (0 heap allocs).
         crate::rt_core::scratch::copy_limits(&mut self.scratch.step_limits, &self.config.limits);
         crate::rt_core::scratch::copy_limits(&mut self.scratch.fallback_limits, &self.config.limits);
         self.tracking.prewarm_fallback_spares(&self.config.limits);
+        // Prewarm action message/witness String spares (>= 384 B) so RT Park workspace-hold
+        // termination copies all 4 action witness fields + message with (0, 0) allocs/frees.
+        for slot in &mut self.action_msg_spares {
+            match slot {
+                Some(b) if b.capacity() < 384 => { b.reserve(384 - b.len()); }
+                None => { *slot = Some(String::with_capacity(384)); }
+                _ => {}
+            }
+        }
     }
 
     pub fn servo_step_workspace(&mut self, next: &[f32], phase: &str) -> Result<(), SafetyError> {
@@ -320,6 +333,9 @@ impl SupervisorInner {
         phase: &'static str,
     ) -> Result<Option<usize>, crate::chain::WorkspaceFailureRt> {
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
+        let mut cert_budget = self.take_lead_cert_budget();
+        let (sweep_start, max_sweep) = self.take_lead_sweep_budget(crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK);
+        let mut sweep_rem = sweep_start;
         let mut updated_len = 0usize;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else {
@@ -353,7 +369,6 @@ impl SupervisorInner {
                         phase,
                     });
                 }
-                let mut budget = MAX_KEEPOUT_EVALS_PER_TICK;
                 match &self.servo_ws_min_depths {
                     Some((rev, min_d))
                         if *rev == self.workspace_revision && min_d.as_slice().len() == n =>
@@ -373,22 +388,8 @@ impl SupervisorInner {
                         ) {
                             eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
                             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-                            eval.sweep_linear_step_rt(
-                                m,
-                                &self.commanded_positions,
-                                &bufs.scratch_c0,
-                                &mut bufs.scratch_cand_min_d,
-                                &mut budget,
-                                MAX_KEEPOUT_EVALS_PER_TICK,
-                                phase,
-                                phase,
-                                &mut bufs.scratch_c1,
-                                &mut bufs.scratch_cm,
-                                &mut bufs.sweep_slab,
-                                &mut bufs.sweep_stack,
-                                &mut bufs.sweep_free,
-                                &mut bufs.geom_bounds,
-                                &mut bufs.world_caps,
+                            Self::rt_step_cert_or_sweep(
+                                &eval, m, &self.commanded_positions, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
                             )?;
                             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                         } else {
@@ -402,22 +403,8 @@ impl SupervisorInner {
                         }
                     }
                 }
-                eval.sweep_linear_step_rt(
-                    &self.commanded_positions,
-                    next,
-                    &bufs.scratch_c0,
-                    &mut bufs.scratch_cand_min_d,
-                    &mut budget,
-                    MAX_KEEPOUT_EVALS_PER_TICK,
-                    phase,
-                    phase,
-                    &mut bufs.scratch_c1,
-                    &mut bufs.scratch_cm,
-                    &mut bufs.sweep_slab,
-                    &mut bufs.sweep_stack,
-                    &mut bufs.sweep_free,
-                    &mut bufs.geom_bounds,
-                    &mut bufs.world_caps,
+                Self::rt_step_cert_or_sweep(
+                    &eval, &self.commanded_positions, next, &mut sweep_rem, max_sweep, &mut cert_budget, phase, &mut bufs,
                 )?;
                 updated_len = n;
                 Ok(true)
@@ -426,6 +413,8 @@ impl SupervisorInner {
             checked
         })();
         self.ws_eval_bufs = bufs;
+        self.put_lead_cert_budget(cert_budget);
+        self.record_sweep_bisections(sweep_start.saturating_sub(sweep_rem));
         result.map(|updated| updated.then_some(updated_len))
     }
 
@@ -622,58 +611,51 @@ impl SupervisorInner {
     pub(super) fn servo_step_workspace_in(&self, next: &[f32], phase: &str, bufs: &mut crate::chain::EvalBufs)
         -> Result<Option<crate::kinematics::SlotBuf>, SafetyError> {
         let Some((ws, cam)) = self.workspace_policy() else { return Ok(None); };
+        if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
+            bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
+        }
         let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
-            &self.config.arm_model,
-            ws,
-            cam,
-            self.config.tcp_offset,
-            bufs,
+            &self.config.arm_model, ws, cam, self.config.tcp_offset, bufs,
         );
+        let n = eval.total_slots;
+        let phase_rt: &'static str = match phase {
+            "servo_step" => "servo_step",
+            "policy_step" => "policy_step",
+            "replay" => "replay",
+            "braking" => "braking",
+            "park" => "park",
+            _ => "servo_step",
+        };
         let checked = (|| {
-            let mut budget = MAX_KEEPOUT_EVALS_PER_TICK;
-            let (c0, mut cand_min_d) = match &self.servo_ws_min_depths {
-                Some((rev, min_d)) if *rev == self.workspace_revision => {
-                    let mut c0 = eval.alloc_buf();
-                    eval.eval_into(&self.commanded_positions, &mut c0, phase)
-                        .map_err(SafetyError::from_workspace)?;
-                    (c0, min_d.clone())
+            let mut budget = crate::chain::RtCertBudget::default_rt();
+            match &self.servo_ws_min_depths {
+                Some((rev, min_d)) if *rev == self.workspace_revision && min_d.as_slice().len() == n => {
+                    bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
+                    eval.eval_into_slice_rt(&self.commanded_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
+                        .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
                 }
                 _ => {
                     if let Some(m) = crate::chain::WorkspaceEvaluator::valid_distinct_measured(
-                        Some(&self.measured_positions),
-                        &self.commanded_positions,
+                        Some(&self.measured_positions), &self.commanded_positions,
                     ) {
-                        let mut cm = eval.alloc_buf();
-                        eval.eval_into(m, &mut cm, phase).map_err(SafetyError::from_workspace)?;
-                        let mut md = eval.init_min_depths(&cm);
-                        let c0 = eval
-                            .sweep_linear_step(
-                                m, &self.commanded_positions, &cm, &mut md,
-                                &mut budget, MAX_KEEPOUT_EVALS_PER_TICK, phase, phase,
-                            )
-                            .map_err(|(_, f)| SafetyError::from_workspace(f))?;
-                        (c0, md)
+                        eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
+                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
+                        eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
+                        eval.certify_linear_step_bufs_rt(m, &self.commanded_positions, 0, &mut budget, phase_rt, bufs)
+                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
+                        bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                     } else {
-                        let mut c0 = eval.alloc_buf();
-                        eval.eval_into(&self.commanded_positions, &mut c0, phase)
-                            .map_err(SafetyError::from_workspace)?;
-                        let md = eval.init_min_depths(&c0);
-                        (c0, md)
+                        eval.eval_into_slice_rt(&self.commanded_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
+                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
+                        eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                     }
                 }
-            };
-            eval.sweep_linear_step(
-                &self.commanded_positions,
-                next,
-                &c0,
-                &mut cand_min_d,
-                &mut budget,
-                MAX_KEEPOUT_EVALS_PER_TICK,
-                phase,
-                phase,
-            )
-            .map_err(|(_, f)| SafetyError::from_workspace(f))?;
-            Ok(Some(cand_min_d))
+            }
+            eval.certify_linear_step_bufs_rt(&self.commanded_positions, next, 0, &mut budget, phase_rt, bufs)
+                .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
+            let mut out = eval.alloc_buf();
+            out.as_mut_slice().copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            Ok(Some(out))
         })();
         eval.recycle(bufs);
         checked
@@ -1339,10 +1321,14 @@ impl SupervisorInner {
             }
             Err(why) => {
                 let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
+                let mut detail_slot = why
+                    .workspace_failure()
+                    .and_then(|_| self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take()));
+                let rt_owned = self.rt_executor_owned;
                 let mut formatted = crate::safety::BoundedText::<384>::empty();
                 {
                     let eval = self.workspace_policy().and_then(|(ws, cam)| {
-                        (!self.rt_executor_owned
+                        (!rt_owned
                             || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, ramp.keepout_only))
                         .then(|| {
                             crate::chain::WorkspaceEvaluator::new_with_tcp_in_mode(
@@ -1356,11 +1342,23 @@ impl SupervisorInner {
                         })
                     });
                     why.write_with_evaluator(&mut formatted, eval.as_ref());
+                    if let Some(ws_f) = why.workspace_failure() {
+                        if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                            if let Some(ev) = eval.as_ref() {
+                                ev.write_failure_detail_rt(&ws_f, d);
+                            } else {
+                                crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&ws_f, d);
+                            }
+                        }
+                    }
                     if let Some(ev) = eval {
                         ev.recycle(&mut bufs);
                     }
                 }
                 self.ws_eval_bufs = bufs;
+                if let Some(d) = detail_slot {
+                    self.workspace_violation = Some(d);
+                }
                 if !self.safety.deferred_logging() {
                     tracing::error!(
                         "Joint tracking fallback cannot brake within the limits ({}): no frame sent",

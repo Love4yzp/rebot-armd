@@ -2,6 +2,8 @@
 
 mod common;
 
+mod workspace_rt_support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -989,7 +991,7 @@ fn terminal_rule_rejects_sub_eps_deepening_even_when_another_slot_improves() {
 #[test]
 fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress() {
     use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx,
+        ActionSnapshot,
         PreparedActionKind,
     };
     use armd::rt_core::requests::motion::{prepare_motion, MotionPlanSnapshot, MotionRequest};
@@ -1035,15 +1037,18 @@ fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress(
         rt_detail.reason
     );
 
-    // 2. Live RT install (`JointInstallPayload::Rt`) where live measured pose is at q_start:
-    //    (a) tiny J1 nudge deepens an off-axis end_point by 0.1 mm -> structured deepening witness;
-    //    (b) arm-invariant target (`q_stay[6] += 0.05`) makes zero net return -> structured
-    //        TerminalNoProgress witness ("move makes no net return toward the workspace").
-    //    Both must be preserved in `inner.workspace_violation` AND the returned `ArmError`.
-    let mut q_deeper = q_start;
-    q_deeper[0] += 0.0005;
-    let mut q_no_progress = q_start;
-    q_no_progress[6] += 0.05;
+    // 2. Live RT install (`install_jog_at`) with an off-thread certificate where live measured pose
+    //    shifted inward slightly (< 20 mrad) so the certified endpoint now:
+    //    (a) deepens an off-axis end_point -> structured deepening witness;
+    //    (b) makes zero net return -> structured TerminalNoProgress witness ("move makes no net return toward the workspace").
+    //    Also verify uncertified RT slot fails closed with PLAN_STALE (V1/V4).
+    let mut q_probe_in = q_start;
+    q_probe_in[1] += 0.02;
+    let inward_sign = if max_x_at(&q_probe_in) < start_max_x { 1.0f32 } else { -1.0f32 };
+    let mut q_inward_tgt = q_start;
+    q_inward_tgt[1] += inward_sign * 0.004; // retreats ~2 mm toward box_max_x (still outside, valid off-thread from q_start)
+    assert!(max_x_at(&q_inward_tgt) < start_max_x - 1e-4, "retreat target must make progress from q_start");
+
     let mut inner = armd::SupervisorInner::new(cfg.clone());
     inner.lease_enabled = false;
     inner.rt_executor_owned = true;
@@ -1053,61 +1058,63 @@ fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress(
     inner.measured_positions = q_start.to_vec();
     inner.target_positions = q_start.to_vec();
     inner.prewarm_rt_buffers();
-    let _ = (prepare_motion, MotionPlanSnapshot::from_supervisor(&inner), MotionRequest::home(None));
 
-    let mut start_arr = [0.0f32; 8];
-    let mut vel_arr = [1.0f32; 8];
-    start_arr[..7].copy_from_slice(&q_start);
-    for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
-
-    for (label, q_tgt, expected_substr) in [
-        ("deepened", q_deeper, "this move would go"),
-        ("no_progress", q_no_progress, "move makes no net return toward the workspace"),
-    ] {
+    // An uncertified RT slot must fail closed with PLAN_STALE (no inline quintic cert on RT).
+    {
+        let mut start_arr = [0.0f32; 8];
+        let mut tgt_arr = [0.0f32; 8];
+        let mut vel_arr = [1.0f32; 8];
+        start_arr[..7].copy_from_slice(&q_start);
+        tgt_arr[..7].copy_from_slice(&q_inward_tgt);
+        for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
         let s1 = inner.current_admission_stamp();
         let snap = ActionSnapshot::from_inner(&inner, s1, std::time::Instant::now() + Duration::from_secs(5));
-        let ctx = OwnerCheckCtx::for_legacy(&inner);
-        let mut tgt_arr = [0.0f32; 8];
-        tgt_arr[..7].copy_from_slice(&q_tgt);
-        let err = install_move_joint(
-            &mut inner,
-            &snap.stamp,
-            &ctx,
-            JointInstallPayload::Rt {
-                kind: PreparedActionKind::MoveToJoint,
-                dof: 7,
-                start: start_arr,
-                v0: [0.0; 8],
-                target: tgt_arr,
-                duration_s: 0.4,
-                max_velocity: vel_arr,
-                power_scale: None,
-                settle: false,
-                approach_then: None,
-                checked_joints: None,
-            },
-        )
-        .unwrap_err();
+        use armd::rt_core::ops::{PlanSlot, Primitive};
+        use armd::rt_core::requests::actions::StagedAction;
+        let mut slot = PlanSlot::default();
+        slot.set(Primitive::Action(StagedAction::Joint {
+            child: None, kind: PreparedActionKind::MoveToJoint, dof: 7,
+            start: start_arr, v0: [0.0; 8], target: tgt_arr, requested_target: tgt_arr,
+            duration_s: 0.4, max_velocity: vel_arr, power_scale: None,
+            settle: false, approach_then: None, checked_joints: None,
+        }));
+        let err = workspace_rt_support::commit_joint_action(&mut inner, snap.stamp, slot).unwrap_err();
+        assert_eq!(err.code, "PLAN_STALE");
+    }
+
+    // Prepare certified jog from q_start -> q_inward_tgt, then shift live measured pose (< 20 mrad):
+    // (a) live measured further inward than q_inward_tgt -> q_inward_tgt now deepens!
+    // (b) live measured == q_inward_tgt -> q_inward_tgt makes zero net return!
+    let mut q_meas_further_in = q_start;
+    q_meas_further_in[1] += inward_sign * 0.012;
+    assert!(max_x_at(&q_meas_further_in) < max_x_at(&q_inward_tgt) - 5e-4);
+
+    for (label, q_live_meas, expected_substr) in [
+        ("deepened", q_meas_further_in, "this move would go"),
+        ("no_progress", q_inward_tgt, "move makes no net return toward the workspace"),
+    ] {
+        inner.measured_positions = q_start.to_vec();
+        let msnap = MotionPlanSnapshot::from_supervisor(&inner);
+        let plan = prepare_motion(&msnap, &MotionRequest::jog(q_inward_tgt.to_vec(), Some(0.4), None))
+            .expect("off-thread prepare retreat");
+        inner.measured_positions = q_live_meas.to_vec();
+        let s1 = inner.current_admission_stamp();
+        let boot = inner.boot_id();
+        let err = armd::rt_core::requests::motion::install_jog_at(
+            &mut inner, s1, &plan.slot, plan.heap_traj, None, false, boot, std::time::Instant::now(),
+        ).unwrap_err();
+        assert_eq!(err, armd::rt_core::requests::motion::MotionInstallError::WorkspaceViolation, "{label}: {err:?}");
         let detail = inner
             .workspace_violation
             .as_ref()
-            .unwrap_or_else(|| panic!("{label}: RT inline refusal must record structured workspace_violation witness"));
+            .unwrap_or_else(|| panic!("{label}: RT bridge refusal must record structured workspace_violation witness"));
         assert_eq!(detail.constraint_id.as_deref(), Some("box_max_x"), "{label}: {detail:?}");
         assert!(detail.geometry_id.as_deref().is_some_and(|g| !g.is_empty()), "{label}: {detail:?}");
-        assert_eq!(detail.violation_phase.as_deref(), Some("sweep"), "{label}: {detail:?}");
+        assert_eq!(detail.violation_phase.as_deref(), Some("plan"), "{label}: {detail:?}");
         assert!(
             detail.reason.as_deref().unwrap_or("").contains(expected_substr),
             "{label}: expected '{expected_substr}' in witness, got {detail:?}"
         );
-        match err {
-            armd::ArmError::Safety(armd::safety::SafetyError::WorkspaceViolation { detail: err_detail, .. }) => {
-                assert_eq!(err_detail.constraint_id, detail.constraint_id, "{label}");
-                assert_eq!(err_detail.geometry_id, detail.geometry_id, "{label}");
-                assert_eq!(err_detail.violation_phase, detail.violation_phase, "{label}");
-                assert_eq!(err_detail.reason, detail.reason, "{label}");
-            }
-            other => panic!("{label}: expected SafetyError::WorkspaceViolation with structured detail, got {other:?}"),
-        }
     }
 }
 
@@ -1242,8 +1249,10 @@ async fn executor_ws_command_reply_carries_inline_workspace_witness() {
     let en = common::rpc(&mut ws, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(en["type"], "command_ack", "enable: {en}");
     tokio::time::sleep(Duration::from_millis(60)).await;
-    // First WS connection on a fresh ArmSupervisor always gets ConnectionHandle::from_ws_id(1) == "connection:1".
-    let conn_id = "connection:1".to_string();
+    // Query this supervisor's own monotonic WS connection handle so parallel single-process tests
+    // never collide on `"connection:1"`.
+    let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup)
+        .expect("active WS connection id for supervisor");
 
     for (case_label, path_mode, live_q, expected_phase, expected_reason_substr) in [
         ("joint_deepened", "joint", q_meas_deeper_refusal, "sweep", "this move would go"),
@@ -1451,7 +1460,41 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
             .slot;
             slot.checked_workspace = true;
             slot.workspace_revision = fx_ref.core.workspace_revision;
+            let ev_slots = WorkspaceEvaluator::new_with_tcp(
+                &fx_ref.core.config.arm_model,
+                fx_ref.core.config.workspace.as_ref().unwrap(),
+                &fx_ref.core.config.camera_mount,
+                fx_ref.core.config.tcp_offset,
+            ).total_slots as u16;
+            let mut cert = armd::chain::ReturnCertificate::empty(
+                armd::chain::CertCurveKind::Quintic,
+                fx_ref.core.workspace_revision,
+                auth.epoch,
+                7,
+            )
+            .with_identity(auth.stop_generation, 0, 0);
+            cert.num_slots = ev_slots;
+            slot.return_cert = Some(cert);
             slot
+        };
+
+        let make_certified_slot = |fx_ref: &ReleaseFixture<SupervisorInner>, target: &[f32]| {
+            let mut snap = MotionPlanSnapshot::from_supervisor(&fx_ref.core);
+            snap.commanded_positions = q_start.to_vec();
+            snap.measured_positions = q_start.to_vec();
+            snap.authority = PlanAuthority {
+                boot: fx_ref.boot(),
+                epoch: auth.epoch,
+                lease_generation: auth.lease_generation,
+                stop_generation: auth.stop_generation,
+                deadline,
+            };
+            req_motion::prepare_motion(
+                &snap,
+                &MotionRequest::jog(target.to_vec(), Some(0.4), None),
+            )
+            .expect("certified prepare_motion")
+            .slot
         };
 
         // Configure BOTH `box_max_x` (5 mm outside) AND `floor_z` (1 mm below q_start) so:
@@ -1513,7 +1556,7 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
         // Release 2: restore low floor_z and submit Request 2 (valid retreat jog) that SUCCEEDS
         // and CLEARS `fx.core.workspace_violation` to None BEFORE we poll Request 1!
         fx.core.config.workspace.as_mut().unwrap().floor_z_m = (p_start[2] - 0.50) as f32;
-        let slot_clear = make_refused_slot(&fx, &q_retreat_x);
+        let slot_clear = make_certified_slot(&fx, &q_retreat_x);
         let r_clear = broker
             .submit(
                 ClientId(2),
@@ -1766,7 +1809,8 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
         assert_eq!(en["type"], "command_ack", "enable: {en}");
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        let conn_id = "connection:1".to_string();
+        let conn_id = armd::api::ws::test_ws_connection_id_for_supervisor(&sup)
+            .expect("active WS connection id for supervisor");
         struct PauseGuard(String);
         impl Drop for PauseGuard {
             fn drop(&mut self) {

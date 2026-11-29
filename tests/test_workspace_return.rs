@@ -1051,10 +1051,17 @@ fn measured_vs_commanded_start_baseline_and_transition_checked() {
         let snap = MotionPlanSnapshot::from_supervisor(&inner);
         let req = MotionRequest::jog(q_target_still_deeper_than_meas.to_vec(), None, None);
         let err = prepare_motion(&snap, &req).unwrap_err();
-        let ArmError::Safety(SafetyError::WorkspaceViolation { detail, .. }) = err else {
-            panic!("RT prepare_motion ending deeper than measured baseline must fail, got {err:?}");
-        };
-        assert_eq!(detail.constraint_id.as_deref(), Some("box_max_x"));
+        match err {
+            ArmError::Safety(SafetyError::WorkspaceViolation { detail, .. }) => {
+                assert_eq!(detail.constraint_id.as_deref(), Some("box_max_x"));
+            }
+            ArmError::Detailed { code, details, .. } => {
+                assert_eq!(code, "WORKSPACE_VIOLATION");
+                assert_eq!(details.get("constraint_id").and_then(|v| v.as_str()), Some("box_max_x"));
+                assert!(details.get("witness").is_some(), "expected structured witness: {details}");
+            }
+            other => panic!("RT prepare_motion ending deeper than measured baseline must fail, got {other:?}"),
+        }
     }
 
     // Case B: measured is clear inside workspace; commanded is inside keep-out box "lag_box".

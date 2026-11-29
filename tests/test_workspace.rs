@@ -2171,7 +2171,7 @@ async fn workspace_refusal_messages_three_cases_both_owners_and_rt_bounded() {
     let mut j3_jog = far_pose;
     j3_jog[2] += 0.1;
     let exp1 = "return path could not be checked (needs more than 4000 FK evaluations); press Park or make a short jog inward toward the base (near max_reach on end_origin)";
-    let exp2 = "gripper (end_point:8) is 4.5 cm beyond the workspace front edge (box_max_x 0.645 m, limit 0.600 m; previous depth 0.040 m, new depth 0.045 m; this move would go 5 mm deeper); move back or press Park";
+    let exp2 = "gripper (end_point:8) is 4.5 cm beyond the workspace front edge (box_max_x 0.645 m, limit 0.600 m; previous depth 0.040 m, new depth 0.045 m; this move would go 5.1 mm deeper); move back or press Park";
     let exp3_rsn = "end_origin reach 0.690 m (limit 0.520 m, new depth 0.170 m over, previous depth 0.164 m; this move would go 6.3 mm deeper)";
     let exp3_msg = format!("Path leaves the safe workspace at s=0.800: {exp3_rsn}");
     let mut owner_outputs = Vec::new();

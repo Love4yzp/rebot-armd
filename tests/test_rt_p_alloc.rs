@@ -11,6 +11,8 @@
 
 mod common;
 
+mod workspace_rt_support;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ use armd::rt_core::mailbox::MAX_DOF;
 use armd::rt_core::ops::{EpisodeRef, PlanSlot, Primitive};
 use armd::rt_core::requests::actions::{
     prepare_child_cartesian_slot, prepare_child_cartesian_slot_with_options,
-    prepare_child_gripper_slot, prepare_child_joint_slot, prepare_gripper, prepare_move_to,
+    prepare_child_gripper_slot, prepare_gripper, prepare_move_to,
     ActionSnapshot, ActionSubmit, BeginMacroSpec, FinishMacroSpec, HeldUpdate, MacroKind,
     PreparedActionKind, StagedAction, DEFAULT_ACTION_DEADLINE, DEFAULT_FINISH_DEADLINE,
 };
@@ -323,6 +325,46 @@ fn latest_snap(sup: &ArmSupervisor, dl: Instant) -> ActionSnapshot {
     ActionSnapshot::from_published(&s, env, sup.capture_admission_stamp(), dl).unwrap()
 }
 
+fn certify_child_cartesian_slot(
+    snap: &ActionSnapshot,
+    mut slot: PlanSlot,
+    path: &armd::motion::JointPath,
+    child: ChildSpec,
+) -> PlanSlot {
+    if let Some(ws) = snap.env.config.workspace.as_ref() {
+        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(
+            &snap.env.config.arm_model,
+            ws,
+            &snap.env.config.camera_mount,
+            snap.env.config.tcp_offset,
+        );
+        let cert = ev
+            .certify_timed_cartesian_path_from_measured(
+                Some(&snap.measured_positions),
+                path,
+                snap.env.workspace_revision,
+                snap.owner.authority.epoch,
+                "plan",
+            )
+            .expect("off-thread child cartesian cert");
+        if let Primitive::Action(StagedAction::Cartesian {
+            measured_start,
+            has_measured_start,
+            ..
+        }) = &mut slot.primitive
+        {
+            measured_start[..path.dof].copy_from_slice(&snap.measured_positions[..path.dof]);
+            *has_measured_start = true;
+        }
+        slot.return_cert = Some(cert.with_identity(
+            snap.owner.authority.stop_generation,
+            child.ticket.parent.0,
+            child.ticket.child_seq,
+        ));
+    }
+    slot
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     let clock = ScriptedClock::new();
@@ -491,7 +533,12 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     let p0 = armd::motion::start_pose(&input).p;
     let path = armd::motion::plan_cartesian(&input, armd::motion::resolve_goal(&input, &GoalSpec::Absolute { p: [p0[0] + 0.015, p0[1], p0[2]], r: None }), Speed::default()).unwrap();
     let c1 = ChildSpec { ticket: ChildTicket { parent, child_seq: 1 }, timeout_s: 10.0, timeout_code: "GRASP_TIMEOUT", contact: None };
-    let c1_slot = prepare_child_cartesian_slot(&snap.commanded_positions, &path, None, c1).unwrap();
+    let c1_slot = certify_child_cartesian_slot(
+        &snap,
+        prepare_child_cartesian_slot(&snap.commanded_positions, &path, None, c1).unwrap(),
+        &path,
+        c1,
+    );
     {
         let write = |dst: &mut PlanSlot| *dst = c1_slot.clone();
         handle.broker().lock().unwrap().submit(ClientId(1), 6, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE,
@@ -508,7 +555,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     tgt[0] -= 0.02;
     let max_vel: Vec<f32> = snap.env.planning_limits(None).iter().map(|l| l.max_velocity).collect();
     let c2 = ChildSpec { ticket: ChildTicket { parent, child_seq: 2 }, timeout_s: 10.0, timeout_code: "GRASP_TIMEOUT", contact: None };
-    let c2_slot = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.2, None, c2).unwrap();
+    let c2_slot = workspace_rt_support::certified_joint_child(&snap, &tgt, &max_vel, 0.2, None, c2);
     {
         let write = |dst: &mut PlanSlot| *dst = c2_slot.clone();
         handle.broker().lock().unwrap().submit(ClientId(1), 7, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE,
@@ -910,6 +957,7 @@ fn b2_r2_m4_mit_motion_blocker_is_zero_alloc() {
         start: s_arr,
         v0: [0.0; MAX_DOF],
         target: t_arr,
+        requested_target: t_arr,
         duration_s: 0.2,
         max_velocity: mv_arr,
         power_scale: None,
@@ -1730,15 +1778,20 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         timeout_code: "GRASP_TIMEOUT",
         contact: None,
     };
-    let c1_slot = prepare_child_cartesian_slot_with_options(
-        &snap.commanded_positions,
+    let c1_slot = certify_child_cartesian_slot(
+        &snap,
+        prepare_child_cartesian_slot_with_options(
+            &snap.commanded_positions,
+            &swept,
+            None,
+            None,
+            true,
+            c1_spec,
+        )
+        .expect("stage lock_j7_hold slot"),
         &swept,
-        None,
-        None,
-        true,
         c1_spec,
-    )
-    .expect("stage lock_j7_hold slot");
+    );
     let mut c1_auth = snap.owner.authority;
     c1_auth.config_revision = rev_ws;
     c1_auth.parent_generation = parent.0;

@@ -335,7 +335,16 @@ function syncEpoch(epoch) {
   S.epoch = epoch;
 }
 function formatWorkspaceViolation(o) {
-  if (!o || typeof o !== 'object' || !o.constraint_id) return '';
+  if (!o || typeof o !== 'object') return '';
+  if (o.return_unverified === true || (o.witness && o.witness.kind === 'return_unverified')) {
+    const constraint = (typeof o.constraint_id === 'string' && o.constraint_id)
+      || (typeof o.geometry_id === 'string' && o.geometry_id)
+      || 'workspace';
+    const jog = o.advice && typeof o.advice === 'object' && typeof o.advice.label === 'string' && o.advice.label
+      ? o.advice.label : '';
+    return jog ? t('ws.return_unverified_advice', { constraint, jog }) : t('ws.return_unverified', { constraint });
+  }
+  if (!o.constraint_id) return '';
   const cid = o.constraint_id, gid = (typeof o.geometry_id === 'string' && o.geometry_id) || 'end_origin';
   const raw = String(o.reason || o.message || '');
   if (/^(?:invalid workspace check\b|.+sweep could not verify\b)/i.test(raw)) return '';

@@ -183,7 +183,9 @@ fn rt_workspace_return_acceptance_and_refusal_zero_alloc() {
     let (ok1, a1, fr1) = counted(|| {
         let r = inner.consume_target(&f_step1, &ctx(now));
         for k in 0..20 {
+            inner.begin_release_cert_budget();
             inner.tick_control(0.02);
+            inner.end_release_cert_budget();
             inner.fill_observation(0.04 + 0.02 * k as f64, &mut obs);
         }
         r
@@ -476,7 +478,7 @@ fn rt_tracking_lead_and_ramp_out_undersized_scratch_fail_closed_zero_alloc() {
 #[test]
 fn rt_inline_quintic_refusal_witness_zero_alloc() {
     use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
+        ActionSnapshot, OwnerCheckCtx, PreparedActionKind,
     };
 
     let mut cfg = ArmConfig {
@@ -496,8 +498,15 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
     };
     ws.box_max_m[0] = (start_max_x - 0.010) as f32;
 
+    let max_x = |q: &[f32]| {
+        let pose = cfg.arm_model.fk_f32(q).unwrap();
+        check_pts.iter().map(|c| pose.transform_point(&c.map(f64::from))[0]).fold(pose.p[0], f64::max)
+    };
     let mut q_neutral = q_start;
-    q_neutral[6] += 0.05;
+    q_neutral[1] += 0.01;
+    if max_x(&q_neutral) >= start_max_x {
+        q_neutral[1] = q_start[1] - 0.01;
+    }
     let mut inner = SupervisorInner::new(cfg.clone());
     inner.lease_enabled = false;
     inner.rt_executor_owned = true;
@@ -534,6 +543,7 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         start: start_arr,
         v0: [0.0; 8],
         target: tgt_arr,
+        requested_target: tgt_arr,
         duration_s: 0.4,
         max_velocity: vel_arr,
         power_scale: None,
@@ -541,6 +551,18 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         approach_then: None,
         checked_joints: None,
     });
+    let eval = armd::chain::WorkspaceEvaluator::new_with_tcp(
+        &cfg.arm_model, cfg.workspace.as_ref().unwrap(), &cfg.camera_mount, cfg.tcp_offset,
+    );
+    let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
+        &q_start, &[0.0; 7], &q_neutral, &[0.0; 7], 0.4,
+    ).unwrap();
+    let cert = eval.certify_quintic_from_measured(
+        Some(&q_start), &traj, inner.workspace_revision, inner.safety.epoch_id(), "plan",
+    ).unwrap();
+    slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, 0, 0));
+    inner.measured_positions.copy_from_slice(&q_neutral);
+    slot.measured_start = Some(start_arr);
     let (mut pw, pr) = plan_slots(1, PlanSlot::default);
     let h = pw.stage(|dst| *dst = slot).unwrap();
     let slot_ref = pr.pin(h).unwrap();
@@ -580,11 +602,6 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         now,
         stop_generation: ctx.stop_generation,
     };
-    let _ = (install_move_joint, JointInstallPayload::Rt {
-        kind: PreparedActionKind::MoveToJoint, dof: 7, start: start_arr, v0: [0.0; 8], target: tgt_arr,
-        duration_s: 0.4, max_velocity: vel_arr, power_scale: None, settle: false, approach_then: None, checked_joints: None,
-    });
-
     let (res, a, fr) = counted(|| CoreOps::commit_action(&mut inner, &d, cmd, Some(slot_ref), &cctx));
     let refusal = res.expect_err("RT commit_staged_action must refuse neutral move");
     assert_eq!(refusal.code, "WORKSPACE_VIOLATION");
@@ -666,4 +683,185 @@ fn rt_measured_start_terminal_recheck_zero_alloc() {
     let (res_admit, a2, fr2) = counted(|| install_jog(&mut inner, s2, &plan.slot, None, None, false));
     assert!(res_admit.is_ok(), "±2 mrad jitter must admit: {res_admit:?}");
     assert_eq!((a2, fr2), (0, 0), "RT measured-start terminal admission must perform (0, 0) allocs/frees");
+}
+
+/// W2-WS: Continuous cell certification (`certify_linear_step_bufs_rt`) and RT Park
+/// workspace-blocked brake fault (`ServoNoBrake`, 1.6.1 fault path after J3) MUST perform (0, 0)
+/// heap allocations / frees on RT across admit, violation, budget overflow, and absent refusal
+/// detail buffers (F7).
+#[test]
+fn rt_continuous_certificate_and_park_fault_zero_alloc() {
+    use armd::chain::{ArmModel, EvalBufs, ReturnWitnessKind, RtCertBudget, WorkspaceEvaluator, WorkspaceFailureKindRt};
+    use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
+    use armd::model::{JointState, JointTrackingConfig, KeepoutBox, TrackingStrategy};
+    use armd::safety::SafetyState;
+    use std::time::{Duration, Instant};
+
+    let q_start: [f32; 7] = [0.0, -0.90, -1.15, 0.85, 0.0, 0.0, 0.0];
+    let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q_start).unwrap().p;
+    let mut q_probe = q_start;
+    q_probe[1] += 0.02;
+    let down_sign = if ArmModel::REBOT_DEV_ARM.fk_f32(&q_probe).unwrap().p[2] < p0[2] { 1.0f32 } else { -1.0f32 };
+    let mut q_up = q_start;
+    q_up[1] -= down_sign * 0.015;
+    let mut q_down = q_start;
+    q_down[1] += down_sign * 0.015;
+
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.collision = None;
+    cfg.power_budget = None;
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.max_reach_m = None;
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+    ws.floor_z_m = (p0[2] + 0.005) as f32;
+    // Also place a keepout corner right along a diagonal step so we can hit ReturnUnverified at 0 allocs.
+    let mut q_diag = q_start;
+    q_diag[0] += 0.08;
+    q_diag[1] -= down_sign * 0.04;
+    let p_c = ArmModel::REBOT_DEV_ARM.fk_f32(&std::array::from_fn::<f32, 7, _>(|i| q_start[i] + 0.5 * (q_diag[i] - q_start[i]))).unwrap().p;
+    ws.keepout_boxes.push(KeepoutBox {
+        name: "rt_corner".into(),
+        min_m: [(p0[0] - 0.10) as f32, (p0[1] - 0.10) as f32, (p0[2] - 0.10) as f32],
+        max_m: [p_c[0] as f32, p_c[1] as f32, (p0[2] + 0.10) as f32],
+    });
+
+    let ws_ref = cfg.workspace.as_ref().unwrap();
+    let mut bufs = EvalBufs::default();
+    bufs.prepare_for(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset);
+    let eval = WorkspaceEvaluator::new_with_tcp_in(&cfg.arm_model, ws_ref, &cfg.camera_mount, cfg.tcp_offset, &mut bufs);
+    let n = eval.total_slots;
+    let mut c0_buf = eval.alloc_buf();
+    eval.eval_into(&q_start, &mut c0_buf, "servo_step").unwrap();
+    let md_buf = eval.init_min_depths(&c0_buf);
+    let saved_c0: Vec<f64> = c0_buf.as_slice()[..n].to_vec();
+    let saved_md: Vec<f64> = md_buf.as_slice()[..n].to_vec();
+    let mut min_d = saved_md.clone();
+
+    // 1a. Admitted linear recovery step: (0, 0) allocs/frees.
+    min_d.copy_from_slice(&saved_md);
+    let mut b_ok = RtCertBudget::default_rt();
+    let (r_ok, a1, f1) = counted(|| eval.certify_linear_step_rt(&q_start, &q_up, 0, &saved_c0, &mut min_d, &mut b_ok, "servo_step", &mut bufs));
+    assert!(r_ok.is_ok(), "upward recovery must certify: {r_ok:?}");
+    assert_eq!((a1, f1), (0, 0), "admitted certify_linear_step_rt must do (0, 0) allocs/frees");
+
+    // 1b. Violated deepening step: (0, 0) allocs/frees.
+    min_d.copy_from_slice(&saved_md);
+    let mut b_vio = RtCertBudget::default_rt();
+    let (r_vio, a2, f2) = counted(|| eval.certify_linear_step_rt(&q_start, &q_down, 0, &saved_c0, &mut min_d, &mut b_vio, "servo_step", &mut bufs));
+    assert!(matches!(
+        r_vio.unwrap_err().kind,
+        WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == ReturnWitnessKind::Violation
+    ));
+    assert_eq!((a2, f2), (0, 0), "violated certify_linear_step_rt must do (0, 0) allocs/frees");
+
+    // 1c. Budget overflow (0 work remaining): fail-closed ReturnUnverified, (0, 0) allocs/frees.
+    min_d.copy_from_slice(&saved_md);
+    let mut b_zero = RtCertBudget::new(0);
+    let (r_ovf, a3, f3) = counted(|| eval.certify_linear_step_rt(&q_start, &q_up, 0, &saved_c0, &mut min_d, &mut b_zero, "servo_step", &mut bufs));
+    assert!(matches!(
+        r_ovf.unwrap_err().kind,
+        WorkspaceFailureKindRt::ReturnCertificate { witness, .. } if witness.kind == ReturnWitnessKind::ReturnUnverified
+    ));
+    assert_eq!((a3, f3), (0, 0), "budget-overflow certify_linear_step_rt must do (0, 0) allocs/frees");
+    eval.recycle(&mut bufs);
+
+    // 2. Stationary-measured Park workspace-only brake hold on RT (confirmed hold): (0, 0) allocs/frees!
+    struct StaticRtDriver { q: std::sync::Arc<std::sync::Mutex<[f32; 7]>>, v: [f32; 7], en: EnableState }
+    impl ArmDriver for StaticRtDriver {
+        fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
+        }
+        fn enable_state(&self) -> EnableState { self.en }
+        fn is_feedback_valid(&self) -> bool { true }
+        fn is_enabled(&self) -> bool { self.en == EnableState::Enabled }
+        fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::from_millis(2)); 7] }
+        fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { out.clear(); out.extend([Some(Duration::from_millis(2)); 7]); }
+        fn feedback_all_within(&self, _dof: usize, max_age: Duration) -> bool { max_age >= Duration::from_millis(2) }
+        fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend([Some(Instant::now()); 7]); }
+        fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { self.feedback_instants_into(out); }
+        fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) { out.clear(); out.extend([Some(2); 7]); }
+        fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend([1; 7]); }
+        fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> { Ok(Vec::new()) }
+        fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
+            let q = *self.q.lock().unwrap();
+            out.clear();
+            for i in 0..7 { out.push(JointState { position: q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
+            Ok(())
+        }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            let q = *self.q.lock().unwrap();
+            out.clear();
+            for i in 0..7 { out.push(JointState { position: q[i], velocity: self.v[i], torque: 0.0, temperature: 30.0 }); }
+            Some(())
+        }
+        fn write_joint_targets(&mut self, _targets: &[JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
+        fn set_torque(&mut self, enable: bool) -> Result<(), ArmDriverError> { self.en = if enable { EnableState::Enabled } else { EnableState::Disabled }; Ok(()) }
+    }
+
+    let mut park_cfg = ArmConfig::rebot_dm();
+    park_cfg.collision = None;
+    park_cfg.power_budget = None;
+    let mut jt = JointTrackingConfig::rebot_dm();
+    jt.enabled = true;
+    for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+    jt.joints[1].strategy = TrackingStrategy::PositionLead;
+    jt.joints[1].lag_s = 0.68;
+    jt.joints[1].max_lead_rad = 0.03;
+    park_cfg.joint_tracking = Some(jt);
+    let pws = park_cfg.workspace.as_mut().unwrap();
+    pws.keepout_boxes.clear();
+    pws.link_capsules.clear();
+    pws.self_collision_enabled = false;
+    pws.self_collision_pairs.clear();
+    pws.check_points_end_m = vec![[0.0, 0.0, 0.0]];
+    pws.floor_z_m = (p0[2] + 0.005) as f32;
+
+    // 2. J3: Park workspace-blocked brake takes 1.6.1 ServoNoBrake fault path with (0, 0) allocs/frees.
+    let mut v_down = [0.0f32; 7];
+    v_down[1] = down_sign * 0.15;
+    for clear_detail_bufs in [false, true] {
+        let drv_q = std::sync::Arc::new(std::sync::Mutex::new(q_start));
+        let drv = StaticRtDriver { q: drv_q, v: [0.0; 7], en: EnableState::Enabled };
+        let mut inner = SupervisorInner::new(park_cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        inner.rt_executor_owned = true;
+        inner.safety.set_off_thread_reclaim(true);
+        {
+            let s = inner.current_admission_stamp();
+            inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
+        }
+        inner.measured_positions = q_start.to_vec();
+        inner.commanded_positions = q_start.to_vec();
+        inner.target_positions = q_start.to_vec();
+        inner.prewarm_rt_buffers();
+        // Warm up driver read scratch vecs with one steady tick before counting allocations.
+        inner.tick_control(0.02);
+        let _park_id = inner.begin_action("park", None);
+        inner.tracking.record_issued(q_start.to_vec(), v_down.to_vec());
+        inner.commanded_positions.copy_from_slice(&q_down);
+        inner.target_positions.copy_from_slice(&q_down);
+        inner.pending_normal_unload = true;
+        if clear_detail_bufs {
+            // F7: Fixed buffers only on RT refusal even when both detail buffers are absent.
+            inner.clear_workspace_violation_buffers_for_test();
+        }
+
+        let (_, a_park, f_park) = counted(|| inner.tick_control(0.02));
+        assert!(
+            matches!(inner.safety.state(), SafetyState::Fault(_)),
+            "J3 (clear_detail_bufs={clear_detail_bufs}): RT Park brake blocked by workspace must fault (1.6.1): {:?}",
+            inner.safety.state()
+        );
+        assert!(inner.is_torqued, "torque stays ON");
+        assert!(!inner.pending_normal_unload, "unload cancelled");
+        assert_eq!(
+            (a_park, f_park),
+            (0, 0),
+            "J3/F7 (clear_detail_bufs={clear_detail_bufs}): RT Park fault path must perform (0, 0) allocs/frees"
+        );
+    }
 }

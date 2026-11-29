@@ -148,25 +148,7 @@ impl SupervisorInner {
     /// Pure read-only preview of torque-guard and power-governor hold clamping without
     /// mutating `self.motion_limit`. Returns `(torque_clamped_joint, power_clamped_joint)`.
     pub(crate) fn preview_hold_filters(&self, targets: &mut [f32]) -> (Option<usize>, Option<usize>) {
-        let mut torque_clamped = None;
-        if let Some(h) = self.torque_guard.hold {
-            if let Some(t) = targets.get_mut(h.joint) {
-                if (*t - h.hold_q) * h.sign > 0.0 {
-                    *t = h.hold_q;
-                    torque_clamped = Some(h.joint);
-                }
-            }
-        }
-        let mut power_clamped = None;
-        if let Some(h) = self.power.gov.hold {
-            for (j, t) in targets.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
-                if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 {
-                    *t = h.hold_q[j];
-                    power_clamped.get_or_insert(j);
-                }
-            }
-        }
-        (torque_clamped, power_clamped)
+        crate::rt_core::requests::motion::filter_hold_targets(self.torque_guard.hold, self.power.gov.hold, targets)
     }
 
     pub(crate) fn commit_hold_filter_notes(&mut self, torque_clamped: Option<usize>, power_clamped: Option<usize>) {
@@ -1448,11 +1430,10 @@ impl SupervisorInner {
             }
         }
 
-        let reuse = prepared.filter(|p| {
+        let reuse_candidate = prepared.filter(|p| {
             duration_secs.is_none()
                 && p.start == self.commanded_positions
                 && p.measured.len() == self.measured_positions.len()
-                && p.measured.iter().zip(&self.measured_positions).all(|(a, b)| (a - b).abs() < 1e-4)
                 && p.v0 == self.commanded_velocities
                 && p.target == target_positions
                 && p.limits.as_slice() == limits
@@ -1462,6 +1443,30 @@ impl SupervisorInner {
                 && (!self.power.is_static_restricted() || p.static_restricted)
                 && p.checked_workspace == self.workspace_policy().is_some()
         });
+        let reuse = match reuse_candidate {
+            Some(p) if p.checked_workspace => {
+                match self.check_measured_start_bridge_rt(
+                    p.return_cert.as_ref(),
+                    crate::chain::CertCurveKind::Quintic,
+                    &p.measured,
+                    &p.start,
+                    &p.target,
+                    None,
+                    "plan",
+                ) {
+                    Ok(()) => Some(p),
+                    Err(MeasuredStartFenceErr::PlanStale) => {
+                        return Err(MotionError::PlanStale("measured pose drifted or bridge incompatible with plan certificate".into()).into());
+                    }
+                    Err(MeasuredStartFenceErr::WorkspaceViolation) => {
+                        let d = self.workspace_violation.clone().unwrap_or_default();
+                        let limit = d.constraint_id.clone().unwrap_or_else(|| "workspace".into());
+                        return Err(SafetyError::WorkspaceViolation { limit, value: 0.0, bound: 0.0, point: 0, detail: Box::new(d) }.into());
+                    }
+                }
+            }
+            other => other,
+        };
         let (traj, power_scale) = if let Some(exact) = exact_traj {
             exact
         } else if let Some(p) = reuse {
@@ -1774,7 +1779,7 @@ impl SupervisorInner {
     }
 
     /// [`install_joint_goal`](Self::install_joint_goal) with the quintic prepared without the
-    /// lock ([`prepare_quintic`]); used when its inputs still match.
+    /// lock; used when its inputs still match.
     #[allow(clippy::too_many_arguments)]
     pub fn install_joint_goal_prepared(admitted: Admitted<'_>, input: &PlanInput, q: &[f64; 6], speed_scale: f64, kind: &str, tag: Option<String>,
         same_side: Option<crate::backlash::Request>, prepared: Option<PreparedQuintic>) -> Result<(u64, f64), ArmError> {
@@ -1790,7 +1795,7 @@ impl SupervisorInner {
         Ok((id, duration))
     }
 
-    /// What [`prepare_quintic`] needs from the supervisor for a `path: "joint"` move: the
+    /// Off-thread inputs from the supervisor for a `path: "joint"` move: the
     /// commanded joints and velocities and the quintic's limits (taken under the lock).
     pub fn joint_goal_snapshot(&self, speed_scale: f64) -> JointGoalSnapshot {
         JointGoalSnapshot {

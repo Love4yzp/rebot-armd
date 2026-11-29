@@ -463,12 +463,10 @@ fn large_legal_workspace_servo_intake_step_refusal_and_publish_do_not_allocate()
         .as_ref()
         .expect("Step 6 observation must carry workspace_violation");
     assert_eq!(published_v.violation_phase.as_deref(), Some("servo_step"));
-    assert!(
-        published_v
-            .constraint_id
-            .as_deref()
-            .is_some_and(|c| c.contains("kb_mid_gate")),
-        "expected kb_mid_gate in published workspace_violation: {published_v:?}"
+    assert_eq!(
+        published_v.constraint_id.as_deref(),
+        Some("keepout:kb_mid_gate"),
+        "576-slot servo must preserve the 1.6.1 keep-out witness: {published_v:?}"
     );
 
     // 5. Stop + clear violation + follow-up servo target & step: zero alloc / zero free!
@@ -487,6 +485,99 @@ fn large_legal_workspace_servo_intake_step_refusal_and_publish_do_not_allocate()
         (allocs4, frees4),
         (0, 0),
         "stop + clear workspace_violation + follow-up servo step must not touch the allocator"
+    );
+
+    // 6. V3 1.6.1 parity check at <=135 slots (shipped B601-DM + 1 keepout = 135 slots):
+    //    must still report exact `keepout:kb_mid_gate` with (0, 0) allocs/frees.
+    let mut cfg_135 = ArmConfig::rebot_dm();
+    cfg_135.collision = None;
+    cfg_135.lease_timeout_ms = 60_000;
+    {
+        let ws = cfg_135.workspace.as_mut().expect("rebot_dm workspace");
+        ws.keepout_boxes = vec![KeepoutBox {
+            name: "kb_mid_gate".into(),
+            min_m: [(p_mid[0] - 0.02) as f32, (p_mid[1] - 0.02) as f32, (p_mid[2] - 0.02) as f32],
+            max_m: [(p_mid[0] + 0.02) as f32, (p_mid[1] + 0.02) as f32, (p_mid[2] + 0.02) as f32],
+        }];
+        ws.validate().expect("shipped + 1 keepout must be legal");
+        let ev = armd::chain::WorkspaceEvaluator::new(&cfg_135.arm_model, ws, &cfg_135.camera_mount);
+        assert!(ev.total_slots <= 135, "expected <=135 slots for parity check, got {}", ev.total_slots);
+    }
+    let mut inner_135 = SupervisorInner::new(cfg_135);
+    inner_135.tick(0.02);
+    {
+        let s = inner_135.current_admission_stamp();
+        let a = inner_135.check_admission(s).unwrap();
+        SupervisorInner::enable_torque(a).expect("arm 135");
+    }
+    let gen_135 = inner_135.acquire_lease(CONN).expect("lease 135");
+    {
+        let s = inner_135.current_admission_stamp();
+        let a = inner_135.check_admission(s).unwrap();
+        SupervisorInner::authorize_servo_stream(a, gen_135).unwrap();
+    }
+    inner_135.commanded_positions.clone_from(&base_pose);
+    inner_135.measured_positions.clone_from(&base_pose);
+    inner_135.target_positions.clone_from(&base_pose);
+    inner_135.prewarm_rt_buffers();
+    let mut obs_135 = ArmObservation::blank_rt();
+    inner_135.fill_observation(1.0, &mut obs_135);
+    let stream_135 = inner_135.core.target_authority().stream.expect("authorized 135");
+    let auth_135 = Authority {
+        lease_generation: gen_135,
+        epoch: inner_135.safety.epoch_id(),
+        config_revision: inner_135.workspace_revision,
+        ..Authority::default()
+    };
+    let frames_135: Vec<TargetFrame> = (1..301u64)
+        .map(|seq| {
+            let mut q = [0.0; MAX_DOF];
+            q[..q_far.len()].copy_from_slice(&q_far);
+            TargetFrame {
+                arm: ArmId::LOCAL,
+                boot: BOOT,
+                stream: stream_135,
+                seq,
+                authority: auth_135,
+                policy_generation: 0,
+                input_at: now,
+                vision_at: None,
+                vision_frame_id: None,
+                deadline: now + Duration::from_secs(1),
+                dof: q_far.len() as u8,
+                q,
+                replaceable: true,
+            }
+        })
+        .collect();
+    let (hit_135, allocs_135, frees_135) = counted(|| {
+        let mut violated = false;
+        for (step, sf) in frames_135.iter().enumerate() {
+            let _ = inner_135.consume_target(sf, &ctx(now));
+            inner_135.tick_control(0.02);
+            inner_135.fill_observation(1.02 + 0.02 * (step as f64), &mut obs_135);
+            if inner_135.workspace_violation.is_some() {
+                violated = true;
+                break;
+            }
+        }
+        violated
+    });
+    assert!(hit_135, "sweeping across kb_mid_gate at <=135 slots must refuse");
+    assert_eq!(
+        (allocs_135, frees_135),
+        (0, 0),
+        "<=135-slot keep-out refusal + publish must not touch the allocator"
+    );
+    let v_135 = obs_135
+        .workspace_violation
+        .as_ref()
+        .expect("<=135-slot observation must carry workspace_violation");
+    assert_eq!(v_135.violation_phase.as_deref(), Some("servo_step"));
+    assert_eq!(
+        v_135.constraint_id.as_deref(),
+        Some("keepout:kb_mid_gate"),
+        "expected keepout:kb_mid_gate parity at <=135 slots: {v_135:?}"
     );
 }
 
@@ -660,6 +751,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
             start: jog_start,
             v0: [0.0; MAX_DOF],
             target: jog_goal,
+            requested_target: jog_goal,
             duration_s: 0.5,
             max_velocity: jog_vmax,
             power_scale: None,
