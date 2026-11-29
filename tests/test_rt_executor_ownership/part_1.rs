@@ -409,13 +409,15 @@ impl LoopbackSim {
                 let mut seq = 0u64;
                 let mut ack = 0u64;
                 let mut enable_seq = 0u64;
+                let mut hello_nonce = None;
                 let mut peer: Option<SocketAddr> = None;
                 let mut last_tx = Instant::now() - Duration::from_secs(1);
                 while !stop_c.load(Ordering::Acquire) {
                     if let Ok((n, from)) = socket.recv_from(&mut buf) {
                         peer = Some(from);
                         if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) {
-                            if cmd.kind == "cmd" && cmd.seq > ack && (cmd.session == Some(1) || (cmd.session == Some(0) && ack == 0)) {
+                            if cmd.kind == "hello" { hello_nonce = Some(cmd.seq); }
+                            if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
                                 ack = cmd.seq;
                                 if cmd.enable.is_some() { enable_seq = cmd.seq; }
                                 if let Some(en) = cmd.enable {
@@ -436,9 +438,11 @@ impl LoopbackSim {
                                 v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce,
                                 seq,
                                 applied_seq: ack,
-                                enable_seq: enable_seq,
+                                enable_seq,
                                 modes: vec![armd::sim_driver::SimMode::PosVel; dof],
                                 mode_seq: vec![0; dof],
                                 enabled: enabled_c.load(Ordering::Acquire),
@@ -461,9 +465,11 @@ impl LoopbackSim {
                                 v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce,
                                 seq,
                                 applied_seq: ack,
-                                enable_seq: enable_seq,
+                                enable_seq,
                                 modes: vec![armd::sim_driver::SimMode::PosVel; dof],
                                 mode_seq: vec![0; dof],
                                 enabled: enabled_c.load(Ordering::Acquire),

@@ -697,6 +697,7 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                 let mut seq = 0u64;
                 let mut ack = 0u64;
                 let mut enable_seq = 0u64;
+                let mut hello_nonce = None;
                 let mut enabled = true;
                 let mut client: Option<SocketAddr> = None;
                 let mut last_tx = Instant::now() - Duration::from_secs(1);
@@ -704,7 +705,8 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                     if let Ok((n, src)) = udp.recv_from(&mut buf) {
                         client = Some(src);
                         if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) {
-                            if cmd.kind == "cmd" && cmd.seq > ack && (cmd.session == Some(1) || (cmd.session == Some(0) && ack == 0)) {
+                            if cmd.kind == "hello" { hello_nonce = Some(cmd.seq); }
+                            if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
                                 ack = cmd.seq;
                                 if cmd.enable.is_some() { enable_seq = cmd.seq; }
                                 if cmd.enable == Some(false) {
@@ -723,6 +725,8 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                                 v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce,
                                 seq,
                                 applied_seq: ack,
                                 enable_seq,

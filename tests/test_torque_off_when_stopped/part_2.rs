@@ -340,6 +340,7 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
         disable_cmds: Vec<u64>,
         enable_cmds: Vec<u64>,
         client: Option<SocketAddr>,
+        hello_nonce: Option<u64>,
     }
 
     async fn run_sigterm_for_owner(rt_owner: &str) {
@@ -357,6 +358,7 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
             disable_cmds: Vec::new(),
             enable_cmds: Vec::new(),
             client: None,
+            hello_nonce: None,
         }));
         let peer_stop = Arc::new(AtomicBool::new(false));
         let peer_thread = {
@@ -371,7 +373,8 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                         if let Ok(cmd) = serde_json::from_slice::<armd::sim_driver::SimCommand>(&buf[..n]) {
                             let mut s = state.lock().unwrap();
                             s.client = Some(src);
-                            if cmd.kind == "cmd" && cmd.seq > s.ack && (cmd.session == Some(1) || (cmd.session == Some(0) && s.ack == 0)) {
+                            if cmd.kind == "hello" { s.hello_nonce = Some(cmd.seq); }
+                            if cmd.kind == "cmd" && cmd.seq > s.ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
                                 s.ack = cmd.seq;
                                 if cmd.enable.is_some() { s.enable_seq = cmd.seq; }
                                 match cmd.enable {
@@ -390,6 +393,8 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                                     v: 2,
                                     kind: "state".into(),
                                     session: 1,
+                                    writer_id: 1,
+                                    hello_nonce: s.hello_nonce,
                                     seq,
                                     applied_seq: s.ack,
                                     enable_seq: s.enable_seq,
@@ -417,6 +422,8 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                                 v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce: s.hello_nonce,
                                 seq,
                                 applied_seq: s.ack,
                                 enable_seq: s.enable_seq,

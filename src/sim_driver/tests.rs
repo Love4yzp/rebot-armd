@@ -2,13 +2,13 @@ use crate::driver::{CommissioningExt, JointModeExt};
 use super::*;
 
 /// Fake simulator: a UDP socket the driver is connected to.
-struct Peer { socket: UdpSocket, armd: Option<SocketAddr> }
+struct Peer { socket: UdpSocket, armd: Option<SocketAddr>, hello_nonce: Option<u64> }
 
 impl Peer {
     fn new() -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        Self { socket, armd: None }
+        Self { socket, armd: None, hello_nonce: None }
     }
     fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
     fn connect(&mut self, session: u64) -> SimArmDriver {
@@ -25,7 +25,9 @@ impl Peer {
         let mut buf = [0u8; 4096];
         let (n, from) = self.socket.recv_from(&mut buf).unwrap();
         self.armd = Some(from);
-        serde_json::from_slice(&buf[..n]).unwrap()
+        let command: SimCommand = serde_json::from_slice(&buf[..n]).unwrap();
+        if command.kind == "hello" { self.hello_nonce = Some(command.seq); }
+        command
     }
     fn recv_kind(&mut self, kind: &str) -> SimCommand {
         loop { let c = self.recv(); if c.kind == kind { return c; } }
@@ -35,7 +37,8 @@ impl Peer {
         self.socket.send_to(bytes, self.armd.unwrap()).unwrap();
     }
     fn send_state(&mut self, session: u64, seq: u64, ack: u64, enabled: bool, q0: f32) {
-        let state = SimState { v: 2, kind: "state".into(), session, seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; 3], mode_seq: vec![0; 3], enabled,
+        if self.armd.is_none() { self.recv(); }
+        let state = SimState { v: 2, kind: "state".into(), session, writer_id: 1, hello_nonce: self.hello_nonce.take(), seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; 3], mode_seq: vec![0; 3], enabled,
             q: vec![q0, 0.1, 0.2], dq: vec![0.0; 3], tau: vec![0.5; 3], temp: vec![35.0; 3], loads: None, t: 0.0 };
         self.send_raw(&serde_json::to_vec(&state).unwrap());
     }

@@ -607,13 +607,16 @@ impl PollCountingSim {
             let mut seq = 0u64;
             let mut ack = 0u64;
             let mut enable_seq = 0u64;
+            let mut hello_nonce = None;
             let mut enabled = false;
             while !stop_c.load(Ordering::Acquire) {
                 let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
                 let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) else { continue };
-                if cmd.kind == "poll" {
+                if cmd.kind == "hello" {
+                    hello_nonce = Some(cmd.seq);
+                } else if cmd.kind == "poll" {
                     polls_c.fetch_add(1, Ordering::SeqCst);
-                } else if cmd.kind == "cmd" && cmd.seq > ack && (cmd.session == Some(1) || (cmd.session == Some(0) && ack == 0)) {
+                } else if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
                     ack = cmd.seq;
                     if cmd.enable.is_some() { enable_seq = cmd.seq; }
                     if let Some(en) = cmd.enable {
@@ -625,9 +628,11 @@ impl PollCountingSim {
                     v: 2,
                     kind: "state".into(),
                     session: 1,
+                    writer_id: 1,
+                    hello_nonce,
                     seq,
                     applied_seq: ack,
-                    enable_seq: enable_seq,
+                    enable_seq,
                     modes: vec![armd::sim_driver::SimMode::PosVel; dof],
                     mode_seq: vec![0; dof],
                     enabled,
@@ -1227,6 +1232,8 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
         v: 2,
         kind: "state".into(),
         session: 1,
+        writer_id: 1,
+        hello_nonce: None,
         seq: 2,
         applied_seq: en_cmd.seq,
         enable_seq: en_cmd.seq,

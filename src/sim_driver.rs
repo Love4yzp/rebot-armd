@@ -7,14 +7,15 @@
 //! enable handshake (80 ms enable, 25 ms disable), for the simulator to confirm.
 //!
 //! Wire protocol (version 2), one JSON object per UDP datagram:
-//! - armd -> sim `{"v":2,"type":"hello","seq":0,"targets":null}` at connect, answered by a v2 state.
-//! - armd -> sim `{"v":2,"type":"cmd","session":u64,"seq":N,"enable":bool|null,"targets":[...]|null}`;
+//! - armd -> sim `{"v":2,"type":"hello","seq":nonce,"targets":null}` at connect, answered by a state with
+//!   matching `hello_nonce` and a peer-assigned nonzero `writer_id`.
+//! - armd -> sim `{"v":2,"type":"cmd","session":u64,"writer_id":u64,"seq":N,"enable":bool|null,"targets":[...]|null}`;
 //!   a target is `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or
 //!   `{"mode":"mit","q":rad,"dq":rad/s,"kp":Nm/rad,"kd":Nm·s/rad,"tau":Nm}`.
 //!   `enable` is explicit (`true`/`false`) only on enable/disable commands (`targets: null`);
 //!   target packets omit `enable` so they preserve the simulator's current torque state and can
 //!   never energize a disabled or restarted peer under E-stop.
-//! - sim -> armd `{"v":2,"type":"state","session":u64,"seq":N,"applied_seq":N,"enabled":bool,
+//! - sim -> armd `{"v":2,"type":"state","session":u64,"writer_id":u64,"seq":N,"applied_seq":N,"enabled":bool,
 //!   "q":[..],"dq":[..],"tau":[..],"temp":[..],"t":s}` with one entry per joint.
 //!   `enable_seq` and per-axis `mode_seq` attribute applied state to the commands that set it.
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -34,7 +35,7 @@ pub const DEFAULT_SIM_ADDR: &str = "127.0.0.1:47600";
 /// Feedback older than this is not valid (`is_feedback_valid` false, enable state
 /// Unknown); the supervisor's own BUS_LOSS bound then applies to the ages.
 pub const SIM_FEEDBACK_STALE: Duration = Duration::from_millis(200);
-/// Keep-alive interval: the simulator learns armd's address from any datagram.
+/// Feedback poll interval. Polling never assigns or transfers a writer.
 const KEEPALIVE: Duration = Duration::from_millis(20);
 const ENABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(80);
 const DISABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
@@ -123,6 +124,7 @@ struct SimCommandRef<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     session: u64,
+    writer_id: u64,
     seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable: Option<bool>,
@@ -162,7 +164,8 @@ pub struct SimArmDriver {
     enable_requested: bool,
     /// Seq of the last enable / disable command; enable state is Unknown until acked.
     enable_seq: u64,
-    enable_session: u64,
+    writer_session: u64,
+    writer_id: u64,
     modes: Vec<JointMode>,
     cached: Vec<JointState>,
     cached_loads: Vec<f32>,
@@ -218,6 +221,8 @@ impl SimArmDriver {
         let socket = UdpSocket::bind(bind)?;
         socket.connect(peer)?;
         let bootstrap = connect_state(&socket, dof)?;
+        let writer_session = bootstrap.session;
+        let writer_id = bootstrap.writer_id;
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
         let shared = Arc::new(Mutex::new(Shared {
             latest: Some(bootstrap),
@@ -236,6 +241,7 @@ impl SimArmDriver {
             kind: "poll".into(),
             seq: 0,
             session: None,
+            writer_id: None,
             enable: None,
             targets: None,
         })
@@ -269,7 +275,7 @@ impl SimArmDriver {
         Ok(Self {
             socket, dof, shared, rejected, stop, writer, rx_keepalives_sent,
             owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
-            seq: 0, enable_requested: false, enable_seq: 0, enable_session: 0,
+            seq: 0, enable_requested: false, enable_seq: 0, writer_session, writer_id,
             modes: vec![JointMode::Position; dof],
             cached: vec![JointState::default(); dof],
             cached_loads: vec![0.0; dof],
@@ -444,14 +450,20 @@ impl SimArmDriver {
         if incompatible {
             return Err(ArmDriverError::ProtocolStatic(UPDATE_PEER));
         }
-        let session = stamp.map_or(0, |state| state.session);
-        let next_seq = self.seq.max(stamp.map_or(0, |state| state.applied_seq))
+        let stamp = stamp.filter(|state| {
+            state.session == self.writer_session && state.writer_id == self.writer_id
+        }).ok_or(
+            ArmDriverError::ProtocolStatic("simulator writer changed; reconnect armd to rebot-sim"),
+        )?;
+        let session = stamp.session;
+        let next_seq = self.seq.max(stamp.applied_seq)
             .checked_add(1)
             .ok_or(ArmDriverError::ProtocolStatic("simulator command sequence exhausted"))?;
         let cmd = SimCommandRef {
             v: PROTOCOL_VERSION,
             kind: "cmd",
             session,
+            writer_id: self.writer_id,
             seq: next_seq,
             enable,
             targets: with_targets.then_some(self.cmd_targets.as_slice()),
@@ -485,7 +497,6 @@ impl SimArmDriver {
         // stamp before it can read evidence again, and RX only updates its separate snapshot.
         if enable.is_some() {
             self.enable_seq = next_seq;
-            self.enable_session = session;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() {
@@ -747,14 +758,21 @@ impl SimArmDriver {
     }
 
     fn confirmed_torque(&self) -> Option<(StateStamp, Instant)> {
-        let (stamp, received_at, _) = self.rx_metadata();
-        let received_at = received_at?;
-        stamp.filter(|state| {
-            self.enable_seq != 0
-                && state.session == self.enable_session
-                && state.enable_seq == self.enable_seq
-                && received_at.elapsed() <= SIM_FEEDBACK_STALE
-        }).map(|state| (state, received_at))
+        // An owner-local snapshot can outlive a peer restart or writer handoff.
+        // Read the proof and current RX identity under the same guard.
+        let rx = if self.writer.is_rt() {
+            self.shared.try_lock().ok()?
+        } else {
+            self.shared.lock().ok()?
+        };
+        let state = StateStamp::from(rx.latest.as_ref()?);
+        let received_at = rx.received_at?;
+        (self.enable_seq != 0
+            && state.session == self.writer_session
+            && state.writer_id == self.writer_id
+            && state.enable_seq == self.enable_seq
+            && received_at.elapsed() <= SIM_FEEDBACK_STALE)
+            .then_some((state, received_at))
     }
 
     fn snapshot(&self) -> (Option<SimState>, Option<Duration>) {

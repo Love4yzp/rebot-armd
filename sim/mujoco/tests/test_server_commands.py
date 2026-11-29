@@ -13,8 +13,12 @@ def free_udp_port() -> int:
         return s.getsockname()[1]
 
 
+def hello(sim, addr, nonce=1):
+    sim.handle(json.dumps({"v": PROTOCOL_VERSION, "type": "hello", "seq": nonce}).encode(), addr)
+
+
 def cmd(sim, **kw) -> bytes:
-    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 1, "enable": True}
+    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 1, "enable": True}
     msg.update(kw)
     return json.dumps(msg).encode()
 
@@ -26,6 +30,7 @@ def pos(q: float) -> dict:
 def test_malformed_commands_change_nothing():
     sim = Simulator(free_udp_port())
     try:
+        hello(sim, ("127.0.0.1", 1))
         good = [pos(0.1 * i) for i in range(DOF)]
         sim.handle(cmd(sim, seq=5, targets=good), ("127.0.0.1", 1))
         assert sim.ack == 5 and sim.motors.enabled
@@ -38,7 +43,7 @@ def test_malformed_commands_change_nothing():
             cmd(sim, targets="abc"), cmd(sim, targets=[1] * DOF), cmd(sim, targets=[pos(0.5)] * (DOF + 1)),
             cmd(sim, targets=bad_targets), cmd(sim, targets=nan), cmd(sim, targets=mit_bad),
             cmd(sim, enable="false", targets=good), cmd(sim, seq="7", targets=good), cmd(sim, seq=True), cmd(sim, seq=-1),
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 9, "enable": False, "targets": [{"mode": "x"}] * DOF}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 9, "enable": False, "targets": [{"mode": "x"}] * DOF}).encode(),
         ]
         for i, payload in enumerate(bad):
             sim.handle(payload, ("127.0.0.1", 1))
@@ -54,16 +59,17 @@ def test_malformed_commands_change_nothing():
 def test_target_only_command_preserves_torque_state():
     sim = Simulator(free_udp_port())
     try:
+        hello(sim, ("127.0.0.1", 1))
         good = [pos(0.2 * i) for i in range(DOF)]
         # Disabled peer stays disabled on target-only packet (no `enable` field or `enable: null`).
         assert not sim.motors.enabled
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 1, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 1, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 1 and not sim.motors.enabled and sim.rejected == 0
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 2, "enable": None, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 2, "enable": None, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 2 and not sim.motors.enabled and sim.rejected == 0
@@ -72,14 +78,14 @@ def test_target_only_command_preserves_torque_state():
         sim.handle(cmd(sim, seq=3, enable=True), ("127.0.0.1", 1))
         assert sim.ack == 3 and sim.motors.enabled
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 4, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 4, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 4 and sim.motors.enabled
 
         # Empty cmd (neither enable nor targets) is rejected.
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 5}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "writer_id": sim.writer_id, "seq": 5}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 4 and sim.rejected == 1
@@ -112,8 +118,9 @@ def test_j2_j3_rest_on_their_stops_at_home():
 def test_command_requires_session():
     sim = Simulator(free_udp_port())
     try:
+        hello(sim, ("127.0.0.1", 1))
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 1, "enable": True}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "writer_id": sim.writer_id, "seq": 1, "enable": True}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.rejected == 1
@@ -128,6 +135,8 @@ def test_v2_orders_commands_and_attributes_applied_state():
     sim = Simulator(free_udp_port())
     restarted = Simulator(free_udp_port())
     try:
+        hello(sim, addr)
+        hello(restarted, addr)
         # Command 1 (enable) was lost. A later target establishes no enable evidence.
         sim.handle(cmd(sim, seq=2, enable=None, targets=[pos(0.1)] * DOF), addr)
         state = json.loads(sim.state_datagram())
@@ -156,3 +165,32 @@ def test_v2_orders_commands_and_attributes_applied_state():
     finally:
         sim.sock.close()
         restarted.sock.close()
+
+
+def test_reconnecting_writer_cannot_inherit_a_delayed_enable():
+    sim = Simulator(free_udp_port())
+    old_addr = ("127.0.0.1", 1)
+    new_addr = ("127.0.0.1", 2)
+    try:
+        hello(sim, old_addr, nonce=11)
+        old_writer = sim.writer_id
+        old_enable = cmd(sim, seq=1, enable=True)
+        hello(sim, new_addr, nonce=12)
+        new_writer = sim.writer_id
+        assert new_writer > old_writer
+        hello(sim, new_addr, nonce=12)  # Retry is idempotent.
+        hello(sim, old_addr, nonce=11)  # Delayed hello cannot reclaim the writer.
+        sim.handle(old_enable, old_addr)
+        sim.handle(old_enable, new_addr)
+        state = json.loads(sim.state_datagram())
+        assert state["writer_id"] == new_writer and state["hello_nonce"] == 12
+        assert state["applied_seq"] == state["enable_seq"] == 0
+        assert not state["enabled"]
+
+        sim.handle(cmd(sim, seq=1, enable=True), new_addr)
+        state = json.loads(sim.state_datagram())
+        assert state["writer_id"] == new_writer
+        assert state["applied_seq"] == state["enable_seq"] == 1
+        assert state["enabled"]
+    finally:
+        sim.sock.close()

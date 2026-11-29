@@ -1,3 +1,4 @@
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, ErrorKind};
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
@@ -10,14 +11,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HELLO_RETRY: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: &str = "Simulator did not answer the protocol v2 hello. Update rebot-sim to protocol v2 and check that it is running.";
 
-/// A valid state from the connected endpoint establishes the peer session. UDP can lose or
-/// reorder datagrams, so this startup exchange supplies no evidence of an applied command.
+/// Only a response to this socket’s hello can establish its writer. UDP can lose or reorder
+/// datagrams, so this startup exchange supplies no evidence of an applied command.
 pub(super) fn connect_state(socket: &UdpSocket, dof: usize) -> io::Result<SimState> {
+    let nonce = RandomState::new().hash_one(0_u8).max(1);
     let hello = SimCommand {
         v: PROTOCOL_VERSION,
         kind: "hello".into(),
-        seq: 0,
+        seq: nonce,
         session: None,
+        writer_id: None,
         enable: None,
         targets: None,
     };
@@ -47,8 +50,10 @@ pub(super) fn connect_state(socket: &UdpSocket, dof: usize) -> io::Result<SimSta
         socket.set_read_timeout(Some(remaining))?;
         match socket.recv(&mut buf) {
             Ok(n) if Instant::now() < deadline => match decode_state(&buf[..n], dof) {
-                Ok(state) => return Ok(state),
-                Err(StateError::Invalid) => {}
+                Ok(state) if state.hello_nonce == Some(nonce) && state.writer_id != 0 => {
+                    return Ok(state);
+                }
+                Ok(_) | Err(StateError::Invalid) => {}
                 Err(StateError::V1) => {
                     return Err(io::Error::new(ErrorKind::InvalidData, UPDATE_PEER));
                 }
@@ -105,6 +110,8 @@ pub struct SimCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable: Option<bool>,
     pub targets: Option<Vec<SimTarget>>,
 }
@@ -115,6 +122,9 @@ pub struct SimState {
     #[serde(rename = "type")]
     pub kind: String,
     pub session: u64,
+    pub writer_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello_nonce: Option<u64>,
     pub seq: u64,
     pub applied_seq: u64,
     pub enable_seq: u64,
@@ -170,6 +180,7 @@ pub(super) fn decode_state(bytes: &[u8], dof: usize) -> Result<SimState, StateEr
     let basic_valid = state.v == PROTOCOL_VERSION
         && state.kind == "state"
         && state.session != 0
+        && (state.writer_id != 0 || state.applied_seq == 0)
         && state.enable_seq <= state.applied_seq
         && state.modes.len() == dof
         && state.mode_seq.len() == dof
@@ -191,6 +202,7 @@ pub(super) fn decode_state(bytes: &[u8], dof: usize) -> Result<SimState, StateEr
 #[derive(Clone, Copy)]
 pub(super) struct StateStamp {
     pub session: u64,
+    pub writer_id: u64,
     pub seq: u64,
     pub applied_seq: u64,
     pub enable_seq: u64,
@@ -201,6 +213,7 @@ impl From<&SimState> for StateStamp {
     fn from(state: &SimState) -> Self {
         Self {
             session: state.session,
+            writer_id: state.writer_id,
             seq: state.seq,
             applied_seq: state.applied_seq,
             enable_seq: state.enable_seq,

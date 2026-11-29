@@ -106,6 +106,8 @@ fn test_sim_so101_handshake_enable_disable() {
             v: 2,
             kind: "state".into(),
             session: 42,
+            writer_id: 1,
+            hello_nonce: None,
             seq: 2,
             applied_seq: cmd.seq,
             enable_seq: cmd.seq,
@@ -136,6 +138,8 @@ fn test_sim_so101_handshake_enable_disable() {
             v: 2,
             kind: "state".into(),
             session: 42,
+            writer_id: 1,
+            hello_nonce: None,
             seq: 3,
             applied_seq: cmd.seq,
             enable_seq: cmd.seq,
@@ -223,6 +227,8 @@ fn test_sim_so101_loads_computed_from_tau() {
         v: 2,
         kind: "state".into(),
         session: 100,
+        writer_id: 1,
+        hello_nonce: None,
         seq: 1,
         applied_seq: 0,
         enable_seq: 0,
@@ -271,6 +277,8 @@ fn test_sim_so101_loads_explicit_from_simulator() {
         v: 2,
         kind: "state".into(),
         session: 101,
+        writer_id: 1,
+        hello_nonce: None,
         seq: 1,
         applied_seq: 0,
         enable_seq: 0,
@@ -297,15 +305,15 @@ fn test_sim_so101_loads_explicit_from_simulator() {
 #[test]
 fn test_sim_so101_parse_state_validation() {
     // Valid 6-DOF state
-    let json_valid = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
+    let json_valid = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_valid, 6).is_some());
     assert!(parse_state(json_valid, 7).is_none(), "DOF mismatch must be rejected");
 
     // Invalid load length
-    let json_bad_load_len = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
+    let json_bad_load_len = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
     assert!(parse_state(json_bad_load_len, 6).is_none());
 
     // Non-finite load value
-    let json_nan_load = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
+    let json_nan_load = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_nan_load, 6).is_none());
 }

@@ -39,6 +39,8 @@ impl Peer {
                 v: 2,
                 kind: "state".into(),
                 session: 8,
+                writer_id: 1,
+                hello_nonce: None,
                 seq: 1,
                 applied_seq: 0,
                 enable_seq: 0,
@@ -327,4 +329,110 @@ fn sim_mit_nonblocking_commissioning_is_unsupported() {
             .unwrap()
             .supports_nonblocking_commissioning()
     );
+}
+
+#[test]
+fn reconnect_rejects_matching_enable_sequence_from_retired_writer() {
+    let (mut peer, mut old_driver) = Peer::connect();
+    old_driver.begin_torque(true).unwrap();
+    let (delayed, _) = peer.command();
+
+    // The simulator remains up. Its next writer also starts command sequencing at one.
+    let (mut driver, addr) = sim_bootstrap::connect_with_writer(&peer.socket, DOF, 8, 2);
+    peer.driver_addr = addr;
+    driver.begin_torque(true).unwrap();
+    let (current, _) = peer.command();
+    assert_eq!(delayed.session, current.session);
+    assert_eq!(delayed.seq, current.seq);
+    assert_eq!(delayed.writer_id, Some(1));
+    assert_eq!(current.writer_id, Some(2));
+
+    // Even if stale applied state reaches the new driver's socket, the sequence alone
+    // cannot confirm the new enable. The Python peer also rejects the delayed command.
+    peer.state.seq = 2;
+    peer.state.applied_seq = delayed.seq;
+    peer.state.enable_seq = delayed.seq;
+    peer.state.enabled = true;
+    peer.state.q[0] = 0.25;
+    peer.publish();
+    wait_until(|| driver.fresh_measured_position_for(0, Duration::from_millis(200)) == Some(0.25));
+    let mut evidence = [TorqueEvidence::UNKNOWN; DOF];
+    driver.rt_ext().unwrap().torque_evidence_into(&mut evidence);
+    assert!(evidence.iter().all(|axis| axis.state == TorqueReg::Unknown));
+
+    peer.state.seq = 3;
+    peer.state.writer_id = 2;
+    peer.publish();
+    wait_until(|| {
+        driver.rt_ext().unwrap().torque_evidence_into(&mut evidence);
+        evidence.iter().all(|axis| axis.state == TorqueReg::On)
+    });
+}
+
+#[test]
+fn rt_torque_proof_from_retired_session_is_unusable_during_rx_contention() {
+    use armd::driver::RtWriterState;
+
+    let (mut peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
+    assert!(matches!(
+        driver.begin_torque(true).unwrap(),
+        TorqueProgress::Pending { .. }
+    ));
+    let (enable, _) = peer.command();
+    peer.state.seq += 1;
+    peer.state.applied_seq = enable.seq;
+    peer.state.enable_seq = enable.seq;
+    peer.state.enabled = true;
+    peer.state.q[0] = 0.125;
+    peer.publish();
+
+    let evidence = |driver: &SimArmDriver| {
+        let mut out = [TorqueEvidence::UNKNOWN; DOF];
+        assert_eq!(driver.rt_ext().unwrap().torque_evidence_into(&mut out), DOF);
+        out
+    };
+    let mut cached = Vec::with_capacity(DOF);
+    wait_until(|| {
+        driver
+            .read_joint_states_budgeted(&mut cached, Instant::now(), 0)
+            .unwrap();
+        cached[0].position == 0.125
+            && evidence(&driver)
+                .iter()
+                .all(|axis| axis.state == TorqueReg::On && axis.last_torque_tx_seq == enable.seq)
+    });
+    let observed_at = evidence(&driver)[0].at.unwrap();
+
+    // Rejecting the duplicate proves the RX thread already published the restart.
+    // Do not let the owner refresh before taking the RX lock.
+    let rejected_before = driver.rejected_datagrams();
+    peer.state.session += 1;
+    peer.state.seq = 1;
+    peer.publish();
+    peer.publish();
+    wait_until(|| driver.rejected_datagrams() > rejected_before);
+
+    let rx = driver.test_rx_lock_handle();
+    let (held_tx, held_rx) = std::sync::mpsc::sync_channel(1);
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::sync_channel(1);
+    let holder = std::thread::spawn(move || {
+        let _guard = rx.lock();
+        held_tx.send(()).unwrap();
+        unlock_rx.recv_timeout(Duration::from_secs(1))
+    });
+    held_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    assert!(observed_at.elapsed() < armd::sim_driver::SIM_FEEDBACK_STALE);
+    let proof = evidence(&driver);
+    let progress = driver.poll_torque(Instant::now());
+    let _ = unlock_tx.send(());
+    holder.join().unwrap().expect("RT torque read waited for RX");
+
+    assert!(proof.iter().all(|axis| axis.state == TorqueReg::Unknown));
+    assert!(matches!(
+        progress.unwrap(),
+        TorqueProgress::Pending { .. } | TorqueProgress::Done(TorqueOutcome::Unconfirmed)
+    ));
 }

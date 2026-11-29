@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -49,12 +50,16 @@ def hold_arm(udp_port: int) -> bool:
         s.settimeout(0.1)
         s.connect(("127.0.0.1", udp_port))
         try:
-            s.send(json.dumps({"v": PROTOCOL_VERSION, "type": "poll"}).encode())
+            nonce = random.randrange(1, 1 << 64)
+            s.send(json.dumps({"v": PROTOCOL_VERSION, "type": "hello", "seq": nonce}).encode())
             state = json.loads(s.recv(65536))
+            if state.get("hello_nonce") != nonce:
+                return False
             s.send(json.dumps({
                 "v": PROTOCOL_VERSION,
                 "type": "cmd",
                 "session": state["session"],
+                "writer_id": state["writer_id"],
                 "seq": state["applied_seq"] + 1,
                 "enable": True,
             }).encode())

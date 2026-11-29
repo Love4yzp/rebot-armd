@@ -401,6 +401,9 @@ class Simulator:
         self.sock.bind((host, port))
         self.sock.setblocking(False)
         self.peer = None
+        self.writer_id = 0
+        self.hello_nonce = None
+        self.retired_hellos = collections.deque(maxlen=64)
         self.applied_seq = 0
         self.enable_seq = 0
         self.mode_seq = [0] * self.motors.dof
@@ -497,10 +500,34 @@ class Simulator:
         ):
             self.rejected += 1
             return
-        if msg["type"] in ("poll", "hello"):
+        if msg["type"] == "hello":
+            nonce = msg.get("seq")
+            if type(nonce) is not int or not 0 < nonce < 1 << 64:
+                self.rejected += 1
+                return
+            hello = (addr, nonce)
+            if hello == (self.peer, self.hello_nonce):
+                return
+            if hello in self.retired_hellos:
+                return
+            if self.peer is not None:
+                self.retired_hellos.append((self.peer, self.hello_nonce))
             self.peer = addr
+            self.hello_nonce = nonce
+            self.writer_id += 1
+            self.applied_seq = self.enable_seq = 0
+            self.mode_seq = [0] * self.motors.dof
+            return
+        if msg["type"] == "poll":
+            if addr != self.peer:
+                # A restart has no writer yet. Report it without granting write authority.
+                try:
+                    self.sock.sendto(self.state_datagram(), addr)
+                except (BlockingIOError, InterruptedError, ConnectionError):
+                    pass
             return
         session = msg.get("session")
+        writer_id = msg.get("writer_id")
         enable, seq, targets, hold_targets = (
             msg.get("enable"),
             msg.get("seq", 0),
@@ -523,7 +550,10 @@ class Simulator:
             or not isinstance(seq, int)
             or not self.applied_seq < seq < 1 << 64
             or type(session) is not int
-            or (session != self.session and not (session == 0 and self.applied_seq == 0))
+            or session != self.session
+            or type(writer_id) is not int
+            or writer_id != self.writer_id
+            or addr != self.peer
             or (targets is not None and parsed is None)
             or (hold_targets is not None and parsed_hold is None)
             or (targets is not None and hold_targets is not None)
@@ -531,7 +561,6 @@ class Simulator:
         ):
             self.rejected += 1
             return
-        self.peer = addr
         if enable is not None:
             if enable and not self.motors.enabled:
                 self.mode_seq = [seq] * self.motors.dof
@@ -569,6 +598,8 @@ class Simulator:
             "v": PROTOCOL_VERSION,
             "type": "state",
             "session": self.session,
+            "writer_id": self.writer_id,
+            "hello_nonce": self.hello_nonce,
             "seq": self.seq,
             "applied_seq": self.applied_seq,
             "enable_seq": self.enable_seq,
