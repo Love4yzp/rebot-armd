@@ -36,7 +36,8 @@ fn assert_cartesian_child_out_of_limit_jaw_is_allocation_free(action_slot: bool)
         },
     )
     .unwrap();
-    let stamp = inner.current_admission_stamp();
+    let mut stamp = inner.current_admission_stamp();
+    stamp.connection_id = 1;
     let parent =
         SupervisorInner::begin_macro(inner.check_admission(stamp).unwrap(), "grasp", &input, None)
             .unwrap();
