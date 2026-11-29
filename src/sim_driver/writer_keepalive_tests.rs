@@ -38,7 +38,8 @@ async fn check_keepalive_in_writer(expired_cutoff: bool) {
         }
     }
 
-    let mut peer = Peer::new();
+    let config = ArmConfig::rebot_dm();
+    let mut peer = Peer::with_dof(config.dof);
     let mut drv = peer.connect(7);
     let rx_writer = drv.test_hold_rx_keepalive();
     drv.set_rt_mode(true);
@@ -58,11 +59,7 @@ async fn check_keepalive_in_writer(expired_cutoff: bool) {
     let stop_requests = Arc::new(OnceLock::<StopRequests>::new());
     let stop_requests_hook = stop_requests.clone();
     let attempts = send_attempts.clone();
-    let sup = ArmSupervisor::new(ArmConfig {
-        dof: 3,
-        ..ArmConfig::rebot_dm()
-    })
-    .with_driver(Box::new(drv));
+    let sup = ArmSupervisor::new(config).with_driver(Box::new(drv));
     let handle = sup
         .start_executor_with_hooks(
             ExecutorConfig::for_tests(Duration::from_millis(20)),

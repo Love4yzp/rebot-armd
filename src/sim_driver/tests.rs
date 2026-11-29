@@ -27,20 +27,29 @@ fn sim_datagram_outcomes_preserve_failure_and_backpressure() {
 }
 
 /// Fake simulator: a UDP socket the driver is connected to.
-struct Peer { socket: UdpSocket, armd: Option<SocketAddr>, hello_nonce: Option<u64> }
+struct Peer {
+    socket: UdpSocket,
+    armd: Option<SocketAddr>,
+    hello_nonce: Option<u64>,
+    dof: usize,
+}
 
 impl Peer {
     fn new() -> Self {
+        Self::with_dof(3)
+    }
+    fn with_dof(dof: usize) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        Self { socket, armd: None, hello_nonce: None }
+        Self { socket, armd: None, hello_nonce: None, dof }
     }
     fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
     fn connect(&mut self, session: u64) -> SimArmDriver {
         let addr = self.addr();
+        let dof = self.dof;
         std::thread::scope(|scope| {
             let bootstrap = scope.spawn(|| self.send_state(session, 0, 0, false, 0.0));
-            let driver = SimArmDriver::connect(&addr, 3).unwrap();
+            let driver = SimArmDriver::connect(&addr, dof).unwrap();
             bootstrap.join().unwrap();
             driver
         })
@@ -63,8 +72,10 @@ impl Peer {
     }
     fn send_state(&mut self, session: u64, seq: u64, ack: u64, enabled: bool, q0: f32) {
         if self.armd.is_none() { self.recv(); }
-        let state = SimState { v: 2, kind: "state".into(), session, writer_id: 1, hello_nonce: self.hello_nonce.take(), seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; 3], mode_seq: vec![0; 3], enabled,
-            q: vec![q0, 0.1, 0.2], dq: vec![0.0; 3], tau: vec![0.5; 3], temp: vec![35.0; 3], loads: None, t: 0.0 };
+        let mut q = vec![q0, 0.1, 0.2];
+        q.resize(self.dof, 0.0);
+        let state = SimState { v: 2, kind: "state".into(), session, writer_id: 1, hello_nonce: self.hello_nonce.take(), seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; self.dof], mode_seq: vec![0; self.dof], enabled,
+            q, dq: vec![0.0; self.dof], tau: vec![0.5; self.dof], temp: vec![35.0; self.dof], loads: None, t: 0.0 };
         self.send_raw(&serde_json::to_vec(&state).unwrap());
     }
 }
