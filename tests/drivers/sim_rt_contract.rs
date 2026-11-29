@@ -545,3 +545,132 @@ fn failed_sim_torque_and_hold_sends_keep_their_dispatch_outcomes() {
     assert_eq!(driver.test_owner_send_attempts(), before + 1);
     end(&mut driver, 1);
 }
+
+#[test]
+fn startup_deadline_expires_with_sim_rx_writer_stuck() {
+    use armd::driver::RtWriterState;
+
+    let (_peer, mut driver) = Peer::connect();
+    let stuck_rx_writer = driver.test_hold_rx_keepalive();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let startup = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        driver.set_rt_mode(true);
+        while driver.rt_writer_state() == RtWriterState::Unconfirmed && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        done_tx.send((driver, deadline)).unwrap();
+    });
+
+    let (mut driver, deadline) = match done_rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(completed) => completed,
+        Err(err) => {
+            drop(stuck_rx_writer);
+            startup.join().unwrap();
+            panic!("could not observe startup deadline with RX still writing: {err}");
+        }
+    };
+    startup.join().unwrap();
+    assert!(Instant::now() >= deadline);
+    assert_eq!(driver.rt_writer_state(), RtWriterState::Unconfirmed);
+    let before = driver.test_owner_send_attempts();
+    assert!(matches!(
+        driver.write_joint_targets(&hold()),
+        Err(ArmDriverError::TxDeferred { pending: 1 })
+    ));
+    assert_eq!(driver.test_owner_send_attempts(), before);
+
+    drop(stuck_rx_writer);
+    assert_eq!(driver.rt_writer_state(), RtWriterState::Confirmed);
+}
+
+#[test]
+fn aborted_handback_defers_hold_until_sim_writer_is_reacquired() {
+    use armd::driver::RtWriterState;
+
+    let (peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
+
+    driver.set_rt_mode(false);
+    let in_flight = driver.test_hold_rx_keepalive();
+    let before = driver.test_owner_send_attempts();
+    driver.set_rt_mode(true);
+    assert_eq!(driver.rt_writer_state(), RtWriterState::Unconfirmed);
+
+    release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        driver
+            .rt_ext_mut()
+            .unwrap()
+            .write_stop_hold(&hold())
+            .unwrap(),
+        StopOutput::Deferred { unsent_mask: 0b111 }
+    );
+    end(&mut driver, 0);
+    assert_eq!(driver.test_owner_send_attempts(), before);
+
+    drop(in_flight);
+    assert_eq!(driver.rt_writer_state(), RtWriterState::Confirmed);
+    release(&mut driver, 2, 1, Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        driver
+            .rt_ext_mut()
+            .unwrap()
+            .write_stop_hold(&hold())
+            .unwrap(),
+        StopOutput::Sent { mask: 0b111 }
+    );
+    end(&mut driver, 1);
+    assert_eq!(driver.test_owner_send_attempts(), before + 1);
+    let (_, wire) = peer.command();
+    assert!(wire["hold_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|axis| !axis.is_null()));
+}
+
+#[test]
+fn stop_hold_stalls_on_the_missing_axis_and_recovers_after_success() {
+    use armd::driver::{RtWriterState, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+
+    let (peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
+    wait_until(|| {
+        driver
+            .fresh_measured_position_for(1, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+            .is_none()
+    });
+
+    let stall_limit = driver.rt_ext().unwrap().rt_io_bounds().stall_limit;
+    let mut sparse = hold();
+    sparse[1].position = f32::NAN;
+    let mut attempt = |seq, targets: &[JointTarget; DOF]| {
+        release(&mut driver, seq, 1, Instant::now() + Duration::from_secs(1));
+        let output = driver
+            .rt_ext_mut()
+            .unwrap()
+            .write_stop_hold(targets)
+            .unwrap();
+        end(&mut driver, 1);
+        let (_, wire) = peer.command();
+        assert_eq!(
+            wire["hold_targets"][1].is_null(),
+            !targets[1].position.is_finite()
+        );
+        output
+    };
+    assert_eq!(
+        attempt(1, &sparse),
+        StopOutput::Deferred { unsent_mask: 0b010 }
+    );
+    std::thread::sleep(stall_limit);
+    assert_eq!(attempt(2, &sparse), StopOutput::Stalled { axis: 1 });
+    assert_eq!(attempt(3, &hold()), StopOutput::Sent { mask: 0b111 });
+    assert_eq!(
+        attempt(4, &sparse),
+        StopOutput::Deferred { unsent_mask: 0b010 }
+    );
+}
