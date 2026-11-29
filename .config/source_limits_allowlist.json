@@ -39,7 +39,6 @@
     "tests/test_rt_l_lease.rs": 4818,
     "tests/test_rt_lock_proof.rs": 4362,
     "tests/test_rt_m_motion.rs": 3896,
-    "tests/test_rt_p_actions.rs": 5325,
     "tests/test_rt_timing_diagnostics.rs": 4444,
     "tests/test_rt_tx_alloc.rs": 3121,
     "tests/test_rt_tx_budget.rs": 5658,

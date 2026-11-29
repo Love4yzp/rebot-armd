@@ -2,6 +2,7 @@
 //! and connection, then at most every 5 s with a suppressed count; STOPPED is DEBUG, the rest WARN.
 //! The reply bytes the client sees are not changed (the ws_replay corpus covers the rest).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex, OnceLock};
