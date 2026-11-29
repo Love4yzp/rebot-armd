@@ -385,3 +385,33 @@ fn gripper_velocity_remains_live_outside_the_arm_curve_binding() {
     else { panic!("expected quintic"); };
     assert_eq!(traj.polynomials[6].v0, 0.0);
 }
+
+#[test]
+fn workspace_free_joint_retarget_uses_live_velocity() {
+    use armd::rt_core::requests::actions::prepare_saved_pose;
+
+    let mut cfg = base_cfg();
+    cfg.workspace = None;
+    let mut rt = common::sim_at(cfg, &INSPECT);
+    rt.rt_executor_owned = true;
+    rt.prewarm_rt_buffers();
+    let mut target = INSPECT;
+    target[0] += 0.04;
+    armd::poses::save(&mut rt, &json!({"name":"retarget", "positions":target})).unwrap();
+    // Stay below the preparation idle threshold, then let the velocity decay through zero.
+    rt.commanded_velocities[0] = 0.0008;
+    let adm = rt.current_admission_stamp();
+    let snap = ActionSnapshot::from_inner(&rt, adm, Instant::now() + DEFAULT_ACTION_DEADLINE);
+    let prep = prepare_saved_pose(&snap, &json!({"name":"retarget"})).unwrap();
+    rt.commanded_positions[0] += 0.00005;
+    rt.commanded_velocities[0] = -0.0005;
+    let (live_q, live_v) = (rt.commanded_positions[0], rt.commanded_velocities[0]);
+    let reply = submit_and_step_slot(
+        &mut rt, PreparedActionKind::MoveToPose, adm.request_id, prep.to_plan_slot(None).unwrap(),
+    );
+    assert!(matches!(reply, Reply::Ack { action: Some(_), .. }), "workspace-free retarget should install: {reply:?}");
+    let Some(motion::Reference::Quintic(traj)) = rt.active_trajectory.as_ref().map(|a| &a.reference)
+    else { panic!("expected quintic"); };
+    assert_eq!(traj.polynomials[0].p0, f64::from(live_q));
+    assert_eq!(traj.polynomials[0].v0, f64::from(live_v));
+}

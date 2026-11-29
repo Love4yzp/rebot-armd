@@ -3927,9 +3927,9 @@ fn install_move_joint_rt(
             .check_static_load_endpoint_inline(&post_q[..dof], &tgt[..dof])
             .map_err(CommitRefusal::code)?;
     }
-    let (mut curve_q, mut curve_v) = (post_q, start_vel);
-    curve_q[..arm_n].copy_from_slice(&start[..arm_n]);
-    curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
+    let (mut curve_q, mut curve_v, certified_arm_n) = (post_q, start_vel, if inner.workspace_policy().is_some() { arm_n } else { 0 });
+    curve_q[..certified_arm_n].copy_from_slice(&start[..certified_arm_n]);
+    curve_v[..certified_arm_n].copy_from_slice(&staged_v0[..certified_arm_n]);
     let traj = crate::trajectory::MultiJointQuinticTrajectory::new(
         &curve_q[..dof],
         &curve_v[..dof],
@@ -5444,7 +5444,7 @@ fn install_macro_child_slot_rt(
             let [mut cur_q, mut cur_v, zeros] = [[0.0f32; MAX_DOF]; 3];
             cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
             cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
-            let arm_n = inner.config.arm_dof().min(dof);
+            let arm_n = if inner.workspace_policy().is_some() { inner.config.arm_dof().min(dof) } else { 0 };
             let (mut curve_q, mut curve_v) = (cur_q, cur_v);
             curve_q[..arm_n].copy_from_slice(&start_arr[..arm_n]);
             curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
