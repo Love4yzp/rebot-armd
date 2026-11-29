@@ -919,8 +919,8 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
         prev = sol.q;
         prev_q32 = q32;
     }
-    if let (Some(ev), Some((c_end, start_depths, _, _, _))) = (&ws_eval, &ws_state) {
-        ev.check_terminal_progress(start_depths.as_slice(), c_end.as_slice(), "plan").map_err(|f| map_ws_err(1.0, f))?;
+    if let Some(ev) = &ws_eval {
+        ev.certify_cartesian_path_from_measured(measured, &q_samples, input.limits.len().min(7), input.workspace_revision, input.epoch, "plan").map_err(|(s, f)| map_ws_err(s, f))?;
     }
 
     // Single quintic s(t): peak s' = 1.875 / T, peak s'' = 5.7735 / T².

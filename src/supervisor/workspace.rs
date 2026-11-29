@@ -63,55 +63,181 @@ pub struct JointGoalSnapshot {
     pub gripper_index: Option<usize>,
 }
 
-/// A joint quintic planned, power-fitted and workspace-checked without the supervisor lock
-/// ([`prepare_quintic`]), with the inputs it was made from.
+/// A joint quintic planned, power-fitted and workspace-checked off-thread with its original inputs.
 #[derive(Debug, Clone)]
 pub struct PreparedQuintic {
     pub(crate) start: Vec<f32>,
     pub(crate) measured: Vec<f32>,
     pub(crate) v0: Vec<f32>,
     pub(crate) target: Vec<f32>,
+    pub(crate) requested_target: Vec<f32>,
     pub(crate) limits: Vec<crate::model::JointLimit>,
     pub(crate) workspace_revision: u64,
     pub(crate) tcp_offset: [f64; 3],
     pub(crate) power: Option<crate::power::PowerBudget>,
     pub(crate) static_restricted: bool,
     pub(crate) checked_workspace: bool,
+    pub(crate) return_cert: Option<crate::chain::ReturnCertificate>,
     pub(crate) traj: MultiJointQuinticTrajectory,
     pub(crate) power_scale: Option<f64>,
 }
 
-/// The work of [`SupervisorInner::start_quintic`] that needs no lock, for the joints `q`:
-/// quintic, power fit and swept-workspace check, from `input` and `snap`. None when any of
-/// them fails: the install then repeats them under the lock and returns their error.
-pub fn prepare_quintic(input: &PlanInput, snap: &JointGoalSnapshot, q: &[f64; 6]) -> Option<PreparedQuintic> {
-    let target = joint_goal_target_from(&snap.start, q, snap.arm_dof, snap.gripper_index);
-    let zeros = vec![0.0; target.len()];
-    let traj = TrajectoryPlanner::plan(&snap.start, &snap.v0, &target, &zeros, None, &snap.limits).ok()?;
-    let (traj, power_scale) = crate::power::power_fit_quintic_with(
-        input.power.as_ref(), &input.arm, input.arm.arm_dof(), traj, &snap.start, &snap.v0, &target, &snap.limits, true, input.static_restricted).ok()?;
-    if let Some(ws) = input.ws.as_ref() {
-        let knots: Vec<f64> = (0..=20).map(|k| traj.duration * k as f64 / 20.0).collect();
-        let at = |t: f64| traj.sample(t).positions;
-        let travel = |t0: f64, t1: f64| traj.travel_bound(t0, t1);
-        let eps = crate::kinematics::WORKSPACE_EPS;
-        let samples = keepout_sweep_with_tcp_measured(&input.arm, ws, &input.cam, input.tcp_offset, eps, Some(&snap.measured), &at, &travel, &knots, MAX_KEEPOUT_EVALS_PER_PLAN).ok()?;
-        check_path_with_tcp_measured(&input.arm, ws, &input.cam, input.tcp_offset, eps, Some(&snap.measured), &snap.start, samples.iter().map(Vec::as_slice)).ok()?;
+impl SupervisorInner {
+    /// Formats a concise signed joint displacement label for half-jog advice (e.g. `J2 -0.05 rad`).
+    pub(crate) fn format_joint_advice_label(delta: &[f32]) -> String {
+        let mut parts = Vec::new();
+        for (i, &d) in delta.iter().enumerate() {
+            if d.abs() >= 1e-4 {
+                parts.push(format!("J{} {:+.3} rad", i + 1, d));
+            }
+        }
+        if parts.is_empty() { "shorter joint jog".into() } else { parts.join(", ") }
     }
-    Some(PreparedQuintic {
-        start: snap.start.clone(),
-        measured: snap.measured.clone(),
-        v0: snap.v0.clone(),
-        target,
-        limits: snap.limits.clone(),
-        workspace_revision: input.workspace_revision,
-        tcp_offset: input.tcp_offset,
-        power: input.power.clone(),
-        static_restricted: input.static_restricted,
-        checked_workspace: input.ws.is_some(),
-        traj,
-        power_scale,
-    })
+
+    /// Formats a concise signed Cartesian displacement label for half-jog advice (e.g. `X -25 mm`).
+    pub(crate) fn format_cartesian_advice_label(dp: [f64; 3], drpy: Option<[f64; 3]>) -> String {
+        let mut parts = Vec::new();
+        for (ax, name) in ["X", "Y", "Z"].iter().enumerate() {
+            if dp[ax].abs() >= 1e-4 {
+                parts.push(format!("{name} {:+.1} mm", dp[ax] * 1000.0));
+            }
+        }
+        if let Some(r) = drpy {
+            for (ax, name) in ["Rx", "Ry", "Rz"].iter().enumerate() {
+                if r[ax].abs() >= 1e-4 {
+                    parts.push(format!("{name} {:+.1} deg", r[ax].to_degrees()));
+                }
+            }
+        }
+        if parts.is_empty() { "shorter move".into() } else { parts.join(", ") }
+    }
+
+    /// Certifies a Cartesian [`JointPath`] off-thread and returns its [`ReturnCertificate`].
+    pub(crate) fn certify_cartesian_path_off_lock(
+        input: &PlanInput,
+        measured: Option<&[f32]>,
+        path: &crate::motion::JointPath,
+        phase: &'static str,
+    ) -> Result<Option<crate::chain::ReturnCertificate>, (f64, crate::chain::WorkspaceFailure)> {
+        let Some(ws) = input.ws.as_ref() else { return Ok(None); };
+        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset);
+        eval.certify_timed_cartesian_path_from_measured(measured, path, input.workspace_revision, input.epoch, phase)
+            .map(Some)
+    }
+
+    /// Builds the single half-displacement Cartesian candidate for an unverified `move_relative`.
+    pub(crate) fn half_relative_goal(
+        input: &PlanInput,
+        spec: &crate::motion::GoalSpec,
+    ) -> Option<(crate::kinematics::Pose, [f64; 3], Option<[f64; 3]>)> {
+        let inner = match spec {
+            crate::motion::GoalSpec::YawOutward(b) => b.as_ref(),
+            other => other,
+        };
+        let crate::motion::GoalSpec::Relative { frame, d, dyaw, dpitch, droll, level, auto_yaw } = *inner else {
+            return None;
+        };
+        let hd = [0.5 * d[0], 0.5 * d[1], 0.5 * d[2]];
+        let (hr, hp, hy) = (0.5 * droll, 0.5 * dpitch, 0.5 * dyaw);
+        let half_inner = crate::motion::GoalSpec::Relative {
+            frame, d: hd, dyaw: hy, dpitch: hp, droll: hr, level, auto_yaw,
+        };
+        let half_spec = match spec {
+            crate::motion::GoalSpec::YawOutward(_) => crate::motion::GoalSpec::YawOutward(Box::new(half_inner)),
+            _ => half_inner,
+        };
+        let (goal, _) = crate::motion::resolve_goal_opts(input, &half_spec);
+        let has_rot = hr.abs() >= 1e-6 || hp.abs() >= 1e-6 || hy.abs() >= 1e-6;
+        Some((goal, hd, has_rot.then_some([hr, hp, hy])))
+    }
+
+    /// Attaches optional signed Cartesian half-displacement advice to a `return_unverified`
+    /// `move_relative` (`path: "joint"`) refusal when the single half-step candidate certifies.
+    pub(crate) fn attach_relative_joint_advice_off_lock(
+        input: &PlanInput,
+        spec: &crate::motion::GoalSpec,
+        opts: crate::motion::PathOpts,
+        seeds: &[[f64; 6]],
+        jsnap: &JointGoalSnapshot,
+        err: crate::ArmError,
+        try_half: impl FnOnce(&[f32]) -> bool,
+    ) -> crate::ArmError {
+        let crate::ArmError::Detailed { status, code, message, mut details } = err else { return err; };
+        if code == "WORKSPACE_VIOLATION" && details.get("return_unverified") == Some(&serde_json::Value::Bool(true)) {
+            if let Some((hg, hdp, hdr)) = Self::half_relative_goal(input, spec) {
+                if let Ok(hq) = crate::motion::solve_goal_joints(input, &hg, opts, seeds) {
+                    let ht = joint_goal_target_from(&jsnap.start, &hq, jsnap.arm_dof, jsnap.gripper_index);
+                    if try_half(&ht) {
+                        let adv = crate::chain::ReturnAdvice::Cartesian {
+                            delta_m: hdp, delta_rpy_rad: hdr, label: Self::format_cartesian_advice_label(hdp, hdr),
+                        };
+                        if let Ok(v) = serde_json::to_value(&adv) {
+                            if let Some(o) = details.as_object_mut() { o.insert("advice".into(), v); }
+                        }
+                    }
+                }
+            }
+        }
+        crate::ArmError::Detailed { status, code, message, details }
+    }
+
+    /// Plans and continuously certifies a straight Cartesian move off-thread; on an unverified
+    /// `move_relative` (`half_relative = Some(...)`), attempts a single half-displacement candidate
+    /// through the same planner and attaches optional [`ReturnAdvice::Cartesian`] if certified.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_cartesian_certified_off_lock(
+        input: &PlanInput,
+        measured: Option<&[f32]>,
+        goal: crate::kinematics::Pose,
+        speed: crate::motion::Speed,
+        opts: crate::motion::PathOpts,
+        half_relative: Option<(crate::kinematics::Pose, [f64; 3], Option<[f64; 3]>)>,
+    ) -> Result<(crate::motion::JointPath, Option<crate::chain::ReturnCertificate>), (crate::ArmError, bool)> {
+        match crate::motion::plan_cartesian_opts_from_measured(input, measured, goal, speed, opts) {
+            Ok(path) => match Self::certify_cartesian_path_off_lock(input, measured, &path, "plan") {
+                Ok(cert) => Ok((path, cert)),
+                Err((s_frac, wf)) => Err((crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s_frac), None), false)),
+            },
+            Err(err) => {
+                if let crate::motion::MotionError::WorkspaceViolation { ref detail, .. } = err {
+                    if let Some(ws) = input.ws.as_ref() {
+                        let is_unverified = detail.reason.as_deref().is_some_and(|r| r.starts_with("return path unverified"));
+                        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset);
+                        let start_outside = measured.and_then(|m| {
+                            let mut c = eval.alloc_buf();
+                            eval.eval_into(m, &mut c, "plan").ok()?;
+                            let md = eval.init_min_depths(&c);
+                            Some(crate::chain::WorkspaceEvaluator::any_outside(md.as_slice()))
+                        }).unwrap_or(false);
+                        if start_outside || is_unverified {
+                            let mut no_ws = input.clone();
+                            no_ws.ws = None;
+                            if let Ok(raw_path) = crate::motion::plan_cartesian_opts_from_measured(&no_ws, measured, goal, speed, opts) {
+                                if let Err((s_frac, wf)) = Self::certify_cartesian_path_off_lock(input, measured, &raw_path, "plan") {
+                                    let advice = if wf.return_witness.is_some_and(|w| w.kind == crate::chain::ReturnWitnessKind::ReturnUnverified) {
+                                        half_relative.and_then(|(half_goal, half_dp, half_drpy)| {
+                                            let hp = crate::motion::plan_cartesian_opts_from_measured(input, measured, half_goal, speed, opts).ok()?;
+                                            Self::certify_cartesian_path_off_lock(input, measured, &hp, "plan").ok()?;
+                                            Some(crate::chain::ReturnAdvice::Cartesian {
+                                                delta_m: half_dp,
+                                                delta_rpy_rad: half_drpy,
+                                                label: Self::format_cartesian_advice_label(half_dp, half_drpy),
+                                            })
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    return Err((crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s_frac), advice.as_ref()), false));
+                                }
+                            }
+                        }
+                    }
+                }
+                let is_flip = matches!(err, crate::motion::MotionError::IkBranchFlip { .. });
+                Err((crate::ArmError::from(err), is_flip))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,8 +670,8 @@ impl SupervisorInner {
         self.workspace_samples_with_budget_tol(traj, MAX_KEEPOUT_EVALS_PER_PLAN, escape_tol)
     }
 
-    /// [`workspace_samples`](Self::workspace_samples) evaluating from `measured` baseline when it
-    /// differs from `traj(0)`.
+    /// [`workspace_samples`](Self::workspace_samples) evaluating from `measured` baseline via the
+    /// continuous return certificate when a workspace policy is active.
     pub fn workspace_samples_from_measured(
         &self,
         traj: &MultiJointQuinticTrajectory,
@@ -553,13 +679,10 @@ impl SupervisorInner {
     ) -> Result<Vec<Vec<f32>>, SafetyError> {
         let Some((ws, cam)) = self.workspace_policy()
             else { return Ok(Self::trajectory_samples(traj)); };
-        let knots: Vec<f64> = (0..=20).map(|k| traj.duration * k as f64 / 20.0).collect();
-        let at = |t: f64| traj.sample(t).positions;
-        let travel = |t0: f64, t1: f64| traj.travel_bound(t0, t1);
-        keepout_sweep_with_tcp_measured(
-            &self.config.arm_model, ws, cam, self.config.tcp_offset, crate::kinematics::WORKSPACE_EPS,
-            measured, &at, &travel, &knots, MAX_KEEPOUT_EVALS_PER_PLAN,
-        )
+        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&self.config.arm_model, ws, cam, self.config.tcp_offset);
+        eval.certify_quintic_from_measured(measured, traj, self.workspace_revision, self.safety.epoch_id(), "sweep")
+            .map_err(SafetyError::from_workspace)?;
+        Ok(Self::trajectory_samples(traj))
     }
 
     fn workspace_samples_with_budget_tol(&self, traj: &MultiJointQuinticTrajectory, budget: usize, escape_tol: f64) -> Result<Vec<Vec<f32>>, SafetyError> {
@@ -617,74 +740,398 @@ impl SupervisorInner {
         }
     }
 
-    /// Zero-allocation RT quintic sweep returning static error codes on both acceptance and
-    /// refusal; preserves the structured refusal witness (`constraint_id`, `geometry_id`,
-    /// `violation_phase`, `reason`) in the preallocated `self.workspace_violation` buffer and
-    /// fails closed without allocating on oversized/undersized inputs on RT.
-    pub(crate) fn check_workspace_quintic_inline_rt(
+    /// Derives per-revision RT workspace caps directly from the active workspace policy in O(1)
+    /// without allocating or constructing a `WorkspaceEvaluator`.
+    #[inline]
+    pub fn rt_workspace_caps(&self) -> crate::chain::RtWorkspaceCaps {
+        let arm_dof = self.config.arm_model.arm_dof().max(1);
+        let Some((ws, cam)) = self.workspace_policy() else {
+            return crate::chain::RtWorkspaceCaps::derive(0, arm_dof);
+        };
+        let num_end = 1 + ws.check_points_end_m.len() + usize::from(cam.offset_m.is_some());
+        let num_geoms = num_end + ws.link_capsules.len();
+        let has_reach = ws.max_reach_m.is_some();
+        let reach_slots = usize::from(has_reach) + usize::from(has_reach && self.config.tcp_offset != [0.0; 3]);
+        let pairs = if ws.self_collision_enabled && !ws.link_capsules.is_empty() {
+            ws.self_collision_pairs.len()
+        } else {
+            0
+        };
+        let total_slots = num_geoms * (7 + ws.keepout_boxes.len()) + reach_slots + pairs;
+        crate::chain::RtWorkspaceCaps::derive(total_slots, arm_dof)
+    }
+
+    /// Resets the single per-release RT workspace budget (`install + lead + fallback`, derived per
+    /// workspace revision) at the `ControlLoop` release boundary.
+    #[inline]
+    pub fn begin_release_cert_budget(&mut self) {
+        let caps = self.rt_workspace_caps();
+        self.tracking.release_cert_budget = crate::chain::RtReleaseWsBudget::for_caps(caps);
+        self.tracking.release_cert_active = true;
+        self.tracking.last_tick_cert_cells = 0;
+        crate::chain::EvalBufs::reset_rt_eval_counts();
+    }
+
+    /// Closes the active release-scoped RT workspace budget after Step 5 output.
+    #[inline]
+    pub fn end_release_cert_budget(&mut self) {
+        self.tracking.release_cert_active = false;
+        self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        self.tracking.last_tick_sweep_evals = self.tracking.release_cert_budget.total_sweep_used();
+    }
+
+    /// Total cells recorded in the release-scoped RT workspace budget (reset ONLY by
+    /// [`Self::begin_release_cert_budget`]).
+    #[inline]
+    pub fn release_cert_cells_used(&self) -> usize {
+        self.tracking.release_cert_budget.total_cells_used()
+    }
+
+    /// Total RT FK evaluator calls recorded on the current thread since the last
+    /// [`Self::begin_release_cert_budget`].
+    #[inline]
+    pub fn release_fk_evals_used(&self) -> usize {
+        crate::chain::EvalBufs::rt_fk_eval_count()
+    }
+
+    /// Total raw `eval_cell_rt` calls recorded on the current thread since the last
+    /// [`Self::begin_release_cert_budget`].
+    #[inline]
+    pub fn release_raw_cert_cells_used(&self) -> usize {
+        crate::chain::EvalBufs::rt_cert_cell_count()
+    }
+
+    #[inline]
+    pub(crate) fn take_install_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.install
+        } else {
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_install_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.install = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_lead_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.lead
+        } else {
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_lead_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.lead = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_fallback_cert_budget(&mut self) -> crate::chain::RtCertBudget {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.fallback
+        } else {
+            let caps = self.rt_workspace_caps();
+            crate::chain::RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn put_fallback_cert_budget(&mut self, budget: crate::chain::RtCertBudget) {
+        if self.tracking.release_cert_active {
+            self.tracking.release_cert_budget.fallback = budget;
+            self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        } else {
+            self.tracking.last_tick_cert_cells = budget.cells_used;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+        let (available, cap) = if self.tracking.release_cert_active {
+            let b = &self.tracking.release_cert_budget;
+            (usize::from(b.shared_sweep_rem), usize::from(b.parity_sweep_fks))
+        } else {
+            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            (cap, cap)
+        };
+        (available.min(caller_budget), cap)
+    }
+
+    /// Braking draws from the same bisection pool, with a reserve available only to fallback.
+    #[inline]
+    pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+        if self.tracking.release_cert_active {
+            let b = &self.tracking.release_cert_budget;
+            let cap = usize::from(b.parity_sweep_fks);
+            let available = usize::from(b.shared_sweep_rem) + usize::from(b.fallback_reserve_rem);
+            (available.min(cap), cap)
+        } else {
+            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            (caller_budget.min(cap), cap)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_sweep_bisections(&mut self, used: usize) {
+        if self.tracking.release_cert_active {
+            let b = &mut self.tracking.release_cert_budget;
+            let used = u16::try_from(used).unwrap_or(u16::MAX);
+            let from_shared = used.min(b.shared_sweep_rem);
+            b.shared_sweep_rem = b.shared_sweep_rem.saturating_sub(from_shared);
+            b.fallback_reserve_rem = b.fallback_reserve_rem.saturating_sub(used.saturating_sub(from_shared));
+            b.sweep_used = b.sweep_used.saturating_add(used);
+        }
+    }
+
+    /// V2 (Fable §3) outside-start rule:
+    /// - When starting outside (`any_outside`), tries AT MOST 1 certificate cell if
+    ///   `n <= MAX_RT_CERT_SLOTS` and `cert_budget` affords 1 cell:
+    ///   - `Proved`: accepts immediately (0 sweep FKs charged).
+    ///   - `ReturnUnverified` or cell/endpoint `Violated`: restores entry depths and hands the
+    ///     step to the 1.6.1 monotone-escape sweep (`sweep_linear_step_rt_with_c1`, reusing
+    ///     `bufs.scratch_c1` with zero duplicate endpoint FK), which decides!
+    /// - When starting inside or when no cert cell is affordable: runs 1.6.1 `sweep_linear_step_rt`.
+    ///
+    /// Guarantees `RT reject => 1.6.1 sweep_linear_step_rt reject` for the same FK cap (T3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rt_step_cert_or_sweep(
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        a: &[f32],
+        b: &[f32],
+        sweep_budget: &mut usize,
+        max_sweep_budget: usize,
+        cert_budget: &mut crate::chain::RtCertBudget,
+        phase: &'static str,
+        bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        let arm_dof = eval.model.arm_dof().max(1);
+        let mut reuse_c1 = false;
+        if crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n])
+            && n <= crate::chain::MAX_RT_CERT_SLOTS
+            && cert_budget.can_charge(n, arm_dof)
+        {
+            bufs.scratch_min_d[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+            let cell_cost = n.saturating_mul(arm_dof);
+            let mut one_cell = crate::chain::RtCertBudget::new(cell_cost);
+            let cells_before = eval.cert_cells.get();
+            let res = eval.certify_linear_step_bufs_rt(a, b, 0, &mut one_cell, phase, bufs);
+            let actual_cells = eval.cert_cells.get().saturating_sub(cells_before);
+            if actual_cells > 0 {
+                cert_budget.remaining_work = cert_budget.remaining_work.saturating_sub(actual_cells.saturating_mul(cell_cost));
+                cert_budget.cells_used = cert_budget.cells_used.saturating_add(actual_cells);
+            }
+            match res {
+                Ok(()) => return Ok(()),
+                Err(f) if !matches!(f.kind, crate::chain::WorkspaceFailureKindRt::ReturnCertificate { .. }) => {
+                    return Err(f);
+                }
+                Err(_) => {
+                    bufs.scratch_cand_min_d[..n].copy_from_slice(&bufs.scratch_min_d[..n]);
+                    reuse_c1 = n > 0;
+                }
+            }
+        }
+        eval.sweep_linear_step_rt_with_c1(
+            a,
+            b,
+            &bufs.scratch_c0,
+            &mut bufs.scratch_cand_min_d,
+            sweep_budget,
+            max_sweep_budget,
+            phase,
+            phase,
+            reuse_c1,
+            &mut bufs.scratch_c1,
+            &mut bufs.scratch_cm,
+            &mut bufs.sweep_slab,
+            &mut bufs.sweep_stack,
+            &mut bufs.sweep_free,
+            &mut bufs.geom_bounds,
+            &mut bufs.world_caps,
+        )
+    }
+
+    /// Test hook exposing [`Self::rt_step_cert_or_sweep`] directly for differential testing (T3).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_rt_step_cert_or_sweep(
+        eval: &crate::chain::WorkspaceEvaluator<'_>,
+        a: &[f32],
+        b: &[f32],
+        c_a: &[f64],
+        min_depths: &mut [f64],
+        sweep_budget: &mut usize,
+        max_sweep_budget: usize,
+        cert_budget: &mut crate::chain::RtCertBudget,
+        phase: &'static str,
+        bufs: &mut crate::chain::EvalBufs,
+    ) -> Result<(), crate::chain::WorkspaceFailureRt> {
+        let n = eval.total_slots;
+        bufs.scratch_c0[..n].copy_from_slice(&c_a[..n]);
+        bufs.scratch_cand_min_d[..n].copy_from_slice(&min_depths[..n]);
+        let r = Self::rt_step_cert_or_sweep(eval, a, b, sweep_budget, max_sweep_budget, cert_budget, phase, bufs);
+        if r.is_ok() {
+            min_depths[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
+        }
+        r
+    }
+
+    /// Test hook clearing both `workspace_violation` and `workspace_violation_spare` to verify F7
+    /// (zero RT allocations even when both refusal detail buffers are absent).
+    #[doc(hidden)]
+    pub fn clear_workspace_violation_buffers_for_test(&mut self) {
+        self.workspace_violation = None;
+        self.workspace_violation_spare = None;
+    }
+
+    /// Returns a mutable reference to the refusal detail buffer without allocating on RT when both
+    /// `workspace_violation` and `workspace_violation_spare` are absent (F7: fixed buffers only).
+    #[inline]
+    pub(super) fn ws_detail_mut_for_write(
+        rt_owned: bool,
+        slot: &mut Option<crate::kinematics::WorkspaceViolationDetail>,
+    ) -> Option<&mut crate::kinematics::WorkspaceViolationDetail> {
+        if rt_owned {
+            slot.as_mut()
+        } else {
+            Some(slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_rt_quintic_cert(
+        &mut self, dof: usize, start: &[f32], post_q: &[f32], staged_v0: &[f32], start_vel: &[f32],
+        target: &[f32], tgt: &[f32], duration_s: f64, measured_start: Option<&[f32; crate::rt_core::mailbox::MAX_DOF]>,
+        return_cert: Option<&crate::chain::ReturnCertificate>, expected_child: Option<(u64, u32)>,
+    ) -> Result<(), MeasuredStartFenceErr> {
+        if self.workspace_policy().is_none() { return Ok(()); }
+        use crate::chain::workspace_certificate::{QUINTIC_START_TOL_RAD, QUINTIC_START_VEL_TOL_RAD_S};
+        let within = |live: &[f32], nominal: &[f32], tol: f32| live.iter().zip(nominal)
+            .all(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() <= f64::from(tol));
+        let arm_dof = self.config.arm_dof().min(dof);
+        if !within(&post_q[..arm_dof], &start[..arm_dof], QUINTIC_START_TOL_RAD)
+            || !within(&start_vel[..arm_dof], &staged_v0[..arm_dof], QUINTIC_START_VEL_TOL_RAD_S)
+        { return Err(MeasuredStartFenceErr::PlanStale); }
+        let cert = return_cert.filter(|c| tgt == target && c.matches_staged_quintic(&start[..arm_dof], &staged_v0[..arm_dof], &target[..arm_dof], duration_s))
+            .ok_or(MeasuredStartFenceErr::PlanStale)?;
+        let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
+        let mut curve_start = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        curve_start[..dof].copy_from_slice(post_q);
+        curve_start[..arm_dof].copy_from_slice(&start[..arm_dof]);
+        self.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &curve_start[..dof], &tgt[..dof], expected_child, "sweep")
+    }
+
+    /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live
+    /// `measured_positions -> cmd_start` bridge against `cert`'s full V1 identity tuple & entry
+    /// slot history (returning `PlanStale` if certificate is absent, binding mismatches, or live
+    /// bridge exceeds cap), and rechecking terminal progress.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn check_measured_start_bridge_rt(
         &mut self,
-        traj: &MultiJointQuinticTrajectory,
-        check_measured: bool,
-    ) -> Result<(), &'static str> {
-        use crate::chain::{WorkspaceEvaluator, WorkspaceFailureKindRt, WorkspaceFailureRt};
+        cert: Option<&crate::chain::ReturnCertificate>,
+        expected_curve: crate::chain::CertCurveKind,
+        certified_measured: &[f32],
+        cmd_start: &[f32],
+        endpoint: &[f32],
+        expected_child: Option<(u64, u32)>,
+        phase: &'static str,
+    ) -> Result<(), MeasuredStartFenceErr> {
         if self.workspace_policy().is_none() {
             return Ok(());
         }
-        if traj.polynomials.len() > crate::trajectory::INLINE_POLYS
-            || self.config.arm_model.arm_dof() > crate::chain::MAX_CHAIN_JOINTS
+        let Some(cert) = cert else {
+            return Err(MeasuredStartFenceErr::PlanStale);
+        };
+        let dof = certified_measured.len();
+        let arm_dof = self.config.arm_dof().min(dof);
+        if self.measured_positions.len() != dof
+            || cmd_start.len() != dof
+            || endpoint.len() != dof
+            || (0..arm_dof).any(|i| {
+                !self.measured_positions[i].is_finite()
+                    || !certified_measured[i].is_finite()
+                    || !cmd_start[i].is_finite()
+                    || !endpoint[i].is_finite()
+                    || (self.measured_positions[i] - certified_measured[i]).abs() > MEASURED_START_DRIFT_TOL_RAD
+            })
         {
-            if self.rt_executor_owned {
-                let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("dof exceeds inline sweep capacity"), phase: "sweep" };
-                let mut detail = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take())
-                    .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, &mut detail);
-                self.workspace_violation = Some(detail);
-                return Err("WORKSPACE_VIOLATION");
-            }
-            let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let checked = self.workspace_samples_from_measured(traj, meas).and_then(|samples| {
-                self.check_workspace_path_from_measured(&self.commanded_positions, meas, samples.iter().map(Vec::as_slice))
-            });
-            return checked.map_err(|e| {
-                if let SafetyError::WorkspaceViolation { detail, .. } = e { self.workspace_violation = Some(*detail); }
-                "WORKSPACE_VIOLATION"
-            });
+            return Err(MeasuredStartFenceErr::PlanStale);
         }
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let mut detail_slot = self.workspace_violation.take().or_else(|| self.workspace_violation_spare.take());
+        let mut budget = self.take_install_cert_budget();
+        let (parent_id, child_seq) = expected_child.unwrap_or((0, 0));
+        let cert_id = crate::chain::CertIdentity {
+            curve: expected_curve,
+            workspace_revision: self.workspace_revision,
+            authority_epoch: self.safety.epoch_id(),
+            stop_generation: self.current_stop_gen(),
+            parent_id,
+            child_seq,
+            dof,
+        };
+        let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
             if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if self.rt_executor_owned {
-                    let f = WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"), phase: "sweep" };
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
-                    return Err("WORKSPACE_VIOLATION");
+                if rt_owned {
+                    let f = crate::chain::WorkspaceFailureRt {
+                        kind: crate::chain::WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
+                        phase,
+                    };
+                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
+                        crate::chain::WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    }
+                    return Err(MeasuredStartFenceErr::WorkspaceViolation);
                 }
                 bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
             }
-            let eval = WorkspaceEvaluator::new_with_tcp_in(
+            let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
                 &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut bufs,
-            )
-            .with_escape_tol(crate::kinematics::WORKSPACE_EPS);
-            let meas = check_measured.then_some(self.measured_positions.as_slice());
-            let checked = match eval.check_quintic_inline_rt(meas, traj, MAX_KEEPOUT_EVALS_PER_PLAN, "sweep", &mut bufs) {
+            );
+            let out = match eval.verify_live_bridge_with_identity_rt(
+                cert, cert_id, &self.measured_positions, cmd_start, endpoint,
+                &mut budget, phase, &mut bufs,
+            ) {
                 Ok(()) => Ok(()),
-                Err(f) => {
-                    let d = detail_slot.get_or_insert_with(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-                    eval.write_failure_detail_rt(&f, d);
-                    Err("WORKSPACE_VIOLATION")
+                Err(crate::chain::BridgeVerifyErr::PlanStale) => Err(MeasuredStartFenceErr::PlanStale),
+                Err(crate::chain::BridgeVerifyErr::WorkspaceViolation(f)) => {
+                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                        eval.write_failure_detail_rt(&f, d);
+                    }
+                    Err(MeasuredStartFenceErr::WorkspaceViolation)
                 }
             };
             eval.recycle(&mut bufs);
-            checked
+            out
         })();
         self.ws_eval_bufs = bufs;
+        self.put_install_cert_budget(budget);
         match (result, detail_slot) {
-            (Ok(()), Some(spare)) => {
+            (Ok(()), Some(spare)) | (Err(MeasuredStartFenceErr::PlanStale), Some(spare)) => {
                 if self.workspace_violation_spare.is_none() { self.workspace_violation_spare = Some(spare); }
             }
-            (Err(_), Some(detail)) => { self.workspace_violation = Some(detail); }
+            (Err(MeasuredStartFenceErr::WorkspaceViolation), Some(detail)) => {
+                self.workspace_violation = Some(detail);
+            }
             _ => {}
         }
         result
@@ -727,18 +1174,18 @@ impl SupervisorInner {
             .workspace_violation
             .take()
             .or_else(|| self.workspace_violation_spare.take());
+        let rt_owned = self.rt_executor_owned;
         let result = (|| {
             let Some((ws, cam)) = self.workspace_policy() else { return Ok(()); };
             if !bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, false) {
-                if self.rt_executor_owned {
+                if rt_owned {
                     let f = WorkspaceFailureRt {
                         kind: WorkspaceFailureKindRt::Invalid("workspace scratch undersized"),
                         phase,
                     };
-                    let d = detail_slot.get_or_insert_with(
-                        crate::kinematics::WorkspaceViolationDetail::preallocated_rt,
-                    );
-                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(true, &mut detail_slot) {
+                        WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f, d);
+                    }
                     return Err(MeasuredStartFenceErr::WorkspaceViolation);
                 }
                 bufs.prepare_for(&self.config.arm_model, ws, cam, self.config.tcp_offset);
@@ -764,10 +1211,9 @@ impl SupervisorInner {
             let out = match checked {
                 Ok(()) => Ok(()),
                 Err(f) => {
-                    let d = detail_slot.get_or_insert_with(
-                        crate::kinematics::WorkspaceViolationDetail::preallocated_rt,
-                    );
-                    eval.write_failure_detail_rt(&f, d);
+                    if let Some(d) = Self::ws_detail_mut_for_write(rt_owned, &mut detail_slot) {
+                        eval.write_failure_detail_rt(&f, d);
+                    }
                     Err(MeasuredStartFenceErr::WorkspaceViolation)
                 }
             };
@@ -795,37 +1241,32 @@ impl SupervisorInner {
     /// `workspace_violation` and on the running Park action, fails that Park action with
     /// `WORKSPACE_VIOLATION`, clears Park/motion state without latching a fault, and leaves torque
     /// on in `SafetyState::Armed` so the operator can jog away and Park again.
-    ///
-    /// Leaves `self.tracking` intact for the caller's `apply_tracking_fallback_step_inline` to
-    /// emit the hold frame at the last certified target (`last_issued`) and preserve park escape
-    /// depths. Known limitation: when Park is refused while moving and every bounded braking
-    /// candidate violates the workspace, the shared fallback (`src/tracking.rs:3077-3150`) still
-    /// latches `ServoNoBrake`.
     pub(super) fn enter_park_workspace_hold_rt(&mut self, f: crate::chain::WorkspaceFailureRt) {
         use crate::chain::{WorkspaceEvaluator, WorkspaceFailureRt};
         let f_park = WorkspaceFailureRt { kind: f.kind, phase: "park" };
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
-        let mut detail = self
+        let mut detail_slot = self
             .workspace_violation
             .take()
-            .or_else(|| self.workspace_violation_spare.take())
-            .unwrap_or_else(crate::kinematics::WorkspaceViolationDetail::preallocated_rt);
-        if let Some((ws, cam)) = self.workspace_policy() {
-            if !self.rt_executor_owned
-                || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, true)
-            {
-                let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
-                    &self.config.arm_model,
-                    ws,
-                    cam,
-                    self.config.tcp_offset,
-                    &mut bufs,
-                    true,
-                );
-                eval.write_failure_detail_rt(&f_park, &mut detail);
-                eval.recycle(&mut bufs);
-            } else {
-                WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f_park, &mut detail);
+            .or_else(|| self.workspace_violation_spare.take());
+        if let Some(detail) = Self::ws_detail_mut_for_write(self.rt_executor_owned, &mut detail_slot) {
+            if let Some((ws, cam)) = self.workspace_policy() {
+                if !self.rt_executor_owned
+                    || bufs.can_eval_rt(&self.config.arm_model, ws, cam, self.config.tcp_offset, true)
+                {
+                    let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
+                        &self.config.arm_model,
+                        ws,
+                        cam,
+                        self.config.tcp_offset,
+                        &mut bufs,
+                        true,
+                    );
+                    eval.write_failure_detail_rt(&f_park, detail);
+                    eval.recycle(&mut bufs);
+                } else {
+                    WorkspaceEvaluator::write_failure_detail_without_eval_rt(&f_park, detail);
+                }
             }
         }
         self.ws_eval_bufs = bufs;
@@ -840,20 +1281,77 @@ impl SupervisorInner {
                     .map(|a| a.id)
             });
         if let Some(id) = park_action_id {
-            if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
-                a.constraint_id.clone_from(&detail.constraint_id);
-                a.geometry_id.clone_from(&detail.geometry_id);
-                a.violation_phase.clone_from(&detail.violation_phase);
-                a.reason.clone_from(&detail.reason);
+            if let Some(detail) = detail_slot.as_ref() {
+                if self.rt_executor_owned {
+                    let copy_capped = |dst: &mut String, src: &str| {
+                        dst.clear();
+                        let cap = dst.capacity();
+                        if src.len() <= cap {
+                            dst.push_str(src);
+                        } else {
+                            let mut end = cap;
+                            while end > 0 && !src.is_char_boundary(end) { end -= 1; }
+                            dst.push_str(&src[..end]);
+                        }
+                    };
+                    let cid_b = detail.constraint_id.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(160));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let gid_b = detail.geometry_id.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(128));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let ph_b = detail.violation_phase.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(64));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let rsn_b = detail.reason.as_deref().map(|s| {
+                        let mut b = self.take_action_msg_buf(0, s.len().max(384));
+                        copy_capped(&mut b, s);
+                        b
+                    });
+                    let mut old = [None, None, None, None];
+                    if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
+                        old[0] = std::mem::replace(&mut a.constraint_id, cid_b);
+                        old[1] = std::mem::replace(&mut a.geometry_id, gid_b);
+                        old[2] = std::mem::replace(&mut a.violation_phase, ph_b);
+                        old[3] = std::mem::replace(&mut a.reason, rsn_b);
+                    } else {
+                        old = [cid_b, gid_b, ph_b, rsn_b];
+                    }
+                    for b in old.into_iter().flatten() {
+                        self.recycle_action_msg_spare(b);
+                    }
+                } else if let Some(a) = self.last_action.as_mut().filter(|a| a.id == id && a.is_running()) {
+                    a.constraint_id.clone_from(&detail.constraint_id);
+                    a.geometry_id.clone_from(&detail.geometry_id);
+                    a.violation_phase.clone_from(&detail.violation_phase);
+                    a.reason.clone_from(&detail.reason);
+                }
             }
             let mut msg = self.take_action_msg_buf(id, 384);
             msg.clear();
-            let reason_text = detail
-                .reason
-                .as_deref()
+            let reason_text = detail_slot
+                .as_ref()
+                .and_then(|d| d.reason.as_deref())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Park stopped by workspace violation");
-            let _ = core::fmt::Write::write_str(&mut msg, reason_text);
+            if self.rt_executor_owned {
+                let cap = msg.capacity();
+                if reason_text.len() <= cap {
+                    msg.push_str(reason_text);
+                } else {
+                    let mut end = cap;
+                    while end > 0 && !reason_text.is_char_boundary(end) { end -= 1; }
+                    msg.push_str(&reason_text[..end]);
+                }
+            } else {
+                let _ = core::fmt::Write::write_str(&mut msg, reason_text);
+            }
             self.finish_action(
                 id,
                 "failed",
@@ -864,7 +1362,7 @@ impl SupervisorInner {
                 None,
             );
         }
-        self.workspace_violation = Some(detail);
+        self.workspace_violation = detail_slot;
         self.replace_active_trajectory(None);
         self.pending_normal_unload = false;
         self.clear_unload_settle();

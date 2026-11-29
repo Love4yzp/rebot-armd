@@ -16,6 +16,8 @@ mod mit_support;
 #[global_allocator]
 static ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::TimedAlloc;
 
+mod workspace_rt_support;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,7 +48,7 @@ use armd::rt_core::reply_router::{
     ExternalDestinationPolicy, ExternalSubmitError, WsWireAckTracker,
 };
 use armd::rt_core::requests::actions::{
-    prepare_child_joint_slot, prepare_gripper, prepare_move_to, ActionSnapshot, ActionSubmit,
+    prepare_gripper, prepare_move_to, ActionSnapshot, ActionSubmit,
     BeginMacroSpec, FinishMacroSpec, MacroKind, PreparedActionKind, DEFAULT_ACTION_DEADLINE,
     DEFAULT_FINISH_DEADLINE,
 };
@@ -1721,23 +1723,16 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
     let mut tgt = snap2.commanded_positions.clone();
     tgt[0] += 0.02;
     let max_vel = vec![1.0f32; tgt.len()];
-    let child_slot = prepare_child_joint_slot(
-        &snap2.commanded_positions,
-        &tgt,
-        &max_vel,
-        0.1,
-        None,
-        ChildSpec {
-            ticket: ChildTicket {
-                parent: parent_id,
-                child_seq: 1,
-            },
-            timeout_s: 5.0,
-            timeout_code: "TIMEOUT",
-            contact: None,
+    let child_spec = ChildSpec {
+        ticket: ChildTicket {
+            parent: parent_id,
+            child_seq: 1,
         },
-    )
-    .unwrap();
+        timeout_s: 5.0,
+        timeout_code: "TIMEOUT",
+        contact: None,
+    };
+    let child_slot = workspace_rt_support::certified_joint_child(&snap2, &tgt, &max_vel, 0.1, None, child_spec);
     let mut parent_auth = snap2.owner.authority;
     parent_auth.parent_generation = parent_id.0;
     let wc = |dst: &mut PlanSlot| *dst = child_slot.clone();

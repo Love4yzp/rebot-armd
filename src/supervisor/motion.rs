@@ -148,25 +148,7 @@ impl SupervisorInner {
     /// Pure read-only preview of torque-guard and power-governor hold clamping without
     /// mutating `self.motion_limit`. Returns `(torque_clamped_joint, power_clamped_joint)`.
     pub(crate) fn preview_hold_filters(&self, targets: &mut [f32]) -> (Option<usize>, Option<usize>) {
-        let mut torque_clamped = None;
-        if let Some(h) = self.torque_guard.hold {
-            if let Some(t) = targets.get_mut(h.joint) {
-                if (*t - h.hold_q) * h.sign > 0.0 {
-                    *t = h.hold_q;
-                    torque_clamped = Some(h.joint);
-                }
-            }
-        }
-        let mut power_clamped = None;
-        if let Some(h) = self.power.gov.hold {
-            for (j, t) in targets.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
-                if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 {
-                    *t = h.hold_q[j];
-                    power_clamped.get_or_insert(j);
-                }
-            }
-        }
-        (torque_clamped, power_clamped)
+        crate::rt_core::requests::motion::filter_hold_targets(self.torque_guard.hold, self.power.gov.hold, targets)
     }
 
     pub(crate) fn commit_hold_filter_notes(&mut self, torque_clamped: Option<usize>, power_clamped: Option<usize>) {
@@ -1448,11 +1430,10 @@ impl SupervisorInner {
             }
         }
 
-        let reuse = prepared.filter(|p| {
+        let reuse_candidate = prepared.filter(|p| {
             duration_secs.is_none()
                 && p.start == self.commanded_positions
                 && p.measured.len() == self.measured_positions.len()
-                && p.measured.iter().zip(&self.measured_positions).all(|(a, b)| (a - b).abs() < 1e-4)
                 && p.v0 == self.commanded_velocities
                 && p.target == target_positions
                 && p.limits.as_slice() == limits
@@ -1462,6 +1443,30 @@ impl SupervisorInner {
                 && (!self.power.is_static_restricted() || p.static_restricted)
                 && p.checked_workspace == self.workspace_policy().is_some()
         });
+        let reuse = match reuse_candidate {
+            Some(p) if p.checked_workspace => {
+                match self.check_measured_start_bridge_rt(
+                    p.return_cert.as_ref(),
+                    crate::chain::CertCurveKind::Quintic,
+                    &p.measured,
+                    &p.start,
+                    &p.target,
+                    None,
+                    "plan",
+                ) {
+                    Ok(()) => Some(p),
+                    Err(MeasuredStartFenceErr::PlanStale) => {
+                        return Err(MotionError::PlanStale("measured pose drifted or bridge incompatible with plan certificate".into()).into());
+                    }
+                    Err(MeasuredStartFenceErr::WorkspaceViolation) => {
+                        let d = self.workspace_violation.clone().unwrap_or_default();
+                        let limit = d.constraint_id.clone().unwrap_or_else(|| "workspace".into());
+                        return Err(SafetyError::WorkspaceViolation { limit, value: 0.0, bound: 0.0, point: 0, detail: Box::new(d) }.into());
+                    }
+                }
+            }
+            other => other,
+        };
         let (traj, power_scale) = if let Some(exact) = exact_traj {
             exact
         } else if let Some(p) = reuse {
@@ -1774,7 +1779,7 @@ impl SupervisorInner {
     }
 
     /// [`install_joint_goal`](Self::install_joint_goal) with the quintic prepared without the
-    /// lock ([`prepare_quintic`]); used when its inputs still match.
+    /// lock; used when its inputs still match.
     #[allow(clippy::too_many_arguments)]
     pub fn install_joint_goal_prepared(admitted: Admitted<'_>, input: &PlanInput, q: &[f64; 6], speed_scale: f64, kind: &str, tag: Option<String>,
         same_side: Option<crate::backlash::Request>, prepared: Option<PreparedQuintic>) -> Result<(u64, f64), ArmError> {
@@ -1790,7 +1795,7 @@ impl SupervisorInner {
         Ok((id, duration))
     }
 
-    /// What [`prepare_quintic`] needs from the supervisor for a `path: "joint"` move: the
+    /// Off-thread inputs from the supervisor for a `path: "joint"` move: the
     /// commanded joints and velocities and the quintic's limits (taken under the lock).
     pub fn joint_goal_snapshot(&self, speed_scale: f64) -> JointGoalSnapshot {
         JointGoalSnapshot {
@@ -1842,6 +1847,63 @@ impl SupervisorInner {
             if Some(i) != gripper_idx { l.max_velocity *= speed_scale as f32; }
         }
         limits
+    }
+
+    /// Validate the whole start vector, with an optional live-held joint exempt from displacement.
+    pub(crate) fn start_matches(start: &[f32], commanded: &[f32], hold_j7: Option<usize>) -> bool {
+        let tolerance = crate::rt_core::ops::START_TOLERANCE;
+        start.len() == commanded.len() && start.iter().zip(commanded).enumerate().all(|(i, (s, c))| {
+            s.is_finite() && c.is_finite() && (hold_j7 == Some(i) || (s - c).abs() < tolerance)
+        })
+    }
+
+    /// A sampled Cartesian child preserves live J7 only when every sample keeps its staged jaw.
+    pub(crate) fn cartesian_child_hold_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> Option<usize> {
+        self.config.gripper_index().filter(|_| !samples.is_empty() && self.cartesian_samples_keep_j7(start, samples))
+    }
+
+    /// Cartesian samples executed without a live hold must keep the staged jaw.
+    pub(crate) fn cartesian_samples_keep_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> bool {
+        self.config.gripper_index().is_none_or(|g| {
+            g < N && start.get(g).is_some_and(|j7| samples.iter().all(|q| q[g] == *j7))
+        })
+    }
+
+    /// Copy a path endpoint for safety validation and the owner's target state.
+    pub(crate) fn cartesian_child_endpoint(&self, last: &[f32], hold_j7: Option<usize>) -> [f32; crate::rt_core::mailbox::MAX_DOF] {
+        let mut endpoint = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        endpoint[..last.len()].copy_from_slice(last);
+        if let Some(g) = hold_j7 { endpoint[g] = self.commanded_positions[g]; }
+        endpoint
+    }
+
+    /// Preserve the path installer's refusal codes without constructing an owned limit error.
+    pub(crate) fn validate_cartesian_child_endpoint_rt(&self, epoch: u64, endpoint: &[f32]) -> Result<(), &'static str> {
+        self.safety.validate_motion_command_rt(Some(epoch), endpoint, &self.config.limits)
+            .map_err(|(code, _)| match code {
+                "SOFT_LIMIT_EXCEEDED" | "SAFETY_ERROR" => "REJECTED",
+                code => code,
+            })
+    }
+
+    /// Check legacy Cartesian arm samples against planning limits.
+    pub(crate) fn check_cartesian_path_planning_legacy(
+        &self,
+        live_q: &[f32],
+        path: &JointPath,
+    ) -> Result<(), ArmError> {
+        let scope = crate::model::PlanningScope::arm_only(&self.config);
+        crate::motion::check_start_planning_limits_f32(live_q, &self.config.limits, scope, Some(0.0))?;
+        let n = path.q.len();
+        for (idx, q) in path.q.iter().enumerate() {
+            let s = path.s.get(idx).copied().unwrap_or(if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 });
+            if idx == 0 {
+                crate::motion::check_start_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            } else {
+                crate::motion::check_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            }
+        }
+        Ok(())
     }
 
     /// PLAN_STALE checks shared by every installed plan.

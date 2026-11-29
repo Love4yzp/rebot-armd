@@ -218,59 +218,49 @@ pub struct PlanSlot {
     pub motion: Option<super::requests::motion::PreparedMotionSlot>,
     #[cfg(not(target_arch = "wasm32"))]
     pub replay_approach: Option<crate::replay::PreparedReplayApproach>,
-    /// True when this slot's motion plan was validated under active static-overload restriction.
+    pub return_cert: Option<crate::chain::ReturnCertificate>,
+    pub measured_start: Option<[f32; MAX_DOF]>,
+    pub approach_cert: Option<crate::chain::ApproachCertBinding>,
     pub static_restricted: bool,
 }
 
 impl Default for PlanSlot {
-    /// A slot with a [`MAX_PATH_SAMPLES`] path buffer (pre-touched by the allocation).
     fn default() -> Self { Self::with_path_capacity(MAX_PATH_SAMPLES) }
 }
 
 impl PlanSlot {
     pub fn with_path_capacity(n: usize) -> Self {
         Self {
-            primitive: Primitive::None,
-            path: PreparedPath::with_capacity(n),
-            motion: None,
+            primitive: Primitive::None, path: PreparedPath::with_capacity(n), motion: None,
             #[cfg(not(target_arch = "wasm32"))]
             replay_approach: None,
-            static_restricted: false,
+            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false,
         }
     }
 
-    /// Payload bytes reserved by this slot's [`PreparedPath`] buffers.
     pub fn payload_bytes(&self) -> usize { self.path.payload_bytes() }
 
-    /// Stages a primitive that reads no path (the path, prepared motion slot, and replay approach are cleared).
     pub fn set(&mut self, p: Primitive) {
         self.primitive = p;
         self.path.clear();
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = None;
-        }
-        self.static_restricted = false;
+        { self.replay_approach = None; }
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
     }
 
-    /// Stages a slot the worker prepared (`PLAN_TOO_LARGE`: nothing staged; the slot is empty).
     pub fn copy_from(&mut self, other: &PlanSlot) -> Result<(), &'static str> {
         self.primitive = Primitive::None;
         self.motion = None;
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = None;
-        }
-        self.static_restricted = false;
+        { self.replay_approach = None; }
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
         self.path.copy_from(&other.path)?;
-        self.primitive = other.primitive;
-        self.motion = other.motion;
+        (self.primitive, self.motion) = (other.primitive, other.motion);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.replay_approach = other.replay_approach;
-        }
-        self.static_restricted = other.static_restricted;
+        { self.replay_approach = other.replay_approach; }
+        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) =
+            (other.return_cert, other.measured_start, other.approach_cert, other.static_restricted);
         Ok(())
     }
 }
@@ -390,11 +380,6 @@ pub fn outcome_of(state: &str, code: Option<&str>) -> Option<Outcome> {
         ("cancelled", Some(c)) => Outcome::Cancelled(c),
         (_, c) => Outcome::Failed(c.unwrap_or("FAILED")),
     })
-}
-
-/// The prepared start of a primitive matches `commanded` (every joint, gripper included).
-fn start_matches(start: &[f32], commanded: &[f32]) -> bool {
-    start.len() == commanded.len() && start.iter().zip(commanded).all(|(s, c)| (s - c).abs() < START_TOLERANCE)
 }
 
 /// The state a worker plans from: an owned copy, stamped with the publication sequence and
@@ -1075,6 +1060,10 @@ pub trait CoreOps {
     ) -> f64 {
         self.advance_output_with_clock(dt, generation, now_fn, budget.deadline())
     }
+    /// Resets the single per-release RT workspace certification budget at the release boundary.
+    fn begin_release_cert_budget(&mut self) {}
+    /// Closes the release-scoped RT workspace certification budget after Step 5 output.
+    fn end_release_cert_budget(&mut self) {}
     /// Refreshes `HardwarePoll::urgent_wake` strictly AFTER Step 5 output so control/hold frames
     /// transmitted in Step 5 supersede any stale Step-2 watchdog wake before Window 2 admission.
     /// Translates driver-clock instants onto `owner_now` by elapsed duration so mismatched test
@@ -1581,7 +1570,9 @@ impl CoreOps for SupervisorInner {
         let committed = |r: Result<u64, ArmError>| r.map(|id| Committed::authorized(d, Some(ActionId(id)))).map_err(static_code);
         match kind {
             PathKind::Cartesian => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], path.samples()));
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7)
+                    || (hold_j7.is_none() && !self.cartesian_samples_keep_j7(&start[..n], path.samples())) {
                     return Err("PLAN_STALE");
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1598,14 +1589,14 @@ impl CoreOps for SupervisorInner {
                         let admitted = self.check_admission(stamp).map_err(|e| static_code(ArmError::Safety(e)))?;
                         committed(SupervisorInner::install_prepared_path(admitted, epoch, joint_path, power_scale.is_some()).map(|(id, _)| id))
                     }
-                    Some(spec) => self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                    Some(spec) => self.commit_child_install(spec, &start[..n], hold_j7, ctx.now, move |this, id| {
                         let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
-                        SupervisorInner::install_macro_prepared_path(admitted, id, joint_path, power_scale.is_some()).map(drop)
+                        SupervisorInner::install_macro_prepared_path(admitted, id, joint_path, power_scale.is_some(), hold_j7).map(drop)
                     }).map(|parent| Committed::authorized(d, Some(parent))),
                 }
             }
             PathKind::Replay { .. } => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, None) {
                     return Err("PLAN_STALE");
                 }
                 match child {
@@ -1616,9 +1607,9 @@ impl CoreOps for SupervisorInner {
                         committed(SupervisorInner::install_prepared_replay(admitted, prepared).map(|(id, _)| id))
                     }
                     Some(spec) => {
-                        self.commit_child_checks(&spec, &start[..n])?;
+                        self.commit_child_checks(&spec, &start[..n], None)?;
                         let _ = self.validate_prepared_replay(n, path, kind, duration_s, epoch)?;
-                        self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        self.commit_child_install(spec, &start[..n], None, ctx.now, move |this, id| {
                             let prepared = this.prepared_replay_motion(n, path, kind, duration_s, power_scale, epoch)?;
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
                             SupervisorInner::install_macro_prepared_replay(admitted, id, prepared).map(drop)
@@ -1662,7 +1653,9 @@ impl CoreOps for SupervisorInner {
         };
         match kind {
             PathKind::Cartesian => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], slot.path.samples()));
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7)
+                    || (hold_j7.is_none() && !self.cartesian_samples_keep_j7(&start[..n], slot.path.samples())) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1684,16 +1677,17 @@ impl CoreOps for SupervisorInner {
                             .map_err(CommitRefusal::code)
                     }
                     Some(spec) => self
-                        .commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        .commit_child_install(spec, &start[..n], hold_j7, ctx.now, move |this, id| {
+                            this.preflight_pinned_cartesian_child(id, n, &slot.path, duration_s, hold_j7)?;
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
-                            SupervisorInner::install_macro_prepared_path_slot(admitted, id, n, slot, duration_s, power_scale).map(drop)
+                            SupervisorInner::install_macro_prepared_path_slot(admitted, id, n, slot, duration_s, power_scale, hold_j7).map(drop)
                         })
                         .map(|parent| Committed::authorized(d, Some(parent)))
                         .map_err(CommitRefusal::code),
                 }
             }
             PathKind::Replay { approach_duration_s, approach_power_scale, .. } => {
-                if !start_matches(&start[..n], &self.commanded_positions) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, None) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
                 match child {
@@ -1715,7 +1709,7 @@ impl CoreOps for SupervisorInner {
                         committed(SupervisorInner::install_prepared_replay(admitted, prepared).map(|(id, _)| id))
                     }
                     Some(spec) => {
-                        self.commit_child_checks(&spec, &start[..n])?;
+                        self.commit_child_checks(&spec, &start[..n], None)?;
                         let checked = self.validate_prepared_replay(n, &slot.path, kind, duration_s, epoch)?;
                         let prepared = self.prepared_replay_from_slot_preplanned(
                             n,
@@ -1727,7 +1721,7 @@ impl CoreOps for SupervisorInner {
                             approach_duration_s,
                             approach_power_scale,
                         )?;
-                        self.commit_child_install(spec, &start[..n], ctx.now, move |this, id| {
+                        self.commit_child_install(spec, &start[..n], None, ctx.now, move |this, id| {
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
                             SupervisorInner::install_macro_prepared_replay(admitted, id, prepared).map(drop)
                         })
@@ -2249,6 +2243,8 @@ impl CoreOps for SupervisorInner {
         self.charge_driver_budget_after(budget, before, 0, false, 0);
         ts
     }
+    fn begin_release_cert_budget(&mut self) { SupervisorInner::begin_release_cert_budget(self); }
+    fn end_release_cert_budget(&mut self) { SupervisorInner::end_release_cert_budget(self); }
 
     fn post_output_urgent_wake(
         &self,
@@ -2904,6 +2900,7 @@ impl ReleaseEngine {
         mut pre_commit: impl FnMut(&mut O, &CommitCtx, &mut ReleaseBudget, &mut dyn FnMut() -> Instant) -> bool,
     ) -> ReleaseReport {
         self.releases += 1;
+        core.begin_release_cert_budget();
         let mut report = ReleaseReport { release: self.releases, ..ReleaseReport::default() };
         let release_started = now_fn();
         let core_tx_limit = core.release_tx_budget_limit();
@@ -2941,6 +2938,7 @@ impl ReleaseEngine {
             }
             self.flush_urgent_and_lifecycle_replies();
             self.flush_servo_and_policy_closes(core);
+            core.end_release_cert_budget();
             return report;
         }
         // 3. Urgent recheck + at most one ordinary command (replies deferred until strictly AFTER Step 6 publish)
@@ -3174,6 +3172,7 @@ impl ReleaseEngine {
         //    transmit-point macro deadline checks always take fresh clock reads).
         let _out_ctx = self.checkpoint(core, Checkpoint::BeforeOutput, &mut now_fn, &mut report);
         let timestamp = core.advance_output_with_budget(dt, publish_generation, &mut ledger, &mut now_fn);
+        core.end_release_cert_budget();
         self.release_budget = Some(ledger);
         // Consume any transition aborted during Steps 2b-5 (including one installed in Step 3 and
         // fenced by Disconnect/expiry in Steps 4-5) at the single pre-publish boundary so Step 6
@@ -3590,8 +3589,8 @@ mod tests {
     fn the_commit_start_check_uses_the_plan_start_threshold() {
         assert_eq!(START_TOLERANCE, crate::motion::PLAN_START_TOL_RAD as f32);
         let t = START_TOLERANCE;
-        assert!(start_matches(&[0.0, 0.0], &[t * 0.5, 0.0]));
-        assert!(!start_matches(&[0.0, 0.0], &[0.0, t]));
+        assert!(SupervisorInner::start_matches(&[0.0, 0.0], &[t * 0.5, 0.0], None));
+        assert!(!SupervisorInner::start_matches(&[0.0, 0.0], &[0.0, t], None));
     }
 
     #[test]

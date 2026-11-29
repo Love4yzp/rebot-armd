@@ -22,7 +22,7 @@ use crate::rt_core::scratch::copy_into;
 use crate::safety::{SafetyError, SafetyState};
 use crate::supervisor::{
     AdmissionStamp, ArmError, MeasuredStartFenceErr, ParkContinuation, ParkContinuationPhase,
-    ParkRearmStart, SupervisorInner, MAX_KEEPOUT_EVALS_PER_PLAN, MEASURED_START_DRIFT_TOL_RAD,
+    ParkRearmStart, SupervisorInner, MEASURED_START_DRIFT_TOL_RAD,
 };
 use crate::torque_guard::TorqueHold;
 use crate::trajectory::{
@@ -258,8 +258,8 @@ impl MotionPlanSnapshot {
             commanded_positions: snap.obs.commanded_positions.clone(),
             commanded_velocities: snap.rt.commanded_velocities.clone(),
             measured_positions: snap.obs.positions.clone(),
-            torque_hold: None,
-            power_hold: None,
+            torque_hold: snap.rt.owner.torque_hold,
+            power_hold: snap.rt.owner.power_hold,
             static_restricted: snap.rt.owner.static_restricted,
             holding_after_clear: snap.rt.holding_after_clear,
             mit_active: false,
@@ -308,6 +308,7 @@ pub struct PreparedMotionSlot {
     pub static_restricted: bool,
     pub tcp_offset: [f64; 3],
     pub checked_workspace: bool,
+    pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub workspace_revision: u64,
     pub motion_config_revision: u64,
     pub authority: PlanAuthority,
@@ -507,7 +508,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
                 has_speed_scale: false, speed_scale: 1.0, polynomials: [zero_poly(); INLINE_POLYS],
                 duration: PARK_DURATION_S, power_scale: None, power_budget_hash: cfg.power_budget_hash,
                 static_restricted: snap.static_restricted,
-                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(),
+                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(), return_cert: None,
                 workspace_revision: snap.workspace_revision, motion_config_revision: snap.motion_config_revision,
                 authority: snap.authority,
                 for_holding_after_clear: snap.holding_after_clear,
@@ -539,14 +540,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
     };
     let requested_unfiltered = target.clone();
     if !is_park {
-        if let Some(h) = snap.torque_hold {
-            if let Some(t) = target.get_mut(h.joint) { if (*t - h.hold_q) * h.sign > 0.0 { *t = h.hold_q; } }
-        }
-        if let Some(h) = snap.power_hold {
-            for (j, t) in target.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
-                if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 { *t = h.hold_q[j]; }
-            }
-        }
+        filter_hold_targets(snap.torque_hold, snap.power_hold, &mut target);
     }
 
     let zeros = vec![0.0f32; dof];
@@ -563,7 +557,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
         Err(e) => return Err(e),
     };
 
-    if let Some(ws) = cfg.workspace.as_ref() {
+    let return_cert = if let Some(ws) = cfg.workspace.as_ref() {
         if is_park {
             let rest_v = arm_cfg.arm_model.workspace_violation_with_tcp(&target, ws, &arm_cfg.camera_mount, arm_cfg.tcp_offset);
             if rest_v.total > WORKSPACE_EPS {
@@ -581,20 +575,43 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
                 ).into());
             }
         }
-        let knots: Vec<f64> = (0..=20).map(|k| traj.duration * k as f64 / 20.0).collect();
-        let at = |t: f64| traj.sample(t).positions;
-        let travel = |t0: f64, t1: f64| traj.travel_bound(t0, t1);
-        let map_ws = |e: SafetyError| ArmError::Safety(if is_park { e.with_workspace_phase("park") } else { e });
+        let phase = if is_park { "park" } else { "sweep" };
+        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(
+            &arm_cfg.arm_model, ws, &arm_cfg.camera_mount, arm_cfg.tcp_offset,
+        );
         let meas = Some(snap.measured_positions.as_slice());
-        let samples = SupervisorInner::keepout_sweep_with_tcp_measured(
-            &arm_cfg.arm_model, ws, &arm_cfg.camera_mount, arm_cfg.tcp_offset, WORKSPACE_EPS,
-            meas, &at, &travel, &knots, MAX_KEEPOUT_EVALS_PER_PLAN,
-        ).map_err(map_ws)?;
-        SupervisorInner::check_path_with_tcp_measured(
-            &arm_cfg.arm_model, ws, &arm_cfg.camera_mount, arm_cfg.tcp_offset, WORKSPACE_EPS,
-            meas, &start, samples.iter().map(Vec::as_slice),
-        ).map_err(map_ws)?;
-    }
+        match eval.certify_quintic_from_measured(meas, &traj, snap.workspace_revision, snap.authority.epoch, phase) {
+            Ok(cert) => Some(cert.with_identity(snap.authority.stop_generation, 0, 0)),
+            Err(f) => {
+                if f.return_witness.is_some() {
+                    let advice = if req.kind == MotionKind::Jog
+                        && f.return_witness.is_some_and(|w| w.kind == crate::chain::ReturnWitnessKind::ReturnUnverified)
+                    {
+                        let half_target: Vec<f32> = start.iter().zip(&target).map(|(&s, &t)| s + 0.5 * (t - s)).collect();
+                        let half_dur = duration_secs.map(|d| (d * 0.5).max(0.2));
+                        TrajectoryPlanner::plan(&start, &snap.commanded_velocities, &half_target, &zeros, half_dur, &limits)
+                            .ok()
+                            .and_then(|ht| crate::power::power_fit_quintic_with(
+                                cfg.power_budget.as_ref(), &arm_cfg.arm_model, arm_cfg.arm_dof(), ht,
+                                &start, &snap.commanded_velocities, &half_target, &limits, true, snap.static_restricted,
+                            ).ok())
+                            .and_then(|(ht, _)| eval.certify_quintic_from_measured(meas, &ht, snap.workspace_revision, snap.authority.epoch, phase).ok())
+                            .map(|_| {
+                                let delta_rad: Vec<f32> = start.iter().zip(&half_target).map(|(&s, &h)| h - s).collect();
+                                let label = SupervisorInner::format_joint_advice_label(&delta_rad);
+                                crate::chain::ReturnAdvice::Joint { delta_rad, target_positions: half_target, label }
+                            })
+                    } else {
+                        None
+                    };
+                    return Err(crate::chain::workspace_failure_to_detailed_arm_error(&f, advice.as_ref()));
+                }
+                return Err(ArmError::Safety(SafetyError::from_workspace(f)));
+            }
+        }
+    } else {
+        None
+    };
 
     let (mut s_arr, mut m_arr, mut v_arr, mut r_arr, mut t_arr, mut vc_arr, mut p_arr) = (
         [0.0f32; MAX_MOTION_DOF],
@@ -625,7 +642,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
             has_speed_scale: req.speed_scale.is_some(), speed_scale: req.speed_scale.unwrap_or(1.0),
             polynomials: p_arr, duration: traj.duration, power_scale,
             power_budget_hash: cfg.power_budget_hash, static_restricted: snap.static_restricted, tcp_offset: arm_cfg.tcp_offset,
-            checked_workspace: cfg.workspace.is_some(), workspace_revision: snap.workspace_revision,
+            checked_workspace: cfg.workspace.is_some(), return_cert, workspace_revision: snap.workspace_revision,
             motion_config_revision: snap.motion_config_revision, authority: snap.authority,
             for_holding_after_clear: false,
             for_mit_deferral: false, continuation_action: None,
@@ -795,6 +812,54 @@ pub fn verify_motion_authority(inner: &SupervisorInner, kind: MotionKind, speed_
     Ok(())
 }
 
+/// Applies torque then power hold and returns the first clamped joint for each hold.
+pub(crate) fn filter_hold_targets(
+    torque_hold: Option<crate::torque_guard::TorqueHold>,
+    power_hold: Option<crate::power::PowerHold>,
+    targets: &mut [f32],
+) -> (Option<usize>, Option<usize>) {
+    let mut torque_clamped = None;
+    if let Some(h) = torque_hold {
+        if let Some(t) = targets.get_mut(h.joint) {
+            if (*t - h.hold_q) * h.sign > 0.0 {
+                *t = h.hold_q;
+                torque_clamped = Some(h.joint);
+            }
+        }
+    }
+    let mut power_clamped = None;
+    if let Some(h) = power_hold {
+        for (j, t) in targets.iter_mut().enumerate().take(crate::power::MAX_JOINTS) {
+            if h.push[j] != 0.0 && (*t - h.hold_q[j]) * h.push[j] > 0.0 {
+                *t = h.hold_q[j];
+                power_clamped.get_or_insert(j);
+            }
+        }
+    }
+    (torque_clamped, power_clamped)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn verify_staged_hold_target(
+    inner: &SupervisorInner,
+    stamp: &super::actions::ActionStamp,
+    dof: usize,
+    requested: &[f32; MAX_DOF],
+    staged: &[f32; MAX_DOF],
+) -> Result<([f32; MAX_DOF], Option<usize>, Option<usize>), crate::rt_core::ops::CommitRefusal> {
+    use crate::rt_core::ops::CommitRefusal;
+    inner.safety.validate_motion_command(Some(stamp.admission.estop_epoch), &requested[..dof], &inner.config.limits)
+        .map_err(|err| CommitRefusal::code(crate::rt_core::ops::static_code(err.into())))?;
+    let mut effective = *requested;
+    let (torque, power) = inner.preview_hold_filters(&mut effective[..dof]);
+    if effective[..dof] != staged[..dof] {
+        return Err(CommitRefusal::code("PLAN_STALE"));
+    }
+    inner.safety.validate_motion_command(Some(stamp.admission.estop_epoch), &effective[..dof], &inner.config.limits)
+        .map_err(|err| CommitRefusal::code(crate::rt_core::ops::static_code(err.into())))?;
+    Ok((effective, torque, power))
+}
+
 /// Zero-allocation exact freshness check separating `StartDrifted` from `PlanStale`.
 pub fn verify_motion_freshness(inner: &SupervisorInner, slot: &PreparedMotionSlot) -> Result<(Option<usize>, Option<usize>), MotionInstallError> {
     let dof = inner.config.dof;
@@ -882,7 +947,15 @@ fn verify_motion_measured_terminal(inner: &mut SupervisorInner, slot: &PreparedM
     let dof = usize::from(slot.dof);
     let phase = if slot.kind == MotionKind::Park { "park" } else { "plan" };
     inner
-        .check_measured_start_terminal_rt(&slot.measured_start[..dof], &slot.target[..dof], phase)
+        .check_measured_start_bridge_rt(
+            slot.return_cert.as_ref(),
+            crate::chain::CertCurveKind::Quintic,
+            &slot.measured_start[..dof],
+            &slot.start[..dof],
+            &slot.target[..dof],
+            None,
+            phase,
+        )
         .map_err(|e| match e {
             MeasuredStartFenceErr::PlanStale => MotionInstallError::PlanStale,
             MeasuredStartFenceErr::WorkspaceViolation => MotionInstallError::WorkspaceViolation,

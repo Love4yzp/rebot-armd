@@ -1004,6 +1004,8 @@ impl SupervisorInner {
             policy_busy,
             zero_check_persisting: self.zero_check_persisting.is_some(),
             torque_or_power_hold: self.torque_guard.hold.is_some() || self.power.gov.hold.is_some(),
+            torque_hold: self.torque_guard.hold,
+            power_hold: self.power.gov.hold,
             static_restricted: self.power.is_static_restricted(),
             watchdog_park_active: self.watchdog_park.is_some(),
             active_lease_present: self.active_lease.is_some(),

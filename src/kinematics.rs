@@ -302,15 +302,15 @@ pub fn validate_correction(c: &Correction) -> Result<(), String> {
 /// One joint of the built-in chain as FK walks it: the joint origin (URDF origin, then the
 /// correction's tilt and translation, combined once), the URDF axis sign and the angle map.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Link {
-    p: Vec3,
-    r: Mat3,
+pub(crate) struct Link {
+    pub(crate) p: Vec3,
+    pub(crate) r: Mat3,
     /// URDF axis sign (z axis, +-1).
-    s: f64,
+    pub(crate) s: f64,
     /// `1 + scale` and `offset_rad`; used only when `moves_angle`.
-    gain: f64,
-    offset: f64,
-    moves_angle: bool,
+    pub(crate) gain: f64,
+    pub(crate) offset: f64,
+    pub(crate) moves_angle: bool,
 }
 
 impl Link {
@@ -351,9 +351,11 @@ impl PreparedCorrection {
     }
 }
 
-fn links_of(prep: Option<&PreparedCorrection>) -> &[Link; 6] {
+pub(crate) fn links_of(prep: Option<&PreparedCorrection>) -> &[Link; 6] {
     match prep { Some(p) => &p.links, None => &NOMINAL_LINKS }
 }
+
+pub(crate) fn end_rot() -> &'static Mat3 { &END_ROT }
 
 /// End pose and world joint axes / origins for q (model J1..J6), `VIK.frames`.
 pub fn frames(q: &[f64; 6]) -> Frames { frames_prepared(q, None) }
@@ -642,7 +644,7 @@ impl WorkspaceViolationDetail {
 
     /// Preallocated empty detail holding reusable String capacities for zero-alloc RT writes.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn preallocated_rt() -> Self {
+    pub fn preallocated_rt() -> Self {
         Self {
             constraint_id: Some(String::with_capacity(160)),
             geometry_id: Some(String::with_capacity(128)),
