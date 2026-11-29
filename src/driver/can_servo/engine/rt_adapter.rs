@@ -216,3 +216,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "rt_adapter_tests.rs"]
+mod tests;
