@@ -203,7 +203,7 @@ pub struct SimArmDriver {
     release: Option<Release>,
     stop_unsent_since: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
     #[cfg(any(test, feature = "testing"))]
-    test_defer_next_datagram: bool,
+    test_next_datagram_outcome: Option<MotorWriteOutcome>,
     #[cfg(feature = "testing")]
     test_owner_send_attempts: usize,
     /// Deterministic test hook invoked inside `send_ref` strictly after JSON serialization and
@@ -304,7 +304,7 @@ impl SimArmDriver {
             release: None,
             stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
             #[cfg(any(test, feature = "testing"))]
-            test_defer_next_datagram: false,
+            test_next_datagram_outcome: None,
             #[cfg(feature = "testing")]
             test_owner_send_attempts: 0,
             before_send_hook: None,
@@ -339,7 +339,15 @@ impl SimArmDriver {
 
     #[doc(hidden)]
     #[cfg(feature = "testing")]
-    pub fn test_defer_next_datagram(&mut self) { self.test_defer_next_datagram = true; }
+    pub fn test_defer_next_datagram(&mut self) {
+        self.test_next_datagram_outcome = Some(MotorWriteOutcome::Deferred);
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_fail_next_datagram(&mut self) {
+        self.test_next_datagram_outcome = Some(MotorWriteOutcome::Failed);
+    }
 
     #[doc(hidden)]
     #[cfg(feature = "testing")]
@@ -620,9 +628,11 @@ impl SimArmDriver {
             Err(err) => return Err(err),
         };
         report.sent_any = outcome == MotorWriteOutcome::Sent;
-        if !report.sent_any {
-            report.outcome = TxBatchOutcome::Deferred { pending: 1 };
-        }
+        report.outcome = match outcome {
+            MotorWriteOutcome::Sent => TxBatchOutcome::Complete,
+            MotorWriteOutcome::Deferred => TxBatchOutcome::Deferred { pending: 1 },
+            _ => TxBatchOutcome::Expired { dropped: 1, pending: 0 },
+        };
         for i in 0..dof {
             if (held_mask & (1u64 << i)) != 0 {
                 report.joint_status[i] = if outcome == MotorWriteOutcome::Deferred {
@@ -1204,9 +1214,9 @@ impl ArmDriver for SimArmDriver {
             }
             let start_stamp = self.current_stop_stamp();
             self.enable_estop_inhibited()?;
-            let (seq, _) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
+            let (_, outcome) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
+            require_torque_send(outcome)?;
             self.enable_requested = true;
-            self.enable_seq = seq;
             let now = Instant::now();
             self.torque_hs = Some((true, Deadline::after(now, ENABLE_CONFIRM_TIMEOUT)));
             Ok(TorqueProgress::Pending { wake: now })
@@ -1226,9 +1236,10 @@ impl ArmDriver for SimArmDriver {
                 SendGate::DisableProtective { reason }
             }
         };
-        let (seq, _) = self.send_ref(false, false, Some(false), gate, None)?;
+        let (_, outcome) = self.send_ref(false, false, Some(false), gate, None)?;
         self.enable_requested = false;
-        self.enable_seq = seq;
+        self.torque_hs = None;
+        require_torque_send(outcome)?;
         let now = Instant::now();
         self.torque_hs = Some((false, Deadline::after(now, DISABLE_CONFIRM_TIMEOUT)));
         Ok(TorqueProgress::Pending { wake: now })
@@ -1379,7 +1390,7 @@ impl crate::driver::CommissioningExt for SimArmDriver {
         let tx_started = Instant::now();
         let boundary_seq = self.cached_ack;
         match self.begin_disable_torque(crate::driver::DisableKind::DisableRequested { started_at }) {
-            Ok(_) => crate::mit::CommissioningDisableStep::AllDispatched {
+            Ok(TorqueProgress::Pending { .. }) => crate::mit::CommissioningDisableStep::AllDispatched {
                 boundary_seq,
                 tx_started,
                 tx_offset_ns: None,
@@ -1387,7 +1398,10 @@ impl crate::driver::CommissioningExt for SimArmDriver {
             Err(ArmDriverError::TorqueOffWouldDrop) => {
                 crate::mit::CommissioningDisableStep::Refused("ARM_NOT_AT_RESTING_POSE")
             }
-            Err(_) => crate::mit::CommissioningDisableStep::Refused("disable failed"),
+            Err(ArmDriverError::TxDeferred { .. }) => {
+                crate::mit::CommissioningDisableStep::InProgress { dispatched_mask: 0 }
+            }
+            _ => crate::mit::CommissioningDisableStep::Refused("disable failed"),
         }
     }
 
@@ -1439,6 +1453,16 @@ impl crate::driver::CommissioningExt for SimArmDriver {
             rx_at,
             queue_bound: Some(rx_at),
         })
+    }
+}
+
+fn require_torque_send(outcome: MotorWriteOutcome) -> Result<(), ArmDriverError> {
+    match outcome {
+        MotorWriteOutcome::Sent => Ok(()),
+        MotorWriteOutcome::Deferred => Err(ArmDriverError::TxDeferred { pending: 1 }),
+        _ => Err(crate::transport::TransportError::Io(std::io::Error::other(
+            "simulator torque datagram send failed",
+        )).into()),
     }
 }
 

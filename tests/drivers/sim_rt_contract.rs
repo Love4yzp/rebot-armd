@@ -501,3 +501,47 @@ fn empty_stop_hold_reports_all_axes_unsent_without_a_datagram_attempt() {
     assert_eq!(driver.test_owner_send_attempts(), before);
     let _ = driver.rt_ext_mut().unwrap().end_release();
 }
+
+#[test]
+fn failed_sim_torque_and_hold_sends_keep_their_dispatch_outcomes() {
+    use armd::driver::{JointHoldStatus, TxBatchOutcome};
+    use armd::mit::CommissioningDisableStep;
+
+    let (_peer, mut driver) = Peer::connect();
+    driver.test_defer_next_datagram();
+    assert!(matches!(
+        driver.begin_torque(true),
+        Err(ArmDriverError::TxDeferred { pending: 1 })
+    ));
+    assert!(!driver.torque_transition_pending());
+
+    let start = Instant::now();
+    let cutoff = start + Duration::from_secs(1);
+    driver.test_fail_next_datagram();
+    let thermal = DisableKind::DisableProtective {
+        reason: DisableProtectiveReason::Thermal,
+    };
+    assert!(matches!(driver.begin_disable_torque(thermal), Err(ArmDriverError::Transport(_))));
+    assert!(!driver.disable_frames_dispatched());
+    assert!(!driver.torque_transition_pending());
+
+    // Commissioning needs the same requested-disable rest gate as other callers.
+    configure_rest_pose(&mut driver);
+    driver.test_defer_next_datagram();
+    assert_eq!(
+        driver.commissioning_ext_mut().unwrap().commissioning_disable_step(start, cutoff, &mut || Ok(())),
+        CommissioningDisableStep::InProgress { dispatched_mask: 0 },
+    );
+    assert!(!driver.disable_frames_dispatched());
+    assert!(!driver.torque_transition_pending());
+
+    release(&mut driver, 1, 1, cutoff);
+    let before = driver.test_owner_send_attempts();
+    driver.test_fail_next_datagram();
+    let report = driver.write_measured_hold_masked(0b111, &hold()).unwrap();
+    assert_eq!(report.outcome, TxBatchOutcome::Expired { dropped: 1, pending: 0 });
+    assert!(!report.sent_any);
+    assert_eq!(&report.joint_status[..DOF], &[JointHoldStatus::UnheldTxFailed; DOF]);
+    assert_eq!(driver.test_owner_send_attempts(), before + 1);
+    end(&mut driver, 1);
+}

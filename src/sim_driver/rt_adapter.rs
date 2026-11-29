@@ -76,11 +76,8 @@ impl SimArmDriver {
             &self.keepalive_bytes
         };
         #[cfg(any(test, feature = "testing"))]
-        let outcome = if std::mem::take(&mut self.test_defer_next_datagram) {
-            MotorWriteOutcome::Deferred
-        } else {
-            send_nonblocking(&self.socket, bytes)
-        };
+        let outcome = self.test_next_datagram_outcome.take()
+            .unwrap_or_else(|| send_nonblocking(&self.socket, bytes));
         #[cfg(not(any(test, feature = "testing")))]
         let outcome = send_nonblocking(&self.socket, bytes);
         self.last_send_ms.store(
