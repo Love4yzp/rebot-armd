@@ -7,8 +7,8 @@
 //! enable handshake (80 ms enable, 25 ms disable), for the simulator to confirm.
 //!
 //! Wire protocol (version 2), one JSON object per UDP datagram:
-//! - armd -> sim `{"v":2,"type":"hello","seq":nonce,"targets":null}` at connect, answered by a state with
-//!   matching `hello_nonce` and a peer-assigned nonzero `writer_id`.
+//! - armd -> sim `hello` with `hello_timestamp_ns` (Unix nanoseconds) and `seq` (random tiebreak).
+//!   The state reply echoes `seq` as `hello_nonce` and includes a peer-assigned nonzero `writer_id`.
 //! - armd -> sim `{"v":2,"type":"cmd","session":u64,"writer_id":u64,"seq":N,"enable":bool|null,"targets":[...]|null}`;
 //!   a target is `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or
 //!   `{"mode":"mit","q":rad,"dq":rad/s,"kp":Nm/rad,"kd":Nm·s/rad,"tau":Nm}`.

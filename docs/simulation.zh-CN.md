@@ -100,12 +100,14 @@ cd sim/mujoco && uv run pytest -s -m "not slow"   # 跳过约 3.5 分钟的 sysi
 
 | 方向 | 类型 | 字段 |
 |---|---|---|
-| armd → sim | `hello` | `seq` 是非零连接随机数。 |
+| armd → sim | `hello` | `hello_timestamp_ns` 是客户端连接时的 Unix 时间（纳秒），`seq` 是同一时间戳下用于排序的非零随机数。 |
 | armd → sim | `cmd` | `session`、`writer_id`、`seq`，以及至少一个非 null 的 `enable`、`targets` 或 `hold_targets` 字段。 |
 | armd → sim | `poll` | `seq: 0`。无其他报文时每 20 ms 发送一次保活。 |
 | sim → armd | `state` | `session`、`writer_id`、`hello_nonce`、`seq`、`applied_seq`、`enable_seq`、`enabled`、`modes`、`mode_seq`、`q`、`dq`、`tau`、`temp`、`t`（秒）。关节数组每轴一项。 |
 
-仿真器启动时随机生成 `session`。新的 hello 将发送地址和连接随机数绑定到新的 `writer_id`，并重置指令序号及使能、模式的确认记录。重复发送当前 hello 会保留原有写入者。armd 等待 `hello_nonce` 匹配且 `writer_id` 非零的状态报文。poll 可以发现仿真器重启，且不会授予写入权限或推进指令序号。
+仿真器启动时随机生成 `session`。当 hello 的 `(hello_timestamp_ns, seq)` 大于当前记录时，仿真器将发送地址绑定到新的 `writer_id`，并重置指令序号及使能、模式的确认记录。更旧的记录和重传均保留当前写入者及其确认记录。armd 等待 `hello_nonce` 与随机 `seq` 匹配且 `writer_id` 非零的状态报文。poll 可以发现仿真器重启，且不会授予写入权限或推进指令序号。
+
+旧版 hello 省略时间戳时按零排序。请同时升级 armd 和 rebot-sim。切换客户端主机时，请同步时钟。如果时钟偏差或回拨导致无法交接写入权，请校准客户端时钟并重启 rebot-sim，以清除当前记录。
 
 指令必须来自当前写入者的地址，并携带匹配的 `session` 和 `writer_id`。64 位无符号指令序号 `seq` 必须大于最近应用的指令序号 `applied_seq`。允许跳号，拒绝重复指令和乱序到达的旧指令。状态报文使用独立的 `seq`，armd 检查其在同一仿真会话内严格递增。
 

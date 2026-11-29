@@ -100,12 +100,14 @@ Each UDP datagram carries one JSON object with `v: 2` and a `type` field. Use a 
 
 | Direction | Type | Fields |
 |---|---|---|
-| armd → sim | `hello` | `seq` is a nonzero connection nonce. |
+| armd → sim | `hello` | `hello_timestamp_ns` is the client’s Unix time in nanoseconds at connect. `seq` is a nonzero random tiebreak. |
 | armd → sim | `cmd` | `session`, `writer_id`, `seq`, and at least one non-null `enable`, `targets`, or `hold_targets` field. |
 | armd → sim | `poll` | `seq: 0`. Keepalive every 20 ms without other traffic. |
 | sim → armd | `state` | `session`, `writer_id`, `hello_nonce`, `seq`, `applied_seq`, `enable_seq`, `enabled`, `modes`, `mode_seq`, `q`, `dq`, `tau`, `temp`, and `t` (seconds). Joint arrays have one entry per axis. |
 
-The simulator chooses a random `session` at startup. A new hello binds its sender address and nonce to a new `writer_id` and resets the command sequence and enable/mode evidence. Repeating the current hello preserves the writer. armd waits for a state with matching `hello_nonce` and a nonzero `writer_id`. Polls can discover a restart without granting write authority or advancing the command sequence.
+The simulator chooses a random `session` at startup. A hello whose `(hello_timestamp_ns, seq)` is greater than the current pair binds its sender address to a new `writer_id` and resets the command sequence and enable/mode evidence. Older pairs and retries leave the current writer and its evidence intact. armd waits for a state with `hello_nonce` matching its random `seq` and a nonzero `writer_id`. Polls can discover a restart without granting write authority or advancing the command sequence.
+
+A legacy hello that omits the timestamp sorts as timestamp zero. Update armd and rebot-sim together. Synchronize clocks when changing client hosts. If clock skew or rollback blocks a handoff, correct the client clock and restart rebot-sim to clear the current generation.
 
 Commands must come from the current writer's address and carry its `session` and `writer_id`. The unsigned 64-bit command `seq` must exceed `applied_seq`, the last applied command sequence. Gaps are allowed. Duplicates and reordered older commands are rejected. State packets have a separate `seq`, which armd checks for strict increase within a simulator session.
 

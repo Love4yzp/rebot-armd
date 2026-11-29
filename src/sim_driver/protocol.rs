@@ -1,7 +1,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, ErrorKind};
 use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -15,16 +15,19 @@ const HELLO_TIMEOUT: &str = "Simulator did not answer the protocol v2 hello. Upd
 /// datagrams, so this startup exchange supplies no evidence of an applied command.
 pub(super) fn connect_state(socket: &UdpSocket, dof: usize) -> io::Result<SimState> {
     let nonce = RandomState::new().hash_one(0_u8).max(1);
-    let hello = SimCommand {
-        v: PROTOCOL_VERSION,
-        kind: "hello".into(),
-        seq: nonce,
-        session: None,
-        writer_id: None,
-        enable: None,
-        targets: None,
-    };
-    let hello = serde_json::to_vec(&hello).expect("serialisable");
+    let timestamp_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+        .filter(|&ns| ns != 0)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid simulator hello clock"))?;
+    let hello = serde_json::to_vec(&serde_json::json!({
+        "v": PROTOCOL_VERSION,
+        "type": "hello",
+        "seq": nonce,
+        "hello_timestamp_ns": timestamp_ns,
+        "targets": null,
+    })).expect("serialisable");
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut next_hello = Instant::now();
     let mut buf = [0u8; 4096];

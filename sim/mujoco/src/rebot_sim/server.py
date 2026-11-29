@@ -403,7 +403,7 @@ class Simulator:
         self.peer = None
         self.writer_id = 0
         self.hello_nonce = None
-        self.retired_hellos = collections.deque(maxlen=64)
+        self.hello_generation = (0, 0)
         self.applied_seq = 0
         self.enable_seq = 0
         self.mode_seq = [0] * self.motors.dof
@@ -502,18 +502,21 @@ class Simulator:
             return
         if msg["type"] == "hello":
             nonce = msg.get("seq")
-            if type(nonce) is not int or not 0 < nonce < 1 << 64:
+            # Timestamp-free v2 hellos sort before every timestamped client.
+            timestamp = msg.get("hello_timestamp_ns", 0)
+            if (
+                type(nonce) is not int or not 0 < nonce < 1 << 64
+                or type(timestamp) is not int or not 0 <= timestamp < 1 << 64
+                or (timestamp == 0 and "hello_timestamp_ns" in msg)
+            ):
                 self.rejected += 1
                 return
-            hello = (addr, nonce)
-            if hello == (self.peer, self.hello_nonce):
+            generation = (timestamp, nonce)
+            if generation <= self.hello_generation:
                 return
-            if hello in self.retired_hellos:
-                return
-            if self.peer is not None:
-                self.retired_hellos.append((self.peer, self.hello_nonce))
             self.peer = addr
             self.hello_nonce = nonce
+            self.hello_generation = generation
             self.writer_id += 1
             self.applied_seq = self.enable_seq = 0
             self.mode_seq = [0] * self.motors.dof

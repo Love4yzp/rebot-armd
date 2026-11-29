@@ -51,7 +51,12 @@ def hold_arm(udp_port: int) -> bool:
         s.connect(("127.0.0.1", udp_port))
         try:
             nonce = random.randrange(1, 1 << 64)
-            s.send(json.dumps({"v": PROTOCOL_VERSION, "type": "hello", "seq": nonce}).encode())
+            s.send(json.dumps({
+                "v": PROTOCOL_VERSION,
+                "type": "hello",
+                "seq": nonce,
+                "hello_timestamp_ns": time.time_ns(),
+            }).encode())
             state = json.loads(s.recv(65536))
             if state.get("hello_nonce") != nonce:
                 return False
