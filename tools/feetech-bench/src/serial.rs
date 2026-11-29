@@ -195,6 +195,18 @@ impl Line {
                     let stamp = Instant::now();
                     exchange.rx.extend_from_slice(&buf[..n]);
                     exchange.received.resize(exchange.rx.len(), stamp);
+                    if let [0xff, 0xff, id, 4, codec::READ, codec::TORQUE, 1, _] = tx {
+                        let rx = codec::strip_echo(&exchange.rx, tx);
+                        if codec::statuses(rx).iter().any(|frame| {
+                            frame.id == *id
+                                && frame.checksum_ok
+                                && frame.payload.len() == 1
+                                && frame.payload[0] != 0
+                        }) {
+                            self.torque_off()?;
+                            break;
+                        }
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_micros(50));
@@ -237,6 +249,9 @@ impl Drop for Line {
         unsafe {
             libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, &self.original);
         }
-        // Closing the owning file descriptor releases both locks.
+        unsafe {
+            libc::ioctl(self.file.as_raw_fd(), libc::TIOCNXCL);
+        }
+        // Closing releases flock.
     }
 }

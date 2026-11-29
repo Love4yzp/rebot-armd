@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod reads;
 mod serial;
+mod torque;
 
 const IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];
 const READ_WINDOW: Duration = Duration::from_millis(35);
@@ -37,6 +38,13 @@ enum Command {
     B1Latency {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
         minutes: u32,
+    },
+    /// Measure broadcast torque-off silence and verify all six torque registers
+    B3BroadcastOff,
+    /// Write goal equal to present position and monitor torque
+    B4GoalAtTorque0 {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=6))]
+        id: u8,
     },
 }
 
@@ -136,14 +144,12 @@ fn read_register(
             .iter()
             .any(|f| f.id == id && f.checksum_ok && f.payload.len() == 1 && f.payload[0] != 0)
     {
-        let off = line.torque_off();
         report.exchange(
             label,
             &tx,
             &sample,
             json!({"id": id, "addr": addr, "len": len}),
         )?;
-        off?;
         return Err(format!("id {id} reported nonzero torque at {label}").into());
     }
     report.exchange(
@@ -173,6 +179,8 @@ fn execute(command: Command, line: &mut Line, report: &mut Report<impl Write>) -
             ids, lens, reps, ..
         } => reads::lengths(line, report, &reads::ids(&ids)?, &lens, reps),
         Command::B1Latency { minutes } => reads::latency(line, report, minutes),
+        Command::B3BroadcastOff => torque::broadcast(line, report),
+        Command::B4GoalAtTorque0 { id } => torque::goal(line, report, id),
     }
 }
 
