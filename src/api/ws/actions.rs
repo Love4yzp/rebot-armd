@@ -504,6 +504,7 @@ async fn submit_prepared_executor_ws(
     sup: &Arc<ArmSupervisor>,
     conn_id: u64,
     prepared: PreparedWsAction,
+    original_submit_deadline: Option<Instant>,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::broker::{AdmitError, ClientId, Reply};
@@ -644,12 +645,8 @@ async fn submit_prepared_executor_ws(
 
     let client = ClientId(conn_id);
     let auth = stamp.broker_authority();
-    let submit_deadline = match kind {
-        PreparedActionKind::MoveToLinear | PreparedActionKind::MoveRelativeLinear
-        | PreparedActionKind::MoveToJoint | PreparedActionKind::MoveRelativeJoint
-        | PreparedActionKind::MoveToPose => stamp.deadline,
-        _ => stamp.deadline.max(Instant::now() + DEFAULT_ACTION_DEADLINE),
-    };
+    let submit_deadline = original_submit_deadline
+        .unwrap_or_else(|| stamp.deadline.max(Instant::now() + DEFAULT_ACTION_DEADLINE));
     let prepared_boot = stamp.boot;
     let admission_request_id = stamp.admission.request_id;
     let retry_until = Instant::now() + Duration::from_millis(50);
@@ -1041,6 +1038,7 @@ pub(super) async fn handle_executor_ws_action(
                 prepared,
                 persist_ctx_id,
             },
+            None,
             Arc::clone(wire_ack_tracker),
         )
         .await
@@ -1092,6 +1090,7 @@ pub(super) async fn handle_executor_ws_action(
         let retryable = matches!(kind, PendingPlanKind::MoveTo | PendingPlanKind::MoveRelative | PendingPlanKind::MoveToPose);
         let original_boot = snap.stamp.boot;
         let mut snap = snap;
+        let mut original_submit_deadline = None;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -1136,8 +1135,8 @@ pub(super) async fn handle_executor_ws_action(
                 }
                 Some(res)
             });
-            let prepared = if retryable {
-                match tokio::time::timeout_at(deadline.into(), task).await {
+            let prepared = if let Some(submit_deadline) = original_submit_deadline {
+                match tokio::time::timeout_at(tokio::time::Instant::from_std(submit_deadline), task).await {
                     Ok(result) => result,
                     Err(_) => {
                         let error = req::ActionRefusal::new("DEADLINE_EXPIRED").into_arm_error_with_epoch(epoch);
@@ -1212,10 +1211,14 @@ pub(super) async fn handle_executor_ws_action(
                 recv_supervisor.hub(),
                 wire_ack_tracker,
             );
+            if retryable && original_submit_deadline.is_none() {
+                original_submit_deadline = Some(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
+            }
             match submit_prepared_executor_ws(
                 recv_supervisor,
                 recv_conn_id,
                 prepared,
+                original_submit_deadline,
                 Arc::clone(wire_ack_tracker),
             )
             .await
@@ -1229,10 +1232,11 @@ pub(super) async fn handle_executor_ws_action(
                     });
                 }
                 Err(ArmError::Motion(crate::motion::MotionError::PlanStale(_)))
-                    if retryable && attempt < 3 && Instant::now() < deadline =>
+                    if attempt < 3 && original_submit_deadline.is_some_and(|dl| Instant::now() < dl) =>
                 {
                     drop(gate);
-                    snap = match req::ActionSnapshot::capture(recv_supervisor, ws_stamp, deadline).await {
+                    let submit_deadline = original_submit_deadline.expect("retry has a submit deadline");
+                    snap = match req::ActionSnapshot::capture(recv_supervisor, ws_stamp, submit_deadline).await {
                         Ok(fresh) if fresh.stamp.boot == original_boot => fresh,
                         Ok(_) => {
                             let error = req::ActionRefusal::new("WRONG_TARGET").into_arm_error_with_epoch(cur_epoch);
