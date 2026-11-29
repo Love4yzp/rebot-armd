@@ -396,14 +396,16 @@ struct ReleasePriority {
 #[cfg(target_os = "linux")]
 impl ReleasePriority {
     fn raise() -> Self {
-        // PID 0 targets the calling thread. Both parameter pointers refer to initialized structs.
+        // PID 0 targets the calling thread. Linux sched_param has integer fields,
+        // including any libc-specific extension fields, so zero initialization is valid.
         unsafe {
             let policy = libc::sched_getscheduler(0);
-            let mut param = libc::sched_param { sched_priority: 0 };
+            let mut param: libc::sched_param = std::mem::zeroed();
             if policy < 0 || libc::sched_getparam(0, &mut param) != 0 {
                 panic!("read scheduler: {}", std::io::Error::last_os_error());
             }
-            let fifo = libc::sched_param { sched_priority: 79 };
+            let mut fifo: libc::sched_param = std::mem::zeroed();
+            fifo.sched_priority = 79;
             if libc::sched_setscheduler(0, libc::SCHED_FIFO, &fifo) != 0 {
                 panic!("enable FIFO for benchmark release: {}", std::io::Error::last_os_error());
             }
