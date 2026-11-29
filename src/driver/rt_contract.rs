@@ -102,6 +102,14 @@ pub enum StopOutput {
     Sent { mask: u64 },
     Deferred { unsent_mask: u64 },
     Stalled { axis: u8 },
+    /// The release owner services the axes in `external_mask` separately.
+    /// The other fields describe the axes serviced by this stop call.
+    External {
+        external_mask: u64,
+        sent_mask: u64,
+        unsent_mask: u64,
+        stalled_axis: Option<u8>,
+    },
 }
 
 pub trait RtDriverExt {

@@ -157,9 +157,6 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         self.write_estop_hold_bounded_impl(hold, true)?;
-        if let Some(axis) = self.rt_expired_hold_axis {
-            return Ok(StopOutput::Stalled { axis: axis as u8 });
-        }
         let due = self.last_hold_tx_due_mask;
         let sent = self.last_hold_tx_sent_mask;
         let mut mask = 0;
@@ -172,7 +169,21 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
                 mask |= 1 << axis;
             }
         }
-        Ok(if unsent_mask == 0 {
+        let stalled_axis = self.rt_expired_hold_axis.map(|axis| axis as u8);
+        if self.external_pos_force_emitter {
+            if let Some(axis) = self.active_pos_force_joint().filter(|&axis| axis < 64) {
+                let external_mask = 1u64 << axis;
+                return Ok(StopOutput::External {
+                    external_mask,
+                    sent_mask: mask & !external_mask,
+                    unsent_mask: unsent_mask & !external_mask,
+                    stalled_axis,
+                });
+            }
+        }
+        Ok(if let Some(axis) = stalled_axis {
+            StopOutput::Stalled { axis }
+        } else if unsent_mask == 0 {
             StopOutput::Sent { mask }
         } else {
             StopOutput::Deferred { unsent_mask }

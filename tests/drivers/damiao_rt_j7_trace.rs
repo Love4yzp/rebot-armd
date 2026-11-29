@@ -107,3 +107,40 @@ fn damiao_owner_j7_emitter_accounts_and_respects_tx_allowance() {
         assert_eq!(used.tx, expected as u16);
     }
 }
+
+#[test]
+fn damiao_stop_marks_supervisor_owned_j7_external() {
+    use armd::driver::rt_contract::StopOutput;
+
+    let arm_mask = (1 << J7) - 1;
+    for (allowance, sent_mask, unsent_mask) in [(16, arm_mask, 0), (0, 0, arm_mask)] {
+        let (mut driver, bus, clock) = rig(true);
+        driver.set_torque(true).unwrap();
+        driver.set_external_pos_force_emitter(true);
+        bus.with(|s| s.push_all_feedback());
+        driver.read_joint_states().unwrap();
+        assert!(driver.pos_force_feedback_fresh());
+        bus.clear_log();
+
+        let rt = driver.rt_ext_mut().unwrap();
+        rt.begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: clock.now() + Duration::from_millis(10),
+            rx_remaining: 64,
+            tx_remaining: allowance,
+        });
+        assert_eq!(
+            rt.write_stop_hold(&targets(-0.5)).unwrap(),
+            StopOutput::External {
+                external_mask: 1 << J7,
+                sent_mask,
+                unsent_mask,
+                stalled_axis: None,
+            }
+        );
+        rt.end_release();
+        let frames = bus.tx_log();
+        assert!(j7_commands(&frames).is_empty());
+        assert_eq!(frames.len(), sent_mask.count_ones() as usize);
+    }
+}
