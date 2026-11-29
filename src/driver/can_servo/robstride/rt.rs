@@ -28,7 +28,7 @@ pub(super) struct ReleaseState {
     hold_cycle_mask: u64,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
-    enable: Option<((u64, u64), usize)>,
+    pub(super) enable: Option<((u64, u64), usize)>,
     torque_tx_seq: u64,
     evidence: Vec<TorqueEvidence>,
 }

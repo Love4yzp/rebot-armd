@@ -629,6 +629,14 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         self.rt_probe_disarmed(deadline)
     }
 
+    fn torque_transition_pending(&self) -> bool {
+        self.rt.enable.is_some()
+    }
+
+    fn abort_enable(&mut self) {
+        self.rt.enable = None;
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

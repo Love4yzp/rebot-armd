@@ -513,6 +513,14 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
         }
     }
 
+    fn torque_transition_pending(&self) -> bool {
+        self.rt_enable_pending()
+    }
+
+    fn abort_enable(&mut self) {
+        self.rt_abort_enable();
+    }
+
     fn disable_frames_dispatched(&self) -> bool {
         self.disable_dispatched_mask != 0
     }

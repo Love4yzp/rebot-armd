@@ -119,6 +119,14 @@ impl<T: Transport> FashionStarArmDriver<T> {
         false
     }
 
+    pub(super) fn rt_abort_enable(&mut self) {
+        self.rt.enable = None;
+    }
+
+    pub(super) fn rt_enable_pending(&self) -> bool {
+        self.rt.enable.is_some()
+    }
+
     pub(super) fn rt_active(&self) -> bool {
         self.rt.io.is_some()
     }
