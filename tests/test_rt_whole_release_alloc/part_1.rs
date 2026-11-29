@@ -208,7 +208,11 @@ impl WakeDriver {
     }
 }
 
+armd::memory_rt_ext!(WakeDriver);
+
 impl ArmDriver for WakeDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

@@ -240,7 +240,11 @@ impl L2MockDriver {
     }
 }
 
+armd::memory_rt_ext!(L2MockDriver);
+
 impl ArmDriver for L2MockDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,

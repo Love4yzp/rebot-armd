@@ -376,10 +376,12 @@ fn rt_torque_proof_from_retired_session_is_unusable_during_rx_contention() {
     let (mut peer, mut driver) = Peer::connect();
     driver.set_rt_mode(true);
     wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
+    release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
     assert!(matches!(
         driver.begin_torque(true).unwrap(),
         TorqueProgress::Pending { .. }
     ));
+    end(&mut driver, 1);
     let (enable, _) = peer.command();
     peer.state.seq += 1;
     peer.state.applied_seq = enable.seq;
@@ -575,12 +577,15 @@ fn startup_deadline_expires_with_sim_rx_writer_stuck() {
     startup.join().unwrap();
     assert!(Instant::now() >= deadline);
     assert_eq!(driver.rt_writer_state(), RtWriterState::Unconfirmed);
+    release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
     let before = driver.test_owner_send_attempts();
     assert!(matches!(
         driver.write_joint_targets(&hold()),
         Err(ArmDriverError::TxDeferred { pending: 1 })
     ));
     assert_eq!(driver.test_owner_send_attempts(), before);
+
+    end(&mut driver, 0);
 
     drop(stuck_rx_writer);
     assert_eq!(driver.rt_writer_state(), RtWriterState::Confirmed);
@@ -675,4 +680,29 @@ fn stop_hold_stalls_on_the_missing_axis_and_recovers_after_success() {
         attempt(4, &sparse),
         StopOutput::Deferred { unsent_mask: 0b010 }
     );
+}
+
+#[test]
+fn confirmed_rt_writer_needs_an_open_grant_for_ordinary_and_requested_sends() {
+    let (_peer, mut driver) = Peer::connect();
+    configure_rest_pose(&mut driver);
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == armd::driver::RtWriterState::Confirmed);
+
+    let before = driver.test_owner_send_attempts();
+    assert!(matches!(
+        driver.write_joint_targets(&hold()),
+        Err(ArmDriverError::TxDeferred { pending: 1 })
+    ));
+    assert!(!driver.write_measured_hold_masked(0b111, &hold()).unwrap().sent_any);
+    assert!(matches!(
+        driver.begin_torque(true),
+        Err(ArmDriverError::TxDeferred { pending: 1 })
+    ));
+    assert!(matches!(
+        driver.begin_disable_torque(DisableKind::DisableRequested { started_at: Instant::now() }),
+        Err(ArmDriverError::TxDeferred { pending: 1 })
+    ));
+    assert_eq!(driver.test_owner_send_attempts(), before);
+    assert!(!driver.torque_transition_pending());
 }

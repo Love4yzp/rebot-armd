@@ -3,7 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ArmDriverError, JointTarget, TxBatchOutcome};
+use super::{ArmDriver, ArmDriverError, JointTarget, TxBatchOutcome};
+use crate::model::JointState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoUnit {
@@ -121,8 +122,41 @@ pub trait RtDriverExt {
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
 
+    /// Services adapter work after the owner's last output call and before
+    /// end_release, including an idle release. The owner stages a cutoff no
+    /// later than the initial release cutoff through
+    /// [`ArmDriver::set_tx_release_deadline`]. The adapter must apply the
+    /// staged cutoff to both RX and TX in this hook. The owner tightens the
+    /// remaining allowances for both, setting them to zero if it blocks I/O.
+    /// Before each operation the adapter must independently check its live
+    /// stop/authorization gates, cutoff and allowance at the I/O boundary.
+    /// All I/O here is budgeted. No exempt operations are permitted.
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        Ok(())
+    }
+
     /// Reports consumption and clears the TX cutoff.
     fn end_release(&mut self) -> ReleaseIoUsed;
+
+    /// Cumulative release usage for adapters that own the meter.
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// Tightens the current release allowance. Returns true when handled by the adapter.
+    fn tighten_release_allowance(&mut self, _rx_remaining: u16, _tx_remaining: u16) -> bool {
+        false
+    }
+
+    /// Optional feedback operation specific to executor Step 2. The owner has
+    /// synchronized the release allowance and translated the feedback deadline.
+    fn read_executor_step2_feedback(
+        &mut self,
+        _out: &mut Vec<JointState>,
+        _deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        None
+    }
 
     /// Copies evidence for the axes that fit in the caller's buffer.
     /// This method performs no I/O and does not allocate.
@@ -133,6 +167,22 @@ pub trait RtDriverExt {
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError>;
 }
 
+impl dyn ArmDriver + '_ {
+    pub(crate) fn release_budget_consumed(&self) -> (u16, u16) {
+        self.rt_ext()
+            .and_then(RtDriverExt::metered_release_usage)
+            .unwrap_or_else(|| self.tx().release_budget_consumed())
+    }
+
+    pub(crate) fn sync_release_budget_limits(&mut self, rx_remaining: u16, tx_remaining: u16) {
+        if !self.rt_ext_mut().is_some_and(|rt| {
+            rt.tighten_release_allowance(rx_remaining, tx_remaining)
+        }) {
+            self.tx_mut().sync_release_budget_limits(rx_remaining, tx_remaining);
+        }
+    }
+}
+
 pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static str> {
     match (outcome, unit) {
         (TxBatchOutcome::Expired { .. }, IoUnit::CanFrame) => Some("CAN_TX_STALLED"),
@@ -140,3 +190,6 @@ pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static st
         _ => None,
     }
 }
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;

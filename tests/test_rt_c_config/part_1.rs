@@ -395,7 +395,11 @@ impl MinimalHwDriver {
     }
 }
 
+armd::memory_rt_ext!(MinimalHwDriver);
+
 impl ArmDriver for MinimalHwDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

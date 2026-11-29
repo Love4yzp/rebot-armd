@@ -100,7 +100,11 @@ impl OffsetFollowDriver {
     }
 }
 
+armd::memory_rt_ext!(OffsetFollowDriver);
+
 impl ArmDriver for OffsetFollowDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }

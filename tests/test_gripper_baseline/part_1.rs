@@ -107,7 +107,11 @@ impl Rig {
 
 struct RigDriver(Arc<Mutex<Rig>>);
 
+armd::memory_rt_ext!(RigDriver);
+
 impl ArmDriver for RigDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities { velocity_feedback: true, torque_feedback: true, temperature_feedback: true, torque_feedforward: false, enable_feedback: true, load_feedback: false }
     }

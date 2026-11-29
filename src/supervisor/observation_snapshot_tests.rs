@@ -467,7 +467,11 @@ use super::*;
             j7_epilogue_calls: Arc<AtomicUsize>,
         }
 
+        crate::memory_rt_ext!(ObservableReleaseDriver);
+
         impl ArmDriver for ObservableReleaseDriver {
+            crate::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities {
                 DriverCapabilities {
                     enable_feedback: true,
@@ -649,7 +653,11 @@ use super::*;
             clock: MockClock,
             installed_deadlines: Arc<std::sync::Mutex<Vec<Option<Instant>>>>,
         }
+        crate::memory_rt_ext!(DeadlineProbeDriver);
+
         impl ArmDriver for DeadlineProbeDriver {
+            crate::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
             fn clock_now(&self) -> Instant { self.clock.now() }
             fn set_tx_release_deadline(&mut self, deadline: Option<Instant>) {
@@ -739,7 +747,11 @@ use super::*;
             hold_writes: Arc<AtomicUsize>,
             last_lease_gen: Arc<AtomicU64>,
         }
+        crate::memory_rt_ext!(DisconnectInjectDriver);
+
         impl ArmDriver for DisconnectInjectDriver {
+            crate::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
             fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
                 Ok(vec![JointState { position: 0.0, velocity: 0.0, torque: 0.0, temperature: 30.0 }; self.dof])
@@ -893,7 +905,11 @@ use super::*;
                 hold_writes: Arc<AtomicUsize>,
                 last_lease_gen: Arc<AtomicU64>,
             }
+            crate::memory_rt_ext!(EstopInjectDriver);
+
             impl ArmDriver for EstopInjectDriver {
+                crate::memory_rt_ext!(accessors);
+
                 fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
                 fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
                     Ok(vec![JointState { position: 0.0, velocity: 0.0, torque: 0.0, temperature: 30.0 }; self.dof])
@@ -990,7 +1006,11 @@ use super::*;
             deadlines_staged: Arc<AtomicUsize>,
             tx_calls: Arc<AtomicUsize>,
         }
+        crate::memory_rt_ext!(ExpiryProbeDriver);
+
         impl ArmDriver for ExpiryProbeDriver {
+            crate::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
             fn clock_now(&self) -> Instant { self.clock.now() }
             fn set_tx_release_deadline(&mut self, deadline: Option<Instant>) {
@@ -1100,7 +1120,11 @@ use super::*;
             dof: usize,
             owner_stop_gen: Arc<AtomicU64>,
         }
+        crate::memory_rt_ext!(StopGenLeadParkDriver);
+
         impl ArmDriver for StopGenLeadParkDriver {
+            crate::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
             fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
                 Ok(vec![JointState { position: 0.0, velocity: 0.0, torque: 0.0, temperature: 30.0 }; self.dof])

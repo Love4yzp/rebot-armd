@@ -765,7 +765,11 @@ async fn watchdog_latch_and_executor_clear_retry_zero_alloc_on_tagged_live_relea
         pos_limits: Arc<Mutex<Vec<Option<(f32, f32)>>>>,
         clock: MockClock,
     }
+    armd::memory_rt_ext!(DynamicRtLimitsDriver);
+
     impl ArmDriver for DynamicRtLimitsDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true, torque_feedback: false, temperature_feedback: false,

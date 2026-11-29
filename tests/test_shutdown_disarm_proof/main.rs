@@ -88,6 +88,14 @@ impl Drop for DropWatchDamiao {
 }
 
 impl ArmDriver for DropWatchDamiao {
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext()
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext_mut()
+    }
+
     fn capabilities(&self) -> DriverCapabilities {
         self.inner.capabilities()
     }

@@ -16,7 +16,11 @@ async fn collision_escalation_and_gravity_comp_output_zero_alloc_on_control_path
         estop_hold_count: Arc<std::sync::atomic::AtomicUsize>,
         clock: MockClock,
     }
+    armd::memory_rt_ext!(CollisionAndGravityDriver);
+
     impl ArmDriver for CollisionAndGravityDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

@@ -27,20 +27,29 @@ fn sim_datagram_outcomes_preserve_failure_and_backpressure() {
 }
 
 /// Fake simulator: a UDP socket the driver is connected to.
-struct Peer { socket: UdpSocket, armd: Option<SocketAddr>, hello_nonce: Option<u64> }
+struct Peer {
+    socket: UdpSocket,
+    armd: Option<SocketAddr>,
+    hello_nonce: Option<u64>,
+    dof: usize,
+}
 
 impl Peer {
     fn new() -> Self {
+        Self::with_dof(3)
+    }
+    fn with_dof(dof: usize) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        Self { socket, armd: None, hello_nonce: None }
+        Self { socket, armd: None, hello_nonce: None, dof }
     }
     fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
     fn connect(&mut self, session: u64) -> SimArmDriver {
         let addr = self.addr();
+        let dof = self.dof;
         std::thread::scope(|scope| {
             let bootstrap = scope.spawn(|| self.send_state(session, 0, 0, false, 0.0));
-            let driver = SimArmDriver::connect(&addr, 3).unwrap();
+            let driver = SimArmDriver::connect(&addr, dof).unwrap();
             bootstrap.join().unwrap();
             driver
         })
@@ -63,8 +72,10 @@ impl Peer {
     }
     fn send_state(&mut self, session: u64, seq: u64, ack: u64, enabled: bool, q0: f32) {
         if self.armd.is_none() { self.recv(); }
-        let state = SimState { v: 2, kind: "state".into(), session, writer_id: 1, hello_nonce: self.hello_nonce.take(), seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; 3], mode_seq: vec![0; 3], enabled,
-            q: vec![q0, 0.1, 0.2], dq: vec![0.0; 3], tau: vec![0.5; 3], temp: vec![35.0; 3], loads: None, t: 0.0 };
+        let mut q = vec![q0, 0.1, 0.2];
+        q.resize(self.dof, 0.0);
+        let state = SimState { v: 2, kind: "state".into(), session, writer_id: 1, hello_nonce: self.hello_nonce.take(), seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; self.dof], mode_seq: vec![0; self.dof], enabled,
+            q, dq: vec![0.0; self.dof], tau: vec![0.5; self.dof], temp: vec![35.0; self.dof], loads: None, t: 0.0 };
         self.send_raw(&serde_json::to_vec(&state).unwrap());
     }
 }
@@ -277,6 +288,12 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
     peer.send_state(1, 1, 0, true, 0.0);
     settle();
     drv.set_rt_mode(true);
+    drv.rt_ext_mut().unwrap().begin_release(crate::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
     let mut states = Vec::with_capacity(3);
     drv.read_joint_states_budgeted(&mut states, Instant::now() + Duration::from_millis(5), 64)
         .unwrap();
@@ -333,6 +350,7 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
     peer.socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
     let cmd = peer.recv_kind("cmd");
     assert_eq!(cmd.enable, Some(false));
+    drv.rt_ext_mut().unwrap().end_release();
 }
 
 #[test]
@@ -348,6 +366,12 @@ fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
         rest_pose_tolerance_rad: 0.05,
     });
     driver.set_rt_mode(true);
+    driver.rt_ext_mut().unwrap().begin_release(crate::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
     assert_eq!(driver.cached_stamp.unwrap().seq, 0);
     let ready_by = Instant::now() + Duration::from_millis(200);
     while driver.rt_writer_state() != RtWriterState::Confirmed {
@@ -409,6 +433,7 @@ fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
         started_at: Instant::now(),
     }).unwrap();
     assert_eq!(peer.recv_kind("cmd").enable, Some(false));
+    driver.rt_ext_mut().unwrap().end_release();
 }
 
 #[test]
@@ -464,3 +489,6 @@ fn torque_handshake_uses_first_ack_receipt_including_the_deadline() {
         assert!(!driver.torque_transition_pending());
     }
 }
+
+#[path = "writer_keepalive_tests.rs"]
+mod writer_keepalive_tests;

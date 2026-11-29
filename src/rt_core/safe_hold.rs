@@ -13,11 +13,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::driver::rt_contract::ReleaseIo;
 use crate::driver::{
     ArmDriver, DisableKind, DisableProtectiveReason, JointTarget, PosForceIntentStamp,
     TorqueProgress, STOPPED_DISABLE_FEEDBACK_MAX_AGE,
 };
 use crate::model::{ArmConfig, DamiaoGripperMode, JointState};
+use crate::rt_core::executor::driver_release::{
+    AdapterRelease, begin_driver_release, begin_legacy_release_if_needed, end_driver_release,
+    service_post_output, service_post_output_on_unwind,
+};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
 use crate::rt_core::urgent::{EstopState, StopRequests};
@@ -26,6 +31,32 @@ use crate::supervisor::{
     translate_driver_cutoff_conservative, PanicDisableOutcome, SupervisorInner, BUS_LOSS_TIMEOUT,
     PANIC_DISABLE_TIMEOUT, THERMAL_FEEDBACK_FRESHNESS_LIMIT,
 };
+
+struct SafeHoldDriverRelease<'a> {
+    driver: &'a mut dyn ArmDriver,
+    adapter_release: Option<AdapterRelease>,
+    legacy_deadline_staged: bool,
+}
+
+impl Drop for SafeHoldDriverRelease<'_> {
+    fn drop(&mut self) {
+        if self.adapter_release.is_some() || self.legacy_deadline_staged {
+            if std::thread::panicking() {
+                // Preserve the original panic for the outer SAFE-HOLD boundary.
+                if let Some(release) = self.adapter_release.as_mut().filter(|r| r.post_output_pending) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        service_post_output_on_unwind(self.driver, release)
+                    }));
+                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    end_driver_release(self.driver);
+                }));
+            } else {
+                end_driver_release(self.driver);
+            }
+        }
+    }
+}
 
 /// The shared admission fence for ordinary mutations. Safety and observation paths
 /// may still run while it is closed.
@@ -382,15 +413,20 @@ impl SafeHoldBuffers {
     }
 
     #[inline]
-    fn acknowledge_stops_for_safe_hold(&self) {
+    fn acknowledge_stops_for_safe_hold(&self) -> bool {
+        let mut stopped = false;
         if let (Some(es), Some(applied)) = (self.estop_state.as_ref(), self.estop_applied.as_ref())
         {
             es.latch();
-            applied.fetch_max(es.requested_count(), Ordering::SeqCst);
+            let requested = es.requested_count();
+            stopped = requested > applied.fetch_max(requested, Ordering::SeqCst);
         }
         if let Some(stops) = self.stop_requests.as_ref() {
-            stops.mark_applied(stops.current());
+            let requested = stops.current();
+            stopped |= requested > stops.applied();
+            stops.mark_applied(requested);
         }
+        stopped
     }
 
     /// Mirrors the latest fresh measured hold positions from a healthy `SupervisorInner` tick
@@ -503,8 +539,8 @@ impl SafeHoldBuffers {
             return;
         };
         let release_seq = ctrl.ticks.load(Ordering::Acquire).saturating_add(1);
-        drv.begin_control_release(0x8000_0000_0000_0000u64 | release_seq);
-        drv.set_tx_release_deadline(Some(drv_cap));
+        let driver_release_seq = 0x8000_0000_0000_0000u64 | release_seq;
+        begin_legacy_release_if_needed(drv, driver_release_seq);
         let tx_cap = drv
             .tx().tx_budget_max_frames()
             .unwrap_or(super::budget::DEFAULT_TX_ATTEMPT_BUDGET);
@@ -527,21 +563,41 @@ impl SafeHoldBuffers {
 
         // 2. Zero-alloc live RX intake across all supported drivers (Damiao, RobStride, Feetech).
         let rx_deadline = drv_cap.min(drv_now + crate::rt_core::ops::RX_TIME_BUDGET);
-        drv.tx_mut().sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
-        let before_rx = drv.tx().release_budget_consumed();
+        let mut release = SafeHoldDriverRelease {
+            driver: drv,
+            adapter_release: None,
+            legacy_deadline_staged: false,
+        };
+        let adapter_meters_io = begin_driver_release(
+            release.driver,
+            ReleaseIo {
+                release_seq: driver_release_seq,
+                tx_cutoff: drv_cap,
+                rx_remaining: ledger.rx_remaining(),
+                tx_remaining: ledger.tx_remaining(),
+            },
+            drv_now,
+            &mut release.adapter_release,
+        );
+        release.legacy_deadline_staged = !adapter_meters_io;
+        let drv = &mut *release.driver;
+        if !adapter_meters_io {
+            drv.sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
+        }
+        let before_rx = drv.release_budget_consumed();
         let rx_ok = match drv.read_joint_states_safe_hold(
             &mut self.rx_states,
             rx_deadline,
             ledger.rx_remaining(),
         ) {
             Ok((frames, exhausted)) => {
-                let after = drv.tx().release_budget_consumed();
+                let after = drv.release_budget_consumed();
                 ledger.charge_rx(after.0.saturating_sub(before_rx.0).max(frames), exhausted);
                 ledger.charge_tx(after.1.saturating_sub(before_rx.1));
                 true
             }
             Err(_) => {
-                let after = drv.tx().release_budget_consumed();
+                let after = drv.release_budget_consumed();
                 ledger.charge_rx(after.0.saturating_sub(before_rx.0), true);
                 ledger.charge_tx(after.1.saturating_sub(before_rx.1));
                 drv.read_cached_joint_states_into(&mut self.rx_states).is_some()
@@ -621,6 +677,7 @@ impl SafeHoldBuffers {
                     reason: DisableProtectiveReason::Thermal,
                 };
                 if !self.thermal_disable_started {
+                    let before_disable = drv.release_budget_consumed();
                     match drv.begin_disable_torque_budgeted(kind, 0) {
                         Ok(TorqueProgress::Done(crate::driver::TorqueOutcome::Confirmed))
                             if drv.is_hardware_disarmed_confirmed() =>
@@ -639,12 +696,15 @@ impl SafeHoldBuffers {
                             self.thermal_disable_started = false;
                         }
                     }
+                    let after_disable = drv.release_budget_consumed();
+                    ledger.charge_rx(after_disable.0.saturating_sub(before_disable.0), false);
+                    ledger.charge_tx(after_disable.1.saturating_sub(before_disable.1));
                 }
                 if self.thermal_disable_started
                     && !ctrl.thermal_disable_confirmed.load(Ordering::Acquire)
                 {
-                    drv.tx_mut().sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
-                    let before_poll = drv.tx().release_budget_consumed();
+                    drv.sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
+                    let before_poll = drv.release_budget_consumed();
                     match drv.poll_torque_budgeted(ledger.deadline(), ledger.rx_remaining()) {
                         Ok(TorqueProgress::Done(crate::driver::TorqueOutcome::Confirmed))
                             if drv.is_hardware_disarmed_confirmed() =>
@@ -661,7 +721,7 @@ impl SafeHoldBuffers {
                             }
                         }
                     }
-                    let after_poll = drv.tx().release_budget_consumed();
+                    let after_poll = drv.release_budget_consumed();
                     let (rep_rx, rep_ex) = drv.take_last_poll_rx().unwrap_or((0, false));
                     ledger.charge_rx(
                         after_poll.0.saturating_sub(before_poll.0).max(rep_rx),
@@ -673,7 +733,8 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            drv.set_tx_release_deadline(None);
+            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
+            drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
@@ -734,10 +795,12 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
+        let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
+            let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
             // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
-            self.acknowledge_stops_for_safe_hold();
+            stopped_this_release = self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
             hold_tx_failed = hold_res.is_err();
@@ -810,6 +873,9 @@ impl SafeHoldBuffers {
                 // guessed-mode frame or letting the 100 ms motor watchdog expire.
                 let _ = drv.joint_mode_mut().request_mode_readback_budgeted(unverified_mask);
             }
+            let after_hold = drv.release_budget_consumed();
+            ledger.charge_rx(after_hold.0.saturating_sub(before_hold.0), false);
+            ledger.charge_tx(after_hold.1.saturating_sub(before_hold.1));
             if let Some(ref mut sh) = shadow {
                 sh.drain_from_driver(drv);
             }
@@ -847,7 +913,8 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        drv.set_tx_release_deadline(None);
+        self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
+        drop(release);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 
@@ -1056,3 +1123,7 @@ impl SafeHoldBuffers {
         outcome
     }
 }
+
+#[cfg(test)]
+mod release_tests;
+mod post_output;

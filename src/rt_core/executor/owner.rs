@@ -334,3 +334,47 @@ pub fn resolve_startup_owner(
         }
     }
 }
+
+/// Adapter availability for the cutover preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterStatus {
+    Ready,
+    Pending,
+}
+
+/// Adapter availability by CLI follower name. Owner selection switches to this
+/// table in C8.
+pub const ADAPTER_STATUS: &[(&str, AdapterStatus)] = &[
+    ("rebot-dm", AdapterStatus::Ready),
+    ("sim", AdapterStatus::Ready),
+    ("mock", AdapterStatus::Ready),
+    ("so-arm100", AdapterStatus::Pending),
+    ("so-arm101", AdapterStatus::Pending),
+    ("rebot-rs", AdapterStatus::Pending),
+    ("fashionstar", AdapterStatus::Pending),
+    ("star-arm102", AdapterStatus::Pending),
+];
+
+/// Reasons a constructed driver cannot be admitted to the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionRefusal {
+    MissingAdapter,
+    Unqualified(&'static str),
+    InvalidBounds,
+}
+
+/// Validate the constructed driver's adapter and transport qualification.
+pub fn executor_admission(drv: &dyn crate::driver::ArmDriver) -> Result<(), AdmissionRefusal> {
+    let adapter = drv.rt_ext().ok_or(AdmissionRefusal::MissingAdapter)?;
+    drv.supports_rt_executor().map_err(AdmissionRefusal::Unqualified)?;
+
+    let bounds = adapter.rt_io_bounds();
+    let memory_fixture = cfg!(any(test, feature = "testing")) && bounds.max_rx_per_release == 0;
+    if bounds.worst_unit_time.is_zero()
+        || bounds.stall_limit.is_zero()
+        || (bounds.max_tx_per_release == 0 && !memory_fixture)
+    {
+        return Err(AdmissionRefusal::InvalidBounds);
+    }
+    Ok(())
+}

@@ -246,6 +246,14 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
         }
     }
     impl ArmDriver for DropWatchDamiao {
+        fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+            self.inner.rt_ext()
+        }
+
+        fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+            self.inner.rt_ext_mut()
+        }
+
         fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
         fn enable_state(&self) -> EnableState { self.inner.enable_state() }
         fn is_hardware_disarmed_confirmed(&self) -> bool { self.inner.is_hardware_disarmed_confirmed() }
@@ -608,6 +616,14 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
             j4_mode_verified: Arc<AtomicBool>,
         }
         impl ArmDriver for ModeToggleDriver {
+            fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+                self.inner.rt_ext()
+            }
+
+            fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+                self.inner.rt_ext_mut()
+            }
+
             fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
             fn enable_state(&self) -> EnableState { self.inner.enable_state() }
             fn is_hardware_disarmed_confirmed(&self) -> bool { self.inner.is_hardware_disarmed_confirmed() }
@@ -805,6 +821,14 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
             delay_on_exit: Arc<AtomicBool>,
         }
         impl ArmDriver for SlowRtModeExitDriver {
+            fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+                self.inner.rt_ext()
+            }
+
+            fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+                self.inner.rt_ext_mut()
+            }
+
             fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
             fn enable_state(&self) -> EnableState { self.inner.enable_state() }
             fn is_hardware_disarmed_confirmed(&self) -> bool { self.inner.is_hardware_disarmed_confirmed() }
@@ -1006,6 +1030,14 @@ impl Drop for DropWatchDamiaoDriver {
 }
 
 impl ArmDriver for DropWatchDamiaoDriver {
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext()
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext_mut()
+    }
+
     fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
     fn enable_state(&self) -> EnableState { self.inner.enable_state() }
     fn is_hardware_disarmed_confirmed(&self) -> bool { self.inner.is_hardware_disarmed_confirmed() }

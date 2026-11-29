@@ -20,7 +20,11 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
         }
     }
 
+    armd::memory_rt_ext!(CaptureAuditDriver);
+
     impl armd::driver::ArmDriver for CaptureAuditDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             self.note_call();
             DriverCapabilities {

@@ -1,0 +1,377 @@
+use super::{SafeHoldBuffers, SafeHoldControl};
+use crate::driver::rt_contract::{
+    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
+    StopOutput, TorqueEvidence,
+};
+use crate::driver::{ArmDriver, ArmDriverError, JointTarget};
+use crate::model::{ArmConfig, JointState};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Callback {
+    Clock,
+    Begin,
+    Read,
+    FeedbackAges,
+    ThermalDisable,
+    Hold,
+    PostOutput,
+    End,
+}
+
+struct ReleaseProbe {
+    now: Instant,
+    active: Option<ReleaseIo>,
+    panic_at: Option<Callback>,
+    record_post_output: bool,
+    tail_allowance: Option<(u16, u16)>,
+    tail_cutoff: Option<Instant>,
+    stop_on_feedback: Option<crate::rt_core::urgent::StopRequests>,
+    clock_panics_after_begin: bool,
+    stop_on_thermal_disable: Option<crate::rt_core::urgent::StopRequests>,
+    events: std::cell::RefCell<Vec<Callback>>,
+}
+
+impl ReleaseProbe {
+    fn callback(&self, callback: Callback) {
+        assert!(self.active.is_some());
+        self.events.borrow_mut().push(callback);
+        if self.panic_at == Some(callback) {
+            std::panic::panic_any(callback);
+        }
+    }
+}
+
+impl ArmDriver for ReleaseProbe {
+    fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+        unreachable!()
+    }
+
+    fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
+        unreachable!()
+    }
+
+    fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> {
+        unreachable!()
+    }
+
+    fn clock_now(&self) -> Instant {
+        if self.clock_panics_after_begin && self.active.is_some() {
+            std::panic::panic_any(Callback::Clock);
+        }
+        self.now
+    }
+
+    fn set_tx_release_deadline(&mut self, cutoff: Option<Instant>) {
+        self.tail_cutoff = cutoff;
+    }
+
+    fn rt_ext(&self) -> Option<&dyn RtDriverExt> {
+        Some(self)
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> {
+        Some(self)
+    }
+
+    fn read_joint_states_safe_hold(
+        &mut self,
+        _: &mut Vec<JointState>,
+        _: Instant,
+        _: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        self.callback(Callback::Read);
+        if let Some(stop) = self.stop_on_feedback.take() {
+            stop.request();
+        }
+        Ok((0, false))
+    }
+
+    fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
+        self.callback(Callback::FeedbackAges);
+        out.fill(None);
+    }
+
+    fn write_measured_hold_masked(
+        &mut self,
+        mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<crate::driver::HoldPassReport, ArmDriverError> {
+        assert_eq!(mask, 1);
+        assert_eq!(targets[0].position, 0.25);
+        self.callback(Callback::Hold);
+        Ok(crate::driver::HoldPassReport::empty(targets.len()))
+    }
+
+    fn begin_disable_torque_budgeted(
+        &mut self,
+        _: crate::driver::DisableKind,
+        _: u16,
+    ) -> Result<crate::driver::TorqueProgress, ArmDriverError> {
+        self.callback(Callback::ThermalDisable);
+        self.stop_on_thermal_disable.as_ref().unwrap().request();
+        Ok(crate::driver::TorqueProgress::Done(
+            crate::driver::TorqueOutcome::Confirmed,
+        ))
+    }
+
+    fn is_hardware_disarmed_confirmed(&self) -> bool {
+        self.record_post_output
+    }
+}
+
+impl RtDriverExt for ReleaseProbe {
+    fn rt_io_bounds(&self) -> RtIoBounds {
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: 3,
+            max_rx_per_release: 3,
+            worst_unit_time: Duration::from_millis(1),
+            stall_limit: Duration::from_millis(100),
+            axis_watchdog: None,
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+
+    fn begin_release(&mut self, io: ReleaseIo) {
+        assert!(self.active.replace(io).is_none());
+        self.callback(Callback::Begin);
+    }
+
+    fn end_release(&mut self) -> ReleaseIoUsed {
+        self.events.borrow_mut().push(Callback::End);
+        assert!(self.active.take().is_some());
+        ReleaseIoUsed {
+            rx: 0,
+            tx: 0,
+            rx_drained: true,
+        }
+    }
+
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        if self.record_post_output {
+            self.callback(Callback::PostOutput);
+            return Err(ArmDriverError::ProtocolStatic(
+                "post-output fixture failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn tighten_release_allowance(&mut self, rx: u16, tx: u16) -> bool {
+        self.tail_allowance = Some((rx, tx));
+        true
+    }
+
+    fn torque_evidence_into(&self, _: &mut [TorqueEvidence]) -> usize {
+        0
+    }
+
+    fn write_stop_hold(&mut self, _: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
+    use Callback::*;
+    let period = Duration::from_millis(20);
+    let now = Instant::now();
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: None,
+        events: std::cell::RefCell::new(Vec::new()),
+    };
+
+    hold.step_driver(&mut driver, &control, now, &mut || now);
+    assert_eq!(control.ticks(), 1);
+    assert!(driver.events.get_mut().is_empty());
+
+    for (panic_at, expected) in [
+        (Begin, &[Begin, End][..]),
+        (Read, &[Begin, Read, End]),
+        (FeedbackAges, &[Begin, Read, FeedbackAges, End]),
+    ] {
+        driver.panic_at = Some(panic_at);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            hold.step_driver(&mut driver, &control, now + period, &mut || now);
+        }))
+        .unwrap_err();
+        assert_eq!(panic.downcast_ref::<Callback>(), Some(&panic_at));
+        assert_eq!(driver.events.get_mut().as_slice(), expected);
+        assert!(driver.active.is_none());
+        assert_eq!(control.ticks(), 1);
+        driver.events.get_mut().clear();
+    }
+
+    driver.panic_at = None;
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(
+        driver.events.get_mut().as_slice(),
+        &[Begin, Read, FeedbackAges, End]
+    );
+    assert!(driver.active.is_none());
+    assert_eq!(control.ticks(), 2);
+}
+
+#[test]
+fn safe_hold_unwind_services_begun_release_with_zero_io_before_end() {
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: Some(Read),
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+    };
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<Callback>(), Some(&Read));
+    assert_eq!(driver.events.get_mut().as_slice(), &[Begin, Read, PostOutput, End]);
+    assert_eq!(driver.tail_allowance, Some((0, 0)));
+    assert_eq!(driver.tail_cutoff, Some(now));
+    assert!(driver.active.is_none());
+}
+
+#[test]
+fn safe_hold_unwind_uses_the_release_clock_sample_if_the_driver_clock_panics() {
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        stop_on_feedback: None,
+        clock_panics_after_begin: true,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+    };
+
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<Callback>(), Some(&Clock));
+    assert_eq!(
+        driver.events.get_mut().as_slice(),
+        &[Begin, Read, FeedbackAges, PostOutput, End],
+    );
+    assert_eq!(driver.tail_allowance, Some((0, 0)));
+    assert_eq!(driver.tail_cutoff, Some(now));
+    assert!(driver.active.is_none());
+}
+
+#[test]
+fn safe_hold_hook_has_no_io_after_acknowledging_a_stop_during_feedback() {
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let stops = crate::rt_core::urgent::StopRequests::default();
+    hold.attach_stop_mirrors(Default::default(), Default::default(), Some(stops.clone()));
+    hold.last_fresh_positions[0] = Some(0.25);
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: Some(stops.clone()),
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+    };
+
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(stops.applied(), 1);
+    assert!(!stops.pending());
+    assert_eq!(driver.tail_allowance, Some((0, 0)));
+    assert_eq!(driver.tail_cutoff, Some(now));
+    assert_eq!(
+        driver.events.get_mut().as_slice(),
+        &[Begin, Read, FeedbackAges, Hold, PostOutput, End],
+    );
+
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(driver.tail_allowance, Some((3, 3)));
+    assert!(driver.tail_cutoff.is_some_and(|cutoff| cutoff > now));
+}
+
+#[test]
+fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
+    use std::sync::atomic::Ordering;
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let stops = crate::rt_core::urgent::StopRequests::default();
+    hold.attach_stop_mirrors(Default::default(), Default::default(), Some(stops.clone()));
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: Some(stops),
+        events: std::cell::RefCell::new(Vec::new()),
+    };
+
+    hold.step_driver(&mut driver, &control, now, &mut || now);
+    assert!(driver.events.get_mut().is_empty());
+
+    for (thermal, expected, allowance) in [
+        (
+            false,
+            &[Begin, Read, FeedbackAges, PostOutput, End][..],
+            (3, 3),
+        ),
+        (
+            true,
+            &[Begin, Read, FeedbackAges, ThermalDisable, PostOutput, End][..],
+            (0, 0),
+        ),
+    ] {
+        control.thermal_tripped.store(thermal, Ordering::Release);
+        control.holding_unconfirmed.store(false, Ordering::Release);
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+        assert_eq!(driver.events.get_mut().as_slice(), expected);
+        assert_eq!(driver.tail_allowance, Some(allowance));
+        assert!(control.holding_unconfirmed());
+        assert!(driver.active.is_none());
+        driver.events.get_mut().clear();
+    }
+}

@@ -33,7 +33,11 @@ impl MockStartupDriver {
     }
 }
 
+armd::memory_rt_ext!(MockStartupDriver);
+
 impl ArmDriver for MockStartupDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,

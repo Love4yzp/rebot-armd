@@ -1,5 +1,9 @@
 
+armd::memory_rt_ext!(WakeProbeDriver);
+
 impl ArmDriver for WakeProbeDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,
@@ -444,7 +448,11 @@ fn mid_wake_urgent_arrival_suppresses_can_poll_and_shadow_requires_headroom() {
         poll_count: Arc<AtomicUsize>,
         pending: bool,
     }
+    armd::memory_rt_ext!(MidWakeDriver);
+
     impl ArmDriver for MidWakeDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,
@@ -687,7 +695,11 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         disconnect_done: Arc<AtomicBool>,
         disconnect_thread: Arc<Mutex<Option<std::thread::Thread>>>,
     }
+    armd::memory_rt_ext!(CountingPollDriver);
+
     impl ArmDriver for CountingPollDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

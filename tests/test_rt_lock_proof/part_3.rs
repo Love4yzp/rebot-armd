@@ -27,7 +27,11 @@ impl OwnershipAuditDriver {
     }
 }
 
+armd::memory_rt_ext!(OwnershipAuditDriver);
+
 impl ArmDriver for OwnershipAuditDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,

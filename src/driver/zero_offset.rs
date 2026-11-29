@@ -630,8 +630,38 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
     }
 
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        self.inner.rt_ext_mut().expect("RT adapter").service_post_output()
+    }
+
     fn end_release(&mut self) -> rt_contract::ReleaseIoUsed {
         self.inner.rt_ext_mut().expect("RT adapter").end_release()
+    }
+
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        self.inner.rt_ext().and_then(rt_contract::RtDriverExt::metered_release_usage)
+    }
+
+    fn tighten_release_allowance(&mut self, rx_remaining: u16, tx_remaining: u16) -> bool {
+        self.inner.rt_ext_mut().is_some_and(|rt| {
+            rt.tighten_release_allowance(rx_remaining, tx_remaining)
+        })
+    }
+
+    fn read_executor_step2_feedback(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        let result = self.inner.rt_ext_mut()?.read_executor_step2_feedback(out, deadline)?;
+        Some(result.inspect(|_| {
+            for (i, state) in out.iter_mut().enumerate() {
+                let offset = self.off(i);
+                if offset != 0.0 {
+                    state.position -= offset;
+                }
+            }
+        }))
     }
 
     fn torque_evidence_into(&self, out: &mut [rt_contract::TorqueEvidence]) -> usize {

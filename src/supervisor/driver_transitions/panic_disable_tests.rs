@@ -5,7 +5,11 @@ use crate::driver::{ArmDriverError, TorqueOutcome, TorqueProgress};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
+crate::memory_rt_ext!(SelectiveMockDriver);
+
 impl ArmDriver for SelectiveMockDriver {
+    crate::memory_rt_ext!(accessors);
+
     crate::ext_accessors!(bus_recovery);
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
@@ -51,7 +55,11 @@ impl crate::driver::BusRecoveryExt for SelectiveMockDriver {
     }
 }
 
+crate::memory_rt_ext!(GenericMockDriver);
+
 impl ArmDriver for GenericMockDriver {
+    crate::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,
@@ -93,7 +101,11 @@ impl ArmDriver for GenericMockDriver {
     }
 }
 
+crate::memory_rt_ext!(ProbeThenGenericMockDriver);
+
 impl ArmDriver for ProbeThenGenericMockDriver {
+    crate::memory_rt_ext!(accessors);
+
     crate::ext_accessors!(bus_recovery);
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
@@ -484,7 +496,11 @@ fn legacy_timeout_aborts_enable_and_detaches_dispatched_disable_without_aborting
         enabled: bool,
     }
 
+    crate::memory_rt_ext!(StubPendingDriver);
+
     impl ArmDriver for StubPendingDriver {
+        crate::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

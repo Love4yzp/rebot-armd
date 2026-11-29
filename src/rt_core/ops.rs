@@ -34,6 +34,8 @@ use super::urgent::{StopRequests, UrgentStop, UrgentStopIntake, UrgentStopOutcom
 use crate::driver::EnableState;
 use crate::supervisor::{ArmError, SupervisorInner};
 
+mod release_accounting;
+
 /// Proof that an authorized core operation committed the command of one request; required
 /// to acknowledge success ([`super::broker::Taken::ack`] consumes it and checks the request).
 /// Only this module's production adapter constructs one. Neither `Clone` nor `Copy`: one
@@ -2602,11 +2604,6 @@ impl ReleaseEngine {
         self.tx_budget_limit = tx_limit;
     }
 
-    /// Snapshot of the current / most recent release's [`ReleaseBudget`] ledger.
-    pub fn last_release_budget(&self) -> Option<ReleaseBudget> {
-        self.release_budget
-    }
-
     /// Attaches the dedicated bounded urgent-stop intake drained at Step 1, every
     /// checkpoint (`BeforeCommit`, `BeforeTarget`, `BeforeOutput`), and sub-release wakes.
     pub fn attach_urgent_stops(&mut self, intake: UrgentStopIntake) {
@@ -2914,6 +2911,7 @@ impl ReleaseEngine {
             self.rx_budget_limit,
             tx_limit,
         );
+        self.release_budget = Some(ledger); // Available to writer cleanup after unwind.
         // 1. Urgent requests (E-stop + urgent Stop handoff + authorized stop), independent of command ring capacity
         if self.apply_pending_urgent_at(core, now_fn()) { report.stopped = true; }
         // 2. Single budgeted hardware poll drawing from `ledger` (frees `self.transition`, defers

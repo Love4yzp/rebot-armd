@@ -2,6 +2,12 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::model::JointState;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::rt_core::executor::driver_release::{
+    begin_legacy_release_if_needed, begin_step2_adapter_release,
+};
 
 impl SupervisorInner {
 
@@ -55,9 +61,24 @@ impl SupervisorInner {
         // Notify the driver of the new control release BEFORE transition polling so Step 2
         // transition polls, Step 2 RX recovery/refresh, Step 3 commits, and Step 5 output all
         // share a single per-release TX budget and per-motor control-frame coalescing mask.
+        #[cfg(target_arch = "wasm32")]
+        let adapter_release = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let adapter_release = install_tx_cap
+            && self.rt_executor_owned
+            && crate::rt_core::executor::on_rt_control_thread();
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
-            let _ = d.try_with_mut(|drv| drv.begin_control_release(seq));
+            #[cfg(not(target_arch = "wasm32"))]
+            let adapter_release = adapter_release && d.is_exclusive();
+            let _ = d.try_with_mut(|drv| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if adapter_release {
+                    begin_legacy_release_if_needed(drv, seq);
+                    return;
+                }
+                drv.begin_control_release(seq);
+            });
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.torque_shadow
@@ -76,7 +97,15 @@ impl SupervisorInner {
         // If the release cutoff has already expired, stage ZERO driver deadline and skip budgeted
         // Step-2 TX/poll work cleanly (`budget_exhausted = true`).
         let cap_outcome = if install_tx_cap {
-            self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
+            #[cfg(not(target_arch = "wasm32"))]
+            let adapter_cap = adapter_release
+                .then(|| begin_step2_adapter_release(self, budget, now_fn))
+                .flatten();
+            #[cfg(target_arch = "wasm32")]
+            let adapter_cap = None;
+            adapter_cap.unwrap_or_else(|| {
+                self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
+            })
         } else {
             DriverTxCapOutcome::NotInstalled
         };
@@ -101,7 +130,7 @@ impl SupervisorInner {
             if before_rx.is_none() {
                 sb.max_rx_frames = 0;
             }
-            let mut rx = self.poll_hardware_rx_with_clock(Some(&sb), None, None, now_fn);
+            let mut rx = self.poll_hardware_rx_inner(Some(&sb), None, None, adapter_release, now_fn);
             rx.budget_exhausted = true;
             self.charge_driver_budget_after(budget, before_rx, rx.rx_frames, true, 0);
             rx.rx_frames = budget.rx_used();
@@ -175,7 +204,7 @@ impl SupervisorInner {
             // `sb_rx.max_rx_frames` already reflects `budget.rx_remaining()` after Phase 2a,
             // so pass `(0, exhausted)` to avoid double-subtracting transition RX frames.
             let rx_marker = transition_rx.map(|(_, ex)| (0u16, ex));
-            let mut rx = self.poll_hardware_rx_with_clock(Some(&sb_rx), rx_marker, None, now_fn);
+            let mut rx = self.poll_hardware_rx_inner(Some(&sb_rx), rx_marker, None, adapter_release, now_fn);
             if applied_step2_tx_cap {
                 self.clear_driver_tx_release_cap();
             }
@@ -319,12 +348,23 @@ impl SupervisorInner {
         self.poll_hardware_rx_with_clock(budget, transition_rx, release_deadline, &mut live_now)
     }
 
-    #[inline(never)]
     pub(crate) fn poll_hardware_rx_with_clock(
         &mut self,
         budget: Option<&crate::rt_core::ops::ServiceBudget>,
         transition_rx: Option<(u16, bool)>,
         release_deadline: Option<Instant>,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> PendingRxPoll {
+        self.poll_hardware_rx_inner(budget, transition_rx, release_deadline, false, now_fn)
+    }
+
+    #[inline(never)]
+    fn poll_hardware_rx_inner(
+        &mut self,
+        budget: Option<&crate::rt_core::ops::ServiceBudget>,
+        transition_rx: Option<(u16, bool)>,
+        release_deadline: Option<Instant>,
+        executor_step2: bool,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> PendingRxPoll {
         let mut out = PendingRxPoll { active: true, ..PendingRxPoll::default() };
@@ -334,6 +374,14 @@ impl SupervisorInner {
         let margin = self.tx_release_publish_margin();
         let use_try = self.rt_executor_owned || self.nonblocking_driver_release || budget.is_some();
         if let Some(d) = self.driver.as_mut() {
+            let read_budgeted = |driver: &mut dyn ArmDriver, states: &mut Vec<JointState>, deadline, remaining| {
+                if executor_step2 {
+                    if let Some(result) = driver.rt_ext_mut().and_then(|rt| rt.read_executor_step2_feedback(states, deadline)) {
+                        return result;
+                    }
+                }
+                driver.read_joint_states_budgeted(states, deadline, remaining)
+            };
             let run_poll = |driver: &mut dyn ArmDriver| {
                 self.feedback_numeric_valid = false;
                 if self.control_release_seq > 0 {
@@ -375,8 +423,7 @@ impl SupervisorInner {
                                 Ok((frames, true))
                             } else {
                                 match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
-                                    Ok((_, _, drv_deadline)) => driver
-                                        .read_joint_states_budgeted(&mut sc.states, drv_deadline, remaining)
+                                    Ok((_, _, drv_deadline)) => read_budgeted(driver, &mut sc.states, drv_deadline, remaining)
                                         .map(|(f2, ex2)| (frames.saturating_add(f2), exhausted || ex2)),
                                     Err(_) => {
                                         let _ = driver.read_cached_joint_states_into(&mut sc.states);
@@ -393,7 +440,7 @@ impl SupervisorInner {
                         } else {
                             match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
                                 Ok((_, _, drv_deadline)) => {
-                                    driver.read_joint_states_budgeted(&mut sc.states, drv_deadline, b.max_rx_frames)
+                                    read_budgeted(driver, &mut sc.states, drv_deadline, b.max_rx_frames)
                                 }
                                 Err(_) => {
                                     let _ = driver.read_cached_joint_states_into(&mut sc.states);

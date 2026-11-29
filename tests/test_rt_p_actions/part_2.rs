@@ -246,7 +246,11 @@ impl RejectingBusDriver {
     }
 }
 
+armd::memory_rt_ext!(RejectingBusDriver);
+
 impl armd::driver::ArmDriver for RejectingBusDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> armd::driver::DriverCapabilities {
         armd::driver::DriverCapabilities {
             velocity_feedback: true,

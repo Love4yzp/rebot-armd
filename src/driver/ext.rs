@@ -64,6 +64,7 @@ pub trait BoundedTxExt {
 
     /// Cumulative `(rx_frames_consumed, budgeted_tx_attempts_started)` accounted by this driver
     /// during the current control release (including discarded RX frames).
+    /// Keep the counts available through release cleanup so the owner can meter any tail I/O.
     fn release_budget_consumed(&self) -> (u16, u16) { (0, 0) }
 
     /// Monotonically tightens this driver's remaining RX frame and budgeted TX attempt caps for

@@ -481,7 +481,11 @@ fn step5_write_output_error_is_bounded_zero_alloc_on_normal_and_estop_hold() {
             }
         }
     }
+    armd::memory_rt_ext!(FailingWriteDriver);
+
     impl ArmDriver for FailingWriteDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

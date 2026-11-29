@@ -3,7 +3,7 @@ use crate::driver::rt_contract::{
     ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
     StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriverError, JointTarget};
+use crate::driver::{ArmDriver, ArmDriverError, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -12,9 +12,15 @@ use std::time::{Duration, Instant};
 const STALL_LIMIT: Duration = Duration::from_millis(45);
 const MAX_TX: u16 = 3;
 
+#[derive(Clone, Copy)]
+pub(super) enum FeedbackPoll {
+    Budgeted(Instant),
+    ExecutorStep2(Instant),
+    TorqueTransition,
+}
+
 pub(super) struct Release {
-    io: ReleaseIo,
-    tx: u16,
+    tx_cutoff: Instant,
     requested_disable: bool,
     protective_disable: bool,
     stop_called: bool,
@@ -28,8 +34,8 @@ impl SimArmDriver {
     /// Sole owner-side UDP send boundary. The RX thread has its own writer permit.
     pub(super) fn submit_owner_datagram(
         &mut self,
-        command: bool,
         gate: SendGate,
+        poll: Option<FeedbackPoll>,
     ) -> Result<MotorWriteOutcome, ArmDriverError> {
         if (self.writer.is_rt() || self.release.is_some()) && !self.writer.owner_ready() {
             return Err(ArmDriverError::TxDeferred { pending: 1 });
@@ -47,10 +53,28 @@ impl SimArmDriver {
         } else {
             None
         };
-        let now = Instant::now();
+        let sent_at = Instant::now();
+        #[cfg(test)]
+        let now = self.test_clock.as_ref().map_or(sent_at, |clock| clock.now());
+        #[cfg(not(test))]
+        let now = sent_at;
+        let command = poll.is_none();
+        if matches!(
+            poll,
+            Some(FeedbackPoll::Budgeted(deadline) | FeedbackPoll::ExecutorStep2(deadline))
+                if now >= deadline
+        ) {
+            return Err(ArmDriverError::TxDeferred { pending: 1 });
+        }
+        let apply_cutoff = !matches!(poll, Some(FeedbackPoll::ExecutorStep2(_)));
+        let staged_cutoff_expired = apply_cutoff
+            && self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff);
+        let allowance_exhausted = self.release_tx_allowance_exhausted();
         if let Some(release) = &mut self.release {
             match gate {
-                SendGate::DisableRequested { .. } if !release.requested_disable => {
+                SendGate::DisableRequested { .. }
+                    if self.release_tx_limit.is_some() && !release.requested_disable =>
+                {
                     release.requested_disable = true;
                 }
                 SendGate::DisableProtective { .. } if !release.protective_disable => {
@@ -60,22 +84,36 @@ impl SimArmDriver {
                     return Err(ArmDriverError::TxDeferred { pending: 1 });
                 }
                 SendGate::Target | SendGate::Enable => {
-                    if release.tx >= release.io.tx_remaining.min(MAX_TX)
-                        || now >= release.io.tx_cutoff
-                        || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
+                    // Executor Step 2 feedback may cross the command cutoff,
+                    // while still spending an owner TX slot.
+                    if allowance_exhausted
+                        || staged_cutoff_expired
+                        || (apply_cutoff && now >= release.tx_cutoff)
                     {
                         return Err(ArmDriverError::TxDeferred { pending: 1 });
                     }
-                    release.tx += 1;
+                    self.release_tx_attempts += 1;
                 }
             }
-        } else if command
-            && matches!(gate, SendGate::Target | SendGate::Enable)
-            && self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
-        {
-            return Err(ArmDriverError::Transport(
-                crate::transport::TransportError::Timeout,
-            ));
+        } else {
+            match (gate, poll) {
+                (_, Some(FeedbackPoll::ExecutorStep2(_))) if !allowance_exhausted => {
+                    // The publication-margin fallback supplies an owner grant
+                    // without opening the adapter.
+                    self.release_tx_attempts += 1;
+                }
+                (_, Some(_)) => return Err(ArmDriverError::TxDeferred { pending: 1 }),
+                (SendGate::DisableProtective { .. }, None) => {}
+                (_, None) if self.writer.is_rt() => {
+                    return Err(ArmDriverError::TxDeferred { pending: 1 });
+                }
+                (SendGate::Target | SendGate::Enable, None) if staged_cutoff_expired => {
+                    return Err(ArmDriverError::Transport(
+                        crate::transport::TransportError::Timeout,
+                    ));
+                }
+                (_, None) => {}
+            }
         }
 
         #[cfg(feature = "testing")]
@@ -97,13 +135,18 @@ impl SimArmDriver {
         #[cfg(not(any(test, feature = "testing")))]
         let outcome = send_nonblocking(&self.socket, bytes);
         self.last_send_ms.store(
-            now.duration_since(self.epoch).as_millis() as u64,
+            sent_at.duration_since(self.epoch).as_millis() as u64,
             Ordering::Relaxed,
         );
         Ok(outcome)
     }
 
-    pub(super) fn maybe_send_keepalive(&mut self) {
+    fn release_tx_allowance_exhausted(&self) -> bool {
+        self.release_tx_limit
+            .is_none_or(|limit| self.release_tx_attempts >= limit)
+    }
+
+    pub(super) fn maybe_send_keepalive(&mut self, poll: FeedbackPoll) {
         if !self.writer.owner_ready() {
             return;
         }
@@ -111,7 +154,7 @@ impl SimArmDriver {
         if elapsed_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed))
             >= KEEPALIVE.as_millis() as u64
             && matches!(
-                self.submit_owner_datagram(false, SendGate::Target),
+                self.submit_owner_datagram(SendGate::Target, Some(poll)),
                 Ok(MotorWriteOutcome::Sent)
             )
         {
@@ -141,6 +184,16 @@ impl SimArmDriver {
 }
 
 impl RtDriverExt for SimArmDriver {
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        Some((0, self.release_tx_attempts))
+    }
+
+    fn tighten_release_allowance(&mut self, _rx_remaining: u16, tx_remaining: u16) -> bool {
+        let limit = self.release_tx_attempts.saturating_add(tx_remaining).min(MAX_TX);
+        self.release_tx_limit = Some(self.release_tx_limit.map_or(limit, |old| old.min(limit)));
+        true
+    }
+
     fn rt_io_bounds(&self) -> RtIoBounds {
         let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
         for class in [
@@ -166,9 +219,10 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn begin_release(&mut self, io: ReleaseIo) {
+        self.begin_control_release(io.release_seq);
+        self.tighten_release_allowance(io.rx_remaining, io.tx_remaining);
         self.release = Some(Release {
-            io,
-            tx: 0,
+            tx_cutoff: io.tx_cutoff,
             requested_disable: false,
             protective_disable: false,
             stop_called: false,
@@ -177,21 +231,26 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
-        if self.release.as_ref().is_some_and(|release| {
-            release.tx == 0 && !release.requested_disable && !release.protective_disable
-        }) {
-            self.maybe_send_keepalive();
-        }
         let release = self.release.take();
         if release.as_ref().is_some_and(|release| !release.stop_called) {
             self.stop_unsent_since.fill(None);
         }
         self.tx_release_deadline = None;
+        self.release_tx_limit = None;
         ReleaseIoUsed {
             rx: 0,
-            tx: release.map_or(0, |release| release.tx),
+            tx: release.map_or(0, |_| self.release_tx_attempts),
             rx_drained: true,
         }
+    }
+
+    fn read_executor_step2_feedback(
+        &mut self,
+        out: &mut Vec<crate::model::JointState>,
+        deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        self.maybe_send_keepalive(FeedbackPoll::ExecutorStep2(deadline));
+        Some(self.read_joint_states_into(out).map(|()| (0, false)))
     }
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {

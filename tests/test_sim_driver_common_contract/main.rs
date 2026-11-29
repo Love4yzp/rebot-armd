@@ -13,6 +13,13 @@ fn expired_disable_wins_over_missing_rest_gate_and_feedback() {
     // Keep the peer silent after hello so this test still acts without fresh feedback.
     std::thread::sleep(armd::sim_driver::SIM_FEEDBACK_STALE + Duration::from_millis(1));
 
+    driver.rt_ext_mut().unwrap().begin_release(armd::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
+
     assert!(matches!(
         driver.begin_disable_torque(DisableKind::DisableRequested {
             started_at: Instant::now() - STOPPED_DISABLE_REQUEST_LIFETIME,
@@ -26,4 +33,5 @@ fn expired_disable_wins_over_missing_rest_gate_and_feedback() {
         Err(ArmDriverError::TorqueOffWouldDrop)
     ));
     assert!(!driver.torque_transition_pending());
+    driver.rt_ext_mut().unwrap().end_release();
 }

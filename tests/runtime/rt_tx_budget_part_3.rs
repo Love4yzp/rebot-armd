@@ -941,3 +941,61 @@ fn damiao_has_single_can_transmit_chokepoint_in_driver_rs() {
     bad_ufcs.push(("driver/bus_servo/injected_dm.rs".into(), "impl<C: CanTransport> DamiaoArmDriver<C> { fn sneaky(&mut self, f: &CanFrame) { let _ = CanTransport::transmit(&mut self.can, f); } }".into()));
     assert!(std::panic::catch_unwind(|| assert_damiao_single_chokepoint(&bad_ufcs)).is_err(), "must catch UFCS ::transmit( in DamiaoArmDriver impl");
 }
+
+#[test]
+fn production_sim_socket_sends_have_explicit_boundaries() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = vec![src.join("sim_driver.rs")];
+    source_scan::collect_rs_files(&src.join("sim_driver"), &mut paths);
+    let files: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let rel = path.strip_prefix(&src).unwrap().to_str().unwrap().to_owned();
+            (rel, std::fs::read_to_string(path).unwrap())
+        })
+        .collect();
+    let (corpus, _) = source_scan::build_production_corpus(&files);
+
+    const RAW: &str = "libc::send(socket.as_raw_fd(),bytes.as_ptr().cast(),bytes.len(),libc::MSG_DONTWAIT)";
+    const HOST_SEND: &str = "fn send_nonblocking(socket: &UdpSocket, bytes: &[u8]) ->";
+    const WASM_SEND: &str = "fn send_nonblocking(socket: &UdpSocket, bytes: &[u8]) {";
+    const RX: &str = "fn receiver_loop(";
+    const HELLO: &str = "fn connect_state(";
+    const OWNER: &str = "fn submit_owner_datagram(";
+    const OWNER_SEND: &str = "send_nonblocking(&self.socket,bytes)";
+
+    for (path, source) in corpus {
+        let allowed: &[(&str, &str)] = match path.as_str() {
+            "sim_driver.rs" => &[
+                (HOST_SEND, "nonblocking UDP primitive"),
+                (WASM_SEND, "nonblocking UDP primitive"),
+                (RX, "RX keepalive permit"),
+            ],
+            "sim_driver/protocol.rs" => &[(HELLO, "pre-RT bootstrap")],
+            "sim_driver/rt_adapter.rs" => &[(OWNER, "owner grant boundary")],
+            _ => &[],
+        };
+        let (outside, bodies) = source_scan::partition_allowlisted_fns_compact(&source, allowed);
+        assert_no_sim_socket_sends(&outside, &path);
+        for (function, mut body) in bodies {
+            let calls: &[&str] = match function {
+                HOST_SEND | WASM_SEND => &[RAW],
+                RX => &["&&writer.begin_rx_write(){ifsend_nonblocking(&socket,&keepalive)"],
+                HELLO => &["socket.send(&hello)"],
+                OWNER => &[OWNER_SEND, OWNER_SEND],
+                _ => unreachable!(),
+            };
+            for call in calls {
+                let start = body.find(call).unwrap_or_else(|| panic!("missing {call} in {path}::{function}"));
+                body.replace_range(start..start + call.len(), "");
+            }
+            assert_no_sim_socket_sends(&body, &format!("{path}::{function}"));
+        }
+    }
+}
+
+fn assert_no_sim_socket_sends(source: &str, location: &str) {
+    for call in [".send(", ".send_to(", "::send(", "::send_to(", "send_nonblocking("] {
+        assert!(!source.contains(call), "unexpected {call} in {location}");
+    }
+}

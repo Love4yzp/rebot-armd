@@ -393,7 +393,11 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
     // -------------------------------------------------------------------------
     {
         struct PinnedDriver(JitterFeedbackDriver);
+        armd::memory_rt_ext!(PinnedDriver);
+
         impl ArmDriver for PinnedDriver {
+            armd::memory_rt_ext!(accessors);
+
             fn supports_rt_executor(&self) -> Result<(), &'static str> { self.0.supports_rt_executor() }
             fn capabilities(&self) -> DriverCapabilities { self.0.capabilities() }
             fn enable_state(&self) -> EnableState { self.0.enable_state() }
