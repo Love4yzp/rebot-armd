@@ -5,6 +5,7 @@
 //! admitted afterwards). RT-side tests use one monotonic base instant or the fixture's
 //! virtual clock, never sleeps.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::path::Path;
