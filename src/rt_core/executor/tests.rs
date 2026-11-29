@@ -1116,3 +1116,121 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
     assert!(maint_probe_dropped.load(Ordering::SeqCst));
     assert!(persist_probe_dropped.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn saturated_shutdown_retires_excess_samples_in_the_reserved_reply_slot() {
+    use crate::diagnostics::alloc::{snapshot_counts, time_this_thread};
+    use crate::gripper_baseline::MoveSamples;
+    use crate::gripper_calib::executor::MOVE_SAMPLES_SPARE_LIMIT;
+
+    let mut core = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+    core.move_samples_spares = (0..=MOVE_SAMPLES_SPARE_LIMIT)
+        .map(|_| MoveSamples::default())
+        .collect();
+    core.move_samples_spares[MOVE_SAMPLES_SPARE_LIMIT].push(-1.0, 0.5, 0.3);
+
+    let (maint_req_tx, maint_req_rx) = RingBuffer::new(MAINT_QUEUE_CAPACITY);
+    let (maint_rep_tx, maint_rep_rx) = RingBuffer::new(MAINT_QUEUE_CAPACITY);
+    let exited = Arc::new(AtomicBool::new(false));
+    let client = MaintClient::new(
+        maint_req_tx,
+        maint_rep_rx,
+        exited.clone(),
+        crate::rt_core::publish::state_channel(7).1,
+    );
+    let mut calls = Vec::new();
+    for _ in 1..MAINT_QUEUE_CAPACITY {
+        let mut call = Box::pin(client.call_async(MaintenanceOp::BaselineGeneration));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        calls.push(call);
+    }
+    assert_eq!(client.inner.lock().unwrap().in_flight, 15);
+    assert!(matches!(
+        client.call_async(MaintenanceOp::BaselineGeneration).await,
+        Err(OwnerError::QueueFull)
+    ));
+
+    let (_engine, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
+    let mut state = ControlState {
+        shutdown_committed: false,
+        control_stop: Arc::new(AtomicBool::new(false)),
+        lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
+        stop_requests,
+        estop_ack_tx: RingBuffer::new(2).0,
+        estop_overflow_gen: Arc::new(AtomicU64::new(0)),
+        reclaim_state_tx: RingBuffer::new(2).0,
+        reclaim_stop_tx: RingBuffer::new(2).0,
+        reclaim_traj_tx: RingBuffer::new(2).0,
+        reclaim_macro_tx: RingBuffer::new(2).0,
+        #[cfg(feature = "policy-runtime")]
+        reclaim_policy_tx: RingBuffer::new(2).0,
+        reclaim_return_rx: RingBuffer::new(2).1,
+        safety_log_tx: RingBuffer::new(2).0,
+        shutdown_hold_error: Arc::new(Mutex::new(None)),
+        stats: Arc::new(ExecutorStats::default()),
+        maint_req_rx,
+        maint_rep_tx,
+        pending_maint_reply: None,
+        persist_job_tx: RingBuffer::new(2).0,
+        persist_cmd_rx: RingBuffer::new(2).1,
+        persist_rep_tx: RingBuffer::new(PERSIST_REP_CAPACITY).0,
+        watchdog_plan_rx: RingBuffer::new(2).1,
+        last_woken_watchdog_park: None,
+        pending_persist_reply: None,
+        retained_persist_job: None,
+        offload_reclaim_tx: RingBuffer::new(OFFLOAD_RECLAIM_CAPACITY).0,
+        persist_wake: thread::current(),
+        persist_granted: None,
+        persist_awaiting_publish: None,
+        persist_official_untouched: Arc::new(AtomicBool::new(false)),
+        publish_timed_out_action: Arc::new(AtomicU64::new(0)),
+        next_persist_req: 0,
+        disconnect_code_buf: Some(String::with_capacity(64)),
+        disconnect_msg_buf: Some(String::with_capacity(160)),
+        sat_msg_buf: Some(String::with_capacity(160)),
+        hooks: PersistTestHooks::default(),
+    };
+
+    // Run the owner exit drains on a dedicated thread. Return the state so dropping
+    // the rest of the fixture is outside the measured interval.
+    let (_state, core, delta) = thread::spawn(move || {
+        let now = Instant::now();
+        let ((state, core), delta) = crate::rt_core::rt_gate::measure_marked_release(
+            "saturated shutdown retirement",
+            || {
+                state.drain_maintenance_stopped();
+                assert_eq!(state.maint_rep_tx.slots(), 1);
+                state.drain_estop_and_retired_stopped(&mut core, now);
+                ((state, core), true)
+            },
+        );
+        (state, core, delta)
+    })
+    .join()
+    .unwrap();
+    delta.assert_clean();
+    assert!(core.move_samples_spares.is_empty());
+
+    {
+        let mut inner = client.inner.lock().unwrap();
+        let chunk = inner.rep_rx.read_chunk(MAINT_QUEUE_CAPACITY).unwrap();
+        let (head, tail) = chunk.as_slices();
+        let retirement = tail.last().or_else(|| head.last()).unwrap();
+        assert_eq!(retirement.id, 0);
+        assert!(matches!(retirement.result, MaintenanceResult::Stopped));
+        let samples = retirement.returned_samples.as_ref().unwrap();
+        assert_eq!(samples.len(), MOVE_SAMPLES_SPARE_LIMIT + 1);
+        assert_eq!(samples[MOVE_SAMPLES_SPARE_LIMIT].len(), 1);
+        // Dropping an uncommitted read chunk leaves the replies for the real consumer.
+    }
+
+    exited.store(true, Ordering::Release);
+    time_this_thread();
+    let before = snapshot_counts();
+    client.drain_replies();
+    assert!(snapshot_counts().delta_since(before).dealloc >= (MOVE_SAMPLES_SPARE_LIMIT + 2) as u64);
+    assert_eq!(client.inner.lock().unwrap().in_flight, 0);
+    for call in calls {
+        assert!(matches!(call.await, Err(OwnerError::Stopped)));
+    }
+}
