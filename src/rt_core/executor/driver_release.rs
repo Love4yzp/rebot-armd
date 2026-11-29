@@ -25,11 +25,17 @@ fn has_metered_adapter(drv: &dyn ArmDriver) -> bool {
 
 /// Start an adapter with the intersection of the owner ledger and driver bounds.
 /// Pending drivers and fixture probes retain the legacy deadline hook.
-pub(crate) fn begin_driver_release(drv: &mut dyn ArmDriver, mut io: ReleaseIo, live: bool) -> bool {
+pub(crate) fn begin_driver_release(
+    drv: &mut dyn ArmDriver,
+    mut io: ReleaseIo,
+    live: bool,
+    adapter_release_entered: &mut bool,
+) -> bool {
     if let Some(rt) = drv.rt_ext_mut() {
         let bounds = rt.rt_io_bounds();
         io.rx_remaining = io.rx_remaining.min(bounds.max_rx_per_release);
         io.tx_remaining = io.tx_remaining.min(bounds.max_tx_per_release);
+        *adapter_release_entered = true;
         rt.begin_release(io);
         if !cfg!(any(test, feature = "testing")) || bounds.max_tx_per_release != 0 {
             return true;
@@ -68,6 +74,7 @@ pub(crate) fn begin_step2_adapter_release(
             tx_remaining: budget.tx_remaining(),
         },
         live,
+        &mut false,
     );
     Some(if live {
         DriverTxCapOutcome::Installed

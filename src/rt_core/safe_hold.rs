@@ -31,6 +31,27 @@ use crate::supervisor::{
     PANIC_DISABLE_TIMEOUT, THERMAL_FEEDBACK_FRESHNESS_LIMIT,
 };
 
+struct SafeHoldDriverRelease<'a> {
+    driver: &'a mut dyn ArmDriver,
+    adapter_release_entered: bool,
+    legacy_deadline_staged: bool,
+}
+
+impl Drop for SafeHoldDriverRelease<'_> {
+    fn drop(&mut self) {
+        if self.adapter_release_entered || self.legacy_deadline_staged {
+            if std::thread::panicking() {
+                // Preserve the original panic for the outer SAFE-HOLD boundary.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    end_driver_release(self.driver);
+                }));
+            } else {
+                end_driver_release(self.driver);
+            }
+        }
+    }
+}
+
 /// The shared admission fence for ordinary mutations. Safety and observation paths
 /// may still run while it is closed.
 #[inline]
@@ -531,8 +552,13 @@ impl SafeHoldBuffers {
 
         // 2. Zero-alloc live RX intake across all supported drivers (Damiao, RobStride, Feetech).
         let rx_deadline = drv_cap.min(drv_now + crate::rt_core::ops::RX_TIME_BUDGET);
+        let mut release = SafeHoldDriverRelease {
+            driver: drv,
+            adapter_release_entered: false,
+            legacy_deadline_staged: false,
+        };
         let adapter_meters_io = begin_driver_release(
-            drv,
+            release.driver,
             ReleaseIo {
                 release_seq: driver_release_seq,
                 tx_cutoff: drv_cap,
@@ -540,7 +566,10 @@ impl SafeHoldBuffers {
                 tx_remaining: ledger.tx_remaining(),
             },
             true,
+            &mut release.adapter_release_entered,
         );
+        release.legacy_deadline_staged = !adapter_meters_io;
+        let drv = &mut *release.driver;
         if !adapter_meters_io {
             drv.tx_mut().sync_release_budget_limits(ledger.rx_remaining(), ledger.tx_remaining());
         }
@@ -689,7 +718,7 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            end_driver_release(drv);
+            drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
@@ -863,7 +892,7 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        end_driver_release(drv);
+        drop(release);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 
@@ -1072,3 +1101,6 @@ impl SafeHoldBuffers {
         outcome
     }
 }
+
+#[cfg(test)]
+mod release_tests;
