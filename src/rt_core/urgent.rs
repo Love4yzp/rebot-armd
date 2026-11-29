@@ -33,6 +33,7 @@ pub const URGENT_STOP_CAPACITY: usize = 64;
 #[derive(Debug, Default)]
 pub struct EstopState {
     word: AtomicU64,
+    safe_hold_gate: AtomicU64,
 }
 
 impl EstopState {
@@ -40,7 +41,7 @@ impl EstopState {
 
     #[inline]
     pub const fn new() -> Self {
-        Self { word: AtomicU64::new(0) }
+        Self { word: AtomicU64::new(0), safe_hold_gate: AtomicU64::new(0) }
     }
 
     #[inline]
@@ -77,6 +78,16 @@ impl EstopState {
     #[inline]
     pub fn latch(&self) {
         self.word.fetch_or(Self::LATCH_BIT, Ordering::SeqCst);
+    }
+
+    /// Called by the sole writer before its first detached hold release.
+    /// Requests still advance the receipt generation. Driver stamps stay fixed
+    /// because every subsequent output is already subject to the detached loop.
+    pub(crate) fn enter_safe_hold(&self) {
+        if self.safe_hold_gate.load(Ordering::Relaxed) == 0 {
+            self.latch();
+            self.safe_hold_gate.store(self.requested_count() + 1, Ordering::Release);
+        }
     }
 
     /// Atomically returns `(generation, latched)` from a single load.
@@ -213,6 +224,13 @@ impl EstopRequestedSource {
         }
     }
 
+    fn safe_hold_generation(&self) -> Option<u64> {
+        match self {
+            Self::Packed(state) => state.safe_hold_gate.load(Ordering::Acquire).checked_sub(1),
+            Self::Raw(_) => None,
+        }
+    }
+
     #[inline]
     fn is_latched(&self) -> bool {
         match self {
@@ -331,7 +349,8 @@ impl EstopGate {
     /// tick has not applied it yet.
     #[inline]
     pub fn pending(&self) -> bool {
-        self.requested.generation() != self.applied.load(Ordering::SeqCst)
+        (self.requested.safe_hold_generation().is_none()
+            && self.requested.generation() != self.applied.load(Ordering::SeqCst))
             || self.stops.as_ref().is_some_and(StopRequests::pending)
     }
 
@@ -351,7 +370,7 @@ impl EstopGate {
             .owner_stop_gen
             .as_ref()
             .map_or(0, |a| a.load(Ordering::SeqCst));
-        (self.requested.generation(), req_stop.max(own_stop))
+        (self.requested.safe_hold_generation().unwrap_or_else(|| self.requested.generation()), req_stop.max(own_stop))
     }
 
     /// Current live unfenced lease generation (`0` when no lease gate is attached, no active

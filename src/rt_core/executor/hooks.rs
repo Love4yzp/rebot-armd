@@ -115,6 +115,8 @@ pub struct PersistTestHooks {
     pub fail_init: Option<bool>,
     /// Simulates `armd-control` thread spawn failure before ownership is sent to the thread.
     pub fail_control_spawn: bool,
+    /// Simulates `armd-rt-monitor` spawn failure before writer custody is transferred.
+    pub fail_monitor_spawn: bool,
     /// Injects a one-shot sleep inside the next release body (tests overrun + `skipped_releases`).
     pub release_delay_once: Option<Arc<Mutex<Option<Duration>>>>,
     /// Injects a one-shot sleep strictly AFTER StateHub publication, `tick_us` end mark,

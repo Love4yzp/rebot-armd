@@ -530,6 +530,7 @@ pub struct OwnerStatusResponse {
     pub thermal_state: &'static str,
     pub unheld_axis_mask: u64,
     pub hung_worker: bool,
+    pub writer_hung: bool,
     pub timeout_restore: Option<serde_json::Value>,
     pub legacy_only_routes: LegacyOnlyRoutes,
 }
@@ -555,6 +556,11 @@ pub async fn get_owner_status(
     let source = startup.startup_owner_source.get();
     let restore = startup.startup_timeout_restore.get();
     use crate::rt_core::safe_hold::SafeHoldReason;
+    let starting_writer = (effective == crate::model::EffectiveOwner::Transferring)
+        .then(|| startup.starting_writer.load_full())
+        .flatten();
+    let writer_hung = hold.writer_hung()
+        || starting_writer.as_ref().is_some_and(|progress| progress.hung());
     let hold_reason = match hold.reason() {
         SafeHoldReason::None => None,
         SafeHoldReason::ControlPanic => Some("control_panic"),
@@ -586,8 +592,9 @@ pub async fn get_owner_status(
         } else {
             "inactive"
         },
-        safe_hold_reason: hold_reason,
-        hold_unconfirmed: hold.holding_unconfirmed(),
+        safe_hold_reason: if writer_hung { Some("writer_hung") } else { hold_reason },
+        hold_unconfirmed: writer_hung || hold.holding_unconfirmed()
+            || starting_writer.as_ref().is_some_and(|progress| progress.hold_unconfirmed()),
         bus_loss_latched: hold.bus_loss_latched(),
         thermal_state: if hold.thermal_disable_confirmed() {
             "disable_confirmed"
@@ -597,7 +604,8 @@ pub async fn get_owner_status(
             "clear"
         },
         unheld_axis_mask: hold.unheld_axis_mask(),
-        hung_worker: hold.startup_worker_hung(),
+        hung_worker: hold.startup_worker_hung() || writer_hung,
+        writer_hung,
         timeout_restore: restore.map(|report| {
             let outcome = if !report.uncertain.is_empty() {
                 "delivery_uncertain"

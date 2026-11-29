@@ -101,7 +101,21 @@ impl SafeHoldEndpoint {
         }
     }
 
-    fn publish(&self, sample: SafeHoldSample) {
+    #[cfg(test)]
+    pub(super) fn with_spare_slots_pinned(&self, run: impl FnOnce()) {
+        let current = self.latest.load(Ordering::Acquire);
+        assert!(current < self.slots.len());
+        let spare_slots = [1, 2].map(|offset| &self.slots[(current + offset) % self.slots.len()]);
+        for slot in spare_slots {
+            slot.users.fetch_add(1, Ordering::Acquire);
+        }
+        run();
+        for slot in spare_slots {
+            slot.users.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn publish(&self, sample: SafeHoldSample) -> bool {
         let current = self.latest.load(Ordering::Relaxed);
         for (index, slot) in self.slots.iter().enumerate() {
             if index == current
@@ -117,10 +131,11 @@ impl SafeHoldEndpoint {
             unsafe { *slot.sample.get() = Some(sample) };
             slot.users.store(0, Ordering::Release);
             self.latest.store(index, Ordering::Release);
-            return;
+            return true;
         }
         // Two delayed readers can pin both spare slots. Keep the last coherent
         // sample and retry next tick without blocking the writer.
+        false
     }
 }
 
@@ -130,12 +145,12 @@ impl SafeHoldBuffers {
         ctrl: &SafeHoldControl,
         mut sample: SafeHoldSample,
         stop: u64,
-    ) {
+    ) -> bool {
         ctrl.endpoint.stops.mark_applied(stop);
         sample.stop_applied = stop;
         sample.estop_applied = self.confirmed_estop;
         sample.hold_tail_max = self.hold_tail_max;
-        ctrl.endpoint.publish(sample);
+        ctrl.endpoint.publish(sample)
     }
 
     pub(super) fn capture_sample(

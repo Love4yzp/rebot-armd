@@ -473,6 +473,12 @@ impl ArmSupervisor {
         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn test_estop_latched(&self) -> bool {
+        self.estop_state.is_latched()
+    }
+
     /// Test-only accessor for the monotonic lock-free E-stop request counter.
     #[doc(hidden)]
     #[cfg(any(test, feature = "testing"))]
@@ -507,6 +513,13 @@ impl ArmSupervisor {
         let CheckedEstopTicket { req, mode } = ticket;
         if let Some(route) = self.safety_route() {
             return self.wait_safe_hold_estop(route, req).await;
+        }
+        if self.detached_writer_exited() {
+            return Err(ArmError::Rejected {
+                status: 503,
+                code: "ESTOP_UNCONFIRMED".into(),
+                message: super::safe_hold_route::WRITER_EXITED.into(),
+            });
         }
         // Off-reader waiter registration / early-ACK resolution (never runs on WS reader).
         let wait = self
@@ -597,6 +610,14 @@ impl ArmSupervisor {
             .unwrap_or((SafetyState::EStop, 0))
     }
 
+    fn stop_writer_exited() -> ArmError {
+        ArmError::Rejected {
+            status: 503,
+            code: "STOP_UNCONFIRMED".into(),
+            message: super::safe_hold_route::WRITER_EXITED.into(),
+        }
+    }
+
     /// Non-blocking urgent-stop enqueue in `OWNER_EXECUTOR` mode so a WS receive loop can
     /// await the reply in `tokio::select!` without blocking subsequent `estop` frames on
     /// the same socket. Returns `Ok(None)` in `OWNER_LEGACY`.
@@ -615,6 +636,9 @@ impl ArmSupervisor {
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::try_enqueue_executor_urgent_stop");
         if self.safety_route().is_some() {
             return Ok(None);
+        }
+        if self.writer_marked_exited() {
+            return Err(Self::stop_writer_exited());
         }
         match self.owner_mode() {
             OWNER_LEGACY => Ok(None),
@@ -669,6 +693,9 @@ impl ArmSupervisor {
         if let Some(route) = self.safety_route() {
             return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
         }
+        if self.writer_marked_exited() {
+            return Err(Self::stop_writer_exited());
+        }
         match self.owner_mode() {
             OWNER_EXECUTOR => {
                 let h = self.executor_handle().ok_or_else(executor_unavailable)?;
@@ -714,6 +741,9 @@ impl ArmSupervisor {
                 drop(guard);
                 if let Some(route) = self.safety_route() {
                     return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
+                }
+                if self.writer_marked_exited() {
+                    return Err(Self::stop_writer_exited());
                 }
                 if self.owner_mode() == OWNER_EXECUTOR {
                     let h = self.executor_handle().ok_or_else(executor_unavailable)?;

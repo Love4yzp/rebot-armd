@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use super::*;
+use crate::rt_core::writer_monitor::{Phase, WriterProgress};
 
 /// How often a reader that waits for the next sample looks again.
 pub(super) const OBS_POLL: Duration = Duration::from_millis(1);
@@ -54,8 +55,12 @@ fn restore_startup_timeout_joints(
     targets: &[(usize, u32)],
     check: &dyn Fn() -> Result<(), crate::driver::ArmDriverError>,
     report: &mut crate::driver::StartupTimeoutRestoreReport,
+    progress: Option<&WriterProgress>,
 ) {
     for &(j, counts) in targets {
+        if let Some(progress) = progress {
+            progress.enter(Phase::Restore);
+        }
         let jname = config.joint_names.get(j).cloned().unwrap_or_else(|| format!("J{}", j + 1));
         let result = check().and_then(|()| drv.reconcile_startup_timeout(j, counts, &mut || check()));
         let write = match result {
@@ -127,13 +132,14 @@ impl SupervisorInner {
     /// Each write requires fresh whole-arm rest and disarm evidence. Startup ACK and readback
     /// are advisory. The enable handshake verifies TIMEOUT before energizing the arm.
     pub fn startup_restore_motor_timeout(&mut self) -> crate::driver::StartupTimeoutRestoreReport {
-        self.startup_restore_motor_timeout_until(None, &|| false)
+        self.startup_restore_motor_timeout_until(None, &|| false, None)
     }
 
     pub(crate) fn startup_restore_motor_timeout_until(
         &mut self,
         deadline: Option<Instant>,
         cancelled: &dyn Fn() -> bool,
+        progress: Option<&WriterProgress>,
     ) -> crate::driver::StartupTimeoutRestoreReport {
         let mut report = crate::driver::StartupTimeoutRestoreReport::default();
         let Some(expected_list) = self.config.expected_timeout_counts.as_ref() else {
@@ -203,7 +209,7 @@ impl SupervisorInner {
                 drv.set_tx_release_deadline(Some(cutoff));
             }
             let restore = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                restore_startup_timeout_joints(config, drv, &targets, &check, &mut report);
+                restore_startup_timeout_joints(config, drv, &targets, &check, &mut report, progress);
             }));
             if deadline.is_some() {
                 drv.set_tx_release_deadline(None);
@@ -213,8 +219,14 @@ impl SupervisorInner {
             }
             // Cold-boot proof requires a fresh all-axis read-only probe after commissioning.
             if check().is_ok() {
+                if let Some(progress) = progress {
+                    progress.enter(Phase::DisarmProof);
+                }
                 disarmed_confirmed = reverify_startup_disarm_proof(drv, deadline);
                 if check().is_ok() {
+                    if let Some(progress) = progress {
+                        progress.enter(Phase::Probe);
+                    }
                     if let Ok(states) = drv.read_joint_states() {
                         let loads = drv.joint_loads_snapshot();
                         if !states.is_empty()

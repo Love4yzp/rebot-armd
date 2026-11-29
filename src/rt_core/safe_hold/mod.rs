@@ -77,6 +77,8 @@ pub use crate::model::SafeHoldReason;
 /// Callers off-control read status atomics and may request an explicit `ProcessExit` protective
 /// disable through [`Self::request_process_exit_disable`].
 pub struct SafeHoldControl {
+    pub(crate) progress: std::sync::Arc<super::writer_monitor::WriterProgress>,
+    pub(crate) starting_writer: arc_swap::ArcSwapOption<super::writer_monitor::WriterProgress>,
     pub(crate) endpoint: endpoint::SafeHoldEndpoint,
     epoch: Instant,
     active: AtomicBool,
@@ -121,6 +123,8 @@ impl Default for SafeHoldControl {
 impl SafeHoldControl {
     pub fn new() -> Self {
         Self {
+            progress: std::sync::Arc::new(super::writer_monitor::WriterProgress::new()),
+            starting_writer: arc_swap::ArcSwapOption::empty(),
             endpoint: endpoint::SafeHoldEndpoint::new(),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
@@ -221,8 +225,14 @@ impl SafeHoldControl {
             && self.ticks() == 0
     }
 
+    pub fn writer_hung(&self) -> bool {
+        self.progress.hung()
+    }
+
     pub fn holding_unconfirmed(&self) -> bool {
-        self.startup_worker_hung() || self.holding_unconfirmed.load(Ordering::Acquire)
+        self.startup_worker_hung()
+            || self.holding_unconfirmed.load(Ordering::Acquire)
+            || self.progress.hold_unconfirmed()
     }
 
     #[inline]
@@ -410,7 +420,7 @@ impl SafeHoldBuffers {
         {
             es.latch();
             let requested = es.requested_count();
-            stopped = requested > applied.fetch_max(requested, Ordering::SeqCst);
+            applied.fetch_max(requested, Ordering::SeqCst);
         }
         if let Some(stops) = self.stop_requests.as_ref() {
             let requested = stops.current();
@@ -517,6 +527,10 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
+        let progress_entry = ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
+        if let Some(estop) = &self.estop_state {
+            estop.enter_safe_hold();
+        }
         let dof = self.dof.min(MAX_DOF);
         // 1. Conservative driver-clock-first release cap; reject expired cutoffs before staging.
         let Some(owner_cap) = release_deadline.checked_sub(self.tx_publish_margin) else {
@@ -797,8 +811,8 @@ impl SafeHoldBuffers {
         let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
-            // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
-            // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
+            // Retire normal-owner requests. Detached E-stop receipts are published
+            // only after the captured generation has a confirmed hold output.
             stopped_this_release |= self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
@@ -894,7 +908,7 @@ impl SafeHoldBuffers {
         if estop_hold_sent && !hold_tx_failed {
             self.confirmed_estop = self.confirmed_estop.max(estop_request);
         }
-        if all_bus_fresh {
+        let has_hold_evidence = if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
             // - no required arm axis failed/deferred (`hold_tx_failed`),
@@ -907,7 +921,10 @@ impl SafeHoldBuffers {
                 || hold_outcome_incomplete
                 || zero_arm_frames;
             ctrl.holding_unconfirmed.store(unconfirmed, Ordering::Release);
-        }
+            !unconfirmed && sent_hold_mask != 0
+        } else {
+            false
+        };
         if let Some(ref mut sh) = shadow {
             // One checkpoint per tick; with no hold attempted both masks are empty.
             let checkpoint_now = drv.clock_now();
@@ -930,7 +947,10 @@ impl SafeHoldBuffers {
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
         self.hold_tail_max = self.hold_tail_max.max(now_fn().saturating_duration_since(hold_started_at));
-        self.publish_sample(ctrl, sample, stop_request);
+        let published = self.publish_sample(ctrl, sample, stop_request);
+        if published && has_hold_evidence && !ctrl.holding_unconfirmed.load(Ordering::Acquire) {
+            ctrl.progress.confirm_hold(progress_entry);
+        }
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

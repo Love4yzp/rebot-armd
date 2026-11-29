@@ -9,7 +9,7 @@ use armd::driver::{
 };
 use armd::model::{ArmConfig, JointState};
 use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, StartupRaceHooks};
-use armd::supervisor::{OWNER_FAILED, OWNER_TRANSFERRING};
+use armd::supervisor::{OWNER_FAILED, OWNER_LEGACY, OWNER_TRANSFERRING};
 use armd::transport::MockClock;
 use armd::ArmSupervisor;
 
@@ -46,6 +46,7 @@ struct Counts {
     disable: AtomicUsize,
     process_exit: AtomicUsize,
     exchanges: AtomicUsize,
+    rt_preflights: AtomicUsize,
 }
 
 struct Driver {
@@ -58,6 +59,7 @@ struct Driver {
 }
 
 enum Restore {
+    Match,
     Panic,
     Block(Arc<Barrier>),
 }
@@ -92,6 +94,7 @@ impl ArmDriver for Driver {
         self.counts.exchanges.fetch_add(1, Ordering::Relaxed);
         check()?;
         match self.restore.as_ref().unwrap() {
+            Restore::Match => Ok(StartupTimeoutOutcome::AlreadyMatches),
             Restore::Panic => panic!("injected panic inside restore exchange"),
             Restore::Block(barrier) if joint == 0 => {
                 barrier.park();
@@ -110,6 +113,9 @@ impl ArmDriver for Driver {
     }
 
     fn supports_rt_executor(&self) -> Result<(), &'static str> {
+        if std::thread::current().name() == Some("armd-control") {
+            self.counts.rt_preflights.fetch_add(1, Ordering::Relaxed);
+        }
         if self.refuse_preflight {
             self.barrier.as_ref().unwrap().park();
             return Err("injected preflight refusal");
@@ -430,6 +436,35 @@ async fn startup_panic_drops_disarmed_driver_and_retains_energized_driver() {
     }
 }
 
+#[tokio::test]
+async fn monitor_spawn_failure_refuses_transfer_before_writer_preflight() {
+    for energized in [false, true] {
+        let (supervisor, counts, _) = fixture(None, false, energized);
+        let Err(error) = supervisor
+            .start_executor_with_hooks(
+                ExecutorConfig::for_tests(Duration::from_millis(20)),
+                PersistTestHooks {
+                    fail_monitor_spawn: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            panic!("a control writer started without a monitor");
+        };
+        let message = error.to_string();
+        assert!(message.contains("failed to spawn armd-rt-monitor"));
+        assert!(message.contains("check OS thread limits and retry"));
+        assert_eq!(supervisor.owner_mode(), OWNER_LEGACY);
+        assert!(supervisor.executor_handle().is_none());
+        assert!(!supervisor.internal_fault_fenced());
+        assert!(!supervisor.test_estop_latched());
+        assert_eq!(counts.rt_preflights.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
+        assert_no_commands(&counts);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn safety_fence_during_transfer_prevents_activation_without_disable() {
     let barrier = Arc::new(Barrier::default());
@@ -462,6 +497,40 @@ fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Ar
         .legacy_safe_hold_control()
         .request_startup_timeout_restore();
     (supervisor, counts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_watchdog_allows_activation_wait_inside_timeout_restore_deadline() {
+    let (supervisor, counts) = restore_fixture(Restore::Match, false);
+    let barrier = Arc::new(Barrier::default());
+    let activation = barrier.clone();
+    hooks(&supervisor, MockClock::new(), move |final_check| {
+        if !final_check {
+            activation.park();
+        }
+    });
+    let caller = {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move {
+            supervisor
+                .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+                .await
+        })
+    };
+    until(|| barrier.entered.load(Ordering::Acquire)).await;
+    // The old staging phase timed out at 590 ms. This activation wait fits
+    // within the startup deadline extended by pending TIMEOUT restoration.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mode_while_waiting = supervisor.owner_mode();
+    let fenced_while_waiting = supervisor.internal_fault_fenced();
+    let estop_while_waiting = supervisor.test_estop_latched();
+    barrier.release();
+    let handle = caller.await.unwrap().expect("activate within startup deadline");
+    handle.stop_and_join();
+    assert_eq!(mode_while_waiting, OWNER_TRANSFERRING);
+    assert!(!fenced_while_waiting);
+    assert!(!estop_while_waiting);
+    assert!(counts.exchanges.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,6 +584,66 @@ async fn blocked_restore_returning_after_deadline_does_not_start_another_exchang
     until(|| counts.closes.load(Ordering::Relaxed) == 1).await;
     assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
     assert_no_commands(&counts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_watchdog_fences_blocked_commissioning_and_keeps_driver_custody() {
+    use armd::rt_core::executor::STARTUP_RESTORE_BUDGET;
+
+    let barrier = Arc::new(Barrier::default());
+    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()), true);
+    let caller = {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move {
+            supervisor
+                .start_executor_with_hooks(
+                    ExecutorConfig::for_tests(Duration::from_millis(20)),
+                    PersistTestHooks {
+                        // Give the real watchdog time to diagnose the blocked
+                        // restore before the caller's startup deadline fires.
+                        panic_disable_timeout: Some(Duration::from_secs(3)),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+    };
+    until(|| barrier.entered.load(Ordering::Acquire)).await;
+    let observation = tokio::time::timeout(STARTUP_RESTORE_BUDGET + Duration::from_secs(2), async {
+        loop {
+            let axum::Json(status) =
+                armd::api::rest::get_owner_status(axum::extract::State(supervisor.clone())).await;
+            if status.writer_hung {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let fenced_while_blocked = supervisor.internal_fault_fenced();
+    let estop_while_blocked = supervisor.test_estop_latched();
+    let caller_waiting = !caller.is_finished();
+    barrier.release();
+    let status = observation.expect("watchdog reports the blocked commissioning exchange");
+    assert_eq!(status.effective_owner, "transferring");
+    assert!(status.hold_unconfirmed);
+    assert!(fenced_while_blocked);
+    assert!(estop_while_blocked);
+    assert!(caller_waiting);
+
+    assert!(caller.await.unwrap().is_err());
+    until(|| supervisor.is_detached_safe_hold_active()).await;
+    assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
+    assert_no_commands(&counts);
+    assert_eq!(
+        supervisor
+            .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(1))
+            .await,
+        armd::supervisor::PanicDisableOutcome::Confirmed,
+    );
+    assert_eq!(counts.disable.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.process_exit.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
