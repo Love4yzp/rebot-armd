@@ -651,7 +651,7 @@ async function runScenario9OwnerHonesty(browserInst) {
             // Ensure arm is Armed + torqued so torque precondition is satisfied.
             await ensureArmedUnleased(port, page);
 
-            // Open Settings -> Gripper calibration: #gb-run offers the empty-jaw confirmation.
+            // Open Settings -> Gripper calibration: #gb-run is available on the executor.
             await page.click('#btn-sset');
             await waitShown(page, '#sset', 3000);
             await page.click('#tool-gripper');
@@ -674,13 +674,8 @@ async function runScenario9OwnerHonesty(browserInst) {
             assert.notEqual(gbInfo.ariaDisabled, 'true', `${tag}: #gb-run must be accessible`);
             assert.equal(gbInfo.whyText, '', `${tag}: legacy explanation must be absent`);
             assert(gbInfo.sw <= gbInfo.iw, `${tag}: horizontal overflow in gtool (${gbInfo.sw} > ${gbInfo.iw})`);
-            const markGb = rec.mark();
-            await page.click('#gb-run');
-            await waitFn(page, () => document.getElementById('gb-run')?.textContent === t('gb.confirm'), null, 3000);
-            assert.equal(rec.commands('/api/v1/action/gripper_calibrate', markGb).length, 0, `${tag}: first click must only request confirmation`);
-            await page.evaluate(() => { GB.armedUntil = 0; gtRender(); });
 
-            const strokeShot = path.join(SHOT_DIR, `owner_executor_stroke_available_${lang.code}_${vp.tag}.png`);
+            const strokeShot = path.join(SHOT_DIR, `owner_executor_stroke_gated_${lang.code}_${vp.tag}.png`);
             await page.screenshot({ path: strokeShot });
             log(`Saved screenshot: ${strokeShot}`);
             await page.click('#gtool-close');
@@ -1084,6 +1079,29 @@ async function runScenario9OwnerHonesty(browserInst) {
   log('PASS Scenario 9: owner status, OWNER_FAILED/startup_fallback banners, and executor/legacy feature gating verified (zh/en, 390/1024).');
 }
 
+async function testExecutorStrokeConfirmation(browserInst) {
+  const port = await allocFreePort();
+  const proc = await spawnArmd(port, ['--config', B601_CONFIG, '--no-operator-auth']);
+  try {
+    const { ctx, page, rec } = await newCockpit(browserInst, port);
+    try {
+      await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+      await waitForCockpitLive(page);
+      await waitFn(page, () => S.ownerDiag?.effective_owner === 'executor', null, 5000);
+      await ensureArmedUnleased(port, page);
+      await page.click('#btn-sset');
+      await waitShown(page, '#sset', 3000);
+      await page.click('#tool-gripper');
+      await waitShown(page, '#gtool', 3000);
+
+      const mark = rec.mark();
+      await page.click('#gb-run');
+      await waitFn(page, () => document.getElementById('gb-run')?.textContent === t('gb.confirm'), null, 3000);
+      assert.equal(rec.commands('/api/v1/action/gripper_calibrate', mark).length, 0);
+    } finally { await ctx.close(); }
+  } finally { await killArmd(proc); }
+}
+
 async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   log(`ARMD_BIN=${ARMD_BIN} | SHOT_DIR=${SHOT_DIR}`);
@@ -1099,6 +1117,11 @@ async function main() {
 
     if (process.env.ONLY_OWNER_HONESTY === '1') {
       await runScenario9OwnerHonesty(browser);
+      return;
+    }
+
+    if (process.env.ONLY_STROKE_CONFIRMATION === '1') {
+      await testExecutorStrokeConfirmation(browser);
       return;
     }
 
@@ -2321,8 +2344,9 @@ async function main() {
     await killArmd(armdAuth);
     armdAuth = null;
     await runScenario9OwnerHonesty(browser);
+    await testExecutorStrokeConfirmation(browser);
 
-    log('ALL 9 COCKPIT LEASE & OWNER HONESTY PLAYWRIGHT E2E SCENARIOS PASSED!');
+    log('ALL COCKPIT LEASE, OWNER HONESTY, AND STROKE CONFIRMATION TESTS PASSED!');
   } finally {
     await cleanup();
   }
