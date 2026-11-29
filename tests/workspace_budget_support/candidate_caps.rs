@@ -15,8 +15,8 @@ use armd::safety::FaultCode;
 use armd::tracking::{JointTrackingConfig, TrackingStrategy};
 use std::time::{Duration, Instant};
 
-#[test]
-fn t1_bridge_needing_subdivision_is_stale_until_feedback_converges_and_a_fresh_plan_installs() {
+pub(super) fn subdivided_bridge_fixture() -> (armd::model::ArmConfig, [f32; 7], [f32; 7], [f32; 7])
+{
     let mut cfg = base_cfg();
     let mut start = INSPECT;
     start[0] = 0.009;
@@ -47,6 +47,13 @@ fn t1_bridge_needing_subdivision_is_stale_until_feedback_converges_and_a_fresh_p
         max_m: [p[0] + 0.01, p[1] + 0.0005, p[2] + 0.01],
     }];
 
+    (cfg, start, measured, goal)
+}
+
+#[test]
+fn t1_bridge_needing_subdivision_is_stale_until_feedback_converges_and_a_fresh_plan_installs() {
+    let (cfg, start, measured, goal) = subdivided_bridge_fixture();
+    let ws = cfg.workspace.as_ref().unwrap();
     // Establish independently that the full linear cell is unresolved and the walk reaches cell two.
     let mut bufs = EvalBufs::default();
     bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
@@ -299,4 +306,88 @@ fn t4_owner_release_installs_bridge_then_rejects_lead_and_brakes() {
         "T4 owner release bisections"
     );
     assert_eq!(fx.core.release_fk_evals_used(), 12, "T4 owner release FKs");
+}
+
+#[test]
+fn t4_preseeded_tracking_release_exact_counts() {
+    use super::t4_tracking_case;
+    use armd::SupervisorInner;
+
+    for label in ["119x6", "135x6", "183x6", "256x6", "256x8"] {
+        let (cfg, q0, p0, _, _) = t4_tracking_case(label);
+        let mut q_probe = q0.clone();
+        q_probe[1] += 0.02;
+        let up_sign = if cfg.arm_model.fk_f32(&q_probe).unwrap().p[2] > p0[2] {
+            1.0f32
+        } else {
+            -1.0f32
+        };
+        let mut q_up = q0.clone();
+        q_up[1] += up_sign * 0.06;
+        let drv = OffsetFollowDriver::stationary(&q0, &vec![0.0; q0.len()]);
+        let mut inner = SupervisorInner::new(cfg.clone()).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        inner.rt_executor_owned = true;
+        let s0 = inner.current_admission_stamp();
+        inner
+            .check_admission(s0)
+            .and_then(|a| SupervisorInner::enable_torque(a))
+            .unwrap();
+        inner.commanded_positions = q0.clone();
+        inner.measured_positions = q0.clone();
+        inner.target_positions = q0.clone();
+        inner.prewarm_rt_buffers();
+        inner.tracking.seed(&q0);
+
+        let msnap = MotionPlanSnapshot::from_supervisor(&inner);
+        let plan = prepare_motion(&msnap, &MotionRequest::jog(q_up.clone(), Some(0.4), None))
+            .expect("T4 off-thread prepare");
+        inner.measured_positions[0] += 1e-4; // distinct bridge
+
+        let s1 = inner.current_admission_stamp();
+        let boot = inner.boot_id();
+        let (installed, heap) = count_release_heap(|| {
+            inner.begin_release_cert_budget();
+            let installed = install_jog_at(
+                &mut inner,
+                s1,
+                &plan.slot,
+                plan.heap_traj,
+                None,
+                false,
+                boot,
+                Instant::now(),
+            );
+            inner.tick_control(0.02);
+            inner.end_release_cert_budget();
+            installed
+        });
+        installed.unwrap_or_else(|e| panic!("T4({label}): install_jog_at MUST succeed, got {e:?}"));
+        assert_eq!(
+            heap,
+            AllocCounts::ZERO,
+            "T4({label}): release allocations and frees"
+        );
+
+        assert_eq!(
+            inner.release_cert_cells_used(),
+            1,
+            "T4({label}): bridge cells"
+        );
+        assert_eq!(
+            inner.release_raw_cert_cells_used(),
+            1,
+            "T4({label}): evaluated bridge cells"
+        );
+        // Three bridge points and two pairs of lead endpoints (previous and fresh feedback).
+        assert_eq!(
+            inner.release_fk_evals_used(),
+            7,
+            "T4({label}): release point FKs"
+        );
+        assert_eq!(
+            inner.tracking.last_tick_sweep_evals, 0,
+            "T4({label}): tracking needs no bisections"
+        );
+    }
 }
