@@ -1,6 +1,31 @@
 use crate::driver::{CommissioningExt, JointModeExt};
 use super::*;
 
+#[test]
+fn sim_datagram_outcomes_preserve_failure_and_backpressure() {
+    use crate::driver::TxBatchOutcome;
+
+    assert_eq!(datagram_batch_outcome(MotorWriteOutcome::Sent), TxBatchOutcome::Complete);
+    assert_eq!(
+        datagram_batch_outcome(MotorWriteOutcome::Deferred),
+        TxBatchOutcome::Deferred { pending: 1 },
+    );
+    assert_eq!(
+        datagram_batch_outcome(MotorWriteOutcome::Failed),
+        TxBatchOutcome::Expired { dropped: 1, pending: 0 },
+    );
+    assert!(require_torque_send(MotorWriteOutcome::Sent).is_ok());
+    assert!(matches!(
+        require_torque_send(MotorWriteOutcome::Deferred),
+        Err(ArmDriverError::TxDeferred { pending: 1 }),
+    ));
+    assert!(matches!(
+        require_torque_send(MotorWriteOutcome::Failed),
+        Err(ArmDriverError::Transport(crate::transport::TransportError::Io(err)))
+            if err.raw_os_error() == Some(libc::EIO)
+    ));
+}
+
 /// Fake simulator: a UDP socket the driver is connected to.
 struct Peer { socket: UdpSocket, armd: Option<SocketAddr>, hello_nonce: Option<u64> }
 

@@ -560,7 +560,7 @@ impl SimArmDriver {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<(crate::driver::HoldPassReport, u64), ArmDriverError> {
-        use crate::driver::{HoldPassReport, JointHoldStatus, TxBatchOutcome};
+        use crate::driver::{HoldPassReport, JointHoldStatus};
         if self.torque_hs.is_some() {
             return Err(ArmDriverError::Protocol("torque transition pending: no hold before its confirmation".into()));
         }
@@ -628,11 +628,7 @@ impl SimArmDriver {
             Err(err) => return Err(err),
         };
         report.sent_any = outcome == MotorWriteOutcome::Sent;
-        report.outcome = match outcome {
-            MotorWriteOutcome::Sent => TxBatchOutcome::Complete,
-            MotorWriteOutcome::Deferred => TxBatchOutcome::Deferred { pending: 1 },
-            _ => TxBatchOutcome::Expired { dropped: 1, pending: 0 },
-        };
+        report.outcome = datagram_batch_outcome(outcome);
         for i in 0..dof {
             if (held_mask & (1u64 << i)) != 0 {
                 report.joint_status[i] = if outcome == MotorWriteOutcome::Deferred {
@@ -1157,11 +1153,8 @@ impl ArmDriver for SimArmDriver {
     fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<crate::driver::TxBatchOutcome, ArmDriverError> {
         use crate::driver::TxBatchOutcome;
         match self.send_joint_targets(targets) {
-            Ok((_, MotorWriteOutcome::Sent)) => Ok(TxBatchOutcome::Complete),
-            Ok((_, MotorWriteOutcome::Deferred)) | Err(ArmDriverError::TxDeferred { .. }) => {
-                Ok(TxBatchOutcome::Deferred { pending: 1 })
-            }
-            Ok(_) => Ok(TxBatchOutcome::Expired { dropped: 1, pending: 0 }),
+            Ok((_, outcome)) => Ok(datagram_batch_outcome(outcome)),
+            Err(ArmDriverError::TxDeferred { .. }) => Ok(TxBatchOutcome::Deferred { pending: 1 }),
             Err(err) => Err(err),
         }
     }
@@ -1454,6 +1447,15 @@ impl crate::driver::CommissioningExt for SimArmDriver {
             rx_at,
             queue_bound: Some(rx_at),
         })
+    }
+}
+
+fn datagram_batch_outcome(outcome: MotorWriteOutcome) -> crate::driver::TxBatchOutcome {
+    use crate::driver::TxBatchOutcome;
+    match outcome {
+        MotorWriteOutcome::Sent => TxBatchOutcome::Complete,
+        MotorWriteOutcome::Deferred => TxBatchOutcome::Deferred { pending: 1 },
+        _ => TxBatchOutcome::Expired { dropped: 1, pending: 0 },
     }
 }
 

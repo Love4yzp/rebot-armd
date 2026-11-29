@@ -535,7 +535,9 @@ fn failed_sim_torque_and_hold_sends_keep_their_dispatch_outcomes() {
     assert!(!driver.disable_frames_dispatched());
     assert!(!driver.torque_transition_pending());
 
-    release(&mut driver, 1, 1, cutoff);
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == armd::driver::RtWriterState::Confirmed);
+    release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
     let before = driver.test_owner_send_attempts();
     driver.test_fail_next_datagram();
     let report = driver.write_measured_hold_masked(0b111, &hold()).unwrap();
