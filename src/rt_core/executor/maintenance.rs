@@ -195,7 +195,9 @@ pub(super) struct MaintClientInner {
 impl MaintClientInner {
     pub(super) fn pop_all_replies(&mut self) {
         while let Ok(reply) = self.rep_rx.pop() {
-            self.in_flight = self.in_flight.saturating_sub(1);
+            if reply.id != 0 {
+                self.in_flight = self.in_flight.saturating_sub(1);
+            }
             // Explicitly drop returned payloads here on the off-RT caller/dispatcher thread.
             drop(reply.returned_offsets);
             drop(reply.returned_probe);
@@ -249,6 +251,9 @@ impl MaintClientInner {
 pub(crate) struct MaintClient {
     pub(super) inner: super::rt_gate::RtGuardedMutex<MaintClientInner>,
 }
+
+// Keep one reply credit available for the owner's retired sample pool at teardown.
+const MAINT_REQUEST_LIMIT: usize = MAINT_QUEUE_CAPACITY - 1;
 
 impl MaintClient {
     pub(super) fn new(
@@ -317,7 +322,7 @@ impl MaintClient {
                 drop(op);
                 return Err(OwnerError::Stopped);
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 drop(op);
                 return Err(OwnerError::QueueFull);
             }
@@ -386,7 +391,7 @@ impl MaintClient {
                 drop(op);
                 return Err(OwnerError::Stopped);
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 drop(op);
                 return Err(OwnerError::QueueFull);
             }
@@ -435,7 +440,7 @@ impl MaintClient {
             if g.closed || g.exited.load(Ordering::Acquire) || g.req_tx.is_abandoned() {
                 return Err((op, OwnerError::Stopped));
             }
-            if g.in_flight >= MAINT_QUEUE_CAPACITY || g.req_tx.is_full() {
+            if g.in_flight >= MAINT_REQUEST_LIMIT || g.req_tx.is_full() {
                 return Err((op, OwnerError::QueueFull));
             }
             let id = g.next_id;

@@ -37,7 +37,35 @@ pub(crate) struct CalibrationRun {
     pub(crate) finish: Option<(crate::rt_core::requests::actions::ActionStamp, bool)>,
 }
 
+pub(crate) const MOVE_SAMPLES_SPARE_LIMIT: usize = crate::supervisor::GRIPPER_BASELINE_PENDING_MAX + 2;
+
 impl SupervisorInner {
+    /// The spare pool has one reserved slot for a sample returned after a maintenance refill.
+    /// Only the active gripper motion can produce a completed record. Its next sample must
+    /// borrow from this same pool, so two excess samples cannot accumulate.
+    pub(crate) fn recycle_or_retire_move_samples(&mut self, mut samples: MoveSamples) {
+        samples.reset();
+        debug_assert!(self.move_samples_spares.len() <= MOVE_SAMPLES_SPARE_LIMIT);
+        debug_assert!(self.move_samples_spares.capacity() > MOVE_SAMPLES_SPARE_LIMIT);
+        self.move_samples_spares.push(samples);
+    }
+
+    pub(crate) fn refill_move_samples_spares(&mut self, fresh: &mut Vec<MoveSamples>) {
+        if self.move_samples_spares.len() > MOVE_SAMPLES_SPARE_LIMIT {
+            if fresh.len() < fresh.capacity() {
+                fresh.push(self.move_samples_spares.pop().unwrap());
+            } else if let Some(incoming) = fresh.last_mut() {
+                // A full reply can exchange a sample. The replacement stays in the reserved slot.
+                std::mem::swap(incoming, self.move_samples_spares.last_mut().unwrap());
+            }
+            return;
+        }
+        while self.move_samples_spares.len() < MOVE_SAMPLES_SPARE_LIMIT {
+            let Some(samples) = fresh.pop() else { break; };
+            self.move_samples_spares.push(samples);
+        }
+    }
+
     pub(crate) fn record_executor_calibration_stroke(
         &mut self,
         action: Option<u64>,
@@ -56,7 +84,7 @@ impl SupervisorInner {
                 return;
             }
         }
-        self.recycle_move_samples_rt(record.samples);
+        self.recycle_or_retire_move_samples(record.samples);
     }
 }
 

@@ -1027,7 +1027,7 @@ impl RtExecutorHandle {
         &self,
     ) -> Result<BaselineTakeReply, OwnerError> {
         let fresh_pending = Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX);
-        let mut fresh_samples = Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX);
+        let mut fresh_samples = Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX + 1);
         for _ in 0..crate::supervisor::GRIPPER_BASELINE_PENDING_MAX {
             fresh_samples.push(crate::gripper_baseline::MoveSamples::default());
         }

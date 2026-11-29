@@ -228,6 +228,19 @@ impl ControlState {
     /// retired stop payloads / retired trajectories / retired macro runs into their reclaim rings
     /// or lock-free `offload_reclaim_tx` so nothing drops on RT.
     pub(super) fn drain_estop_and_retired_stopped(&mut self, core: &mut SupervisorInner, now: Instant) {
+        if core.move_samples_spares.len() > crate::gripper_calib::executor::MOVE_SAMPLES_SPARE_LIMIT {
+            // The maintenance client reserves one reply slot for this teardown payload.
+            self.push_maint_reply_or_offload(MaintReply {
+                id: 0,
+                result: MaintenanceResult::Stopped,
+                returned_offsets: None,
+                returned_probe: None,
+                returned_driver_config_error: None,
+                returned_pending: None,
+                returned_samples: Some(std::mem::take(&mut core.move_samples_spares)),
+                returned_baseline: None,
+            });
+        }
         self.emit_estop_ack_if_advanced(core);
         while let Some(ack) = core.pending_estop_acks.pop_front() {
             self.estop_overflow_gen.fetch_max(ack.last_gen, Ordering::Release);
@@ -649,10 +662,7 @@ impl ControlState {
                     std::mem::replace(&mut core.gripper_baseline_pending, fresh_pending)
                 };
                 // Replenish preallocated `MoveSamples` spares without RT allocation or deallocation.
-                while core.move_samples_spares.len() < core.move_samples_spares.capacity() {
-                    let Some(s) = fresh_samples.pop() else { break; };
-                    core.move_samples_spares.push(s);
-                }
+                core.refill_move_samples_spares(&mut fresh_samples);
                 returned_samples = Some(fresh_samples);
                 let tool = &core.config.active_tool;
                 let stroke = core
@@ -722,10 +732,7 @@ impl ControlState {
                     Ok(core.take_executor_calibration_stroke(action, child_seq))
                 };
                 if matches!(stroke, Ok(Some(_))) {
-                    while core.move_samples_spares.len() < core.move_samples_spares.capacity() {
-                        let Some(samples) = fresh_samples.pop() else { break; };
-                        core.move_samples_spares.push(samples);
-                    }
+                    core.refill_move_samples_spares(&mut fresh_samples);
                 }
                 returned_samples = Some(fresh_samples);
                 MaintenanceResult::CalibrationStrokeTaken(stroke)

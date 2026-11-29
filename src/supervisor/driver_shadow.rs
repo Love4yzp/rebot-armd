@@ -68,7 +68,7 @@ impl SupervisorInner {
     /// Queue a replaced `MacroRun` for off-thread drop when owned by the RT executor
     /// (prevents dropping heap-backed `phase` / `SubState::Failed` strings on `armd-control`).
     pub(crate) fn retire_macro_run(&mut self, mut run: crate::macro_action::MacroRun) {
-        if self.move_samples_spares.len() < self.move_samples_spares.capacity() {
+        if self.move_samples_spares.len() < crate::gripper_calib::executor::MOVE_SAMPLES_SPARE_LIMIT {
             if let Some(stroke) = run.calibration.as_mut().and_then(|cal| cal.stroke.take()) {
                 self.recycle_move_samples_rt(stroke.record.samples);
             }

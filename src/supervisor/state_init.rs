@@ -786,10 +786,10 @@ impl SupervisorInner {
 
     /// Prewarms the RT `move_samples_spares` pool and `gripper_motion_spare` box off-thread.
     pub(crate) fn prewarm_rt_gripper_spares(&mut self) {
-        let target_spares = GRIPPER_BASELINE_PENDING_MAX + 2;
-        if self.move_samples_spares.capacity() < target_spares {
+        let target_spares = crate::gripper_calib::executor::MOVE_SAMPLES_SPARE_LIMIT;
+        if self.move_samples_spares.capacity() <= target_spares {
             self.move_samples_spares
-                .reserve(target_spares - self.move_samples_spares.len());
+                .reserve_exact(target_spares + 1 - self.move_samples_spares.len());
         }
         while self.move_samples_spares.len() < target_spares {
             self.move_samples_spares

@@ -196,3 +196,56 @@ fn stop_between_deferred_finish_admission_and_hold_acceptance_discards_candidate
     assert_eq!(owner.gripper_baseline_generation, 4);
     assert_eq!(owner.gripper_baseline.as_ref(), Some(&previous));
 }
+
+#[global_allocator]
+static ALLOC: crate::diagnostics::alloc::TimedAlloc = crate::diagnostics::alloc::TimedAlloc;
+
+#[test]
+fn orphan_and_duplicate_calibration_samples_retire_without_rt_heap_activity() {
+    use crate::diagnostics::alloc::{snapshot_counts, time_this_thread, AllocCounts};
+    use crate::gripper_baseline::Direction;
+
+    for duplicate in [false, true] {
+        let (mut owner, stamp, _) = staged_owner();
+        owner.prewarm_rt_gripper_spares();
+        let make_record = || {
+            let mut samples = MoveSamples::default();
+            samples.push(-0.5, 0.25, 0.5);
+            MoveRecord {
+                direction: Direction::Open,
+                start_rad: 0.0,
+                end_rad: -1.0,
+                samples,
+                calibration: true,
+            }
+        };
+        let action = stamp.parent_generation;
+        if duplicate {
+            owner.record_executor_calibration_stroke(Some(action), make_record(), 0.5, -1.0);
+        }
+        let returned = make_record();
+        let mut outgoing = Vec::with_capacity(1);
+        time_this_thread();
+        let before = snapshot_counts();
+        let positive_control = Box::new(std::hint::black_box([0_u8; 64]));
+        drop(std::hint::black_box(positive_control));
+        assert!(snapshot_counts().delta_since(before).dealloc > 0);
+
+        let before = snapshot_counts();
+        owner.record_executor_calibration_stroke(
+            Some(if duplicate { action } else { action + 1 }),
+            returned,
+            0.5,
+            -1.0,
+        );
+        assert_eq!(owner.move_samples_spares.len(), MOVE_SAMPLES_SPARE_LIMIT + 1);
+        owner.refill_move_samples_spares(&mut outgoing);
+        assert_eq!(snapshot_counts().delta_since(before), AllocCounts::ZERO);
+        assert_eq!(owner.move_samples_spares.len(), MOVE_SAMPLES_SPARE_LIMIT);
+        assert_eq!(outgoing.len(), 1);
+        assert!(outgoing[0].is_empty());
+        assert!(owner.gripper_baseline_pending.is_empty());
+        let original = owner.macro_run.as_ref().unwrap().calibration.as_ref().unwrap();
+        assert_eq!(original.stroke.is_some(), duplicate);
+    }
+}

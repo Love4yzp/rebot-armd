@@ -196,7 +196,7 @@ impl SupervisorInner {
                 // learned off the tick (gripper_calib::spawn_baseline_persister); capacity is reserved
                 self.gripper_baseline_pending.push(rec);
             } else if self.rt_executor_owned {
-                self.recycle_move_samples_rt(rec.samples);
+                self.recycle_or_retire_move_samples(rec.samples);
             }
         }
         if let Some(id) = approach_started {
