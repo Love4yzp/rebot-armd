@@ -570,9 +570,7 @@ async fn parity_sim_udp_loopback_and_damiao_and_router_allowlist() {
         .oneshot(armd::api::routes::build_legacy_only_rest_probe_request())
         .await
         .unwrap();
-    assert_eq!(legacy_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let body = axum::body::to_bytes(legacy_resp.into_body(), 4096).await.unwrap();
-    assert!(String::from_utf8_lossy(&body).contains("EXECUTOR_ROUTING_PENDING"), "{body:?}");
+    assert_eq!(legacy_resp.status(), StatusCode::NOT_FOUND);
 
     // Stage 3 §2 A1: `/api/v1/ws` is allowed through the executor gate (for WS E-stop and
     // urgent Stop); a plain HTTP GET without WS upgrade headers fails WebSocket extraction

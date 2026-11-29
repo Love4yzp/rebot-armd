@@ -314,8 +314,7 @@ async fn cli_startup_gate_allows_mock_and_rejects_non_mock_and_invalid_env() {
         None,
     )
     .await;
-    assert_eq!(legacy_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    assert!(legacy_resp.text().await.unwrap().contains("EXECUTOR_ROUTING_PENDING"));
+    assert_eq!(legacy_resp.status(), reqwest::StatusCode::NOT_FOUND);
 
     // Send SIGTERM and verify clean shutdown exit (0).
     // SAFETY: valid PID of child process spawned above.

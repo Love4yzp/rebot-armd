@@ -175,7 +175,7 @@ pub fn create_router_full_with_sandbox(
     let router = router.layer(axum::Extension(
         crate::policy_runtime::vision::embedding_hub_for_supervisor(&supervisor),
     ));
-    router
+    routes::gate_rest_router(router, supervisor.clone())
         .layer(axum::Extension(detector))
         .layer(axum::Extension(proxy::VisionCache::default()))
         .layer(axum::Extension(grasp))
@@ -183,7 +183,6 @@ pub fn create_router_full_with_sandbox(
         .layer(axum::Extension(diagnostics))
         .layer(axum::Extension(sandbox))
         .layer(axum::Extension(auth.clone()))
-        .layer(middleware::from_fn_with_state(supervisor.clone(), routes::dispatch_rest_gate))
         .layer(middleware::from_fn_with_state(auth, same_origin))
         .layer(TraceLayer::new_for_http())
         .with_state(supervisor)

@@ -288,16 +288,10 @@ async fn dual_owner_multiview_and_motion_action_rest_stubs_lease_contract() {
             with_lease.push((*path, v["code"].as_str().unwrap().to_string()));
         }
 
-        // 3) Remaining LegacyOnly REST route stays 503 EXECUTOR_ROUTING_PENDING on Executor.
+        // 3) The unregistered calibration POST falls through to the router.
         if owner == OwnerKind::Executor {
             let r = common::send_legacy_only_rest_probe(&http, &base, Some(&tok)).await;
-            assert_eq!(
-                r.status().as_u16(),
-                503,
-                "{} must fail closed on Executor",
-                armd::api::routes::LEGACY_ONLY_REST_PROBE.1
-            );
-            assert_eq!(r.json::<Value>().await.unwrap()["code"], "EXECUTOR_ROUTING_PENDING");
+            assert_eq!(r.status().as_u16(), 404);
             // GET /api/v1/diagnostics/power now serves live StateHub telemetry off-thread on Executor.
             let pwr = http.get(format!("{base}/api/v1/diagnostics/power")).send().await.unwrap();
             assert_eq!(pwr.status().as_u16(), 200, "/api/v1/diagnostics/power must be served on Executor");
