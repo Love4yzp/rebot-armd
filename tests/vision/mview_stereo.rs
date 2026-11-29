@@ -7,6 +7,7 @@
 //! - systematic: each view's image rendered with its principal point shifted by 1 px in a random
 //!   direction (a 1 px pose / calibration error per view; reported: it biases table and object
 //!   points alike, which `table_check` shows).
+#[path = "../render/mod.rs"]
 mod render;
 
 use armd::kinematics;
