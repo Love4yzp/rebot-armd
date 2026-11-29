@@ -846,3 +846,75 @@ impl CalibrationLoopFixture {
         assert_eq!(std::fs::read(&self.baseline_path).unwrap(), disk_before);
     }
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calibration_commit_persists_after_aborting_a_dequeued_old_write_waiter() {
+    use armd::gripper_baseline::FreeTorqueBaseline;
+    use armd::gripper_calib::{step_baseline_persister_once, step_baseline_persister_with_write_gate};
+    use armd::rt_core::executor::{MaintenanceOp, MaintenanceResult};
+
+    let fixture = CalibrationLoopFixture::new().await;
+    let (connection, generation) = fixture.acquire_lease().await;
+    assert!(matches!(
+        fixture.handle.call_maintenance_async(MaintenanceOp::MarkBaselineDirty).await.unwrap(),
+        MaintenanceResult::BaselineDirtyMarked,
+    ));
+    let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+    let (id, finish) = fixture.start_gated_worker(connection, generation).await;
+    let (dequeued, release) = armd::persist::arm_test_writer_pause(fixture.baseline_path.clone());
+    let sup = fixture.sup.clone();
+    let old = tokio::spawn(async move { step_baseline_persister_once(&sup).await });
+    tokio::task::spawn_blocking(move || dequeued.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("old job did not reach the disk writer");
+
+    finish.send(()).unwrap();
+    assert_eq!(fixture.wait_terminal(id).await.state.as_str(), "done");
+    let committed = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(committed.generation, before.generation + 1);
+    let data = committed.current.unwrap();
+    assert_eq!((data.open_moves, data.close_moves), (7, 7));
+    assert!(committed.dirty);
+
+    old.abort();
+    assert!(old.await.unwrap_err().is_cancelled());
+    let (contending, wait_contending) = tokio::sync::oneshot::channel();
+    let sup = fixture.sup.clone();
+    let new = tokio::spawn(async move {
+        step_baseline_persister_with_write_gate(
+            &sup,
+            move || contending.send(()).unwrap(),
+            async {},
+        )
+        .await
+    });
+    // Another test's persister may hold the authorization lock while awaiting the
+    // paused disk writer. Observe contention before the lock, then release the writer.
+    tokio::time::timeout(Duration::from_secs(5), wait_contending).await.unwrap().unwrap();
+    let old_bytes = std::fs::read(&fixture.baseline_path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<FreeTorqueBaseline>(&old_bytes).unwrap().data_snapshot(),
+        before.current.unwrap(),
+    );
+    assert!(fixture.handle.take_baseline_pending_async().await.unwrap().dirty);
+
+    release.send(()).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), new).await.unwrap().unwrap());
+    let identity = fixture.handle.baseline_identity();
+    let expected = FreeTorqueBaseline::from_data(
+        data,
+        Some(identity.tool_id.clone()),
+        Some(identity.tool_config_digest.clone()),
+        identity.follower.clone(),
+    );
+    assert_eq!(
+        std::fs::read(&fixture.baseline_path).unwrap(),
+        serde_json::to_string_pretty(&expected).unwrap().as_bytes(),
+    );
+    let after = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(after.generation, committed.generation);
+    assert_eq!(after.current, Some(data));
+    assert!(!after.dirty);
+}

@@ -474,6 +474,23 @@ pub fn clear_test_stage_pause() {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+static TEST_WRITER_PAUSE: std::sync::Mutex<Option<StagePauseHook>> = std::sync::Mutex::new(None);
+
+/// Pause a matching writer job after dequeue. Dropping the release sender also resumes it.
+#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
+pub fn arm_test_writer_pause(
+    path: PathBuf,
+) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let mut slot = TEST_WRITER_PAUSE.lock().unwrap();
+    assert!(slot.is_none());
+    *slot = Some((path, entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
 /// A write prepared under the supervisor lock and carried out after it is released.
 #[derive(Debug, Clone)]
 pub struct PendingWrite {
@@ -497,6 +514,18 @@ fn writer() -> &'static std::sync::Mutex<mpsc::Sender<Job>> {
             for Job { write, done } in rx {
                 #[cfg(any(test, feature = "testing"))]
                 {
+                    let pause = {
+                        let mut slot = TEST_WRITER_PAUSE.lock().unwrap();
+                        if slot.as_ref().is_some_and(|(path, _, _)| path == &write.path) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((_, entered, release)) = pause {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
                     let delay = TEST_WRITE_DELAY_MS.load(Ordering::Relaxed);
                     if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
                 }
