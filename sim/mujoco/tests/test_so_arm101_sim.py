@@ -23,8 +23,8 @@ def free_tcp_port() -> int:
         return s.getsockname()[1]
 
 
-def cmd(seq=1, enable=True, targets=None) -> bytes:
-    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "seq": seq, "enable": enable}
+def cmd(session: int, seq=1, enable=True, targets=None) -> bytes:
+    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "session": session, "seq": seq, "enable": enable}
     if targets is not None:
         msg["targets"] = targets
     return json.dumps(msg).encode()
@@ -74,14 +74,14 @@ def test_so101_server_udp_and_loads():
 
         # 6 valid targets
         targets_6 = [pos(0.05 * i) for i in range(6)]
-        sim.handle(cmd(seq=1, enable=True, targets=targets_6), ("127.0.0.1", 12345))
+        sim.handle(cmd(sim.session, seq=1, enable=True, targets=targets_6), ("127.0.0.1", 12345))
         assert sim.ack == 1
         assert sim.motors.enabled
         assert len(sim.motors.q_t) == 6
 
         # Mismatched 7 targets rejected
         rejected_before = sim.rejected
-        sim.handle(cmd(seq=2, targets=targets_6 + [pos(0.1)]), ("127.0.0.1", 12345))
+        sim.handle(cmd(sim.session, seq=2, targets=targets_6 + [pos(0.1)]), ("127.0.0.1", 12345))
         assert sim.rejected == rejected_before + 1
 
         # Step simulation and check state datagram
