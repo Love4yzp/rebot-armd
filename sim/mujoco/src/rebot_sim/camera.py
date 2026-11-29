@@ -377,12 +377,38 @@ def mask_cross_section(
     return round(angle_deg, 2), round(angle_conf, 3), round(grasp_width_px, 2)
 
 
+def _mask_hull(xs: np.ndarray, ys: np.ndarray, w: int, h: int) -> list[list[float]]:
+    """Convex hull of visible pixel cells, using only the left and right edges of each row."""
+    starts = np.r_[0, np.flatnonzero(np.diff(ys)) + 1]
+    ends = np.r_[starts[1:] - 1, len(xs) - 1]
+    points = sorted({
+        (int(x), int(y))
+        for start, end in zip(starts, ends)
+        for x in (xs[start], xs[end] + 1)
+        for y in (ys[start], ys[start] + 1)
+    })
+
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    hull = []
+    for ordered in (points, reversed(points)):
+        chain = []
+        for point in ordered:
+            while len(chain) >= 2 and cross(chain[-2], chain[-1], point) <= 0:
+                chain.pop()
+            chain.append(point)
+        hull.extend(chain[:-1])
+    return [[x / w, y / h] for x, y in hull]
+
+
 def detections(geom_ids: np.ndarray, scene, min_pixels: int = 20) -> list[dict]:
     """Ground-truth boxes of the scene objects (rebot-vision format) from a segmentation
     render at DETECTION_SIZE: the bounds of each object's visible pixels, so occlusion (by the
     gripper or another object) and the image edge are accounted for. Objects with fewer than
     `min_pixels` visible pixels are not reported. `angle_deg` / `angle_conf` / `grasp_width_px`
-    give the in-image orientation and grasp width of the object's mask (mask_cross_section)."""
+    give the in-image orientation and grasp width of the object's mask (mask_cross_section).
+    Blocks also report a normalized mask hull so their rotated footprint survives projection."""
     h, w = geom_ids.shape
     out = []
     for i, (obj, gid) in enumerate(zip(scene.objects, scene.geom_ids)):
@@ -402,6 +428,10 @@ def detections(geom_ids: np.ndarray, scene, min_pixels: int = 20) -> list[dict]:
                     "confidence": 0.99, "x": (n0 + n1) / 2, "y": (m0 + m1) / 2,
                     "w": round(n1 - n0, 4), "h": round(m1 - m0, 4), "pixels": int(len(xs)),
                     "angle_deg": angle, "angle_conf": conf, "grasp_width_px": round(grasp_width, 2)})
+        if obj.kind == "block":
+            contour = _mask_hull(xs, ys, w, h)
+            if len(contour) <= 128:  # armd detection contour vertex limit
+                out[-1]["contour"] = contour
     return out
 
 

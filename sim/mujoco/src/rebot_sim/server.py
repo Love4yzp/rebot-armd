@@ -334,6 +334,7 @@ class Simulator:
         detector_callable=None,
         detector_conf: float = 0.25,
         detector_iou: float = 0.45,
+        hold_start_pose: bool = False,
     ):
         self.robot = (robot or os.environ.get("REBOT_SIM_ROBOT") or "b601dm").lower()
         self.robot_id = normalize_robot_id(self.robot) or "b601dm"
@@ -389,6 +390,15 @@ class Simulator:
             self.tool_pack,
             self.objects,
         ) = self._build_world(scene=scene, tool=tool, objects=objects, seed=seed)
+        self._startup_hold = None
+        if hold_start_pose:
+            idx = self.motors.idx
+            qpos, qvel = idx.qpos, idx.qvel
+            if idx.right_qpos is not None:
+                joint = np.flatnonzero(self.model.jnt_qposadr == idx.right_qpos)[0]
+                qpos = np.append(qpos, idx.right_qpos)
+                qvel = np.append(qvel, self.model.jnt_dofadr[joint])
+            self._startup_hold = (self.data, qpos, qvel, self.data.qpos[qpos].copy())
         self.dr = SimDomainRandomizer(self.model, self.dr_config)
         self.dr_generation = 0
         self.dr_seed: int | None = None
@@ -569,6 +579,8 @@ class Simulator:
                 self.mode_seq = [seq] * self.motors.dof
             self.motors.set_enabled(enable)
             self.enable_seq = seq
+            if enable:
+                self._startup_hold = None
         if targets is not None:
             self.motors.set_targets(targets)
         if hold_targets is not None:
@@ -645,6 +657,12 @@ class Simulator:
                 self._resets.clear()
             self.motors.apply()
             mujoco.mj_step(self.model, self.data)
+            if self._startup_hold is not None:
+                data, qpos, qvel, start = self._startup_hold
+                if self.data is data:
+                    data.qpos[qpos] = start
+                    data.qvel[qvel] = 0
+                    mujoco.mj_forward(self.model, data)
             if hasattr(self.scene, "step_io"):
                 self.scene.step_io(self.data)
             shared, data = self.shared, self.data
@@ -2154,6 +2172,11 @@ def main(argv: list[str] | None = None) -> None:
         "--viewer", action="store_true", help="open the MuJoCo viewer (needs a display)"
     )
     parser.add_argument(
+        "--hold-start-pose",
+        action="store_true",
+        help="keep the initial arm pose until the first torque enable",
+    )
+    parser.add_argument(
         "--stats",
         type=float,
         default=0.0,
@@ -2615,6 +2638,7 @@ def main(argv: list[str] | None = None) -> None:
         detector_callable=args.detector_callable,
         detector_conf=args.detector_conf,
         detector_iou=args.detector_iou,
+        hold_start_pose=args.hold_start_pose,
     )
     print(
         f"rebot-sim listening on udp://{args.host}:{args.port} (session {sim.session})",
