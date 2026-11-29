@@ -3917,9 +3917,9 @@ fn install_move_joint_rt(
         }
     }
     let scope = checked_joints.map(crate::model::PlanningScope::from_mask);
+    let arm_n = inner.config.arm_dof().min(dof);
     // A static-load proof also requires the prepared arm velocity to remain fresh.
     if inner.static_load_check_active() {
-        let arm_n = inner.config.arm_dof().min(dof);
         if (0..arm_n).any(|i| (start_vel[i] - staged_v0[i]).abs() > 1e-3) {
             return Err(CommitRefusal::code("PLAN_STALE"));
         }
@@ -3927,7 +3927,6 @@ fn install_move_joint_rt(
             .check_static_load_endpoint_inline(&post_q[..dof], &tgt[..dof])
             .map_err(CommitRefusal::code)?;
     }
-    let arm_n = inner.config.arm_dof().min(dof);
     let (mut curve_q, mut curve_v) = (post_q, start_vel);
     curve_q[..arm_n].copy_from_slice(&start[..arm_n]);
     curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
@@ -5442,14 +5441,13 @@ fn install_macro_child_slot_rt(
                     .check_static_load_endpoint_inline(&cur_q[..dof], &tgt[..dof])
                     .map_err(CommitRefusal::code)?;
             }
-            let (mut cur_q, mut cur_v) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
+            let [mut cur_q, mut cur_v, zeros] = [[0.0f32; MAX_DOF]; 3];
             cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
             cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
             let arm_n = inner.config.arm_dof().min(dof);
             let (mut curve_q, mut curve_v) = (cur_q, cur_v);
             curve_q[..arm_n].copy_from_slice(&start_arr[..arm_n]);
             curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
-            let zeros = [0.0f32; MAX_DOF];
             let traj = crate::trajectory::MultiJointQuinticTrajectory::new(
                 &curve_q[..dof],
                 &curve_v[..dof],
