@@ -24,3 +24,5 @@ mod s4_damiao_forwarding;
 mod stage1a_so_arm101;
 mod stage2_feetech;
 mod stage3_so_arm101;
+
+mod rt_contract_conformance;

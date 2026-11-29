@@ -7,12 +7,17 @@ use crate::driver::can_servo::*;
 use crate::transport::{CanTransport, TransportError};
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
-    pub(in crate::driver::can_servo) fn write_estop_hold_bounded_impl(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+    pub(in crate::driver::can_servo) fn write_estop_hold_bounded_impl(
+        &mut self,
+        targets: &[JointTarget],
+        report_awaiting_first_fresh: bool,
+    ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.discard_pending_tx_stopped();
         self.last_hold_tx_sent_any = false;
         self.last_hold_tx_due_mask = 0;
         self.last_hold_tx_sent_mask = 0;
         self.last_expired_oldest_age = None;
+        self.rt_expired_hold_axis = None;
         self.last_tx_pf_status = PosForceTxStatus::Unobserved;
         if targets.len() != self.motor_ids.len() {
             self.reject_target_tx(MitFenceTripReason::PreflightRejected);
@@ -410,8 +415,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let start_stamp = self.current_stop_stamp();
             let _ = self.drop_stopped_hold_tx(start_stamp);
             let cleanup_now = self.now();
-            let (pre_dropped_stale, mut oldest_expired) =
-                self.pending_hold_tx.drop_stale(cleanup_now, self.tx_budget.frame_max_age);
+            let (pre_dropped_stale, mut oldest_expired, expired_axis) =
+                self.pending_hold_tx.drop_stale_with_axis(cleanup_now, self.tx_budget.frame_max_age);
+            self.rt_expired_hold_axis = expired_axis;
             if pre_dropped_stale > 0 {
                 crate::diagnostics::tick::record_tx_dropped_stale(pre_dropped_stale as u32);
             }
@@ -569,6 +575,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             let _ = self.pending_hold_tx.remove_at(idx);
                             let age = now.saturating_duration_since(entry.queued_at);
                             oldest_expired = Some(oldest_expired.map_or(age, |o| o.max(age)));
+                            self.rt_expired_hold_axis.get_or_insert(i);
                             dropped_stale_in_pass += 1;
                             crate::diagnostics::tick::record_tx_dropped_stale(1);
                         }
@@ -695,8 +702,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     return Err(ArmDriverError::PosForceTargetUnavailable { joint: refused_joint });
                 }
                 let post_now = self.now();
-                let (late_stale, late_oldest) =
-                    self.pending_hold_tx.drop_stale(post_now, self.tx_budget.frame_max_age);
+                let (late_stale, late_oldest, expired_axis) =
+                    self.pending_hold_tx.drop_stale_with_axis(post_now, self.tx_budget.frame_max_age);
+                self.rt_expired_hold_axis = self.rt_expired_hold_axis.or(expired_axis);
                 if late_stale > 0 {
                     dropped_stale_in_pass += late_stale;
                     if let Some(age) = late_oldest {
@@ -743,7 +751,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             hold_bypass,
         ) {
             Ok(PosForceEmitOutcome::NotApplicable) => arm_res,
-            Ok(PosForceEmitOutcome::AwaitingFirstFresh { pf_status, .. }) => {
+            Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint, pf_status }) => {
+                if report_awaiting_first_fresh {
+                    let pf_bit = joint.saturating_mul(2);
+                    if pf_bit < 64 {
+                        self.last_hold_tx_due_mask |= 1u64 << pf_bit;
+                    }
+                }
                 self.last_tx_pf_status = pf_status;
                 arm_res
             }

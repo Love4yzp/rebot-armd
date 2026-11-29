@@ -409,6 +409,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 None
             };
             let mut motion_idx: Option<usize> = None;
+            let mut mode_write_idx = None;
             if !frame.is_extended
                 && !frame.is_rtr
                 && frame.dlc == 8
@@ -422,6 +423,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     let target_id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
                     if let Some(idx) = self.motor_ids.iter().position(|&id| id == target_id) {
                         self.mode_readback_boundary[idx] = None;
+                        mode_write_idx = Some(idx);
                     }
                 } else if matches!(kind, TxKind::Target | TxKind::Recovery) {
                     if let Some(idx) = self.damiao_command_motor_index(&frame) {
@@ -497,9 +499,19 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 break 'send_body Err(TxRefusal::DeadlinePassed);
             }
             if budgeted {
+                if !effective_bypass.bypasses_ledger() {
+                    self.rt_ordinary_tx_attempts = self.rt_ordinary_tx_attempts.saturating_add(1);
+                }
                 self.record_tx_pass_attempt();
             }
             let res = self.can.transmit(&frame);
+            if !res.as_ref().is_err_and(|err| err.is_tx_backpressure()) {
+                if let Some(axis) = enable_motor_idx.or(disable_motor_idx)
+                    .or(pre_enable_pf_hold_idx).or(mode_write_idx)
+                {
+                    self.rt_torque_tx_seq[axis] = Some(tx_seq_mark);
+                }
+            }
             if res.is_ok() {
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(idx) = enable_motor_idx {

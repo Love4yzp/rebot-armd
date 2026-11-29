@@ -168,6 +168,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             pf_last_fresh_feedback: None,
             pf_last_fresh_position: None,
             tx_release_deadline: None,
+            rt_ordinary_tx_attempts: 0,
+            rt_begin_rx_empty_seq: 0,
+            rt_torque_tx_seq: vec![None; dof],
+            rt_feedback_boundary_seq: vec![0; dof],
+            rt_expired_hold_axis: None,
             enable_tx_deadline: None,
             enable_lease_gen: None,
             enable_frames_sent_any: false,
@@ -250,6 +255,21 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.discard_staged_ctrl_tx();
         self.release_recovery_tx_count = 0;
         self.release_tx_pass_release_id = self.control_release_id;
+    }
+
+    fn start_control_release(&mut self, release_seq: u64) {
+        self.control_release_id = release_seq;
+        self.release_rx_frames = 0;
+        self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
+        self.release_tx_limit = None;
+        self.begin_tx_tick();
+        self.output_step_pending_in_release = true;
+    }
+
+    pub(in crate::driver::can_servo) fn note_release_poll(&mut self) {
+        if !self.control_release_managed {
+            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
+        }
     }
 
     /// True when executing inside an active owner-managed control release (both
@@ -741,23 +761,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 
     #[inline]
     pub(in crate::driver::can_servo) fn strict_stop_check(&self, expected_stamp: Option<StopStamp>) -> Result<(), ArmDriverError> {
-        if self.is_stop_pending()
-            || self.is_stop_latched()
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
-        Ok(())
+        crate::driver::common::stop::check_stop(
+            || self.is_stop_pending() || self.is_stop_latched(),
+            expected_stamp,
+            || self.current_stop_stamp(),
+        )
     }
 
     #[inline]
     pub(in crate::driver::can_servo) fn pending_stop_check(&self, expected_stamp: Option<StopStamp>) -> Result<(), ArmDriverError> {
-        if self.is_stop_pending()
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
-        Ok(())
+        crate::driver::common::stop::check_stop(
+            || self.is_stop_pending(),
+            expected_stamp,
+            || self.current_stop_stamp(),
+        )
     }
 
     /// Base mode of joint `i` (what `JointMode::Position` and an enable restore mean).
@@ -892,6 +909,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 }
 
 pub(super) mod arm_driver;
+mod rt_adapter;
 pub(super) mod estop_hold;
 pub(super) mod holds;
 pub(super) mod recovery;
@@ -1213,6 +1231,11 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// Optional absolute driver-clock ceiling on the active control release's TX start-cutoff
     /// (`release_deadline - publish_margin`), set during a release and cleared afterwards.
     pub(in crate::driver::can_servo) tx_release_deadline: Option<Instant>,
+    rt_ordinary_tx_attempts: u16,
+    rt_begin_rx_empty_seq: u64,
+    rt_torque_tx_seq: Vec<Option<u64>>,
+    pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,
+    rt_expired_hold_axis: Option<usize>,
     /// Optional absolute driver-clock authority ceiling (`min(lease_expiry, request_deadline)`)
     /// checked immediately before transmitting every `CMD_ENABLE` frame.
     pub(in crate::driver::can_servo) enable_tx_deadline: Option<Instant>,

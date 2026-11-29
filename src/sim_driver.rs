@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::driver::common::{feedback, stop};
 use crate::driver::handshake::Deadline;
 use crate::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointMode, JointTarget, MotorZeroSupport, TorqueOutcome, TorqueProgress};
 use crate::model::JointState;
@@ -479,18 +480,14 @@ impl SimArmDriver {
                     return Err(ArmDriverError::Transport(crate::transport::TransportError::Timeout));
                 }
                 self.estop_check()?;
-                if expected_stamp.is_some_and(|s| self.current_stop_stamp() != s) {
-                    return Err(ArmDriverError::EstopInhibited);
-                }
+                stop::check_stop(|| false, expected_stamp, || self.current_stop_stamp())?;
             }
             SendGate::Enable => {
                 if self.tx_release_deadline.is_some_and(|dl| Instant::now() >= dl) {
                     return Err(ArmDriverError::Transport(crate::transport::TransportError::Timeout));
                 }
                 self.enable_estop_inhibited()?;
-                if expected_stamp.is_some_and(|s| self.current_stop_stamp() != s) {
-                    return Err(ArmDriverError::EstopInhibited);
-                }
+                stop::check_stop(|| false, expected_stamp, || self.current_stop_stamp())?;
             }
             SendGate::DisableRequested { started_at } => {
                 self.check_stopped_disable_requested(started_at)?;
@@ -809,18 +806,18 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        let age = self.rx_metadata().1.map(|t| t.elapsed());
+        let age = feedback::age(self.rx_metadata().1, |at| at.elapsed());
         vec![age; self.dof]
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
         if dof != self.dof { return false; }
-        self.rx_metadata().1.map(|t| t.elapsed()).is_some_and(|age| age <= max_age)
+        feedback::age(self.rx_metadata().1, |at| at.elapsed()).is_some_and(|age| age <= max_age)
     }
 
     fn feedback_joints_within(&self, joints: &[usize], max_age: Duration) -> bool {
         if joints.iter().any(|&i| i >= self.dof) { return false; }
-        self.rx_metadata().1.map(|t| t.elapsed()).is_some_and(|age| age <= max_age)
+        feedback::age(self.rx_metadata().1, |at| at.elapsed()).is_some_and(|age| age <= max_age)
     }
 
     fn fresh_joint_positions_into(
@@ -888,16 +885,13 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
-        let age = self.rx_metadata().1.map(|t| t.elapsed());
+        let age = feedback::age(self.rx_metadata().1, |at| at.elapsed());
         out.clear();
         out.resize(self.dof, age);
     }
 
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
-        let age_ms = self
-            .rx_metadata()
-            .1
-            .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let age_ms = feedback::age(self.rx_metadata().1, |at| at.elapsed()).map(feedback::whole_ms);
         out.clear();
         out.resize(self.dof, age_ms);
     }

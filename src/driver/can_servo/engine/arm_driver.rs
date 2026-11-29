@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::driver::common::feedback;
 use crate::driver::*;
 use crate::driver::can_servo::*;
 use crate::model::JointState;
@@ -122,12 +123,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
 
     fn begin_control_release(&mut self, release_seq: u64) {
         if self.control_release_id != release_seq {
-            self.control_release_id = release_seq;
-            self.release_rx_frames = 0;
-            self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
-            self.release_tx_limit = None;
-            self.begin_tx_tick();
-            self.output_step_pending_in_release = true;
+            self.start_control_release(release_seq);
         }
         self.control_release_managed = true;
     }
@@ -199,20 +195,16 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))).collect()
+        self.last_feedback_instant.iter().map(|&t| feedback::age(t, |at| self.since(at))).collect()
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.clear();
-        out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))));
+        out.extend(self.last_feedback_instant.iter().map(|&t| feedback::age(t, |at| self.since(at))));
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
-        self.last_feedback_instant.len() == dof
-            && self
-                .last_feedback_instant
-                .iter()
-                .all(|t| t.is_some_and(|t| self.since(t) <= max_age))
+        feedback::all_within(&self.last_feedback_instant, dof, max_age, |at| self.since(at))
     }
 
     fn feedback_instants(&self) -> Vec<Option<Instant>> {
@@ -286,7 +278,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         let should_warn = now_sec.saturating_sub(last_warn) >= 3;
 
         for (i, opt) in self.last_feedback_instant.iter().enumerate() {
-            let ok = opt.is_some_and(|instant| self.since(instant) <= limit);
+            let ok = feedback::age(*opt, |at| self.since(at)).is_some_and(|age| age <= limit);
             if !ok {
                 all_valid = false;
                 if should_warn && (self.is_enabled || self.is_enabling) {
@@ -294,7 +286,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
                         "Damiao Joint {} (CAN ID 0x{:X}) feedback stale or missing: elapsed={:?} > {:?}",
                         i,
                         self.motor_ids.get(i).copied().unwrap_or(0),
-                        opt.map(|t| self.since(t)),
+                        feedback::age(*opt, |at| self.since(at)),
                         limit
                     );
                 }
@@ -754,7 +746,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn write_estop_hold_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
-        self.write_estop_hold_bounded_impl(targets)
+        self.write_estop_hold_bounded_impl(targets, false)
     }
 
     /// Masked per-joint measured-position hold pass (§2/§3, zero heap allocation):
@@ -818,25 +810,19 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.receive_feedback()?;
         Ok(self.cached_states.clone())
     }
 
     fn read_joint_states_rx_only(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.drain_rx_only_record_registers()?;
         Ok(self.cached_states.clone())
     }
 
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.receive_feedback()?;
         out.clear();
         out.extend_from_slice(&self.cached_states);
@@ -854,9 +840,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
                 "UNSUPPORTED: CAN transport does not support non-blocking RT I/O",
             ));
         }
-        if !self.control_release_managed {
-            self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
-        }
+        self.note_release_poll();
         self.last_poll_rx = None;
         self.rx_deadline = Some(deadline);
         let effective_rx_limit = self.clamp_release_rx_limit(max_rx_frames);
@@ -982,7 +966,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
     fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
         out.clear();
-        out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t).as_millis().min(u64::MAX as u128) as u64)));
+        out.extend(self.last_feedback_instant.iter().map(|&t| feedback::age(t, |at| self.since(at)).map(feedback::whole_ms)));
     }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.last_feedback_instant); }
     fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend_from_slice(&self.feedback_seq); }
@@ -1013,6 +997,8 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
         self.reconcile_startup_timeout_impl(joint, counts, estop_ok)
     }
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { Some(self) }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
     fn mode_switch_ext(&self) -> Option<&dyn ModeSwitchExt> { Some(self) }

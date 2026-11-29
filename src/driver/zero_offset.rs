@@ -354,6 +354,13 @@ impl ArmDriver for ZeroOffsetDriver {
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.inner.driver_clock()
     }
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
+        self.inner.rt_ext().map(|_| self as &dyn rt_contract::RtDriverExt)
+    }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
+        self.inner.rt_ext()?;
+        Some(self)
+    }
     // Extensions without joint-space values pass through: the inner driver's own object.
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.inner.tx_ext() }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.inner.tx_ext_mut() }
@@ -610,4 +617,32 @@ impl JointZeroExt for ZeroOffsetDriver {
         }
     }
     fn joint_zero_offsets(&self) -> Option<&[f32]> { Some(&self.offsets) }
+}
+
+
+impl rt_contract::RtDriverExt for ZeroOffsetDriver {
+    fn rt_io_bounds(&self) -> rt_contract::RtIoBounds {
+        self.inner.rt_ext().expect("RT adapter").rt_io_bounds()
+    }
+
+    fn begin_release(&mut self, io: rt_contract::ReleaseIo) {
+        self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
+    }
+
+    fn end_release(&mut self) -> rt_contract::ReleaseIoUsed {
+        self.inner.rt_ext_mut().expect("RT adapter").end_release()
+    }
+
+    fn torque_evidence_into(&self, out: &mut [rt_contract::TorqueEvidence]) -> usize {
+        self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
+    }
+
+    fn write_stop_hold(
+        &mut self,
+        hold: &[JointTarget],
+    ) -> Result<rt_contract::StopOutput, ArmDriverError> {
+        self.with_motor_targets(hold, |inner, motor_hold| {
+            inner.rt_ext_mut().expect("RT adapter").write_stop_hold(motor_hold)
+        })
+    }
 }

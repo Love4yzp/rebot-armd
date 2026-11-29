@@ -720,6 +720,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
                 self.feedback_queue_bound[idx] = queue_bound;
                 self.last_feedback_seq[idx] = seq;
+                self.rt_feedback_boundary_seq[idx] = if self.awaiting_rx_boundary {
+                    0
+                } else {
+                    self.rx_empty_seq
+                };
                 self.motor_status[idx] = feedback.state_or_error;
                 if !self.awaiting_rx_boundary && idx < MAX_MODE_JOINTS {
                     if feedback.state_or_error == 1 {

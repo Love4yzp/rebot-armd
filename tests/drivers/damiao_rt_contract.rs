@@ -1,0 +1,360 @@
+use super::*;
+use crate::rt_contract_conformance::{assert_observed, zero_tx_allowance, Rig};
+use armd::driver::rt_contract::{ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg};
+use armd::driver::{DisableKind, DisableProtectiveReason};
+
+struct DamiaoRig {
+    bus: ForwardingTestBus,
+    clock: Arc<MockClock>,
+    driver: DamiaoArmDriver<ForwardingTestBus>,
+}
+
+impl DamiaoRig {
+    fn enabled() -> Self {
+        let (bus, clock) = ForwardingTestBus::new();
+        let driver = enable_two_joint_driver(&bus, &clock);
+        Self { bus, clock, driver }
+    }
+
+    fn sample(&mut self, axis: u8, state: u8, timestamp: Instant) {
+        self.bus.rx.lock().unwrap().push_back((
+            ForwardingTestBus::feedback_frame(axis, state, 0.0),
+            Some(timestamp),
+        ));
+    }
+}
+
+impl Rig for DamiaoRig {
+    fn adapter(&mut self) -> &mut dyn RtDriverExt {
+        self.driver.rt_ext_mut().unwrap()
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    fn attempted(&self) -> usize {
+        self.bus.tx.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn damiao_ordinary_hold_respects_zero_tx_and_shared_rx_allowance() {
+    let mut rig = DamiaoRig::enabled();
+    rig.clock.advance(Duration::from_millis(5));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    zero_tx_allowance(&mut rig, &hold);
+
+    let cutoff = rig.now() + Duration::from_millis(10);
+    let now = rig.now();
+    rig.sample(1, 1, now);
+    rig.sample(2, 1, now);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 1,
+        tx_remaining: 1,
+    });
+    let mut states = Vec::new();
+    for expected in [1, 0] {
+        assert_eq!(
+            rig.driver
+                .read_joint_states_budgeted(&mut states, cutoff, 64)
+                .unwrap(),
+            (expected, true)
+        );
+    }
+    let used = rig.adapter().end_release();
+    assert_eq!((used.rx, used.tx, used.rx_drained), (1, 0, false));
+}
+
+#[test]
+fn damiao_evidence_rejects_status_queued_during_disable_and_retry() {
+    for retry in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.disable_tx_delay = Duration::from_micros(100);
+        let driver = enable_two_joint_driver(&bus, &clock);
+        let mut rig = DamiaoRig { bus, clock, driver };
+        let mut samples = [TorqueEvidence::UNKNOWN; 2];
+        let now = rig.now();
+        rig.sample(1, 1, now);
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().torque_evidence_into(&mut samples[..1]), 1);
+        assert_observed(samples[0], TorqueReg::On, 1);
+
+        let cutoff = rig.now();
+        rig.adapter().begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: cutoff,
+            rx_remaining: 0,
+            tx_remaining: 0,
+        });
+        rig.driver
+            .begin_disable_torque_budgeted(
+                DisableKind::DisableProtective {
+                    reason: DisableProtectiveReason::ProcessExit,
+                },
+                0,
+            )
+            .unwrap();
+        let used = rig.adapter().end_release();
+        assert_eq!(used.tx, 0);
+
+        if retry {
+            rig.bus.rx.lock().unwrap().clear();
+            rig.clock.advance(Duration::from_millis(20));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            rig.adapter().begin_release(ReleaseIo {
+                release_seq: 2,
+                tx_cutoff: cutoff,
+                rx_remaining: 0,
+                tx_remaining: 0,
+            });
+            rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+            rig.adapter().end_release();
+        }
+
+        // The scripted bus queues Off statuses inside transmit(), after
+        // submission and before applying the command.
+        assert_eq!(rig.bus.rx.lock().unwrap().len(), 2);
+        assert_eq!(rig.adapter().torque_evidence_into(&mut samples), 2);
+        assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
+
+        rig.sample(1, 0, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert_observed(samples[0], TorqueReg::Off, 1);
+        assert!(samples[0].request_seq > samples[0].last_torque_tx_seq);
+        assert_eq!(samples[1].state, TorqueReg::Unknown);
+    }
+}
+
+#[test]
+fn damiao_stop_reports_the_axis_of_expired_hold_work() {
+    let mut rig = DamiaoRig::enabled();
+    rig.clock.advance(Duration::from_millis(5));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 1,
+    });
+    let output = rig.adapter().write_stop_hold(&hold).unwrap();
+    let StopOutput::Deferred { unsent_mask } = output else {
+        panic!("expected one pending axis, got {output:?}");
+    };
+    assert_eq!(unsent_mask.count_ones(), 1);
+    rig.adapter().end_release();
+    rig.clock.advance(Duration::from_millis(45));
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 2,
+    });
+    assert_eq!(
+        rig.adapter().write_stop_hold(&hold).unwrap(),
+        StopOutput::Stalled {
+            axis: unsent_mask.trailing_zeros() as u8
+        }
+    );
+    rig.adapter().end_release();
+}
+
+#[test]
+fn damiao_known_limit_accepts_pre_wire_status_after_empty_host_read() {
+    for retry in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.enqueue_disable_only = true;
+        let driver = enable_two_joint_driver(&bus, &clock);
+        let mut rig = DamiaoRig { bus, clock, driver };
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        rig.driver
+            .begin_disable_torque_budgeted(
+                DisableKind::DisableProtective {
+                    reason: DisableProtectiveReason::ProcessExit,
+                },
+                0,
+            )
+            .unwrap();
+        if retry {
+            rig.driver.read_joint_states().unwrap();
+            rig.bus.clear_tx();
+            rig.clock.advance(Duration::from_millis(20));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+        }
+        assert_eq!(
+            rig.bus.take_tx().iter().filter(|f| f.data == CMD_DISABLE).count(),
+            2
+        );
+        assert!(rig.bus.rx.lock().unwrap().is_empty());
+        rig.driver.read_joint_states().unwrap();
+        let mut samples = [TorqueEvidence::UNKNOWN; 2];
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert!(samples.iter().all(|sample| sample.state == TorqueReg::Unknown));
+
+        // D-EVID known limit: the empty host RX read can precede delivery of
+        // the queued disable frames. An independent Off status can qualify.
+        rig.clock.advance(Duration::from_micros(100));
+        rig.sample(1, 0, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert_observed(samples[0], TorqueReg::Off, 1);
+        assert_eq!(samples[1].state, TorqueReg::Unknown);
+        assert_eq!(*rig.bus.motor_states.lock().unwrap(), [1, 1]);
+    }
+}
+
+#[test]
+fn damiao_known_limit_is_shared_by_legacy_and_rt_evidence() {
+    for retry in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.enqueue_disable_only = true;
+        let driver = enable_two_joint_driver(&bus, &clock);
+        let mut rig = DamiaoRig { bus, clock, driver };
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        rig.driver
+            .begin_disable_torque_budgeted(
+                DisableKind::DisableProtective {
+                    reason: DisableProtectiveReason::ProcessExit,
+                },
+                0,
+            )
+            .unwrap();
+        if retry {
+            rig.driver.read_joint_states().unwrap();
+            rig.bus.clear_tx();
+            rig.clock.advance(Duration::from_millis(20));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+        }
+        assert_eq!(rig.bus.take_tx().iter().filter(|f| f.data == CMD_DISABLE).count(), 2);
+        assert!(rig.bus.rx.lock().unwrap().is_empty());
+        rig.driver.read_joint_states().unwrap();
+        assert!(!rig.driver.legacy_disarm_sample_accepted(0));
+
+        rig.clock.advance(Duration::from_micros(100));
+        rig.sample(1, 0, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert!(rig.driver.legacy_disarm_sample_accepted(0));
+        assert!(!rig.driver.legacy_disarm_sample_accepted(1));
+        let mut samples = [TorqueEvidence::UNKNOWN; 2];
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert_observed(samples[0], TorqueReg::Off, 1);
+        assert_eq!(samples[1].state, TorqueReg::Unknown);
+        assert_eq!(*rig.bus.motor_states.lock().unwrap(), [1, 1]);
+    }
+}
+
+#[test]
+fn damiao_rt_begin_reopens_a_matching_release_pass() {
+    use armd::driver::{BoundedTxExt, BusRecoveryExt, ModeSwitchExt};
+    use armd::motor_mode::ModeTxResult;
+
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.begin_control_release(100);
+    for (seq, grant) in [(101, 0), (102, 1)] {
+        rig.driver.reset_standalone_tx_pass();
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        let before = rig.driver.release_budget_consumed().1;
+        let cutoff = rig.now() + Duration::from_millis(10);
+        assert!(matches!(
+            rig.driver
+                .mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+            ModeTxResult::Sent { .. }
+        ));
+        assert_eq!(rig.driver.release_budget_consumed().1, before + 1);
+        assert_eq!(rig.attempted(), 1);
+
+        rig.clock.advance(Duration::from_millis(50));
+        rig.bus.clear_tx();
+        let cutoff = rig.now() + Duration::from_millis(10);
+        rig.adapter().begin_release(ReleaseIo {
+            release_seq: seq,
+            tx_cutoff: cutoff,
+            rx_remaining: 0,
+            tx_remaining: grant,
+        });
+        assert_eq!(rig.driver.release_budget_consumed(), (0, 0));
+        if grant > 0 {
+            assert!(matches!(
+                rig.driver
+                    .mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                ModeTxResult::Sent { .. }
+            ));
+        }
+        let used = rig.adapter().end_release();
+        assert_eq!((used.rx, used.tx), (0, grant));
+        assert_eq!(rig.attempted(), usize::from(grant));
+    }
+
+    for scenario in ["adapter release", "RX drain", "panic disable", "standalone poll and TX"] {
+        for grant in [0, 1] {
+            let mut rig = DamiaoRig::enabled();
+            let cutoff = rig.now() + Duration::from_millis(10);
+            let mut io = ReleaseIo {
+                release_seq: 103,
+                tx_cutoff: cutoff,
+                rx_remaining: 1,
+                tx_remaining: 1,
+            };
+            rig.adapter().begin_release(io);
+            assert!(matches!(
+                rig.driver.mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                ModeTxResult::Sent { .. }
+            ));
+            let used = rig.adapter().end_release();
+            assert_eq!((used.rx, used.tx), (0, 1));
+
+            rig.clock.advance(Duration::from_millis(50));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            match scenario {
+                "adapter release" => {}
+                "RX drain" => rig.driver.drain_rx_only_bounded(None).unwrap(),
+                "panic disable" => {
+                    let _ = rig.driver.panic_disable_step(true, cutoff);
+                    assert!(rig.bus.take_tx().iter().any(|f| f.data == CMD_DISABLE));
+                }
+                // Contract coverage only: the pre-r6 adoption flag already reset
+                // after this path, so this case does not distinguish r6 from r5.
+                "standalone poll and TX" => {
+                    rig.driver.read_joint_states().unwrap();
+                    let before = rig.driver.release_budget_consumed().1;
+                    assert!(matches!(
+                        rig.driver.mode_switch_try_send_status_refresh(0, cutoff, &mut || Ok(())),
+                        ModeTxResult::Sent { .. }
+                    ));
+                    assert_eq!(rig.driver.release_budget_consumed().1, before + 1);
+                }
+                _ => unreachable!(),
+            }
+
+            rig.clock.advance(Duration::from_millis(50));
+            rig.bus.clear_tx();
+            io.tx_cutoff = rig.now() + Duration::from_millis(10);
+            io.rx_remaining = 0;
+            io.tx_remaining = grant;
+            rig.adapter().begin_release(io);
+            assert_eq!(rig.driver.release_budget_consumed(), (0, 0), "{scenario}");
+            if grant == 1 {
+                let result = rig.driver.mode_switch_try_send_status_refresh(0, io.tx_cutoff, &mut || Ok(()));
+                assert!(matches!(result, ModeTxResult::Sent { .. }), "{scenario}: {result:?}");
+            }
+            let result = rig.driver.mode_switch_try_send_status_refresh(1, io.tx_cutoff, &mut || Ok(()));
+            assert!(matches!(result, ModeTxResult::Backpressure), "{scenario}: {result:?}");
+            let used = rig.adapter().end_release();
+            assert_eq!((used.rx, used.tx), (0, grant), "{scenario}");
+            assert_eq!(rig.attempted(), usize::from(grant), "{scenario}");
+        }
+    }
+}

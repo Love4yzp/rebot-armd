@@ -24,6 +24,8 @@ struct ForwardingTestBus {
     tx: Arc<Mutex<Vec<CanFrame>>>,
     rx: Arc<Mutex<VecDeque<(CanFrame, Option<Instant>)>>>,
     motor_states: Arc<Mutex<[u8; 2]>>,
+    disable_tx_delay: Duration,
+    enqueue_disable_only: bool,
     motor_pos: Arc<Mutex<[f32; 2]>>,
 }
 
@@ -35,6 +37,8 @@ impl ForwardingTestBus {
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
             motor_states: Arc::new(Mutex::new([0, 0])),
+            disable_tx_delay: Duration::ZERO,
+            enqueue_disable_only: false,
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -99,10 +103,21 @@ impl CanTransport for ForwardingTestBus {
             let pos = self.motor_pos.lock().unwrap()[idx];
             rx.push_back((Self::feedback_frame(frame.id as u8, 1, pos), Some(now)));
         } else if (frame.id == 1 || frame.id == 2) && frame.data == CMD_DISABLE {
+            if self.enqueue_disable_only {
+                return Ok(());
+            }
             let idx = (frame.id - 1) as usize;
-            self.motor_states.lock().unwrap()[idx] = 0;
             let pos = self.motor_pos.lock().unwrap()[idx];
-            rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(now)));
+            if !self.disable_tx_delay.is_zero() {
+                self.clock.advance(self.disable_tx_delay);
+                // Inject an already queued Off status before applying the command.
+                rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(self.clock.now())));
+                self.clock.advance(self.disable_tx_delay);
+            }
+            self.motor_states.lock().unwrap()[idx] = 0;
+            if self.disable_tx_delay.is_zero() {
+                rx.push_back((Self::feedback_frame(frame.id as u8, 0, pos), Some(now)));
+            }
         } else if frame.id == u32::from(POS_VEL_BASE_ID + 1) || frame.id == u32::from(POS_VEL_BASE_ID + 2) {
             let mid = (frame.id - u32::from(POS_VEL_BASE_ID)) as u8;
             let idx = (mid - 1) as usize;
@@ -262,3 +277,12 @@ fn write_joint_targets_bounded_forwarding_contract() {
     assert_eq!(f32::from_le_bytes(tx[0].data[0..4].try_into().unwrap()), 0.75);
     assert_eq!(f32::from_le_bytes(tx[1].data[0..4].try_into().unwrap()), -0.25);
 }
+
+#[path = "driver_common_contract.rs"]
+mod driver_common_contract;
+
+#[path = "damiao_rt_frame_trace.rs"]
+mod damiao_rt_frame_trace;
+
+#[path = "damiao_rt_contract.rs"]
+mod damiao_rt_contract;
