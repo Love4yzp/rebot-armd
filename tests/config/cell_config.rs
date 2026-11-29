@@ -110,8 +110,8 @@ fn b601_plus_so101_cell() -> Value {
 
 fn so101_profile() -> ArmConfig {
     let mut cfg: ArmConfig =
-        serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-    cfg.init_arm_model_in_memory(Some(include_str!("../assets/so101_new_calib.urdf")))
+        serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    cfg.init_arm_model_in_memory(Some(include_str!("../../assets/so101_new_calib.urdf")))
         .unwrap();
     cfg.validate().unwrap();
     cfg

@@ -4,8 +4,8 @@ use armd::{ArmConfig, ArmSupervisor};
 use serde_json::{json, Value};
 
 fn so101() -> ArmConfig {
-    let mut cfg: ArmConfig = serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-    cfg.init_arm_model_in_memory(Some(include_str!("../assets/so101_new_calib.urdf"))).unwrap();
+    let mut cfg: ArmConfig = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    cfg.init_arm_model_in_memory(Some(include_str!("../../assets/so101_new_calib.urdf"))).unwrap();
     cfg
 }
 

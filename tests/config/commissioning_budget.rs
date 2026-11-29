@@ -18,6 +18,7 @@
 //!    and per-release register TX frames stay bounded (<= 4).
 //! 5. Executor commissioning path does not starve under the same SG2002 RX/TX timing.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::collections::VecDeque;

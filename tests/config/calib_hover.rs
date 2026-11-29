@@ -2,6 +2,7 @@
 //! the bounded sequence, refused points skipped, observations with discarded frames, request
 //! bounds, a disconnect during the descent (lease watchdog parks, observations kept, resume by
 //! job id) and a stop during the capture.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};

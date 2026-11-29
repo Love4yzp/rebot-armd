@@ -1,5 +1,6 @@
 //! Camera calibration: `camera_mount.q_end_cam`, `calibration.json` precedence, override
 //! refusals, and the WS apply / restore transaction against a mock rebot-vision.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -873,8 +874,8 @@ async fn startup_loads_the_correction_and_rejects_a_bad_one() {
 }
 
 fn so101() -> ArmConfig {
-    let mut cfg: ArmConfig = serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-    cfg.init_arm_model_in_memory(Some(include_str!("../assets/so101_new_calib.urdf"))).unwrap();
+    let mut cfg: ArmConfig = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    cfg.init_arm_model_in_memory(Some(include_str!("../../assets/so101_new_calib.urdf"))).unwrap();
     cfg
 }
 
