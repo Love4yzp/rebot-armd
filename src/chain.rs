@@ -1648,10 +1648,15 @@ impl<'a> WorkspaceEvaluator<'a> {
             }
             Err(k::TerminalWorkspaceReject::NoProgress { slot, depth, start_depth }) => {
                 let (point, cid, limit, gid, _, value, bound) = self.slot_meta_bounded(slot, end_clr[slot], depth);
-                let reason = format!(
-                    "{} ({}) remains {:.3} m beyond {} ({} {:.3} m, limit {:.3} m; start depth {:.3} m, end depth {:.3} m; move makes no net return toward the workspace)",
-                    workspace_geometry_part(gid.as_str()), gid.as_str(), depth, limit.as_str(), cid.as_str(), value, bound, start_depth, depth,
-                );
+                let mut reason = String::new();
+                if !crate::workspace_msg::write_self_collision_recovery(&mut reason, cid.as_str(), true) {
+                    use core::fmt::Write as _;
+                    let _ = write!(
+                        reason,
+                        "{} ({}) remains {:.3} m beyond {} ({} {:.3} m, limit {:.3} m; start depth {:.3} m, end depth {:.3} m; move makes no net return toward the workspace)",
+                        workspace_geometry_part(gid.as_str()), gid.as_str(), depth, limit.as_str(), cid.as_str(), value, bound, start_depth, depth,
+                    );
+                }
                 Err(WorkspaceFailure {
                     point, limit: limit.as_str().to_string(), value, bound,
                     detail: Box::new(k::WorkspaceViolationDetail {
