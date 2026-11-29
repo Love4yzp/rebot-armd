@@ -4,6 +4,9 @@ mod common;
 
 mod workspace_rt_support;
 
+#[path = "workspace_rt_support/paced_clock.rs"]
+mod paced_clock;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -138,7 +141,13 @@ async fn park_ramp_out_deepening_floor_with_no_keepout_boxes_refused_both_owners
 
         let exec = if use_executor {
             Some(
-                sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+                sup.start_executor_with_hooks(
+                    ExecutorConfig::for_tests(Duration::from_millis(20)),
+                    armd::rt_core::executor::PersistTestHooks {
+                        clock: Some(Arc::new(paced_clock::PacedClock::new())),
+                        ..Default::default()
+                    },
+                )
                     .await
                     .expect("start_executor"),
             )

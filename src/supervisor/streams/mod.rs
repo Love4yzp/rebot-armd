@@ -617,45 +617,51 @@ impl SupervisorInner {
         let eval = crate::chain::WorkspaceEvaluator::new_with_tcp_in(
             &self.config.arm_model, ws, cam, self.config.tcp_offset, bufs,
         );
-        let n = eval.total_slots;
-        let phase_rt: &'static str = match phase {
-            "servo_step" => "servo_step",
-            "policy_step" => "policy_step",
-            "replay" => "replay",
-            "braking" => "braking",
-            "park" => "park",
-            _ => "servo_step",
-        };
         let checked = (|| {
-            let mut budget = crate::chain::RtCertBudget::default_rt();
-            match &self.servo_ws_min_depths {
-                Some((rev, min_d)) if *rev == self.workspace_revision && min_d.as_slice().len() == n => {
-                    bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
-                    eval.eval_into_slice_rt(&self.commanded_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
-                        .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
+            let mut budget = MAX_KEEPOUT_EVALS_PER_TICK;
+            let (c0, mut cand_min_d) = match &self.servo_ws_min_depths {
+                Some((rev, min_d)) if *rev == self.workspace_revision => {
+                    let mut c0 = eval.alloc_buf();
+                    eval.eval_into(&self.commanded_positions, &mut c0, phase)
+                        .map_err(SafetyError::from_workspace)?;
+                    (c0, min_d.clone())
                 }
                 _ => {
                     if let Some(m) = crate::chain::WorkspaceEvaluator::valid_distinct_measured(
-                        Some(&self.measured_positions), &self.commanded_positions,
+                        Some(&self.measured_positions),
+                        &self.commanded_positions,
                     ) {
-                        eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
-                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
-                        eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-                        eval.certify_linear_step_bufs_rt(m, &self.commanded_positions, 0, &mut budget, phase_rt, bufs)
-                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
-                        bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
+                        let mut cm = eval.alloc_buf();
+                        eval.eval_into(m, &mut cm, phase).map_err(SafetyError::from_workspace)?;
+                        let mut md = eval.init_min_depths(&cm);
+                        let c0 = eval
+                            .sweep_linear_step(
+                                m, &self.commanded_positions, &cm, &mut md,
+                                &mut budget, MAX_KEEPOUT_EVALS_PER_TICK, phase, phase,
+                            )
+                            .map_err(|(_, f)| SafetyError::from_workspace(f))?;
+                        (c0, md)
                     } else {
-                        eval.eval_into_slice_rt(&self.commanded_positions, &mut bufs.scratch_c0, &mut bufs.world_caps, phase_rt)
-                            .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
-                        eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
+                        let mut c0 = eval.alloc_buf();
+                        eval.eval_into(&self.commanded_positions, &mut c0, phase)
+                            .map_err(SafetyError::from_workspace)?;
+                        let md = eval.init_min_depths(&c0);
+                        (c0, md)
                     }
                 }
-            }
-            eval.certify_linear_step_bufs_rt(&self.commanded_positions, next, 0, &mut budget, phase_rt, bufs)
-                .map_err(|f| SafetyError::from_workspace(eval.materialize_failure_rt(&f)))?;
-            let mut out = eval.alloc_buf();
-            out.as_mut_slice().copy_from_slice(&bufs.scratch_cand_min_d[..n]);
-            Ok(Some(out))
+            };
+            eval.sweep_linear_step(
+                &self.commanded_positions,
+                next,
+                &c0,
+                &mut cand_min_d,
+                &mut budget,
+                MAX_KEEPOUT_EVALS_PER_TICK,
+                phase,
+                phase,
+            )
+            .map_err(|(_, f)| SafetyError::from_workspace(f))?;
+            Ok(Some(cand_min_d))
         })();
         eval.recycle(bufs);
         checked

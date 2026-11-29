@@ -10,6 +10,7 @@ use armd::chain::{
     RtWorkspaceCaps, WorkspaceEvaluator,
 };
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
+use armd::diagnostics::alloc::{snapshot_counts, time_this_thread, AllocCounts, TimedAlloc};
 use armd::model::{ArmConfig, JointState, KeepoutBox, LinkCapsule};
 use armd::rt_core::executor::ExecutorConfig;
 use armd::rt_core::requests::motion::{
@@ -19,6 +20,16 @@ use armd::safety::{FaultCode, SafetyState};
 use armd::tracking::{JointTrackingConfig, JointTrackingJoint, TrackingStrategy};
 use armd::{ArmSupervisor, SupervisorInner};
 use common::INSPECT;
+
+#[global_allocator]
+static ALLOCATOR: TimedAlloc = TimedAlloc;
+
+fn count_release_heap<T>(run: impl FnOnce() -> T) -> (T, AllocCounts) {
+    time_this_thread();
+    let before = snapshot_counts();
+    let result = run();
+    (result, snapshot_counts().delta_since(before))
+}
 
 fn base_cfg() -> ArmConfig {
     let mut cfg = ArmConfig::rebot_dm();
@@ -62,7 +73,7 @@ fn build_ndof_model(n: usize) -> (ArmModel, ChainSpec) {
 struct OffsetFollowDriver {
     positions: Arc<Mutex<Vec<f32>>>,
     velocities: Arc<Mutex<Vec<f32>>>,
-    written: Arc<Mutex<Vec<Vec<JointTarget>>>>,
+    written: Arc<Mutex<Vec<JointTarget>>>,
     offset_j0: f32,
     follow_targets: bool,
 }
@@ -74,7 +85,7 @@ impl OffsetFollowDriver {
         Self {
             positions: Arc::new(Mutex::new(m)),
             velocities: Arc::new(Mutex::new(vec![0.0; q.len()])),
-            written: Arc::new(Mutex::new(Vec::new())),
+            written: Arc::new(Mutex::new(Vec::with_capacity(32 * q.len()))),
             offset_j0,
             follow_targets: true,
         }
@@ -83,7 +94,7 @@ impl OffsetFollowDriver {
         Self {
             positions: Arc::new(Mutex::new(q.to_vec())),
             velocities: Arc::new(Mutex::new(v.to_vec())),
-            written: Arc::new(Mutex::new(Vec::new())),
+            written: Arc::new(Mutex::new(Vec::with_capacity(32 * q.len()))),
             offset_j0: 0.0,
             follow_targets: false,
         }
@@ -101,7 +112,10 @@ impl ArmDriver for OffsetFollowDriver {
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
         vec![Some(Duration::from_millis(2)); self.positions.lock().unwrap().len()]
     }
-    fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { *out = self.feedback_ages(); }
+    fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
+        out.clear();
+        out.resize(self.positions.lock().unwrap().len(), Some(Duration::from_millis(2)));
+    }
     fn feedback_all_within(&self, _dof: usize, max_age: Duration) -> bool { Duration::from_millis(2) <= max_age }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) {
         let n = self.positions.lock().unwrap().len();
@@ -143,7 +157,8 @@ impl ArmDriver for OffsetFollowDriver {
         Some(())
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
-        self.written.lock().unwrap().push(targets.to_vec());
+        let mut written = self.written.lock().unwrap();
+        written.extend_from_slice(targets);
         if self.follow_targets {
             let mut pos = self.positions.lock().unwrap();
             for (i, t) in targets.iter().enumerate() {
@@ -159,7 +174,7 @@ impl ArmDriver for OffsetFollowDriver {
 
 /// V6 T1: Shipped B601-DM + 1 distant keep-out (135 slots), `measured = commanded + 1e-4`,
 /// child joint move far from boundary on RT Executor -> install MUST succeed in one release
-/// using `<= 2` RT cells (failed on `f35cefd3` with WORKSPACE_VIOLATION: 21 × 135 × 6 = 17,010 > 16,384).
+/// using exactly one RT bridge cell.
 #[test]
 fn t1_child_joint_move_shipped_plus_1_keepout_135slots_measured_offset_1e4() {
     use armd::rt_core::broker::{BootId, Capacities, ClientId, Submit};
@@ -215,8 +230,8 @@ fn t1_child_joint_move_shipped_plus_1_keepout_135slots_measured_offset_1e4() {
         })).unwrap();
     let release = fx.step();
     assert!(matches!(release.command, Some((r, Ok(_))) if r == request), "{release:?}");
-    let cells = fx.core.release_cert_cells_used();
-    assert!((1..=2).contains(&cells), "T1 install release used {cells} bridge cells");
+    assert_eq!(fx.core.release_cert_cells_used(), 1, "T1 install bridge cells");
+    assert_eq!(fx.core.release_raw_cert_cells_used(), 1, "T1 evaluated bridge cells");
 }
 
 /// V6 T2: Outside start, two candidates, fresh feedback, lead + fallback, at `110×7`, `K=4` (183),
@@ -351,8 +366,10 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
             );
             assert_ne!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake), "T2({case}/A): {:?}", obs.fault);
             assert!(!obs.fault.as_ref().is_some_and(|f| f.message.contains("return_unverified")), "T2({case}/A): {:?}", obs.fault);
+            assert_eq!(inner.release_cert_cells_used(), 0, "T2({case}/A): lead uses legacy sweep");
+            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T2({case}/A): evaluated cells");
             let frames = written.lock().unwrap();
-            let issued = frames.last().expect("T2 must write the accepted candidate")[1].position;
+            let issued = frames.chunks_exact(q0.len()).last().expect("tracking frame")[1].position;
             assert!((issued - q_nom_next[1]).abs() < 1e-3,
                 "T2({case}/A): zero-lead candidate expected {}, issued {issued}", q_nom_next[1]);
             assert!((issued - q_lead_est[1]).abs() > 5e-3,
@@ -396,28 +413,34 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
             inner.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj, None));
             inner.tracking.record_issued(q0.to_vec(), v_nom.clone());
 
+            written.lock().unwrap().clear();
             inner.begin_release_cert_budget();
             let obs = inner.tick(0.02);
             inner.end_release_cert_budget();
             assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "T2({case}/B): {:?}", obs.safety_state);
             assert_ne!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake), "T2({case}/B): {:?}", obs.fault);
             assert!(!obs.fault.as_ref().is_some_and(|f| f.message.contains("return_unverified")), "T2({case}/B): {:?}", obs.fault);
+            assert_eq!(inner.release_cert_cells_used(), 0, "T2({case}/B): lead and braking use legacy sweep");
+            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T2({case}/B): evaluated cells");
             let frames = written.lock().unwrap();
             assert!(!frames.is_empty(), "T2({case}/B): braking frame must be emitted");
-            // Pin braking fallback execution: emitted frame must stay below t2_block_up and decelerate!
-            let q_brk = frames[0][1].position;
-            let v_brk = ((q_brk - q0[1]) / 0.02).abs();
-            assert!(
-                v_brk < v_nom[1].abs() - 0.05,
-                "T2({case}/B): braking frame must decelerate from v_nom={} (got v_brk={v_brk:.4}, q_brk={q_brk:.5})",
-                v_nom[1].abs()
-            );
-            let q_brk_vec: Vec<f32> = frames[0].iter().map(|jt| jt.position).collect();
-            let z_brk = cfg_b.arm_model.fk_f32(&q_brk_vec).unwrap().p[2];
-            assert!(
-                z_brk <= z_block + 1e-4,
-                "T2({case}/B): braking target z={z_brk:.5} must remain clear of t2_block_up z_block={z_block:.5}"
-            );
+            assert_eq!(frames.len() % q0.len(), 0);
+            for frame in frames.chunks_exact(q0.len()) {
+                // Pin braking fallback execution: emitted frame must stay below t2_block_up and decelerate!
+                let q_brk = frame[1].position;
+                let v_brk = ((q_brk - q0[1]) / 0.02).abs();
+                assert!(
+                    v_brk < v_nom[1].abs() - 0.05,
+                    "T2({case}/B): braking frame must decelerate from v_nom={} (got v_brk={v_brk:.4}, q_brk={q_brk:.5})",
+                    v_nom[1].abs()
+                );
+                let q_brk_vec: Vec<f32> = frame.iter().map(|jt| jt.position).collect();
+                let z_brk = cfg_b.arm_model.fk_f32(&q_brk_vec).unwrap().p[2];
+                assert!(
+                    z_brk <= z_block + 1e-4,
+                    "T2({case}/B): braking target z={z_brk:.5} must remain clear of t2_block_up z_block={z_block:.5}"
+                );
+            }
         }
     }
 }
@@ -561,6 +584,9 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
                 q_step[0], inner.commanded_positions[0], inner.workspace_violation
             );
             assert_eq!(inner.tracking.last_tick_sweep_evals, bis_63, "servo must run the reference step");
+            assert_eq!(inner.release_fk_evals_used(), bis_63 + 2, "T3(servo {label}): point FKs plus bisections");
+            assert_eq!(inner.release_cert_cells_used(), 0, "T3(servo {label}): certificate cells");
+            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T3(servo {label}): evaluated cells");
         }
 
         // PositionLead tick path with fresh feedback (prev->q + meas->q = 2*bis_31 in 55..=64 bisections):
@@ -603,144 +629,158 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
                 obs.fault
             );
             assert_eq!(inner.tracking.last_tick_sweep_evals, bis_31 * 2, "lead must check both fresh-feedback steps");
+            assert_eq!(inner.release_fk_evals_used(), bis_31 * 2 + 4, "T3(lead {label}): point FKs plus bisections");
+            assert_eq!(inner.release_cert_cells_used(), 0, "T3(lead {label}): certificate cells");
+            assert_eq!(inner.release_raw_cert_cells_used(), 0, "T3(lead {label}): evaluated cells");
         }
     }
 }
 
 #[test]
 fn r4_sweep_caps_preserve_64_bisections_for_each_workspace_size() {
-    for (slots, dof) in [(119, 6), (135, 6), (135, 8), (576, 6), (1216, 8)] {
+    for (slots, dof, reserve) in [
+        (14, 6, 7), (119, 6, 7), (135, 6, 6), (135, 8, 6), (183, 6, 6),
+        (256, 8, 6), (576, 6, 6), (1216, 8, 6),
+    ] {
         let caps = RtWorkspaceCaps::derive(slots, dof);
         assert_eq!(caps.parity_sweep_fks, 64, "bisections at {slots}×{dof}");
+        assert_eq!(caps.lead_sweep_fks, 64, "shared sweep at {slots}×{dof}");
+        assert_eq!(caps.fallback_sweep_fks, reserve, "braking reserve at {slots}×{dof}");
+        assert_eq!(
+            (caps.bridge_cells, caps.lead_cert_cells, caps.fallback_cert_cells),
+            (1, 0, 0),
+            "bridge, lead and fallback certificate cells at {slots}×{dof}",
+        );
     }
+}
+
+fn t4_workspace_case(label: &str) -> (ArmConfig, Vec<f32>, usize, usize) {
+    if label == "256x8" {
+        let (model, spec) = build_ndof_model(8);
+        let q0 = vec![0.10f32, -0.40, 0.50, -0.30, 0.20, -0.25, 0.15, -0.10];
+        let mut cfg = base_cfg();
+        cfg.kinematics = Some(armd::model::KinematicsModel::Urdf);
+        cfg.gravity_model = None;
+        cfg.gravity_comp = None;
+        cfg.model_offsets_rad = None;
+        cfg.gripper_policy = None;
+        cfg.damiao_gripper = None;
+        cfg.damiao_ranges = None;
+        cfg.control_mode = None;
+        cfg.expected_timeout_counts = None;
+        cfg.servo_max_velocity = None;
+        cfg.backlash_approach = None;
+        cfg.grasp = None;
+        cfg.resting_pose = None;
+        cfg.zero_reference = None;
+        cfg.camera_mount = armd::model::CameraMount::default();
+        cfg.base_check_points_end_m.clear();
+        cfg.permanent_tool_check_points_end_m.clear();
+        cfg.transient_payload_check_points_end_m.clear();
+        cfg.chain = Some(spec);
+        cfg.arm_model = model;
+        cfg.dof = 8;
+        cfg.joint_names = (1..=8).map(|i| format!("j{i}")).collect();
+        cfg.gripper_joint = None;
+        cfg.limits = (1..=8)
+            .map(|i| armd::model::JointLimit::new(format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
+            .collect();
+        cfg.home_positions = vec![0.0; 8];
+        let ws = cfg.workspace.as_mut().unwrap();
+        ws.max_reach_m = None;
+        ws.self_collision_enabled = false;
+        ws.self_collision_pairs.clear();
+        let pts: Vec<[f32; 3]> = (1..=7).map(|i| [(i as f32) * 0.002, 0.0, 0.0]).collect();
+        ws.check_points_end_m = pts.clone();
+        ws.link_capsules = (1..=8)
+            .map(|i| LinkCapsule {
+                id: format!("t4_cap_{i}"),
+                frame: format!("link_{i}"),
+                a_m: [0.0; 3],
+                b_m: [0.04, 0.0, 0.0],
+                radius_m: 0.025,
+            })
+            .collect();
+        ws.keepout_boxes = (0..9)
+            .map(|bi| {
+                let b = 2.0 + bi as f32 * 0.15;
+                KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b, b, b], max_m: [b + 0.05, b + 0.05, b + 0.05] }
+            })
+            .collect();
+        cfg.base_check_points_end_m = pts;
+        return (cfg, q0, 256, 8);
+    }
+    let mut cfg = base_cfg();
+    let expected_slots = match label {
+        "119x6" => 119,
+        "135x6" => {
+            cfg.workspace.as_mut().unwrap().keepout_boxes.push(KeepoutBox { name: "t4_ko_0".into(), min_m: [2.0; 3], max_m: [2.1; 3] });
+            135
+        }
+        "183x6" => {
+            let ws = cfg.workspace.as_mut().unwrap();
+            for bi in 0..4 {
+                let b = 2.0 + bi as f32 * 0.15;
+                ws.keepout_boxes.push(KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b; 3], max_m: [b + 0.05; 3] });
+            }
+            183
+        }
+        "256x6" => {
+            let pts: Vec<[f32; 3]> = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
+            cfg.camera_mount = armd::model::CameraMount::default();
+            cfg.base_check_points_end_m = pts.clone();
+            cfg.permanent_tool_check_points_end_m.clear();
+            cfg.transient_payload_check_points_end_m.clear();
+            let ws = cfg.workspace.as_mut().unwrap();
+            ws.max_reach_m = None;
+            ws.link_capsules.clear();
+            ws.self_collision_enabled = false;
+            ws.self_collision_pairs.clear();
+            ws.check_points_end_m = pts;
+            ws.keepout_boxes = (0..9)
+                .map(|bi| {
+                    let b = 2.0 + bi as f32 * 0.15;
+                    KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b; 3], max_m: [b + 0.05; 3] }
+                })
+                .collect();
+            256
+        }
+        _ => unreachable!(),
+    };
+    (cfg, INSPECT.to_vec(), expected_slots, 6)
+}
+
+fn t4_tracking_case(label: &str) -> (ArmConfig, Vec<f32>, [f64; 3], usize, usize) {
+    let (mut cfg, q0, expected_slots, expected_dof) = t4_workspace_case(label);
+    let p0 = cfg.arm_model.fk_f32(&q0).unwrap().p;
+    let ws = cfg.workspace.as_mut().unwrap();
+    // Put floor 5 mm above p0 so install bridge + lead + fallback exercise outside-start paths!
+    ws.floor_z_m = (p0[2] + 0.005) as f32;
+    // Enable PositionLead.
+    let mut jt = JointTrackingConfig::rebot_dm();
+    jt.enabled = true;
+    while jt.joints.len() < expected_dof {
+        jt.joints.push(JointTrackingJoint::default());
+    }
+    jt.joints.truncate(expected_dof);
+    for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
+    jt.joints[0].strategy = TrackingStrategy::PositionLead;
+    jt.joints[0].lag_s = 0.05;
+    jt.joints[0].max_lead_rad = 0.03;
+    cfg.joint_tracking = Some(jt);
+    (cfg, q0, p0, expected_slots, expected_dof)
 }
 
 /// V6 T4: Total RT evaluator calls per release (including endpoint FKs, point evals, bridge, lead,
 /// and fallback) stay strictly `<= derived caps` at 119, 135, 183, 256×6, and 256×8 slots.
 #[test]
 fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks() {
-    let make_case = |label: &'static str| -> (ArmConfig, Vec<f32>, usize, usize) {
-        if label == "256x8" {
-            let (model, spec) = build_ndof_model(8);
-            let q0 = vec![0.10f32, -0.40, 0.50, -0.30, 0.20, -0.25, 0.15, -0.10];
-            let mut cfg = base_cfg();
-            cfg.kinematics = Some(armd::model::KinematicsModel::Urdf);
-            cfg.gravity_model = None;
-            cfg.gravity_comp = None;
-            cfg.model_offsets_rad = None;
-            cfg.gripper_policy = None;
-            cfg.damiao_gripper = None;
-            cfg.damiao_ranges = None;
-            cfg.control_mode = None;
-            cfg.expected_timeout_counts = None;
-            cfg.servo_max_velocity = None;
-            cfg.backlash_approach = None;
-            cfg.grasp = None;
-            cfg.resting_pose = None;
-            cfg.zero_reference = None;
-            cfg.camera_mount = armd::model::CameraMount::default();
-            cfg.base_check_points_end_m.clear();
-            cfg.permanent_tool_check_points_end_m.clear();
-            cfg.transient_payload_check_points_end_m.clear();
-            cfg.chain = Some(spec);
-            cfg.arm_model = model;
-            cfg.dof = 8;
-            cfg.joint_names = (1..=8).map(|i| format!("j{i}")).collect();
-            cfg.gripper_joint = None;
-            cfg.limits = (1..=8)
-                .map(|i| armd::model::JointLimit::new(format!("j{i}"), -std::f32::consts::PI, std::f32::consts::PI, 3.0, 15.0))
-                .collect();
-            cfg.home_positions = vec![0.0; 8];
-            let ws = cfg.workspace.as_mut().unwrap();
-            ws.max_reach_m = None;
-            ws.self_collision_enabled = false;
-            ws.self_collision_pairs.clear();
-            let pts: Vec<[f32; 3]> = (1..=7).map(|i| [(i as f32) * 0.002, 0.0, 0.0]).collect();
-            ws.check_points_end_m = pts.clone();
-            ws.link_capsules = (1..=8)
-                .map(|i| LinkCapsule {
-                    id: format!("t4_cap_{i}"),
-                    frame: format!("link_{i}"),
-                    a_m: [0.0; 3],
-                    b_m: [0.04, 0.0, 0.0],
-                    radius_m: 0.025,
-                })
-                .collect();
-            ws.keepout_boxes = (0..9)
-                .map(|bi| {
-                    let b = 2.0 + bi as f32 * 0.15;
-                    KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b, b, b], max_m: [b + 0.05, b + 0.05, b + 0.05] }
-                })
-                .collect();
-            cfg.base_check_points_end_m = pts;
-            return (cfg, q0, 256, 8);
-        }
-        let mut cfg = base_cfg();
-        let expected_slots = match label {
-            "119x6" => 119,
-            "135x6" => {
-                cfg.workspace.as_mut().unwrap().keepout_boxes.push(KeepoutBox { name: "t4_ko_0".into(), min_m: [2.0; 3], max_m: [2.1; 3] });
-                135
-            }
-            "183x6" => {
-                let ws = cfg.workspace.as_mut().unwrap();
-                for bi in 0..4 {
-                    let b = 2.0 + bi as f32 * 0.15;
-                    ws.keepout_boxes.push(KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b; 3], max_m: [b + 0.05; 3] });
-                }
-                183
-            }
-            "256x6" => {
-                let pts: Vec<[f32; 3]> = (1..=15).map(|i| [i as f32 * 0.001, 0.0, 0.0]).collect();
-                cfg.camera_mount = armd::model::CameraMount::default();
-                cfg.base_check_points_end_m = pts.clone();
-                cfg.permanent_tool_check_points_end_m.clear();
-                cfg.transient_payload_check_points_end_m.clear();
-                let ws = cfg.workspace.as_mut().unwrap();
-                ws.max_reach_m = None;
-                ws.link_capsules.clear();
-                ws.self_collision_enabled = false;
-                ws.self_collision_pairs.clear();
-                ws.check_points_end_m = pts;
-                ws.keepout_boxes = (0..9)
-                    .map(|bi| {
-                        let b = 2.0 + bi as f32 * 0.15;
-                        KeepoutBox { name: format!("t4_ko_{bi}"), min_m: [b; 3], max_m: [b + 0.05; 3] }
-                    })
-                    .collect();
-                256
-            }
-            _ => unreachable!(),
-        };
-        (cfg, INSPECT.to_vec(), expected_slots, 6)
-    };
 
     for label in ["119x6", "135x6", "183x6", "256x6", "256x8"] {
-        let (mut cfg, q0, expected_slots, expected_dof) = make_case(label);
-        let p0 = cfg.arm_model.fk_f32(&q0).unwrap().p;
-        let ws = cfg.workspace.as_mut().unwrap();
-        // Put floor 5 mm above p0 so install bridge + lead + fallback exercise outside-start paths!
-        ws.floor_z_m = (p0[2] + 0.005) as f32;
-        // Enable PositionLead.
-        let mut jt = JointTrackingConfig::rebot_dm();
-        jt.enabled = true;
-        while jt.joints.len() < expected_dof {
-            jt.joints.push(JointTrackingJoint::default());
-        }
-        jt.joints.truncate(expected_dof);
-        for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
-        jt.joints[0].strategy = TrackingStrategy::PositionLead;
-        jt.joints[0].lag_s = 0.05;
-        jt.joints[0].max_lead_rad = 0.03;
-        cfg.joint_tracking = Some(jt);
-
+        let (cfg, q0, p0, expected_slots, expected_dof) = t4_tracking_case(label);
         let caps = RtWorkspaceCaps::derive(expected_slots, expected_dof);
         assert_eq!(caps.parity_sweep_fks, 64, "T4({label}): preserve the 1.6.1 bisection budget");
-        if expected_slots <= 135 {
-            assert_eq!(caps.bridge_cells, 2, "T4({label}): <=135 slots must allow 2 bridge cells");
-        } else {
-            assert_eq!(caps.bridge_cells, 1, "T4({label}): >135 slots must cap bridge at 1 cell");
-        }
+        assert_eq!(caps.bridge_cells, 1, "T4({label}): bridge cap");
 
         // 1. Direct sweep_linear_step_rt check: with budget B, actual `eval_into_slice_rt` calls <= B (incl. endpoint FK!).
         {
@@ -771,7 +811,7 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
             assert!(EvalBufs::rt_fk_eval_count() <= caps.parity_sweep_fks);
         }
 
-        // 2. Full single-release budget check: install bridge + lead + fallback in ONE release.
+        // 2. Install a distinct bridge and run the first tracking step in the same release.
         {
             let mut q_probe = q0.clone();
             q_probe[1] += 0.02;
@@ -795,40 +835,19 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
                 .expect("T4 off-thread prepare");
             inner.measured_positions[0] += 1e-4; // distinct bridge
 
-            inner.begin_release_cert_budget();
             let s1 = inner.current_admission_stamp();
             let boot = inner.boot_id();
+            inner.begin_release_cert_budget();
             install_jog_at(&mut inner, s1, &plan.slot, plan.heap_traj, None, false, boot, Instant::now())
                 .unwrap_or_else(|e| panic!("T4({label}): install_jog_at MUST succeed, got {e:?}"));
             let _ = inner.tick(0.02);
             inner.end_release_cert_budget();
 
-            let max_cells = caps.bridge_cells + caps.lead_cert_cells + caps.fallback_cert_cells;
-            // Max FK calls: bridge point/midpoint evals + sweep bisection pool + endpoint/point evals
-            // + cert-accepted endpoint evals.
-            let max_fks = 3 + caps.bridge_cells + caps.parity_sweep_fks + caps.fallback_sweep_fks
-                + 12 + caps.lead_cert_cells + caps.fallback_cert_cells;
-            assert!(
-                inner.release_cert_cells_used() <= max_cells,
-                "T4({label}): cert cells {} > cap {max_cells}",
-                inner.release_cert_cells_used()
-            );
-            assert!(
-                inner.release_raw_cert_cells_used() <= max_cells,
-                "T4({label}): raw eval_cell_rt count {} > cap {max_cells}",
-                inner.release_raw_cert_cells_used()
-            );
-            assert!(
-                inner.release_fk_evals_used() <= max_fks,
-                "T4({label}): raw FK eval count {} > release cap {max_fks}",
-                inner.release_fk_evals_used()
-            );
-            assert!(
-                inner.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks + caps.fallback_sweep_fks,
-                "T4({label}): last_tick_sweep_evals {} > release sweep cap {}",
-                inner.tracking.last_tick_sweep_evals,
-                caps.parity_sweep_fks + caps.fallback_sweep_fks
-            );
+            let max_sweep = caps.parity_sweep_fks + caps.fallback_sweep_fks;
+            assert_eq!(inner.release_cert_cells_used(), 1, "T4({label}): bridge cells");
+            assert_eq!(inner.release_raw_cert_cells_used(), 1, "T4({label}): evaluated bridge cells");
+            assert!(inner.release_fk_evals_used() <= 3 + caps.bridge_cells + max_sweep + 12);
+            assert!(inner.tracking.last_tick_sweep_evals <= max_sweep);
         }
     }
 
@@ -1042,7 +1061,7 @@ fn t5_static_no_quintic_cert_symbol_reachable_from_rt_install_paths() {
     }
 
     // R5 T5 behavioral check: installing a workspace-certified quintic with distinct measured start
-    // on RT executes at most the <= 2 bridge cells (never multi-segment quintic certification!).
+    // on RT executes at most one bridge cell.
     let cfg = base_cfg();
     let q0 = INSPECT;
     let mut q_goal = q0;
@@ -1429,10 +1448,11 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         assert_eq!(b0 + b1_4 + b5_10 + b11_20 + b21_40 + b41_plus, n,
             "V3({label}): every release must appear in the histogram");
         if k_boxes == 0 {
-            assert_eq!(max_v, 0, "V3({label}): endpoint and point evaluations must stay out of the bisection histogram");
+            assert_eq!(max_in, 0, "V3({label}): inside replay needs only endpoint and point evaluations");
         } else {
             assert!(max_in > 0, "V3({label}): the grazing keep-out must exercise bisection");
         }
+        assert!(max_out > 0, "V3({label}): outside recovery exercises legacy bisection");
         assert!(
             p99 <= caps.parity_sweep_fks,
             "V3({label}): p99={p99} exceeded bisection cap {}",
@@ -1446,3 +1466,6 @@ mod adaptive_retry;
 
 #[path = "workspace_budget_support/ws_retry.rs"]
 mod ws_retry;
+
+#[path = "workspace_budget_support/candidate_caps.rs"]
+mod candidate_caps;

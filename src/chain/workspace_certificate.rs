@@ -344,18 +344,16 @@ impl RtCertBudget {
     }
 }
 
-/// Per-revision RT workspace caps derived from `(total_slots, arm_dof)` (V1/V2/V3).
+/// Per-revision RT workspace caps derived from `(total_slots, arm_dof)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtWorkspaceCaps {
     pub total_slots: usize,
     pub arm_dof: usize,
-    /// Max live-bridge certificate cells at install: `2` at `<= 135` slots, `1` above.
+    /// One live-bridge certificate cell at install, regardless of workspace size.
     pub bridge_cells: usize,
-    /// Target 5 ms lead FK-equivalent slice (`floor(1800 / (0.161 * slots * dof))`), used to
-    /// derive `lead_cert_cells` (`f / 6`).
+    /// Zero certificate cells for lead and servo, which use the legacy sweep.
     pub lead_cert_cells: usize,
-    /// Target 5 ms fallback FK-equivalent slice (`floor(900 / (0.161 * slots * dof))`), used to
-    /// derive `fallback_cert_cells` (`f / 6`).
+    /// Zero certificate cells for braking fallback, which uses the legacy sweep.
     pub fallback_cert_cells: usize,
     /// Bisection FK cap: 64 at every workspace size, preserving 1.6.1 admission.
     pub parity_sweep_fks: usize,
@@ -373,30 +371,21 @@ impl Default for RtWorkspaceCaps {
 
 impl RtWorkspaceCaps {
     #[inline]
-    pub const fn bridge_cells_for_slots(total_slots: usize) -> usize {
-        if total_slots <= 135 { 2 } else { 1 }
+    pub const fn bridge_cells_for_slots(_total_slots: usize) -> usize {
+        1
     }
 
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
-        let slots = if total_slots == 0 { 1 } else { total_slots };
         let dof = if arm_dof == 0 { 1 } else { arm_dof };
-        let work = slots.saturating_mul(dof);
-        let bridge_cells = Self::bridge_cells_for_slots(total_slots);
-        // Fable §2 FK-equivalent slices at 0.161 µs/(slot·dof): lead 1800 µs, fallback 900 µs.
-        let denom = 161usize.saturating_mul(work);
-        let lead_f_5ms = match 1_800_000usize.checked_div(denom) { Some(v) => v, None => 0 };
-        let fallback_f_5ms = match 900_000usize.checked_div(denom) { Some(v) => v, None => 0 };
-        let lead_cert_cells = lead_f_5ms / RT_CERT_CELL_FK_EQUIV;
-        let fallback_cert_cells = fallback_f_5ms / RT_CERT_CELL_FK_EQUIV;
         let parity_sweep_fks = 64;
         let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
         Self {
             total_slots,
             arm_dof: dof,
-            bridge_cells,
-            lead_cert_cells,
-            fallback_cert_cells,
+            bridge_cells: Self::bridge_cells_for_slots(total_slots),
+            lead_cert_cells: 0,
+            fallback_cert_cells: 0,
             parity_sweep_fks,
             lead_sweep_fks: parity_sweep_fks,
             fallback_sweep_fks,
@@ -404,10 +393,8 @@ impl RtWorkspaceCaps {
     }
 }
 
-/// Per-release RT workspace budget derived from [`RtWorkspaceCaps`]:
-/// - `install`: bounded live-bridge certificate cells (`2` at `<= 135` slots, `1` above),
-/// - `lead`: outside-start 1-cell cert allowance + V3 lead sweep FKs,
-/// - `fallback`: reserved braking-fallback cert cells + reserved braking sweep FKs.
+/// Per-release RT workspace budget derived from [`RtWorkspaceCaps`], with a separate
+/// install certificate allowance, a shared sweep pool and a braking-only sweep reserve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtReleaseWsBudget {
     pub install: RtCertBudget,
@@ -2344,7 +2331,7 @@ impl WorkspaceEvaluator<'_> {
     /// Zero-allocation install-time verification of the live `live_measured -> cmd_start` bridge
     /// against `cert`'s binding tuple (`curve`, `workspace_revision`, `authority_epoch`, `dof`)
     /// and entry slot history, followed by exact terminal progress check against `live_measured`
-    /// vs `endpoint` (capped at `2` cells `<= 135` slots / `1` cell above per V1).
+    /// vs `endpoint` (bounded by the live bridge cap in [`RtWorkspaceCaps`]).
     #[allow(clippy::too_many_arguments)]
     pub fn verify_live_bridge_for_certificate_rt(
         &self,
@@ -2382,7 +2369,7 @@ impl WorkspaceEvaluator<'_> {
 
     /// Full V1 install-time verification checking the complete identity tuple (`curve`,
     /// `workspace_revision`, `authority_epoch`, `stop_generation`, `parent_id`, `child_seq`, `dof`)
-    /// and enforcing the derived bridge cell cap (`2` cells `<= 135` slots / `1` cell above).
+    /// and enforcing the live bridge cell cap from [`RtWorkspaceCaps`].
     #[allow(clippy::too_many_arguments)]
     pub fn verify_live_bridge_with_identity_rt(
         &self,
@@ -2417,8 +2404,7 @@ impl WorkspaceEvaluator<'_> {
                 phase,
             }));
         }
-        // V1 (Fable §2(1)): 0 cells when live_measured == cmd_start; otherwise cap live bridge at
-        // 2 cells <= 135 slots / 1 cell above, charging cell 0 BEFORE any FK eval.
+        // A same-pose bridge costs zero cells. Charge the first distinct bridge cell before FK.
         let distinct_bridge = Self::valid_distinct_measured(Some(live_measured), cmd_start).is_some();
         let max_bridge_cells = RtWorkspaceCaps::bridge_cells_for_slots(n);
         let cell_cost = n.saturating_mul(arm_dof);

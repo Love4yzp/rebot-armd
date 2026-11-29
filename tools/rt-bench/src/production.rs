@@ -396,18 +396,21 @@ struct ReleasePriority {
 #[cfg(target_os = "linux")]
 impl ReleasePriority {
     fn raise() -> Self {
-        // PID 0 targets the calling thread. Linux sched_param has integer fields,
-        // including any libc-specific extension fields, so zero initialization is valid.
+        // SAFETY: pthread_self identifies the calling thread and sched_param's integer
+        // fields, including musl's extensions, can be zero-initialized.
         unsafe {
-            let policy = libc::sched_getscheduler(0);
+            let thread = libc::pthread_self();
+            let mut policy = 0;
             let mut param: libc::sched_param = std::mem::zeroed();
-            if policy < 0 || libc::sched_getparam(0, &mut param) != 0 {
-                panic!("read scheduler: {}", std::io::Error::last_os_error());
+            let rc = libc::pthread_getschedparam(thread, &mut policy, &mut param);
+            if rc != 0 {
+                panic!("read scheduler: {}", std::io::Error::from_raw_os_error(rc));
             }
             let mut fifo: libc::sched_param = std::mem::zeroed();
             fifo.sched_priority = 79;
-            if libc::sched_setscheduler(0, libc::SCHED_FIFO, &fifo) != 0 {
-                panic!("enable FIFO for benchmark release: {}", std::io::Error::last_os_error());
+            let rc = libc::pthread_setschedparam(thread, libc::SCHED_FIFO, &fifo);
+            if rc != 0 {
+                panic!("enable FIFO for benchmark release: {}", std::io::Error::from_raw_os_error(rc));
             }
             Self { policy, param }
         }
@@ -417,9 +420,10 @@ impl ReleasePriority {
 #[cfg(target_os = "linux")]
 impl Drop for ReleasePriority {
     fn drop(&mut self) {
-        // Restore the calling thread before pacing, assertions or JSON output.
-        if unsafe { libc::sched_setscheduler(0, self.policy, &self.param) } != 0 {
-            eprintln!("restore benchmark scheduler: {}", std::io::Error::last_os_error());
+        // SAFETY: this scoped guard restores the calling thread with its saved parameters.
+        let rc = unsafe { libc::pthread_setschedparam(libc::pthread_self(), self.policy, &self.param) };
+        if rc != 0 {
+            eprintln!("restore benchmark scheduler: {}", std::io::Error::from_raw_os_error(rc));
             std::process::exit(1);
         }
     }
