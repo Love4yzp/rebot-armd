@@ -448,6 +448,9 @@ impl ControlState {
         use super::requests::motion as req;
         const MAX_DRIFT_RETRIES: u8 = 5;
         let Ok(wp) = self.watchdog_plan_rx.pop() else { return; };
+        if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+            return;
+        }
         if !core.watchdog_park_pending.is_some_and(|p| p.generation == wp.generation && p.attempt == wp.attempt) {
             return;
         }
@@ -625,6 +628,19 @@ impl ControlState {
             MaintenanceOp::SetMotorZero { .. } => MaintenanceResult::MotorZeroSet(Err(
                 "EXECUTOR_UNSUPPORTED: set_motor_zero is not available while the RT executor owns the arm; use the legacy owner",
             )),
+            MaintenanceOp::TakeBaselinePending { fresh_pending, fresh_samples, .. }
+                if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) =>
+            {
+                returned_pending = Some(fresh_pending);
+                returned_samples = Some(fresh_samples);
+                MaintenanceResult::BaselineTaken(BaselineTakeReply {
+                    moves: Vec::new(),
+                    current: None,
+                    policy: None,
+                    generation: core.gripper_baseline_generation,
+                    dirty: false,
+                })
+            }
             MaintenanceOp::TakeBaselinePending { fresh_pending, mut fresh_samples, clear_dirty } => {
                 let moves = if core.gripper_baseline_pending.is_empty() {
                     returned_pending = Some(fresh_pending);
@@ -678,7 +694,9 @@ impl ControlState {
                 })
             }
             MaintenanceOp::StoreBaseline { baseline, expected_generation, mark_dirty } => {
-                if core.gripper_baseline_generation == expected_generation {
+                if core.gripper_baseline_generation == expected_generation
+                    && !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane)
+                {
                     returned_baseline = core.gripper_baseline.replace(baseline);
                     core.gripper_baseline_generation += 1;
                     core.gripper_baseline_dirty = mark_dirty;
@@ -689,7 +707,9 @@ impl ControlState {
                 }
             }
             MaintenanceOp::MarkBaselineDirty => {
-                core.gripper_baseline_dirty = true;
+                if !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    core.gripper_baseline_dirty = true;
+                }
                 MaintenanceResult::BaselineDirtyMarked
             }
             MaintenanceOp::AcknowledgeBaselineWrite { generation } => {

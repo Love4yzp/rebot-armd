@@ -1015,20 +1015,20 @@ function renderOwnerStatus() {
       banner.setAttribute('role', 'alert');
       setText($('owner-banner-title'), t('owner.banner.failed.title'));
       const subKey = (detachedSafeHold || reason === 'startup_failed_detached_safe_hold') ? 'owner.banner.failed.sub' : 'owner.banner.failed.sub_generic';
-      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }));
+      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
     } else if (transferring) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');
       banner.setAttribute('role', 'status');
       setText($('owner-banner-title'), t('owner.banner.transferring.title'));
-      setText($('owner-banner-sub'), t('owner.banner.transferring.sub', { reason: reasonTxt }));
+      setText($('owner-banner-sub'), t('owner.banner.transferring.sub', { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
     } else if (owner === 'legacy' && isOwnerFallbackReason(reason)) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');
       banner.setAttribute('role', 'status');
       const isStartup = reason === 'startup_fallback_to_legacy';
       setText($('owner-banner-title'), t(isStartup ? 'owner.banner.startup_fallback.title' : 'owner.banner.auto_fallback.title', { reason: reasonTxt }));
-      setText($('owner-banner-sub'), t(isStartup ? 'owner.banner.startup_fallback.sub' : 'owner.banner.auto_fallback.sub'));
+      setText($('owner-banner-sub'), t(isStartup ? 'owner.banner.startup_fallback.sub' : 'owner.banner.auto_fallback.sub') + (isStartup ? '' : ' ' + t('owner.shutdown.warning')));
     } else {
       banner.hidden = true;
     }

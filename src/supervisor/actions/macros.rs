@@ -1084,6 +1084,9 @@ impl SupervisorInner {
                     self.set_action_phase(id, "done", 1.0, None, None);
                     (state, code)
                 }
+                Err(code @ ("STOPPED" | "ESTOP_ACTIVE" | "EPOCH_MISMATCH" | "LEASE_LOST" | "DISCONNECTED")) => {
+                    ("cancelled", Some(code))
+                }
                 Err(code) => ("failed", Some(code)),
             }
         } else {

@@ -67,6 +67,19 @@ pub struct CalibrationCandidate {
     pub(crate) pending: Vec<MoveRecord>,
 }
 
+impl CalibrationCandidate {
+    pub fn new(
+        baseline: crate::gripper_baseline::FreeTorqueBaseline,
+        expected_generation: u64,
+    ) -> Self {
+        Self {
+            baseline: Some(baseline),
+            expected_generation,
+            pending: Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX),
+        }
+    }
+}
+
 impl PartialEq for CalibrationCandidate {
     fn eq(&self, other: &Self) -> bool {
         self.baseline == other.baseline && self.expected_generation == other.expected_generation
@@ -80,11 +93,18 @@ impl SupervisorInner {
         child_seq: u32,
     ) -> Option<CalibrationStroke> {
         let run = self.macro_run.as_mut().filter(|run| {
-            run.id == action && !run.finishing && !run.stop_requested
-                && run.child.seq == child_seq && matches!(run.sub, crate::macro_action::SubState::Done(_))
+            run.id == action
+                && !run.finishing
+                && !run.stop_requested
+                && run.child.seq == child_seq
+                && matches!(run.sub, crate::macro_action::SubState::Done(_))
         })?;
         let calibration = run.calibration.as_mut()?;
-        if !calibration.stroke.as_ref().is_some_and(|stroke| stroke.child_seq == child_seq) {
+        if !calibration
+            .stroke
+            .as_ref()
+            .is_some_and(|stroke| stroke.child_seq == child_seq)
+        {
             return None;
         }
         calibration.taken += 1;
@@ -96,14 +116,17 @@ impl SupervisorInner {
         action: u64,
         candidate: Box<CalibrationCandidate>,
     ) -> Option<Box<CalibrationCandidate>> {
-        let calibration = self.macro_run.as_mut().filter(|run| {
-            run.id == action && !run.finishing && !run.stop_requested
-        }).and_then(|run| run.calibration.as_mut());
+        let calibration = self
+            .macro_run
+            .as_mut()
+            .filter(|run| run.id == action && !run.finishing && !run.stop_requested)
+            .and_then(|run| run.calibration.as_mut());
         match calibration {
-            Some(cal) if cal.candidate.is_none()
-                && cal.taken == super::CALIBRATION_STROKE_COUNT
-                && cal.stroke.is_none()
-                && self.gripper_baseline_generation == candidate.expected_generation =>
+            Some(cal)
+                if cal.candidate.is_none()
+                    && cal.taken == super::CALIBRATION_STROKE_COUNT
+                    && cal.stroke.is_none()
+                    && self.gripper_baseline_generation == candidate.expected_generation =>
             {
                 cal.candidate = Some(candidate);
                 None
@@ -116,7 +139,9 @@ impl SupervisorInner {
         &self,
         run: &crate::macro_action::MacroRun,
     ) -> Result<(), &'static str> {
-        let Some(cal) = run.calibration.as_ref() else { return Ok(()); };
+        let Some(cal) = run.calibration.as_ref() else {
+            return Ok(());
+        };
         let candidate = cal.candidate.as_ref().ok_or("CALIBRATION_INCOMPLETE")?;
         if cal.revisions != (self.calibration_revision, self.gripper_calib_revision) {
             return Err("CALIBRATION_CHANGED");
@@ -138,11 +163,26 @@ impl SupervisorInner {
         let Some(run) = self.macro_run.as_ref().filter(|run| run.id == action) else {
             return Ok(());
         };
-        let Some(cal) = run.calibration.as_ref() else { return Ok(()); };
+        let Some(cal) = run.calibration.as_ref() else {
+            return Ok(());
+        };
         let (stamp, check_workspace) = cal.finish.ok_or("CALIBRATION_INCOMPLETE")?;
-        crate::rt_core::requests::actions::recheck_calibration_finish(self, &stamp, check_workspace)?;
+        crate::rt_core::requests::actions::recheck_calibration_finish(
+            self,
+            &stamp,
+            check_workspace,
+        )?;
         self.validate_executor_calibration_finish(run)?;
-        let candidate = self.macro_run.as_mut().unwrap().calibration.as_mut().unwrap().candidate.as_mut().unwrap();
+        let candidate = self
+            .macro_run
+            .as_mut()
+            .unwrap()
+            .calibration
+            .as_mut()
+            .unwrap()
+            .candidate
+            .as_mut()
+            .unwrap();
         std::mem::swap(&mut self.gripper_baseline, &mut candidate.baseline);
         std::mem::swap(&mut self.gripper_baseline_pending, &mut candidate.pending);
         self.gripper_baseline_generation += 1;
@@ -155,17 +195,16 @@ impl SupervisorInner {
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::ArmError;
 use crate::gripper_baseline::{FreeTorqueBaseline, MoveSamples};
 use crate::macro_action::{arm_fail, fail, ChildSpec, MacroCtx, Stop};
 use crate::motion::{GripperCommand, MotionError};
 use crate::rt_core::executor::{MaintenanceOp, MaintenanceResult, OwnerError, RtExecutorHandle};
 use crate::rt_core::reply_router::{AckCommitGuard, ExternalDestinationPolicy, WsWireAckTracker};
 use crate::rt_core::requests::actions::{
-    self as req, ActionSnapshot, BeginMacroSpec, FinishState, HeldUpdate, MacroKind,
-    StagedLearn,
+    self as req, ActionSnapshot, BeginMacroSpec, FinishState, HeldUpdate, MacroKind, StagedLearn,
 };
 use crate::supervisor::ArmSupervisor;
+use crate::ArmError;
 
 const CALIBRATION_TIMEOUT: &str = "CALIBRATION_TIMEOUT";
 
@@ -180,14 +219,20 @@ pub async fn begin_calibration_executor_ws(
 ) -> Result<((u64, f64), AckCommitGuard), ArmError> {
     let config = &snap.env.config;
     let (Some(jaw), Some(policy)) = (config.gripper_index(), config.gripper_policy.as_ref()) else {
-        return Err(MotionError::Unsupported("Gripper calibration needs a profile with a gripper joint and policy".into()).into());
+        return Err(MotionError::Unsupported(
+            "Gripper calibration needs a profile with a gripper joint and policy".into(),
+        )
+        .into());
     };
     if !snap.env.has_torque_feedback {
-        return Err(MotionError::Unsupported("Gripper calibration needs torque feedback".into()).into());
+        return Err(
+            MotionError::Unsupported("Gripper calibration needs torque feedback".into()).into(),
+        );
     }
     let handle = sup.executor_handle().ok_or(OwnerError::Stopped)?;
     let MaintenanceResult::BaselineGeneration(generation) = handle
-        .call_maintenance_async(MaintenanceOp::BaselineGeneration).await?
+        .call_maintenance_async(MaintenanceOp::BaselineGeneration)
+        .await?
     else {
         return Err(OwnerError::Protocol.into());
     };
@@ -201,10 +246,15 @@ pub async fn begin_calibration_executor_ws(
     }
     let strokes = super::strokes(close_speed);
     let span = f64::from((policy.open_rad - policy.closed_rad).abs());
-    let expected = strokes.iter().map(|stroke| span * 0.95 / stroke.speed + 1.5).sum();
+    let expected = strokes
+        .iter()
+        .map(|stroke| span * 0.95 / stroke.speed + 1.5)
+        .sum();
     let baseline = FreeTorqueBaseline::new(
-        policy.closed_rad, policy.open_rad,
-        Some(config.active_tool.id.clone()), Some(config.active_tool.config_digest.clone()),
+        policy.closed_rad,
+        policy.open_rad,
+        Some(config.active_tool.id.clone()),
+        Some(config.active_tool.config_digest.clone()),
         snap.env.follower.clone(),
     );
     let plan = ExecutorCalibration {
@@ -213,11 +263,15 @@ pub async fn begin_calibration_executor_ws(
         generation,
         closed_rad: policy.closed_rad,
         open_rad: policy.open_rad,
-        limit_nm: policy.max_close_torque_nm.map_or(
-            super::CALIBRATION_MAX_TORQUE_NM,
-            |cap| super::CALIBRATION_MAX_TORQUE_FRACTION * cap,
+        limit_nm: policy
+            .max_close_torque_nm
+            .map_or(super::CALIBRATION_MAX_TORQUE_NM, |cap| {
+                super::CALIBRATION_MAX_TORQUE_FRACTION * cap
+            }),
+        revisions: (
+            snap.env.calibration_revision,
+            snap.env.gripper_calib_revision,
         ),
-        revisions: (snap.env.calibration_revision, snap.env.gripper_calib_revision),
     };
     let deadline = Instant::now() + Duration::from_secs(400);
     let mut spec = BeginMacroSpec::new(MacroKind::GripperCalibrate, snap.stamp.boot);
@@ -230,12 +284,22 @@ pub async fn begin_calibration_executor_ws(
         spec.tag = crate::model::HolderLabel::new(&tag);
     }
     let (id, _, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
-        sup, &snap.stamp, spec, snap.stamp.deadline, ExternalDestinationPolicy::ConnectionOnly,
-        true, Some(wire_tracker),
-    ).await?;
+        sup,
+        &snap.stamp,
+        spec,
+        snap.stamp.deadline,
+        ExternalDestinationPolicy::ConnectionOnly,
+        true,
+        Some(wire_tracker),
+    )
+    .await?;
     let ctx = Arc::new(MacroCtx {
-        sup: Arc::clone(sup), id, stamp: snap.stamp.admission, deadline,
-        phase_timeout_s: 40.0, timeout_code: CALIBRATION_TIMEOUT,
+        sup: Arc::clone(sup),
+        id,
+        stamp: snap.stamp.admission,
+        deadline,
+        phase_timeout_s: 40.0,
+        timeout_code: CALIBRATION_TIMEOUT,
         timeout_message: "the gripper calibration did not finish within its time bound".into(),
     });
     spawn_worker(ctx, handle, plan);
@@ -258,19 +322,45 @@ fn spawn_worker(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: ExecutorCali
         let result = match worker.await {
             Ok(result) => result,
             Err(err) if err.is_cancelled() => Err(Stop::Cancelled),
-            Err(err) => Err(fail("INTERNAL", format!("calibration worker failed: {err}"))),
+            Err(err) => Err(fail(
+                "INTERNAL",
+                format!("calibration worker failed: {err}"),
+            )),
         };
         let (state, code, message) = match result {
             Ok(()) => {
-                match ctx.finish_fenced(FinishState::Done, None, None, None, None, HeldUpdate::Unchanged, None).await {
+                match ctx
+                    .finish_fenced(
+                        FinishState::Done,
+                        None,
+                        None,
+                        None,
+                        None,
+                        HeldUpdate::Unchanged,
+                        None,
+                    )
+                    .await
+                {
                     Ok(()) => return,
-                    Err(code) => (FinishState::Failed, Some(code.to_owned()), Some("calibration commit was refused".into())),
+                    Err(code) => (
+                        FinishState::Failed,
+                        Some(code.to_owned()),
+                        Some("calibration commit was refused".into()),
+                    ),
                 }
             }
             Err(Stop::Cancelled) => (FinishState::Cancelled, None, None),
             Err(Stop::Fail(code, msg)) => (FinishState::Failed, Some(code), Some(msg)),
         };
-        ctx.finish(state, code.as_deref(), message, None, None, HeldUpdate::Unchanged).await;
+        ctx.finish(
+            state,
+            code.as_deref(),
+            message,
+            None,
+            None,
+            HeldUpdate::Unchanged,
+        )
+        .await;
     });
 }
 
@@ -282,23 +372,33 @@ async fn run_strokes(
     let count = plan.strokes.len();
     for (index, &stroke) in plan.strokes.iter().enumerate() {
         let n = index + 1;
-        ctx.phase(&format!("stroke:{n}/{count}"), index as f32 / count as f32).await?;
+        ctx.phase(&format!("stroke:{n}/{count}"), index as f32 / count as f32)
+            .await?;
         let ticket = install_stroke(&ctx, stroke, plan.revisions).await?;
         match ctx.wait_child(ticket).await {
             Err(Stop::Fail(code, msg)) if code == "GRIPPER_TIMEOUT" => {
-                return Err(fail("CALIBRATION_OBSTRUCTED", format!(
-                    "stroke {n}: {msg}; check that nothing is in or against the jaws"
-                )));
+                return Err(fail(
+                    "CALIBRATION_OBSTRUCTED",
+                    format!("stroke {n}: {msg}; check that nothing is in or against the jaws"),
+                ));
             }
-            result => { result?; }
+            result => {
+                result?;
+            }
         }
-        let response = handle.call_maintenance_async(MaintenanceOp::TakeCalibrationStroke {
-            action: ctx.id, child_seq: ticket.child_seq, fresh_samples: vec![MoveSamples::default()],
-        }).await.map_err(|e| arm_fail(e.into()))?;
+        let response = handle
+            .call_maintenance_async(MaintenanceOp::TakeCalibrationStroke {
+                action: ctx.id,
+                child_seq: ticket.child_seq,
+                fresh_samples: vec![MoveSamples::default()],
+            })
+            .await
+            .map_err(|e| arm_fail(e.into()))?;
         let MaintenanceResult::CalibrationStrokeTaken(response) = response else {
             return Err(fail("INTERNAL", "unexpected calibration stroke reply"));
         };
-        let record = response.map_err(|code| fail(code, "calibration stroke pickup was refused"))?;
+        let record =
+            response.map_err(|code| fail(code, "calibration stroke pickup was refused"))?;
         let Some(record) = record else {
             return Err(fail("CALIBRATION_OBSTRUCTED", format!(
                 "stroke {n}: no unloaded motion samples; check that nothing is in or against the jaws"
@@ -306,19 +406,29 @@ async fn run_strokes(
         };
         let target = plan.closed_rad + stroke.fraction as f32 * (plan.open_rad - plan.closed_rad);
         super::check_calibration_stroke(
-            &mut plan.baseline, n, target, record.end_measured_rad, Some(&record.record),
-            record.planned_speed_rad_s, plan.limit_nm,
+            &mut plan.baseline,
+            n,
+            target,
+            record.end_measured_rad,
+            Some(&record.record),
+            record.planned_speed_rad_s,
+            plan.limit_nm,
         )?;
     }
-    plan.baseline.ts = Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-    let candidate = Box::new(CalibrationCandidate {
-        baseline: Some(plan.baseline),
-        expected_generation: plan.generation,
-        pending: Vec::with_capacity(crate::supervisor::GRIPPER_BASELINE_PENDING_MAX),
-    });
-    match handle.call_maintenance_async(MaintenanceOp::StageCalibrationBaseline {
-        action: ctx.id, candidate,
-    }).await.map_err(|e| arm_fail(e.into()))? {
+    plan.baseline.ts = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    let candidate = Box::new(CalibrationCandidate::new(plan.baseline, plan.generation));
+    match handle
+        .call_maintenance_async(MaintenanceOp::StageCalibrationBaseline {
+            action: ctx.id,
+            candidate,
+        })
+        .await
+        .map_err(|e| arm_fail(e.into()))?
+    {
         MaintenanceResult::CalibrationBaselineStaged(result) => {
             result.map_err(|code| fail(code, "calibration baseline staging was refused"))
         }
@@ -332,23 +442,56 @@ async fn install_stroke(
     revisions: (u64, u64),
 ) -> Result<crate::macro_action::ChildTicket, Stop> {
     use crate::rt_core::broker::ActionId;
-    let deadline = ctx.deadline.min(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
+    let deadline = ctx
+        .deadline
+        .min(Instant::now() + req::DEFAULT_ACTION_DEADLINE);
     let snap = ctx.snapshot(deadline).await?;
-    if (snap.env.calibration_revision, snap.env.gripper_calib_revision) != revisions {
-        return Err(fail("CALIBRATION_CHANGED", "gripper calibration configuration changed"));
+    if (
+        snap.env.calibration_revision,
+        snap.env.gripper_calib_revision,
+    ) != revisions
+    {
+        return Err(fail(
+            "CALIBRATION_CHANGED",
+            "gripper calibration configuration changed",
+        ));
     }
     let state = snap.owner.macro_state;
     let child_seq = (state.active_id == ctx.id && state.alive)
-        .then(|| state.child_seq.checked_add(1)).flatten().ok_or(Stop::Cancelled)?;
-    let ticket = crate::macro_action::ChildTicket { parent: ActionId(ctx.id), child_seq };
-    let spec = ChildSpec { ticket, timeout_s: ctx.phase_timeout_s, timeout_code: CALIBRATION_TIMEOUT, contact: None };
+        .then(|| state.child_seq.checked_add(1))
+        .flatten()
+        .ok_or(Stop::Cancelled)?;
+    let ticket = crate::macro_action::ChildTicket {
+        parent: ActionId(ctx.id),
+        child_seq,
+    };
+    let spec = ChildSpec {
+        ticket,
+        timeout_s: ctx.phase_timeout_s,
+        timeout_code: CALIBRATION_TIMEOUT,
+        contact: None,
+    };
     let slot = req::prepare_child_gripper_slot(
-        &snap.commanded_positions, GripperCommand::Move, Some(stroke.fraction), false,
-        stroke.speed, None, None, false, spec, StagedLearn::Calibration,
-    ).map_err(|code| fail(code, "failed to prepare calibration stroke"))?;
+        &snap.commanded_positions,
+        GripperCommand::Move,
+        Some(stroke.fraction),
+        false,
+        stroke.speed,
+        None,
+        None,
+        false,
+        spec,
+        StagedLearn::Calibration,
+    )
+    .map_err(|code| fail(code, "failed to prepare calibration stroke"))?;
     let mut stamp = snap.stamp.for_child(ActionId(ctx.id), deadline);
     stamp.grasp_setup_revision = None;
     stamp.power_budget_revision = None;
-    ctx.submit_child_slot_executor(&stamp, slot, false, Some(revisions.0)).await?;
+    ctx.submit_child_slot_executor(&stamp, slot, false, Some(revisions.0))
+        .await?;
     Ok(ticket)
 }
+
+#[cfg(test)]
+#[path = "../../tests/t6/calibration_commit.rs"]
+mod calibration_commit;

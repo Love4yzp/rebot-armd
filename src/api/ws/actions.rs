@@ -134,6 +134,19 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
         fault: FaultAvailability::Fenced,
         executor_route: ExecutorWsRoute::Action,
     },
+    #[cfg(any(test, feature = "testing"))]
+    DispatchEntry {
+        key: DispatchKey::command(crate::api::routes::LEGACY_ONLY_WS_PROBE),
+        handler: DispatchHandler::Owner(dispatch_action_entry),
+        handler_name: "ws::actions::dispatch_action_entry",
+        admission: AdmissionClass::Ordinary,
+        lease: LeaseRequirement::Required,
+        auth: AuthRequirement::Operator(Some("gripper_calibrate")),
+        reply: ReplyPolicy::CommandImmediate,
+        ownership: RouteOwnership::LegacyOnly,
+        fault: FaultAvailability::Fenced,
+        executor_route: ExecutorWsRoute::None,
+    },
     DispatchEntry {
         key: DispatchKey::command(crate::gripper_calib::CALIBRATE_PATH),
         handler: DispatchHandler::Owner(dispatch_action_entry),

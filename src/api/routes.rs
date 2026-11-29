@@ -53,16 +53,13 @@ impl RestMethod {
     }
 }
 
-/// Canonical fail-closed REST probe rejected with `503 EXECUTOR_ROUTING_PENDING` on
-/// `OWNER_EXECUTOR` (`(method, path)`). All registered REST routes are migrated
-/// (`OwnerAgnostic` / `ExecutorRequest`), so this targets an unregistered REST path
-/// matching [`LEGACY_ONLY_WS_PROBE`].
+/// Unregistered REST request used to exercise the router's 404 fallback.
 pub const LEGACY_ONLY_REST_PROBE: (RestMethod, &str) =
     (RestMethod::Post, crate::gripper_calib::CALIBRATE_PATH);
 
-/// Canonical remaining `RouteOwnership::LegacyOnly` WS command probe.
-/// Centralized so future executor migrations update a single location.
-pub const LEGACY_ONLY_WS_PROBE: &str = crate::gripper_calib::CALIBRATE_PATH;
+/// Test-only WS command used to exercise the LegacyOnly refusal.
+#[cfg(any(test, feature = "testing"))]
+pub const LEGACY_ONLY_WS_PROBE: &str = "/api/v1/test/legacy_only";
 
 /// Builds an Axum HTTP request targeting [`LEGACY_ONLY_REST_PROBE`] with a method-appropriate body.
 pub fn build_legacy_only_rest_probe_request() -> Request<Body> {
