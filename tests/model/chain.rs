@@ -21,7 +21,7 @@ fn dm_spec() -> ChainSpec {
 }
 
 fn dm_chain() -> KinematicChain {
-    KinematicChain::from_urdf_str(include_str!("../assets/reBot-DevArm_gripper.urdf"), &dm_spec()).unwrap()
+    KinematicChain::from_urdf_str(include_str!("../../assets/reBot-DevArm_gripper.urdf"), &dm_spec()).unwrap()
 }
 
 /// Deterministic uniform numbers in [0, 1).
@@ -118,7 +118,7 @@ fn dm_chain_gravity_matches_builtin() {
 fn dm_motor_chain() -> KinematicChain {
     let mut spec = dm_spec();
     for (j, off) in spec.joints.iter_mut().zip(kinematics::B601DM_MODEL_OFFSETS_RAD) { j.offset_rad = off; }
-    KinematicChain::from_urdf_str(include_str!("../assets/reBot-DevArm_gripper.urdf"), &spec).unwrap()
+    KinematicChain::from_urdf_str(include_str!("../../assets/reBot-DevArm_gripper.urdf"), &spec).unwrap()
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn chain_sign_and_offset_map_armd_angles() {
     let mut spec = dm_spec();
     spec.joints[1].sign = -1.0;
     spec.joints[2].offset_rad = 0.25;
-    let chain = KinematicChain::from_urdf_str(include_str!("../assets/reBot-DevArm_gripper.urdf"), &spec).unwrap();
+    let chain = KinematicChain::from_urdf_str(include_str!("../../assets/reBot-DevArm_gripper.urdf"), &spec).unwrap();
     let q = [0.1, 0.4, -0.3, 0.2, -0.5, 0.6];
     let urdf_q = [0.1, -0.4, -0.05, 0.2, -0.5, 0.6];
     assert!(pos_dev(&chain.fk(&q).p, &kinematics::fk(&urdf_q).p) < 1e-12);
@@ -194,7 +194,7 @@ fn chain_reference_flip(q: &[f64; 6]) -> f64 {
 
 #[test]
 fn chain_spec_errors_are_reported() {
-    let urdf = include_str!("../assets/reBot-DevArm_gripper.urdf");
+    let urdf = include_str!("../../assets/reBot-DevArm_gripper.urdf");
     let mut s = dm_spec();
     s.joints.swap(0, 1);
     assert!(KinematicChain::from_urdf_str(urdf, &s).unwrap_err().contains("in order"));

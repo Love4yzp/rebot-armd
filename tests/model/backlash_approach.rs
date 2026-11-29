@@ -1,6 +1,7 @@
 //! Same-side (backlash-free) final approach (src/backlash.rs): pre-target, fallbacks, the
 //! from-above rule of the grasp descent, action records, disabled = unchanged motions, and an
 //! end-to-end move_to_pose on the mock follower.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

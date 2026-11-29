@@ -1,6 +1,7 @@
 //! Joint zero (src/joint_zero.rs): the driver boundary (offsets 0 pass values through unchanged,
 //! offsets shift readings, commands and limits consistently), the software zero capture and its
 //! restore, the legacy J6 detection, and what a zero marks stale (poses, gripper calibration).
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::path::Path;

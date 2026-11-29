@@ -1,5 +1,6 @@
 //! Gravity compensation over the WS lease: `/api/v1/mode/gravity_comp`, MOTION_BUSY for
 //! motion commands, gripper and recording still accepted, REST stub (simulated arm).
+#[path = "../common/mod.rs"]
 mod common;
 use common::*;
 use serde_json::json;

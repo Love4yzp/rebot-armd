@@ -220,8 +220,8 @@ fn correction_bounds_and_profiles() {
     // URDF chain profiles: no correction
     let mut so = armd::ArmConfig::rebot_dm();
     so.init_arm_model_in_memory(None).unwrap();
-    let mut cfg: armd::ArmConfig = serde_json::from_str(include_str!("../profiles/so_arm101.json")).unwrap();
-    cfg.init_arm_model_in_memory(Some(include_str!("../assets/so101_new_calib.urdf"))).unwrap();
+    let mut cfg: armd::ArmConfig = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    cfg.init_arm_model_in_memory(Some(include_str!("../../assets/so101_new_calib.urdf"))).unwrap();
     let e = cfg.arm_model.with_correction(Some(&real_like())).unwrap_err();
     assert!(e.contains("URDF"), "{e}");
     assert!(cfg.arm_model.with_correction(None).is_ok());
