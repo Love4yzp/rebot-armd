@@ -11,6 +11,15 @@ impl Peer {
         Self { socket, armd: None }
     }
     fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
+    fn connect(&mut self, session: u64) -> SimArmDriver {
+        let addr = self.addr();
+        std::thread::scope(|scope| {
+            let bootstrap = scope.spawn(|| self.send_state(session, 0, 0, false, 0.0));
+            let driver = SimArmDriver::connect(&addr, 3).unwrap();
+            bootstrap.join().unwrap();
+            driver
+        })
+    }
     /// Next datagram from the driver (learns its address).
     fn recv(&mut self) -> SimCommand {
         let mut buf = [0u8; 4096];
@@ -37,7 +46,8 @@ fn settle() { std::thread::sleep(Duration::from_millis(30)); }
 #[test]
 fn state_datagram_fills_joint_states_and_ages() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(7);
+    drv.shared.lock().unwrap().received_at = Some(Instant::now() - SIM_FEEDBACK_STALE);
     assert!(!drv.is_feedback_valid());
     assert_eq!(drv.enable_state(), EnableState::Unknown);
     peer.send_state(7, 1, 0, false, 0.3);
@@ -53,7 +63,7 @@ fn state_datagram_fills_joint_states_and_ages() {
 #[test]
 fn stale_state_reads_as_lost_feedback() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     peer.send_state(1, 1, 0, true, 0.0);
     settle();
     assert!(drv.is_feedback_valid());
@@ -68,7 +78,7 @@ fn stale_state_reads_as_lost_feedback() {
 #[test]
 fn reordered_and_duplicate_datagrams_are_dropped_until_a_new_session() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     peer.send_state(1, 10, 0, false, 1.0);
     peer.send_state(1, 9, 0, false, 2.0);
     peer.send_state(1, 10, 0, false, 3.0);
@@ -84,7 +94,7 @@ fn reordered_and_duplicate_datagrams_are_dropped_until_a_new_session() {
 #[test]
 fn malformed_datagrams_are_ignored() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     peer.send_state(1, 1, 0, false, 0.5);
     peer.send_raw(b"not json");
     peer.send_raw(br#"{"v":1,"type":"state","session":1,"seq":2,"ack":0,"enabled":false,"q":[9,9],"dq":[0,0],"tau":[0,0],"temp":[0,0]}"#);
@@ -99,7 +109,7 @@ fn malformed_datagrams_are_ignored() {
 #[test]
 fn enable_waits_for_acknowledged_state_and_fails_without_simulator() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     let handle = std::thread::spawn(move || {
         let cmd = peer.recv_kind("cmd");
         assert_eq!(cmd.enable, Some(true));
@@ -112,15 +122,60 @@ fn enable_waits_for_acknowledged_state_and_fails_without_simulator() {
     assert!(drv.is_enabled());
     let _peer = handle.join().unwrap();
 
-    let silent = Peer::new();
-    let mut drv = SimArmDriver::connect(&silent.addr(), 3).unwrap();
+    let mut silent = Peer::new();
+    let mut drv = silent.connect(1);
     assert!(drv.set_torque(true).is_err());
+}
+
+fn connect_error(addr: &str) -> std::io::Error {
+    SimArmDriver::connect(addr, 3).err().expect("connect must fail")
+}
+
+const NO_HELLO_REPLY: &str = "Simulator did not answer the protocol v2 hello. Update rebot-sim to protocol v2 and check that it is running.";
+
+#[test]
+fn connect_times_out_without_a_peer() {
+    let peer = Peer::new();
+    let addr = peer.addr();
+    drop(peer);
+    let err = connect_error(&addr);
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(err.to_string(), NO_HELLO_REPLY);
+}
+
+#[test]
+fn connect_times_out_when_a_v1_peer_ignores_hello() {
+    let mut peer = Peer::new();
+    let addr = peer.addr();
+    let responder = std::thread::spawn(move || {
+        let hello = peer.recv();
+        assert_eq!(hello.kind, "hello");
+        assert_eq!(hello.v, 2);
+        peer
+    });
+    let err = connect_error(&addr);
+    let _peer = responder.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(err.to_string(), NO_HELLO_REPLY);
+}
+
+#[test]
+fn connect_reports_the_existing_error_for_v1_state() {
+    let mut peer = Peer::new();
+    let addr = peer.addr();
+    let responder = std::thread::spawn(move || {
+        peer.send_raw(br#"{"v":1,"type":"state","seq":1}"#);
+    });
+    let err = connect_error(&addr);
+    responder.join().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "update rebot-sim to protocol v2");
 }
 
 #[test]
 fn targets_carry_mode_per_joint() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     drv.write_joint_targets(&[JointTarget::position(0.1), JointTarget::position(0.2), JointTarget::position(0.3)]).unwrap();
     let cmd = peer.recv_kind("cmd");
     assert_eq!(cmd.targets.unwrap()[1], SimTarget::PosVel { q: 0.2, vlim: POS_VEL_VLIM });
@@ -136,7 +191,7 @@ fn targets_carry_mode_per_joint() {
 #[test]
 fn set_zero_offsets_the_simulated_encoder() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     peer.send_state(1, 1, 0, false, 0.3);
     settle();
     assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.3);
@@ -160,14 +215,14 @@ fn set_zero_offsets_the_simulated_encoder() {
 #[test]
 fn keepalive_reaches_the_simulator_without_commands() {
     let mut peer = Peer::new();
-    let _drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let _drv = peer.connect(1);
     assert_eq!(peer.recv().kind, "poll");
 }
 
 #[test]
 fn fresh_joint_positions_reads_timestamp_and_positions_from_same_packet() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     // Packet 1: rest pose (q0 = 0.0), synced into owner-local `self.cached`.
     peer.send_state(1, 1, 0, true, 0.0);
     settle();
@@ -207,7 +262,7 @@ fn fresh_joint_positions_reads_timestamp_and_positions_from_same_packet() {
 #[test]
 fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended() {
     let mut peer = Peer::new();
-    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut drv = peer.connect(1);
     let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
     arm_joints[0] = 0;
     arm_joints[1] = 1;
@@ -221,7 +276,7 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
         rest_pose_tolerance_rad: 0.05,
     });
     // 1. Packet 1: at rest (`q = [0.0, 0.1, 0.2]`), let peer discover armd's UDP port via
-    //    initial poll, then switch into RT mode and sync into owner-local cache.
+    //    the hello, then switch into RT mode and sync into owner-local cache.
     peer.send_state(1, 1, 0, true, 0.0);
     settle();
     drv.set_rt_mode(true);

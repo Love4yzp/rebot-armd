@@ -9,7 +9,8 @@ use armd::driver::{
     ArmDriver, DamiaoArmDriver, FashionStarArmDriver, FeetechArmDriver, RobStrideArmDriver,
 };
 use armd::joint_zero::ZeroOffsetDriver;
-use armd::sim_driver::SimArmDriver;
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
 use armd::transport::{MockCanTransport, MockTransport};
 
 /// Extension columns, in order.
@@ -73,7 +74,7 @@ fn follower_accessor_matrix() {
     let mut rs = RobStrideArmDriver::new(MockCanTransport::new(), (1..=6).collect());
     assert_matrix("RobStride", &mut rs, legacy);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mut sm = SimArmDriver::connect(&format!("udp://{}", sock.local_addr().unwrap()), 7).unwrap();
+    let (mut sm, _) = sim_bootstrap::connect(&sock, 7, 1);
     assert_matrix("Sim", &mut sm, sim);
 
     // Production always holds `ZeroOffsetDriver(follower)`, which adds `joint_zero` while

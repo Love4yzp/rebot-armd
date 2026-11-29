@@ -14,6 +14,9 @@ use armd::driver::{
 };
 use armd::sim_driver::{SimArmDriver, SimCommand, SimMode, SimState};
 
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
+
 const DOF: usize = 3;
 
 struct Peer {
@@ -28,9 +31,7 @@ impl Peer {
         socket
             .set_read_timeout(Some(Duration::from_millis(250)))
             .unwrap();
-        let driver = SimArmDriver::connect(&socket.local_addr().unwrap().to_string(), DOF).unwrap();
-        let mut packet = [0u8; 4096];
-        let (_, driver_addr) = socket.recv_from(&mut packet).unwrap();
+        let (driver, driver_addr) = sim_bootstrap::connect(&socket, DOF, 8);
         let peer = Self {
             socket,
             driver_addr,
@@ -52,7 +53,6 @@ impl Peer {
                 t: 0.0,
             },
         };
-        peer.publish();
         wait_until(|| driver.is_feedback_valid());
         (peer, driver)
     }

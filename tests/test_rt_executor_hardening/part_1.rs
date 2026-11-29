@@ -19,6 +19,9 @@ use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, RtE
 use armd::rt_core::urgent::EstopGate;
 use armd::safety::{FaultCode, FaultReason, SafetyError, SafetyManager, SafetyState, RETIRED_STATE_CAPACITY};
 use armd::sim_driver::{SimArmDriver, SimCommand, SimState};
+
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
 use armd::supervisor::{ArmSupervisor, PanicDisableOutcome, PreemptError};
 use armd::tracking::JointTrackingConfig;
 use armd::transport::{CanFrame, CanTransport, DriverClock, MockCanTransport, MockClock, TransportError};
@@ -1077,9 +1080,7 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     // (a) Direct SimArmDriver UDP peer capturing every outbound "cmd" datagram.
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
-    let addr = format!("udp://{}", peer.local_addr().unwrap());
-
-    let mut drv = SimArmDriver::connect(&addr, 3).unwrap();
+    let (mut drv, _) = sim_bootstrap::connect(&peer, 3, 1);
     let req = Arc::new(AtomicU64::new(0));
     let app = Arc::new(AtomicU64::new(0));
     let latched = Arc::new(AtomicBool::new(false));
@@ -1201,7 +1202,7 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     // re-energizes a disabled or restarted peer under latched E-stop!
     let peer2 = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer2.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
-    let mut drv2 = SimArmDriver::connect(&format!("udp://{}", peer2.local_addr().unwrap()), 3).unwrap();
+    let (mut drv2, _) = sim_bootstrap::connect(&peer2, 3, 1);
     let req2 = Arc::new(AtomicU64::new(0));
     let app2 = Arc::new(AtomicU64::new(0));
     let latched2 = Arc::new(AtomicBool::new(false));
@@ -1226,7 +1227,7 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
         v: 2,
         kind: "state".into(),
         session: 1,
-        seq: 1,
+        seq: 2,
         applied_seq: en_cmd.seq,
         enable_seq: en_cmd.seq,
         modes: vec![armd::sim_driver::SimMode::PosVel; 3],

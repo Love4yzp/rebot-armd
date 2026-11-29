@@ -493,11 +493,11 @@ class Simulator:
         if (
             not isinstance(msg, dict)
             or msg.get("v") != PROTOCOL_VERSION
-            or msg.get("type") not in ("cmd", "poll")
+            or msg.get("type") not in ("cmd", "poll", "hello")
         ):
             self.rejected += 1
             return
-        if msg["type"] == "poll":
+        if msg["type"] in ("poll", "hello"):
             self.peer = addr
             return
         session = msg.get("session")

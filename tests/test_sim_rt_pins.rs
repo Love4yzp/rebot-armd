@@ -10,13 +10,15 @@ use armd::driver::{
 use armd::sim_driver::SimArmDriver;
 use serde_json::{json, Value};
 
+#[path = "common/sim_bootstrap.rs"]
+mod sim_bootstrap;
+
 fn peer() -> (UdpSocket, SimArmDriver) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
-    let driver =
-        SimArmDriver::connect(&format!("udp://{}", socket.local_addr().unwrap()), 1).unwrap();
+    let (driver, _) = sim_bootstrap::connect(&socket, 1, 1);
     (socket, driver)
 }
 

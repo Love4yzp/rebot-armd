@@ -1,7 +1,77 @@
+use std::io::{self, ErrorKind};
+use std::net::UdpSocket;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 pub(crate) const PROTOCOL_VERSION: u32 = 2;
 pub(crate) const UPDATE_PEER: &str = "update rebot-sim to protocol v2";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const HELLO_RETRY: Duration = Duration::from_millis(100);
+const HELLO_TIMEOUT: &str = "Simulator did not answer the protocol v2 hello. Update rebot-sim to protocol v2 and check that it is running.";
+
+/// A valid state from the connected endpoint establishes the peer session. UDP can lose or
+/// reorder datagrams, so this startup exchange supplies no evidence of an applied command.
+pub(super) fn connect_state(socket: &UdpSocket, dof: usize) -> io::Result<SimState> {
+    let hello = SimCommand {
+        v: PROTOCOL_VERSION,
+        kind: "hello".into(),
+        seq: 0,
+        session: None,
+        enable: None,
+        targets: None,
+    };
+    let hello = serde_json::to_vec(&hello).expect("serialisable");
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut next_hello = Instant::now();
+    let mut buf = [0u8; 4096];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(ErrorKind::TimedOut, HELLO_TIMEOUT));
+        }
+        if now >= next_hello {
+            match socket.send(&hello) {
+                Ok(_) => {}
+                Err(err) if peer_unreachable(&err) || err.kind() == ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+            next_hello = now + HELLO_RETRY;
+        }
+        let remaining = deadline
+            .min(next_hello)
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        socket.set_read_timeout(Some(remaining))?;
+        match socket.recv(&mut buf) {
+            Ok(n) if Instant::now() < deadline => match decode_state(&buf[..n], dof) {
+                Ok(state) => return Ok(state),
+                Err(StateError::Invalid) => {}
+                Err(StateError::V1) => {
+                    return Err(io::Error::new(ErrorKind::InvalidData, UPDATE_PEER));
+                }
+            },
+            Ok(_) => {}
+            // Connected UDP may report an ICMP port-unreachable for an absent peer.
+            Err(err)
+                if peer_unreachable(&err)
+                    || matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn peer_unreachable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

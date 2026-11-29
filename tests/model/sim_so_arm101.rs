@@ -6,6 +6,9 @@ use std::time::Duration;
 use armd::driver::{ArmDriver, ArmDriverError, EnableState, JointMode, JointModeExt, JointTarget};
 use armd::sim_driver::{parse_state, SimArmDriver, SimCommand, SimState, SimTarget};
 
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
+
 struct MockSim {
     socket: UdpSocket,
     armd_addr: Option<SocketAddr>,
@@ -18,8 +21,10 @@ impl MockSim {
         Self { socket, armd_addr: None }
     }
 
-    fn addr(&self) -> String {
-        format!("udp://{}", self.socket.local_addr().unwrap())
+    fn connect(&mut self, dof: usize) -> SimArmDriver {
+        let (driver, addr) = sim_bootstrap::connect(&self.socket, dof, 42);
+        self.armd_addr = Some(addr);
+        driver
     }
 
     fn recv(&mut self) -> SimCommand {
@@ -53,14 +58,13 @@ fn settle() {
 
 #[test]
 fn test_sim_so101_capabilities_6dof_vs_7dof() {
-    let sim = MockSim::new();
-    let drv6_default = SimArmDriver::connect(&sim.addr(), 6).unwrap();
+    let drv6_default = MockSim::new().connect(6);
     let cap6_def = drv6_default.capabilities();
     assert!(cap6_def.torque_feedback, "Default 6-DOF SimArmDriver must preserve torque_feedback true");
     assert!(!cap6_def.load_feedback, "Default 6-DOF SimArmDriver must have load_feedback false");
     assert!(drv6_default.joint_loads().is_none(), "Default 6-DOF SimArmDriver must return None for joint_loads");
 
-    let drv6 = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let drv6 = MockSim::new().connect(6).with_load_only_feedback(true);
     let cap6 = drv6.capabilities();
     assert!(!cap6.torque_feedback, "6-DOF SimArmDriver must have torque_feedback false (Feetech mode)");
     assert!(cap6.load_feedback, "6-DOF SimArmDriver must have load_feedback true");
@@ -70,7 +74,7 @@ fn test_sim_so101_capabilities_6dof_vs_7dof() {
     assert!(!cap6.torque_feedforward, "6-DOF SimArmDriver torque_feedforward false");
 
     // Contrast with 7-DOF B601-DM driver:
-    let drv7 = SimArmDriver::connect(&sim.addr(), 7).unwrap();
+    let drv7 = MockSim::new().connect(7);
     let cap7 = drv7.capabilities();
     assert!(cap7.torque_feedback, "7-DOF SimArmDriver must preserve torque_feedback true");
     assert!(!cap7.load_feedback, "7-DOF SimArmDriver must have load_feedback false");
@@ -80,7 +84,7 @@ fn test_sim_so101_capabilities_6dof_vs_7dof() {
 #[test]
 fn test_sim_so101_handshake_enable_disable() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
     let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
     for i in 0..6 {
         arm_joints[i] = i;
@@ -102,7 +106,7 @@ fn test_sim_so101_handshake_enable_disable() {
             v: 2,
             kind: "state".into(),
             session: 42,
-            seq: 1,
+            seq: 2,
             applied_seq: cmd.seq,
             enable_seq: cmd.seq,
             modes: vec![armd::sim_driver::SimMode::PosVel; 6],
@@ -132,7 +136,7 @@ fn test_sim_so101_handshake_enable_disable() {
             v: 2,
             kind: "state".into(),
             session: 42,
-            seq: 2,
+            seq: 3,
             applied_seq: cmd.seq,
             enable_seq: cmd.seq,
             modes: vec![armd::sim_driver::SimMode::PosVel; 6],
@@ -157,7 +161,7 @@ fn test_sim_so101_handshake_enable_disable() {
 #[test]
 fn test_sim_so101_targets_6dof_and_mismatch() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     // Writing 7 targets to 6-DOF driver fails with JointCountMismatch
     let err7 = drv.write_joint_targets(&vec![JointTarget::position(0.0); 7]).unwrap_err();
@@ -210,7 +214,7 @@ fn test_sim_so101_targets_6dof_and_mismatch() {
 #[test]
 fn test_sim_so101_loads_computed_from_tau() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     // State datagram with tau in N·m, no explicit loads field.
     // 2.94 N·m is the STS3215 stall torque.
@@ -260,7 +264,7 @@ fn test_sim_so101_loads_computed_from_tau() {
 #[test]
 fn test_sim_so101_loads_explicit_from_simulator() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     let explicit_loads = vec![0.12, 0.34, 0.56, 0.78, 0.90, 0.15];
     let st = SimState {

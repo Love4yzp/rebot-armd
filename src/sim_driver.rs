@@ -7,6 +7,7 @@
 //! enable handshake (80 ms enable, 25 ms disable), for the simulator to confirm.
 //!
 //! Wire protocol (version 2), one JSON object per UDP datagram:
+//! - armd -> sim `{"v":2,"type":"hello","seq":0,"targets":null}` at connect, answered by a v2 state.
 //! - armd -> sim `{"v":2,"type":"cmd","session":u64,"seq":N,"enable":bool|null,"targets":[...]|null}`;
 //!   a target is `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or
 //!   `{"mode":"mit","q":rad,"dq":rad/s,"kp":Nm/rad,"kd":Nm·s/rad,"tau":Nm}`.
@@ -49,9 +50,9 @@ use crate::driver::RtWriterState;
 
 mod protocol;
 pub use protocol::{SimCommand, SimMode, SimState, SimTarget, parse_state};
-use protocol::{PROTOCOL_VERSION, StateError, StateStamp, UPDATE_PEER, decode_state};
+use protocol::{connect_state, PROTOCOL_VERSION, StateError, StateStamp, UPDATE_PEER, decode_state};
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shared {
     latest: Option<SimState>,
     received_at: Option<Instant>,
@@ -216,8 +217,14 @@ impl SimArmDriver {
         let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().expect("literal");
         let socket = UdpSocket::bind(bind)?;
         socket.connect(peer)?;
+        let bootstrap = connect_state(&socket, dof)?;
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            latest: Some(bootstrap),
+            received_at: Some(Instant::now()),
+            continuity_epoch: 1,
+            incompatible: false,
+        }));
         let rejected = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let writer = Arc::new(Writer::default());

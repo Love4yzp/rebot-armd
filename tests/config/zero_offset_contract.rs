@@ -19,7 +19,8 @@ use armd::driver::ShadowExt;
 use armd::joint_zero::ZeroOffsetDriver;
 use armd::mit::CommissioningFeedback;
 use armd::model::JointState;
-use armd::sim_driver::SimArmDriver;
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
 #[cfg(not(target_arch = "wasm32"))]
 use armd::torque::shadow::{EvidenceProvenance, RxStampKind, ShadowDriverObs};
 use armd::transport::{MockCanTransport, MockTransport};
@@ -513,7 +514,7 @@ fn wrapped_follower_accessor_matrix() {
     let mut rs = ZeroOffsetDriver::new(Box::new(RobStrideArmDriver::new(MockCanTransport::new(), (1..=6).collect())), &[0.0; 6]);
     check("ZeroOffset(RobStride)", &mut rs, legacy);
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let sm_inner = SimArmDriver::connect(&format!("udp://{}", sock.local_addr().unwrap()), 7).unwrap();
+    let (sm_inner, _) = sim_bootstrap::connect(&sock, 7, 1);
     let mut sm = ZeroOffsetDriver::new(Box::new(sm_inner), &[0.0; 7]);
     check("ZeroOffset(Sim)", &mut sm, sim);
 }
