@@ -1213,15 +1213,7 @@ pub(super) async fn handle_executor_ws_motion(
         let plan = match prepared {
             Ok(p) => p,
             Err(e) => {
-                let error = ApiError::from(e);
-                if bridge_attempts > 0 && error.code.as_deref() == Some("WORKSPACE_VIOLATION") {
-                    bridge_attempts += 1;
-                    if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS {
-                        break;
-                    }
-                    continue;
-                }
-                return immediate(format_motion_reject_at(cur_epoch, &reply_kind, error));
+                return immediate(format_motion_reject_at(cur_epoch, &reply_kind, e.into()));
             }
         };
 
@@ -1333,15 +1325,10 @@ pub(super) async fn handle_executor_ws_motion(
                 }
                 bridge_authority = Some(identity);
             }
-            ExecutorMotionSubmitOutcome::StartDrifted if bridge_authority.is_some() => {
-                drop(gate);
-                bridge_attempts += 1;
-                if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS {
-                    break;
-                }
-            }
             ExecutorMotionSubmitOutcome::StartDrifted
-                if attempt + 1 < MAX_START_DRIFT_RETRIES && Instant::now() <= deadline =>
+                if bridge_authority.is_none()
+                    && attempt + 1 < MAX_START_DRIFT_RETRIES
+                    && Instant::now() <= deadline =>
             {
                 drop(gate);
                 continue;

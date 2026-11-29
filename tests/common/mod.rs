@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::{connect_async, WebSocketStream};
 use tokio_tungstenite::tungstenite::Message;
 
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointMode, JointTarget};
@@ -59,12 +59,12 @@ pub async fn send_legacy_only_rest_probe(
     req.send().await.unwrap()
 }
 
-pub async fn send(ws: &mut TestSocket, message: serde_json::Value) {
+pub async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, message: serde_json::Value) {
     ws.send(Message::Text(message.to_string().into())).await.unwrap();
 }
 
 /// Next message whose `type` is one of `expected` (telemetry is skipped).
-pub async fn next_of(ws: &mut TestSocket, expected: &[&str]) -> serde_json::Value {
+pub async fn next_of<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, expected: &[&str]) -> serde_json::Value {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let text = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -74,7 +74,7 @@ pub async fn next_of(ws: &mut TestSocket, expected: &[&str]) -> serde_json::Valu
     }).await.expect("Timed out waiting for control response")
 }
 
-pub async fn ws_reply(ws: &mut TestSocket, message: serde_json::Value, expected: &[&str]) -> serde_json::Value {
+pub async fn ws_reply<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, message: serde_json::Value, expected: &[&str]) -> serde_json::Value {
     send(ws, message).await;
     next_of(ws, expected).await
 }
@@ -88,7 +88,7 @@ pub async fn controller(addr: SocketAddr) -> (TestSocket, u64) {
 static REQUEST: AtomicU64 = AtomicU64::new(1);
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-pub async fn rpc(ws: &mut TestSocket, generation: u64, epoch: u64, path: &str, body: serde_json::Value) -> serde_json::Value {
+pub async fn rpc<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, generation: u64, epoch: u64, path: &str, body: serde_json::Value) -> serde_json::Value {
     ws_reply(ws, serde_json::json!({"type":"command", "request_id":REQUEST.fetch_add(1, Ordering::Relaxed), "generation":generation, "epoch_id":epoch, "path":path, "body":body}), &["command_ack", "command_reject"]).await
 }
 
