@@ -8,5 +8,6 @@ pub mod actions;
 pub mod config;
 pub mod lease;
 pub mod motion;
+pub(crate) mod park_continuation;
 #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
 pub mod policy;

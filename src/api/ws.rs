@@ -21,6 +21,7 @@ use wire_epoch::enforce_monotonic_epoch;
 pub mod refusal_log;
 #[allow(unused_imports)] use lease::*;
 mod motion;
+mod park_continuation;
 #[allow(unused_imports)]
 use motion::*;
 mod actions;
@@ -2230,6 +2231,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                             &worker_closing,
                                             &worker_command_reply_pending,
                                             &worker_ack_tracker,
+                                            &worker_tasks,
                                         )
                                         .await
                                     }

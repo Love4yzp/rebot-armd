@@ -35,6 +35,8 @@ use crate::driver::EnableState;
 use crate::supervisor::{ArmError, SupervisorInner};
 
 mod release_accounting;
+mod outcome;
+pub use outcome::{outcome_of, TERMINAL_CODES};
 
 /// Proof that an authorized core operation committed the command of one request; required
 /// to acknowledge success ([`super::broker::Taken::ack`] consumes it and checks the request).
@@ -342,46 +344,6 @@ impl Primitive {
         s0[..n].copy_from_slice(start);
         Ok(Self::JointQuintic { dof: n as u8, start: s0, q: a, duration_s })
     }
-}
-
-/// Codes an action can end with ([`Outcome`] carries them as `&'static str`).
-pub const TERMINAL_CODES: &[&str] = &[
-    // stop / ownership / epoch
-    "STOPPED", "CANCELLED", "SUPERSEDED", "LEASE_LOST", "DISCONNECTED", "EPOCH_MISMATCH", "PLAN_STALE", "CALIBRATION_CHANGED", "CONFIG_BUSY",
-    "DEPLOYMENT_CHANGED", "TOOL_MISMATCH", "DATA_STALE", "NOT_ARMED", "MOTION_BUSY", "TRANSITION_BUSY", "HANDOVER_SETTLING", "DISABLE_PENDING",
-    "INTERNAL", "UNSUPPORTED", "OPERATOR_REQUIRED", "DEADLINE_EXPIRED", "WRONG_TARGET", "INTERNAL_FAULT", "SAFE_HOLD",
-    // faults and holds (FaultCode, SCREAMING_SNAKE_CASE)
-    "ESTOP", "ESTOP_ACTIVE", "FAULT", "FAULT_ACTIVE", "BUS_LOSS", "THERMAL_TRIP", "JOINT_LIMIT", "WATCHDOG", "WATCHDOG_TIMEOUT",
-    "FOLLOWING_ERROR", "CONTROL_DEADLINE", "INVALID_TELEMETRY", "DRIVER_WRITE_FAILED", "CAN_TX_STALLED", "J7_FEEDBACK_STALE", "HARDWARE_FAULT", "ENABLE_FAILED",
-    "SERVO_NO_BRAKE", "HANDOVER_UNSETTLED", "GRAVITY_COMP_FAILED", "COLLISION", "COLLISION_HOLD", "BLOCKED_HOLD", "WORKSPACE_HOLD",
-    "TORQUE_LIMIT", "TRACKING_STALL", "SAFETY_ERROR", "SAFETY_REJECTED", "SOFT_LIMIT_EXCEEDED", "FEEDBACK_UNAVAILABLE",
-    "FEEDBACK_UNCONFIRMED", "FEEDBACK_STALE", "INVALID_FEEDBACK", "UNLOAD_FAILED", "TORQUE_OFF_WOULD_DROP", "ARM_NOT_AT_RESTING_POSE", "DRIVER_BUSY", "MOTOR_TIMEOUT_UNSET",
-    // motion and action failures
-    "IK_UNREACHABLE", "IK_BRANCH_FLIP", "WORKSPACE_VIOLATION", "INVALID_COMMAND", "INVALID_TARGET", "JUMP_LIMIT", "STEP_LIMIT",
-    "SERVO_INFEASIBLE", "SERVO_TARGET_DISCARDED", "STALE_INPUT", "MOTION_TIMEOUT", "GRIPPER_TIMEOUT", "GRASP_TIMEOUT",
-    "PLACE_TIMEOUT", "TARGET_TIMEOUT", "SEQUENCE_TIMEOUT", "HOVER_TIMEOUT", "MEASURE_TIMEOUT", "MAX_SECONDS", "NOT_HOLDING", "TARGET_LOST", "TARGET_DISPLACED",
-    "DROPPED", "OBJECT_HELD", "OBJECT_TOO_TALL", "TOO_WIDE", "CENTRING_FAILED", "DETECTION_UNAVAILABLE", "TASK_UNSUPPORTED",
-    "OBSERVATION_UNAVAILABLE", "PERSIST_FAILED", "INVALID_CALIBRATION", "POLICY_REVISION_MISMATCH", "POLICY_NOT_ACTIVE", "POWER_LIMIT", "STATIC_LOAD_LIMIT",
-    "LIFT_TORQUE", "INSUFFICIENT_EVIDENCE", "BUDGET_EXHAUSTED", "LEARN_BUFFER_UNAVAILABLE", "CALIBRATION_OBSTRUCTED", "CALIBRATION_TIMEOUT", "CALIBRATION_INCOMPLETE",
-    "VISION_STALE", "INFERENCE_ERROR", "POLICY_REVOKED", "POLICY_FAILED", "MODEL_CHANGED", "HANDSHAKE_EXPIRED",
-];
-
-/// The static form of an action's code (None: it named none or an unlisted one).
-fn terminal_code(code: Option<&str>) -> Option<&'static str> {
-    let code = code?;
-    TERMINAL_CODES.iter().find(|k| **k == code).copied()
-}
-
-/// How an ended action translates to an [`Outcome`] (state `running`: None).
-pub fn outcome_of(state: &str, code: Option<&str>) -> Option<Outcome> {
-    Some(match (state, terminal_code(code)) {
-        ("running", _) => return None,
-        ("done", _) => Outcome::Completed,
-        ("cancelled", None | Some("STOPPED" | "CANCELLED")) => Outcome::Stopped,
-        ("cancelled", Some("SUPERSEDED")) => Outcome::Superseded,
-        ("cancelled", Some(c)) => Outcome::Cancelled(c),
-        (_, c) => Outcome::Failed(c.unwrap_or("FAILED")),
-    })
 }
 
 /// The state a worker plans from: an owned copy, stamped with the publication sequence and
@@ -778,6 +740,15 @@ pub trait CoreOps {
     /// Installs an off-lock prepared continuation trajectory onto an existing deferred `park` action.
     fn commit_park_continuation(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
         Err("UNSUPPORTED")
+    }
+    fn expire_park_continuation(&mut self, _ctx: &CommitCtx) {}
+    fn commit_managed_park_continuation(
+        &mut self,
+        _d: &Descriptor,
+        _slot: Option<&super::requests::motion::PreparedMotionSlot>,
+        _ctx: &CommitCtx,
+    ) -> Result<(), &'static str> {
+        Err("CONTINUATION_MISMATCH")
     }
     fn commit_immediate(&mut self, d: &Descriptor, op: ImmediateOp, ctx: &CommitCtx) -> Result<Committed, &'static str>;
     /// Executes one lease lifecycle request (`LeaseAcquire`, `LeasePreempt`, `LeaseRelease`, `LeaseDisconnect`).
@@ -1432,9 +1403,13 @@ impl SupervisorInner {
     /// current authority, and binding `d.stamp.client` to the active lease holder when leases are
     /// enforced (M2).
     fn check_commit(&self, d: &Descriptor, ctx: &CommitCtx) -> Result<(), &'static str> {
-        self.check_client_connection_live(d.stamp.client.0)?;
-        if let Some(code) = d.stamp.check(ctx.arm, ctx.boot, ctx.now, &self.authority(ctx)) { return Err(code); }
-        self.check_descriptor_lease_owner(d.stamp.client.0, d.stamp.authority.lease_generation)?;
+        self.check_motion_stamp(&d.stamp, ctx)
+    }
+
+    pub(crate) fn check_motion_stamp(&self, stamp: &super::broker::Stamp, ctx: &CommitCtx) -> Result<(), &'static str> {
+        self.check_client_connection_live(stamp.client.0)?;
+        if let Some(code) = stamp.check(ctx.arm, ctx.boot, ctx.now, &self.authority(ctx)) { return Err(code); }
+        self.check_descriptor_lease_owner(stamp.client.0, stamp.authority.lease_generation)?;
         Ok(())
     }
 
@@ -1733,6 +1708,19 @@ impl CoreOps for SupervisorInner {
                 }
             }
         }
+    }
+
+    fn expire_park_continuation(&mut self, ctx: &CommitCtx) {
+        super::requests::park_continuation::expire(self, ctx);
+    }
+
+    fn commit_managed_park_continuation(
+        &mut self,
+        d: &Descriptor,
+        slot: Option<&super::requests::motion::PreparedMotionSlot>,
+        ctx: &CommitCtx,
+    ) -> Result<(), &'static str> {
+        super::requests::park_continuation::commit(self, d, slot, ctx)
     }
 
     fn commit_immediate(&mut self, d: &Descriptor, op: ImmediateOp, ctx: &CommitCtx) -> Result<Committed, &'static str> {
@@ -2267,6 +2255,7 @@ impl CoreOps for SupervisorInner {
     }
 
     fn publish(&mut self, timestamp: f64, generation: u64) {
+        super::requests::park_continuation::mark_ready_sample(self);
         drop(self.publish_at(timestamp, generation, false));
     }
 
@@ -2914,6 +2903,7 @@ impl ReleaseEngine {
         self.release_budget = Some(ledger); // Available to writer cleanup after unwind.
         // 1. Urgent requests (E-stop + urgent Stop handoff + authorized stop), independent of command ring capacity
         if self.apply_pending_urgent_at(core, now_fn()) { report.stopped = true; }
+        core.expire_park_continuation(&self.ctx(now_fn()));
         // 2. Single budgeted hardware poll drawing from `ledger` (frees `self.transition`, defers
         //    terminal delivery until after Step 6 publish).
         report.poll = core.poll_hardware_with_budget(&mut ledger, &mut now_fn);
@@ -2951,6 +2941,11 @@ impl ReleaseEngine {
         if let Some(t) = self.intake.take() {
             let d = *t.descriptor();
             match d.kind {
+                CommandKind::ContinueParkForParent { .. } => {
+                    let motion = t.plan().and_then(|slot| slot.motion.as_ref());
+                    let _ = core.commit_managed_park_continuation(&d, motion, &CommitCtx { now: now_fn(), ..ctx });
+                    t.finish_park_continuation();
+                }
                 CommandKind::Lease(req) => {
                     let result = core.commit_lease(&d, req, &ctx);
                     report.command = Some((d.stamp.request, match result {
@@ -2997,6 +2992,7 @@ impl ReleaseEngine {
                         #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
                         CommandKind::Policy(p) => p.starts_action(),
                         CommandKind::ContinuePark { .. }
+                        | CommandKind::ContinueParkForParent { .. }
                         | CommandKind::Immediate(_)
                         | CommandKind::Transition(_)
                         | CommandKind::Lease(_) => false,
@@ -3066,7 +3062,7 @@ impl ReleaseEngine {
                             core.finish_policy_command(d.stamp.request.0);
                             r
                         }
-                        CommandKind::Lease(_) => unreachable!(),
+                        CommandKind::Lease(_) | CommandKind::ContinueParkForParent { .. } => unreachable!(),
                     };
                     let ws_witness = if captures_ws {
                         core.finish_workspace_witness_capture(ws_prev, result.as_ref().err().map(|r| r.code))

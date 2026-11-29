@@ -386,8 +386,19 @@ pub enum ParkContinuationPhase {
     WaitingRearm,
     /// Waiting for MIT tracking to brake to rest and hand back to position mode.
     WaitingMitHandback,
+    /// Rearm or MIT handback is confirmed. The executor is collecting its post-rearm snapshot.
+    WaitingFeedback,
     /// Confirmed rearm or MIT handback complete; off-lock worker may prepare and install.
     ReadyForPlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParkContinuationBinding {
+    pub stamp: crate::rt_core::broker::Stamp,
+    pub estop_generation: u64,
+    /// Sequence of the first publication eligible to carry a post-rearm measured snapshot.
+    pub ready_snapshot_seq: Option<u64>,
+    pub rearm_release: Option<u64>,
 }
 
 /// Exclusive in-flight park continuation owned by a single park action (zero heap allocations).
@@ -395,6 +406,7 @@ pub enum ParkContinuationPhase {
 pub struct ParkContinuation {
     pub action_id: u64,
     pub phase: ParkContinuationPhase,
+    pub broker: Option<ParkContinuationBinding>,
     pub epoch: u64,
     pub stop_gen: u64,
     pub lease_gen: Option<u64>,
