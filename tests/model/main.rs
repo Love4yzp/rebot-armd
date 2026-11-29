@@ -1,3 +1,6 @@
+// Keep each former target's helper modules and their libtest cases in scope.
+#![allow(clippy::duplicate_mod)]
+
 mod backlash_approach;
 mod chain;
 mod dynamics;

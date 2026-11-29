@@ -1,3 +1,6 @@
+// Keep each former target's helper modules and their libtest cases in scope.
+#![allow(clippy::duplicate_mod)]
+
 mod api_and_mock;
 mod capabilities;
 mod detection_proxy;

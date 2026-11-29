@@ -1,3 +1,6 @@
+// Keep each former target's helper modules and their libtest cases in scope.
+#![allow(clippy::duplicate_mod)]
+
 mod actions;
 mod gripper_action;
 mod gripper_calib;

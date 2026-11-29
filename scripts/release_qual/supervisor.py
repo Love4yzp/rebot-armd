@@ -157,6 +157,26 @@ def build_summary(params: Dict[str, object], meta_dir: Path, ev_dir: Path, art_o
             "artifacts": params.get("artifacts", {}), "gates": gates}
 
 
+ALLOC_LOCK_FILTER = (
+    "binary(=test_alloc_timing)"
+    " | binary(=test_drv_f1_alloc)"
+    " | binary(=test_legacy_config_lock)"
+    " | binary(=test_legacy_torque_lock)"
+    " | binary(=test_legacy_torque_release_alloc)"
+    " | binary(=test_rt_b3_alloc)"
+    " | binary(=test_rt_lock_proof)"
+    " | binary(=test_rt_p_alloc)"
+    " | binary(=test_rt_publish_alloc)"
+    " | binary(=test_rt_tick_alloc)"
+    " | binary(=test_rt_tx_alloc)"
+    " | binary(=test_rt_whole_release_alloc)"
+    " | binary(=test_target_consume_alloc)"
+    " | binary(=test_torque_off_rt_alloc)"
+    " | binary(=test_w1safe_rt_alloc)"
+    " | binary(=test_workspace_return_alloc)"
+    " | binary(=test_zero_offset_alloc)"
+)
+
 class LocalQualSupervisor:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args, self.repo_root, self.inv_dir = args, Path(args.repo_root).resolve(), Path(args.invocation_dir).resolve()
@@ -411,10 +431,10 @@ class LocalQualSupervisor:
                 lcmd = [sys.executable, str(self.checkout_dir / "scripts/check_source_limits")] + (["--base", self.args.check_source_limits_base] if self.args.check_source_limits_base else [])
                 specs = {"check_source_limits": (lcmd, self._base_env()), "cockpit_rpc_error": (["node", str(self.checkout_dir / "tests/test_rpc_error_contract.js")], self._base_env()),
                          "cockpit_executor_gravity": (["node", str(self.checkout_dir / "tests/test_cockpit_executor_gravity.js")], self._base_env()),
-                         "clippy": (["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"], cenv), "check_riscv64": (["cargo", "check", "--target", "riscv64gc-unknown-linux-musl"], cenv),
+                         "clippy": (["cargo", "clippy", "--all-targets", "--locked", "--features", "testing", "--", "-D", "warnings"], cenv), "check_riscv64": (["cargo", "check", "--target", "riscv64gc-unknown-linux-musl"], cenv),
                          "check_wasm32": (["cargo", "check", "--target", "wasm32-unknown-unknown", "--lib", "--no-default-features"], cenv),
-                         "ws_replay": (["cargo", "nextest", "run", "--test", "test_ws_replay", "--no-capture"], cenv), "alloc_lock": (["cargo", "nextest", "run", "-E", "binary(/alloc|lock/)"], cenv),
-                         "nextest_ci": (["cargo", "nextest", "run", "--workspace", "--profile", "ci", "-j", str(self.args.jobs)], cenv)}
+                         "ws_replay": (["cargo", "nextest", "run", "--features", "testing", "--test", "test_ws_replay", "--no-capture"], cenv), "alloc_lock": (["cargo", "nextest", "run", "--features", "testing", "-E", ALLOC_LOCK_FILTER], cenv),
+                         "nextest_ci": (["cargo", "nextest", "run", "--features", "testing", "--workspace", "--profile", "ci", "--locked", "-j", str(self.args.jobs)], cenv)}
                 with log_path.open("w", encoding="utf-8") as log_fp:
                     rc, to, clean = self._run_managed(specs[gate][0], self.checkout_dir, specs[gate][1], log_fp, deadline)
         except Exception as exc:

@@ -1,3 +1,6 @@
+// Keep each former target's helper modules and their libtest cases in scope.
+#![allow(clippy::duplicate_mod)]
+
 mod anti_fall_safety;
 mod damiao_constructor_scan;
 mod damiao_mode_switch;

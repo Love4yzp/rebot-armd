@@ -1,3 +1,6 @@
+// Keep each former target's helper modules and their libtest cases in scope.
+#![allow(clippy::duplicate_mod)]
+
 mod collision_guard;
 mod enable_freshen;
 mod estop_clear_park;

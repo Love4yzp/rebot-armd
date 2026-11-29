@@ -22,15 +22,6 @@
     "src/supervisor.rs": 3027,
     "src/torque/reducer.rs": 3788,
     "src/torque/shadow.rs": 5032,
-    "src/tracking.rs": 3530,
-    "tests/policy_embedding_window.rs": 3656,
-    "tests/test_grasp.rs": 3541,
-    "tests/test_joint_tracking.rs": 5023,
-    "tests/test_mit_gripper_posforce.rs": 5324,
-    "tests/test_policy_runtime.rs": 7373,
-    "tests/test_rt_tx_budget.rs": 5658,
-    "tests/test_rt_tx_realhw.rs": 7203,
-    "tests/test_stage2_feetech.rs": 4108,
-    "tests/test_torque_shadow.rs": 3726
+    "src/tracking.rs": 3530
   }
 }
