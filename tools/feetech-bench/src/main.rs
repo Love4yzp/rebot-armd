@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod reads;
 mod serial;
+mod timing;
 mod torque;
 
 const IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];
@@ -46,6 +47,18 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=6))]
         id: u8,
     },
+    /// Measure kernel output queue drain for short and production-size writes
+    Fifo {
+        #[arg(long)]
+        bursts: bool,
+    },
+    /// Time EEPROM unlock, same-value return-delay write, and relock
+    EepromAck {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=6))]
+        id: u8,
+        #[arg(long)]
+        i_know: bool,
+    },
 }
 
 struct Report<W: Write> {
@@ -70,8 +83,8 @@ impl<W: Write> Report<W> {
         details: Value,
     ) -> Result<()> {
         self.exchanges += 1;
-        let rx = codec::strip_echo(&sample.rx, tx);
-        let echoed = sample.rx.len() - rx.len();
+        let echoed = sample.echo_bytes;
+        let rx = &sample.rx[echoed..];
         let stamp = |time: Instant| time.duration_since(self.origin).as_nanos() as u64;
         let delta = |time: Instant| time.duration_since(sample.write_return).as_nanos() as u64;
         let first = sample.received.get(echoed).copied();
@@ -97,10 +110,15 @@ impl<W: Write> Report<W> {
             "first_rx_ns": first.map(stamp), "last_rx_ns": last.map(stamp),
             "write_return_to_first_rx_ns": first.map(delta), "write_return_to_last_rx_ns": last.map(delta),
             "rx": sample.rx, "reply_byte_count": rx.len(), "frames": frames, "echo_bytes": echoed,
+            "torque_trip_id": sample.torque_trip,
             "raw_first_rx_ns": sample.received.first().copied().map(stamp),
             "raw_last_rx_ns": sample.received.last().copied().map(stamp),
             "echo_last_rx_ns": echoed.checked_sub(1).map(|i| stamp(sample.received[i])),
-        }))
+        }))?;
+        if let Some(id) = sample.torque_trip {
+            return Err(format!("id {id} reported nonzero torque at {label}").into());
+        }
+        Ok(())
     }
 }
 
@@ -137,21 +155,6 @@ fn read_register(
     let rx = codec::strip_echo(&sample.rx, &tx);
     let data =
         expected(rx, &[id], usize::from(len)).then(|| codec::statuses(rx)[0].payload.to_vec());
-    // Act on valid nonzero torque evidence before writing to stdout.
-    if addr == TORQUE
-        && len == 1
-        && codec::statuses(rx)
-            .iter()
-            .any(|f| f.id == id && f.checksum_ok && f.payload.len() == 1 && f.payload[0] != 0)
-    {
-        report.exchange(
-            label,
-            &tx,
-            &sample,
-            json!({"id": id, "addr": addr, "len": len}),
-        )?;
-        return Err(format!("id {id} reported nonzero torque at {label}").into());
-    }
     report.exchange(
         label,
         &tx,
@@ -181,6 +184,8 @@ fn execute(command: Command, line: &mut Line, report: &mut Report<impl Write>) -
         Command::B1Latency { minutes } => reads::latency(line, report, minutes),
         Command::B3BroadcastOff => torque::broadcast(line, report),
         Command::B4GoalAtTorque0 { id } => torque::goal(line, report, id),
+        Command::Fifo { bursts } => timing::fifo(line, report, bursts),
+        Command::EepromAck { id, .. } => timing::eeprom(line, report, id),
     }
 }
 
@@ -193,8 +198,15 @@ fn main() -> std::process::ExitCode {
         exchanges: 0,
     };
     let result = (|| {
+        if matches!(cli.command, Command::EepromAck { i_know: false, .. }) {
+            return report_summary(
+                &mut report,
+                json!({"command":"eeprom-ack", "status":"skipped", "reason":"requires --i-know"}),
+            );
+        }
         serial::install_handlers()?;
-        let mut line = Line::open()?;
+        let mut line =
+            Line::open().map_err(|error| format!("cannot acquire /dev/ttySC0: {error}"))?;
         let result = execute(cli.command, &mut line, &mut report).and_then(|summary| {
             serial::cancelled()?;
             if report_summary(&mut report, summary)? {

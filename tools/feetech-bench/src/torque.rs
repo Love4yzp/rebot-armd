@@ -53,38 +53,48 @@ pub fn goal(line: &mut Line, report: &mut Report<impl Write>, id: u8) -> Result<
 
     let tx = codec::packet(id, WRITE, &[0x2a, position[0], position[1]]);
     let sample = line.exchange(&tx, &[], Duration::from_millis(3), false)?;
-    let first_check = sample.write_return + Duration::from_millis(5);
-    // Defer JSON output until the first torque check has been dispatched.
-    let mut goal_sample = Some(sample);
-    for delay_ms in [5, 20, 100] {
-        let deadline = first_check + Duration::from_millis(delay_ms - 5);
-        serial::cancelled()?;
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        let check = codec::packet(id, READ, &[TORQUE, 1]);
-        let checked = line.exchange(&check, &[], Duration::from_millis(10), false)?;
-        if let Some(sample) = goal_sample.take() {
-            report.exchange(
-                "write_goal_at_present",
-                &tx,
-                &sample,
-                json!({"id": id, "position": position}),
-            )?;
+    let check = codec::packet(id, READ, &[TORQUE, 1]);
+    let mut checks = Vec::new();
+    // Keep stdout I/O outside the timed checks.
+    let result: Result<()> = (|| {
+        for delay_ms in [5, 20, 100] {
+            let deadline = sample.write_return + Duration::from_millis(delay_ms);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                serial::cancelled()?;
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+            }
+            let checked = line.exchange(&check, &[], Duration::from_millis(10), false)?;
+            let rx = &checked.rx[checked.echo_bytes..];
+            let safe = expected(rx, &[id], 1) && codec::statuses(rx)[0].payload == [0];
+            checks.push((delay_ms, checked));
+            if !safe {
+                return Err(format!(
+                    "id {id} torque was not confirmed off at the {delay_ms} ms goal check"
+                )
+                .into());
+            }
         }
-        let rx = codec::strip_echo(&checked.rx, &check);
-        let safe = expected(rx, &[id], 1) && codec::statuses(rx)[0].payload == [0];
+        Ok(())
+    })();
+    if result.is_err() {
+        line.torque_off()?;
+    }
+    report.exchange(
+        "write_goal_at_present",
+        &tx,
+        &sample,
+        json!({"id": id, "position": position}),
+    )?;
+    for (delay_ms, checked) in &checks {
         report.exchange(
             "goal_torque_check",
             &check,
-            &checked,
-            json!({"id": id, "target_delay_ms": delay_ms}),
+            checked,
+            json!({"id": id, "target_delay_ms": delay_ms,
+                "actual_dispatch_delay_ns": checked.write_start.duration_since(sample.write_return).as_nanos() as u64}),
         )?;
-        if !safe {
-            return Err(format!(
-                "id {id} torque was not confirmed off at the {delay_ms} ms goal check"
-            )
-            .into());
-        }
     }
+    result?;
     Ok(
         json!({"command": "b4-goal-at-torque0", "status": "ok", "id": id,
         "position_bytes": position, "checks_ms": [5, 20, 100]}),

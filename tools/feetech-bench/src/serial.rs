@@ -70,7 +70,7 @@ fn armd_stopped() -> io::Result<()> {
 
 pub struct Line {
     file: File,
-    original: libc::termios,
+    original: Option<libc::termios>,
     armed: bool,
 }
 
@@ -81,6 +81,8 @@ pub struct Exchange {
     pub rx: Vec<u8>,
     pub received: Vec<Instant>,
     pub initial_outq: libc::c_int,
+    pub echo_bytes: usize,
+    pub torque_trip: Option<u8>,
 }
 
 impl Line {
@@ -96,13 +98,16 @@ impl Line {
         let mut original = MaybeUninit::uninit();
         unsafe {
             check(libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB))?;
+            check(libc::tcgetattr(fd, original.as_mut_ptr()))?;
             check(libc::ioctl(fd, libc::TIOCEXCL))?;
         }
-        armd_stopped()?;
-        unsafe {
-            check(libc::tcgetattr(fd, original.as_mut_ptr()))?;
-        }
         let original = unsafe { original.assume_init() };
+        let mut line = Self {
+            file,
+            original: None,
+            armed: false,
+        };
+        armd_stopped()?;
         let mut raw = original;
         unsafe {
             libc::cfmakeraw(&mut raw);
@@ -112,11 +117,8 @@ impl Line {
             check(libc::cfsetospeed(&mut raw, libc::B1000000))?;
             check(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
         }
-        let line = Self {
-            file,
-            original,
-            armed: true,
-        };
+        line.original = Some(original);
+        line.armed = true;
         unsafe {
             check(libc::tcflush(fd, libc::TCIFLUSH))?;
         }
@@ -136,11 +138,11 @@ impl Line {
     }
 
     fn send(&mut self, mut bytes: &[u8], cleanup: bool) -> io::Result<(Instant, Instant)> {
+        if !cleanup {
+            cancelled()?;
+        }
         let start = Instant::now();
         while !bytes.is_empty() {
-            if !cleanup {
-                cancelled()?;
-            }
             if start.elapsed() >= IO_TIMEOUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -180,6 +182,15 @@ impl Line {
             rx: Vec::new(),
             received: Vec::new(),
             initial_outq,
+            echo_bytes: 0,
+            torque_trip: None,
+        };
+        let torque_targets = match tx {
+            [0xff, 0xff, id, 4, codec::READ, codec::TORQUE, _, _] => std::slice::from_ref(id),
+            [0xff, 0xff, codec::BROADCAST, _, codec::SYNC_READ, codec::TORQUE, _, ids @ .., _] => {
+                ids
+            }
+            _ => &[],
         };
         let mut buf = [0; 256];
         while Instant::now() < deadline {
@@ -195,14 +206,14 @@ impl Line {
                     let stamp = Instant::now();
                     exchange.rx.extend_from_slice(&buf[..n]);
                     exchange.received.resize(exchange.rx.len(), stamp);
-                    if let [0xff, 0xff, id, 4, codec::READ, codec::TORQUE, 1, _] = tx {
+                    if !torque_targets.is_empty() {
                         let rx = codec::strip_echo(&exchange.rx, tx);
-                        if codec::statuses(rx).iter().any(|frame| {
-                            frame.id == *id
+                        if let Some(frame) = codec::statuses(rx).iter().find(|frame| {
+                            torque_targets.contains(&frame.id)
                                 && frame.checksum_ok
-                                && frame.payload.len() == 1
-                                && frame.payload[0] != 0
+                                && frame.payload.first().is_some_and(|&value| value != 0)
                         }) {
+                            exchange.torque_trip = Some(frame.id);
                             self.torque_off()?;
                             break;
                         }
@@ -215,6 +226,8 @@ impl Line {
                 Err(error) => return Err(error),
             }
         }
+        let after_seed = codec::strip_echo(&exchange.rx, seed);
+        exchange.echo_bytes = exchange.rx.len() - codec::strip_echo(after_seed, tx).len();
         Ok(exchange)
     }
 
@@ -246,8 +259,10 @@ impl Drop for Line {
                 eprintln!("broadcast torque-off failed: {error}");
             }
         }
-        unsafe {
-            libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, &self.original);
+        if let Some(original) = self.original {
+            unsafe {
+                libc::tcsetattr(self.file.as_raw_fd(), libc::TCSANOW, &original);
+            }
         }
         unsafe {
             libc::ioctl(self.file.as_raw_fd(), libc::TIOCNXCL);
