@@ -2,6 +2,7 @@
 //! shaped-increment recheck, discrete jog on both owners, policy stream refusal, and host
 //! microbench for the 4-gravity-solve per-release budget.
 
+#[path = "../workspace_rt_support/mod.rs"]
 mod workspace_rt_support;
 
 use std::time::{Duration, Instant};
@@ -75,7 +76,7 @@ fn static_admission_config_defaults_and_validation() {
         "ArmConfig::rebot_dm() must leave static_admission_fraction disabled by default"
     );
     let profile_json: serde_json::Value = serde_json::from_str(include_str!(
-        "../kits/recamera-b601dm/profile/rebot-b601dm.json"
+        "../../kits/recamera-b601dm/profile/rebot-b601dm.json"
     ))
     .expect("valid B601-DM kit profile JSON");
     assert!(

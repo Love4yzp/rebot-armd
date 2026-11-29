@@ -7,6 +7,7 @@
 //! reported torque, make the feedback stale (bus loss) and change the reported enable state
 //! (motor power reset). The numbers printed here are simulation results, not hardware
 //! measurements.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};

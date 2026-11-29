@@ -5,6 +5,7 @@
 //! tests/test_residual_torques.rs): an ideal position servo that reports the model gravity
 //! torque plus a residual the test sets per joint. Nothing in armd's API can inject torque;
 //! the injection lives only in the tests.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

@@ -1,0 +1,7 @@
+//! Comprehensive integration, dual-owner parity, FakeBus fuzz, divergence-injection,
+//! diagnostics/blackbox, clock normalization, ZeroOffsetDriver, kill-switch, and
+//! shutdown/panic tests for `TorqueController` SHADOW mode (Reducer PR1).
+
+include!("torque_shadow_part_1.rs");
+include!("torque_shadow_part_2.rs");
+include!("torque_shadow_part_3.rs");

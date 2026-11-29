@@ -7,6 +7,7 @@
 //!   require no progress.
 //! - Measured vs commanded start: evaluate from measured baseline and check transition if different.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

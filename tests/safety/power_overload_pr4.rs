@@ -2,6 +2,7 @@
 //! measured, post-trip torque) published off-thread, plus timed fake-bus real-incident
 //! reproduction under BOTH Legacy and RT Executor owners.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::collections::VecDeque;

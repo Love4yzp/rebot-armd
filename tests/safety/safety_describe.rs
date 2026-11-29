@@ -1,5 +1,6 @@
 //! `GET /api/v1/safety/describe` (contract section 12): shape, one entry per fault code, and
 //! every value taken from the config, the runtime settings and the code's constants.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::Duration;

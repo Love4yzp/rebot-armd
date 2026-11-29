@@ -1,6 +1,7 @@
 //! E-stop latched while torqued, then cleared: armd keeps the motors holding (safety Idle, torque
 //! on, re-arm pending). A park from there re-arms through the verified enable path and ends with
 //! torque off at the resting pose (real arm 2026-11-20: the cockpit park did nothing in this state).
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

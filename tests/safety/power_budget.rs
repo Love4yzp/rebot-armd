@@ -3,6 +3,7 @@
 //!
 //! Every current printed here is the model's estimate from datasheet motor parameters, not a
 //! measurement (the arm has no current sensor).
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};
