@@ -3187,7 +3187,7 @@ pub struct ActionStatus {
     pub id: u64,
     /// move_to | move_relative | gripper | grasp | place | joint_move | home | park | move_to_pose | replay | sequence
     pub kind: crate::model::HolderLabel,
-    pub tag: Option<String>,
+    pub tag: Option<crate::ActionTag>,
     /// running | done | failed | cancelled
     pub state: crate::model::HolderLabel,
     pub code: Option<crate::model::HolderLabel>,

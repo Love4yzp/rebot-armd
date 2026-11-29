@@ -172,6 +172,96 @@ async fn executor_calibration_worker_runs_broker_child_loop_and_preserves_obstru
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_calibration_publishes_tag_without_rt_heap_activity() {
+    use armd::rt_core::broker::DeliveryDecision;
+    use armd::rt_core::reply_router::WsWireAckTracker;
+    use armd::rt_core::requests::{actions::ActionSnapshot, lease::ConnectionHandle};
+
+    let fixture = CalibrationLoopFixture::with_alloc_timing(true).await;
+    let connection = ConnectionHandle::from_ws_id(1).unwrap();
+    fixture
+        .handle
+        .open_connection_with_reply_sink_async(
+            connection.id(),
+            Arc::new(|_, _| DeliveryDecision::Delivered),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let armd::rt_core::requests::lease::LeaseOutcome::Granted { generation, .. } = fixture
+        .sup
+        .acquire_lease_ws(connection, "stroke-tag-test", 1)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a lease grant");
+    };
+
+    let stats = fixture.handle.stats();
+    assert!(stats.alloc_timing_enabled.load(std::sync::atomic::Ordering::Acquire));
+    let heap_before = stats.total_allocs();
+    fixture
+        .assert_stroke_loop(async |request_id| {
+            let mut stamp = fixture.sup.capture_admission_stamp();
+            stamp.connection_id = connection.id();
+            stamp.lease_gen = generation;
+            let snap = ActionSnapshot::capture(
+                &fixture.sup,
+                stamp,
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let expected = (request_id == 1).then_some("stroke-校准");
+            let tracker = Arc::new(WsWireAckTracker::new());
+            let ((id, _), ack) = armd::gripper_calib::begin_calibration_executor_ws(
+                &fixture.sup,
+                snap,
+                expected.map(str::to_owned),
+                tracker.clone(),
+            )
+            .await
+            .unwrap();
+
+            let obs = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let obs = fixture.sup.get_observation().await;
+                    if obs.action.as_ref().is_some_and(|action| action.id == id) {
+                        break obs;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("executor did not publish the calibration action");
+            let action = obs.action.unwrap();
+            assert!(action.is_running());
+            assert_eq!(action.tag.as_deref(), expected);
+            assert_eq!(
+                serde_json::to_value(&action).unwrap()["tag"],
+                serde_json::json!(expected)
+            );
+            if expected.is_none() {
+                let previous = obs.previous_action.expect("expected the tagged terminal");
+                assert_eq!(previous.state.as_str(), "done");
+                assert_eq!(previous.tag.as_deref(), Some("stroke-校准"));
+            }
+            assert_eq!(stats.total_allocs(), heap_before);
+
+            tracker.mark_ack_queued_for_wire(id);
+            ack.confirm_enqueued();
+            tracker.mark_wire_ack_written(id);
+            id
+        })
+        .await;
+    let obs = fixture.sup.get_observation().await;
+    let action = obs.action.expect("expected the second calibration action");
+    assert_eq!(action.tag.as_deref(), None);
+    assert!(!action.is_running());
+    assert_eq!(stats.total_allocs(), heap_before);
+}
+
 struct CalibrationLoopFixture {
     sup: Arc<armd::ArmSupervisor>,
     handle: armd::rt_core::executor::RtExecutorHandle,
@@ -188,6 +278,10 @@ impl Drop for CalibrationLoopFixture {
 
 impl CalibrationLoopFixture {
     async fn new() -> Self {
+        Self::with_alloc_timing(false).await
+    }
+
+    async fn with_alloc_timing(alloc_timing: bool) -> Self {
         use armd::gripper_baseline::FreeTorqueBaseline;
         use armd::rt_core::executor::ExecutorConfig;
         use armd::ArmSupervisor;
@@ -240,10 +334,9 @@ impl CalibrationLoopFixture {
             inner.lease_enabled = true;
         }
 
-        let handle = sup
-            .start_executor(ExecutorConfig::for_tests(Duration::from_secs_f64(DT)))
-            .await
-            .unwrap();
+        let mut cfg = ExecutorConfig::for_tests(Duration::from_secs_f64(DT));
+        cfg.alloc_timing = alloc_timing;
+        let handle = sup.start_executor(cfg).await.unwrap();
         Self {
             sup,
             handle,
