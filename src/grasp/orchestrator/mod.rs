@@ -1,4 +1,5 @@
 mod adaptive;
+pub mod gate;
 mod probes;
 
 use std::sync::Arc;
@@ -19,11 +20,14 @@ use super::{
     TRIGGER_WAIT_MS,
 };
 
+pub use gate::{
+    evaluate_gate, jaw_cut, unverified_no_lens_centre, HeightSpan, JawGatePass, View,
+};
 pub use probes::{
     align_guard, border_free_aim, frames_angle, frames_angle_by, frames_width_px,
-    parallax_distance, roll_across_long_side, scale_height, top_face_u, touches_border, yaw_chain,
-    Centred, Lateral, YawOutcome, BORDER_SHIFTS, HEIGHT_PROBE_TOL_M, LATERAL_MIN_SHIFT_PX,
-    PROBE_FALLBACK_DZ_M,
+    parallax_distance, roll_across_long_side, scale_height, scale_height_bounds, top_face_u,
+    touches_border, yaw_chain, Centred, Lateral, ScaleHeightOutcome, YawOutcome, BORDER_SHIFTS,
+    HEIGHT_PROBE_TOL_M, LATERAL_MIN_SHIFT_PX, PROBE_FALLBACK_DZ_M,
 };
 
 // ---- orchestrator ----
@@ -233,6 +237,7 @@ impl Orchestrator {
         let observe_until = started.max(not_before) + Duration::from_secs_f64(self.setup.lost_timeout_s);
         let mut last_frame = Instant::now();
         let mut unmatched = 0u32;
+        let mut saw_untrusted_ts = false;
         loop {
             self.check().await?;
             let source = self.source.clone();
@@ -259,6 +264,15 @@ impl Orchestrator {
             let mut frame = match next {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
+                    if saw_untrusted_ts && Instant::now() > observe_until {
+                        return Err(fail(
+                            "NO_WIDTH_EVIDENCE",
+                            format!(
+                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                                self.setup.lost_timeout_s
+                            ),
+                        ));
+                    }
                     if last_frame.elapsed().as_secs_f64() > self.setup.lost_timeout_s.max(3.0) {
                         return Err(fail("TARGET_LOST", "No detection frames arrived"));
                     }
@@ -268,9 +282,45 @@ impl Orchestrator {
             };
             if !self.same_models(&frame) { return Err(fail("DETECTION_UNAVAILABLE", "model changed during grasp")); }
             rescale_frame_to_cam(&mut frame, &self.cam);
-            *after = Some(frame.frame_id);
             last_frame = Instant::now();
-            if frame.captured_at < not_before {
+            if after.is_some_and(|a| frame.frame_id <= a) {
+                if last_frame > observe_until {
+                    if saw_untrusted_ts {
+                        return Err(fail(
+                            "NO_WIDTH_EVIDENCE",
+                            format!(
+                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                                self.setup.lost_timeout_s
+                            ),
+                        ));
+                    }
+                    return Err(fail(
+                        "TARGET_LOST",
+                        format!("No new frame arrived after frame_id {} within {:.1} s", after.unwrap_or(0), self.setup.lost_timeout_s),
+                    ));
+                }
+                tokio::time::sleep(POLL).await;
+                continue;
+            }
+            *after = Some(frame.frame_id);
+            // Gate evidence requires an upstream frame timestamp (`policy_captured_at.is_some()`,
+            // derived from valid upstream `age_ms`): a receipt-time fallback cannot prove settle.
+            if self.lens_known && frame.policy_captured_at.is_none() {
+                saw_untrusted_ts = true;
+                if last_frame > observe_until {
+                    return Err(fail(
+                        "NO_WIDTH_EVIDENCE",
+                        format!(
+                            "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
+                            self.setup.lost_timeout_s
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if frame.captured_at < not_before
+                || frame.policy_captured_at.is_some_and(|pt| pt < not_before)
+            {
                 if last_frame > observe_until {
                     return Err(fail("TARGET_LOST", format!("No frame captured after the motion settled within {:.1} s", self.setup.lost_timeout_s)));
                 }
@@ -284,6 +334,130 @@ impl Orchestrator {
         }
     }
 
+    fn live_hard_error_m(
+        &self,
+        planned: &PlannedGrasp,
+        view_pose: &crate::kinematics::Pose,
+        tcp_xy: [f64; 2],
+        ref_z: f64,
+    ) -> f64 {
+        if let Some(e) = planned.jaw.as_ref().map(|j| j.hard_error_m()).filter(|e| e.is_finite()) {
+            return e;
+        }
+        let cam_o = self.cam.origin(view_pose);
+        let dist = kinematics::norm(&kinematics::sub(&cam_o, &[tcp_xy[0], tcp_xy[1], ref_z]));
+        let scale_e = crate::grasp_select::snapshot::SCALE_ERROR * tcp_xy[0].hypot(tcp_xy[1]);
+        let he_e = crate::grasp_select::snapshot::HAND_EYE_ERROR_DEG.to_radians().tan() * dist;
+        let contour_e = crate::grasp_select::snapshot::CONTOUR_ERROR_PX * dist / self.cam.fx.min(self.cam.fy);
+        scale_e.max(he_e) + contour_e
+    }
+
+    /// Convert a completed gripper sub-motion's reported `gripper_gap_rad` back to the achieved
+    /// jaw opening (m) using the stored `GripperPolicy` opening calibration curve.
+    pub(super) fn achieved_opening_m(
+        policy: &crate::model::GripperPolicy,
+        done: SubDone,
+    ) -> Option<f64> {
+        let gap = done.gripper_gap_rad?;
+        if !gap.is_finite() {
+            return None;
+        }
+        let dir = if policy.closed_rad >= policy.open_rad { 1.0_f32 } else { -1.0_f32 };
+        let measured_j7 = policy.closed_rad - gap * dir;
+        let w = f64::from(policy.opening_m(measured_j7));
+        w.is_finite().then_some(w)
+    }
+
+    /// Effective jaw opening (m) after a J7 open or pre-open move completes:
+    /// - When `policy` is calibrated: `min(commanded_m, achieved_m)` from `done.gripper_gap_rad`
+    ///   (fails closed with `NO_WIDTH_EVIDENCE` if measured J7 position is missing/non-finite).
+    /// - When `policy` is uncalibrated (or absent): keeps `commanded_m` and returns `true` for
+    ///   `uncalibrated` so callers label `unverified:gripper_uncalibrated` in tracing.
+    pub(super) fn effective_opening_m(
+        policy: Option<&crate::model::GripperPolicy>,
+        commanded_m: f64,
+        done: SubDone,
+    ) -> Result<(f64, bool), Stop> {
+        let Some(p) = policy else {
+            return Ok((commanded_m, true));
+        };
+        if !p.is_calibrated() {
+            return Ok((commanded_m, true));
+        }
+        let Some(achieved_m) = Self::achieved_opening_m(p, done) else {
+            return Err(fail(
+                "NO_WIDTH_EVIDENCE",
+                "calibrated gripper move completed without a finite measured jaw position",
+            ));
+        };
+        Ok((commanded_m.min(achieved_m), false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_live_jaw_gate(
+        &self,
+        planned: &PlannedGrasp,
+        views: &[View],
+        span: HeightSpan,
+        open_width_m: f64,
+        gripper_uncalibrated: bool,
+        max_w_cap: Option<f64>,
+        stage: &'static str,
+    ) -> Result<JawGatePass, Stop> {
+        if !self.lens_known {
+            let pass = unverified_no_lens_centre(self.lens_known)?;
+            tracing::warn!(
+                "Grasp {}: live jaw gate ({stage}) unverified:no_lens_centre — calibrate camera_mount.offset_m to enable live jaw width verification",
+                self.id
+            );
+            return Ok(pass);
+        }
+        if gripper_uncalibrated {
+            tracing::warn!(
+                "Grasp {}: live jaw gate ({stage}) unverified:gripper_uncalibrated — calibrate gripper_policy.jaw_opening to verify achieved jaw opening (using commanded {:.4} m)",
+                self.id,
+                open_width_m,
+            );
+        }
+        let tcp_now = self.tcp_pose().await;
+        let u3 = kinematics::column(&tcp_now.r, 1);
+        let u = [u3[0], u3[1]];
+        let view_pose = views.first().map(|v| v.pose).unwrap_or(tcp_now);
+        let hard_error_m = self.live_hard_error_m(planned, &view_pose, [tcp_now.p[0], tcp_now.p[1]], span.lo_z);
+        let pass = evaluate_gate(
+            &self.cam,
+            views,
+            span,
+            [tcp_now.p[0], tcp_now.p[1]],
+            u,
+            hard_error_m,
+            open_width_m,
+            max_w_cap,
+        )?;
+        if let Some(fit) = pass.fit() {
+            let evidence = if gripper_uncalibrated {
+                crate::grasp_select::admission::UNVERIFIED_GRIPPER_UNCALIBRATED
+            } else {
+                fit.evidence
+            };
+            tracing::info!(
+                "Grasp {}: live jaw gate ({stage}) PASS span={} [{:.3}, {:.3}] m views={} evidence={} cut=[{:.4}, {:.4}] m reserve={:.4} m min_open={:.4} m open={:.4} m",
+                self.id,
+                pass.span_source(),
+                span.lo_z,
+                span.hi_z,
+                pass.views_used(),
+                evidence,
+                fit.lo_m,
+                fit.hi_m,
+                fit.reserve_m,
+                fit.min_opening_m,
+                open_width_m,
+            );
+        }
+        Ok(pass)
+    }
+
     /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         if let Some(pa) = planned.adaptive.as_ref() {
@@ -295,8 +469,7 @@ impl Orchestrator {
 
     async fn run(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         let s = &self.setup;
-        let open = self.gripper_phase("open", 0.02, GripperCommand::Open).await?;
-        let _ = open;
+        let open_done = self.gripper_phase("open", 0.02, GripperCommand::Open).await?;
 
         // coarse approach: tool axis down, or (camera-down) optical axis down with the camera
         // centre above the estimate
@@ -309,7 +482,11 @@ impl Orchestrator {
         let depth = self.triggered && self.depth_available && self.lens_known
             && (s.height_sources.contains(&HeightSource::Depth) || s.height_record.contains(&HeightSource::Depth)
                 || s.yaw_sources.contains(&YawSource::Depth));
-        let depth_cache = if depth { self.depth_start_frame(planned, &pose0).await } else { DepthCache::default() };
+        let (depth_cache, start_frame_id) = if depth {
+            self.depth_start_frame(planned, &pose0).await
+        } else {
+            (DepthCache::default(), None)
+        };
 
         self.phase("approach", 0.1).await?;
         let target = planned.target;
@@ -343,8 +520,8 @@ impl Orchestrator {
         let predicted = self.cam.project(&pose, &target).map(|p| self.cam.to_norm(p)).unwrap_or(s.grip_pixel_norm);
         let mut tracker = Tracker { label: planned.request.label.clone(), predicted: planned.request.box_norm, gate_px: s.acquire_dist_px };
         tracker.predict_at(predicted);
-        let mut after = None;
-        let mut c = self.centre("centring", 0.3, &mut tracker, aim_px, aim_name, plane, done.at, &mut after, s.max_iterations, true).await?;
+        let mut after = start_frame_id;
+        let (mut c, mut c_since) = self.centre("centring", 0.3, &mut tracker, aim_px, aim_name, plane, done.at, &mut after, s.max_iterations, true).await?;
         // a box cut by the image border at the aim (look-down v5: the point under the jaws is
         // near the bottom edge) has its centre off the target's: centre the box uncut at an aim
         // inside the image; the later steps use those frames, and the `shift` phase moves the
@@ -353,7 +530,7 @@ impl Orchestrator {
         for attempt in 0..BORDER_SHIFTS {
             let Some(inner) = border_free_aim(&c.frames, centred_at, self.cam.size, s.centre_tol_px + 4.0, attempt) else { break };
             tracing::info!("Grasp {}: box cut by the image border at {aim_name}, centring at ({:.0}, {:.0}) px", self.id, inner[0], inner[1]);
-            c = self.centre("centring", 0.3, &mut tracker, inner, "the border-free aim", plane, Instant::now(), &mut after, s.max_iterations, true).await?;
+            (c, c_since) = self.centre("centring", 0.3, &mut tracker, inner, "the border-free aim", plane, Instant::now(), &mut after, s.max_iterations, true).await?;
             centred_at = inner;
         }
         let shifted = centred_at != aim_px;
@@ -376,14 +553,14 @@ impl Orchestrator {
         let last = c.last.clone();
 
         // the overhead depth trigger replaces `after` and `c.last` / `c.frames` with its frame
-        // whenever it runs, also when depth is record-only (only the height selection ignores it)
-        let (depth_meas, depth_why) = if depth {
-            match self.depth_overhead(&planned.request.label, &mut c, &mut after, &pose0, depth_cache).await {
-                Ok(m) => (Some(m), "no_measurement"),
-                Err(why) => (None, why),
+        // only when it is strictly newer (`frame_id > *after`) and captured after settle
+        let (depth_meas, depth_fresh_width_m, depth_why) = if depth {
+            match self.depth_overhead(&planned.request.label, &mut c, c_since, &mut after, &pose0, depth_cache).await {
+                Ok((m, fresh_w)) => (Some(m), fresh_w, "no_measurement"),
+                Err(why) => (None, None, why),
             }
         } else {
-            (None, "unavailable")
+            (None, None, "unavailable")
         };
         let depth_res = depth_meas.as_ref().ok_or(depth_why);
 
@@ -399,6 +576,7 @@ impl Orchestrator {
         }
         self.write_estimates(&chain).await;
         let mut reasons: Vec<String> = Vec::new();
+        let mut probe_evidence = probes::ProbeEvidence::default();
         for src in &s.height_sources {
             if chain.done() { break; }
             // a prior does not override a measured too-tall result
@@ -408,8 +586,8 @@ impl Orchestrator {
                 HeightSource::Prior => self.prior_source(label),
                 // only a too-tall measurement is a result; stop / fault / other failures end the grasp
                 HeightSource::Probe => match self.probe_height(&c, label, &mut after).await {
-                    Ok(Ok((h, source))) => (source.to_string(), None, SourceResult::Accept(h)),
-                    Ok(Err(reason)) => ("probe".to_string(), None, SourceResult::Reject(reason)),
+                    Ok((Ok((h, source)), ev)) => { probe_evidence = ev; (source.to_string(), None, SourceResult::Accept(h)) }
+                    Ok((Err(reason), ev)) => { probe_evidence = ev; ("probe".to_string(), None, SourceResult::Reject(reason)) }
                     Err(Stop::Fail(code, msg)) if code == "OBJECT_TOO_TALL" => ("probe".to_string(), None, SourceResult::Veto(Stop::Fail(code, msg))),
                     Err(stop) => return Err(stop),
                 },
@@ -424,22 +602,22 @@ impl Orchestrator {
         let mut close_h = s.grasp_height_m;
         let mut plane = plane;
         let depth_chosen = chosen.as_ref().is_some_and(|(_, source)| source.starts_with("depth"));
-        match chosen {
+        match &chosen {
             Some((h, source)) => {
-                plane = s.table_z_m + s.grasp_height_m.max(h);
-                close_h = (h * s.height_grasp_fraction).clamp(s.grasp_height_m, s.max_grasp_height_m);
+                plane = s.table_z_m + s.grasp_height_m.max(*h);
+                close_h = (*h * s.height_grasp_fraction).clamp(s.grasp_height_m, s.max_grasp_height_m);
                 tracing::info!("Grasp {}: object top {h:.3} m above the table ({source}), closing at {close_h:.3} m", self.id);
-                let src_label = if depth_chosen { "depth".to_string() } else { source };
+                let src_label = if depth_chosen { "depth".to_string() } else { source.clone() };
                 if self.is_executor() {
                     self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeightDecision {
                         source: crate::rt_core::action_diag::ShortLabel::new_truncated(&src_label),
-                        object_height_m: Some(h as f32),
+                        object_height_m: Some(*h as f32),
                         reason: None,
                     });
                 } else {
                     self.update_action_if_legacy(|a| {
                         a.height_source = Some(src_label);
-                        a.object_height_m = Some(h as f32);
+                        a.object_height_m = Some(*h as f32);
                     }).await;
                 }
             }
@@ -462,6 +640,25 @@ impl Orchestrator {
                 }
             }
         }
+        let height_span = match &chosen {
+            Some((h, source)) if source == "prior" => {
+                HeightSpan::from_prior(s.table_z_m, *h, s.approach_height_m, close_h)
+            }
+            Some((h, source)) => {
+                let tag = if source.starts_with("depth") {
+                    "depth"
+                } else if source == "parallax" {
+                    "parallax"
+                } else {
+                    "scale"
+                };
+                HeightSpan::from_accepted(s.table_z_m, *h, s.approach_height_m, close_h, tag)
+            }
+            None => match probe_evidence.height_bounds_m {
+                Some(bounds_h) => HeightSpan::from_probe_bounds(s.table_z_m, bounds_h, s.approach_height_m, close_h),
+                None => HeightSpan::unbounded(s.table_z_m, s.approach_height_m, close_h),
+            },
+        };
         // depth measurement fields: when depth decided or is record-only (diagnostic)
         if let Some(meas) = depth_meas.as_ref().filter(|_| depth_chosen || record.contains(&HeightSource::Depth)) {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::DepthMeasurement {
@@ -527,16 +724,15 @@ impl Orchestrator {
         self.update_action_if_legacy(|a| { a.align = Some(align.clone()); a.align_turn_rad = turn.map(|t| t as f32); }).await;
 
         // grasp width: `width_record` sources first (reported only), then `width_sources` in
-        // order until one accepts; one limit check on the chosen width. The width is measured
-        // whatever the angle confidence: a disc or a square has a low angle_conf but a valid
-        // width (any closing direction sees about the same width)
+        // order until one accepts (reporting and pre-open sizing only; scalars never enter the
+        // live jaw gate). Cached start-frame depth never decides width.
         let width_record: Vec<WidthSource> = s.width_record.iter().copied().filter(|x| !s.width_sources.contains(x)).collect();
         let mut wchain = EstimateChain::new();
         let width_of = |src: WidthSource| -> SourceResult {
             let r = match src {
                 WidthSource::Mask => self.mask_width_m(&c, plane),
                 WidthSource::Depth => match depth_res {
-                    Ok(m) => m.width_m.ok_or("no_width"),
+                    Ok(_) => depth_fresh_width_m.ok_or("no_width"),
                     Err(why) => Err(if depth { why } else { "unavailable" }),
                 },
             };
@@ -564,10 +760,13 @@ impl Orchestrator {
             a.width_estimates = width_entries;
             if let Some(w) = measured_width_m { a.grasp_width_m = Some(w as f32); }
         }).await;
-        if let Some(w) = measured_width_m {
-            let max_w = self.max_grasp_width().await;
-            if max_w > 0.0 && w > max_w {
-                return Err(fail("TOO_WIDE", format!("Object width {w:.3} m exceeds max_grasp_width_m {:.3} m", max_w)));
+        // Unknown-lens branch restores exact v1.6.1 scalar-cap TOO_WIDE refusal (mod.rs:567-572).
+        if !self.lens_known {
+            if let Some(w) = measured_width_m {
+                let max_w = self.max_grasp_width().await;
+                if max_w > 0.0 && w > max_w {
+                    return Err(fail("TOO_WIDE", format!("Object width {w:.3} m exceeds max_grasp_width_m {:.3} m", max_w)));
+                }
             }
         }
 
@@ -575,10 +774,43 @@ impl Orchestrator {
             self.move_arm_in(GoalFrame::Tcp, "align", GoalSpec::Relative { frame: RelFrame::Tool, d: [0.0; 3], dyaw: 0.0, dpitch: 0.0, droll: turn, level: false, auto_yaw: None }, s.approach_speed_mps).await?;
         }
 
-        // width-based pre-open before descend
+        // Frame-bound live jaw gate over settled TCP and closing axis `u` (before pre-open/descend).
+        let policy = self.gripper_policy().await;
+        let commanded_full_open_m = policy
+            .as_ref()
+            .map(|p| f64::from(p.opening_m(p.open_rad)))
+            .or_else(|| planned.jaw.as_ref().map(|j| j.open_width_m()))
+            .unwrap_or(f64::NAN);
+        let (full_open_width_m, gripper_uncalibrated) = if self.lens_known {
+            Self::effective_opening_m(policy.as_ref(), commanded_full_open_m, open_done)?
+        } else {
+            (commanded_full_open_m, policy.as_ref().is_none_or(|p| !p.is_calibrated()))
+        };
+        let max_w = self.max_grasp_width().await;
+        let max_w_cap = (max_w > 0.0).then_some(max_w);
+        let mut gate_views = Vec::with_capacity(2);
+        if let Some(v) = View::from_centred(&c, self.cam.size, "centred") {
+            gate_views.push(v);
+        }
+        if let Some(v) = probe_evidence.high_view.take() {
+            gate_views.push(v);
+        }
+        let mut gate_pass = self
+            .run_live_jaw_gate(
+                planned,
+                &gate_views,
+                height_span,
+                full_open_width_m,
+                gripper_uncalibrated,
+                max_w_cap,
+                "pre_descend",
+            )
+            .await?;
+        let mut active_open_width_m = full_open_width_m;
+
+        // width-based pre-open before descend (floored by live geometric fit.min_opening_m)
         let (pre_open_decision, pre_open_target) = {
-            let policy = self.gripper_policy().await;
-            match policy {
+            match policy.as_ref() {
                 None => (Some("skipped:no_policy".to_string()), None),
                 Some(policy) => {
                     let calibrated = policy.is_calibrated();
@@ -597,15 +829,19 @@ impl Orchestrator {
                         (Some(format!("skipped:{reason}")), None)
                     } else if let Some(w) = measured_width_m {
                         let base_target = w + s.pre_open_margin_m;
-                        let floor = planned.jaw.as_ref().map_or(0.0, |j| {
-                            let adm_min = j.fit().map_or(0.0, |f| f.min_opening_m);
-                            let scalar_min = if j.hard_error_m().is_finite() {
-                                w + 2.0 * j.hard_error_m() + 2.0 * crate::grasp_select::candidates::MIN_OPENING_RESERVE_M
-                            } else {
-                                0.0
-                            };
-                            adm_min.max(scalar_min)
-                        });
+                        let floor = match gate_pass.fit() {
+                            Some(f) => f.min_opening_m,
+                            // Unverified no-lens-centre branch keeps the exact 1.6.1 pre-open floor.
+                            None => planned.jaw.as_ref().map_or(0.0, |j| {
+                                let adm_min = j.fit().map_or(0.0, |f| f.min_opening_m);
+                                let scalar_min = if j.hard_error_m().is_finite() {
+                                    w + 2.0 * j.hard_error_m() + 2.0 * crate::grasp_select::candidates::MIN_OPENING_RESERVE_M
+                                } else {
+                                    0.0
+                                };
+                                adm_min.max(scalar_min)
+                            }),
+                        };
                         let target_w = if floor.is_finite() && base_target < floor {
                             (floor + 1e-6) as f32
                         } else {
@@ -638,8 +874,23 @@ impl Orchestrator {
         };
 
         if let Some((fraction, target_w)) = pre_open_target {
+            gate_pass = gate_pass.recheck_opening(f64::from(target_w))?;
             self.phase("preopen", 0.6).await?;
-            self.gripper_move("preopen", fraction).await?;
+            let pre_done = self.gripper_move("preopen", fraction).await?;
+            let (effective_w, pre_uncalibrated) = if self.lens_known {
+                Self::effective_opening_m(policy.as_ref(), f64::from(target_w), pre_done)?
+            } else {
+                (f64::from(target_w), policy.as_ref().is_none_or(|p| !p.is_calibrated()))
+            };
+            if self.lens_known && pre_uncalibrated {
+                tracing::warn!(
+                    "Grasp {}: preopen jaw opening unverified:gripper_uncalibrated — calibrate gripper_policy.jaw_opening to verify achieved jaw opening (using commanded {:.4} m)",
+                    self.id,
+                    effective_w,
+                );
+            }
+            gate_pass = gate_pass.recheck_opening(effective_w)?;
+            active_open_width_m = effective_w;
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::PreOpen {
                 decision: crate::rt_core::action_diag::DiagStr::Inline(
                     crate::rt_core::action_diag::ShortLabel::new_truncated("done"),
@@ -667,19 +918,53 @@ impl Orchestrator {
         // descend (look-down: re-centre at mid height on the way), close, check
         self.phase("descend", 0.65).await?;
         if !camera_down {
-            let (recentre, iterations) = self.recentre(&c, plane, close_h, &planned.request.label, &mut after).await?;
+            let rc_outcome = self.recentre(&c, plane, close_h, &planned.request.label, &mut after).await?;
+            let (rc_status, rc_iters) = match &rc_outcome {
+                probes::RecentreOutcome::Unmoved { status, iterations }
+                | probes::RecentreOutcome::MovedFailed { status, iterations, .. } => {
+                    (status.clone(), *iterations)
+                }
+                probes::RecentreOutcome::MovedConverged { centred } => {
+                    ("done".to_string(), Some(centred.iterations))
+                }
+            };
             if self.is_executor() {
-                let status = self.sup.hub().intern_action_diag_str(self.id, &recentre);
+                let status = self.sup.hub().intern_action_diag_str(self.id, &rc_status);
                 self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Recentre {
                     status,
-                    iterations,
+                    iterations: rc_iters,
                 });
             } else {
-                self.update_action_if_legacy(|a| { a.recentre = Some(recentre); a.recentre_iterations = iterations; }).await;
+                self.update_action_if_legacy(|a| { a.recentre = Some(rc_status); a.recentre_iterations = rc_iters; }).await;
+            }
+            match rc_outcome {
+                probes::RecentreOutcome::Unmoved { .. } => {}
+                probes::RecentreOutcome::MovedFailed { stop, .. } => return Err(stop),
+                probes::RecentreOutcome::MovedConverged { centred: rc } => {
+                    if self.lens_known {
+                        let Some(rc_view) = View::from_centred(&rc, self.cam.size, "recentre") else {
+                            return Err(fail(
+                                "NO_WIDTH_EVIDENCE",
+                                "post-recentre frame is clipped or fails align_guard",
+                            ));
+                        };
+                        gate_pass = self
+                            .run_live_jaw_gate(
+                                planned,
+                                std::slice::from_ref(&rc_view),
+                                height_span,
+                                active_open_width_m,
+                                gripper_uncalibrated,
+                                max_w_cap,
+                                "post_recentre",
+                            )
+                            .await?;
+                    }
+                }
             }
             self.phase("descend", 0.75).await?;
         }
-        self.descend(close_h, planned.request.approach).await?;
+        self.descend(&gate_pass, close_h, planned.request.approach).await?;
         let closed = self.gripper_phase("close", 0.8, GripperCommand::Close).await?;
         if let Some(w) = self.held_width_m().await {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });

@@ -63,6 +63,7 @@ struct SimCamera {
     shift: Mutex<[f64; 2]>,
     /// The object is turned 90 deg about world z (long side along world y).
     turned: AtomicBool,
+    half_override: Mutex<Option<[f64; 2]>>,
     /// Every frame request fails (detector error).
     failing: AtomicBool,
     /// Frames keep arriving but were captured 30 s ago (a stalled camera behind a live API).
@@ -214,7 +215,7 @@ impl SimCamera {
     fn project_box_whole(&self, pose: &Pose) -> Option<[f64; 4]> {
         let o = &self.object;
         let sh = *self.shift.lock().unwrap();
-        let half = if self.turned.load(Ordering::SeqCst) { [o.half[1], o.half[0]] } else { o.half };
+        let half = { let h = self.half_override.lock().unwrap().unwrap_or(o.half); if self.turned.load(Ordering::SeqCst) { [h[1], h[0]] } else { h } };
         let o = Object { centre: [o.centre[0] + sh[0], o.centre[1] + sh[1], o.centre[2]], half, height: o.height };
         let zs = match *self.top.lock().unwrap() { Some(t) => vec![o.centre[2] + t], None => vec![o.centre[2], o.centre[2] + o.height] };
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -427,7 +428,7 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         visible: AtomicBool::new(true), enabled: AtomicBool::new(false), frame: AtomicU64::new(0), inference_calls: Mutex::new(Vec::new()),
         vision: Mutex::new(None), mode_calls: Mutex::new(Vec::new()), no_yolo: AtomicBool::new(false),
         per_request: AtomicBool::new(false), trigger_calls: Mutex::new(Vec::new()), next_frame_calls: AtomicU64::new(0),
-        shift: Mutex::new([0.0; 2]), turned: AtomicBool::new(false), failing: AtomicBool::new(false), stale: AtomicBool::new(false), delayed: AtomicBool::new(false),
+        shift: Mutex::new([0.0; 2]), turned: AtomicBool::new(false), half_override: Mutex::new(None), failing: AtomicBool::new(false), stale: AtomicBool::new(false), delayed: AtomicBool::new(false),
         angle: Mutex::new(None), top: Mutex::new(None), width_px: Mutex::new(None), angle_noise: Mutex::new(None),
         focus_calls: Mutex::new(Vec::new()), focus_error: AtomicBool::new(false),
         depth_available: AtomicBool::new(false), depth_sim: Mutex::new(None),
@@ -1374,8 +1375,8 @@ async fn camera_down_rejects_a_camera_body_that_would_reach_the_table() {
 /// approach and centring are clear, so it is acked).
 #[tokio::test]
 async fn look_down_descent_that_would_bring_the_camera_to_the_table_fails() {
-    // the height probe and the re-centre off: one descent from the approach height
-    let setup = GraspSetup { height_probe_m: 0.0, recentre_height_m: 0.0, ..GraspSetup::default() };
+    // probe and re-centre off; height_priors feeds live gate while keeping close_h = 15 mm
+    let setup = GraspSetup { height_probe_m: 0.0, recentre_height_m: 0.0, height_priors: [("cup".into(), 0.05)].into(), height_sources: vec![HeightSource::Prior], height_grasp_fraction: 0.3, ..GraspSetup::default() };
     for (ahead_m, ok) in [(0.009, true), (0.0145, false)] {
         // lens 30 mm beside the tool axis along the jaws (along x_cam, the wide image axis)
         let truth = Truth { offset: [ahead_m, -0.03, 0.0], ..Truth::same() };
@@ -1772,12 +1773,12 @@ async fn lateral_probe_falls_back_to_up_when_a_pose_is_unreachable() {
 
 // ---- mid-height re-centre and descent contact ----
 
-/// Look-down with the lens on the tool axis, re-centre enabled at 0.07 m (off by default): the
+/// Look-down with the lens on the tool axis, re-centre enabled at 0.08 m (uncut in 640x360): the
 /// target is re-centred on the way down; losing it there skips the re-centre and the grasp completes.
 #[tokio::test]
 async fn recentre_at_mid_height_and_skip_when_lost() {
     for lose in [false, true] {
-        let (rig, s) = height_rig(0.05, json!({"recentre_height_m": 0.07})).await;
+        let (rig, s) = height_rig(0.05, json!({"recentre_height_m": 0.08})).await;
         let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
         if lose {
             wait_phase(&rig.sup, id, "recentre", None).await;
@@ -1934,12 +1935,9 @@ async fn too_wide_stops_before_descend() {
 }
 
 async fn too_wide_case(conf: f64) {
-    let setup = GraspSetup {
-        camera_tilt_deg: 0.0,
-        max_grasp_width_m: 0.060,
-        ..GraspSetup::default()
-    };
+    let setup = GraspSetup { camera_tilt_deg: 0.0, max_grasp_width_m: 0.060, ..GraspSetup::default() };
     let rig = rig(setup.clone(), centred_lens(), 0.0, [0.0, 0.0], false).await;
+    *rig.sim.half_override.lock().unwrap() = Some([0.035, 0.035]); // real 70 mm wide box
     let start_r = start_pose(&rig).await.r;
     let mut s = setup.clone();
     s.grip_pixel_norm = calibrate_grip(&rig, &setup, &start_r);
@@ -1995,13 +1993,9 @@ async fn width_within_limit_grasps() {
 
 #[tokio::test]
 async fn noisy_angles_skips_align_and_too_wide_fires_along_jaw_axis() {
-    let setup = GraspSetup {
-        camera_tilt_deg: 0.0,
-        max_grasp_width_m: 0.060,
-        align_max_angle_spread_deg: 15.0,
-        ..GraspSetup::default()
-    };
+    let setup = GraspSetup { camera_tilt_deg: 0.0, max_grasp_width_m: 0.060, align_max_angle_spread_deg: 15.0, ..GraspSetup::default() };
     let rig = rig(setup.clone(), centred_lens(), 0.0, [0.0, 0.0], false).await;
+    *rig.sim.half_override.lock().unwrap() = Some([0.035, 0.035]); // real 70 mm wide box
     let start_r = start_pose(&rig).await.r;
     let mut s = setup.clone();
     s.grip_pixel_norm = calibrate_grip(&rig, &setup, &start_r);
@@ -2106,48 +2100,42 @@ async fn grasp_diagnostics_phase_ms_and_motions_with_tracking_error() {
 
 #[tokio::test]
 async fn orchestrator_test_pre_open_j7_before_descend() {
-    // 4 cm object with pre_open "on": preopens to max(w + margin, min_opening) ≈ 66.469 mm.
-    // Sim model: [[0, 0], [-5.7, 0.085]] -> j7_for(0.06647) ≈ -4.457 rad.
-    // Also tests that pre-open is allowed without an accepted angle (angle_conf low 0.1).
-    let setup = GraspSetup {
-        pre_open: armd::grasp::PreOpen::On,
-        pre_open_margin_m: 0.015,
-        ..GraspSetup::default()
-    };
+    let setup = GraspSetup { pre_open: armd::grasp::PreOpen::On, pre_open_margin_m: 0.015, ..GraspSetup::default() };
     let rig = rig(setup.clone(), centred_lens(), 0.0, [0.0, 0.0], false).await;
     let start_r = start_pose(&rig).await.r;
     let mut s = setup.clone();
     s.grip_pixel_norm = calibrate_grip(&rig, &setup, &start_r);
     rig.sup.inner().write().await.set_grasp_setup(s.clone());
-
-    // Low confidence angle: no accepted angle, but pre-open still runs along the jaw axis
     *rig.sim.angle.lock().unwrap() = Some((0.0, 0.1));
-    *rig.sim.width_px.lock().unwrap() = Some(160.0); // ~0.040 m width on table
-
+    *rig.sim.width_px.lock().unwrap() = Some(160.0);
     let sup = rig.sup.clone();
     let mut pre_descend_j7 = None;
-
-    let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.expect("grasp accepted");
+    let body = tap(&rig).await;
+    let hard_error_m = grasp::dry_run_task(&rig.sup, rig.sim.as_ref(), &body).await.fields()["jaw"]["hard_error_m"].as_f64().unwrap();
+    let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &body).await.expect("grasp accepted");
     let a = wait_done(&rig.sup, id, 40.0, |_| {
         if let Ok(inner) = sup.inner().try_read() {
-            if let Some(act) = &inner.last_action {
-                if act.phase.as_deref() == Some("descend") && pre_descend_j7.is_none() {
-                    pre_descend_j7 = inner.commanded_positions.get(6).copied();
-                }
+            if inner.last_action.as_ref().and_then(|x| x.phase.as_deref()) == Some("descend") && pre_descend_j7.is_none() {
+                pre_descend_j7 = inner.commanded_positions.get(6).copied();
             }
         }
     }).await;
-
-    assert_eq!(a.state, "done");
-    assert_eq!(a.holding, Some(true));
-    assert_eq!(a.pre_open.as_deref(), Some("done"));
-    let pre_w = a.pre_open_m.expect("pre_open_m recorded");
-    assert!((pre_w - 0.066469).abs() < 0.001, "pre_open_m {pre_w} should be near 0.066469 m");
-
+    assert_eq!((a.state.as_str(), a.holding, a.pre_open.as_deref()), ("done", Some(true), Some("done")));
+    let (pre_w, meas_w) = (a.pre_open_m.unwrap(), f64::from(a.grasp_width_m.unwrap()));
+    let app = Pose::new(grasp::look_down(&start_r), [rig.object[0], rig.object[1], s.table_z_m + s.approach_height_m]);
+    let hi = Pose::new(app.r, [app.p[0], app.p[1], app.p[2] + f64::from(a.probe_dz_m.unwrap_or(0.0))]);
+    let mk_v = |p: Pose| {
+        let d = grasp::Detection { label: "cup".into(), score: 0.9, raw_score_valid: true, box_norm: rig.sim.project_box(&p).unwrap(), angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None, depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None };
+        grasp::View::from_frames(&d, std::slice::from_ref(&d), p, rig.sim.cam.size, "v").unwrap()
+    };
+    let span = grasp::HeightSpan::from_accepted(s.table_z_m, f64::from(a.object_height_m.unwrap()), s.approach_height_m, f64::from(a.close_height_m.unwrap()), "scale");
+    let u3 = kinematics::column(&app.r, 1);
+    let fit = grasp::evaluate_gate(&rig.sim.cam, &[mk_v(app), mk_v(hi)], span, [app.p[0], app.p[1]], [u3[0], u3[1]], hard_error_m, 0.085, Some(s.max_grasp_width_m)).unwrap().fit().unwrap();
+    let expected_pre_w = (meas_w + s.pre_open_margin_m).max(fit.min_opening_m);
+    assert!((f64::from(pre_w) - expected_pre_w).abs() < 0.001, "pre_open_m {pre_w} vs max(w+margin, fit_min)={expected_pre_w:.6}");
     let j7 = pre_descend_j7.expect("J7 captured during descend phase");
     let expected_j7 = -5.7 * (pre_w / 0.085);
-    assert!((j7 - expected_j7).abs() < 0.2, "J7 {j7} before descend should be near {expected_j7} (far from open_rad -5.7)");
-
+    assert!((j7 - expected_j7).abs() < 0.2, "J7 {j7} before descend should be near {expected_j7}");
     let held_w = a.held_width_m.expect("held_width_m recorded");
     assert!(held_w > 0.02 && held_w < 0.06, "held_width_m {held_w} within object bounds");
 }
@@ -2234,12 +2222,9 @@ async fn pre_open_skip_conditions() {
 
 #[tokio::test]
 async fn calibrated_too_wide_limit() {
-    let setup = GraspSetup {
-        max_grasp_width_m: 0.075,
-        pre_open_margin_m: 0.015,
-        ..GraspSetup::default()
-    };
+    let setup = GraspSetup { max_grasp_width_m: 0.075, pre_open_margin_m: 0.015, ..GraspSetup::default() };
     let r = rig(setup.clone(), centred_lens(), 0.0, [0.0, 0.0], false).await;
+    *r.sim.half_override.lock().unwrap() = Some([0.0345, 0.0345]); // real 69 mm box (0.065 < 0.069 < 0.075)
     let start_r = start_pose(&r).await.r;
     let mut s = setup.clone();
     s.grip_pixel_norm = calibrate_grip(&r, &setup, &start_r);
@@ -2801,23 +2786,34 @@ async fn record_only_too_tall_prior_is_ignored() {
 }
 
 /// The depth_tall_object_fails_when_the_probe_cannot_measure scene with depth record-only: the
-/// too-tall depth height does not end the grasp; the probe cannot measure, the grasp goes on at
-/// grasp_height_m. The width check is the same as with depth deciding.
+/// too-tall depth height does not veto the grasp, vertical probe skips on `border`, and height
+/// falls back to `setup`; with known lens centre and only a border-clipped view, the live jaw gate
+/// refuses blind descent (`NO_WIDTH_EVIDENCE`).
 #[tokio::test]
 async fn record_only_too_tall_depth_falls_back_to_the_setup_height() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, approach_height_m: 0.10, height_probe_m: 0.04, ..GraspSetup::default() };
-    let a = run_to_end(&depth_rig(setup.clone(), metric_depth(), None, Some(0.09)).await).await;
+    let a = run_to_end(&depth_rig(setup, metric_depth(), None, Some(0.09)).await).await;
     println!("record-only tall depth: {} {:?}, {:?} {:?}, estimates {:?}", a.state, a.code, a.height_source, a.height_reason, a.height_estimates);
-    assert_eq!(a.state, "done", "{a:?}");
     assert_eq!(a.height_source.as_deref(), Some("setup"));
     assert_eq!(a.height_reason.as_deref(), Some("border"), "{a:?}");
     let e = estimates(&a);
     assert_eq!((e.len(), e[0].0.as_str(), e[0].2, e[0].3, e[0].4.as_deref()), (2, "depth:metric_table", false, true, Some("OBJECT_TOO_TALL")), "{e:?}");
     assert_eq!(e[1], ("probe".to_string(), None, false, false, Some("border".to_string())));
     assert_eq!(a.depth_anchor.as_deref(), Some("metric_table"));
+    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")), "{a:?}");
+}
 
+#[tokio::test]
+async fn record_only_too_tall_depth_unclipped_completes_and_enforces_width() {
+    let setup = GraspSetup { camera_tilt_deg: -15.0, image_size_px: [640.0, 480.0], acquire_camera_down: grasp::AcquireCameraDown::Off, approach_height_m: 0.10, grasp_height_m: 0.025, height_probe_m: 0.04, ..GraspSetup::default() };
+    let a = run_to_end(&depth_rig(setup.clone(), metric_depth(), None, Some(0.082)).await).await;
+    assert_eq!((a.state.as_str(), a.height_source.as_deref(), a.height_reason.as_deref()), ("done", Some("setup"), Some("camera_not_vertical")), "{a:?}");
+    let e = estimates(&a);
+    assert_eq!((e.len(), e[0].0.as_str(), e[0].2, e[0].3, e[0].4.as_deref()), (2, "depth:metric_table", false, true, Some("OBJECT_TOO_TALL")), "{e:?}");
+    assert_eq!(e[1], ("probe".to_string(), None, false, false, Some("camera_not_vertical".to_string())));
+    assert_eq!(a.depth_anchor.as_deref(), Some("metric_table"));
     let narrow = GraspSetup { max_grasp_width_m: 0.02, ..setup };
-    let a = run_to_end(&depth_rig(narrow, metric_depth(), Some(250.0), Some(0.09)).await).await;
+    let a = run_to_end(&depth_rig(narrow, metric_depth(), Some(250.0), Some(0.082)).await).await;
     assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("TOO_WIDE")), "{a:?}");
     assert!(a.grasp_width_m.is_some_and(|w| w > 0.02), "{a:?}");
 }

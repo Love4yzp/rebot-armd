@@ -55,10 +55,11 @@ pub use geometry::{
 };
 
 pub use orchestrator::{
-    align_guard, border_free_aim, frames_angle, frames_angle_by, frames_width_px,
-    parallax_distance, roll_across_long_side, scale_height, top_face_u, touches_border, yaw_chain,
-    Centred, Lateral, Orchestrator, YawOutcome, BORDER_SHIFTS, HEIGHT_PROBE_TOL_M,
-    LATERAL_MIN_SHIFT_PX, PROBE_FALLBACK_DZ_M,
+    align_guard, border_free_aim, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
+    jaw_cut, parallax_distance, roll_across_long_side, scale_height, scale_height_bounds,
+    top_face_u, touches_border, unverified_no_lens_centre, yaw_chain, Centred, HeightSpan,
+    JawGatePass, Lateral, Orchestrator, ScaleHeightOutcome, View, YawOutcome, BORDER_SHIFTS,
+    HEIGHT_PROBE_TOL_M, LATERAL_MIN_SHIFT_PX, PROBE_FALLBACK_DZ_M,
 };
 use orchestrator::run;
 

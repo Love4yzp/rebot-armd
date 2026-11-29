@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::estimate::{EstimateChain, EstimateEntry, SourceResult};
 use crate::kinematics::{self, Mat3, Pose, Vec3};
@@ -42,10 +42,21 @@ impl Orchestrator {
 
     /// Closed-loop centring: drive the target's median box centre onto `aim_px` (pixel errors
     /// mapped onto the plane z = `plane`), at most `max_iter` corrections, else CENTRING_FAILED.
-    /// `report`: publish `iteration` / `error_px` in the action status.
+    /// Returns `(centred, settled_since)` where `settled_since + settle_delay_s` is the settle
+    /// fence of `centred.pose`. `report`: publish `iteration` / `error_px` in the action status.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn centre(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
-                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<Centred, Stop> {
+                    since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<(Centred, Instant), Stop> {
+        self.centre_counted(phase, progress, tracker, aim_px, aim_name, plane, since, after, max_iter, report)
+            .await
+            .map_err(|(stop, _)| stop)
+    }
+
+    /// [`Self::centre`] returning the exact count of executed horizontal correction moves on error
+    /// (never incrementing on early projection failure or rejected `move_arm`).
+    #[allow(clippy::too_many_arguments)]
+    async fn centre_counted(&self, phase: &str, progress: f32, tracker: &mut Tracker, aim_px: [f64; 2], aim_name: &str, plane: f64,
+                    mut since: Instant, after: &mut Option<u64>, max_iter: u32, report: bool) -> Result<(Centred, Instant), (Stop, u32)> {
         let s = &self.setup;
         let mut iteration = 0u32;
         let mut last_focus_box = tracker.predicted;
@@ -56,7 +67,10 @@ impl Orchestrator {
             let mut frames = Vec::new();
             let mut consecutive = 0u32;
             let decision = loop {
-                let d = self.fresh_match(tracker, since, after).await?;
+                let d = match self.fresh_match(tracker, since, after).await {
+                    Ok(d) => d,
+                    Err(e) => return Err((e, iteration)),
+                };
                 tracker.gate_px = s.match_dist_px;
                 tracker.predicted = d.box_norm;
                 if self.triggered {
@@ -93,15 +107,14 @@ impl Orchestrator {
             };
             let Some(med) = decision else {
                 let last = frames.last().cloned().expect("at least one matched frame");
-                return Ok(Centred { last, frames, pose, iterations: iteration });
+                return Ok((Centred { last, frames, pose, iterations: iteration }, since));
             };
             if iteration >= max_iter {
                 let err = (med[0] - aim_px[0]).hypot(med[1] - aim_px[1]);
-                return Err(fail("CENTRING_FAILED", format!("Target still {err:.0} px from {aim_name} after {iteration} corrections")));
+                return Err((fail("CENTRING_FAILED", format!("Target still {err:.0} px from {aim_name} after {iteration} corrections")), iteration));
             }
-            iteration += 1;
             let (Some(pt), Some(pg)) = (self.cam.plane_point(&pose, med, plane), self.cam.plane_point(&pose, aim_px, plane)) else {
-                return Err(fail("CENTRING_FAILED", "Pixel error cannot be mapped onto the table plane"));
+                return Err((fail("CENTRING_FAILED", "Pixel error cannot be mapped onto the table plane"), iteration));
             };
             let mut step = [(pt[0] - pg[0]) * s.servo_gain, (pt[1] - pg[1]) * s.servo_gain, 0.0];
             let len = step[0].hypot(step[1]);
@@ -109,16 +122,22 @@ impl Orchestrator {
             // predict where the target lands after the step (same rough model)
             let moved = Pose::new(pose.r, kinematics::add(&pose.p, &step));
             if let Some(p) = self.cam.project(&moved, &pt) { tracker.predict_at(self.cam.to_norm(p)); }
-            let done = self.move_arm(phase, GoalSpec::Relative { frame: RelFrame::Base, d: step, dyaw: 0.0, dpitch: 0.0, droll: 0.0, level: false, auto_yaw: None }, s.approach_speed_mps).await?;
+            let done = match self.move_arm(phase, GoalSpec::Relative { frame: RelFrame::Base, d: step, dyaw: 0.0, dpitch: 0.0, droll: 0.0, level: false, auto_yaw: None }, s.approach_speed_mps).await {
+                Ok(d) => d,
+                Err(e) => return Err((e, iteration)),
+            };
+            iteration += 1;
             since = done.at;
         }
     }
 
-    /// Start-frame depth: table samples (`two_height_fk` prior), the matched detection and its
-    /// measurement at the start pose `pose0`.
-    pub(super) async fn depth_start_frame(&self, planned: &PlannedGrasp, pose0: &Pose) -> DepthCache {
+    /// Start-frame depth: table samples (`two_height_fk` prior), the matched detection, its
+    /// measurement at the start pose `pose0`, and the observed `frame_id` (if any) to fence
+    /// subsequent triggered captures against reusing the start frame.
+    pub(super) async fn depth_start_frame(&self, planned: &PlannedGrasp, pose0: &Pose) -> (DepthCache, Option<u64>) {
         let s = &self.setup;
         let mut cache = DepthCache::default();
+        let mut frame_id = None;
         let focus = MaskFocus {
             label: Some(planned.request.label.clone()),
             box_norm: planned.request.box_norm,
@@ -126,6 +145,7 @@ impl Orchestrator {
         };
         // a frame of another model set is no depth frame (the next centring frame fails the grasp)
         if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+            frame_id = Some(frame0.frame_id);
             rescale_frame_to_cam(&mut frame0, &self.cam);
             if let Some(ref d) = frame0.depth {
                 cache.prior = extract_table_obs(&self.cam, pose0, d, s.table_z_m);
@@ -153,79 +173,119 @@ impl Orchestrator {
         } else {
             cache.why = Some("no_depth_frame");
         }
-        cache
+        (cache, frame_id)
     }
 
-    /// Overhead depth trigger at the centred pose: its frame becomes `after`, and its matched
-    /// detection `c.last` (appended to `c.frames`). Returns the overhead measurement, else the
-    /// start-frame one, else why there is none (the last failed attempt).
-    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<DepthMeasurement, &'static str> {
+    /// Overhead depth trigger at the centred pose: only accepts a fresh frame with a strictly
+    /// newer `frame_id > *after` and conservative capture time (`captured_at` and upstream
+    /// `policy_captured_at`) `>= since + settle_delay_s` (the settle fence of `c.pose`),
+    /// preventing stale pre-approach / start-pose frames from replacing `c.last`.
+    /// Returns `(measurement, fresh_overhead_width_m)` where `fresh_overhead_width_m` is `Some`
+    /// ONLY from a fresh overhead calibration or verified `two_height_fk` on the overhead
+    /// detection — never from the cached start-frame measurement.
+    pub(super) async fn depth_overhead(&self, label: &str, c: &mut Centred, since: Instant, after: &mut Option<u64>, pose0: &Pose, cache: DepthCache) -> Result<(DepthMeasurement, Option<f64>), &'static str> {
         let s = &self.setup;
         let DepthCache { prior: cached_prior, meas: mut cached_meas, det0: cached_det0, why: cached_why } = cache;
         let mut depth_meas: Option<DepthMeasurement> = None;
+        let mut fresh_width_m: Option<f64> = None;
         let mut why = cached_why.unwrap_or("no_depth_frame");
+        let not_before = since + Duration::from_secs_f64(s.settle_delay_s);
         let focus = MaskFocus {
             label: Some(label.to_string()),
             box_norm: c.last.box_norm,
             ttl_ms: 2000,
         };
         if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
-            rescale_frame_to_cam(&mut overhead_frame, &self.cam);
-            *after = Some(overhead_frame.frame_id);
-            if metric_table_contradicts_fk(&self.cam, &c.pose, overhead_frame.depth.as_ref(), s.table_z_m) {
-                tracing::debug!("Overhead table samples contradict FK; invalidating cached start-frame depth measurement");
-                cached_meas = None;
-                why = "table_contradicts_fk";
-            }
-            let tracker = Tracker {
-                label: label.to_string(),
-                predicted: c.last.box_norm,
-                gate_px: s.match_dist_px,
-            };
-            if let Some(overhead_det) = tracker.find(&overhead_frame, s) {
-                c.last = overhead_det.clone();
-                c.frames.push(overhead_det.clone());
-
-                match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), None, s.table_z_m)
-                    .and_then(|cal| measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal)) {
-                    Ok(m) => depth_meas = Some(m),
-                    Err(w) => why = w,
-                }
-                if depth_meas.is_none() {
-                    depth_meas = cached_meas.clone();
-                }
-                if depth_meas.is_none() {
-                    match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
-                        Ok(cal) if cal.source == "two_height_fk" => {
-                            if let Some(ref det0) = cached_det0 {
-                                match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
-                                    Ok(m1) => match measure_detection_depth_with_cal_why(&self.cam, pose0, det0, &cal) {
-                                        Ok(m0) => {
-                                            if (m0.height_m - m1.height_m).abs() <= (0.20 * m1.height_m).max(0.008) {
-                                                depth_meas = Some(m1);
-                                            } else {
-                                                tracing::debug!("two_height_fk rejected: height drifted between frames (m0={:.3}, m1={:.3})", m0.height_m, m1.height_m);
-                                                why = "two_height_mismatch";
-                                            }
-                                        }
-                                        Err(w) => why = w,
-                                    },
-                                    Err(w) => why = w,
-                                }
-                            }
-                        }
-                        Ok(cal) => match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
-                            Ok(m) => depth_meas = Some(m),
-                            Err(w) => why = w,
-                        },
-                        Err(w) => why = w,
-                    }
+            let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
+            let has_upstream_ts = overhead_frame.policy_captured_at.is_some();
+            let is_settled = overhead_frame.captured_at >= not_before
+                && overhead_frame.policy_captured_at.is_some_and(|pt| pt >= not_before);
+            if !is_new_id || !is_settled {
+                tracing::debug!(
+                    "Ignoring stale/untrusted overhead depth frame id={} (after={:?}, upstream_ts={}, settled={})",
+                    overhead_frame.frame_id,
+                    *after,
+                    has_upstream_ts,
+                    is_settled,
+                );
+                if cached_meas.is_none() {
+                    why = if has_upstream_ts { "stale_depth_frame" } else { "untrusted_timestamp" };
                 }
             } else {
-                why = "target_lost";
+                rescale_frame_to_cam(&mut overhead_frame, &self.cam);
+                *after = Some(overhead_frame.frame_id);
+                if metric_table_contradicts_fk(&self.cam, &c.pose, overhead_frame.depth.as_ref(), s.table_z_m) {
+                    tracing::debug!("Overhead table samples contradict FK; invalidating cached start-frame depth measurement");
+                    cached_meas = None;
+                    why = "table_contradicts_fk";
+                }
+                let tracker = Tracker {
+                    label: label.to_string(),
+                    predicted: c.last.box_norm,
+                    gate_px: s.match_dist_px,
+                };
+                if let Some(overhead_det) = tracker.find(&overhead_frame, s) {
+                    c.last = overhead_det.clone();
+                    c.frames.push(overhead_det.clone());
+
+                    match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), None, s.table_z_m)
+                        .and_then(|cal| measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal)) {
+                        Ok(m) => {
+                            fresh_width_m = m.width_m;
+                            depth_meas = Some(m);
+                        }
+                        Err(w) => why = w,
+                    }
+                    if depth_meas.is_none() {
+                        if let Some(cm) = cached_meas.clone() {
+                            depth_meas = Some(cm);
+                        }
+                    }
+                    if fresh_width_m.is_none() {
+                        match calibrate_depth_why(&self.cam, &c.pose, overhead_frame.depth.as_ref(), cached_prior.as_ref(), s.table_z_m) {
+                            Ok(cal) if cal.source == "two_height_fk" => {
+                                if let Some(ref det0) = cached_det0 {
+                                    match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
+                                        Ok(m1) => match measure_detection_depth_with_cal_why(&self.cam, pose0, det0, &cal) {
+                                            Ok(m0) => {
+                                                if (m0.height_m - m1.height_m).abs() <= (0.20 * m1.height_m).max(0.008) {
+                                                    fresh_width_m = m1.width_m;
+                                                    if depth_meas.is_none() {
+                                                        depth_meas = Some(m1);
+                                                    }
+                                                } else if depth_meas.is_none() {
+                                                    tracing::debug!("two_height_fk rejected: height drifted between frames (m0={:.3}, m1={:.3})", m0.height_m, m1.height_m);
+                                                    why = "two_height_mismatch";
+                                                }
+                                            }
+                                            Err(w) if depth_meas.is_none() => why = w,
+                                            Err(_) => {}
+                                        },
+                                        Err(w) if depth_meas.is_none() => why = w,
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            Ok(cal) => match measure_detection_depth_with_cal_why(&self.cam, &c.pose, &overhead_det, &cal) {
+                                Ok(m) => {
+                                    fresh_width_m = m.width_m;
+                                    if depth_meas.is_none() {
+                                        depth_meas = Some(m);
+                                    }
+                                }
+                                Err(w) if depth_meas.is_none() => why = w,
+                                Err(_) => {}
+                            },
+                            Err(w) if depth_meas.is_none() => why = w,
+                            Err(_) => {}
+                        }
+                    }
+                } else {
+                    why = "target_lost";
+                }
             }
         }
-        depth_meas.or(cached_meas).ok_or(why)
+        depth_meas.or(cached_meas).map(|m| (m, fresh_width_m)).ok_or(why)
     }
 
     /// Height source `depth` (entry name `depth:<anchor>`); `ran`: the depth capture ran.
@@ -272,9 +332,14 @@ impl Orchestrator {
     /// lateral probe gives way to the up probe (`lateral_fallback:<why>` in `height_reason`)
     /// when the shifted box would reach the image border, a lateral pose is unreachable, or the
     /// target was cut off or lost at a lateral pose.
-    pub(super) async fn probe_height(&self, c: &Centred, label: &str, after: &mut Option<u64>) -> Result<Result<(f64, &'static str), String>, Stop> {
+    pub(super) async fn probe_height(
+        &self,
+        c: &Centred,
+        label: &str,
+        after: &mut Option<u64>,
+    ) -> Result<(Result<(f64, &'static str), String>, ProbeEvidence), Stop> {
         let s = &self.setup;
-        let skip = |r: &str| Ok(Err(r.to_string()));
+        let skip = |r: &str| Ok((Err(r.to_string()), ProbeEvidence::default()));
         if s.height_probe_m <= 0.0 { return skip("disabled"); }
         if !self.lens_known { return skip("no_lens_centre"); }
         if kinematics::column(&self.cam.rotation(&c.pose), 2)[2] > -(5f64.to_radians().cos()) { return skip("camera_not_vertical"); }
@@ -284,15 +349,19 @@ impl Orchestrator {
         let mut fallback = None;
         if s.height_probe_mode == HeightProbeMode::Lateral {
             match self.probe_lateral(c, &est, label, after).await? {
-                Lateral::Done(r) => return Ok(match r { Ok(h) => self.accept_height(h)?.map(|h| (h, "parallax")), Err(e) => Err(e) }),
+                Lateral::Done(r) => {
+                    let res = match r { Ok(h) => self.accept_height(h)?.map(|h| (h, "parallax")), Err(e) => Err(e) };
+                    return Ok((res, ProbeEvidence::default()));
+                }
                 Lateral::Fallback(why) => {
                     tracing::info!("Grasp {}: lateral height probe falls back to up ({why})", self.id);
                     fallback = Some(format!("lateral_fallback:{why}"));
                 }
             }
         }
-        let up = match self.probe_up(c, &est, label, after).await? { Ok(h) => self.accept_height(h)?, Err(e) => Err(e) };
-        Ok(match (up, fallback) {
+        let (up_raw, evidence) = self.probe_up(c, &est, label, after).await?;
+        let up = match up_raw { Ok(h) => self.accept_height(h)?, Err(e) => Err(e) };
+        let res = match (up, fallback) {
             (Ok(h), Some(f)) => {
                 if self.is_executor() {
                     let reason = self.sup.hub().intern_action_diag_str(self.id, &f);
@@ -305,7 +374,8 @@ impl Orchestrator {
             (Ok(h), None) => Ok((h, "scale")),
             (Err(e), Some(f)) => Err(format!("{f},{e}")),
             (Err(e), None) => Err(e),
-        })
+        };
+        Ok((res, evidence))
     }
 
     /// The acceptance rules shared by both probe modes: finite, not below the table, and
@@ -326,7 +396,13 @@ impl Orchestrator {
     /// the lens-to-top distance at the start pose D_low = dz · s_high / (s_low − s_high)
     /// ([`scale_height`]); top height = lens z − D_low − `table_z_m` (not yet accepted). Moving
     /// up keeps the jaws away from an object whose height is not known yet.
-    async fn probe_up(&self, c: &Centred, est: &Vec3, label: &str, after: &mut Option<u64>) -> Result<Result<f64, String>, Stop> {
+    async fn probe_up(
+        &self,
+        c: &Centred,
+        est: &Vec3,
+        label: &str,
+        after: &mut Option<u64>,
+    ) -> Result<(Result<f64, String>, ProbeEvidence), Stop> {
         let s = &self.setup;
         let pose = c.pose;
         let size = |d: &Detection| (((d.box_norm[2] - d.box_norm[0]) * self.cam.size[0]) * ((d.box_norm[3] - d.box_norm[1]) * self.cam.size[1])).sqrt();
@@ -347,13 +423,14 @@ impl Orchestrator {
                 Err(e) => return Err(e),
             }
         }
-        let Some((done, dz)) = moved else { return Ok(Err("probe_unreachable".into())); };
+        let Some((done, dz)) = moved else { return Ok((Err("probe_unreachable".into()), ProbeEvidence::default())); };
         self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::ProbeUp { dz_m: dz as f32 });
         self.update_action_if_legacy(|a| { a.probe_dz_m = Some(dz as f32); a.probe_mode = Some("up".into()); }).await;
         let now = self.pose().await;
         let mut tracker = Tracker { label: label.to_string(), predicted: c.last.box_norm, gate_px: s.acquire_dist_px };
         if let Some(p) = self.cam.project(&now, est) { tracker.predict_at(self.cam.to_norm(p)); }
         let mut high = Vec::new();
+        let mut high_dets = Vec::new();
         let mut reason = None;
         while high.len() < s.median_frames as usize {
             let d = match self.fresh_match(&tracker, done.at, after).await {
@@ -365,12 +442,21 @@ impl Orchestrator {
             tracker.gate_px = s.match_dist_px;
             tracker.predicted = d.box_norm;
             high.push(size(&d));
+            high_dets.push(d);
         }
         // back to the start pose: the later steps start from it
         self.move_arm("probe", GoalSpec::Absolute { p: pose.p, r: Some(pose.r) }, s.approach_speed_mps).await?;
-        if let Some(r) = reason { return Ok(Err(r)); }
+        if let Some(r) = reason { return Ok((Err(r), ProbeEvidence::default())); }
         let (z_low, z_high) = (self.cam.origin(&pose)[2], self.cam.origin(&now)[2]);
-        Ok(scale_height(&low, &high, z_high - z_low).map(|d_low| z_low - d_low - s.table_z_m))
+        let outcome = scale_height_bounds(&low, &high, z_high - z_low);
+        let high_view = high_dets.last().and_then(|last| {
+            super::gate::View::from_frames(last, &high_dets, now, self.cam.size, "probe_high")
+        });
+        let height_bounds_m = outcome
+            .bounds
+            .map(|[d_min, d_max]| [z_low - d_max - s.table_z_m, z_low - d_min - s.table_z_m]);
+        let evidence = ProbeEvidence { high_view, height_bounds_m };
+        Ok((outcome.distance.map(|d_low| z_low - d_low - s.table_z_m), evidence))
     }
 
     /// Lateral probe: from the centred pose `c.pose` move horizontally (orientation kept) to
@@ -504,11 +590,12 @@ impl Orchestrator {
     /// Look-down mid-height re-centre: descend to `recentre_height_m`, then centre the target
     /// on the grip pixel for that height: the model's projection of the point under the TCP on
     /// the plane z = `plane`, plus the calibration offset (`grip_pixel_norm` minus the model's
-    /// projection of that point at the centring pose). Returns the `recentre` status and the
-    /// corrections; target lost, table clearance or an unusable aim skip it (the descent goes on).
-    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<(String, Option<u32>), Stop> {
+    /// projection of that point at the centring pose). Returns [`RecentreOutcome`]: zero
+    /// horizontal moves preserve the prior [`super::gate::JawGatePass`]; any executed horizontal
+    /// move invalidates it and requires either a converged view for re-gating or a hard stop.
+    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<RecentreOutcome, Stop> {
         let s = &self.setup;
-        let skip = |r: &str| Ok((format!("skipped:{r}"), None));
+        let skip = |r: &str| Ok(RecentreOutcome::Unmoved { status: format!("skipped:{r}"), iterations: None });
         if s.recentre_height_m <= 0.0 { return skip("disabled"); }
         if !self.lens_known { return skip("no_lens_centre"); }
         let pose = self.pose().await;
@@ -531,19 +618,33 @@ impl Orchestrator {
         self.phase("recentre", 0.7).await?;
         let mut tracker = Tracker { label: label.to_string(), predicted: c.last.box_norm, gate_px: s.acquire_dist_px };
         if let Some(p) = self.cam.project(&now, &t3) { tracker.predict_at(self.cam.to_norm(p)); }
-        match self.centre("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
-            Ok(r) => Ok(("done".into(), Some(r.iterations))),
-            Err(Stop::Fail(code, _)) if code == "TARGET_LOST" => skip("target_lost"),
-            Err(Stop::Fail(code, _)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
-            Err(Stop::Fail(code, _)) if code == "CENTRING_FAILED" => Ok(("unconverged".into(), Some(s.recentre_max_iterations))),
-            Err(e) => Err(e),
+        match self.centre_counted("recentre", 0.7, &mut tracker, aim, "the grip point", plane, done.at, after, s.recentre_max_iterations, false).await {
+            Ok((r, _)) if r.iterations == 0 => Ok(RecentreOutcome::Unmoved { status: "done".into(), iterations: Some(0) }),
+            Ok((r, _)) => Ok(RecentreOutcome::MovedConverged { centred: Box::new(r) }),
+            Err((Stop::Fail(ref code, _), 0)) if code == "TARGET_LOST" => skip("target_lost"),
+            Err((Stop::Fail(ref code, _), 0)) if code == "WORKSPACE_VIOLATION" => skip("table_clearance"),
+            Err((Stop::Fail(ref code, _), 0)) if code == "CENTRING_FAILED" => {
+                Ok(RecentreOutcome::Unmoved { status: "unconverged".into(), iterations: Some(0) })
+            }
+            Err((stop @ Stop::Fail(_, _), moved)) if moved > 0 => {
+                let code = match &stop { Stop::Fail(c, _) => c.as_str(), Stop::Cancelled => "" };
+                let status = match code {
+                    "TARGET_LOST" => "failed:target_lost",
+                    "WORKSPACE_VIOLATION" => "failed:table_clearance",
+                    "CENTRING_FAILED" => "unconverged",
+                    _ => return Err(stop),
+                };
+                Ok(RecentreOutcome::MovedFailed { status: status.into(), iterations: Some(moved), stop })
+            }
+            Err((e, _)) => Err(e),
         }
     }
 
     /// Straight down to `close_h` above the table: the [`Insertion`] along -z that ends at the
-    /// close height, run by [`insert`](Self::insert). With the same-side approach
-    /// (`grasp_final`) it ends with the short segment, never rising towards the target from below.
-    pub(super) async fn descend(&self, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
+    /// close height, run by [`insert`](Self::insert). Requires a sealed [`super::gate::JawGatePass`]
+    /// minted by `gate.rs`. With the same-side approach (`grasp_final`) it ends with the short
+    /// segment, never rising towards the target from below.
+    pub(super) async fn descend(&self, _gate: &super::gate::JawGatePass, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
         let s = &self.setup;
         let p = self.tcp_pose().await.p;
         self.insert(Insertion { goal_tcp: [p[0], p[1], s.table_z_m + close_h], speed_mps: s.descend_speed_mps, approach }).await
@@ -951,24 +1052,80 @@ pub fn parallax_distance(u_neg: &[f64], u_pos: &[f64], fx: f64, baseline_m: f64)
     Ok(d)
 }
 
+/// Outcome of mid-height [`Orchestrator::recentre`].
+pub(super) enum RecentreOutcome {
+    Unmoved { status: String, iterations: Option<u32> },
+    MovedConverged { centred: Box<Centred> },
+    MovedFailed { status: String, iterations: Option<u32>, stop: Stop },
+}
+
+/// Extra geometric evidence retained from `probe_up` even when `scale_height` rejects a point
+/// height estimate due to frame-size noise or small scale change.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ProbeEvidence {
+    pub high_view: Option<super::gate::View>,
+    /// Conservative `[h_min, h_max]` top-height bounds above `table_z_m` (m); `h_min` may be `-inf`.
+    pub height_bounds_m: Option<[f64; 2]>,
+}
+
+/// Outcome of [`scale_height_bounds`]: the point distance estimate (exact rules of
+/// [`scale_height`]) plus conservative `[d_min, d_max]` lens-to-top distance bounds (m) at the
+/// low pose derived from the low/high frame size ranges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScaleHeightOutcome {
+    pub distance: Result<f64, String>,
+    pub bounds: Option<[f64; 2]>,
+}
+
+/// Lens-to-top distance at the low pose from box sizes (px) there (`low`) and after moving
+/// `dz` farther away (`high`), plus conservative `[d_min, d_max]` distance bounds from the
+/// observed size ranges (with 0.5 px quantization slack) even when noise or small ratio rejects
+/// a point estimate.
+pub fn scale_height_bounds(low: &[f64], high: &[f64], dz: f64) -> ScaleHeightOutcome {
+    let stats = |v: &[f64]| -> Option<(f64, f64, f64, f64)> {
+        if v.is_empty() { return None; }
+        let m = median(&mut v.to_vec());
+        let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
+        (m.is_finite() && m > 0.0 && lo.is_finite() && hi.is_finite()).then(|| (m, (hi - lo) / 2.0 / m, lo, hi))
+    };
+    let (Some((s_low, e1, lo1, hi1)), Some((s_high, e2, lo2, hi2))) = (stats(low), stats(high)) else {
+        return ScaleHeightOutcome { distance: Err("no_frames".into()), bounds: None };
+    };
+    let bounds = if dz.is_finite() && dz > 0.0 {
+        let low_lo = (lo1 - 0.5).max(1e-6);
+        let low_hi = hi1 + 0.5;
+        let high_lo = (lo2 - 0.5).max(1e-6);
+        let high_hi = hi2 + 0.5;
+        let r_min = low_lo / high_hi;
+        let r_max = low_hi / high_lo;
+        if r_max.is_finite() && r_max > 1.0 {
+            let d_min = dz / (r_max - 1.0);
+            let d_max = if r_min > 1.0 { dz / (r_min - 1.0) } else { f64::INFINITY };
+            Some([d_min, d_max])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let r = s_low / s_high;
+    if r.is_nan() || r < 1.03 {
+        return ScaleHeightOutcome { distance: Err(format!("scale_change:{r:.3}")), bounds };
+    }
+    let unc = dz / (r - 1.0).powi(2) * r * e1.hypot(e2);
+    if unc.is_nan() || unc > HEIGHT_PROBE_TOL_M {
+        return ScaleHeightOutcome { distance: Err(format!("scale_noise:{unc:.3}")), bounds };
+    }
+    ScaleHeightOutcome { distance: Ok(dz / (r - 1.0)), bounds }
+}
+
 /// Lens-to-top distance at the low pose from box sizes (px) there (`low`) and after moving
 /// `dz` farther away (`high`): with r = s_low / s_high (medians), D_low = dz · s_high /
 /// (s_low − s_high) = dz / (r − 1). Err (fallback reason) when r < 1.03 or when the frames'
 /// size spread (half range / median of each set) makes D_low uncertain by more than
 /// [`HEIGHT_PROBE_TOL_M`]: dD = dz / (r − 1)² · dr, dr = r · √(e_low² + e_high²).
 pub fn scale_height(low: &[f64], high: &[f64], dz: f64) -> Result<f64, String> {
-    let stats = |v: &[f64]| -> Option<(f64, f64)> {
-        if v.is_empty() { return None; }
-        let m = median(&mut v.to_vec());
-        let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
-        (m > 0.0).then(|| (m, (hi - lo) / 2.0 / m))
-    };
-    let (Some((s_low, e1)), Some((s_high, e2))) = (stats(low), stats(high)) else { return Err("no_frames".into()); };
-    let r = s_low / s_high;
-    if r.is_nan() || r < 1.03 { return Err(format!("scale_change:{r:.3}")); }
-    let unc = dz / (r - 1.0).powi(2) * r * e1.hypot(e2);
-    if unc.is_nan() || unc > HEIGHT_PROBE_TOL_M { return Err(format!("scale_noise:{unc:.3}")); }
-    Ok(dz / (r - 1.0))
+    scale_height_bounds(low, high, dz).distance
 }
 
 /// Attempts at a border-free aim ([`border_free_aim`]) after the centring on the grip pixel.
