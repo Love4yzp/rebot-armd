@@ -2182,7 +2182,8 @@ impl WorkspaceEvaluator<'_> {
             return Err((0.0, WorkspaceFailure::invalid(phase, "invalid cartesian path timing")));
         }
         let mut cert = self.certify_cartesian_path_from_measured(measured, &path.q, path.dof, workspace_revision, authority_epoch, phase)?;
-        cert.binding = Some(cartesian_digest(&path.q, &path.s, path.dof, path.duration));
+        let arm_dof = self.model.arm_dof().min(path.dof);
+        cert.binding = Some(cartesian_digest(&path.q, &path.s, arm_dof, path.duration));
         Ok(cert)
     }
 

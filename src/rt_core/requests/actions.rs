@@ -3577,7 +3577,8 @@ fn install_move_cartesian_slot_rt(
     last_buf[..dof].copy_from_slice(last_slice);
     if inner.workspace_policy().is_some() {
         let Some(m) = measured_start else { return Err(CommitRefusal::code("PLAN_STALE")); };
-        let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), dof, duration_s));
+        let arm_dof = inner.config.arm_dof().min(dof);
+        let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), arm_dof, duration_s));
         inner.check_measured_start_bridge_rt(cert, crate::chain::CertCurveKind::Linear, &m[..dof], &slot.path.samples()[0][..dof], &last_buf[..dof], None, "plan")
             .map_err(bridge_refusal)?;
     }
@@ -5292,7 +5293,8 @@ fn install_macro_child_slot_rt(
             let child_id = Some((parent_id, spec.ticket.child_seq));
             if inner.workspace_policy().is_some() {
                 if !has_measured_start { return Err(CommitRefusal::code("PLAN_STALE")); }
-                let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), dof, duration_s));
+                let arm_dof = inner.config.arm_dof().min(dof);
+                let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), arm_dof, duration_s));
                 inner.check_measured_start_bridge_rt(cert, crate::chain::CertCurveKind::Linear, &measured_start[..dof], &slot.path.samples()[0][..dof], &last_buf[..dof], child_id, "plan")
                     .map_err(bridge_refusal)?;
             }
