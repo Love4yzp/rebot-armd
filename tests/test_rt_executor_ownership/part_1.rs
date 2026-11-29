@@ -408,14 +408,16 @@ impl LoopbackSim {
                 let mut buf = [0u8; 4096];
                 let mut seq = 0u64;
                 let mut ack = 0u64;
+                let mut enable_seq = 0u64;
                 let mut peer: Option<SocketAddr> = None;
                 let mut last_tx = Instant::now() - Duration::from_secs(1);
                 while !stop_c.load(Ordering::Acquire) {
                     if let Ok((n, from)) = socket.recv_from(&mut buf) {
                         peer = Some(from);
                         if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) {
-                            if cmd.kind == "cmd" {
-                                ack = ack.max(cmd.seq);
+                            if cmd.kind == "cmd" && cmd.seq > ack && (cmd.session == Some(1) || (cmd.session == Some(0) && ack == 0)) {
+                                ack = cmd.seq;
+                                if cmd.enable.is_some() { enable_seq = cmd.seq; }
                                 if let Some(en) = cmd.enable {
                                     enabled_c.store(en, Ordering::Release);
                                 }
@@ -431,11 +433,14 @@ impl LoopbackSim {
                             }
                             seq += 1;
                             let state = SimState {
-                                v: 1,
+                                v: 2,
                                 kind: "state".into(),
                                 session: 1,
                                 seq,
-                                ack,
+                                applied_seq: ack,
+                                enable_seq: enable_seq,
+                                modes: vec![armd::sim_driver::SimMode::PosVel; dof],
+                                mode_seq: vec![0; dof],
                                 enabled: enabled_c.load(Ordering::Acquire),
                                 q: q_c.lock().unwrap().clone(),
                                 dq: vec![0.0; dof],
@@ -453,11 +458,14 @@ impl LoopbackSim {
                         if last_tx.elapsed() >= Duration::from_millis(5) {
                             seq += 1;
                             let state = SimState {
-                                v: 1,
+                                v: 2,
                                 kind: "state".into(),
                                 session: 1,
                                 seq,
-                                ack,
+                                applied_seq: ack,
+                                enable_seq: enable_seq,
+                                modes: vec![armd::sim_driver::SimMode::PosVel; dof],
+                                mode_seq: vec![0; dof],
                                 enabled: enabled_c.load(Ordering::Acquire),
                                 q: q_c.lock().unwrap().clone(),
                                 dq: vec![0.0; dof],

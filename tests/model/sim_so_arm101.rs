@@ -99,11 +99,14 @@ fn test_sim_so101_handshake_enable_disable() {
         assert_eq!(cmd.enable, Some(true));
         assert_eq!(cmd.targets, None);
         let st = SimState {
-            v: 1,
+            v: 2,
             kind: "state".into(),
             session: 42,
             seq: 1,
-            ack: cmd.seq,
+            applied_seq: cmd.seq,
+            enable_seq: cmd.seq,
+            modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+            mode_seq: vec![0; 6],
             enabled: true,
             q: vec![0.0; 6],
             dq: vec![0.0; 6],
@@ -126,11 +129,14 @@ fn test_sim_so101_handshake_enable_disable() {
         let cmd = sim.recv_kind("cmd");
         assert_eq!(cmd.enable, Some(false));
         let st = SimState {
-            v: 1,
+            v: 2,
             kind: "state".into(),
             session: 42,
             seq: 2,
-            ack: cmd.seq,
+            applied_seq: cmd.seq,
+            enable_seq: cmd.seq,
+            modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+            mode_seq: vec![0; 6],
             enabled: false,
             q: vec![0.0; 6],
             dq: vec![0.0; 6],
@@ -210,11 +216,14 @@ fn test_sim_so101_loads_computed_from_tau() {
     // 2.94 N·m is the STS3215 stall torque.
     // Normalized load is |tau| / 2.94 clamped to [0.0, 1.0].
     let st = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 100,
         seq: 1,
-        ack: 0,
+        applied_seq: 0,
+        enable_seq: 0,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+        mode_seq: vec![0; 6],
         enabled: true,
         q: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
         dq: vec![0.01; 6],
@@ -255,11 +264,14 @@ fn test_sim_so101_loads_explicit_from_simulator() {
 
     let explicit_loads = vec![0.12, 0.34, 0.56, 0.78, 0.90, 0.15];
     let st = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 101,
         seq: 1,
-        ack: 0,
+        applied_seq: 0,
+        enable_seq: 0,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+        mode_seq: vec![0; 6],
         enabled: true,
         q: vec![0.0; 6],
         dq: vec![0.0; 6],
@@ -281,15 +293,15 @@ fn test_sim_so101_loads_explicit_from_simulator() {
 #[test]
 fn test_sim_so101_parse_state_validation() {
     // Valid 6-DOF state
-    let json_valid = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
+    let json_valid = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_valid, 6).is_some());
     assert!(parse_state(json_valid, 7).is_none(), "DOF mismatch must be rejected");
 
     // Invalid load length
-    let json_bad_load_len = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
+    let json_bad_load_len = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
     assert!(parse_state(json_bad_load_len, 6).is_none());
 
     // Non-finite load value
-    let json_nan_load = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
+    let json_nan_load = br#"{"v":2,"type":"state","session":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_nan_load, 6).is_none());
 }

@@ -6,22 +6,22 @@
 //! that `read_joint_states` copies. Only `set_torque` waits, bounded like the Damiao
 //! enable handshake (80 ms enable, 25 ms disable), for the simulator to confirm.
 //!
-//! Wire protocol (version 1), one JSON object per UDP datagram:
-//! - armd -> sim `{"v":1,"type":"cmd","seq":N,"enable":bool|null,"targets":[...]|null}`;
+//! Wire protocol (version 2), one JSON object per UDP datagram:
+//! - armd -> sim `{"v":2,"type":"cmd","session":u64,"seq":N,"enable":bool|null,"targets":[...]|null}`;
 //!   a target is `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or
 //!   `{"mode":"mit","q":rad,"dq":rad/s,"kp":Nm/rad,"kd":Nm·s/rad,"tau":Nm}`.
 //!   `enable` is explicit (`true`/`false`) only on enable/disable commands (`targets: null`);
 //!   target packets omit `enable` so they preserve the simulator's current torque state and can
 //!   never energize a disabled or restarted peer under E-stop.
-//! - sim -> armd `{"v":1,"type":"state","session":u64,"seq":N,"ack":N,"enabled":bool,
+//! - sim -> armd `{"v":2,"type":"state","session":u64,"seq":N,"applied_seq":N,"enabled":bool,
 //!   "q":[..],"dq":[..],"tau":[..],"temp":[..],"t":s}` with one entry per joint.
-//!   `ack` is the highest command `seq` applied; `session` changes when the simulator restarts.
+//!   `enable_seq` and per-axis `mode_seq` attribute applied state to the commands that set it.
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::driver::common::{feedback, stop};
 use crate::driver::handshake::Deadline;
@@ -39,67 +39,16 @@ const ENABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(80);
 const DISABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
 /// Velocity limit sent with POS_VEL targets, as the Damiao driver's default VLIM.
 const POS_VEL_VLIM: f32 = 2.0;
-const PROTOCOL_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SimTarget {
-    PosVel { q: f32, vlim: f32 },
-    Mit { q: f32, dq: f32, kp: f32, kd: f32, tau: f32 },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SimCommand {
-    pub v: u32,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable: Option<bool>,
-    pub targets: Option<Vec<SimTarget>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SimState {
-    pub v: u32,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub session: u64,
-    pub seq: u64,
-    pub ack: u64,
-    pub enabled: bool,
-    pub q: Vec<f32>,
-    pub dq: Vec<f32>,
-    pub tau: Vec<f32>,
-    pub temp: Vec<f32>,
-    #[serde(default)]
-    pub loads: Option<Vec<f32>>,
-    #[serde(default)]
-    pub t: f64,
-}
-
-/// Parse and validate one state datagram for `dof` joints.
-pub fn parse_state(bytes: &[u8], dof: usize) -> Option<SimState> {
-    let state: SimState = serde_json::from_slice(bytes).ok()?;
-    let arrays = [&state.q, &state.dq, &state.tau, &state.temp];
-    let basic_valid = state.v == PROTOCOL_VERSION && state.kind == "state"
-        && arrays.iter().all(|a| a.len() == dof && a.iter().all(|v| v.is_finite()));
-    if !basic_valid {
-        return None;
-    }
-    if let Some(ref loads) = state.loads {
-        if loads.len() != dof || !loads.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-    }
-    Some(state)
-}
+mod protocol;
+pub use protocol::{SimCommand, SimMode, SimState, SimTarget, parse_state};
+use protocol::{PROTOCOL_VERSION, StateError, StateStamp, UPDATE_PEER, decode_state};
 
 #[derive(Debug, Default)]
 struct Shared {
     latest: Option<SimState>,
     received_at: Option<Instant>,
     continuity_epoch: u64,
+    incompatible: bool,
 }
 
 /// Opaque test handle allowing another thread to hold `SimArmDriver`'s internal RX mutex
@@ -166,6 +115,7 @@ struct SimCommandRef<'a> {
     v: u32,
     #[serde(rename = "type")]
     kind: &'static str,
+    session: u64,
     seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     enable: Option<bool>,
@@ -206,6 +156,7 @@ pub struct SimArmDriver {
     enable_requested: bool,
     /// Seq of the last enable / disable command; enable state is Unknown until acked.
     enable_seq: u64,
+    enable_session: u64,
     modes: Vec<JointMode>,
     cached: Vec<JointState>,
     cached_loads: Vec<f32>,
@@ -215,7 +166,8 @@ pub struct SimArmDriver {
     cached_enabled: bool,
     cached_received_at: Option<Instant>,
     cached_continuity_epoch: u64,
-    cached_has_state: bool,
+    cached_stamp: Option<StateStamp>,
+    cached_incompatible: bool,
     /// Preallocated outbound target scratch, sparse hold scratch, JSON serialization buffer, and RT poll keepalive (0 alloc).
     cmd_targets: Vec<SimTarget>,
     cmd_hold_targets: Vec<Option<SimTarget>>,
@@ -266,6 +218,7 @@ impl SimArmDriver {
             v: PROTOCOL_VERSION,
             kind: "poll".into(),
             seq: 0,
+            session: None,
             enable: None,
             targets: None,
         })
@@ -301,7 +254,7 @@ impl SimArmDriver {
         Ok(Self {
             socket, dof, shared, rejected, stop, rt_mode, rx_keepalive_sync, rx_keepalives_sent,
             owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
-            seq: 0, enable_requested: false, enable_seq: 0,
+            seq: 0, enable_requested: false, enable_seq: 0, enable_session: 0,
             modes: vec![JointMode::Position; dof],
             cached: vec![JointState::default(); dof],
             cached_loads: vec![0.0; dof],
@@ -310,7 +263,8 @@ impl SimArmDriver {
             cached_enabled: false,
             cached_received_at: None,
             cached_continuity_epoch: 0,
-            cached_has_state: false,
+            cached_stamp: None,
+            cached_incompatible: false,
             cmd_targets: Vec::with_capacity(dof),
             cmd_hold_targets: Vec::with_capacity(dof),
             tx_buf: Vec::with_capacity(1024),
@@ -458,10 +412,18 @@ impl SimArmDriver {
         gate: SendGate,
         expected_stamp: Option<(u64, u64)>,
     ) -> Result<u64, ArmDriverError> {
-        let next_seq = self.seq + 1;
+        let (stamp, _, incompatible) = self.rx_metadata();
+        if incompatible {
+            return Err(ArmDriverError::ProtocolStatic(UPDATE_PEER));
+        }
+        let session = stamp.map_or(0, |state| state.session);
+        let next_seq = self.seq.max(stamp.map_or(0, |state| state.applied_seq))
+            .checked_add(1)
+            .ok_or(ArmDriverError::ProtocolStatic("simulator command sequence exhausted"))?;
         let cmd = SimCommandRef {
             v: PROTOCOL_VERSION,
             kind: "cmd",
+            session,
             seq: next_seq,
             enable,
             targets: with_targets.then_some(self.cmd_targets.as_slice()),
@@ -499,6 +461,7 @@ impl SimArmDriver {
         // simulator (deferred/refused writes exited above and left `enable_seq` intact).
         if enable.is_some() {
             self.enable_seq = next_seq;
+            self.enable_session = session;
         }
         if serialized {
             // A lost datagram is equivalent to a lost CAN frame: the missing feedback,
@@ -576,13 +539,14 @@ impl SimArmDriver {
         };
         let mut fresh_shadow: Option<(u64, u64, bool, Option<Instant>)> = None;
         if let Some(s) = guard {
+            self.cached_incompatible = s.incompatible;
             if let Some(ref state) = s.latest {
                 fresh_shadow = Some((state.session, state.seq, state.enabled, s.received_at));
-                self.cached_ack = state.ack;
+                self.cached_ack = state.applied_seq;
                 self.cached_enabled = state.enabled;
                 self.cached_received_at = s.received_at;
                 self.cached_continuity_epoch = s.continuity_epoch;
-                self.cached_has_state = true;
+                self.cached_stamp = Some(StateStamp::from(state));
                 self.cached_torques.clear();
                 self.cached_torques.extend_from_slice(&state.tau);
                 if self.load_only_feedback {
@@ -645,15 +609,23 @@ impl SimArmDriver {
         }
     }
 
-    /// Coherent `(Option<(ack, enabled)>, received_at)` without blocking in RT mode (reads
-    /// owner-local cached metadata populated by `refresh_from_rx`).
-    fn rx_metadata(&self) -> (Option<(u64, bool)>, Option<Instant>) {
+    /// In RT mode, use only metadata from the last coherent owner snapshot.
+    fn rx_metadata(&self) -> (Option<StateStamp>, Option<Instant>, bool) {
         if self.rt_mode.load(Ordering::Relaxed) {
-            let st = self.cached_has_state.then_some((self.cached_ack, self.cached_enabled));
-            return (st, self.cached_received_at);
+            return (self.cached_stamp, self.cached_received_at, self.cached_incompatible);
         }
-        let Ok(s) = self.shared.lock() else { return (None, None); };
-        (s.latest.as_ref().map(|st| (st.ack, st.enabled)), s.received_at)
+        let Ok(s) = self.shared.lock() else { return (None, None, false); };
+        (s.latest.as_ref().map(StateStamp::from), s.received_at, s.incompatible)
+    }
+
+    fn confirmed_torque(&self) -> Option<StateStamp> {
+        let (stamp, received_at, _) = self.rx_metadata();
+        stamp.filter(|state| {
+            self.enable_seq != 0
+                && state.session == self.enable_session
+                && state.enable_seq == self.enable_seq
+                && received_at.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE)
+        })
     }
 
     fn snapshot(&self) -> (Option<SimState>, Option<Duration>) {
@@ -663,10 +635,8 @@ impl SimArmDriver {
     /// The simulator applied command `seq` and reports `enabled` in fresh feedback (no allocation,
     /// no blocking lock in RT mode).
     fn acked(&self, seq: u64, enabled: bool) -> bool {
-        matches!(
-            self.rx_metadata(),
-            (Some((ack, en)), Some(rx)) if ack >= seq && en == enabled && rx.elapsed() <= SIM_FEEDBACK_STALE
-        )
+        self.confirmed_torque()
+            .is_some_and(|state| state.enable_seq == seq && state.enabled == enabled)
     }
 }
 
@@ -698,6 +668,7 @@ fn receiver_loop(
     keepalive: Vec<u8>,
 ) {
     let mut buf = [0u8; 4096];
+    let mut v1_rejected = 0u64;
     while !stop.load(Ordering::SeqCst) {
         if !rt_mode.load(Ordering::Acquire) {
             let now_ms = epoch.elapsed().as_millis() as u64;
@@ -724,13 +695,19 @@ fn receiver_loop(
             Err(_) => continue,
         };
         // Parse and drop replaced heap state strictly outside the lock; the lock only guards the swap.
-        let parsed = parse_state(&buf[..n], dof);
+        let parsed = decode_state(&buf[..n], dof);
+        if matches!(parsed, Err(StateError::V1)) {
+            if v1_rejected == 0 {
+                tracing::warn!("{UPDATE_PEER}");
+            }
+            v1_rejected += 1;
+        }
         let displaced = {
             let Ok(mut s) = shared.lock() else { return };
             match parsed {
                 // Same session: drop duplicates and reordered datagrams. A new session
                 // (simulator restart) starts a new sequence.
-                Some(state) if s.latest.as_ref().is_none_or(|l| l.session != state.session || state.seq > l.seq) => {
+                Ok(state) if s.latest.as_ref().is_none_or(|l| l.session != state.session || state.seq > l.seq) => {
                     let now = Instant::now();
                     let gap_broken = s.latest.as_ref().is_some_and(|l| l.session != state.session)
                         || s.received_at.is_none_or(|prev| {
@@ -739,11 +716,15 @@ fn receiver_loop(
                     if gap_broken {
                         s.continuity_epoch = s.continuity_epoch.wrapping_add(1);
                     }
+                    s.incompatible = false;
                     let prev = s.latest.replace(state);
                     s.received_at = Some(now);
                     prev
                 }
-                _ => {
+                other => {
+                    if matches!(other, Err(StateError::V1)) && s.latest.is_none() {
+                        s.incompatible = true;
+                    }
                     rejected.fetch_add(1, Ordering::Relaxed);
                     None
                 }
@@ -779,11 +760,17 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn enable_state(&self) -> EnableState {
-        match self.rx_metadata() {
-            (Some((ack, enabled)), Some(rx)) if rx.elapsed() <= SIM_FEEDBACK_STALE && ack >= self.enable_seq => {
-                if enabled { EnableState::Enabled } else { EnableState::Disabled }
-            }
-            _ => EnableState::Unknown,
+        let observed = if self.enable_seq == 0 {
+            // Initial telemetry is useful to legacy callers, but is never torque evidence.
+            let (state, rx, _) = self.rx_metadata();
+            state.filter(|_| rx.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE))
+        } else {
+            self.confirmed_torque()
+        };
+        match observed {
+            Some(state) if state.enabled => EnableState::Enabled,
+            Some(_) => EnableState::Disabled,
+            None => EnableState::Unknown,
         }
     }
 
@@ -1144,7 +1131,7 @@ impl ArmDriver for SimArmDriver {
     }
 
     /// The enable / disable command goes out at once; its acknowledgement (fresh state datagram
-    /// with `ack >= seq` and the requested `enabled`) is awaited until the deadline. A disable
+    /// with a matching session and `enable_seq`, and the requested `enabled`) is awaited until the deadline. A disable
     /// replaces a pending enable.
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
         if enabled {
@@ -1438,288 +1425,4 @@ impl crate::driver::ShadowExt for SimArmDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::driver::{CommissioningExt, JointModeExt};
-    use super::*;
-
-    /// Fake simulator: a UDP socket the driver is connected to.
-    struct Peer { socket: UdpSocket, armd: Option<SocketAddr> }
-
-    impl Peer {
-        fn new() -> Self {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-            socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-            Self { socket, armd: None }
-        }
-        fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
-        /// Next datagram from the driver (learns its address).
-        fn recv(&mut self) -> SimCommand {
-            let mut buf = [0u8; 4096];
-            let (n, from) = self.socket.recv_from(&mut buf).unwrap();
-            self.armd = Some(from);
-            serde_json::from_slice(&buf[..n]).unwrap()
-        }
-        fn recv_kind(&mut self, kind: &str) -> SimCommand {
-            loop { let c = self.recv(); if c.kind == kind { return c; } }
-        }
-        fn send_raw(&mut self, bytes: &[u8]) {
-            if self.armd.is_none() { self.recv(); }
-            self.socket.send_to(bytes, self.armd.unwrap()).unwrap();
-        }
-        fn send_state(&mut self, session: u64, seq: u64, ack: u64, enabled: bool, q0: f32) {
-            let state = SimState { v: 1, kind: "state".into(), session, seq, ack, enabled,
-                q: vec![q0, 0.1, 0.2], dq: vec![0.0; 3], tau: vec![0.5; 3], temp: vec![35.0; 3], loads: None, t: 0.0 };
-            self.send_raw(&serde_json::to_vec(&state).unwrap());
-        }
-    }
-
-    fn settle() { std::thread::sleep(Duration::from_millis(30)); }
-
-    #[test]
-    fn state_datagram_fills_joint_states_and_ages() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        assert!(!drv.is_feedback_valid());
-        assert_eq!(drv.enable_state(), EnableState::Unknown);
-        peer.send_state(7, 1, 0, false, 0.3);
-        settle();
-        let states = drv.read_joint_states().unwrap();
-        assert_eq!(states[0].position, 0.3);
-        assert_eq!(states[2].temperature, 35.0);
-        assert!(drv.is_feedback_valid());
-        assert_eq!(drv.enable_state(), EnableState::Disabled);
-        assert!(drv.feedback_ages().iter().all(|a| a.is_some_and(|a| a < SIM_FEEDBACK_STALE)));
-    }
-
-    #[test]
-    fn stale_state_reads_as_lost_feedback() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        peer.send_state(1, 1, 0, true, 0.0);
-        settle();
-        assert!(drv.is_feedback_valid());
-        std::thread::sleep(SIM_FEEDBACK_STALE + Duration::from_millis(30));
-        assert!(!drv.is_feedback_valid());
-        assert_eq!(drv.enable_state(), EnableState::Unknown);
-        assert!(drv.feedback_ages()[0].unwrap() > SIM_FEEDBACK_STALE);
-        // the cached values stay readable, as on the Damiao driver
-        assert_eq!(drv.read_joint_states().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn reordered_and_duplicate_datagrams_are_dropped_until_a_new_session() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        peer.send_state(1, 10, 0, false, 1.0);
-        peer.send_state(1, 9, 0, false, 2.0);
-        peer.send_state(1, 10, 0, false, 3.0);
-        settle();
-        assert_eq!(drv.read_joint_states().unwrap()[0].position, 1.0);
-        assert_eq!(drv.rejected_datagrams(), 2);
-        // a restarted simulator (new session) starts from seq 1 again
-        peer.send_state(2, 1, 0, false, 4.0);
-        settle();
-        assert_eq!(drv.read_joint_states().unwrap()[0].position, 4.0);
-    }
-
-    #[test]
-    fn malformed_datagrams_are_ignored() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        peer.send_state(1, 1, 0, false, 0.5);
-        peer.send_raw(b"not json");
-        peer.send_raw(br#"{"v":1,"type":"state","session":1,"seq":2,"ack":0,"enabled":false,"q":[9,9],"dq":[0,0],"tau":[0,0],"temp":[0,0]}"#);
-        peer.send_raw(br#"{"v":2,"type":"state","session":1,"seq":3,"ack":0,"enabled":false,"q":[9,9,9],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#);
-        settle();
-        assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.5);
-        assert_eq!(drv.rejected_datagrams(), 3);
-        assert!(parse_state(br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":false,"q":[1,2,3],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#, 3).is_some());
-    }
-
-    #[test]
-    fn enable_waits_for_acknowledged_state_and_fails_without_simulator() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        let handle = std::thread::spawn(move || {
-            let cmd = peer.recv_kind("cmd");
-            assert_eq!(cmd.enable, Some(true));
-            assert!(cmd.targets.is_none());
-            peer.send_state(1, 1, cmd.seq, true, 0.0);
-            peer
-        });
-        drv.set_torque(true).unwrap();
-        assert_eq!(drv.enable_state(), EnableState::Enabled);
-        assert!(drv.is_enabled());
-        let _peer = handle.join().unwrap();
-
-        let silent = Peer::new();
-        let mut drv = SimArmDriver::connect(&silent.addr(), 3).unwrap();
-        assert!(drv.set_torque(true).is_err());
-    }
-
-    #[test]
-    fn targets_carry_mode_per_joint() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        drv.write_joint_targets(&[JointTarget::position(0.1), JointTarget::position(0.2), JointTarget::position(0.3)]).unwrap();
-        let cmd = peer.recv_kind("cmd");
-        assert_eq!(cmd.targets.unwrap()[1], SimTarget::PosVel { q: 0.2, vlim: POS_VEL_VLIM });
-        let hold = [JointTarget::position(0.0), JointTarget::mit(0.5, 0.0, 10.0, 1.0, 2.5), JointTarget::position(0.0)];
-        drv.set_joint_modes(&[JointMode::Position, JointMode::Mit, JointMode::Position], &hold).unwrap();
-        let cmd = peer.recv_kind("cmd");
-        assert_eq!(cmd.targets.unwrap()[1], SimTarget::Mit { q: 0.5, dq: 0.0, kp: 10.0, kd: 1.0, tau: 2.5 });
-        assert_eq!(drv.max_command_velocity(1), None);
-        assert_eq!(drv.max_command_velocity(0), Some(POS_VEL_VLIM));
-        assert!(drv.write_joint_targets(&[JointTarget::position(0.0)]).is_err());
-    }
-
-    #[test]
-    fn set_zero_offsets_the_simulated_encoder() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        peer.send_state(1, 1, 0, false, 0.3);
-        settle();
-        assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.3);
-        assert!(drv.motor_zero_support().supported);
-        drv.set_zero_position(0).unwrap();
-        // the simulator still reports 0.3 (the arm did not move); armd reads 0
-        peer.send_state(1, 2, 0, false, 0.3);
-        settle();
-        let s = drv.read_joint_states().unwrap();
-        assert!(s[0].position.abs() < 1e-6 && s[1].position == 0.1, "{s:?}");
-        // targets go out in simulator angles
-        drv.write_joint_targets(&[JointTarget::position(0.1), JointTarget::position(0.2), JointTarget::position(0.3)]).unwrap();
-        let cmd = peer.recv_kind("cmd");
-        assert_eq!(cmd.targets.unwrap()[0], SimTarget::PosVel { q: 0.1 + 0.3, vlim: POS_VEL_VLIM });
-        assert!(drv.set_zero_position(3).is_err());
-        // refused while torque is requested on
-        drv.set_torque_flag(true);
-        assert!(drv.set_zero_position(1).is_err());
-    }
-
-    #[test]
-    fn keepalive_reaches_the_simulator_without_commands() {
-        let mut peer = Peer::new();
-        let _drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        assert_eq!(peer.recv().kind, "poll");
-    }
-
-    #[test]
-    fn fresh_joint_positions_reads_timestamp_and_positions_from_same_packet() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        // Packet 1: rest pose (q0 = 0.0), synced into owner-local `self.cached`.
-        peer.send_state(1, 1, 0, true, 0.0);
-        settle();
-        assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.0);
-
-        // Packet 2: raised pose (q0 = 0.45), received on the background thread WITHOUT calling
-        // `read_joint_states()` again so `self.cached` still holds 0.0.
-        peer.send_state(1, 2, 0, true, 0.45);
-        settle();
-        assert_eq!(drv.cached[0].position, 0.0, "owner cache must still hold packet 1");
-
-        // Legacy mode MUST read BOTH timestamp and position from packet 2 (0.45), never 0.0.
-        let mut out = [0.0f32; 2];
-        assert!(drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(200), &mut out));
-        assert!((out[0] - 0.45).abs() < 1e-5, "expected packet 2 position 0.45, got {}", out[0]);
-
-        // RT mode MUST also read BOTH timestamp and position from the receiver's latest packet
-        // (packet 2, 0.45), never the superseded owner cache (packet 1, 0.0).
-        drv.set_rt_mode(true);
-        let mut out_rt = [0.0f32; 2];
-        assert!(drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(200), &mut out_rt));
-        assert!(
-            (out_rt[0] - 0.45).abs() < 1e-5,
-            "RT mode must read receiver's latest packet 2 (0.45), not superseded cache (0.0); got {}",
-            out_rt[0]
-        );
-
-        // Stale receiver timestamp in RT mode is refused even if owner cache looks fresh.
-        drv.cached_received_at = Some(Instant::now());
-        drv.shared.lock().unwrap().received_at = Some(Instant::now() - Duration::from_millis(500));
-        assert!(
-            !drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(100), &mut out_rt),
-            "stale receiver packet timestamp in RT mode must be refused"
-        );
-    }
-
-    #[test]
-    fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended() {
-        let mut peer = Peer::new();
-        let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
-        let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
-        arm_joints[0] = 0;
-        arm_joints[1] = 1;
-        arm_joints[2] = 2;
-        drv.set_stopped_disable_gate(crate::driver::StoppedDisableGate {
-            safety_stopped: Arc::new(AtomicBool::new(true)),
-            has_resting_pose: true,
-            arm_joints,
-            arm_joints_len: 3,
-            rest_positions: [0.0, 0.1, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
-            rest_pose_tolerance_rad: 0.05,
-        });
-        // 1. Packet 1: at rest (`q = [0.0, 0.1, 0.2]`), let peer discover armd's UDP port via
-        //    initial poll, then switch into RT mode and sync into owner-local cache.
-        peer.send_state(1, 1, 0, true, 0.0);
-        settle();
-        drv.set_rt_mode(true);
-        let mut states = Vec::with_capacity(3);
-        drv.read_joint_states_budgeted(&mut states, Instant::now() + Duration::from_millis(5), 64)
-            .unwrap();
-        assert!((drv.cached[0].position - 0.0).abs() < 1e-5);
-
-        // Drain any initial keepalive polls from peer.
-        peer.socket.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
-        let mut drain_buf = [0u8; 4096];
-        while peer.socket.recv(&mut drain_buf).is_ok() {}
-
-        // 2. Packet 2: newer RAISED pose (`q0 = 0.50`) arrives at receiver WITHOUT calling
-        //    `read_joint_states` so `self.cached` still holds the superseded rest pose (`0.0`)!
-        peer.send_state(1, 2, 0, true, 0.50);
-        settle();
-        assert!((drv.cached[0].position - 0.0).abs() < 1e-5, "owner cache still holds superseded rest pose");
-
-        let res_raised = drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
-            started_at: Instant::now(),
-        });
-        assert!(
-            matches!(res_raised, Err(ArmDriverError::TorqueOffWouldDrop)),
-            "RT sim send gate must refuse using receiver's newer raised pose, got {res_raised:?}"
-        );
-        // Verify zero UDP `cmd` datagrams reached the simulator peer.
-        while let Ok(n) = peer.socket.recv(&mut drain_buf) {
-            if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&drain_buf[..n]) {
-                assert_ne!(cmd.kind, "cmd", "unexpected cmd datagram transmitted on raised pose: {cmd:?}");
-            }
-        }
-
-        // 3. Packet 3 returns to rest (`q0 = 0.0`), but receiver mutex is contended -> RT send
-        //    gate must NOT block and must fail closed (`TorqueOffWouldDrop`, 0 cmd datagrams).
-        peer.send_state(1, 3, 0, true, 0.0);
-        settle();
-        let lock = drv.test_rx_lock_handle();
-        let _held = lock.lock();
-        let t0 = Instant::now();
-        let res_contended = drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
-            started_at: Instant::now(),
-        });
-        let elapsed = t0.elapsed();
-        drop(_held);
-        assert!(
-            matches!(res_contended, Err(ArmDriverError::TorqueOffWouldDrop)),
-            "contended RT receiver lock must fail closed, got {res_contended:?}"
-        );
-        assert!(elapsed < Duration::from_millis(10), "contended RT send gate blocked: {elapsed:?}");
-
-        // 4. Uncontended at rest (packet 3) -> succeeds and transmits enable=false!
-        drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
-            started_at: Instant::now(),
-        })
-        .expect("uncontended fresh rest pose in RT mode must transmit disable");
-        peer.socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        let cmd = peer.recv_kind("cmd");
-        assert_eq!(cmd.enable, Some(false));
-    }
-}
+mod tests;

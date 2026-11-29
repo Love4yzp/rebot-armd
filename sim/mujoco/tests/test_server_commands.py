@@ -13,8 +13,8 @@ def free_udp_port() -> int:
         return s.getsockname()[1]
 
 
-def cmd(**kw) -> bytes:
-    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "seq": 1, "enable": True}
+def cmd(sim, **kw) -> bytes:
+    msg = {"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 1, "enable": True}
     msg.update(kw)
     return json.dumps(msg).encode()
 
@@ -27,7 +27,7 @@ def test_malformed_commands_change_nothing():
     sim = Simulator(free_udp_port())
     try:
         good = [pos(0.1 * i) for i in range(DOF)]
-        sim.handle(cmd(seq=5, targets=good), ("127.0.0.1", 1))
+        sim.handle(cmd(sim, seq=5, targets=good), ("127.0.0.1", 1))
         assert sim.ack == 5 and sim.motors.enabled
         q_before = sim.motors.q_t.copy()
         bad_targets = [pos(0.5)] * (DOF - 1) + [{"mode": "pos_vel", "q": "x"}]
@@ -35,17 +35,17 @@ def test_malformed_commands_change_nothing():
         mit_bad = [{"mode": "mit", "q": 0.2, "kp": [1]}] * DOF
         bad = [
             b"\xff\xfe", b"[1, 2]", b"null", b"\"cmd\"", b"{\"v\": 1, \"type\": \"cmd\", \"targets\": [",
-            cmd(targets="abc"), cmd(targets=[1] * DOF), cmd(targets=[pos(0.5)] * (DOF + 1)),
-            cmd(targets=bad_targets), cmd(targets=nan), cmd(targets=mit_bad),
-            cmd(enable="false", targets=good), cmd(seq="7", targets=good), cmd(seq=True), cmd(seq=-1),
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 9, "enable": False, "targets": [{"mode": "x"}] * DOF}).encode(),
+            cmd(sim, targets="abc"), cmd(sim, targets=[1] * DOF), cmd(sim, targets=[pos(0.5)] * (DOF + 1)),
+            cmd(sim, targets=bad_targets), cmd(sim, targets=nan), cmd(sim, targets=mit_bad),
+            cmd(sim, enable="false", targets=good), cmd(sim, seq="7", targets=good), cmd(sim, seq=True), cmd(sim, seq=-1),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 9, "enable": False, "targets": [{"mode": "x"}] * DOF}).encode(),
         ]
         for i, payload in enumerate(bad):
             sim.handle(payload, ("127.0.0.1", 1))
             assert sim.rejected == i + 1, payload
         assert np.array_equal(sim.motors.q_t, q_before), "a malformed packet changed targets"
         assert sim.ack == 5 and sim.motors.enabled, "a malformed packet changed ack or enable"
-        sim.handle(cmd(seq=6, enable=False), ("127.0.0.1", 1))
+        sim.handle(cmd(sim, seq=6, enable=False), ("127.0.0.1", 1))
         assert sim.ack == 6 and not sim.motors.enabled
     finally:
         sim.sock.close()
@@ -58,28 +58,28 @@ def test_target_only_command_preserves_torque_state():
         # Disabled peer stays disabled on target-only packet (no `enable` field or `enable: null`).
         assert not sim.motors.enabled
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 1, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 1, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 1 and not sim.motors.enabled and sim.rejected == 0
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 2, "enable": None, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 2, "enable": None, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 2 and not sim.motors.enabled and sim.rejected == 0
 
         # Explicit enable energizes; subsequent target-only packet preserves enabled state.
-        sim.handle(cmd(seq=3, enable=True), ("127.0.0.1", 1))
+        sim.handle(cmd(sim, seq=3, enable=True), ("127.0.0.1", 1))
         assert sim.ack == 3 and sim.motors.enabled
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 4, "targets": good}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 4, "targets": good}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 4 and sim.motors.enabled
 
         # Empty cmd (neither enable nor targets) is rejected.
         sim.handle(
-            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 5}).encode(),
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "session": sim.session, "seq": 5}).encode(),
             ("127.0.0.1", 1),
         )
         assert sim.ack == 4 and sim.rejected == 1
@@ -107,3 +107,52 @@ def test_j2_j3_rest_on_their_stops_at_home():
     tau = sim.motors.reported_torque()
     assert abs(q[2] + 0.3) < 0.01 and tau[2] < -3.0, (q, tau)
     sim.sock.close()
+
+
+def test_command_requires_session():
+    sim = Simulator(free_udp_port())
+    try:
+        sim.handle(
+            json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 1, "enable": True}).encode(),
+            ("127.0.0.1", 1),
+        )
+        assert sim.rejected == 1
+        assert sim.applied_seq == sim.enable_seq == 0
+        assert not sim.motors.enabled
+    finally:
+        sim.sock.close()
+
+
+def test_v2_orders_commands_and_attributes_applied_state():
+    addr = ("127.0.0.1", 1)
+    sim = Simulator(free_udp_port())
+    restarted = Simulator(free_udp_port())
+    try:
+        # Command 1 (enable) was lost. A later target establishes no enable evidence.
+        sim.handle(cmd(sim, seq=2, enable=None, targets=[pos(0.1)] * DOF), addr)
+        state = json.loads(sim.state_datagram())
+        assert state["applied_seq"] == 2 and state["enable_seq"] == 0
+        assert state["mode_seq"] == [2] * DOF
+        assert not state["enabled"]
+
+        sim.handle(cmd(sim, seq=1, enable=True), addr)
+        sim.handle(cmd(sim, seq=3, session=0, enable=True), addr)
+        assert sim.rejected == 2 and not sim.motors.enabled
+        assert sim.applied_seq == 2
+
+        stale_enable = cmd(sim, seq=3, enable=True)
+        restarted.handle(stale_enable, addr)
+        state = json.loads(restarted.state_datagram())
+        assert restarted.rejected == 1 and state["session"] != sim.session
+        assert state["applied_seq"] == state["enable_seq"] == 0 and not state["enabled"]
+
+        restarted.handle(cmd(restarted, seq=4, enable=True), addr)
+        mit = {"mode": "mit", "q": 0.2}
+        restarted.handle(cmd(restarted, seq=5, enable=None, hold_targets=[mit] + [None] * (DOF - 1)), addr)
+        state = json.loads(restarted.state_datagram())
+        assert state["enabled"] and state["enable_seq"] == 4 and state["applied_seq"] == 5
+        assert state["modes"] == ["mit"] + ["pos_vel"] * (DOF - 1)
+        assert state["mode_seq"] == [5] + [4] * (DOF - 1)
+    finally:
+        sim.sock.close()
+        restarted.sock.close()

@@ -603,25 +603,30 @@ impl PollCountingSim {
             let mut buf = [0u8; 4096];
             let mut seq = 0u64;
             let mut ack = 0u64;
+            let mut enable_seq = 0u64;
             let mut enabled = false;
             while !stop_c.load(Ordering::Acquire) {
                 let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
                 let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) else { continue };
                 if cmd.kind == "poll" {
                     polls_c.fetch_add(1, Ordering::SeqCst);
-                } else if cmd.kind == "cmd" {
+                } else if cmd.kind == "cmd" && cmd.seq > ack && (cmd.session == Some(1) || (cmd.session == Some(0) && ack == 0)) {
                     ack = cmd.seq;
+                    if cmd.enable.is_some() { enable_seq = cmd.seq; }
                     if let Some(en) = cmd.enable {
                         enabled = en;
                     }
                 }
                 seq += 1;
                 let state = SimState {
-                    v: 1,
+                    v: 2,
                     kind: "state".into(),
                     session: 1,
                     seq,
-                    ack,
+                    applied_seq: ack,
+                    enable_seq: enable_seq,
+                    modes: vec![armd::sim_driver::SimMode::PosVel; dof],
+                    mode_seq: vec![0; dof],
                     enabled,
                     q: init_q.clone(),
                     dq: vec![0.0; dof],
@@ -1205,11 +1210,14 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     let mut peer_enabled = en_cmd.enable.unwrap_or(false);
     assert!(peer_enabled);
     let ack_state = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 1,
         seq: 1,
-        ack: en_cmd.seq,
+        applied_seq: en_cmd.seq,
+        enable_seq: en_cmd.seq,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 3],
+        mode_seq: vec![0; 3],
         enabled: true,
         q: vec![0.0; 3],
         dq: vec![0.0; 3],

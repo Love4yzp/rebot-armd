@@ -49,7 +49,7 @@ from .perception import (
 )
 from .scene import Scene, parse_objects
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 STATE_EVERY = 2  # physics steps per state datagram (250 Hz at 500 Hz physics)
 TEMPERATURE_C = 35.0
 # POS_VEL loop gains (assumed; not identified on the motors). KPOS in 1/s, KV in N·m·s/rad.
@@ -401,9 +401,11 @@ class Simulator:
         self.sock.bind((host, port))
         self.sock.setblocking(False)
         self.peer = None
-        self.ack = 0
+        self.applied_seq = 0
+        self.enable_seq = 0
+        self.mode_seq = [0] * self.motors.dof
         self.seq = 0
-        self.session = random.getrandbits(62)
+        self.session = random.randrange(1, 1 << 62)
         self.rejected = 0
         self.viewer = None
         if viewer:
@@ -472,6 +474,11 @@ class Simulator:
         pack_scene.reset(data, seed)
         return model, data, motors, pack_scene, None, tool_pack, parsed_objs
 
+    @property
+    def ack(self) -> int:
+        """Last applied command sequence for in-process callers."""
+        return self.applied_seq
+
     def handle(self, payload: bytes, addr) -> None:
         """Apply one datagram. Malformed packets change nothing and are counted in `rejected`."""
         try:
@@ -488,6 +495,7 @@ class Simulator:
         if msg["type"] == "poll":
             self.peer = addr
             return
+        session = msg.get("session")
         enable, seq, targets, hold_targets = (
             msg.get("enable"),
             msg.get("seq", 0),
@@ -508,7 +516,9 @@ class Simulator:
             (enable is not None and not isinstance(enable, bool))
             or isinstance(seq, bool)
             or not isinstance(seq, int)
-            or seq < 0
+            or not self.applied_seq < seq < 1 << 64
+            or type(session) is not int
+            or (session != self.session and not (session == 0 and self.applied_seq == 0))
             or (targets is not None and parsed is None)
             or (hold_targets is not None and parsed_hold is None)
             or (targets is not None and hold_targets is not None)
@@ -518,12 +528,20 @@ class Simulator:
             return
         self.peer = addr
         if enable is not None:
+            if enable and not self.motors.enabled:
+                self.mode_seq = [seq] * self.motors.dof
             self.motors.set_enabled(enable)
+            self.enable_seq = seq
         if targets is not None:
             self.motors.set_targets(targets)
         if hold_targets is not None:
             self.motors.set_hold_targets(hold_targets)
-        self.ack = seq
+        applied_targets = parsed if parsed is not None else parsed_hold
+        if applied_targets is not None:
+            for i, target in enumerate(applied_targets):
+                if target is not None:
+                    self.mode_seq[i] = seq
+        self.applied_seq = seq
         if self.steps_since_cmd:
             self.cmd_period = min(self.steps_since_cmd, self.tau_hist.maxlen)
         self.steps_since_cmd = 0
@@ -547,7 +565,10 @@ class Simulator:
             "type": "state",
             "session": self.session,
             "seq": self.seq,
-            "ack": self.ack,
+            "applied_seq": self.applied_seq,
+            "enable_seq": self.enable_seq,
+            "modes": self.motors.mode,
+            "mode_seq": self.mode_seq,
             "enabled": self.motors.enabled,
             "q": idx.motor_positions(d).round(6).tolist(),
             "dq": idx.motor_velocities(d).round(6).tolist(),

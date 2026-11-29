@@ -255,7 +255,7 @@ fn spawn_simulator(q: Vec<f32>, stop: Arc<AtomicBool>) -> String {
             if let Some(p) = peer {
                 seq += 1;
                 let n = q.len();
-                let s = json!({"v":1, "type":"state", "session":1, "seq":seq, "ack":ack, "enabled":enabled, "q":q, "dq":vec![0.0; n],
+                let s = json!({"v":2, "type":"state", "session":1, "seq":seq, "applied_seq":ack, "enable_seq":ack, "modes":vec!["pos_vel"; n], "mode_seq":vec![0; n], "enabled":enabled, "q":q, "dq":vec![0.0; n],
                     "tau":vec![0.0; n], "temp":vec![30.0; n], "t":0.0});
                 let _ = socket.send_to(s.to_string().as_bytes(), p);
             }

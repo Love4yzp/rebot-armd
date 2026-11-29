@@ -1,0 +1,284 @@
+use crate::driver::{CommissioningExt, JointModeExt};
+use super::*;
+
+/// Fake simulator: a UDP socket the driver is connected to.
+struct Peer { socket: UdpSocket, armd: Option<SocketAddr> }
+
+impl Peer {
+    fn new() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        Self { socket, armd: None }
+    }
+    fn addr(&self) -> String { format!("udp://{}", self.socket.local_addr().unwrap()) }
+    /// Next datagram from the driver (learns its address).
+    fn recv(&mut self) -> SimCommand {
+        let mut buf = [0u8; 4096];
+        let (n, from) = self.socket.recv_from(&mut buf).unwrap();
+        self.armd = Some(from);
+        serde_json::from_slice(&buf[..n]).unwrap()
+    }
+    fn recv_kind(&mut self, kind: &str) -> SimCommand {
+        loop { let c = self.recv(); if c.kind == kind { return c; } }
+    }
+    fn send_raw(&mut self, bytes: &[u8]) {
+        if self.armd.is_none() { self.recv(); }
+        self.socket.send_to(bytes, self.armd.unwrap()).unwrap();
+    }
+    fn send_state(&mut self, session: u64, seq: u64, ack: u64, enabled: bool, q0: f32) {
+        let state = SimState { v: 2, kind: "state".into(), session, seq, applied_seq: ack, enable_seq: ack, modes: vec![SimMode::PosVel; 3], mode_seq: vec![0; 3], enabled,
+            q: vec![q0, 0.1, 0.2], dq: vec![0.0; 3], tau: vec![0.5; 3], temp: vec![35.0; 3], loads: None, t: 0.0 };
+        self.send_raw(&serde_json::to_vec(&state).unwrap());
+    }
+}
+
+fn settle() { std::thread::sleep(Duration::from_millis(30)); }
+
+#[test]
+fn state_datagram_fills_joint_states_and_ages() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    assert!(!drv.is_feedback_valid());
+    assert_eq!(drv.enable_state(), EnableState::Unknown);
+    peer.send_state(7, 1, 0, false, 0.3);
+    settle();
+    let states = drv.read_joint_states().unwrap();
+    assert_eq!(states[0].position, 0.3);
+    assert_eq!(states[2].temperature, 35.0);
+    assert!(drv.is_feedback_valid());
+    assert_eq!(drv.enable_state(), EnableState::Disabled);
+    assert!(drv.feedback_ages().iter().all(|a| a.is_some_and(|a| a < SIM_FEEDBACK_STALE)));
+}
+
+#[test]
+fn stale_state_reads_as_lost_feedback() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    peer.send_state(1, 1, 0, true, 0.0);
+    settle();
+    assert!(drv.is_feedback_valid());
+    std::thread::sleep(SIM_FEEDBACK_STALE + Duration::from_millis(30));
+    assert!(!drv.is_feedback_valid());
+    assert_eq!(drv.enable_state(), EnableState::Unknown);
+    assert!(drv.feedback_ages()[0].unwrap() > SIM_FEEDBACK_STALE);
+    // the cached values stay readable, as on the Damiao driver
+    assert_eq!(drv.read_joint_states().unwrap().len(), 3);
+}
+
+#[test]
+fn reordered_and_duplicate_datagrams_are_dropped_until_a_new_session() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    peer.send_state(1, 10, 0, false, 1.0);
+    peer.send_state(1, 9, 0, false, 2.0);
+    peer.send_state(1, 10, 0, false, 3.0);
+    settle();
+    assert_eq!(drv.read_joint_states().unwrap()[0].position, 1.0);
+    assert_eq!(drv.rejected_datagrams(), 2);
+    // a restarted simulator (new session) starts from seq 1 again
+    peer.send_state(2, 1, 0, false, 4.0);
+    settle();
+    assert_eq!(drv.read_joint_states().unwrap()[0].position, 4.0);
+}
+
+#[test]
+fn malformed_datagrams_are_ignored() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    peer.send_state(1, 1, 0, false, 0.5);
+    peer.send_raw(b"not json");
+    peer.send_raw(br#"{"v":1,"type":"state","session":1,"seq":2,"ack":0,"enabled":false,"q":[9,9],"dq":[0,0],"tau":[0,0],"temp":[0,0]}"#);
+    peer.send_raw(br#"{"v":2,"type":"state","session":1,"seq":3,"ack":0,"enabled":false,"q":[9,9,9],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#);
+    settle();
+    assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.5);
+    assert_eq!(drv.rejected_datagrams(), 3);
+    assert!(matches!(decode_state(br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":false,"q":[1,2,3],"dq":[0,0,0],"tau":[0,0,0],"temp":[0,0,0]}"#, 3), Err(StateError::V1)));
+    assert_eq!(UPDATE_PEER, "update rebot-sim to protocol v2");
+}
+
+#[test]
+fn enable_waits_for_acknowledged_state_and_fails_without_simulator() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let handle = std::thread::spawn(move || {
+        let cmd = peer.recv_kind("cmd");
+        assert_eq!(cmd.enable, Some(true));
+        assert!(cmd.targets.is_none());
+        peer.send_state(1, 1, cmd.seq, true, 0.0);
+        peer
+    });
+    drv.set_torque(true).unwrap();
+    assert_eq!(drv.enable_state(), EnableState::Enabled);
+    assert!(drv.is_enabled());
+    let _peer = handle.join().unwrap();
+
+    let silent = Peer::new();
+    let mut drv = SimArmDriver::connect(&silent.addr(), 3).unwrap();
+    assert!(drv.set_torque(true).is_err());
+}
+
+#[test]
+fn targets_carry_mode_per_joint() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    drv.write_joint_targets(&[JointTarget::position(0.1), JointTarget::position(0.2), JointTarget::position(0.3)]).unwrap();
+    let cmd = peer.recv_kind("cmd");
+    assert_eq!(cmd.targets.unwrap()[1], SimTarget::PosVel { q: 0.2, vlim: POS_VEL_VLIM });
+    let hold = [JointTarget::position(0.0), JointTarget::mit(0.5, 0.0, 10.0, 1.0, 2.5), JointTarget::position(0.0)];
+    drv.set_joint_modes(&[JointMode::Position, JointMode::Mit, JointMode::Position], &hold).unwrap();
+    let cmd = peer.recv_kind("cmd");
+    assert_eq!(cmd.targets.unwrap()[1], SimTarget::Mit { q: 0.5, dq: 0.0, kp: 10.0, kd: 1.0, tau: 2.5 });
+    assert_eq!(drv.max_command_velocity(1), None);
+    assert_eq!(drv.max_command_velocity(0), Some(POS_VEL_VLIM));
+    assert!(drv.write_joint_targets(&[JointTarget::position(0.0)]).is_err());
+}
+
+#[test]
+fn set_zero_offsets_the_simulated_encoder() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    peer.send_state(1, 1, 0, false, 0.3);
+    settle();
+    assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.3);
+    assert!(drv.motor_zero_support().supported);
+    drv.set_zero_position(0).unwrap();
+    // the simulator still reports 0.3 (the arm did not move); armd reads 0
+    peer.send_state(1, 2, 0, false, 0.3);
+    settle();
+    let s = drv.read_joint_states().unwrap();
+    assert!(s[0].position.abs() < 1e-6 && s[1].position == 0.1, "{s:?}");
+    // targets go out in simulator angles
+    drv.write_joint_targets(&[JointTarget::position(0.1), JointTarget::position(0.2), JointTarget::position(0.3)]).unwrap();
+    let cmd = peer.recv_kind("cmd");
+    assert_eq!(cmd.targets.unwrap()[0], SimTarget::PosVel { q: 0.1 + 0.3, vlim: POS_VEL_VLIM });
+    assert!(drv.set_zero_position(3).is_err());
+    // refused while torque is requested on
+    drv.set_torque_flag(true);
+    assert!(drv.set_zero_position(1).is_err());
+}
+
+#[test]
+fn keepalive_reaches_the_simulator_without_commands() {
+    let mut peer = Peer::new();
+    let _drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    assert_eq!(peer.recv().kind, "poll");
+}
+
+#[test]
+fn fresh_joint_positions_reads_timestamp_and_positions_from_same_packet() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    // Packet 1: rest pose (q0 = 0.0), synced into owner-local `self.cached`.
+    peer.send_state(1, 1, 0, true, 0.0);
+    settle();
+    assert_eq!(drv.read_joint_states().unwrap()[0].position, 0.0);
+
+    // Packet 2: raised pose (q0 = 0.45), received on the background thread WITHOUT calling
+    // `read_joint_states()` again so `self.cached` still holds 0.0.
+    peer.send_state(1, 2, 0, true, 0.45);
+    settle();
+    assert_eq!(drv.cached[0].position, 0.0, "owner cache must still hold packet 1");
+
+    // Legacy mode MUST read BOTH timestamp and position from packet 2 (0.45), never 0.0.
+    let mut out = [0.0f32; 2];
+    assert!(drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(200), &mut out));
+    assert!((out[0] - 0.45).abs() < 1e-5, "expected packet 2 position 0.45, got {}", out[0]);
+
+    // RT mode MUST also read BOTH timestamp and position from the receiver's latest packet
+    // (packet 2, 0.45), never the superseded owner cache (packet 1, 0.0).
+    drv.set_rt_mode(true);
+    let mut out_rt = [0.0f32; 2];
+    assert!(drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(200), &mut out_rt));
+    assert!(
+        (out_rt[0] - 0.45).abs() < 1e-5,
+        "RT mode must read receiver's latest packet 2 (0.45), not superseded cache (0.0); got {}",
+        out_rt[0]
+    );
+
+    // Stale receiver timestamp in RT mode is refused even if owner cache looks fresh.
+    drv.cached_received_at = Some(Instant::now());
+    drv.shared.lock().unwrap().received_at = Some(Instant::now() - Duration::from_millis(500));
+    assert!(
+        !drv.fresh_joint_positions_into(&[0, 1], Duration::from_millis(100), &mut out_rt),
+        "stale receiver packet timestamp in RT mode must be refused"
+    );
+}
+
+#[test]
+fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended() {
+    let mut peer = Peer::new();
+    let mut drv = SimArmDriver::connect(&peer.addr(), 3).unwrap();
+    let mut arm_joints = [0usize; crate::rt_core::mailbox::MAX_DOF];
+    arm_joints[0] = 0;
+    arm_joints[1] = 1;
+    arm_joints[2] = 2;
+    drv.set_stopped_disable_gate(crate::driver::StoppedDisableGate {
+        safety_stopped: Arc::new(AtomicBool::new(true)),
+        has_resting_pose: true,
+        arm_joints,
+        arm_joints_len: 3,
+        rest_positions: [0.0, 0.1, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0],
+        rest_pose_tolerance_rad: 0.05,
+    });
+    // 1. Packet 1: at rest (`q = [0.0, 0.1, 0.2]`), let peer discover armd's UDP port via
+    //    initial poll, then switch into RT mode and sync into owner-local cache.
+    peer.send_state(1, 1, 0, true, 0.0);
+    settle();
+    drv.set_rt_mode(true);
+    let mut states = Vec::with_capacity(3);
+    drv.read_joint_states_budgeted(&mut states, Instant::now() + Duration::from_millis(5), 64)
+        .unwrap();
+    assert!((drv.cached[0].position - 0.0).abs() < 1e-5);
+
+    // Drain any initial keepalive polls from peer.
+    peer.socket.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+    let mut drain_buf = [0u8; 4096];
+    while peer.socket.recv(&mut drain_buf).is_ok() {}
+
+    // 2. Packet 2: newer RAISED pose (`q0 = 0.50`) arrives at receiver WITHOUT calling
+    //    `read_joint_states` so `self.cached` still holds the superseded rest pose (`0.0`)!
+    peer.send_state(1, 2, 0, true, 0.50);
+    settle();
+    assert!((drv.cached[0].position - 0.0).abs() < 1e-5, "owner cache still holds superseded rest pose");
+
+    let res_raised = drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
+        started_at: Instant::now(),
+    });
+    assert!(
+        matches!(res_raised, Err(ArmDriverError::TorqueOffWouldDrop)),
+        "RT sim send gate must refuse using receiver's newer raised pose, got {res_raised:?}"
+    );
+    // Verify zero UDP `cmd` datagrams reached the simulator peer.
+    while let Ok(n) = peer.socket.recv(&mut drain_buf) {
+        if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&drain_buf[..n]) {
+            assert_ne!(cmd.kind, "cmd", "unexpected cmd datagram transmitted on raised pose: {cmd:?}");
+        }
+    }
+
+    // 3. Packet 3 returns to rest (`q0 = 0.0`), but receiver mutex is contended -> RT send
+    //    gate must NOT block and must fail closed (`TorqueOffWouldDrop`, 0 cmd datagrams).
+    peer.send_state(1, 3, 0, true, 0.0);
+    settle();
+    let lock = drv.test_rx_lock_handle();
+    let _held = lock.lock();
+    let t0 = Instant::now();
+    let res_contended = drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
+        started_at: Instant::now(),
+    });
+    let elapsed = t0.elapsed();
+    drop(_held);
+    assert!(
+        matches!(res_contended, Err(ArmDriverError::TorqueOffWouldDrop)),
+        "contended RT receiver lock must fail closed, got {res_contended:?}"
+    );
+    assert!(elapsed < Duration::from_millis(10), "contended RT send gate blocked: {elapsed:?}");
+
+    // 4. Uncontended at rest (packet 3) -> succeeds and transmits enable=false!
+    drv.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
+        started_at: Instant::now(),
+    })
+    .expect("uncontended fresh rest pose in RT mode must transmit disable");
+    peer.socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let cmd = peer.recv_kind("cmd");
+    assert_eq!(cmd.enable, Some(false));
+}
