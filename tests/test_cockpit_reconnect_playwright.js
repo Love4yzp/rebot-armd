@@ -105,8 +105,13 @@ async function startArmd(port) {
 async function openCockpit(browser, port, viewport = { width: 1280, height: 800 }) {
   const ctx = await browser.newContext({ viewport, locale: 'zh-CN', hasTouch: viewport.width < 1000 });
   const page = await ctx.newPage();
-  const consoleLines = [], pageErrors = [];
-  page.on('console', (m) => consoleLines.push(`${m.type()}: ${m.text()}`));
+  // consoleUrls[i] is the source URL of consoleLines[i] (for a failed load: the resource that failed).
+  const consoleLines = [], consoleUrls = [], pageErrors = [], failedRequests = [];
+  page.on('console', (m) => { consoleLines.push(`${m.type()}: ${m.text()}`); consoleUrls.push(m.location()?.url || ''); });
+  // Request start times as seen here (Playwright's timing().startTime is 0 for routed requests that fail).
+  const startedAt = new WeakMap();
+  page.on('request', (r) => startedAt.set(r, Date.now()));
+  page.on('requestfailed', (r) => failedRequests.push({ url: r.url(), startedAt: startedAt.get(r) ?? 0, error: r.failure()?.errorText || '' }));
   page.on('pageerror', (e) => pageErrors.push(e.message || String(e)));
   page.on('dialog', (d) => { pageErrors.push(`dialog: ${d.message()}`); d.dismiss().catch(() => {}); });
   await page.route('**/*', (route) => {
@@ -143,7 +148,7 @@ async function openCockpit(browser, port, viewport = { width: 1280, height: 800 
     if (p) { await p.server.close().catch(() => {}); await p.ws.close().catch(() => {}); }
   };
   const acquires = (since) => sent.filter((f) => f.ts >= since && f.json?.type === 'acquire_lease');
-  return { ctx, page, link, attempts, acquires, consoleLines, pageErrors };
+  return { ctx, page, link, attempts, acquires, consoleLines, consoleUrls, failedRequests, pageErrors };
 }
 
 const live = (page, timeout = 15000) => page.waitForFunction(
@@ -198,7 +203,14 @@ async function main() {
   const port = await freePort();
   const armd = { cur: await startArmd(port) };
   // Stops armd and starts a new armd process (a new boot_id) on the same port.
-  armd.restart = async () => { const old = armd.cur; armd.cur = null; await old.stop(); armd.cur = await startArmd(port); };
+  // Returns the window [downAt, upAt] (ms since epoch) in which no armd answered on the port.
+  armd.restart = async () => {
+    const old = armd.cur; armd.cur = null;
+    const downAt = Date.now();
+    await old.stop();
+    armd.cur = await startArmd(port);
+    return { downAt, upAt: Date.now() };
+  };
   let browser = null, cp = null;
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROME || undefined, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
@@ -504,17 +516,28 @@ async function armdRestart(browser, port, cp, armd) {
       }).observe(document.getElementById('toasts'), { childList: true });
     });
     const tRestart = Date.now(), c0 = [cp.consoleLines.length, viewer.consoleLines.length];
-    await armd.restart();
+    const down = await armd.restart();
     const fresh = await getObs(port);
     for (const p of [page, viewer.page]) {
       await live(p, 30000);
       await p.waitForFunction(() => !document.getElementById('lease-released').hidden, null, { timeout: 4000 });
     }
-    // REST requests the pages sent while no armd listened fail with "connection refused"; nothing else may fail.
+    // A local REST request a page started while no armd listened fails with "connection refused" and Chrome logs
+    // it; such a console line is dropped only when its URL matches one of those failed requests (each request
+    // excuses one line). Every other console error stays and fails the run.
     const refused = 'error: Failed to load resource: net::ERR_CONNECTION_REFUSED';
-    [cp.consoleLines, viewer.consoleLines].forEach((lines, i) => {
-      const kept = lines.slice(c0[i]).filter((l) => l !== refused);
-      lines.splice(c0[i], lines.length - c0[i], ...kept);
+    const api = `http://127.0.0.1:${port}/api/`;
+    [cp, viewer].forEach((c, i) => {
+      const excused = c.failedRequests.filter((r) => r.url.startsWith(api) && r.error === 'net::ERR_CONNECTION_REFUSED'
+        && r.startedAt >= down.downAt && r.startedAt <= down.upAt).map((r) => r.url);
+      const keepLines = [], keepUrls = [];
+      for (let j = c0[i]; j < c.consoleLines.length; j++) {
+        const k = c.consoleLines[j] === refused ? excused.indexOf(c.consoleUrls[j]) : -1;
+        if (k >= 0) { excused.splice(k, 1); continue; }
+        keepLines.push(c.consoleLines[j]); keepUrls.push(c.consoleUrls[j]);
+      }
+      c.consoleLines.splice(c0[i], c.consoleLines.length - c0[i], ...keepLines);
+      c.consoleUrls.splice(c0[i], c.consoleUrls.length - c0[i], ...keepUrls);
     });
     const after = await page.evaluate(() => S.bootId);
     assert(after && after !== before, `boot id after restart: ${before} -> ${after}`);
