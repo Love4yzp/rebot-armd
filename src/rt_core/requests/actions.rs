@@ -1258,6 +1258,7 @@ impl ActionPrepEnv {
 /// macro orchestrators on BOTH Legacy and RT Executor owners.
 #[derive(Debug, Clone)]
 pub struct ActionSnapshot {
+    pub(crate) executor: bool,
     pub env: Arc<ActionPrepEnv>,
     pub owner: PublishedOwnerMeta,
     pub safety_state: SafetyState,
@@ -1309,6 +1310,7 @@ impl ActionSnapshot {
             deadline,
         };
         Ok(Self {
+            executor: true,
             env,
             owner,
             safety_state: snap.obs.safety_state.clone(),
@@ -1343,6 +1345,7 @@ impl ActionSnapshot {
             deadline,
         };
         Self {
+            executor: inner.rt_executor_owned,
             env,
             owner,
             safety_state: inner.safety.state().clone(),
@@ -3382,7 +3385,12 @@ pub(crate) fn build_prepared_quintic_off_lock(
     }
     let return_cert = if let Some(ws) = snap.env.workspace_policy.as_ref() {
         let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
-        Some(eval.certify_quintic_from_measured(Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
+        let certify = if snap.executor {
+            crate::chain::WorkspaceEvaluator::certify_rebuilt_quintic_from_measured
+        } else {
+            crate::chain::WorkspaceEvaluator::certify_quintic_from_measured
+        };
+        Some(certify(&eval, Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
             if f.return_witness.is_some() { crate::chain::workspace_failure_to_detailed_arm_error(&f, None) } else { SafetyError::from_workspace(f).into() }
         })?.with_identity(snap.stamp.admission.stop_gen, 0, 0))
     } else { None };
@@ -3567,20 +3575,9 @@ fn validate_approach_leg_rt(
     Ok((seg, leg))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_rt_quintic_cert(
-    inner: &mut SupervisorInner, dof: usize, start: &[f32], post_q: &[f32], staged_v0: &[f32], start_vel: &[f32],
-    target: &[f32], tgt: &[f32], measured_start: Option<&[f32; MAX_DOF]>,
-    return_cert: Option<&crate::chain::ReturnCertificate>, expected_child: Option<(u64, u32)>,
-) -> Result<(), CommitRefusal> {
-    if inner.workspace_policy().is_none() { return Ok(()); }
-    let Some(cert) = return_cert else { return Err(CommitRefusal::code("PLAN_STALE")); };
-    let arm_n = inner.config.arm_dof().min(dof);
-    let unchanged = (0..arm_n).all(|i| (tgt[i] - target[i]).abs() <= 1e-6 && (start_vel[i] - staged_v0[i]).abs() <= 1e-3 && (post_q[i] - start[i]).abs() <= 1e-4);
-    if !unchanged || cert.workspace_revision != inner.workspace_revision { return Err(CommitRefusal::code("PLAN_STALE")); }
-    let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
-    inner.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &post_q[..dof], &tgt[..dof], expected_child, "sweep")
-        .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))
+fn bridge_refusal(err: crate::supervisor::MeasuredStartFenceErr) -> CommitRefusal {
+    use crate::supervisor::MeasuredStartFenceErr::*;
+    CommitRefusal::code(match err { PlanStale => "PLAN_STALE", WorkspaceViolation => "WORKSPACE_VIOLATION" })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3607,8 +3604,9 @@ fn install_move_cartesian_slot_rt(
     last_buf[..dof].copy_from_slice(last_slice);
     if inner.workspace_policy().is_some() {
         let Some(m) = measured_start else { return Err(CommitRefusal::code("PLAN_STALE")); };
-        inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &m[..dof], &start[..dof], &last_buf[..dof], None, "plan")
-            .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
+        let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), dof, duration_s));
+        inner.check_measured_start_bridge_rt(cert, crate::chain::CertCurveKind::Linear, &m[..dof], &slot.path.samples()[0][..dof], &last_buf[..dof], None, "plan")
+            .map_err(bridge_refusal)?;
     }
     check_cartesian_path_planning_rt(inner, dof, &post_q[..post_dof], slot.path.samples())?;
     if inner.gravity_comp.is_some() {
@@ -3994,10 +3992,10 @@ fn install_move_joint_rt(
     if let Some(sc) = scope {
         motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
     }
-    verify_rt_quintic_cert(
-        inner, dof, &start[..dof], &post_q[..dof], &staged_v0[..dof], &start_vel[..dof],
-        &target[..dof], &tgt[..dof], measured_start, return_cert, None,
-    )?;
+    inner.verify_rt_quintic_cert(
+        dof, &start[..dof], &post_q[..dof], &staged_v0[..dof], &start_vel[..dof],
+        &target[..dof], &tgt[..dof], duration_s, measured_start, return_cert, None,
+    ).map_err(bridge_refusal)?;
     let then_traj = match approach_then {
         Some(leg) => Some(validate_approach_leg_rt(
             inner, stamp.admission.estop_epoch, dof, &tgt[..dof], leg, scope, approach_cert, None,
@@ -5350,9 +5348,9 @@ fn install_macro_child_slot_rt(
             let child_id = Some((parent_id, spec.ticket.child_seq));
             if inner.workspace_policy().is_some() {
                 if !has_measured_start { return Err(CommitRefusal::code("PLAN_STALE")); }
-                let mut cmd_buf = [0.0f32; MAX_DOF]; cmd_buf[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
-                inner.check_measured_start_bridge_rt(slot.return_cert.as_ref(), crate::chain::CertCurveKind::Linear, &measured_start[..dof], &cmd_buf[..dof], &last_buf[..dof], child_id, "plan")
-                    .map_err(|e| CommitRefusal::code(match e { crate::supervisor::MeasuredStartFenceErr::PlanStale => "PLAN_STALE", _ => "WORKSPACE_VIOLATION" }))?;
+                let cert = slot.return_cert.as_ref().filter(|c| c.matches_cartesian(slot.path.samples(), slot.path.params(), dof, duration_s));
+                inner.check_measured_start_bridge_rt(cert, crate::chain::CertCurveKind::Linear, &measured_start[..dof], &slot.path.samples()[0][..dof], &last_buf[..dof], child_id, "plan")
+                    .map_err(bridge_refusal)?;
             }
             check_cartesian_path_planning_rt(inner, dof, &inner.commanded_positions, slot.path.samples())?;
             inner.check_prepared_fresh_static(stamp.admission.estop_epoch)?;
@@ -5524,11 +5522,11 @@ fn install_macro_child_slot_rt(
             let (mut cur_q, mut cur_v) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
             cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
             cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
-            verify_rt_quintic_cert(
-                inner, dof, &start_arr[..dof], &cur_q[..dof], &staged_v0[..dof], &cur_v[..dof],
-                &target[..dof], &tgt[..dof], slot.measured_start.as_ref(), slot.return_cert.as_ref(),
+            inner.verify_rt_quintic_cert(
+                dof, &start_arr[..dof], &cur_q[..dof], &staged_v0[..dof], &cur_v[..dof],
+                &target[..dof], &tgt[..dof], duration_s, slot.measured_start.as_ref(), slot.return_cert.as_ref(),
                 Some((parent_id, spec.ticket.child_seq)),
-            )?;
+            ).map_err(bridge_refusal)?;
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,
