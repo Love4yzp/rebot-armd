@@ -155,8 +155,25 @@ const releaseNotice = (page) => page.evaluate(() => ({
   txt: document.getElementById('lease-released-txt').textContent.trim(),
 }));
 
+// Box of `sel` once it is the same on two consecutive animation frames (layout settled after a render).
+const settledBox = (page, sel) => page.evaluate((s) => new Promise((resolve) => {
+  let prev = null;
+  const step = () => {
+    const r = document.querySelector(s).getBoundingClientRect(), cur = `${r.x},${r.y},${r.width},${r.height}`;
+    if (cur === prev) resolve({ x: r.x, y: r.y, width: r.width, height: r.height });
+    else { prev = cur; requestAnimationFrame(step); }
+  };
+  requestAnimationFrame(step);
+}), sel);
+// The release notice sits above the enable button: wait until it is hidden and takes no space.
+const releaseCollapsed = (page, timeout = 5000) => page.waitForFunction(() => {
+  const e = document.getElementById('lease-released');
+  return e.hidden && e.getBoundingClientRect().height === 0;
+}, null, { timeout });
+
 async function holdEnable(page) {
-  const b = await (await page.waitForSelector('#btn-enable', { state: 'visible' })).boundingBox();
+  await page.waitForSelector('#btn-enable', { state: 'visible' });
+  const b = await settledBox(page, '#btn-enable');
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
   await page.mouse.down(); await sleep(750); await page.mouse.up();
   await page.waitForFunction(() => S.state === 'Armed' && S.leaseGeneration != null && S.obs?.is_torqued === true, null, { timeout: 6000 });
@@ -252,6 +269,8 @@ async function scenarios(browser, port, cp) {
     log(`PASS recovery: read-only, notice "${rel.txt}", retake sent 1 acquire_lease`);
 
     // 3. Retry counter reset by the valid observation; a quick clean reconnect while torqued says so.
+    // The enable button moves up when the notice collapses: press it only after the collapse.
+    await releaseCollapsed(page);
     await holdEnable(page);
     const tDrop = Date.now(), n1 = attempts.length;
     await link.pair.ws.close();
