@@ -13,6 +13,7 @@
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
 //! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
+mod reach;
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     ApproachCertBinding, BridgeVerifyErr, CertCurveKind, CertIdentity, ReturnAdvice,
@@ -663,26 +664,6 @@ impl ArmModel {
         h.max(1)
     }
 
-    /// For each arm joint, an upper bound on the distance from its axis to any point fixed
-    /// to the tip at an offset of at most `max_offset` m: the link lengths from the joint
-    /// to the tip plus the offset (configuration independent).
-    pub fn joint_reach(&self, max_offset: f64) -> [f64; MAX_CHAIN_JOINTS] {
-        let n = self.arm_dof();
-        // on the stack: the control tick builds workspace evaluators (no allocation)
-        let mut origins = [[0.0; 3]; MAX_CHAIN_JOINTS];
-        let end: Vec3 = match self {
-            Self::RebotDevArm(off, c) => { let f = k::frames_prepared(off, c.as_deref()); origins[..f.origins.len()].copy_from_slice(&f.origins); f.end.p }
-            Self::Chain(c) => { let f = c.frames(&[0.0; MAX_CHAIN_JOINTS]); origins[..n].copy_from_slice(&f.origins[..n]); f.end.p }
-        };
-        let mut reach = [0.0; MAX_CHAIN_JOINTS];
-        let mut acc = max_offset + k::norm(&k::sub(&end, &origins[n - 1]));
-        for j in (0..n).rev() {
-            reach[j] = acc;
-            if j > 0 { acc += k::norm(&k::sub(&origins[j], &origins[j - 1])); }
-        }
-        reach
-    }
-
     pub fn shoulder_rz(&self) -> [f64; 2] {
         // the reach origin is a policy constant; the correction does not move it
         match self { Self::RebotDevArm(..) => k::SHOULDER_RZ, Self::Chain(c) => c.shoulder_rz() }
@@ -967,37 +948,6 @@ impl ArmModel {
                     return Some(FrameRef::SegRel(idx, k::IDENTITY, [0.0; 3]));
                 }
                 None
-            }
-        }
-    }
-
-    /// Upper bound on Cartesian motion per joint for a point at local distance `max_offset`
-    /// inside `frame`.
-    pub fn joint_reach_for_frame(&self, frame: FrameRef, max_offset: f64) -> [f64; MAX_CHAIN_JOINTS] {
-        let n = self.arm_dof();
-        match frame {
-            FrameRef::BaseRel(_, _) => [0.0; MAX_CHAIN_JOINTS],
-            FrameRef::End => self.joint_reach(max_offset),
-            FrameRef::SegRel(s, _, rel_p) => {
-                let s = s.min(n.saturating_sub(1));
-                let origins: [Vec3; MAX_CHAIN_JOINTS] = match self {
-                    Self::RebotDevArm(off, c) => {
-                        let f = k::frames_prepared(off, c.as_deref());
-                        let mut arr = [[0.0; 3]; MAX_CHAIN_JOINTS];
-                        arr[..6].copy_from_slice(&f.origins);
-                        arr
-                    }
-                    Self::Chain(c) => c.frames(&[0.0; MAX_CHAIN_JOINTS]).origins,
-                };
-                let mut reach = [0.0; MAX_CHAIN_JOINTS];
-                let mut acc = max_offset + k::norm(&rel_p);
-                for j in (0..=s).rev() {
-                    reach[j] = acc;
-                    if j > 0 {
-                        acc += k::norm(&k::sub(&origins[j], &origins[j - 1]));
-                    }
-                }
-                reach
             }
         }
     }
