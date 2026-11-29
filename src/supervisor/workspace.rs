@@ -1021,17 +1021,17 @@ impl SupervisorInner {
         target: &[f32], tgt: &[f32], duration_s: f64, measured_start: Option<&[f32; crate::rt_core::mailbox::MAX_DOF]>,
         return_cert: Option<&crate::chain::ReturnCertificate>, expected_child: Option<(u64, u32)>,
     ) -> Result<(), MeasuredStartFenceErr> {
-        if self.workspace_policy().is_none() { return Ok(()); }
-        let Some(cert) = return_cert else { return Err(MeasuredStartFenceErr::PlanStale); };
         use crate::chain::workspace_certificate::{QUINTIC_START_TOL_RAD, QUINTIC_START_VEL_TOL_RAD_S};
         let within = |live: &[f32], nominal: &[f32], tol: f32| live.iter().zip(nominal)
             .all(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() <= f64::from(tol));
-        if tgt != target || !within(post_q, start, QUINTIC_START_TOL_RAD)
+        if !within(post_q, start, QUINTIC_START_TOL_RAD)
             || !within(start_vel, staged_v0, QUINTIC_START_VEL_TOL_RAD_S)
-            || !cert.matches_rebuilt_quintic(start, staged_v0, target, duration_s)
         { return Err(MeasuredStartFenceErr::PlanStale); }
+        if self.workspace_policy().is_none() { return Ok(()); }
+        let cert = return_cert.filter(|c| tgt == target && c.matches_staged_quintic(start, staged_v0, target, duration_s))
+            .ok_or(MeasuredStartFenceErr::PlanStale)?;
         let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
-        self.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &post_q[..dof], &tgt[..dof], expected_child, "sweep")
+        self.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &start[..dof], &tgt[..dof], expected_child, "sweep")
     }
 
     /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live

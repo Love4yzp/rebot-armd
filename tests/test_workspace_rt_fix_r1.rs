@@ -79,13 +79,9 @@ fn submit_and_step_slot(
     replies.remove(0)
 }
 
-/// R1: Off-thread quintic cert MUST widen for RT start/v0 tolerances (`1e-4 rad`, `1e-3 rad/s`),
-/// bind `ReturnCertificate` to curve inputs/duration/Cartesian samples, refuse curves whose
-/// tolerance envelope touches a keep-out, accept curves clear of the widened envelope and cover
-/// live RT rebuilds at max tolerance, and return `PLAN_STALE` on outside-tolerance drift or
-/// mutated duration/target/Cartesian samples.
+/// Install the exact certified curve even when a live reconstruction would hit a keep-out.
 #[test]
-fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated() {
+fn staged_quintic_covers_live_start_drift_and_rejects_tampering() {
     // Move J1 strictly NEGATIVE (`q0[0]=0 -> q_goal[0]=-0.25`) so the nominal curve stays strictly
     // in `y <= y(q0)` for ALL `t in [0, T]`, while a live RT rebuild at max tolerance
     // (`q0' = +9.5e-5 rad`, `v0' = +9.5e-4 rad/s`) overshoots into `y > y(q0)` near `t = 0`!
@@ -182,29 +178,15 @@ fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated()
         assert!(v_reb.total > 1e-6, "rebuilt_max peak must intrude razor keepout (got {})", v_reb.total);
     }
 
-    // 1. Off-thread prepare_move_to MUST REFUSE the razor keepout (because widened tolerance envelope intrudes!).
-    let mut rt_razor = common::sim_at(cfg_razor.clone(), &q0);
-    rt_razor.rt_executor_owned = true;
-    let adm_r = rt_razor.current_admission_stamp();
-    let snap_r = ActionSnapshot::from_inner(&rt_razor, adm_r, Instant::now() + DEFAULT_ACTION_DEADLINE);
-    let res_razor = prepare_move_to(&snap_r, &move_joint_body);
-    assert!(
-        res_razor.is_err(),
-        "R1: off-thread quintic certification MUST refuse a curve whose RT tolerance envelope intrudes a keep-out!"
-    );
-
-    // 2. Shift keep-out safely outside the widened envelope (+5 mm beyond y_reb_max):
-    //    off-thread prepare MUST accept AND RT install at max tolerance (+9.5e-5 rad, +9.5e-4 rad/s) MUST succeed!
-    let mut cfg_safe = cfg_razor.clone();
-    cfg_safe.workspace.as_mut().unwrap().keepout_boxes[0].min_m[1] = (y_reb_max + 0.005) as f32;
-    cfg_safe.workspace.as_mut().unwrap().keepout_boxes[0].max_m[1] = (y_reb_max + 0.105) as f32;
-
-    let mut rt_ok = common::sim_at(cfg_safe.clone(), &q0);
+    // Keep the razor keep-out in place when installing with drift. Measured state stays
+    // on the safe side, while the previous live reconstruction would enter the box.
+    let cfg_safe = cfg_razor.clone();
+    let mut rt_ok = common::sim_at(cfg_razor.clone(), &q0);
     rt_ok.rt_executor_owned = true;
     rt_ok.prewarm_rt_buffers();
     let adm_ok = rt_ok.current_admission_stamp();
     let snap_ok = ActionSnapshot::from_inner(&rt_ok, adm_ok, Instant::now() + DEFAULT_ACTION_DEADLINE);
-    let PreparedMoveAction::Joint(prep_ok) = prepare_move_to(&snap_ok, &move_joint_body).expect("R1: safe curve must certify") else {
+    let PreparedMoveAction::Joint(prep_ok) = prepare_move_to(&snap_ok, &move_joint_body).expect("exact staged curve must certify") else {
         panic!("expected Joint");
     };
     let base_slot = prep_ok.to_plan_slot(None).unwrap();
@@ -217,6 +199,12 @@ fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated()
         matches!(reply_ok, Reply::Ack { action: Some(_), .. }),
         "R1: live rebuild within certified RT tolerances must ACK, got {reply_ok:?}"
     );
+
+    let Some(armd::motion::Reference::Quintic(traj)) =
+        rt_ok.active_trajectory.as_ref().map(|a| &a.reference) else { panic!("expected quintic") };
+    assert_eq!(traj.polynomials[0].p0, f64::from(q0[0]));
+    assert_eq!(traj.polynomials[0].v0, 0.0);
+    assert!((traj.polynomials[0].p0 - f64::from(q_tol_start[0])).abs() <= 1e-4);
 
     // 3. Outside tolerance / tampered executable curve -> MUST refuse PLAN_STALE!
     // 3a. Mutated duration_s on PlanSlot (start/target/cert untouched).
@@ -277,7 +265,7 @@ fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated()
 
     // 3d. Cartesian sample mutation: mutate an interior sample in PlanSlot::path while keeping start/end identical!
     {
-        let mut rt_c = common::sim_at(cfg_safe.clone(), &q0);
+        let mut rt_c = common::sim_at(cfg_base.clone(), &q0);
         rt_c.rt_executor_owned = true;
         rt_c.prewarm_rt_buffers();
         let end0 = cfg_safe.arm_model.fk_f32(&q0).unwrap();
@@ -311,5 +299,65 @@ fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated()
             matches!(reply, Reply::Refused { code: "PLAN_STALE", .. }),
             "R1: tampered Cartesian interior sample must refuse PLAN_STALE via samples+timing digest, got {reply:?}"
         );
+    }
+}
+
+#[test]
+fn executor_certifies_and_installs_outside_start_returns() {
+    use armd::chain::WorkspaceEvaluator;
+    use armd::trajectory::MultiJointQuinticTrajectory;
+    use armd::rt_core::requests::actions::prepare_saved_pose;
+
+    let start = INSPECT;
+    for (floor, depths, durations) in [
+        (true, [0.0005, 0.002, 0.008], &[0.6, 2.0, 6.0][..]),
+        (false, [0.0005, 0.003, 0.020], &[0.6, 2.0, 6.0, 25.0][..]),
+    ] {
+        for depth in depths {
+            for &duration in durations {
+                let mut cfg = base_cfg();
+                cfg.camera_mount = armd::model::CameraMount::default();
+                cfg.planned_max_velocity = Some((0.2 * 1.875 / duration) as f32);
+                let axis = if floor { 2 } else { 1 };
+                let joint = usize::from(floor);
+                let p = cfg.arm_model.fk_f32(&start).unwrap().p;
+                let mut target = start;
+                target[joint] += 0.2;
+                let increases = cfg.arm_model.fk_f32(&target).unwrap().p[axis] > p[axis];
+                if increases != floor {
+                    target[joint] = start[joint] - 0.2;
+                }
+                let ws = cfg.workspace.as_mut().unwrap();
+                ws.check_points_end_m = vec![[0.0; 3]];
+                ws.link_capsules.clear();
+                ws.self_collision_enabled = false;
+                ws.self_collision_pairs.clear();
+                ws.max_reach_m = None;
+                ws.keepout_boxes.clear();
+                ws.box_min_m = [-2.0; 3];
+                ws.box_max_m = [2.0; 3];
+                ws.floor_z_m = -2.0;
+                if floor {
+                    ws.floor_z_m = (p[axis] + depth) as f32;
+                } else {
+                    ws.box_max_m[axis] = (p[axis] - depth) as f32;
+                }
+                let eval = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+                let plain = MultiJointQuinticTrajectory::new(&start, &[0.0; 7], &target, &[0.0; 7], duration).unwrap();
+                let case = format!("floor={floor}, depth={depth}, T={duration}");
+                eval.certify_quintic_from_measured(Some(&start), &plain, 0, 0, "sweep")
+                    .unwrap_or_else(|e| panic!("{case}: exact reference must certify: {e:?}"));
+                let mut owner = common::sim_at(cfg, &start);
+                owner.rt_executor_owned = true;
+                owner.prewarm_rt_buffers();
+                armd::poses::save(&mut owner, &json!({"name":"return_target", "positions":target})).unwrap();
+                let adm = owner.current_admission_stamp();
+                let snap = ActionSnapshot::from_inner(&owner, adm, Instant::now() + DEFAULT_ACTION_DEADLINE);
+                let prep = prepare_saved_pose(&snap, &json!({"name":"return_target", "speed_scale":1.0}))
+                    .unwrap_or_else(|e| panic!("{case}: executor prepare must certify: {e:?}"));
+                let result = submit_and_step_slot(&mut owner, PreparedActionKind::MoveToPose, adm.request_id, prep.to_plan_slot(None).unwrap());
+                assert!(matches!(result, Reply::Ack { action: Some(_), .. }), "{case}: {result:?}");
+            }
+        }
     }
 }

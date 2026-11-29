@@ -3361,12 +3361,7 @@ pub(crate) fn build_prepared_quintic_off_lock(
     }
     let return_cert = if let Some(ws) = snap.env.workspace_policy.as_ref() {
         let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
-        let certify = if snap.executor {
-            crate::chain::WorkspaceEvaluator::certify_rebuilt_quintic_from_measured
-        } else {
-            crate::chain::WorkspaceEvaluator::certify_quintic_from_measured
-        };
-        Some(certify(&eval, Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
+        Some(eval.certify_quintic_from_measured(Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "sweep").map_err(|f| {
             if f.return_witness.is_some() { crate::chain::workspace_failure_to_detailed_arm_error(&f, None) } else { SafetyError::from_workspace(f).into() }
         })?.with_identity(snap.stamp.admission.stop_gen, 0, 0))
     } else { None };
@@ -3932,10 +3927,13 @@ fn install_move_joint_rt(
             .check_static_load_endpoint_inline(&post_q[..dof], &tgt[..dof])
             .map_err(CommitRefusal::code)?;
     }
-    // Install with exact prepared timing verbatim (preserves ACK duration parity even within 1e-4 start drift).
+    let arm_n = inner.config.arm_dof().min(dof);
+    let (mut curve_q, mut curve_v) = (post_q, start_vel);
+    curve_q[..arm_n].copy_from_slice(&start[..arm_n]);
+    curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
     let traj = crate::trajectory::MultiJointQuinticTrajectory::new(
-        &post_q[..dof],
-        &start_vel[..dof],
+        &curve_q[..dof],
+        &curve_v[..dof],
         &tgt[..dof],
         &zeros[..dof],
         duration_s,
@@ -5444,10 +5442,17 @@ fn install_macro_child_slot_rt(
                     .check_static_load_endpoint_inline(&cur_q[..dof], &tgt[..dof])
                     .map_err(CommitRefusal::code)?;
             }
+            let (mut cur_q, mut cur_v) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
+            cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
+            cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
+            let arm_n = inner.config.arm_dof().min(dof);
+            let (mut curve_q, mut curve_v) = (cur_q, cur_v);
+            curve_q[..arm_n].copy_from_slice(&start_arr[..arm_n]);
+            curve_v[..arm_n].copy_from_slice(&staged_v0[..arm_n]);
             let zeros = [0.0f32; MAX_DOF];
             let traj = crate::trajectory::MultiJointQuinticTrajectory::new(
-                &inner.commanded_positions[..dof],
-                &inner.commanded_velocities[..dof],
+                &curve_q[..dof],
+                &curve_v[..dof],
                 &tgt[..dof],
                 &zeros[..dof],
                 duration_s,
@@ -5456,9 +5461,6 @@ fn install_macro_child_slot_rt(
             if let Some(sc) = scope {
                 motion::check_quintic_planning_limits_rt(&traj, &inner.config.limits, sc)?;
             }
-            let (mut cur_q, mut cur_v) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
-            cur_q[..dof].copy_from_slice(&inner.commanded_positions[..dof]);
-            cur_v[..dof].copy_from_slice(&inner.commanded_velocities[..dof]);
             inner.verify_rt_quintic_cert(
                 dof, &start_arr[..dof], &cur_q[..dof], &staged_v0[..dof], &cur_v[..dof],
                 &target[..dof], &tgt[..dof], duration_s, slot.measured_start.as_ref(), slot.return_cert.as_ref(),

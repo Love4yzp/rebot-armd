@@ -192,7 +192,7 @@ pub struct CertIdentity {
     pub dof: usize,
 }
 
-/// The action installer may rebuild a quintic within these bounds.
+/// The action installer requires live state within these bounds of the staged quintic.
 pub const QUINTIC_START_TOL_RAD: f32 = crate::motion::PLAN_START_TOL_RAD as f32;
 pub const QUINTIC_START_VEL_TOL_RAD_S: f32 = 1e-3;
 
@@ -204,8 +204,8 @@ fn curve_digest(values: impl IntoIterator<Item = u64>) -> [u64; 2] {
     [a, b]
 }
 
-fn quintic_digest(duration: f64, dof: usize, rebuild: bool, inputs: impl Iterator<Item = [f64; 6]>) -> [u64; 2] {
-    curve_digest([duration.to_bits(), dof as u64, u64::from(rebuild)].into_iter()
+fn quintic_digest(duration: f64, dof: usize, inputs: impl Iterator<Item = [f64; 6]>) -> [u64; 2] {
+    curve_digest([duration.to_bits(), dof as u64].into_iter()
         .chain(inputs.flatten().map(|v| if v == 0.0 { 0 } else { v.to_bits() })))
 }
 
@@ -217,9 +217,9 @@ fn cartesian_digest<const N: usize>(samples: &[[f32; N]], params: &[f64], dof: u
 }
 
 impl ReturnCertificate {
-    pub(crate) fn matches_rebuilt_quintic(&self, start: &[f32], v0: &[f32], target: &[f32], duration: f64) -> bool {
+    pub(crate) fn matches_staged_quintic(&self, start: &[f32], v0: &[f32], target: &[f32], duration: f64) -> bool {
         self.curve == CertCurveKind::Quintic && start.len() == v0.len() && start.len() == target.len()
-            && self.binding == Some(quintic_digest(duration, start.len(), true,
+            && self.binding == Some(quintic_digest(duration, start.len(),
                 start.iter().zip(v0).zip(target).map(|((&q, &v), &f)| {
                     [f64::from(q), f64::from(v), 0.0, f64::from(f), 0.0, 0.0]
                 })))
@@ -725,33 +725,10 @@ fn iv_identity() -> IvMat3 {
 
 enum CurveRef<'a> {
     Linear { a: &'a [f32], b: &'a [f32], dof: usize },
-    Quintic { traj: &'a MultiJointQuinticTrajectory, t0: f64, t1: f64, dof: usize, rebuild: bool },
+    Quintic { traj: &'a MultiJointQuinticTrajectory, t0: f64, t1: f64, dof: usize },
 }
 
 impl<'a> CurveRef<'a> {
-    // Normalized Hermite basis sensitivity to p0 and v0*T. The position basis
-    // for p0 decreases on [0,1], and the velocity basis peaks at u=1/3 (16/81).
-    // Bound derivative perturbations as well, since the return proof uses their sign.
-    fn rebuild_pads(&self, a: f64, b: f64) -> (f64, f64) {
-        let Self::Quintic { traj, t0, t1, rebuild: true, .. } = *self else { return (0.0, 0.0); };
-        let dt = (t1 - t0).next_up();
-        let u = Iv::new(((t0 + a * (t1 - t0)) / traj.duration).next_down().max(0.0),
-                       ((t0 + b * (t1 - t0)) / traj.duration).next_up().min(1.0));
-        let one = Iv::point(1.0);
-        let w = one.sub(u);
-        let q_basis = w.mul(w).mul(w).mul(one.add(u.scale(3.0)).add(u.mul(u).scale(6.0)));
-        let v_basis = u.mul(w).mul(w).mul(w).mul(one.add(u.scale(3.0)));
-        let q_prime = u.mul(u).mul(w).mul(w).scale(30.0);
-        let v_prime = w.mul(w).mul(one.add(u.scale(2.0)).sub(u.mul(u).scale(15.0)));
-        let v_bound = f64::from(QUINTIC_START_VEL_TOL_RAD_S);
-        let q_bound = f64::from(QUINTIC_START_TOL_RAD);
-        let position = (q_bound * q_basis.hi.min(1.0)).next_up()
-            + (v_bound * traj.duration * v_basis.hi.min((16.0f64 / 81.0).next_up())).next_up();
-        let velocity = (q_bound * q_prime.hi.min(1.875) * (dt / traj.duration)).next_up()
-            + (v_bound * v_prime.lo.abs().max(v_prime.hi.abs()).min(2.0) * dt).next_up();
-        (position.next_up(), velocity.next_up())
-    }
-
     fn sample_into(&self, u: f64, out: &mut [f32]) {
         match *self {
             Self::Linear { a, b, dof } => {
@@ -1464,13 +1441,6 @@ impl WorkspaceEvaluator<'_> {
         if !curve.enclose(u_a, u_b, arm_dof, &mut q_iv, &mut qd_iv) {
             return CellOutcome::Unresolved { slot: 0, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
         }
-        let (position_pad, velocity_pad) = curve.rebuild_pads(u_a, u_b);
-        if position_pad != 0.0 {
-            for j in 0..arm_dof {
-                q_iv[j] = q_iv[j].add(Iv::new(-position_pad, position_pad));
-                qd_iv[j] = qd_iv[j].add(Iv::new(-velocity_pad, velocity_pad));
-            }
-        }
         let Some(ivf) = interval_fk(self.model, &q_iv) else {
             return CellOutcome::Unresolved { slot: 0, clr: f64::NAN, d_lo: f64::NAN, d_hi: f64::NAN, allow: k::WORKSPACE_EPS };
         };
@@ -1489,7 +1459,7 @@ impl WorkspaceEvaluator<'_> {
             dq_mid_cast[j] = (q_mid_f64[j] - qm).abs().next_up();
             let qmax_j = q_iv[j].lo.abs().max(q_iv[j].hi.abs());
             e_joint[j] = match *curve {
-                CurveRef::Quintic { .. } => (half_ulp_f32(qmax_j) + position_pad).next_up(),
+                CurveRef::Quintic { .. } => half_ulp_f32(qmax_j),
                 CurveRef::Linear { a, b, .. } => {
                     let dq_abs = (f64::from(b[j]) - f64::from(a[j])).abs();
                     linear_exec_err_f32(dq_abs, qmax_j)
@@ -2070,24 +2040,6 @@ impl WorkspaceEvaluator<'_> {
         authority_epoch: u64,
         phase: &'static str,
     ) -> Result<ReturnCertificate, WorkspaceFailure> {
-        self.certify_quintic(measured, traj, workspace_revision, authority_epoch, phase, false)
-    }
-
-    /// Proves the family of rest-ending quintics the action installer can rebuild.
-    pub fn certify_rebuilt_quintic_from_measured(
-        &self, measured: Option<&[f32]>, traj: &MultiJointQuinticTrajectory,
-        workspace_revision: u64, authority_epoch: u64, phase: &'static str,
-    ) -> Result<ReturnCertificate, WorkspaceFailure> {
-        if traj.polynomials.iter().any(|p| p.v1 != 0.0 || p.a_start != 0.0 || p.a_end != 0.0) {
-            return Err(WorkspaceFailure::invalid(phase, "rebuild requires zero terminal velocity and accelerations"));
-        }
-        self.certify_quintic(measured, traj, workspace_revision, authority_epoch, phase, true)
-    }
-
-    fn certify_quintic(
-        &self, measured: Option<&[f32]>, traj: &MultiJointQuinticTrajectory,
-        workspace_revision: u64, authority_epoch: u64, phase: &'static str, rebuild: bool,
-    ) -> Result<ReturnCertificate, WorkspaceFailure> {
         let mut bufs = EvalBufs::default();
         bufs.prepare_for(self.model, self.ws, self.cam, self.tcp_offset);
         let n = self.total_slots;
@@ -2125,7 +2077,7 @@ impl WorkspaceEvaluator<'_> {
             traj.sample_positions_into(t_next, &mut q_next[..dof]);
             self.eval_into_slice_rt(&q_next[..dof], &mut bufs.scratch_c1, &mut bufs.world_caps, phase)
                 .map_err(|f| self.materialize_failure_rt(&f))?;
-            let curve = CurveRef::Quintic { traj, t0: t_prev, t1: t_next, dof, rebuild };
+            let curve = CurveRef::Quintic { traj, t0: t_prev, t1: t_next, dof };
             bufs.scratch_cand_min_d[..n].copy_from_slice(&min_depths[..n]);
             if let Err(f) = self.certify_segment_bufs_with_req_rt(&curve, seg as u16, start_outside, &mut budget, phase, &mut bufs, Some(&mut req_entry_m), false) {
                 if matches!(f.kind, WorkspaceFailureKindRt::ReturnCertificate { witness: ReturnWitness { kind: ReturnWitnessKind::ReturnUnverified, .. }, .. }) {
@@ -2213,7 +2165,7 @@ impl WorkspaceEvaluator<'_> {
             self.materialize_failure_rt(&vf)
         })
         .map(|mut cert| {
-            cert.binding = Some(quintic_digest(traj.duration, dof, rebuild,
+            cert.binding = Some(quintic_digest(traj.duration, dof,
                 traj.polynomials.iter().map(|p| [p.p0, p.v0, p.a_start, p.p1, p.v1, p.a_end])));
             cert
         })

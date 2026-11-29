@@ -557,7 +557,7 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
     let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
         &q_start, &[0.0; 7], &q_neutral, &[0.0; 7], 0.4,
     ).unwrap();
-    let cert = eval.certify_rebuilt_quintic_from_measured(
+    let cert = eval.certify_quintic_from_measured(
         Some(&q_start), &traj, inner.workspace_revision, inner.safety.epoch_id(), "plan",
     ).unwrap();
     slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, 0, 0));

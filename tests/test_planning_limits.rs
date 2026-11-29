@@ -601,7 +601,7 @@ fn quintic_certificate_handles_boundaries_overshoot_and_tampered_coeffs() {
 /// to `0.04006 > 0.04`. BOTH Legacy and RT Executor commit paths refuse with `IK_UNREACHABLE`
 /// naming `joint_3` and `0.04` and start zero motion.
 #[test]
-fn commit_time_velocity_drift_refused_dual_owner() {
+fn commit_time_velocity_drift_uses_owner_specific_start() {
     let mut cfg = ArmConfig::rebot_dm();
     cfg.backlash_approach = None;
     let start_q = [0.0, -0.3, 0.03998, 0.0, 0.0, 0.0, 0.0];
@@ -703,20 +703,13 @@ fn commit_time_velocity_drift_refused_dual_owner() {
             rt.commanded_positions[2] += drift_pos;
             rt.commanded_velocities[2] = drift_vel;
             let slot = prep.to_plan_slot(None).unwrap();
-            let refusal = workspace_rt_support::commit_joint_action(&mut rt, prep.stamp, slot).unwrap_err();
-            let err = refusal.detail.expect("planning-limit witness").into_motion_error(&rt.config.limits, None);
-            let api = armd::api::rest::ApiError::from(armd::ArmError::from(err));
-            assert_eq!(api.code.as_deref(), Some("IK_UNREACHABLE"), "[rt/{case_name}] {api:?}");
-            assert!(
-                api.message.contains("joint_3") && api.message.contains("0.04"),
-                "[rt/{case_name}] {api:?}"
-            );
-            assert!(rt.active_trajectory.is_none(), "[rt/{case_name}] must start zero motion");
-            assert!(rt.motion_limit.is_none(), "[rt/{case_name}] refusal must not mutate motion_limit");
-            assert!(
-                rt.workspace_violation.as_ref().and_then(|w| w.constraint_id.as_deref()) == Some("sentinel"),
-                "[rt/{case_name}] refusal must not clear workspace_violation"
-            );
+            workspace_rt_support::commit_joint_action(&mut rt, prep.stamp, slot)
+                .unwrap_or_else(|e| panic!("[rt/{case_name}] staged curve should install: {e:?}"));
+            let Some(motion::Reference::Quintic(traj)) = rt.active_trajectory.as_ref().map(|a| &a.reference)
+            else { panic!("expected quintic"); };
+            assert_eq!(traj.polynomials[2].p0, f64::from(start_q[2]));
+            assert_eq!(traj.polynomials[2].v0, 0.0);
+            assert_eq!(rt.motion_limit.as_ref().map(|m| m.reason), Some(armd::model::MotionLimitReason::Torque));
         }
     }
 }

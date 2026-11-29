@@ -83,7 +83,7 @@ pub fn certified_joint_child(
         let cfg = &snap.env.config;
         let eval = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
         let traj = MultiJointQuinticTrajectory::new(&snap.commanded_positions, &v0[..dof], &target[..dof], &v0[..dof], duration_s).unwrap();
-        let cert = eval.certify_rebuilt_quintic_from_measured(
+        let cert = eval.certify_quintic_from_measured(
             Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "plan",
         ).unwrap();
         slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, child.ticket.parent.0, child.ticket.child_seq));
