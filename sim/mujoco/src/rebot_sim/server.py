@@ -49,7 +49,7 @@ from .perception import (
 )
 from .scene import Scene, parse_objects
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 STATE_EVERY = 2  # physics steps per state datagram (250 Hz at 500 Hz physics)
 TEMPERATURE_C = 35.0
 # POS_VEL loop gains (assumed; not identified on the motors). KPOS in 1/s, KV in N·m·s/rad.
@@ -334,6 +334,7 @@ class Simulator:
         detector_callable=None,
         detector_conf: float = 0.25,
         detector_iou: float = 0.45,
+        hold_start_pose: bool = False,
     ):
         self.robot = (robot or os.environ.get("REBOT_SIM_ROBOT") or "b601dm").lower()
         self.robot_id = normalize_robot_id(self.robot) or "b601dm"
@@ -389,6 +390,15 @@ class Simulator:
             self.tool_pack,
             self.objects,
         ) = self._build_world(scene=scene, tool=tool, objects=objects, seed=seed)
+        self._startup_hold = None
+        if hold_start_pose:
+            idx = self.motors.idx
+            qpos, qvel = idx.qpos, idx.qvel
+            if idx.right_qpos is not None:
+                joint = np.flatnonzero(self.model.jnt_qposadr == idx.right_qpos)[0]
+                qpos = np.append(qpos, idx.right_qpos)
+                qvel = np.append(qvel, self.model.jnt_dofadr[joint])
+            self._startup_hold = (self.data, qpos, qvel, self.data.qpos[qpos].copy())
         self.dr = SimDomainRandomizer(self.model, self.dr_config)
         self.dr_generation = 0
         self.dr_seed: int | None = None
@@ -401,9 +411,14 @@ class Simulator:
         self.sock.bind((host, port))
         self.sock.setblocking(False)
         self.peer = None
-        self.ack = 0
+        self.writer_id = 0
+        self.hello_nonce = None
+        self.hello_generation = (0, 0)
+        self.applied_seq = 0
+        self.enable_seq = 0
+        self.mode_seq = [0] * self.motors.dof
         self.seq = 0
-        self.session = random.getrandbits(62)
+        self.session = random.randrange(1, 1 << 62)
         self.rejected = 0
         self.viewer = None
         if viewer:
@@ -472,6 +487,16 @@ class Simulator:
         pack_scene.reset(data, seed)
         return model, data, motors, pack_scene, None, tool_pack, parsed_objs
 
+    @property
+    def ack(self) -> int:
+        """Last applied command sequence for in-process callers."""
+        return self.applied_seq
+
+    def _invalidate_motor_evidence(self) -> None:
+        """Motor replacement invalidates attribution without reopening the sequence window."""
+        self.enable_seq = 0
+        self.mode_seq = [0] * self.motors.dof
+
     def handle(self, payload: bytes, addr) -> None:
         """Apply one datagram. Malformed packets change nothing and are counted in `rejected`."""
         try:
@@ -481,13 +506,41 @@ class Simulator:
         if (
             not isinstance(msg, dict)
             or msg.get("v") != PROTOCOL_VERSION
-            or msg.get("type") not in ("cmd", "poll")
+            or msg.get("type") not in ("cmd", "poll", "hello")
         ):
             self.rejected += 1
             return
-        if msg["type"] == "poll":
+        if msg["type"] == "hello":
+            nonce = msg.get("seq")
+            # Timestamp-free v2 hellos sort before every timestamped client.
+            timestamp = msg.get("hello_timestamp_ns", 0)
+            if (
+                type(nonce) is not int or not 0 < nonce < 1 << 64
+                or type(timestamp) is not int or not 0 <= timestamp < 1 << 64
+                or (timestamp == 0 and "hello_timestamp_ns" in msg)
+            ):
+                self.rejected += 1
+                return
+            generation = (timestamp, nonce)
+            if generation <= self.hello_generation:
+                return
             self.peer = addr
+            self.hello_nonce = nonce
+            self.hello_generation = generation
+            self.writer_id += 1
+            self.applied_seq = self.enable_seq = 0
+            self.mode_seq = [0] * self.motors.dof
             return
+        if msg["type"] == "poll":
+            if addr != self.peer:
+                # A restart has no writer yet. Report it without granting write authority.
+                try:
+                    self.sock.sendto(self.state_datagram(), addr)
+                except (BlockingIOError, InterruptedError, ConnectionError):
+                    pass
+            return
+        session = msg.get("session")
+        writer_id = msg.get("writer_id")
         enable, seq, targets, hold_targets = (
             msg.get("enable"),
             msg.get("seq", 0),
@@ -508,7 +561,12 @@ class Simulator:
             (enable is not None and not isinstance(enable, bool))
             or isinstance(seq, bool)
             or not isinstance(seq, int)
-            or seq < 0
+            or not self.applied_seq < seq < 1 << 64
+            or type(session) is not int
+            or session != self.session
+            or type(writer_id) is not int
+            or writer_id != self.writer_id
+            or addr != self.peer
             or (targets is not None and parsed is None)
             or (hold_targets is not None and parsed_hold is None)
             or (targets is not None and hold_targets is not None)
@@ -516,14 +574,23 @@ class Simulator:
         ):
             self.rejected += 1
             return
-        self.peer = addr
         if enable is not None:
+            if enable and not self.motors.enabled:
+                self.mode_seq = [seq] * self.motors.dof
             self.motors.set_enabled(enable)
+            self.enable_seq = seq
+            if enable:
+                self._startup_hold = None
         if targets is not None:
             self.motors.set_targets(targets)
         if hold_targets is not None:
             self.motors.set_hold_targets(hold_targets)
-        self.ack = seq
+        applied_targets = parsed if parsed is not None else parsed_hold
+        if applied_targets is not None:
+            for i, target in enumerate(applied_targets):
+                if target is not None:
+                    self.mode_seq[i] = seq
+        self.applied_seq = seq
         if self.steps_since_cmd:
             self.cmd_period = min(self.steps_since_cmd, self.tau_hist.maxlen)
         self.steps_since_cmd = 0
@@ -546,8 +613,13 @@ class Simulator:
             "v": PROTOCOL_VERSION,
             "type": "state",
             "session": self.session,
+            "writer_id": self.writer_id,
+            "hello_nonce": self.hello_nonce,
             "seq": self.seq,
-            "ack": self.ack,
+            "applied_seq": self.applied_seq,
+            "enable_seq": self.enable_seq,
+            "modes": self.motors.mode,
+            "mode_seq": self.mode_seq,
             "enabled": self.motors.enabled,
             "q": idx.motor_positions(d).round(6).tolist(),
             "dq": idx.motor_velocities(d).round(6).tolist(),
@@ -585,6 +657,12 @@ class Simulator:
                 self._resets.clear()
             self.motors.apply()
             mujoco.mj_step(self.model, self.data)
+            if self._startup_hold is not None:
+                data, qpos, qvel, start = self._startup_hold
+                if self.data is data:
+                    data.qpos[qpos] = start
+                    data.qvel[qvel] = 0
+                    mujoco.mj_forward(self.model, data)
             if hasattr(self.scene, "step_io"):
                 self.scene.step_io(self.data)
             shared, data = self.shared, self.data
@@ -1297,6 +1375,7 @@ class Simulator:
                 "code": "PHYSICS_COMMIT_FAILED",
                 "state": "ABORTED",
             }
+        self._invalidate_motor_evidence()
         return self._tx_active_summary(tx_val=tx_id)
 
     def _tx_mark_degraded_locked(self, params: dict) -> dict:
@@ -1424,6 +1503,7 @@ class Simulator:
                 }
         snap = staged["prev_snapshot"]
         self._restore_snapshot_locked(snap)
+        self._invalidate_motor_evidence()
         if staged.get("new_shared") is not None and staged["new_shared"] is not self.shared:
             try:
                 staged["new_shared"].close()
@@ -1663,6 +1743,7 @@ class Simulator:
             p["motors"],
             p["scene"],
         )
+        self._invalidate_motor_evidence()
         self.scene_pack, self.tool_pack, self.objects = (
             p["scene_pack"],
             p["tool_pack"],
@@ -2089,6 +2170,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--viewer", action="store_true", help="open the MuJoCo viewer (needs a display)"
+    )
+    parser.add_argument(
+        "--hold-start-pose",
+        action="store_true",
+        help="keep the initial arm pose until the first torque enable",
     )
     parser.add_argument(
         "--stats",
@@ -2552,6 +2638,7 @@ def main(argv: list[str] | None = None) -> None:
         detector_callable=args.detector_callable,
         detector_conf=args.detector_conf,
         detector_iou=args.detector_iou,
+        hold_start_pose=args.hold_start_pose,
     )
     print(
         f"rebot-sim listening on udp://{args.host}:{args.port} (session {sim.session})",

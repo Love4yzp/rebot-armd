@@ -238,26 +238,46 @@ fn spawn_simulator(q: Vec<f32>, stop: Arc<AtomicBool>) -> String {
     socket.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
     let addr = format!("udp://{}", socket.local_addr().unwrap());
     std::thread::spawn(move || {
-        let (mut peer, mut ack, mut enabled, mut seq) = (None, 0u64, false, 0u64);
+        const SESSION: u64 = 1;
+        let mut writer = None;
+        let mut writer_id = 0;
+        let mut applied_seq = 0;
+        let mut enable_seq = 0;
+        let mut enabled = false;
+        let mut seq = 0;
         let mut buf = [0u8; 8192];
         while !stop.load(Ordering::SeqCst) {
-            if let Ok((n, from)) = socket.recv_from(&mut buf) {
-                peer = Some(from);
-                if let Ok(c) = serde_json::from_slice::<Value>(&buf[..n]) {
-                    if c["type"] == "cmd" {
-                        ack = c["seq"].as_u64().unwrap_or(ack);
-                        if let Some(en) = c["enable"].as_bool() {
-                            enabled = en;
-                        }
+            let incoming = socket.recv_from(&mut buf).ok().and_then(|(n, from)| {
+                serde_json::from_slice::<armd::sim_driver::SimCommand>(&buf[..n])
+                    .ok()
+                    .filter(|command| command.v == 2)
+                    .map(|command| (command, from))
+            });
+            if let Some((command, from)) = incoming {
+                if command.kind == "hello" && command.seq != 0 && writer != Some((from, command.seq)) {
+                    writer = Some((from, command.seq));
+                    writer_id += 1;
+                    applied_seq = 0;
+                    enable_seq = 0;
+                } else if command.kind == "cmd"
+                    && writer.is_some_and(|(addr, _)| addr == from)
+                    && command.session == Some(SESSION)
+                    && command.writer_id == Some(writer_id)
+                    && command.seq > applied_seq
+                {
+                    applied_seq = command.seq;
+                    if let Some(enable) = command.enable {
+                        enabled = enable;
+                        enable_seq = command.seq;
                     }
                 }
             }
-            if let Some(p) = peer {
+            if let Some((peer, hello_nonce)) = writer {
                 seq += 1;
                 let n = q.len();
-                let s = json!({"v":1, "type":"state", "session":1, "seq":seq, "ack":ack, "enabled":enabled, "q":q, "dq":vec![0.0; n],
+                let s = json!({"v":2, "type":"state", "session":SESSION, "writer_id":writer_id, "hello_nonce":hello_nonce, "seq":seq, "applied_seq":applied_seq, "enable_seq":enable_seq, "modes":vec!["pos_vel"; n], "mode_seq":vec![0; n], "enabled":enabled, "q":q, "dq":vec![0.0; n],
                     "tau":vec![0.0; n], "temp":vec![30.0; n], "t":0.0});
-                let _ = socket.send_to(s.to_string().as_bytes(), p);
+                let _ = socket.send_to(s.to_string().as_bytes(), peer);
             }
         }
     });

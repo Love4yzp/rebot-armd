@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
+import re
 import socket
 import subprocess
 import sys
@@ -39,29 +41,51 @@ def http(url: str, body: dict | None = None, timeout: float = 10.0) -> dict:
         return json.loads(r.read())
 
 
-def hold_arm(udp_port: int) -> None:
+def hold_arm(udp_port: int) -> bool:
     """Enable the simulated motors with no target, so they hold where they are (armd disables
     them again when it connects). The real wrist stays at rest with the torque off (resting_pose
     J4 tolerance 0.08 rad); the simulated J4 has no holding friction and droops during the camera
     start-up until the jaws, horizontal at rest, wedge on the table, where the velocity servo's
     stall torque cannot lift them."""
-    msg = json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 0, "enable": True}).encode()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.sendto(msg, ("127.0.0.1", udp_port))
+        s.settimeout(0.1)
+        s.connect(("127.0.0.1", udp_port))
+        try:
+            nonce = random.randrange(1, 1 << 64)
+            s.send(json.dumps({
+                "v": PROTOCOL_VERSION,
+                "type": "hello",
+                "seq": nonce,
+                "hello_timestamp_ns": time.time_ns(),
+            }).encode())
+            state = json.loads(s.recv(65536))
+            if state.get("hello_nonce") != nonce:
+                return False
+            s.send(json.dumps({
+                "v": PROTOCOL_VERSION,
+                "type": "cmd",
+                "session": state["session"],
+                "writer_id": state["writer_id"],
+                "seq": state["applied_seq"] + 1,
+                "enable": True,
+            }).encode())
+        except (TimeoutError, ConnectionRefusedError):
+            return False
+    return True
 
 
 def wait_http(url: str, proc: subprocess.Popen, log, timeout: float = 30.0, udp_hold: int | None = None) -> None:
     deadline = time.time() + timeout
     while True:
-        if udp_hold is not None:
-            hold_arm(udp_hold)
-        try:
-            urllib.request.urlopen(url, timeout=1)
-            return
-        except OSError:
-            if time.time() > deadline or proc.poll() is not None:
-                raise RuntimeError(log.read_text())
-            time.sleep(0.2)
+        if udp_hold is None or hold_arm(udp_hold):
+            try:
+                urllib.request.urlopen(url, timeout=1)
+                return
+            except OSError:
+                pass
+        if time.time() > deadline or proc.poll() is not None:
+            raise RuntimeError(log.read_text())
+        time.sleep(0.2)
 
 
 # (simulator scene arguments, camera mount (rot_deg, tilt_deg) or None for the kit profile's v5
@@ -156,7 +180,8 @@ TARGETS = {"axis_cup": "cup", "axis_block": "block", "axis_slab": "slab", "axis_
 HEIGHTS_M = {"cube": 0.04, "cup": 0.07, "block": 0.04, "slab": 0.02}
 # approach height per case (default: v8 0.15 m, v5 0.25 m); axis_cube / axis_cup 0.15 m; axis_block
 # 0.20 m (at 0.15 m the 6 cm block's box reaches the image border and the J6 alignment is skipped)
-APPROACH_M = {**{c: 0.15 for c in DEPTH_MODELS}, "axis_cube": 0.15, "axis_cup": 0.15, "axis_block": 0.20, "axis_slab": 0.15, "axis_cube_preopen": 0.15,
+# axis_slab needs 0.25 m to frame the full 10 cm slab at the settled approach.
+APPROACH_M = {**{c: 0.15 for c in DEPTH_MODELS}, "axis_cube": 0.15, "axis_cup": 0.15, "axis_block": 0.20, "axis_slab": 0.25, "axis_cube_preopen": 0.15,
               "axis_cube_lateral": 0.20, **{c: 0.20 for c in DETECT_DEPTH}, "task_requires_depth_unsupported": 0.15,
               "task_swap_det": 0.20}
 
@@ -187,10 +212,10 @@ def cam_rig(request, tmp_path):
         extra = [*extra, "--camera-rot-deg", str(v8[0]), "--camera-tilt-deg", str(v8[1])]
     udp, http_port, video, percep = free_port(socket.SOCK_DGRAM), free_port(), free_port(), free_port()
     sim = subprocess.Popen([sys.executable, "-m", "rebot_sim.server", "--port", str(udp), "--headless", "--stats", "2",
-                            "--camera", "--video-port", str(video), "--perception-port", str(percep), *extra],
+                            "--hold-start-pose", "--camera", "--video-port", str(video), "--perception-port", str(percep), *extra],
                            stdout=open(tmp_path / "sim.log", "w"), stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{percep}"
-    wait_http(base + "/sim/camera", sim, tmp_path / "sim.log", udp_hold=udp)
+    wait_http(base + "/sim/camera", sim, tmp_path / "sim.log")
     cam = http(base + "/sim/camera")
     profile = json.loads(PROFILE.read_text())
     # armd gets the simulator's mount (lens centre, and rot / tilt overridden by the case)
@@ -253,6 +278,8 @@ def test_tap_to_grasp_the_cube(cam_rig):
             break
     assert cubes, det
     d = cubes[0]
+    if case == "axis_block":
+        assert len(d.get("contour", [])) >= 3, d
     if model is not None:  # one depth response at the view pose: table samples and their inverse-Z spread
         samples = np.array(det["depth"]["table_samples"])
         inv_z = model.inverse_z(samples[:, 2], cam["fx_px"] / DETECTION_SIZE[0]) if len(samples) else np.zeros(1)
@@ -265,7 +292,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         aspect = max(d["w"] * 640, d["h"] * 360) / min(d["w"] * 640, d["h"] * 360)
         print(f"preflight detect model: box aspect {aspect:.2f}, depth_angle_deg {d.get('depth_angle_deg')} "
               f"depth_angle_conf {d.get('depth_angle_conf')} depth_width_px {d.get('depth_width_px')}")
-        assert not {"angle_deg", "angle_conf", "grasp_width_px"} & set(d), d
+        assert not {"angle_deg", "angle_conf", "grasp_width_px", "contour"} & set(d), d
         assert d.get("depth_angle_deg") is not None and d.get("depth_width_px") is not None, d
         assert aspect > 1.3, aspect
     box = [min(1.0, max(0.0, v)) for v in (d["x"] - d["w"] / 2, d["y"] - d["h"] / 2, d["x"] + d["w"] / 2, d["y"] + d["h"] / 2)]
@@ -391,7 +418,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         print(f"slab final status: {json.dumps(rec)}")
         assert rec is not None and rec["state"] == "failed" and rec["code"] == "TOO_WIDE", json.dumps(rec)
         assert rec.get("phase") == "align", json.dumps(rec)
-        assert rec.get("grasp_width_m") is not None and rec["grasp_width_m"] > 0.075, json.dumps(rec)
+        assert rec["message"].startswith("chord ") and "exceeds max_grasp_width_m" in rec["message"], json.dumps(rec)
         assert not cube["grasped"], cube
         assert state["tcp"][2] >= approach - 0.01, f"tcp z {state['tcp'][2]} descended below approach {approach}"
         return
@@ -411,10 +438,19 @@ def test_tap_to_grasp_the_cube(cam_rig):
         assert abs(rec["close_height_m"] - expect_close) < 1e-3, json.dumps(rec)
     if case == "axis_cube_preopen":
         assert rec["pre_open"] == "done", json.dumps(rec)
-        assert rec.get("pre_open_m") is not None and abs(rec["pre_open_m"] - 0.055) < 0.008, json.dumps(rec)
+        # armd logs the live fit's minimum opening to four decimal places.
+        log = (logs / "armd.log").read_text()
+        fit = re.search(rf"Grasp {rec['id']}: live jaw gate \(pre_descend\) PASS [^\n]* min_open=(\d+\.\d+) m", log)
+        assert fit is not None, log
+        floor = float(fit[1])
+        base_target = rec["grasp_width_m"] + 0.015  # default pre_open_margin_m
+        assert base_target < floor and floor == pytest.approx(0.0667, abs=0.003), json.dumps(rec)
+        expect_open = floor + 1e-6 if base_target < floor else base_target
+        assert rec.get("pre_open_m") == pytest.approx(expect_open, abs=0.0001), json.dumps(rec)
         assert rec.get("held_width_m") is not None and abs(rec["held_width_m"] - 0.040) < 0.010, json.dumps(rec)
-        if pre_descend_j7 is not None:
-            assert abs(pre_descend_j7 - (-3.688)) < 0.4, f"pre-descend j7 {pre_descend_j7}"
+        # Sim's fallback JawOpening curve runs from (0 rad, 0 m) to (-5.7 rad, 0.085 m).
+        expect_j7 = -5.7 * expect_open / 0.085
+        assert pre_descend_j7 == pytest.approx(expect_j7, abs=0.4), pre_descend_j7
     if case == "axis_block":
         # the jaws turned from the mask angle, and after the lift the block lies across them
         # (block long side, body x, about perpendicular to the jaw closing direction, tool y)
@@ -433,7 +469,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         assert mode["models"]["generation"] == 1 and mode["models"]["swap"]["state"] == "idle", mode
         after = http(client.base + "/api/v1/detection/trigger?wait_ms=2000", {"pipelines": ["yolo"]})
         assert after["model_generation"] == 1 and after["detections"], after
-        assert all(not {"angle_deg", "angle_conf", "grasp_width_px"} & set(x) for x in after["detections"]), after
+        assert all(not {"angle_deg", "angle_conf", "grasp_width_px", "contour"} & set(x) for x in after["detections"]), after
         yaw = {e["source"]: e for e in rec.get("yaw_estimates") or []}
         assert rec["task"] == "det" and rec["align"] in ("turned:box", "kept:box"), json.dumps(rec)
         assert yaw["mask"]["reason"] == "no_angle" and yaw["box"]["used"], json.dumps(rec)

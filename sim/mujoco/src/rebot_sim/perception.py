@@ -53,7 +53,7 @@ MODE_PIPELINES = {
 # model catalogue (kind, ion_mb) and ION budget as rebot-vision's defaults: seg + depth does not fit
 MODELS = {"seg": ("segment", 19.5), "det": ("detect", 8.5), "depth": ("depth", 20.5)}
 ION = {"base_mb": 21.5, "total_mb": 62.9, "reserve_mb": 8.0}
-MASK_FIELDS = ("angle_deg", "angle_conf", "grasp_width_px")
+MASK_FIELDS = ("angle_deg", "angle_conf", "grasp_width_px", "contour")
 _SIM_DR_SALT = 0x5245424F545F4452  # "REBOT_DR"
 
 
@@ -1222,7 +1222,7 @@ class Perception:
         detections = (
             _apply_mask_focus(frame["detections"], focus) if ran["yolo"] else []
         )
-        if self.model_kind != "segment":  # a plain detection model has no mask angle / width
+        if self.model_kind != "segment":  # a plain detection model has no mask geometry
             detections = [
                 {k: v for k, v in d.items() if k not in MASK_FIELDS}
                 for d in detections

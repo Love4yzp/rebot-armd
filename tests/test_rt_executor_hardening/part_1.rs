@@ -19,6 +19,9 @@ use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, RtE
 use armd::rt_core::urgent::EstopGate;
 use armd::safety::{FaultCode, FaultReason, SafetyError, SafetyManager, SafetyState, RETIRED_STATE_CAPACITY};
 use armd::sim_driver::{SimArmDriver, SimCommand, SimState};
+
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
 use armd::supervisor::{ArmSupervisor, PanicDisableOutcome, PreemptError};
 use armd::tracking::JointTrackingConfig;
 use armd::transport::{CanFrame, CanTransport, DriverClock, MockCanTransport, MockClock, TransportError};
@@ -603,25 +606,35 @@ impl PollCountingSim {
             let mut buf = [0u8; 4096];
             let mut seq = 0u64;
             let mut ack = 0u64;
+            let mut enable_seq = 0u64;
+            let mut hello_nonce = None;
             let mut enabled = false;
             while !stop_c.load(Ordering::Acquire) {
                 let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
                 let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) else { continue };
-                if cmd.kind == "poll" {
+                if cmd.kind == "hello" {
+                    hello_nonce = Some(cmd.seq);
+                } else if cmd.kind == "poll" {
                     polls_c.fetch_add(1, Ordering::SeqCst);
-                } else if cmd.kind == "cmd" {
+                } else if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
                     ack = cmd.seq;
+                    if cmd.enable.is_some() { enable_seq = cmd.seq; }
                     if let Some(en) = cmd.enable {
                         enabled = en;
                     }
                 }
                 seq += 1;
                 let state = SimState {
-                    v: 1,
+                    v: 2,
                     kind: "state".into(),
                     session: 1,
+                    writer_id: 1,
+                    hello_nonce,
                     seq,
-                    ack,
+                    applied_seq: ack,
+                    enable_seq,
+                    modes: vec![armd::sim_driver::SimMode::PosVel; dof],
+                    mode_seq: vec![0; dof],
                     enabled,
                     q: init_q.clone(),
                     dq: vec![0.0; dof],
@@ -739,26 +752,39 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     assert_eq!(ages.len(), 7);
     assert_eq!(status, vec![0u8; 7]);
 
-    // (b2) Keepalive startup handoff synchronization: pause inside the RX keepalive window while
-    // `set_rt_mode(true)` runs on another thread -> waits cleanly on the condvar (no priority
-    // inversion spin) and returns immediately once RX releases the keepalive guard!
+    // (b2) Suspend the RX writer during a keepalive and request RT ownership.
     let mut drv_ka = SimArmDriver::connect(&sim_b.addr, 7).unwrap();
     let ka_guard = drv_ka.test_hold_rx_keepalive();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let handoff_thread = thread::spawn(move || {
         drv_ka.set_rt_mode(true);
-        let _ = done_tx.send(());
+        done_tx.send(drv_ka).ok();
     });
-    // While RX keepalive guard is held, `set_rt_mode(true)` MUST wait cleanly on the condvar.
-    assert!(
-        done_rx.recv_timeout(Duration::from_millis(25)).is_err(),
-        "set_rt_mode(true) must wait until in-flight RX keepalive completes"
-    );
-    drop(ka_guard);
-    done_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("set_rt_mode(true) must wake immediately after RX keepalive finishes");
+    let mut drv_ka = done_rx.recv_timeout(Duration::from_secs(1))
+        .expect("set_rt_mode(true) must return while RX keepalive is in flight");
     handoff_thread.join().unwrap();
+    use armd::driver::RtWriterState;
+    assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Unconfirmed);
+    let polls_before = drv_ka.rx_keepalives_sent();
+    assert!(matches!(
+        drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))),
+        Err(ArmDriverError::TxDeferred { .. })
+    ));
+    let _ = drv_ka.read_joint_states().unwrap();
+    assert_eq!(drv_ka.owner_keepalives_sent(), 0);
+    assert_eq!(drv_ka.rx_keepalives_sent(), polls_before);
+
+    drop(ka_guard);
+    assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Confirmed);
+    drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))).unwrap();
+    for _ in 0..3 {
+        drv_ka.set_rt_mode(false);
+        let guard = drv_ka.test_hold_rx_keepalive();
+        drv_ka.set_rt_mode(true);
+        assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Unconfirmed);
+        drop(guard);
+        assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Confirmed);
+    }
 
     // (c) Live RT executor releases continue advancing while the RX mutex is held continuously!
     let sim_c = PollCountingSim::start(7, init_q);
@@ -1059,9 +1085,7 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     // (a) Direct SimArmDriver UDP peer capturing every outbound "cmd" datagram.
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_millis(40))).unwrap();
-    let addr = format!("udp://{}", peer.local_addr().unwrap());
-
-    let mut drv = SimArmDriver::connect(&addr, 3).unwrap();
+    let (mut drv, _) = sim_bootstrap::connect(&peer, 3, 1);
     let req = Arc::new(AtomicU64::new(0));
     let app = Arc::new(AtomicU64::new(0));
     let latched = Arc::new(AtomicBool::new(false));
@@ -1183,7 +1207,7 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     // re-energizes a disabled or restarted peer under latched E-stop!
     let peer2 = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer2.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
-    let mut drv2 = SimArmDriver::connect(&format!("udp://{}", peer2.local_addr().unwrap()), 3).unwrap();
+    let (mut drv2, _) = sim_bootstrap::connect(&peer2, 3, 1);
     let req2 = Arc::new(AtomicU64::new(0));
     let app2 = Arc::new(AtomicU64::new(0));
     let latched2 = Arc::new(AtomicBool::new(false));
@@ -1205,11 +1229,16 @@ async fn sim_driver_estop_gate_and_pre_publish_maintenance_ordering() {
     let mut peer_enabled = en_cmd.enable.unwrap_or(false);
     assert!(peer_enabled);
     let ack_state = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 1,
-        seq: 1,
-        ack: en_cmd.seq,
+        writer_id: 1,
+        hello_nonce: None,
+        seq: 2,
+        applied_seq: en_cmd.seq,
+        enable_seq: en_cmd.seq,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 3],
+        mode_seq: vec![0; 3],
         enabled: true,
         q: vec![0.0; 3],
         dq: vec![0.0; 3],

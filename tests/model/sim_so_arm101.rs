@@ -4,7 +4,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use armd::driver::{ArmDriver, ArmDriverError, EnableState, JointMode, JointModeExt, JointTarget};
-use armd::sim_driver::{parse_state, SimArmDriver, SimCommand, SimState, SimTarget};
+use armd::sim_driver::{parse_state, SimArmDriver, SimCommand, SimMode, SimState, SimTarget};
+
+#[path = "../common/sim_bootstrap.rs"]
+mod sim_bootstrap;
 
 struct MockSim {
     socket: UdpSocket,
@@ -18,8 +21,10 @@ impl MockSim {
         Self { socket, armd_addr: None }
     }
 
-    fn addr(&self) -> String {
-        format!("udp://{}", self.socket.local_addr().unwrap())
+    fn connect(&mut self, dof: usize) -> SimArmDriver {
+        let (driver, addr) = sim_bootstrap::connect(&self.socket, dof, 42);
+        self.armd_addr = Some(addr);
+        driver
     }
 
     fn recv(&mut self) -> SimCommand {
@@ -53,14 +58,13 @@ fn settle() {
 
 #[test]
 fn test_sim_so101_capabilities_6dof_vs_7dof() {
-    let sim = MockSim::new();
-    let drv6_default = SimArmDriver::connect(&sim.addr(), 6).unwrap();
+    let drv6_default = MockSim::new().connect(6);
     let cap6_def = drv6_default.capabilities();
     assert!(cap6_def.torque_feedback, "Default 6-DOF SimArmDriver must preserve torque_feedback true");
     assert!(!cap6_def.load_feedback, "Default 6-DOF SimArmDriver must have load_feedback false");
     assert!(drv6_default.joint_loads().is_none(), "Default 6-DOF SimArmDriver must return None for joint_loads");
 
-    let drv6 = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let drv6 = MockSim::new().connect(6).with_load_only_feedback(true);
     let cap6 = drv6.capabilities();
     assert!(!cap6.torque_feedback, "6-DOF SimArmDriver must have torque_feedback false (Feetech mode)");
     assert!(cap6.load_feedback, "6-DOF SimArmDriver must have load_feedback true");
@@ -70,7 +74,7 @@ fn test_sim_so101_capabilities_6dof_vs_7dof() {
     assert!(!cap6.torque_feedforward, "6-DOF SimArmDriver torque_feedforward false");
 
     // Contrast with 7-DOF B601-DM driver:
-    let drv7 = SimArmDriver::connect(&sim.addr(), 7).unwrap();
+    let drv7 = MockSim::new().connect(7);
     let cap7 = drv7.capabilities();
     assert!(cap7.torque_feedback, "7-DOF SimArmDriver must preserve torque_feedback true");
     assert!(!cap7.load_feedback, "7-DOF SimArmDriver must have load_feedback false");
@@ -80,7 +84,7 @@ fn test_sim_so101_capabilities_6dof_vs_7dof() {
 #[test]
 fn test_sim_so101_handshake_enable_disable() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
     let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
     for i in 0..6 {
         arm_joints[i] = i;
@@ -99,11 +103,16 @@ fn test_sim_so101_handshake_enable_disable() {
         assert_eq!(cmd.enable, Some(true));
         assert_eq!(cmd.targets, None);
         let st = SimState {
-            v: 1,
+            v: 2,
             kind: "state".into(),
             session: 42,
-            seq: 1,
-            ack: cmd.seq,
+            writer_id: 1,
+            hello_nonce: None,
+            seq: 2,
+            applied_seq: cmd.seq,
+            enable_seq: cmd.seq,
+            modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+            mode_seq: vec![0; 6],
             enabled: true,
             q: vec![0.0; 6],
             dq: vec![0.0; 6],
@@ -126,11 +135,16 @@ fn test_sim_so101_handshake_enable_disable() {
         let cmd = sim.recv_kind("cmd");
         assert_eq!(cmd.enable, Some(false));
         let st = SimState {
-            v: 1,
+            v: 2,
             kind: "state".into(),
             session: 42,
-            seq: 2,
-            ack: cmd.seq,
+            writer_id: 1,
+            hello_nonce: None,
+            seq: 3,
+            applied_seq: cmd.seq,
+            enable_seq: cmd.seq,
+            modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+            mode_seq: vec![0; 6],
             enabled: false,
             q: vec![0.0; 6],
             dq: vec![0.0; 6],
@@ -151,7 +165,7 @@ fn test_sim_so101_handshake_enable_disable() {
 #[test]
 fn test_sim_so101_targets_6dof_and_mismatch() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     // Writing 7 targets to 6-DOF driver fails with JointCountMismatch
     let err7 = drv.write_joint_targets(&vec![JointTarget::position(0.0); 7]).unwrap_err();
@@ -195,8 +209,35 @@ fn test_sim_so101_targets_6dof_and_mismatch() {
         JointTarget::position(0.5),
         JointTarget::position(0.8),
     ];
-    drv.set_joint_modes(&modes, &hold).unwrap();
-    let cmd2 = sim.recv_kind("cmd");
+    let cmd2 = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let cmd = sim.recv_kind("cmd");
+            let mut modes = vec![SimMode::PosVel; 6];
+            modes[1] = SimMode::Mit;
+            sim.send_state(&SimState {
+                v: 2,
+                kind: "state".into(),
+                session: 42,
+                writer_id: 1,
+                hello_nonce: None,
+                seq: 2,
+                applied_seq: cmd.seq,
+                enable_seq: 0,
+                modes,
+                mode_seq: vec![cmd.seq; 6],
+                enabled: false,
+                q: vec![0.0; 6],
+                dq: vec![0.0; 6],
+                tau: vec![0.0; 6],
+                temp: vec![30.0; 6],
+                loads: None,
+                t: 0.0,
+            });
+            cmd
+        });
+        drv.set_joint_modes(&modes, &hold).unwrap();
+        responder.join().unwrap()
+    });
     let wire2 = cmd2.targets.expect("targets present");
     assert_eq!(wire2[1], SimTarget::Mit { q: -0.2, dq: 0.0, kp: 15.0, kd: 1.5, tau: 0.8 });
 }
@@ -204,17 +245,22 @@ fn test_sim_so101_targets_6dof_and_mismatch() {
 #[test]
 fn test_sim_so101_loads_computed_from_tau() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     // State datagram with tau in N·m, no explicit loads field.
     // 2.94 N·m is the STS3215 stall torque.
     // Normalized load is |tau| / 2.94 clamped to [0.0, 1.0].
     let st = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 100,
+        writer_id: 1,
+        hello_nonce: None,
         seq: 1,
-        ack: 0,
+        applied_seq: 0,
+        enable_seq: 0,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+        mode_seq: vec![0; 6],
         enabled: true,
         q: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
         dq: vec![0.01; 6],
@@ -251,15 +297,20 @@ fn test_sim_so101_loads_computed_from_tau() {
 #[test]
 fn test_sim_so101_loads_explicit_from_simulator() {
     let mut sim = MockSim::new();
-    let mut drv = SimArmDriver::connect(&sim.addr(), 6).unwrap().with_load_only_feedback(true);
+    let mut drv = sim.connect(6).with_load_only_feedback(true);
 
     let explicit_loads = vec![0.12, 0.34, 0.56, 0.78, 0.90, 0.15];
     let st = SimState {
-        v: 1,
+        v: 2,
         kind: "state".into(),
         session: 101,
+        writer_id: 1,
+        hello_nonce: None,
         seq: 1,
-        ack: 0,
+        applied_seq: 0,
+        enable_seq: 0,
+        modes: vec![armd::sim_driver::SimMode::PosVel; 6],
+        mode_seq: vec![0; 6],
         enabled: true,
         q: vec![0.0; 6],
         dq: vec![0.0; 6],
@@ -281,15 +332,15 @@ fn test_sim_so101_loads_explicit_from_simulator() {
 #[test]
 fn test_sim_so101_parse_state_validation() {
     // Valid 6-DOF state
-    let json_valid = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
+    let json_valid = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_valid, 6).is_some());
     assert!(parse_state(json_valid, 7).is_none(), "DOF mismatch must be rejected");
 
     // Invalid load length
-    let json_bad_load_len = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
+    let json_bad_load_len = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,0.2]}"#;
     assert!(parse_state(json_bad_load_len, 6).is_none());
 
     // Non-finite load value
-    let json_nan_load = br#"{"v":1,"type":"state","session":1,"seq":1,"ack":0,"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
+    let json_nan_load = br#"{"v":2,"type":"state","session":1,"writer_id":1,"seq":1,"applied_seq":0,"enable_seq":0,"modes":["pos_vel","pos_vel","pos_vel","pos_vel","pos_vel","pos_vel"],"mode_seq":[0,0,0,0,0,0],"enabled":true,"q":[0,0,0,0,0,0],"dq":[0,0,0,0,0,0],"tau":[0,0,0,0,0,0],"temp":[30,30,30,30,30,30],"loads":[0.1,null,0.3,0.4,0.5,0.6]}"#;
     assert!(parse_state(json_nan_load, 6).is_none());
 }

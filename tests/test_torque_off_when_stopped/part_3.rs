@@ -696,6 +696,8 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                 let mut buf = [0u8; 4096];
                 let mut seq = 0u64;
                 let mut ack = 0u64;
+                let mut enable_seq = 0u64;
+                let mut hello_nonce = None;
                 let mut enabled = true;
                 let mut client: Option<SocketAddr> = None;
                 let mut last_tx = Instant::now() - Duration::from_secs(1);
@@ -703,8 +705,10 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                     if let Ok((n, src)) = udp.recv_from(&mut buf) {
                         client = Some(src);
                         if let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) {
-                            if cmd.kind == "cmd" {
-                                ack = ack.max(cmd.seq);
+                            if cmd.kind == "hello" { hello_nonce = Some(cmd.seq); }
+                            if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
+                                ack = cmd.seq;
+                                if cmd.enable.is_some() { enable_seq = cmd.seq; }
                                 if cmd.enable == Some(false) {
                                     disable_cmds.lock().unwrap().push(cmd.seq);
                                     enabled = false;
@@ -718,11 +722,16 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
                         if let Some(dst) = client {
                             seq += 1;
                             let reply = SimState {
-                                v: 1,
+                                v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce,
                                 seq,
-                                ack,
+                                applied_seq: ack,
+                                enable_seq,
+                                modes: vec![armd::sim_driver::SimMode::PosVel; 7],
+                                mode_seq: vec![0; 7],
                                 enabled,
                                 q: target_q.clone(),
                                 dq: vec![0.0; 7],
