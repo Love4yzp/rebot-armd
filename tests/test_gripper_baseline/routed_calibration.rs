@@ -1,6 +1,17 @@
 /// Replay the production WS command against the executor and the torque-feedback rig.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routed_executor_calibration_replaces_baseline_once_and_preserves_it_on_obstruction() {
+    run_routed_calibration(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_executor_calibration_rejects_soft_drag_and_near_target_stall() {
+    for load in OBSTRUCTING_LOADS {
+        run_routed_calibration(Some(load)).await;
+    }
+}
+
+async fn run_routed_calibration(load: Option<Load>) {
     use armd::OperatorAuth;
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
@@ -62,8 +73,7 @@ async fn routed_executor_calibration_replaces_baseline_once_and_preserves_it_on_
             }
         }
     });
-    fixture
-        .assert_stroke_loop(async |request_id| {
+    let mut command = async |request_id| {
             writer
                 .send(Message::Text(
                     json!({
@@ -88,8 +98,15 @@ async fn routed_executor_calibration_replaces_baseline_once_and_preserves_it_on_
             })
             .await
             .unwrap()
-        })
-        .await;
+        };
+    if let Some(load) = load {
+        fixture.rig.lock().unwrap().load = load;
+        let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+        let id = command(1).await;
+        fixture.assert_obstruction(id, &before).await;
+    } else {
+        fixture.assert_stroke_loop(command).await;
+    }
     writer.close().await.unwrap();
     drain.abort();
     server.abort();
@@ -793,5 +810,39 @@ impl CalibrationLoopFixture {
         }).await.unwrap();
         ack.confirm_enqueued();
         assert_eq!(self.wait_terminal(id).await.state.as_str(), "done");
+    }
+}
+
+// The first close targets 5% open (-0.09 rad). The stall is 0.10 rad short of it.
+const OBSTRUCTING_LOADS: [Load; 2] = [
+    Load::Drag(-1.5, -0.65, 1.0),
+    Load::CloseBlock(-0.19, 20.0),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_broker_rejects_calibration_soft_drag_and_near_target_stall() {
+    for load in OBSTRUCTING_LOADS {
+        let fixture = CalibrationLoopFixture::new().await;
+        let (connection, generation) = fixture.acquire_lease().await;
+        let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+        fixture.rig.lock().unwrap().load = load;
+        let id = fixture.start_worker(connection, generation, None).await;
+        fixture.assert_obstruction(id, &before).await;
+    }
+}
+
+impl CalibrationLoopFixture {
+    async fn assert_obstruction(&self, id: u64, before: &armd::rt_core::executor::BaselineTakeReply) {
+        let disk_before = std::fs::read(&self.baseline_path).unwrap();
+        let terminal = self.wait_terminal(id).await;
+        assert_eq!(terminal.state.as_str(), "failed", "{terminal:?}");
+        assert_eq!(terminal.code.as_deref(), Some("CALIBRATION_OBSTRUCTED"));
+        assert_eq!(terminal.phase.as_deref(), Some("stroke:1/14"));
+        let after = self.handle.take_baseline_pending_async().await.unwrap();
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.current, before.current);
+        assert_eq!(after.dirty, before.dirty);
+        assert!(after.moves.is_empty());
+        assert_eq!(std::fs::read(&self.baseline_path).unwrap(), disk_before);
     }
 }
