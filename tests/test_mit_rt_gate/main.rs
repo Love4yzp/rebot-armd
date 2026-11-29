@@ -3,6 +3,7 @@
 //! memory (`armd::rt_core::sched`). The readiness is process-global, so this test has its
 //! own binary.
 
+#[path = "../mit_support/mod.rs"]
 mod mit_support;
 
 use armd::diagnostics::tick::ControlThreadSched;

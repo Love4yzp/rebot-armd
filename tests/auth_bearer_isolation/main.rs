@@ -1,5 +1,6 @@
 //! Integration tests for P0-3: scheme-aware Origin validation, Bearer session isolation,
 //! explicit WS auth (`?auth=explicit` + `auth_ack(seq, role)`), and pose `content_sha256`.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::net::SocketAddr;
