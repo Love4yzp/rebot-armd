@@ -546,6 +546,8 @@ pub const CALIBRATION_MAX_TORQUE_NM: f32 = 0.85;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stroke { pub fraction: f64, pub speed: f64 }
 
+pub(crate) const CALIBRATION_STROKE_COUNT: u32 = 14;
+
 /// The strokes: close to 5 %, then 4 x (open to 95 % at 1.0 rad/s, close to 5 %), 2 x (open at
 /// 0.3 rad/s, close to 5 %), and a final open at 1.0 rad/s. Every close runs at `close_speed`
 /// (`gripper_policy.close_speed_rad_s`, 0.3 rad/s by default), the first one included: the fast

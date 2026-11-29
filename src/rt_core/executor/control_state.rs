@@ -490,7 +490,7 @@ impl ControlState {
         let Ok(req) = self.maint_req_rx.pop() else { return; };
         *maint_req_id = req.id;
         let mut returned_offsets = None;
-        let mut returned_probe = None;
+        let mut returned_probe: Option<Box<dyn std::any::Any + Send>> = None;
         let mut returned_pending = None;
         let mut returned_samples = None;
         let mut returned_baseline = None;
@@ -692,6 +692,33 @@ impl ControlState {
                 core.gripper_baseline_dirty = true;
                 MaintenanceResult::BaselineDirtyMarked
             }
+            MaintenanceOp::TakeCalibrationStroke { action, child_seq, mut fresh_samples } => {
+                let stroke = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    Err("SAFE_HOLD")
+                } else {
+                    Ok(core.take_executor_calibration_stroke(action, child_seq))
+                };
+                if matches!(stroke, Ok(Some(_))) {
+                    while core.move_samples_spares.len() < core.move_samples_spares.capacity() {
+                        let Some(samples) = fresh_samples.pop() else { break; };
+                        core.move_samples_spares.push(samples);
+                    }
+                }
+                returned_samples = Some(fresh_samples);
+                MaintenanceResult::CalibrationStrokeTaken(stroke)
+            }
+            MaintenanceOp::StageCalibrationBaseline { action, candidate } => {
+                let result = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
+                    returned_probe = Some(candidate);
+                    Err("SAFE_HOLD")
+                } else if let Some(candidate) = core.stage_executor_calibration(action, candidate) {
+                    returned_probe = Some(candidate);
+                    Err("CALIBRATION_INCOMPLETE")
+                } else {
+                    Ok(())
+                };
+                MaintenanceResult::CalibrationBaselineStaged(result)
+            }
             MaintenanceOp::Config(mut ex) => {
                 super::requests::config::handle_config_exchange(core, ctx, &mut ex);
                 MaintenanceResult::Config(ex)
@@ -761,6 +788,9 @@ impl ControlState {
                 MaintenanceResult::BaselineTaken(taken) if !taken.moves.is_empty() => {
                     (MaintenanceResult::Stopped, Some(taken.moves))
                 }
+                MaintenanceResult::CalibrationStrokeTaken(Ok(Some(stroke))) => {
+                    (MaintenanceResult::StoppedWithCalibrationStroke(stroke), reply.returned_pending)
+                }
                 MaintenanceResult::Config(ex) | MaintenanceResult::StoppedWithConfig(ex) => {
                     (MaintenanceResult::StoppedWithConfig(ex), reply.returned_pending)
                 }
@@ -790,6 +820,12 @@ impl ControlState {
                 }
                 MaintenanceOp::StoreBaseline { baseline, .. } => {
                     (MaintenanceResult::Stopped, None, None, None, None, Some(baseline))
+                }
+                MaintenanceOp::TakeCalibrationStroke { fresh_samples, .. } => {
+                    (MaintenanceResult::Stopped, None, None, None, Some(fresh_samples), None)
+                }
+                MaintenanceOp::StageCalibrationBaseline { candidate, .. } => {
+                    (MaintenanceResult::Stopped, None, Some(candidate as Box<dyn std::any::Any + Send>), None, None, None)
                 }
                 MaintenanceOp::Config(ex) => {
                     (MaintenanceResult::StoppedWithConfig(ex), None, None, None, None, None)

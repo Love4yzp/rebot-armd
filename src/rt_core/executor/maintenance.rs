@@ -96,6 +96,15 @@ pub enum MaintenanceOp {
         mark_dirty: bool,
     },
     MarkBaselineDirty,
+    TakeCalibrationStroke {
+        action: u64,
+        child_seq: u32,
+        fresh_samples: Vec<crate::gripper_baseline::MoveSamples>,
+    },
+    StageCalibrationBaseline {
+        action: u64,
+        candidate: Box<crate::gripper_calib::executor::CalibrationCandidate>,
+    },
     Config(Box<super::requests::config::ConfigExchange>),
     RecorderStart {
         op_id: u64,
@@ -129,6 +138,9 @@ pub enum MaintenanceResult {
     BaselineTaken(BaselineTakeReply),
     BaselineStored(bool),
     BaselineDirtyMarked,
+    CalibrationStrokeTaken(Result<Option<crate::gripper_calib::executor::CalibrationStroke>, &'static str>),
+    CalibrationBaselineStaged(Result<(), &'static str>),
+    StoppedWithCalibrationStroke(crate::gripper_calib::executor::CalibrationStroke),
     Config(Box<super::requests::config::ConfigExchange>),
     StoppedWithConfig(Box<super::requests::config::ConfigExchange>),
     RecorderStarted(Result<super::recorder::RecorderStartAck, super::recorder::RecorderStartError>),
@@ -191,7 +203,8 @@ impl MaintClientInner {
             drop(reply.returned_baseline);
             if let Some(waiter) = self.waiters.remove(&reply.id) {
                 let res = match reply.result {
-                    MaintenanceResult::Stopped | MaintenanceResult::StoppedWithConfig(_) => {
+                    MaintenanceResult::Stopped | MaintenanceResult::StoppedWithConfig(_)
+                    | MaintenanceResult::StoppedWithCalibrationStroke(_) => {
                         Err(OwnerError::Stopped)
                     }
                     MaintenanceResult::Observation(mut obs) => {

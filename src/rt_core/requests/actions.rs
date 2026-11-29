@@ -5780,6 +5780,15 @@ pub fn install_finish_macro(
     if spec.state == FinishState::Done && child_active {
         return Err(ActionRefusal::new("MOTION_BUSY"));
     }
+    if spec.state == FinishState::Done {
+        inner.validate_executor_calibration_finish(run).map_err(ActionRefusal::new)?;
+        if let Some(cal) = inner.macro_run.as_mut().and_then(|run| run.calibration.as_mut()) {
+            if spec.held != HeldUpdate::Unchanged {
+                return Err(ActionRefusal::new("INVALID_COMMAND"));
+            }
+            cal.finish = Some((*stamp, spec.check_workspace_revision));
+        }
+    }
     let code_opt = (!spec.code.is_empty()).then_some(spec.code.as_str());
     let clear_held = match spec.state {
         FinishState::Done => matches!(spec.held, HeldUpdate::Clear),
@@ -5812,6 +5821,25 @@ pub fn install_finish_macro(
         )
         .map_err(ActionRefusal::new)?;
     Ok(ActionId(id))
+}
+
+pub(crate) fn recheck_calibration_finish(
+    inner: &SupervisorInner,
+    stamp: &ActionStamp,
+    check_workspace: bool,
+) -> Result<(), &'static str> {
+    if crate::rt_core::safe_hold::mutations_fenced(&inner.internal_fault_lane) {
+        return Err("SAFE_HOLD");
+    }
+    let ctx = OwnerCheckCtx::for_legacy(inner);
+    if inner.e_stop_latched.load(Ordering::SeqCst) {
+        return Err("ESTOP_ACTIVE");
+    }
+    if inner.macro_run.as_ref().and_then(|run| run.deadline).is_some_and(|deadline| ctx.now > deadline) {
+        return Err("DEADLINE_EXPIRED");
+    }
+    check_action_authority_ex(inner, stamp, &ctx, check_workspace, false, false)
+        .map_err(|err| err.code)
 }
 
 // ---------------------------------------------------------------------------------------

@@ -1078,7 +1078,17 @@ impl SupervisorInner {
         } else if self.active_trajectory.as_ref().is_some_and(|a| a.action_id == Some(id)) {
             self.stop_motion();
         }
-        if state == "done" { self.set_action_phase(id, "done", 1.0, None, None); }
+        let (state, code) = if state == "done" {
+            match self.commit_executor_calibration(id) {
+                Ok(()) => {
+                    self.set_action_phase(id, "done", 1.0, None, None);
+                    (state, code)
+                }
+                Err(code) => ("failed", Some(code)),
+            }
+        } else {
+            (state, code)
+        };
         let rt_owned = self.rt_executor_owned;
         if let Some(m) = self.macro_run.as_mut().filter(|m| m.id == id) {
             if let (Some(prev_phase), Some(phase_start)) = (m.phase.take(), m.phase_start.take()) {
