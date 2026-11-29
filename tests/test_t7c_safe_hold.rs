@@ -1,6 +1,9 @@
 #![cfg(feature = "testing")]
 
-use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
+use armd::driver::{
+    ArmDriver, ArmDriverError, DriverCapabilities, EnableState, HoldPassReport, JointHoldStatus,
+    JointTarget,
+};
 use armd::model::{ArmConfig, JointState};
 use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, RtExecutorHandle};
 use armd::{supervisor::PanicDisableOutcome, ArmSupervisor};
@@ -79,6 +82,22 @@ impl ArmDriver for Driver {
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
         Ok(())
+    }
+
+    fn write_measured_hold_masked(
+        &mut self,
+        mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<HoldPassReport, ArmDriverError> {
+        self.write_joint_targets(targets)?;
+        let mut report = HoldPassReport::empty(targets.len());
+        for (axis, status) in report.joint_status.iter_mut().take(report.dof).enumerate() {
+            if mask & (1 << axis) != 0 {
+                *status = JointHoldStatus::Held;
+                report.sent_any = true;
+            }
+        }
+        Ok(report)
     }
 
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> {

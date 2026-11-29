@@ -40,6 +40,8 @@ mod servo;
 use servo::*;
 pub(crate) mod dispatch;
 mod urgent_stop;
+#[cfg(test)]
+mod urgent_estop_tests;
 use urgent_stop::{CancelSignal, InFlightStopState};
 mod writer;
 use writer::{extract_lease_loss_gen, extract_lease_loss_gen_value, flush_urgent_then_fatal_and_close, write_ws_frame_bounded, WriteErr};
