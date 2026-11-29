@@ -542,11 +542,19 @@ pub async fn get_owner_status(
     let effective = supervisor.effective_owner();
     let reason = supervisor.owner_reason();
     let owner_str = effective.as_str();
-    let hold = supervisor.active_safe_hold_control();
+    use crate::supervisor::WriterEndpoint;
     let startup = supervisor.legacy_safe_hold_control();
+    let (hold, detached_endpoint) = match supervisor.active_writer_endpoint() {
+        WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (safe_hold, true),
+        WriterEndpoint::Executor(handle) => (handle.safe_hold_control(), false),
+        WriterEndpoint::Legacy { safe_hold, .. } => (safe_hold, false),
+        WriterEndpoint::Transferring => (startup.clone(), false),
+    };
+    let active = hold.is_active();
+    let exited = hold.is_exited();
+    let detached = !exited && (detached_endpoint || active);
     let source = startup.startup_owner_source.get();
     let restore = startup.startup_timeout_restore.get();
-    let detached = supervisor.has_detached_safe_hold();
     use crate::rt_core::safe_hold::SafeHoldReason;
     let hold_reason = match hold.reason() {
         SafeHoldReason::None => None,
@@ -570,9 +578,9 @@ pub async fn get_owner_status(
         } else {
             "unclassified"
         },
-        safe_hold_state: if hold.is_exited() {
+        safe_hold_state: if exited {
             "exited"
-        } else if hold.is_active() {
+        } else if active {
             "active"
         } else if detached {
             "pending"
