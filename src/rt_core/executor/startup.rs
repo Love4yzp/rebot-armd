@@ -360,7 +360,9 @@ pub(crate) fn spawn_executor(
             }
         }
     };
-    let monitor_thread = {
+    let monitor_spawn = if hooks.fail_monitor_spawn {
+        Err(std::io::Error::other("simulated armd-rt-monitor spawn failure"))
+    } else {
         let hold = safe_hold_ctrl.clone();
         let estop = estop_state_caller.clone();
         let fence = internal_fault_lane.clone();
@@ -376,7 +378,29 @@ pub(crate) fn spawn_executor(
                     "armd control writer resumed after hang detection");
             }
             false
-        }).inspect_err(|error| tracing::error!(%error, "Failed to start armd-rt-monitor")).ok()
+        })
+    };
+    let monitor_thread = match monitor_spawn {
+        Ok(jh) => jh,
+        Err(error) => {
+            // The writer is still waiting for custody. Close its mailbox before
+            // waiting for either startup worker, then return the original core.
+            drop(core_tx);
+            stop_and_join_persist_bounded(
+                &persist_stop,
+                &persist_park_thread,
+                &persist_exited_cv,
+                persist_thread,
+                startup_deadline,
+            );
+            let _ = join_or_detach_until(control_thread, startup_deadline, "armd-control");
+            core.zero_check_stream_tx = None;
+            return Err(SpawnExecutorError::Recoverable {
+                core,
+                unsupported_reason: None,
+                msg: format!("failed to spawn armd-rt-monitor: {error}; check OS thread limits and retry RT executor startup"),
+            });
+        }
     };
     if let Err(mpsc::SendError(mut core)) = core_tx.send(core) {
         stop_and_join_persist_bounded(
@@ -387,6 +411,7 @@ pub(crate) fn spawn_executor(
             startup_deadline,
         );
         let _ = join_or_detach_until(control_thread, startup_deadline, "armd-control");
+        let _ = join_or_detach_until(monitor_thread, startup_deadline, "armd-rt-monitor");
         core.zero_check_stream_tx = None;
         return Err(SpawnExecutorError::Recoverable {
             core,
@@ -488,7 +513,7 @@ pub(crate) fn spawn_executor(
         persist_thread: Mutex::new(Some(persist_thread)),
         control_thread_handle: control_thread.thread().clone(),
         control_thread: Mutex::new(Some(control_thread)),
-        monitor_thread: Mutex::new(monitor_thread),
+        monitor_thread: Mutex::new(Some(monitor_thread)),
         persist_park_thread,
         clock: hooks.clock.clone(),
         baseline_identity,

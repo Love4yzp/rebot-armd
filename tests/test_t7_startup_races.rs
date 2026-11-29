@@ -9,7 +9,7 @@ use armd::driver::{
 };
 use armd::model::{ArmConfig, JointState};
 use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, StartupRaceHooks};
-use armd::supervisor::{OWNER_FAILED, OWNER_TRANSFERRING};
+use armd::supervisor::{OWNER_FAILED, OWNER_LEGACY, OWNER_TRANSFERRING};
 use armd::transport::MockClock;
 use armd::ArmSupervisor;
 
@@ -46,6 +46,7 @@ struct Counts {
     disable: AtomicUsize,
     process_exit: AtomicUsize,
     exchanges: AtomicUsize,
+    rt_preflights: AtomicUsize,
 }
 
 struct Driver {
@@ -112,6 +113,9 @@ impl ArmDriver for Driver {
     }
 
     fn supports_rt_executor(&self) -> Result<(), &'static str> {
+        if std::thread::current().name() == Some("armd-control") {
+            self.counts.rt_preflights.fetch_add(1, Ordering::Relaxed);
+        }
         if self.refuse_preflight {
             self.barrier.as_ref().unwrap().park();
             return Err("injected preflight refusal");
@@ -429,6 +433,35 @@ async fn startup_panic_drops_disarmed_driver_and_retains_energized_driver() {
             assert_eq!(outcome, armd::supervisor::PanicDisableOutcome::Confirmed);
             assert_eq!(counts.disable.load(Ordering::Relaxed), 1);
         }
+    }
+}
+
+#[tokio::test]
+async fn monitor_spawn_failure_refuses_transfer_before_writer_preflight() {
+    for energized in [false, true] {
+        let (supervisor, counts, _) = fixture(None, false, energized);
+        let Err(error) = supervisor
+            .start_executor_with_hooks(
+                ExecutorConfig::for_tests(Duration::from_millis(20)),
+                PersistTestHooks {
+                    fail_monitor_spawn: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        else {
+            panic!("a control writer started without a monitor");
+        };
+        let message = error.to_string();
+        assert!(message.contains("failed to spawn armd-rt-monitor"));
+        assert!(message.contains("check OS thread limits and retry"));
+        assert_eq!(supervisor.owner_mode(), OWNER_LEGACY);
+        assert!(supervisor.executor_handle().is_none());
+        assert!(!supervisor.internal_fault_fenced());
+        assert!(!supervisor.test_estop_latched());
+        assert_eq!(counts.rt_preflights.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.closes.load(Ordering::Relaxed), 0);
+        assert_no_commands(&counts);
     }
 }
 
