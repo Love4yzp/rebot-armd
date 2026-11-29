@@ -1203,8 +1203,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(target_os = "linux")]
             {
                 let port = resolved_hw_device.as_deref().unwrap_or("can0");
-                let can = armd::rt_core::executor::StartupDeviceLock::can(port)?
-                    .open(|| armd::transport::SocketCanTransport::open(port))?;
+                let lock = armd::rt_core::executor::StartupDeviceLock::can(port)?;
+                let can = armd::transport::SocketCanTransport::open_locked(port, lock.into_file())?;
                 if follower == "rebot-dm" {
                     // Strict constructor: enable verifies TIMEOUT on every motor (profile validated above).
                     let mut driver = armd::driver::DamiaoArmDriver::new(

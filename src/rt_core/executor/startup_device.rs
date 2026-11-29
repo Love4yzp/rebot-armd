@@ -6,9 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use crate::transport::{
-    CanFrame, CanRxTime, CanTransport, DriverClock, RxClockSample, Transport, TransportError,
-};
+use crate::transport::{DriverClock, Transport, TransportError};
 
 pub struct StartupDeviceLock(File);
 
@@ -140,53 +138,5 @@ impl<T: Transport> Transport for LockedTransport<T> {
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
         self.transport.read_exact(buf)
-    }
-}
-
-impl<T: CanTransport> CanTransport for LockedTransport<T> {
-    fn clock(&self) -> Option<std::sync::Arc<dyn DriverClock>> {
-        self.transport.clock()
-    }
-
-    fn rx_clock_now(&self) -> Option<CanRxTime> {
-        self.transport.rx_clock_now()
-    }
-
-    fn rx_clock_sample(&self) -> Option<RxClockSample> {
-        self.transport.rx_clock_sample()
-    }
-
-    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
-        self.transport.transmit(frame)
-    }
-
-    fn receive(&mut self) -> Result<CanFrame, TransportError> {
-        self.transport.receive()
-    }
-
-    fn receive_timestamped(
-        &mut self,
-    ) -> Result<(CanFrame, Option<std::time::Instant>), TransportError> {
-        self.transport.receive_timestamped()
-    }
-
-    fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
-        self.transport.receive_with_rx_time()
-    }
-
-    fn flush(&mut self) -> Result<(), TransportError> {
-        self.transport.flush()
-    }
-
-    fn supports_bounded_flush(&self) -> bool {
-        self.transport.supports_bounded_flush()
-    }
-
-    fn flush_is_noop(&self) -> bool {
-        self.transport.flush_is_noop()
-    }
-
-    fn supports_nonblocking_rt(&self) -> bool {
-        self.transport.supports_nonblocking_rt()
     }
 }

@@ -153,12 +153,22 @@ unsafe fn parse_cmsg_rx_timestamp_ns(msg: &libc::msghdr) -> Option<i128> {
 pub struct SocketCanTransport {
     socket: CanSocket,
     _iface: String,
+    _startup_lock: Option<std::fs::File>,
 }
 
 #[cfg(target_os = "linux")]
 impl SocketCanTransport {
     /// Open a SocketCAN interface, e.g. "can0", "vcan0"
     pub fn open(iface: &str) -> Result<Self, TransportError> {
+        Self::open_inner(iface, None)
+    }
+
+    /// Open while holding exclusive startup custody through socket close.
+    pub fn open_locked(iface: &str, lock: std::fs::File) -> Result<Self, TransportError> {
+        Self::open_inner(iface, Some(lock))
+    }
+
+    fn open_inner(iface: &str, lock: Option<std::fs::File>) -> Result<Self, TransportError> {
         let socket = CanSocket::open(iface).map_err(|e| {
             TransportError::Can(format!("Failed to open SocketCAN interface '{}': {}", iface, e))
         })?;
@@ -244,6 +254,7 @@ impl SocketCanTransport {
         Ok(Self {
             socket,
             _iface: iface.to_string(),
+            _startup_lock: lock,
         })
     }
 
