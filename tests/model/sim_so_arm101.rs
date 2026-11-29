@@ -4,7 +4,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use armd::driver::{ArmDriver, ArmDriverError, EnableState, JointMode, JointModeExt, JointTarget};
-use armd::sim_driver::{parse_state, SimArmDriver, SimCommand, SimState, SimTarget};
+use armd::sim_driver::{parse_state, SimArmDriver, SimCommand, SimMode, SimState, SimTarget};
 
 #[path = "../common/sim_bootstrap.rs"]
 mod sim_bootstrap;
@@ -209,8 +209,35 @@ fn test_sim_so101_targets_6dof_and_mismatch() {
         JointTarget::position(0.5),
         JointTarget::position(0.8),
     ];
-    drv.set_joint_modes(&modes, &hold).unwrap();
-    let cmd2 = sim.recv_kind("cmd");
+    let cmd2 = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let cmd = sim.recv_kind("cmd");
+            let mut modes = vec![SimMode::PosVel; 6];
+            modes[1] = SimMode::Mit;
+            sim.send_state(&SimState {
+                v: 2,
+                kind: "state".into(),
+                session: 42,
+                writer_id: 1,
+                hello_nonce: None,
+                seq: 2,
+                applied_seq: cmd.seq,
+                enable_seq: 0,
+                modes,
+                mode_seq: vec![cmd.seq; 6],
+                enabled: false,
+                q: vec![0.0; 6],
+                dq: vec![0.0; 6],
+                tau: vec![0.0; 6],
+                temp: vec![30.0; 6],
+                loads: None,
+                t: 0.0,
+            });
+            cmd
+        });
+        drv.set_joint_modes(&modes, &hold).unwrap();
+        responder.join().unwrap()
+    });
     let wire2 = cmd2.targets.expect("targets present");
     assert_eq!(wire2[1], SimTarget::Mit { q: -0.2, dq: 0.0, kp: 15.0, kd: 1.5, tau: 0.8 });
 }

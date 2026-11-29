@@ -436,3 +436,38 @@ fn rt_torque_proof_from_retired_session_is_unusable_during_rx_contention() {
         TorqueProgress::Pending { .. } | TorqueProgress::Done(TorqueOutcome::Unconfirmed)
     ));
 }
+
+#[test]
+fn legacy_sim_modes_require_current_per_axis_application() {
+    use armd::driver::{JointMode, JointModeExt};
+
+    let (mut peer, mut driver) = Peer::connect();
+    let modes = [JointMode::Mit, JointMode::Position, JointMode::Mit];
+    let requested = vec![SimMode::Mit, SimMode::PosVel, SimMode::Mit];
+    let err = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (command, _) = peer.command();
+            peer.state.seq += 1;
+            peer.state.applied_seq = command.seq;
+            peer.state.modes.clone_from(&requested);
+            peer.state.mode_seq.fill(command.seq);
+            peer.state.mode_seq[1] = command.seq - 1;
+            peer.publish();
+        });
+        driver.set_joint_modes(&modes, &hold()).unwrap_err()
+    });
+    assert!(err.to_string().contains("Simulator did not confirm the joint modes"));
+    assert!(driver.joint_modes_uncertain());
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let (command, _) = peer.command();
+            peer.state.seq += 1;
+            peer.state.applied_seq = command.seq;
+            peer.state.mode_seq.fill(command.seq);
+            peer.publish();
+        });
+        driver.set_joint_modes(&modes, &hold()).unwrap();
+    });
+    assert!(!driver.joint_modes_uncertain());
+}

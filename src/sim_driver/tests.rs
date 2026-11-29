@@ -138,8 +138,22 @@ fn targets_carry_mode_per_joint() {
     let cmd = peer.recv_kind("cmd");
     assert_eq!(cmd.targets.unwrap()[1], SimTarget::PosVel { q: 0.2, vlim: POS_VEL_VLIM });
     let hold = [JointTarget::position(0.0), JointTarget::mit(0.5, 0.0, 10.0, 1.0, 2.5), JointTarget::position(0.0)];
-    drv.set_joint_modes(&[JointMode::Position, JointMode::Mit, JointMode::Position], &hold).unwrap();
-    let cmd = peer.recv_kind("cmd");
+    let cmd = std::thread::scope(|scope| {
+        let responder = scope.spawn(|| {
+            let cmd = peer.recv_kind("cmd");
+            let state = SimState {
+                v: 2, kind: "state".into(), session: 1, writer_id: 1, hello_nonce: None,
+                seq: 1, applied_seq: cmd.seq, enable_seq: 0,
+                modes: vec![SimMode::PosVel, SimMode::Mit, SimMode::PosVel],
+                mode_seq: vec![cmd.seq; 3], enabled: false, q: vec![0.0; 3],
+                dq: vec![0.0; 3], tau: vec![0.0; 3], temp: vec![30.0; 3], loads: None, t: 0.0,
+            };
+            peer.send_raw(&serde_json::to_vec(&state).unwrap());
+            cmd
+        });
+        drv.set_joint_modes(&[JointMode::Position, JointMode::Mit, JointMode::Position], &hold).unwrap();
+        responder.join().unwrap()
+    });
     assert_eq!(cmd.targets.unwrap()[1], SimTarget::Mit { q: 0.5, dq: 0.0, kp: 10.0, kd: 1.0, tau: 2.5 });
     assert_eq!(drv.max_command_velocity(1), None);
     assert_eq!(drv.max_command_velocity(0), Some(POS_VEL_VLIM));

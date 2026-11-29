@@ -42,6 +42,7 @@ const DISABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
 /// Velocity limit sent with POS_VEL targets, as the Damiao driver's default VLIM.
 const POS_VEL_VLIM: f32 = 2.0;
 mod rt_adapter;
+mod joint_modes;
 mod writer;
 use rt_adapter::Release;
 use crate::torque::MotorWriteOutcome;
@@ -167,6 +168,7 @@ pub struct SimArmDriver {
     writer_session: u64,
     writer_id: u64,
     modes: Vec<JointMode>,
+    modes_uncertain: bool,
     cached: Vec<JointState>,
     cached_loads: Vec<f32>,
     cached_torques: Vec<f32>,
@@ -277,6 +279,7 @@ impl SimArmDriver {
             owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
             seq: 0, enable_requested: false, enable_seq: 0, writer_session, writer_id,
             modes: vec![JointMode::Position; dof],
+            modes_uncertain: false,
             cached: vec![JointState::default(); dof],
             cached_loads: vec![0.0; dof],
             cached_torques: vec![0.0; dof],
@@ -636,7 +639,7 @@ impl SimArmDriver {
         Ok((report, held_mask))
     }
 
-    fn send_joint_targets(&mut self, targets: &[JointTarget]) -> Result<MotorWriteOutcome, ArmDriverError> {
+    fn send_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(u64, MotorWriteOutcome), ArmDriverError> {
         if self.torque_hs.is_some() {
             return Err(ArmDriverError::Protocol("torque transition pending: no target before its confirmation".into()));
         }
@@ -659,7 +662,7 @@ impl SimArmDriver {
         }));
         // Target packets omit `enable` so they preserve the peer's torque state; torque changes
         // go exclusively through explicit enable/disable commands (`begin_torque`).
-        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp)).map(|(_, outcome)| outcome)
+        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp))
     }
 
     fn maybe_send_owner_keepalive(&mut self) {
@@ -1143,8 +1146,8 @@ impl ArmDriver for SimArmDriver {
     fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<crate::driver::TxBatchOutcome, ArmDriverError> {
         use crate::driver::TxBatchOutcome;
         match self.send_joint_targets(targets) {
-            Ok(MotorWriteOutcome::Sent) => Ok(TxBatchOutcome::Complete),
-            Ok(MotorWriteOutcome::Deferred) | Err(ArmDriverError::TxDeferred { .. }) => {
+            Ok((_, MotorWriteOutcome::Sent)) => Ok(TxBatchOutcome::Complete),
+            Ok((_, MotorWriteOutcome::Deferred)) | Err(ArmDriverError::TxDeferred { .. }) => {
                 Ok(TxBatchOutcome::Deferred { pending: 1 })
             }
             Ok(_) => Ok(TxBatchOutcome::Expired { dropped: 1, pending: 0 }),
@@ -1436,30 +1439,6 @@ impl crate::driver::CommissioningExt for SimArmDriver {
             rx_at,
             queue_bound: Some(rx_at),
         })
-    }
-}
-
-impl crate::driver::JointModeExt for SimArmDriver {
-    fn take_recovery_writes_into(&mut self, out: &mut Vec<usize>) {
-        out.clear();
-    }
-
-    fn supports_mit_mode_switch(&self) -> bool { true }
-
-    /// The simulator switches a joint's control law with the next command, so the
-    /// switch is confirmed locally; `hold` is sent at once in the new modes.
-    fn set_joint_modes(&mut self, modes: &[JointMode], hold: &[JointTarget]) -> Result<(), ArmDriverError> {
-        if modes.len() != self.dof || hold.len() != self.dof {
-            return Err(ArmDriverError::JointCountMismatch { expected: self.dof, actual: modes.len().min(hold.len()) });
-        }
-        self.estop_check()?;
-        let prev = self.modes.clone();
-        self.modes.copy_from_slice(modes);
-        if let Err(e) = self.write_joint_targets(hold) {
-            self.modes = prev;
-            return Err(e);
-        }
-        Ok(())
     }
 }
 
