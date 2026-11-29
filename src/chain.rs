@@ -2363,6 +2363,13 @@ impl<'a> WorkspaceEvaluator<'a> {
         sweep_stack: &mut Vec<(f64, usize, f64, usize)>, sweep_free: &mut Vec<usize>,
         geom_bounds: &mut [f64], world_caps: &mut Vec<([f64; 3], [f64; 3], f64)>,
     ) -> Result<(), WorkspaceFailureRt> {
+        if *remaining_budget == 0 {
+            return Err(WorkspaceFailureRt {
+                kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot: None, start_outside: Self::any_outside(&min_depths[..self.total_slots]) },
+                phase: endpoint_phase,
+            });
+        }
+        *remaining_budget -= 1;
         self.sweep_linear_step_rt_with_c1(
             a, b, c_a, min_depths, remaining_budget, max_budget, endpoint_phase, sweep_phase, false,
             scratch_c1, scratch_cm, sweep_slab, sweep_stack, sweep_free, geom_bounds, world_caps,
@@ -2379,13 +2386,6 @@ impl<'a> WorkspaceEvaluator<'a> {
     ) -> Result<(), WorkspaceFailureRt> {
         let n = self.total_slots;
         let start_outside = Self::any_outside(&min_depths[..n]);
-        if *remaining_budget == 0 {
-            return Err(WorkspaceFailureRt {
-                kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot: None, start_outside },
-                phase: endpoint_phase,
-            });
-        }
-        *remaining_budget -= 1;
         if !reuse_c1 {
             self.eval_into_slice_rt(b, scratch_c1, world_caps, endpoint_phase)?;
         }

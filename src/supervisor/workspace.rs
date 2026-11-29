@@ -777,6 +777,7 @@ impl SupervisorInner {
     pub fn end_release_cert_budget(&mut self) {
         self.tracking.release_cert_active = false;
         self.tracking.last_tick_cert_cells = self.tracking.release_cert_budget.total_cells_used();
+        self.tracking.last_tick_sweep_evals = self.tracking.release_cert_budget.total_sweep_used();
     }
 
     /// Total cells recorded in the release-scoped RT workspace budget (reset ONLY by
@@ -862,61 +863,39 @@ impl SupervisorInner {
 
     #[inline]
     pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
-        if self.tracking.release_cert_active {
+        let (available, cap) = if self.tracking.release_cert_active {
             let b = &self.tracking.release_cert_budget;
-            (usize::from(b.lead_sweep_rem).min(caller_budget), usize::from(b.parity_sweep_fks))
+            (usize::from(b.shared_sweep_rem), usize::from(b.parity_sweep_fks))
         } else {
-            let caps = self.rt_workspace_caps();
-            (caller_budget.min(caps.lead_sweep_fks), caps.parity_sweep_fks)
-        }
+            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            (cap, cap)
+        };
+        (available.min(caller_budget), cap)
     }
 
-    #[inline]
-    pub(crate) fn put_lead_sweep_budget(&mut self, used: usize) {
-        if self.tracking.release_cert_active {
-            let u = used.min(usize::from(u16::MAX)) as u16;
-            let b = &mut self.tracking.release_cert_budget;
-            b.lead_sweep_rem = b.lead_sweep_rem.saturating_sub(u);
-            b.lead_sweep_used = b.lead_sweep_used.saturating_add(u);
-        }
-    }
-
-    /// Returns `(avail_fks, max_budget)` for braking fallback: always guarantees at least the
-    /// reserved `fallback_sweep_fks` floor (plus any unused lead share, capped at `parity_sweep_fks`)
-    /// so lead candidates cannot starve same-release braking (V3).
+    /// Braking draws from the same bisection pool, with a reserve available only to fallback.
     #[inline]
     pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
-        if caller_budget == 0 {
-            let max_b = if self.tracking.release_cert_active {
-                usize::from(self.tracking.release_cert_budget.parity_sweep_fks)
-            } else {
-                self.rt_workspace_caps().parity_sweep_fks
-            };
-            return (0, max_b);
-        }
         if self.tracking.release_cert_active {
             let b = &self.tracking.release_cert_budget;
-            let parity = usize::from(b.parity_sweep_fks);
-            let avail = usize::from(b.fallback_sweep_rem).saturating_add(usize::from(b.lead_sweep_rem)).min(parity);
-            (avail, parity)
+            let cap = usize::from(b.parity_sweep_fks);
+            let available = usize::from(b.shared_sweep_rem) + usize::from(b.fallback_reserve_rem);
+            (available.min(cap), cap)
         } else {
-            let caps = self.rt_workspace_caps();
-            let lead_used_approx = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK.saturating_sub(caller_budget);
-            let parity_rem = caps.parity_sweep_fks.saturating_sub(lead_used_approx);
-            let avail = parity_rem.max(caps.fallback_sweep_fks).min(caller_budget).min(caps.parity_sweep_fks);
-            (avail, caps.parity_sweep_fks)
+            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            (caller_budget.min(cap), cap)
         }
     }
 
     #[inline]
-    pub(crate) fn put_fallback_sweep_budget(&mut self, used: usize) {
+    pub(crate) fn record_sweep_bisections(&mut self, used: usize) {
         if self.tracking.release_cert_active {
-            let u = used.min(usize::from(u16::MAX)) as u16;
             let b = &mut self.tracking.release_cert_budget;
-            let from_lead = u.min(b.lead_sweep_rem);
-            b.lead_sweep_rem -= from_lead;
-            b.fallback_sweep_rem = b.fallback_sweep_rem.saturating_sub(u - from_lead);
-            b.fallback_sweep_used = b.fallback_sweep_used.saturating_add(u);
+            let used = used as u16;
+            let from_shared = used.min(b.shared_sweep_rem);
+            b.shared_sweep_rem -= from_shared;
+            b.fallback_reserve_rem -= used - from_shared;
+            b.sweep_used += used;
         }
     }
 

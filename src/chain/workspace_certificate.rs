@@ -359,11 +359,11 @@ pub struct RtWorkspaceCaps {
     /// Target 5 ms fallback FK-equivalent slice (`floor(900 / (0.161 * slots * dof))`), used to
     /// derive `fallback_cert_cells` (`f / 6`).
     pub fallback_cert_cells: usize,
-    /// V3 parity sweep FK cap (`64` at `<= 135` slots, `floor(51,840 / (slots * arm_dof))` above).
+    /// Bisection FK cap: 64 or floor(51,840 / (slots * arm_dof)), whichever is smaller.
     pub parity_sweep_fks: usize,
-    /// Lead sweep FK cap (`parity_sweep_fks - fallback_sweep_fks`), reserving fallback's floor.
+    /// The full parity budget available to servo or lead before braking.
     pub lead_sweep_fks: usize,
-    /// Guaranteed reserved fallback sweep FK floor so lead cannot starve same-release braking.
+    /// Additional bisections reserved for braking when lead uses the shared pool.
     pub fallback_sweep_fks: usize,
 }
 
@@ -379,6 +379,18 @@ impl RtWorkspaceCaps {
         if total_slots <= 135 { 2 } else { 1 }
     }
 
+    /// Called by the configuration worker after the owner activates a revision.
+    pub(crate) fn warn_low_bisection_budget(self) {
+        if self.parity_sweep_fks < 8 {
+            tracing::warn!(
+                slots = self.total_slots,
+                arm_dof = self.arm_dof,
+                bisection_fks = self.parity_sweep_fks,
+                "Workspace configuration leaves fewer than 8 RT sweep bisections per release"
+            );
+        }
+    }
+
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
         let slots = if total_slots == 0 { 1 } else { total_slots };
@@ -391,21 +403,10 @@ impl RtWorkspaceCaps {
         let fallback_f_5ms = match 900_000usize.checked_div(denom) { Some(v) => v, None => 0 };
         let lead_cert_cells = lead_f_5ms / RT_CERT_CELL_FK_EQUIV;
         let fallback_cert_cells = fallback_f_5ms / RT_CERT_CELL_FK_EQUIV;
-        // V3: keep 64 FKs at <= 135 slots and cap total work at 64 * 135 * 6 = 51,840.
-        let scaled = match MAX_RT_SWEEP_PARITY_WORK.checked_div(work) { Some(v) => v, None => 64 };
-        let parity_sweep_fks = if total_slots <= 135 || scaled > 64 {
-            64
-        } else if scaled < 6 {
-            6
-        } else {
-            scaled
-        };
-        // Reserved fallback floor: 7 at <=119 slots, 6 above (enough for prev+meas+2 candidates),
-        // capped at half the parity budget so lead always keeps at least half.
+        let scaled = MAX_RT_SWEEP_PARITY_WORK / work;
+        let parity_sweep_fks = if scaled > 64 { 64 } else { scaled };
         let fb_raw = if total_slots <= 119 { 7 } else { 6 };
-        let fb_half = parity_sweep_fks / 2;
-        let fallback_sweep_fks = if fb_raw <= fb_half { fb_raw } else { fb_half };
-        let lead_sweep_fks = parity_sweep_fks - fallback_sweep_fks;
+        let fallback_sweep_fks = if fb_raw <= parity_sweep_fks { fb_raw } else { parity_sweep_fks };
         Self {
             total_slots,
             arm_dof: dof,
@@ -413,7 +414,7 @@ impl RtWorkspaceCaps {
             lead_cert_cells,
             fallback_cert_cells,
             parity_sweep_fks,
-            lead_sweep_fks,
+            lead_sweep_fks: parity_sweep_fks,
             fallback_sweep_fks,
         }
     }
@@ -429,10 +430,9 @@ pub struct RtReleaseWsBudget {
     pub lead: RtCertBudget,
     pub fallback: RtCertBudget,
     pub parity_sweep_fks: u16,
-    pub lead_sweep_rem: u16,
-    pub fallback_sweep_rem: u16,
-    pub lead_sweep_used: u16,
-    pub fallback_sweep_used: u16,
+    pub shared_sweep_rem: u16,
+    pub fallback_reserve_rem: u16,
+    pub sweep_used: u16,
 }
 
 impl Default for RtReleaseWsBudget {
@@ -451,10 +451,9 @@ impl RtReleaseWsBudget {
             lead: RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof),
             fallback: RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof),
             parity_sweep_fks: cap_u16(caps.parity_sweep_fks),
-            lead_sweep_rem: cap_u16(caps.lead_sweep_fks),
-            fallback_sweep_rem: cap_u16(caps.fallback_sweep_fks),
-            lead_sweep_used: 0,
-            fallback_sweep_used: 0,
+            shared_sweep_rem: cap_u16(caps.parity_sweep_fks),
+            fallback_reserve_rem: cap_u16(caps.fallback_sweep_fks),
+            sweep_used: 0,
         }
     }
 
@@ -465,7 +464,7 @@ impl RtReleaseWsBudget {
 
     #[inline]
     pub const fn total_sweep_used(&self) -> usize {
-        (self.lead_sweep_used as usize) + (self.fallback_sweep_used as usize)
+        self.sweep_used as usize
     }
 }
 

@@ -369,26 +369,11 @@ impl SupervisorInner {
                         phase,
                     });
                 }
-                let charge_pt = |rem: &mut usize, start_out: bool| -> Result<(), crate::chain::WorkspaceFailureRt> {
-                    if *rem == 0 {
-                        return Err(crate::chain::WorkspaceFailureRt {
-                            kind: crate::chain::WorkspaceFailureKindRt::BudgetExceeded {
-                                max_budget: max_sweep,
-                                slot: None,
-                                start_outside: start_out,
-                            },
-                            phase,
-                        });
-                    }
-                    *rem -= 1;
-                    Ok(())
-                };
                 match &self.servo_ws_min_depths {
                     Some((rev, min_d))
                         if *rev == self.workspace_revision && min_d.as_slice().len() == n =>
                     {
                         bufs.scratch_cand_min_d[..n].copy_from_slice(min_d.as_slice());
-                        charge_pt(&mut sweep_rem, crate::chain::WorkspaceEvaluator::any_outside(&bufs.scratch_cand_min_d[..n]))?;
                         eval.eval_into_slice_rt(
                             &self.commanded_positions,
                             &mut bufs.scratch_c0,
@@ -401,7 +386,6 @@ impl SupervisorInner {
                             Some(&self.measured_positions),
                             &self.commanded_positions,
                         ) {
-                            charge_pt(&mut sweep_rem, false)?;
                             eval.eval_into_slice_rt(m, &mut bufs.scratch_c0, &mut bufs.world_caps, phase)?;
                             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                             Self::rt_step_cert_or_sweep(
@@ -409,7 +393,6 @@ impl SupervisorInner {
                             )?;
                             bufs.scratch_c0[..n].copy_from_slice(&bufs.scratch_c1[..n]);
                         } else {
-                            charge_pt(&mut sweep_rem, false)?;
                             eval.eval_into_slice_rt(
                                 &self.commanded_positions,
                                 &mut bufs.scratch_c0,
@@ -431,7 +414,7 @@ impl SupervisorInner {
         })();
         self.ws_eval_bufs = bufs;
         self.put_lead_cert_budget(cert_budget);
-        self.put_lead_sweep_budget(sweep_start.saturating_sub(sweep_rem));
+        self.record_sweep_bisections(sweep_start.saturating_sub(sweep_rem));
         result.map(|updated| updated.then_some(updated_len))
     }
 
