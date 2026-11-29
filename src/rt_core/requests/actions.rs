@@ -4695,7 +4695,9 @@ fn install_begin_macro_committed(
     let mut run = MacroRun::new(id, proof.stamp().estop_epoch, proof.stamp());
     run.j7_intent_only = spec.j7_intent_only;
     if spec.kind == MacroKind::GripperCalibrate {
-        run.calibration = Some(Default::default());
+        let mut calibration = crate::gripper_calib::executor::CalibrationRun::default();
+        calibration.revisions = (this.calibration_revision, this.gripper_calib_revision);
+        run.calibration = Some(calibration);
     }
     if spec.j7_intent_only {
         // Adaptive macros restrict J7 PosForce Target permission strictly to active GripperMotion

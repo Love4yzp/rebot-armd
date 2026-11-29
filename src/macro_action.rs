@@ -1837,7 +1837,7 @@ impl MacroCtx {
 
     /// Helper to submit a staged child `PlanSlot` to `OWNER_EXECUTOR` via the shared bounded FIFO
     /// reply router (`ActionReplyRouter`) without leaking heap memory or blocking unrelated replies.
-    async fn submit_child_slot_executor(
+    pub(crate) async fn submit_child_slot_executor(
         &self,
         stamp: &crate::rt_core::requests::actions::ActionStamp,
         slot: crate::rt_core::ops::PlanSlot,

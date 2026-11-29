@@ -97,6 +97,7 @@ pub enum MaintenanceOp {
     },
     MarkBaselineDirty,
     AcknowledgeBaselineWrite { generation: u64 },
+    BaselineGeneration,
     TakeCalibrationStroke {
         action: u64,
         child_seq: u32,
@@ -140,6 +141,7 @@ pub enum MaintenanceResult {
     BaselineStored(bool),
     BaselineDirtyMarked,
     BaselineWriteAcknowledged(bool),
+    BaselineGeneration(u64),
     CalibrationStrokeTaken(Result<Option<crate::gripper_calib::executor::CalibrationStroke>, &'static str>),
     CalibrationBaselineStaged(Result<(), &'static str>),
     StoppedWithCalibrationStroke(crate::gripper_calib::executor::CalibrationStroke),

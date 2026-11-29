@@ -700,6 +700,7 @@ impl ControlState {
                 }
                 MaintenanceResult::BaselineWriteAcknowledged(current)
             }
+            MaintenanceOp::BaselineGeneration => MaintenanceResult::BaselineGeneration(core.gripper_baseline_generation),
             MaintenanceOp::TakeCalibrationStroke { action, child_seq, mut fresh_samples } => {
                 let stroke = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
                     Err("SAFE_HOLD")
