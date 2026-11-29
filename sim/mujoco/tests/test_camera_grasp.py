@@ -255,6 +255,8 @@ def test_tap_to_grasp_the_cube(cam_rig):
             break
     assert cubes, det
     d = cubes[0]
+    if case == "axis_block":
+        assert len(d.get("contour", [])) >= 3, d
     if model is not None:  # one depth response at the view pose: table samples and their inverse-Z spread
         samples = np.array(det["depth"]["table_samples"])
         inv_z = model.inverse_z(samples[:, 2], cam["fx_px"] / DETECTION_SIZE[0]) if len(samples) else np.zeros(1)
@@ -267,7 +269,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         aspect = max(d["w"] * 640, d["h"] * 360) / min(d["w"] * 640, d["h"] * 360)
         print(f"preflight detect model: box aspect {aspect:.2f}, depth_angle_deg {d.get('depth_angle_deg')} "
               f"depth_angle_conf {d.get('depth_angle_conf')} depth_width_px {d.get('depth_width_px')}")
-        assert not {"angle_deg", "angle_conf", "grasp_width_px"} & set(d), d
+        assert not {"angle_deg", "angle_conf", "grasp_width_px", "contour"} & set(d), d
         assert d.get("depth_angle_deg") is not None and d.get("depth_width_px") is not None, d
         assert aspect > 1.3, aspect
     box = [min(1.0, max(0.0, v)) for v in (d["x"] - d["w"] / 2, d["y"] - d["h"] / 2, d["x"] + d["w"] / 2, d["y"] + d["h"] / 2)]
@@ -444,7 +446,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         assert mode["models"]["generation"] == 1 and mode["models"]["swap"]["state"] == "idle", mode
         after = http(client.base + "/api/v1/detection/trigger?wait_ms=2000", {"pipelines": ["yolo"]})
         assert after["model_generation"] == 1 and after["detections"], after
-        assert all(not {"angle_deg", "angle_conf", "grasp_width_px"} & set(x) for x in after["detections"]), after
+        assert all(not {"angle_deg", "angle_conf", "grasp_width_px", "contour"} & set(x) for x in after["detections"]), after
         yaw = {e["source"]: e for e in rec.get("yaw_estimates") or []}
         assert rec["task"] == "det" and rec["align"] in ("turned:box", "kept:box"), json.dumps(rec)
         assert yaw["mask"]["reason"] == "no_angle" and yaw["box"]["used"], json.dumps(rec)
