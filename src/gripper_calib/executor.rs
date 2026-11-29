@@ -282,6 +282,7 @@ pub async fn begin_calibration_executor_ws(
     spec.timeout_code = crate::safety::BoundedText::new(CALIBRATION_TIMEOUT);
     if let Some(tag) = tag {
         spec.tag = crate::model::HolderLabel::new(&tag);
+        spec.tag_present = true;
     }
     let (id, _, ack_guard) = crate::macro_action::begin_macro_executor_with_barrier(
         sup,

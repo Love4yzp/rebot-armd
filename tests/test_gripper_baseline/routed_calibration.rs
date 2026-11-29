@@ -411,3 +411,107 @@ impl CalibrationLoopFixture {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_calibration_distinguishes_empty_and_absent_tags() {
+    use armd::motion::ActionStatus;
+
+    let fixture = CalibrationLoopFixture::with_alloc_timing(true).await;
+    fixture.rig.lock().unwrap().load = Load::CloseBlock(-0.8, 30.0);
+    let (connection, generation) = fixture.acquire_lease().await;
+    let stats = fixture.handle.stats();
+    let heap_before = stats.total_allocs();
+    let mut previous_id = None;
+    for tag in [Some(""), None] {
+        let id = fixture.start_worker(connection, generation, tag).await;
+        let obs = fixture.sup.get_observation().await;
+        if let Some(previous_id) = previous_id {
+            let previous = obs.previous_action.unwrap();
+            assert_eq!(previous.id, previous_id);
+            assert_eq!(serde_json::to_value(previous).unwrap()["tag"], "");
+        }
+        let terminal: ActionStatus = fixture.wait_terminal(id).await;
+        assert_eq!(terminal.tag.as_deref(), tag);
+        assert_eq!(serde_json::to_value(terminal).unwrap()["tag"], serde_json::json!(tag));
+        previous_id = Some(id);
+    }
+    assert_eq!(stats.total_allocs(), heap_before);
+}
+
+impl CalibrationLoopFixture {
+    async fn acquire_lease(&self) -> (armd::rt_core::requests::lease::ConnectionHandle, u64) {
+        use armd::rt_core::broker::DeliveryDecision;
+        use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome};
+
+        let connection = ConnectionHandle::from_ws_id(1).unwrap();
+        self.handle
+            .open_connection_with_reply_sink_async(
+                connection.id(),
+                Arc::new(|_, _| DeliveryDecision::Delivered),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let LeaseOutcome::Granted { generation, .. } = self
+            .sup
+            .acquire_lease_ws(connection, "stroke-regression", 1)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a lease grant");
+        };
+        (connection, generation)
+    }
+
+    async fn start_worker(
+        &self,
+        connection: armd::rt_core::requests::lease::ConnectionHandle,
+        generation: u64,
+        tag: Option<&str>,
+    ) -> u64 {
+        use armd::rt_core::reply_router::WsWireAckTracker;
+        use armd::rt_core::requests::actions::ActionSnapshot;
+
+        let mut stamp = self.sup.capture_admission_stamp();
+        stamp.connection_id = connection.id();
+        stamp.lease_gen = generation;
+        let snap = ActionSnapshot::capture(
+            &self.sup,
+            stamp,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let tracker = Arc::new(WsWireAckTracker::new());
+        let ((id, _), ack) = armd::gripper_calib::begin_calibration_executor_ws(
+            &self.sup,
+            snap,
+            tag.map(str::to_owned),
+            tracker.clone(),
+        )
+        .await
+        .unwrap();
+        tracker.mark_ack_queued_for_wire(id);
+        ack.confirm_enqueued();
+        tracker.mark_wire_ack_written(id);
+        id
+    }
+
+    async fn wait_terminal(&self, id: u64) -> armd::motion::ActionStatus {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let obs = self.sup.get_observation().await;
+                if let Some(action) = [obs.action, obs.previous_action]
+                    .into_iter()
+                    .flatten()
+                    .find(|a| a.id == id && !a.is_running())
+                {
+                    break action;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("calibration did not terminate")
+    }
+}
