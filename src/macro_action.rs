@@ -1168,7 +1168,6 @@ impl MacroCtx {
                 .flatten()
                 .ok_or_else(|| before(Stop::Cancelled))?;
             let ticket = ChildTicket { parent: ActionId(self.id), child_seq: next_seq };
-            let timeout_s = ((path.duration + 0.5) * 2.0 + 5.0).min(self.phase_timeout_s);
             let mut snapshot = snap.clone();
             let mut initial_path = Some(path);
             let mut attempt = 0;
@@ -1228,9 +1227,15 @@ impl MacroCtx {
                     }
                     before(tag_phase_stop(phase, arm_fail(e)))
                 })?;
+                let path_budget_s = path.duration + 0.5;
+                if attempt > 1 && (path_budget_s > self.phase_timeout_s
+                    || path_budget_s > self.deadline.saturating_duration_since(Instant::now()).as_secs_f64())
+                {
+                    return Err(before(tag_phase_stop(phase, fail(self.timeout_code, self.timeout_message.clone()))));
+                }
                 let child_spec = ChildSpec {
                     ticket,
-                    timeout_s,
+                    timeout_s: (path_budget_s * 2.0 + 5.0).min(self.phase_timeout_s),
                     timeout_code: self.timeout_code,
                     contact,
                 };
