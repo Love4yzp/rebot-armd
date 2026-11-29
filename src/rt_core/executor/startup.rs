@@ -827,7 +827,7 @@ mod tests {
 
         let after_both_deadlines = deadline + Duration::from_secs(90);
         assert!(gate.mark_activated(|| {
-            assert!(!progress.poll_at_for_test(after_both_deadlines, &estop, &fence));
+            assert!(!progress.poll_at_for_test(deadline, &estop, &fence));
             assert!(!estop.is_latched());
             assert!(!fence.is_fenced());
             true
@@ -855,7 +855,10 @@ mod tests {
                 assert!(!result.unwrap());
             }
             assert_eq!(gate.0.activation.load(Ordering::Acquire), ACT_PENDING);
-            assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+            assert!(progress.poll_at_for_test(
+                deadline + Duration::from_secs(60) + crate::rt_core::writer_monitor::POLL_INTERVAL,
+                &estop, &fence,
+            ));
             assert!(progress.hung());
         }
     }
@@ -865,7 +868,11 @@ mod tests {
         let (gate, progress, deadline) = waiting_for_activation();
         let estop = EstopState::new();
         let fence = InternalFaultLane::default();
-        assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+        assert!(progress.poll_at_for_test(
+            deadline + Duration::from_secs(60) + crate::rt_core::writer_monitor::POLL_INTERVAL,
+            &estop,
+            &fence,
+        ));
         assert!(progress.hung());
         assert!(!gate.mark_activated(|| panic!("routing published after a watchdog claim")));
         assert!(progress.hung());

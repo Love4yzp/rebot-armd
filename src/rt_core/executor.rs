@@ -1151,7 +1151,8 @@ fn control_thread_main_inner(
                         publish_gen,
                         |core, ctx, release_budget| {
                             // A watchdog claim fences this writer before the monitor publishes
-                            // the admission fence. Other internal faults still need maintenance
+                            // the admission fence. A shutdown request also skips queued work.
+                            // Other internal faults still need maintenance
                             // replies while their existing recovery sequence runs.
                             if progress.tripped() || control_stop.load(Ordering::Acquire) {
                                 return true;

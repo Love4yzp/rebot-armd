@@ -36,6 +36,7 @@ const TRIPPING: u64 = 4;
 const HOLD_INVALID: u64 = 8;
 const PHASE_SHIFT: u32 = 4;
 const PHASE_MASK: u64 = 0xf;
+// The 56-bit microsecond timestamp spans over 2,200 years.
 const TIME_SHIFT: u32 = PHASE_SHIFT + 4;
 
 pub(crate) struct WriterProgress {
@@ -81,7 +82,7 @@ impl WriterProgress {
     }
 
     fn activation_sample_after(&self, sample: u64, phase: Phase) -> u64 {
-        let entered = ns(self.origin.elapsed()).max((sample >> TIME_SHIFT) + 1);
+        let entered = micros(self.origin.elapsed()).max((sample >> TIME_SHIFT) + 1);
         (entered << TIME_SHIFT) | ((phase as u64) << PHASE_SHIFT)
     }
 
@@ -135,7 +136,7 @@ impl WriterProgress {
         let _ = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                let entered = ns(elapsed).max((old >> TIME_SHIFT) + 1);
+                let entered = micros(elapsed).max((old >> TIME_SHIFT) + 1);
                 entry = (entered << TIME_SHIFT)
                     | ((phase as u64) << PHASE_SHIFT)
                     | (old & (TRIPPED | HOLD_INVALID));
@@ -179,12 +180,18 @@ impl WriterProgress {
         }
     }
 
+    fn scheduling_grace(&self) -> Duration {
+        Duration::from_nanos(self.period_ns.load(Ordering::Acquire)) * 2 + POLL_INTERVAL
+    }
+
     fn threshold(&self, phase: u64) -> Duration {
         let work = match phase {
             x if x == Phase::Release as u64 || x == Phase::SafeHold as u64 => {
                 Duration::from_nanos(self.release_bound_ns.load(Ordering::Acquire))
                     .max(RELEASE_FLOOR)
             }
+            // Routing commit holds the activation gate and performs no driver I/O.
+            x if x == Phase::ActivationCommit as u64 => Duration::ZERO,
             x if x == Phase::Restore as u64 => super::executor::STARTUP_RESTORE_BUDGET,
             x if x == Phase::DisarmProof as u64 => crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW,
             x if x == Phase::ProtectiveDisable as u64 => crate::supervisor::PANIC_DISABLE_TIMEOUT,
@@ -192,14 +199,13 @@ impl WriterProgress {
             // allowance as their aggregate upper bound.
             _ => crate::supervisor::PANIC_DISABLE_TIMEOUT,
         };
-        work + Duration::from_nanos(self.period_ns.load(Ordering::Acquire)) * 2 + POLL_INTERVAL
+        work + self.scheduling_grace()
     }
 
     fn sample_expired(&self, phase: u64, entered: Duration, elapsed: Duration) -> bool {
-        if phase == Phase::ActivationCommit as u64 {
-            false
-        } else if phase == Phase::ActivationWait as u64 {
+        if phase == Phase::ActivationWait as u64 {
             elapsed >= Duration::from_nanos(self.activation_deadline_ns.load(Ordering::Relaxed))
+                + self.scheduling_grace()
         } else {
             elapsed.saturating_sub(entered) >= self.threshold(phase)
         }
@@ -232,7 +238,7 @@ impl WriterProgress {
         fence: &InternalFaultLane,
     ) -> bool {
         let phase = (sample >> PHASE_SHIFT) & PHASE_MASK;
-        let entered = Duration::from_nanos(sample >> TIME_SHIFT);
+        let entered = Duration::from_micros(sample >> TIME_SHIFT);
         if phase == 0
             || sample & (HUNG | TRIPPING) != 0
             || !self.sample_expired(phase, entered, elapsed)
@@ -262,9 +268,13 @@ impl WriterProgress {
     pub(crate) fn trip_current_phase_for_test(&self, estop: &EstopState, fence: &InternalFaultLane) -> bool {
         let sample = self.state.load(Ordering::Acquire);
         let phase = (sample >> PHASE_SHIFT) & PHASE_MASK;
-        let entered = Duration::from_nanos(sample >> TIME_SHIFT);
+        let entered = Duration::from_micros(sample >> TIME_SHIFT);
         self.trip_sample(sample, entered + self.threshold(phase), estop, fence)
     }
+}
+
+fn micros(duration: Duration) -> u64 {
+    duration.as_micros() as u64
 }
 
 fn ns(duration: Duration) -> u64 {
@@ -292,8 +302,9 @@ impl Drop for StartupWatch {
     }
 }
 
-/// Suspends startup monitoring for the caller's routing commit after its locks
-/// are held. Refusal or unwind restores the original absolute activation cutoff.
+/// Starts a bounded routing commit after the caller holds its locks. The
+/// monitor can claim a stalled commit after two periods and one poll interval.
+/// Refusal or unwind restores the original absolute activation cutoff.
 pub(crate) struct ActivationReservation<'a> {
     progress: &'a WriterProgress,
     sample: u64,
@@ -360,13 +371,42 @@ mod tests {
         progress.configure(Duration::from_millis(20));
         progress.enter_activation_wait(progress.origin + deadline);
         let sample = progress.state.load(Ordering::Acquire);
-        let elapsed = Duration::from_nanos(sample >> TIME_SHIFT);
+        let elapsed = Duration::from_micros(sample >> TIME_SHIFT);
         assert!(deadline - elapsed > progress.threshold(Phase::Staging as u64));
-        assert!(!progress.trip_sample(sample, deadline - Duration::from_nanos(1), &estop, &fence));
+        let cutoff = deadline + Duration::from_millis(40) + POLL_INTERVAL;
+        assert!(!progress.trip_sample(sample, cutoff - Duration::from_nanos(1), &estop, &fence));
         assert!(!estop.is_latched());
         assert!(!fence.is_fenced());
-        assert!(progress.trip_sample(sample, deadline, &estop, &fence));
+        assert!(progress.trip_sample(sample, cutoff, &estop, &fence));
         assert!(progress.hung());
+    }
+
+    #[test]
+    fn stalled_activation_commit_trips_and_cannot_erase_the_claim() {
+        let progress = WriterProgress::new();
+        let estop = EstopState::new();
+        let fence = InternalFaultLane::default();
+        progress.configure(Duration::from_millis(20));
+        progress.enter_activation_wait(progress.origin + Duration::from_secs(3));
+        let reservation = progress.reserve_activation().unwrap();
+        let sample = reservation.sample;
+        let cutoff = Duration::from_micros(sample >> TIME_SHIFT)
+            + Duration::from_millis(40)
+            + POLL_INTERVAL;
+        assert!(!progress.trip_sample(sample, cutoff - Duration::from_nanos(1), &estop, &fence));
+        assert!(progress.trip_sample(sample, cutoff, &estop, &fence));
+        reservation.complete();
+        assert!(progress.hung());
+        assert!(estop.is_latched());
+        assert!(fence.is_fenced());
+    }
+
+    #[test]
+    fn progress_timestamp_preserves_uptime_past_the_old_wrap() {
+        let progress = WriterProgress::new();
+        let elapsed = Duration::from_secs(900 * 24 * 60 * 60);
+        let sample = progress.enter_at(Phase::Release, elapsed);
+        assert_eq!(Duration::from_micros(sample >> TIME_SHIFT), elapsed);
     }
 
     #[test]
