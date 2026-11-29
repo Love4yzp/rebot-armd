@@ -1297,6 +1297,56 @@ async fn v1_child_cartesian_approach_certified_and_late_result_cannot_arm_cancel
         .expect("stage certified child PlanSlot while macro alive");
     let late_stamp = snap_alive.stamp.for_child(armd::rt_core::broker::ActionId(parent_id), dl);
 
+    use armd::rt_core::broker::Reply;
+    use armd::rt_core::ops::{PlanSlot, Primitive};
+    use armd::rt_core::requests::actions::StagedAction;
+    let submit_child = |staged: PlanSlot| {
+        let exec = exec.clone();
+        async move {
+            let write = |slot: &mut PlanSlot| *slot = staged.clone();
+            let (_req_id, mut rx) = exec
+                .submit_internal_action(
+                    armd::rt_core::broker::ClientId(late_stamp.admission.connection_id),
+                    0,
+                    late_stamp.broker_authority(),
+                    dl,
+                    armd::rt_core::requests::actions::ActionSubmit::InstallChild {
+                        write: &write,
+                        prepared_boot: late_stamp.boot,
+                        check_workspace_revision: true,
+                        calibration_revision: None,
+                        grasp_setup_revision: None,
+                        gripper_calib_revision: None,
+                        power_budget_revision: None,
+                    },
+                )
+                .expect("submit late prepared child");
+            let wait_dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                exec.pump_broker_replies();
+                if let Ok(r) = rx.try_recv() {
+                    break r;
+                }
+                assert!(Instant::now() < wait_dl, "timed out waiting for late child reply");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    let mut changed_duration = late_slot.clone();
+    let Primitive::Action(StagedAction::Joint { duration_s, .. }) = &mut changed_duration.primitive else {
+        panic!("expected the prepared joint child");
+    };
+    *duration_s += 0.05;
+    let bad_reply = submit_child(changed_duration).await;
+    assert!(
+        matches!(bad_reply, Reply::Refused { code: "PLAN_STALE", .. }),
+        "V1: changing a live child's certified duration must refuse, got {bad_reply:?}"
+    );
+    let before_cancel = sup.hub().latest().expect("published child refusal");
+    assert!(!before_cancel.rt.owner.motion_active);
+    assert_eq!(before_cancel.rt.owner.macro_state.child_seq, m_alive.child_seq);
+
     // Now cancel the macro BEFORE delivering the already-prepared PlanSlot!
     mctx.finish(
         armd::rt_core::requests::actions::FinishState::Cancelled,
@@ -1309,35 +1359,7 @@ async fn v1_child_cartesian_approach_certified_and_late_result_cannot_arm_cancel
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let write_late = |slot: &mut armd::rt_core::ops::PlanSlot| {
-        *slot = late_slot.clone();
-    };
-    let (_req_id, mut rx) = exec
-        .submit_internal_action(
-            armd::rt_core::broker::ClientId(late_stamp.admission.connection_id),
-            0,
-            late_stamp.broker_authority(),
-            dl,
-            armd::rt_core::requests::actions::ActionSubmit::InstallChild {
-                write: &write_late,
-                prepared_boot: late_stamp.boot,
-                check_workspace_revision: true,
-                calibration_revision: None,
-                grasp_setup_revision: None,
-                gripper_calib_revision: None,
-                power_budget_revision: None,
-            },
-        )
-        .expect("submit late prepared child");
-    let wait_dl = Instant::now() + Duration::from_secs(3);
-    let late_reply = loop {
-        exec.pump_broker_replies();
-        if let Ok(r) = rx.try_recv() {
-            break r;
-        }
-        assert!(Instant::now() < wait_dl, "timed out waiting for late child reply");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    let late_reply = submit_child(late_slot).await;
     let after_late_commit = sup.hub().latest().expect("published late-commit release");
     exec.stop_and_join();
     assert!(
@@ -1514,6 +1536,11 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         );
         assert_eq!(b0 + b1_4 + b5_10 + b11_20 + b21_40 + b41_plus, n,
             "V3({label}): every release must appear in the histogram");
+        if k_boxes == 0 {
+            assert_eq!(max_v, 0, "V3({label}): endpoint and point evaluations must stay out of the bisection histogram");
+        } else {
+            assert!(max_in > 0, "V3({label}): the grazing keep-out must exercise bisection");
+        }
         assert!(
             p99 <= caps.parity_sweep_fks,
             "V3({label}): p99={p99} exceeded bisection cap {}",
