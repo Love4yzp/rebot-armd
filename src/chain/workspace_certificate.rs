@@ -217,6 +217,7 @@ fn cartesian_digest<const N: usize>(samples: &[[f32; N]], params: &[f64], dof: u
 }
 
 impl ReturnCertificate {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn matches_staged_quintic(&self, start: &[f32], v0: &[f32], target: &[f32], duration: f64) -> bool {
         self.curve == CertCurveKind::Quintic && start.len() == v0.len() && start.len() == target.len()
             && self.binding == Some(quintic_digest(duration, start.len(),
@@ -2165,8 +2166,9 @@ impl WorkspaceEvaluator<'_> {
             self.materialize_failure_rt(&vf)
         })
         .map(|mut cert| {
-            cert.binding = Some(quintic_digest(traj.duration, dof,
-                traj.polynomials.iter().map(|p| [p.p0, p.v0, p.a_start, p.p1, p.v1, p.a_end])));
+            let arm_dof = self.model.arm_dof().min(dof);
+            cert.binding = Some(quintic_digest(traj.duration, arm_dof,
+                traj.polynomials[..arm_dof].iter().map(|p| [p.p0, p.v0, p.a_start, p.p1, p.v1, p.a_end])));
             cert
         })
     }

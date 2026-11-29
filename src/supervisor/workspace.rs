@@ -1024,14 +1024,18 @@ impl SupervisorInner {
         use crate::chain::workspace_certificate::{QUINTIC_START_TOL_RAD, QUINTIC_START_VEL_TOL_RAD_S};
         let within = |live: &[f32], nominal: &[f32], tol: f32| live.iter().zip(nominal)
             .all(|(&a, &b)| (f64::from(a) - f64::from(b)).abs() <= f64::from(tol));
-        if !within(post_q, start, QUINTIC_START_TOL_RAD)
-            || !within(start_vel, staged_v0, QUINTIC_START_VEL_TOL_RAD_S)
+        let arm_dof = self.config.arm_dof().min(dof);
+        if !within(&post_q[..arm_dof], &start[..arm_dof], QUINTIC_START_TOL_RAD)
+            || !within(&start_vel[..arm_dof], &staged_v0[..arm_dof], QUINTIC_START_VEL_TOL_RAD_S)
         { return Err(MeasuredStartFenceErr::PlanStale); }
         if self.workspace_policy().is_none() { return Ok(()); }
-        let cert = return_cert.filter(|c| tgt == target && c.matches_staged_quintic(start, staged_v0, target, duration_s))
+        let cert = return_cert.filter(|c| tgt == target && c.matches_staged_quintic(&start[..arm_dof], &staged_v0[..arm_dof], &target[..arm_dof], duration_s))
             .ok_or(MeasuredStartFenceErr::PlanStale)?;
         let cert_meas = measured_start.map_or(&start[..dof], |m| &m[..dof]);
-        self.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &start[..dof], &tgt[..dof], expected_child, "sweep")
+        let mut curve_start = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        curve_start[..dof].copy_from_slice(post_q);
+        curve_start[..arm_dof].copy_from_slice(&start[..arm_dof]);
+        self.check_measured_start_bridge_rt(Some(cert), crate::chain::CertCurveKind::Quintic, cert_meas, &curve_start[..dof], &tgt[..dof], expected_child, "sweep")
     }
 
     /// Zero-allocation install-time fence checking the 20 mrad ceiling, certifying the live

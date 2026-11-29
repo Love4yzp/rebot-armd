@@ -361,3 +361,27 @@ fn executor_certifies_and_installs_outside_start_returns() {
         }
     }
 }
+
+#[test]
+fn gripper_velocity_remains_live_outside_the_arm_curve_binding() {
+    use armd::rt_core::requests::actions::prepare_saved_pose;
+    let mut rt = common::sim_at(base_cfg(), &INSPECT);
+    rt.rt_executor_owned = true;
+    rt.prewarm_rt_buffers();
+    let mut target = INSPECT;
+    target[0] += 0.04;
+    armd::poses::save(&mut rt, &json!({"name":"arm_only", "positions":target})).unwrap();
+    let adm = rt.current_admission_stamp();
+    let snap = ActionSnapshot::from_inner(&rt, adm, Instant::now() + DEFAULT_ACTION_DEADLINE);
+    let prep = prepare_saved_pose(&snap, &json!({"name":"arm_only"})).unwrap();
+    let mut slot = prep.to_plan_slot(None).unwrap();
+    let Primitive::Action(StagedAction::Joint { v0, .. }) = &mut slot.primitive else {
+        panic!("expected joint action");
+    };
+    v0[6] = -0.01;
+    let reply = submit_and_step_slot(&mut rt, PreparedActionKind::MoveToPose, adm.request_id, slot);
+    assert!(matches!(reply, Reply::Ack { action: Some(_), .. }), "arm-only certificate should install: {reply:?}");
+    let Some(motion::Reference::Quintic(traj)) = rt.active_trajectory.as_ref().map(|a| &a.reference)
+    else { panic!("expected quintic"); };
+    assert_eq!(traj.polynomials[6].v0, 0.0);
+}
