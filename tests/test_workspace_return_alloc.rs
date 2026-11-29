@@ -498,8 +498,15 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
     };
     ws.box_max_m[0] = (start_max_x - 0.010) as f32;
 
+    let max_x = |q: &[f32]| {
+        let pose = cfg.arm_model.fk_f32(q).unwrap();
+        check_pts.iter().map(|c| pose.transform_point(&c.map(f64::from))[0]).fold(pose.p[0], f64::max)
+    };
     let mut q_neutral = q_start;
-    q_neutral[6] += 0.05;
+    q_neutral[1] += 0.01;
+    if max_x(&q_neutral) >= start_max_x {
+        q_neutral[1] = q_start[1] - 0.01;
+    }
     let mut inner = SupervisorInner::new(cfg.clone());
     inner.lease_enabled = false;
     inner.rt_executor_owned = true;
@@ -544,18 +551,17 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         approach_then: None,
         checked_joints: None,
     });
-    let ev_slots = armd::chain::WorkspaceEvaluator::new_with_tcp(
+    let eval = armd::chain::WorkspaceEvaluator::new_with_tcp(
         &cfg.arm_model, cfg.workspace.as_ref().unwrap(), &cfg.camera_mount, cfg.tcp_offset,
-    ).total_slots as u16;
-    let mut cert = armd::chain::ReturnCertificate::empty(
-        armd::chain::CertCurveKind::Quintic,
-        inner.workspace_revision,
-        inner.safety.epoch_id(),
-        7,
-    )
-    .with_identity(snap.stamp.admission.stop_gen, 0, 0);
-    cert.num_slots = ev_slots;
-    slot.return_cert = Some(cert);
+    );
+    let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
+        &q_start, &[0.0; 7], &q_neutral, &[0.0; 7], 0.4,
+    ).unwrap();
+    let cert = eval.certify_rebuilt_quintic_from_measured(
+        Some(&q_start), &traj, inner.workspace_revision, inner.safety.epoch_id(), "plan",
+    ).unwrap();
+    slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, 0, 0));
+    inner.measured_positions.copy_from_slice(&q_neutral);
     slot.measured_start = Some(start_arr);
     let (mut pw, pr) = plan_slots(1, PlanSlot::default);
     let h = pw.stage(|dst| *dst = slot).unwrap();
