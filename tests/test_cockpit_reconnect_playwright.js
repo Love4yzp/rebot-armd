@@ -14,7 +14,9 @@
 // - observations without a boolean is_torqued are not accepted: the warning stays, no arm-state notice,
 //   the backoff is not reset;
 // - the lost status counts down to the next retry and "reconnect now" retries at once;
-// - phone expert layout (400 px): the header badge carries the warning.
+// - phone expert layout (400 px): the header badge carries the warning;
+// - armd restart on the same port (new boot_id): the release notice names the restart for the page that held
+//   control and for a read-only viewer, from fresh telemetry, and no acquire_lease is sent before "Take control".
 // Screenshots (zh) and the page console go to SHOT_DIR (default: a temp dir).
 // Run: cargo build --bin armd && node tests/test_cockpit_reconnect_playwright.js
 'use strict';
@@ -194,24 +196,26 @@ const gapsOf = (times) => times.slice(1).map((t, i) => t - times[i]);
 async function main() {
   fs.mkdirSync(SHOT_DIR, { recursive: true });
   const port = await freePort();
-  const armd = await startArmd(port);
+  const armd = { cur: await startArmd(port) };
+  // Stops armd and starts a new armd process (a new boot_id) on the same port.
+  armd.restart = async () => { const old = armd.cur; armd.cur = null; await old.stop(); armd.cur = await startArmd(port); };
   let browser = null, cp = null;
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROME || undefined, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
     cp = await openCockpit(browser, port);
-    await scenarios(browser, port, cp);
+    await scenarios(browser, port, cp, armd);
   } finally {
     if (cp) await cp.ctx.close().catch(() => {});
     if (browser) await browser.close().catch(() => {});
-    await armd.stop();
+    if (armd.cur) await armd.cur.stop();
   }
 }
 
-// ONLY=silent,resume,torque,countdown,phone,armtext runs just those cases (skips 1-4); default: all.
+// ONLY=silent,resume,torque,countdown,phone,armtext,restart runs just those cases (skips 1-4); default: all.
 const ONLY = process.env.ONLY ? new Set(process.env.ONLY.split(',')) : null;
 const want = (name) => !ONLY || ONLY.has(name);
 
-async function scenarios(browser, port, cp) {
+async function scenarios(browser, port, cp, armd) {
   const { page, link, attempts } = cp;
   if (ONLY) await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
   if (!ONLY) {
@@ -306,6 +310,7 @@ async function scenarios(browser, port, cp) {
   if (want('countdown')) await countdownAndReconnectNow(page, link, attempts, cp.acquires);
   if (want('phone')) await phoneExpert(browser, port);
   if (want('armtext')) { await live(page); await armTextCases(page, port, link); }
+  if (want('restart')) await armdRestart(browser, port, cp, armd);
 
   assert.deepEqual(cp.pageErrors, [], 'page errors');
   const errors = cp.consoleLines.filter((l) => l.startsWith('error:'));
@@ -463,6 +468,81 @@ async function armTextCases(page, port, link) {
   } finally {
     otherWs.close();
     await waitFor(async () => (await getObs(port)).lease_holder === null, { timeoutMs: 5000, intervalMs: 50, label: 'other client lease released' }).catch(() => {});
+  }
+}
+
+// 10. armd restarts on the same port. The page that held control and a read-only viewer both get the restart
+//     notice once the new armd's telemetry arrives (its boot_id differs from the one they saw first); the
+//     arm state comes from the new armd; no acquire_lease is sent until "Take control" (exactly one then).
+const RESTART_ZH = 'armd 已重启，之前的控制权已释放。', RESTART_EN = 'armd restarted. Any previous control was released.';
+async function armdRestart(browser, port, cp, armd) {
+  const { page } = cp;
+  await live(page);
+  await page.evaluate(() => setLang('zh'));
+  if (await page.evaluate(() => S.leaseGeneration == null)) {
+    await page.evaluate(() => acquireLeaseDirect());
+    await page.waitForFunction(() => S.leaseGeneration != null, null, { timeout: 5000 });
+  }
+  const viewer = await openCockpit(browser, port);
+  try {
+    await viewer.page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
+    await live(viewer.page);
+    await viewer.page.evaluate(() => setLang('en'));
+    const before = await page.evaluate(() => S.bootId);
+    assert.match(before || '', /^[0-9a-f]{16}$/, `boot id before restart: ${before}`);
+    assert.equal(await viewer.page.evaluate(() => S.bootId), before, 'viewer saw the same armd run');
+    assert.equal(await viewer.page.evaluate(() => S.leaseReleased), null, 'viewer: no notice before the restart');
+
+    const tRestart = Date.now(), c0 = [cp.consoleLines.length, viewer.consoleLines.length];
+    await armd.restart();
+    const fresh = await getObs(port);
+    for (const p of [page, viewer.page]) {
+      await live(p, 30000);
+      await p.waitForFunction(() => !document.getElementById('lease-released').hidden, null, { timeout: 4000 });
+    }
+    // REST requests the pages sent while no armd listened fail with "connection refused"; nothing else may fail.
+    const refused = 'error: Failed to load resource: net::ERR_CONNECTION_REFUSED';
+    [cp.consoleLines, viewer.consoleLines].forEach((lines, i) => {
+      const kept = lines.slice(c0[i]).filter((l) => l !== refused);
+      lines.splice(c0[i], lines.length - c0[i], ...kept);
+    });
+    const after = await page.evaluate(() => S.bootId);
+    assert(after && after !== before, `boot id after restart: ${before} -> ${after}`);
+    assert.equal(await viewer.page.evaluate(() => S.bootId), after);
+
+    const rel = await releaseNotice(page);
+    const wantArm = fresh.is_torqued ? TORQUED_ZH : TORQUE_OFF_ZH;
+    assert(rel.txt.startsWith(RESTART_ZH) && rel.txt.includes(wantArm) && rel.txt.includes('重新获取控制权'), `restart notice (zh): ${rel.txt}`);
+    const ls = await leaseStatus(page);
+    assert(ls.cls.includes('is-released') && !ls.cls.includes('is-lost'), `lease status after restart: ${JSON.stringify(ls)}`);
+    assert.equal(await page.evaluate(() => document.getElementById('btn-retake').disabled), false, 'retake enabled after restart');
+    await page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_zh.png') });
+    await page.evaluate(() => setLang('en'));
+    await page.waitForFunction((t) => document.getElementById('lease-released-txt').textContent.trim().startsWith(t), RESTART_EN, { timeout: 2000 });
+    const relEn = await releaseNotice(page);
+    assert(relEn.txt.includes('Check the arm, then click "Take control"'), `restart notice (en): ${relEn.txt}`);
+    await page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_en.png') });
+    await page.evaluate(() => setLang('zh'));
+
+    const relV = await releaseNotice(viewer.page);
+    assert(!relV.hidden && relV.txt.startsWith(RESTART_EN), `read-only viewer restart notice: ${JSON.stringify(relV)}`);
+    await viewer.page.screenshot({ path: path.join(SHOT_DIR, 'w2boot_restart_notice_viewer_en.png') });
+
+    await sleep(2000);
+    assert.equal(cp.acquires(tRestart).length, 0, 'acquire_lease after the restart before explicit retake');
+    assert.equal(viewer.acquires(tRestart).length, 0, 'viewer acquire_lease after the restart');
+    assert.equal(await page.evaluate(() => S.leaseGeneration), null);
+    const tRetake = Date.now();
+    await page.click('#btn-retake');
+    await page.waitForFunction(() => S.leaseGeneration != null && document.getElementById('lease-released').hidden, null, { timeout: 5000 });
+    const acq = cp.acquires(tRetake);
+    assert.equal(acq.length, 1, 'one acquire_lease after explicit retake');
+    assert.equal(acq[0].json.force, false);
+    assert.deepEqual(viewer.pageErrors, [], 'viewer page errors');
+    assert.deepEqual(viewer.consoleLines.filter((l) => l.startsWith('error:')), [], 'viewer console errors');
+    log(`PASS armd restart: boot ${before} -> ${after}, notice "${rel.txt}", viewer "${relV.txt}", 0 acquire_lease until retake, then 1`);
+  } finally {
+    await viewer.ctx.close().catch(() => {});
   }
 }
 
