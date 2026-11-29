@@ -40,6 +40,7 @@ struct Counts {
     motion: AtomicUsize,
     enable: AtomicUsize,
     disable: AtomicUsize,
+    process_exit: AtomicUsize,
     exchanges: AtomicUsize,
 }
 
@@ -145,6 +146,21 @@ impl ArmDriver for Driver {
         Ok(HoldPassReport::empty(targets.len()))
     }
 
+    fn begin_disable_torque_budgeted(
+        &mut self,
+        kind: armd::driver::DisableKind,
+        _: u16,
+    ) -> Result<armd::driver::TorqueProgress, ArmDriverError> {
+        if kind
+            == (armd::driver::DisableKind::DisableProtective {
+                reason: armd::driver::DisableProtectiveReason::ProcessExit,
+            })
+        {
+            self.counts.process_exit.fetch_add(1, Ordering::Relaxed);
+        }
+        self.begin_torque(false)
+    }
+
     fn set_torque(&mut self, on: bool) -> Result<(), ArmDriverError> {
         let count = if on {
             &self.counts.enable
@@ -244,6 +260,7 @@ fn assert_no_commands(counts: &Counts) {
     assert_eq!(counts.motion.load(Ordering::Relaxed), 0);
     assert_eq!(counts.enable.load(Ordering::Relaxed), 0);
     assert_eq!(counts.disable.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.process_exit.load(Ordering::Relaxed), 0);
 }
 
 async fn time_out_driver(refuse_preflight: bool, inspect_hung: bool) {
@@ -471,6 +488,7 @@ async fn restore_panic_keeps_custody_and_second_shutdown_signal_permits_process_
         armd::supervisor::PanicDisableOutcome::Confirmed,
     );
     assert_eq!(counts.disable.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.process_exit.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -514,6 +532,67 @@ async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() 
         .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(1))
         .await;
     assert_eq!(outcome, armd::supervisor::PanicDisableOutcome::Confirmed);
+}
+
+#[test]
+fn damiao_identity_exchange_returning_late_cannot_start_the_next_register_read() {
+    use armd::transport::{CanFrame, CanTransport, TransportError};
+
+    #[derive(Default)]
+    struct Wire {
+        cutoff: Option<Instant>,
+        frames: Vec<CanFrame>,
+    }
+
+    struct Bus(Arc<Mutex<Wire>>);
+
+    impl CanTransport for Bus {
+        fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+            let mut wire = self.0.lock().unwrap();
+            if let Some(cutoff) = wire.cutoff {
+                wire.frames.push(*frame);
+                if wire.frames.len() == 1 {
+                    std::thread::sleep(
+                        cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+                    );
+                }
+            }
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<CanFrame, TransportError> {
+            Err(TransportError::WouldBlock)
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    let config = ArmConfig::rebot_dm();
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let driver = armd::driver::DamiaoArmDriver::new(
+        Bus(wire.clone()),
+        (1..=config.dof as u16).collect(),
+        config.expected_timeout_counts.clone().unwrap(),
+    )
+    .unwrap();
+    let supervisor = ArmSupervisor::new(config).with_driver(Box::new(driver));
+    let status = supervisor.legacy_safe_hold_control();
+    status.request_startup_timeout_restore();
+    let cutoff = Instant::now() + Duration::from_millis(100);
+    wire.lock().unwrap().cutoff = Some(cutoff);
+    supervisor.run_legacy_startup_restore(cutoff);
+    let mut wire = wire.lock().unwrap();
+    wire.cutoff = None;
+    assert_eq!(
+        wire.frames.as_slice(),
+        &[armd::protocol::damiao::build_read_register_frame(
+            1,
+            armd::protocol::damiao::RID_ESC_ID,
+        )]
+    );
+    let report = status.startup_timeout_restore.get().unwrap();
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    assert!(!report.disarmed_confirmed);
 }
 
 const K92: &str =
