@@ -240,7 +240,7 @@ fn write_exec(path: &Path, body: &str) {
 
 /// Run the real `armd` binary with captured argv (swapping `--port` only when `override_port` is
 /// requested) and assert it exits non-zero without arming `--test-fail-executor-startup`.
-fn assert_armd_disarmed(argv: &[String], override_port: bool) -> String {
+fn assert_armd_disarmed(argv: &[String], override_port: bool, config_path: &Path) -> String {
     let mut args = argv.to_vec();
     if override_port {
         if let Some(pos) = args.iter().position(|a| a == "--port") {
@@ -257,7 +257,9 @@ fn assert_armd_disarmed(argv: &[String], override_port: bool) -> String {
     if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
         cmd.env("LD_LIBRARY_PATH", ld);
     }
-    cmd.env("RUST_LOG", "info");
+    cmd.env("RUST_LOG", "info")
+        .env("ARMD_APP_CONFIG", config_path)
+        .env("ARMD_BIND_HOST", "invalid-before-bind");
     let mut child = cmd
         .args(&args)
         .stdin(Stdio::null())
@@ -312,7 +314,6 @@ fn k92_start_and_restart_preserve_metacharacters_spaces_and_embedded_d2_tokens()
         http_meta,
     ];
     expected.extend(h.expected_tail());
-    expected.extend(["--owner".into(), "executor".into()]);
 
     let (pid1, argv1) = h.capture_argv("start");
     assert_eq!(argv1, expected, "start argv must match exact single tokens");
@@ -325,13 +326,20 @@ fn k92_start_and_restart_preserve_metacharacters_spaces_and_embedded_d2_tokens()
         !argv2.iter().any(|t| t == "--test-fail-executor-startup"),
         "embedded D2 spelling must never split into a standalone flag: {argv2:?}"
     );
-    let out_port = assert_armd_disarmed(&argv2, false);
+    let out_port = assert_armd_disarmed(&argv2, false, &h.config_path);
     assert!(out_port.contains("Invalid port"), "expected invalid port rejection: {out_port}");
-    let out_follower = assert_armd_disarmed(&argv2, true);
+    let out_follower = assert_armd_disarmed(&argv2, true, &h.config_path);
     assert!(
         out_follower.contains(&expected[1].replace('"', "\\\"")),
         "expected intact metacharacter follower string in armd rejection: {out_follower}"
     );
+
+    // Use a valid follower and port to reach owner resolution with the same saved file.
+    let mut owner_argv = argv2;
+    owner_argv[1] = "rebot-dm".into();
+    let out = assert_armd_disarmed(&owner_argv, true, &h.config_path);
+    assert!(out.contains("effective=executor reason=explicit_config"), "{out}");
+    assert!(out.contains("Invalid ARMD_BIND_HOST"), "{out}");
 }
 
 #[test]
@@ -353,7 +361,6 @@ fn k92_embedded_and_standalone_d2_spellings_keep_d2_disarmed_on_start_and_restar
         "8765".into(),
     ];
     want_embedded.extend(h.expected_tail());
-    want_embedded.extend(["--owner".into(), "executor".into()]);
 
     let (p1, a1) = h.capture_argv("start");
     assert_eq!(a1, want_embedded);
@@ -361,7 +368,9 @@ fn k92_embedded_and_standalone_d2_spellings_keep_d2_disarmed_on_start_and_restar
     assert_ne!(p1, p2);
     assert_eq!(a2, want_embedded);
     assert!(!a2.iter().any(|t| t == "--test-fail-executor-startup"));
-    assert_armd_disarmed(&a2, true);
+    let out = assert_armd_disarmed(&a2, true, &h.config_path);
+    assert!(out.contains("effective=executor reason=explicit_config"), "{out}");
+    assert!(out.contains("Invalid ARMD_BIND_HOST"), "{out}");
 
     // Standalone D2 spelling saved directly as serial_port (with valid rebot-dm + executor):
     h.write_config(&serde_json::json!({
@@ -381,11 +390,10 @@ fn k92_embedded_and_standalone_d2_spellings_keep_d2_disarmed_on_start_and_restar
         "8765".into(),
     ];
     want_standalone_port.extend(h.expected_tail());
-    want_standalone_port.extend(["--owner".into(), "executor".into()]);
 
     let (_, a3) = h.capture_argv("restart");
     assert_eq!(a3, want_standalone_port);
-    let out3 = assert_armd_disarmed(&a3, true);
+    let out3 = assert_armd_disarmed(&a3, true, &h.config_path);
     assert!(out3.contains("Missing value for --follower-port"), "{out3}");
 
     // Standalone D2 spelling saved across follower_model, serial_port, and port:
@@ -408,7 +416,7 @@ fn k92_embedded_and_standalone_d2_spellings_keep_d2_disarmed_on_start_and_restar
 
     let (_, a4) = h.capture_argv("restart");
     assert_eq!(a4, want_all_standalone);
-    let out4 = assert_armd_disarmed(&a4, false);
+    let out4 = assert_armd_disarmed(&a4, false, &h.config_path);
     assert!(out4.contains("Missing value for --follower"), "{out4}");
 }
 
@@ -434,7 +442,6 @@ fn k92_trims_surrounding_whitespace_on_numeric_config_in_final_argv() {
         "8765".into(),
     ];
     want_start.extend(h.expected_tail());
-    want_start.extend(["--owner".into(), "executor".into()]);
 
     let (p1, a1) = h.capture_argv("start");
     assert_eq!(a1, want_start, "surrounding whitespace on port must be trimmed in final argv");
@@ -467,9 +474,10 @@ fn k92_trims_surrounding_whitespace_on_numeric_config_in_final_argv() {
     want_ephemeral[5] = "0".into();
     let (_, a_eph) = h.capture_argv("restart");
     assert_eq!(a_eph, want_ephemeral, "surrounding whitespace on numeric port 0 must be trimmed");
-    let out_eph = assert_armd_disarmed(&a_eph, false);
+    let out_eph = assert_armd_disarmed(&a_eph, false, &h.config_path);
     assert!(!out_eph.contains("Invalid port"), "trimmed port must parse in armd: {out_eph}");
-    assert!(out_eph.contains("can_missing0"), "armd must proceed past port parsing to CAN open: {out_eph}");
+    assert!(out_eph.contains("effective=executor reason=explicit_config"), "{out_eph}");
+    assert!(out_eph.contains("Invalid ARMD_BIND_HOST"), "{out_eph}");
 
     h.write_config(&serde_json::json!({
         "arm": {

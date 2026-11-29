@@ -600,6 +600,7 @@ Object.assign(I18N.zh, {
   'owner.banner.failed.sub_generic': '原因：{reason}。控制接口当前不可用。下一步：查看 armd 日志排查执行器启动失败原因；如需切回 legacy 维护模式，请在应用配置中将 arm.armd_owner 设为 legacy 并重启 armd。',
   'owner.banner.transferring.title': '控制循环正在切换中',
   'owner.banner.transferring.sub': '原因：{reason}。请稍候片刻；若长时间未恢复，请查看 armd 日志并重启服务。',
+  'owner.shutdown.warning': '停止 armd 会在任何姿态下关闭电机。请先支撑机械臂。',
   'owner.banner.startup_fallback.title': '执行器启动失败，已回退到 legacy 保持状态：{reason}',
   'owner.banner.startup_fallback.sub': '当前由传统控制循环维持运行。下一步：查看 armd 日志排查执行器启动失败原因；如需保持在 legacy 维护模式，可在应用配置（rebot-teleop.config.json）中将 arm.armd_owner 设为 legacy。',
   'owner.banner.auto_fallback.title': '已自动回退到 legacy 控制循环：{reason}',

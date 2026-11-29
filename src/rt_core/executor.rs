@@ -82,9 +82,11 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
     + 2;
 
 mod owner;
+#[cfg(unix)]
+pub use owner::StartupDeviceLock;
 pub use owner::{
     check_executor_profile_eligibility, is_executor_qualified_follower, resolve_startup_owner,
-    validate_startup_owner, OwnerSource, RequestedRtOwner, ResolvedStartupOwner, RtOwner,
+    validate_startup_owner, OwnerSource, RequestedRtOwner, ResolvedStartupOwner, RtOwner, StartupOwnerSource,
 };
 
 mod stats;
@@ -111,6 +113,8 @@ mod lifecycle;
 mod servo_dispatch;
 mod handle;
 mod startup;
+pub(crate) mod startup_restore;
+pub use startup_restore::STARTUP_RESTORE_BUDGET;
 mod teardown;
 mod control_state;
 mod control_persist;
@@ -140,6 +144,9 @@ use servo_dispatch::ServoStreamReplySink;
 pub use handle::RtExecutorHandle;
 pub(crate) use startup::{spawn_executor, SpawnExecutorError, StartupReadyPayload};
 pub(crate) use startup::StartupGate;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use startup::StartupRaceHooks;
 use startup::{push_offload_no_rt_free, StartupAbortGuard};
 pub(crate) use teardown::{core_is_confirmed_disarmed, core_is_confirmed_disarmed_or_probe_until};
 use teardown::{
@@ -619,9 +626,6 @@ fn control_thread_main_inner(
                 .is_none_or(crate::supervisor_lock::DriverSlot::is_exclusive),
             "RT executor must exclusively own driver without mutex"
         );
-        if let Some(ref mut slot) = core.driver {
-            slot.bind_current_thread();
-        }
         if let Some(return_core) = hooks.fail_init {
             return if return_core {
                 StartupStepOutcome::Recoverable {
@@ -652,6 +656,10 @@ fn control_thread_main_inner(
                 };
             }
         }
+        if startup_gate.is_timed_out() {
+            return StartupStepOutcome::TimedOut;
+        }
+        startup_gate.restore_timeout(core);
         if startup_gate.is_timed_out() {
             return StartupStepOutcome::TimedOut;
         }
@@ -740,6 +748,7 @@ fn control_thread_main_inner(
                     c.shutdown_committed = true;
                     drop(c);
                 }
+                lifecycle.safe_hold.mark_exited();
                 mark_control_exited(&exited, &control_exited_cv, &hub);
             } else {
                 let safe_hold_bufs = safe_hold_bufs_slot.as_mut().expect("safe_hold_bufs initialized");

@@ -1,114 +1,87 @@
 
-/// The `armd_owner` setting in `/userdata/local/apps/rebot-teleop.config.json` (`arm.armd_owner`
-/// or top-level `armd_owner`) omits `--owner` when unset (letting armd resolve `auto`), preserves
-/// caller `ARMD_RT_OWNER` precedence over stored config, forwards explicitly stored
-/// `auto`/`legacy`/`executor` values when `ARMD_RT_OWNER` is unset, and fails closed on invalid
-/// values instead of switching hardware to `auto`. The packaging manifest advertises default `"auto"`.
+/// K92 leaves saved startup owner selection to armd and preserves the caller's environment.
 #[cfg(unix)]
 #[test]
 fn init_parses_armd_owner_and_omits_when_unset() {
     let source = include_str!("../../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
-    assert!(source.contains("ARMD_OWNER=\"\""));
-    assert!(
-        !source.contains("unset ARMD_RT_OWNER"),
-        "K92 must preserve ARMD_RT_OWNER so env precedence over config holds"
-    );
-    assert!(source.contains("ARMD_RT_OWNER_TRIMMED=$(printf '%s' \"${ARMD_RT_OWNER:-}\" | tr -d ' \\t\\r\\n')"));
-    assert!(source.contains("if [ -z \"$ARMD_RT_OWNER_TRIMMED\" ]; then"));
-    assert!(source.contains("Invalid arm.armd_owner setting"));
+    assert!(!source.contains("--owner"));
     let parse = init_section(source, "config_shell_vars() {", "\n# 读取 supervisor");
     let launch = init_section(source, "launch_armd() {", "\nstart() {");
+    let argv = init_section(source, "    set -- --follower", "\n    if [ $? -ne 0 ]; then");
     let temp = tempfile::tempdir().unwrap();
-    let cases = [
-        (r#"{"arm":{"follower_model":"rebot-dm"}}"#, "", "", false, false),
-        (r#"{"arm":{"follower_model":"rebot-dm","armd_owner":"auto"}}"#, "auto", "", true, false),
-        (r#"{"arm":{"follower_model":"rebot-dm","armd_owner":"executor"}}"#, "executor", "", true, false),
-        (r#"{"arm":{"follower_model":"rebot-dm","armd_owner":"legacy"}}"#, "legacy", "", true, false),
-        (r#"{"armd_owner":"executor","arm":{"follower_model":"rebot-dm"}}"#, "executor", "", true, false),
-        (r#"{"armd_owner":"executor","arm":{"follower_model":"rebot-dm","armd_owner":"legacy"}}"#, "legacy", "", true, false),
-        (r#"{"arm":{"follower_model":"rebot-dm","armd_owner":"legcay"}}"#, "", "1", false, true),
-    ];
-    for (json_body, want_owner, want_invalid, want_flag, expect_refuse) in cases {
-        let cfg = temp.path().join("config.json");
-        std::fs::write(&cfg, json_body).unwrap();
-        let script = format!(
-            "{parse}\n\
-             unset ARMD_RT_OWNER\n\
-             ARMD_OWNER=''; ARMD_OWNER_INVALID=''; DAEMON_OPTS='--follower rebot-dm'\n\
-             eval \"$(config_shell_vars '{c}')\"\n\
-             if [ -z \"${{ARMD_RT_OWNER:-}}\" ]; then\n\
-               if [ \"$ARMD_OWNER_INVALID\" = 1 ]; then echo REFUSED; exit 0; fi\n\
-               if [ -n \"$ARMD_OWNER\" ]; then DAEMON_OPTS=\"$DAEMON_OPTS --owner $ARMD_OWNER\"; fi\n\
-             fi\n\
-             printf '%s|%s|%s' \"$ARMD_OWNER\" \"$ARMD_OWNER_INVALID\" \"$DAEMON_OPTS\"\n",
-            c = cfg.display()
-        );
-        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
-        assert!(out.status.success(), "{json_body}: {}", String::from_utf8_lossy(&out.stderr));
-        let got = String::from_utf8_lossy(&out.stdout);
-        if expect_refuse {
-            assert_eq!(got.trim(), "REFUSED", "{json_body}");
-        } else {
-            let want_opts = if want_flag {
-                format!("--follower rebot-dm --owner {want_owner}")
-            } else {
-                "--follower rebot-dm".to_string()
-            };
-            assert_eq!(got, format!("{want_owner}|{want_invalid}|{want_opts}"), "{json_body}");
-        }
-    }
-
-    // Verify ARMD_RT_OWNER in environment is preserved through launch_armd and suppresses --owner
-    // from config so env > config precedence holds under K92.
-    let bin = temp.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let (env_log, args_log) = (temp.path().join("owner_env"), temp.path().join("owner_args"));
-    let stub = bin.join("start-stop-daemon");
-    std::fs::write(
-        &stub,
-        format!(
-            "#!/bin/sh\necho \"ARMD_RT_OWNER=${{ARMD_RT_OWNER-unset}}\" > '{}'\necho \"$*\" > '{}'\n",
-            env_log.display(),
-            args_log.display()
-        ),
+    let cfg = temp.path().join("config.json");
+    let stub = temp.path().join("start-stop-daemon");
+    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"${ARMD_RT_OWNER-}\" \"$@\"\n").unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(temp.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
     )
     .unwrap();
-    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let cfg = temp.path().join("config_exec.json");
-    std::fs::write(&cfg, r#"{"arm":{"follower_model":"rebot-dm","armd_owner":"executor"}}"#).unwrap();
-    let env_script = format!(
+    let script = format!(
         "{parse}\n{launch}\n\
-         PATH='{b}':$PATH\n\
-         ARMD_RT_OWNER=legacy; export ARMD_RT_OWNER\n\
-         OPERATOR_PIN=''; ARMD_OWNER=''; ARMD_OWNER_INVALID=''; set -- --follower rebot-dm\n\
-         eval \"$(config_shell_vars '{c}')\"\n\
-         if [ -z \"${{ARMD_RT_OWNER:-}}\" ] && [ -n \"$ARMD_OWNER\" ]; then set -- \"$@\" --owner \"$ARMD_OWNER\"; fi\n\
-         PIDFILE=/tmp/x.pid DAEMON=/usr/local/bin/armd LOGFILE=/dev/null launch_armd \"$@\" || exit 9\n",
-        b = bin.display(),
-        c = cfg.display()
+         PROFILE= PIDFILE=unused DAEMON=armd LOGFILE=/dev/null FOLLOWER_PORT=can_missing0\n\
+         PERSIST_LOG_DIR=off BLACKBOX_DIR=off EPISODES_DIR=off\n\
+         mkdir() {{ :; }}\n\
+         eval \"$(config_shell_vars \"$1\")\"\n\
+         {argv}"
     );
-    let out = Command::new("sh").args(["-c", &env_script]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(std::fs::read_to_string(&env_log).unwrap().trim(), "ARMD_RT_OWNER=legacy");
-    assert!(
-        !std::fs::read_to_string(&args_log).unwrap().contains("--owner"),
-        "K92 must not override ARMD_RT_OWNER with --owner from config"
-    );
+    let cases = [
+        (r#"{}"#, "", "executor", "auto_qualified"),
+        (r#"{"arm":{"armd_owner":"auto"}}"#, "", "executor", "auto_qualified"),
+        (r#"{"arm":{"armd_owner":"executor"}}"#, "", "executor", "explicit_config"),
+        (r#"{"arm":{"armd_owner":"legacy"}}"#, "", "legacy", "explicit_config"),
+        (r#"{"armd_owner":"executor"}"#, "", "executor", "explicit_config"),
+        (r#"{"armd_owner":"executor","arm":{"armd_owner":"legacy"}}"#, "", "legacy", "explicit_config"),
+        (r#"{"arm":{"armd_owner":"executor"}}"#, "legacy", "legacy", "explicit_env"),
+        (r#"{"arm":{"armd_owner":"executor"}}"#, "   ", "executor", "explicit_config"),
+        (r#"{"arm":{"armd_owner":"legcay"}}"#, "", "", ""),
+    ];
+    for (json_body, env_owner, effective, reason) in cases {
+        std::fs::write(&cfg, json_body).unwrap();
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-c", &script, "k92-test"])
+            .arg(&cfg)
+            .env("PATH", &path)
+            .env("FOLLOWER_MODEL", "rebot-dm")
+            .env("PORT", "8765")
+            .env_remove("ARMD_RT_OWNER");
+        let mut armd = Command::new(env!("CARGO_BIN_EXE_armd"));
+        armd.env_clear().env("PATH", &path);
+        if !env_owner.is_empty() {
+            shell.env("ARMD_RT_OWNER", env_owner);
+            armd.env("ARMD_RT_OWNER", env_owner);
+        }
+        let out = shell.output().unwrap();
+        assert!(out.status.success(), "{json_body}: {}", String::from_utf8_lossy(&out.stderr));
+        let capture = String::from_utf8(out.stdout).unwrap();
+        let mut tokens = capture.lines();
+        assert_eq!(tokens.next(), Some(env_owner));
+        let args: Vec<_> = tokens.skip_while(|token| *token != "armd").skip(1).collect();
+        assert_eq!(args.first(), Some(&"--follower"), "{capture}");
+        assert!(!args.contains(&"--owner"), "{capture}");
 
-    // Whitespace-only ARMD_RT_OWNER is treated as unset (matching Rust trim), so stored config applies.
-    let ws_script = format!(
-        "{parse}\n\
-         ARMD_RT_OWNER='   '; export ARMD_RT_OWNER\n\
-         ARMD_OWNER=''; ARMD_OWNER_INVALID=''; DAEMON_OPTS='--follower rebot-dm'\n\
-         eval \"$(config_shell_vars '{c}')\"\n\
-         ARMD_RT_OWNER_TRIMMED=$(printf '%s' \"${{ARMD_RT_OWNER:-}}\" | tr -d ' \\t\\r\\n')\n\
-         if [ -z \"$ARMD_RT_OWNER_TRIMMED\" ] && [ -n \"$ARMD_OWNER\" ]; then DAEMON_OPTS=\"$DAEMON_OPTS --owner $ARMD_OWNER\"; fi\n\
-         printf '%s' \"$DAEMON_OPTS\"\n",
-        c = cfg.display()
-    );
-    let ws_out = Command::new("sh").args(["-c", &ws_script]).output().unwrap();
-    assert!(ws_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&ws_out.stdout), "--follower rebot-dm --owner executor");
+        let out = armd
+            .args(args)
+            .env("ARMD_APP_CONFIG", &cfg)
+            .env("ARMD_BIND_HOST", "invalid-before-bind")
+            .env("RUST_LOG", "info")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{json_body}");
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if effective.is_empty() {
+            assert!(log.contains("legcay"), "{log}");
+        } else {
+            assert!(log.contains(&format!("effective={effective} reason={reason}")), "{log}");
+            assert!(log.contains("Invalid ARMD_BIND_HOST"), "{log}");
+        }
+    }
 
     // Verify the gallery manifest also advertises `armd_owner` with default `auto`.
     let manifest: serde_json::Value = serde_json::from_str(

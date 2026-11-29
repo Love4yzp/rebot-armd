@@ -511,7 +511,7 @@ pub struct LegacyOnlyRoutes {
     pub ws: &'static [&'static str],
 }
 
-/// Lock-free, never-gated owner status returned by `GET /api/v1/owner/status`.
+/// Ungated owner status returned by `GET /api/v1/owner/status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerStatusResponse {
     pub effective_owner: &'static str,
@@ -519,6 +519,18 @@ pub struct OwnerStatusResponse {
     pub owner_reason: &'static str,
     pub is_fallback: bool,
     pub detached_safe_hold: bool,
+    pub alias_reason: Option<&'static str>,
+    pub source_file: Option<std::path::PathBuf>,
+    pub source_key: Option<&'static str>,
+    pub start_state: &'static str,
+    pub safe_hold_state: &'static str,
+    pub safe_hold_reason: Option<&'static str>,
+    pub hold_unconfirmed: bool,
+    pub bus_loss_latched: bool,
+    pub thermal_state: &'static str,
+    pub unheld_axis_mask: u64,
+    pub hung_worker: bool,
+    pub timeout_restore: Option<serde_json::Value>,
     pub legacy_only_routes: LegacyOnlyRoutes,
 }
 
@@ -527,15 +539,97 @@ pub struct OwnerStatusResponse {
 pub async fn get_owner_status(
     State(supervisor): State<Arc<ArmSupervisor>>,
 ) -> Json<OwnerStatusResponse> {
-    let effective = supervisor.effective_owner();
-    let reason = supervisor.owner_reason();
+    let (effective, reason, endpoint) = supervisor.owner_routing_snapshot();
     let owner_str = effective.as_str();
+    use crate::supervisor::WriterEndpoint;
+    let startup = supervisor.legacy_safe_hold_control();
+    let (hold, detached_endpoint) = match endpoint {
+        WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (safe_hold, true),
+        WriterEndpoint::Executor(handle) => (handle.safe_hold_control(), false),
+        WriterEndpoint::Legacy { safe_hold, .. } => (safe_hold, false),
+        WriterEndpoint::Transferring => (startup.clone(), false),
+    };
+    let active = hold.is_active();
+    let exited = hold.is_exited();
+    let detached = !exited && (detached_endpoint || active);
+    let source = startup.startup_owner_source.get();
+    let restore = startup.startup_timeout_restore.get();
+    use crate::rt_core::safe_hold::SafeHoldReason;
+    let hold_reason = match hold.reason() {
+        SafeHoldReason::None => None,
+        SafeHoldReason::ControlPanic => Some("control_panic"),
+        SafeHoldReason::TeardownWhileEnergized => Some("teardown_while_energized"),
+        SafeHoldReason::StartupTimeoutLoser => Some("startup_timeout"),
+        SafeHoldReason::HandbackStalled => Some("handback_stalled"),
+        SafeHoldReason::SessionUncertainState => Some("session_uncertain_state"),
+    };
     Json(OwnerStatusResponse {
         effective_owner: owner_str,
         owner_state: owner_str,
         owner_reason: reason.as_str(),
         is_fallback: reason.is_fallback() || effective == crate::model::EffectiveOwner::Failed,
-        detached_safe_hold: supervisor.has_detached_safe_hold(),
+        detached_safe_hold: detached,
+        alias_reason: None,
+        source_file: source.and_then(|source| source.file.clone()),
+        source_key: source.and_then(|source| source.key),
+        start_state: if restore.is_some_and(|report| report.disarmed_confirmed) {
+            "disarmed_confirmed"
+        } else {
+            "unclassified"
+        },
+        safe_hold_state: if exited {
+            "exited"
+        } else if active {
+            "active"
+        } else if detached {
+            "pending"
+        } else {
+            "inactive"
+        },
+        safe_hold_reason: hold_reason,
+        hold_unconfirmed: hold.holding_unconfirmed(),
+        bus_loss_latched: hold.bus_loss_latched(),
+        thermal_state: if hold.thermal_disable_confirmed() {
+            "disable_confirmed"
+        } else if hold.thermal_tripped() {
+            "tripped"
+        } else {
+            "clear"
+        },
+        unheld_axis_mask: hold.unheld_axis_mask(),
+        hung_worker: hold.startup_worker_hung(),
+        timeout_restore: restore.map(|report| {
+            let outcome = if !report.uncertain.is_empty() {
+                "delivery_uncertain"
+            } else if !report.failed.is_empty() {
+                "interrupted"
+            } else if report.skipped_reason.is_some() {
+                "skipped"
+            } else if !report.disarmed_confirmed {
+                "disarm_unconfirmed"
+            } else if report.written.is_empty() {
+                "already_matches"
+            } else {
+                "writes_submitted"
+            };
+            serde_json::json!({
+                "outcome": outcome,
+                "disarmed_confirmed": report.disarmed_confirmed,
+                "skipped_reason": report.skipped_reason,
+                "overwritten": report.overwritten,
+                "uncertain": report.uncertain,
+                "failed": report.failed,
+                "written": report.written.iter().map(|write| serde_json::json!({
+                    "joint": write.joint,
+                    "joint_name": write.joint_name,
+                    "motor_id": write.motor_id,
+                    "counts": write.counts,
+                    "before": write.before,
+                    "ack": write.ack,
+                    "readback": write.readback,
+                })).collect::<Vec<_>>(),
+            })
+        }),
         legacy_only_routes: LegacyOnlyRoutes {
             rest: crate::api::routes::legacy_only_rest_routes(),
             ws: crate::api::routes::legacy_only_ws_commands(),

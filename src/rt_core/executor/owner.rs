@@ -1,6 +1,13 @@
 //! Startup control-loop owner selection and follower/profile eligibility
 //! (frozen move-only leaf for F-feetech).
 
+#[cfg(unix)]
+#[path = "startup_device.rs"]
+mod startup_device;
+
+#[cfg(unix)]
+pub use startup_device::StartupDeviceLock;
+
 /// Effective startup owner selection for `ArmCore` and the actuator bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtOwner {
@@ -50,6 +57,77 @@ impl OwnerSource {
             Self::Config => crate::model::OwnerReason::ExplicitConfig,
             Self::Default => crate::model::OwnerReason::Default,
         }
+    }
+}
+
+/// Provenance of the startup selection, captured before the control worker starts.
+pub struct StartupOwnerSource {
+    pub source: OwnerSource,
+    pub file: Option<std::path::PathBuf>,
+    pub key: Option<&'static str>,
+}
+
+impl StartupOwnerSource {
+    pub fn read_environment_config() -> Result<Option<(String, Self)>, String> {
+        let path = std::env::var_os("ARMD_APP_CONFIG").unwrap_or_else(|| {
+            "/userdata/local/apps/rebot-teleop.config.json".into()
+        });
+        let display = path.to_string_lossy();
+        let trimmed = display.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        Self::read_saved(std::path::Path::new(&path), true)
+    }
+
+    #[doc(hidden)]
+    pub fn read_saved(path: &std::path::Path, tolerate_malformed: bool) -> Result<Option<(String, Self)>, String> {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("Failed to read app config {} for arm.armd_owner: {error}", path.display())),
+        };
+        let malformed = |detail: &str| {
+            let error = format!("Malformed app config {} while checking arm.armd_owner: {detail}", path.display());
+            if tolerate_malformed {
+                tracing::warn!("{error}; using default owner selection");
+                Ok(None)
+            } else {
+                Err(error)
+            }
+        };
+        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => return malformed(&error.to_string()),
+        };
+        let Some(root) = parsed.as_object() else {
+            return malformed("expected a JSON object");
+        };
+        let nested = match root.get("arm") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(arm) => {
+                let Some(arm) = arm.as_object() else {
+                    return malformed("expected 'arm' to be a JSON object");
+                };
+                arm.get("armd_owner").filter(|value| !value.is_null())
+            }
+        };
+        let (value, key) = match nested {
+            Some(value) => (value, "arm.armd_owner"),
+            None => match root.get("armd_owner").filter(|value| !value.is_null()) {
+                Some(value) => (value, "armd_owner"),
+                None => return Ok(None),
+            },
+        };
+        let Some(owner) = value.as_str() else {
+            return Err(format!("{key} in {} must be 'auto', 'legacy', or 'executor' (got non-string JSON value)", path.display()));
+        };
+        let owner = owner.trim();
+        Ok((!owner.is_empty()).then(|| (owner.to_owned(), Self {
+            source: OwnerSource::Config,
+            file: Some(path.to_owned()),
+            key: Some(key),
+        })))
     }
 }
 

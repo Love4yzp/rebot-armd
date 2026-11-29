@@ -593,6 +593,7 @@ Object.assign(I18N.en, {
   'owner.banner.failed.sub_generic': 'Cause: {reason}. Control endpoints are unavailable. Next step: inspect armd logs for the startup failure, or set arm.armd_owner to "legacy" in app config and restart armd.',
   'owner.banner.transferring.title': 'Control owner is transferring',
   'owner.banner.transferring.sub': 'Cause: {reason}. Wait a moment for transfer to finish; if it stays stuck, inspect armd logs and restart the service.',
+  'owner.shutdown.warning': 'Stopping armd turns the motors off in any pose; support the arm first.',
   'owner.banner.startup_fallback.title': 'RT executor failed to start; fell back to legacy holding: {reason}',
   'owner.banner.startup_fallback.sub': 'The legacy control loop is holding the arm. Next step: inspect armd logs for the startup failure, or set arm.armd_owner to "legacy" in app config (rebot-teleop.config.json) if you intend to stay in legacy maintenance mode.',
   'owner.banner.auto_fallback.title': 'Auto fallback to legacy control loop: {reason}',

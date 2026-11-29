@@ -10,6 +10,9 @@ use armd::SupervisorInner;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
+#[cfg(all(target_os = "linux", feature = "testing"))]
+mod mock_startup_driver;
+
 #[derive(Debug, Default)]
 struct CliArgs {
     follower: Option<String>,
@@ -265,77 +268,10 @@ fn start_blackbox(supervisor: &ArmSupervisor, cli_dir: Option<&str>, system: &ar
     }
 }
 
-const DEFAULT_APP_CONFIG_PATH: &str = "/userdata/local/apps/rebot-teleop.config.json";
-
-/// Reads `arm.armd_owner` (falling back to top-level `armd_owner`) from the app config JSON
-/// (`ARMD_APP_CONFIG`, or `/userdata/local/apps/rebot-teleop.config.json` when present).
-/// Fails closed on unreadable/malformed files or invalid values so a typo (e.g. `"legcay"`)
-/// never silently falls through to `auto` and switches real hardware to `executor`.
+#[cfg(test)]
 fn read_app_config_armd_owner_from_path(path: &std::path::Path) -> Result<Option<String>, String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "Failed to read app config {} for arm.armd_owner: {e}",
-                path.display()
-            ));
-        }
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "Failed to parse app config {} for arm.armd_owner: {e}",
-            path.display()
-        )
-    })?;
-    let root = parsed.as_object().ok_or_else(|| {
-        format!(
-            "App config {} must be a JSON object when checking arm.armd_owner",
-            path.display()
-        )
-    })?;
-    let arm_owner_val = match root.get("arm") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(arm) => {
-            let arm_obj = arm.as_object().ok_or_else(|| {
-                format!(
-                    "App config {} field 'arm' must be a JSON object when checking arm.armd_owner",
-                    path.display()
-                )
-            })?;
-            arm_obj.get("armd_owner").filter(|v| !v.is_null())
-        }
-    };
-    let owner_val = arm_owner_val.or_else(|| root.get("armd_owner").filter(|v| !v.is_null()));
-    let Some(val) = owner_val else {
-        return Ok(None);
-    };
-    let Some(s) = val.as_str() else {
-        return Err(format!(
-            "arm.armd_owner in {} must be 'auto', 'legacy', or 'executor' (got non-string JSON value)",
-            path.display()
-        ));
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
-fn read_app_config_armd_owner() -> Result<Option<String>, String> {
-    if let Some(raw) = std::env::var_os("ARMD_APP_CONFIG") {
-        let s = raw.to_string_lossy();
-        let trimmed = s.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("off")
-            || trimmed.eq_ignore_ascii_case("none")
-        {
-            return Ok(None);
-        }
-        return read_app_config_armd_owner_from_path(std::path::Path::new(&raw));
-    }
-    read_app_config_armd_owner_from_path(std::path::Path::new(DEFAULT_APP_CONFIG_PATH))
+    armd::rt_core::executor::StartupOwnerSource::read_saved(path, false)
+        .map(|saved| saved.map(|(owner, _)| owner))
 }
 
 fn read_env_rt_owner_os(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
@@ -792,7 +728,7 @@ struct StartedControlOwner {
     fallback_error: Option<String>,
 }
 
-fn spawn_legacy_control_loop(
+async fn spawn_legacy_control_loop(
     supervisor: &Arc<ArmSupervisor>,
     period: Duration,
     rt_sched: armd::rt_core::sched::RtSchedConfig,
@@ -807,9 +743,13 @@ fn spawn_legacy_control_loop(
     supervisor.attach_legacy_loop_stats(executor_stats.clone());
     let loop_stats = executor_stats.clone();
     let runtime = tokio::runtime::Handle::current();
+    let deadline = std::time::Instant::now() + armd::rt_core::executor::STARTUP_RESTORE_BUDGET;
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("armd-control".into())
         .spawn(move || {
+            control_supervisor.run_legacy_startup_restore(deadline);
+            let _ = startup_tx.send(());
             let sched = if apply_rt_sched {
                 let s = armd::rt_core::sched::apply_to_current_thread(&rt_sched, &memory_lock);
                 if s.realtime {
@@ -846,6 +786,11 @@ fn spawn_legacy_control_loop(
             );
         })
         .map_err(|e| format!("Failed to spawn legacy control loop thread: {e}"))?;
+    match tokio::time::timeout_at(deadline.into(), startup_rx).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err("Legacy control writer exited during startup".into()),
+        Err(_) => warn!("Legacy startup TIMEOUT restore exceeded its deadline; writer retains custody"),
+    }
     if let Err(e) = executor_stats.spawn_monitor(control_stop.clone()) {
         warn!(
             "Failed to spawn legacy control stats monitor ({e}); continuing with running Legacy control loop"
@@ -875,7 +820,7 @@ async fn start_control_owner_with_hooks(
                 memory_lock,
                 alloc_timing,
                 apply_rt_sched,
-            )?;
+            ).await?;
             Ok(StartedControlOwner {
                 executor_handle: None,
                 legacy_control_stop: Some(stop),
@@ -927,7 +872,7 @@ async fn start_control_owner_with_hooks(
                     // B4: Keep daemon alive while a detached startup loser exclusively holds an
                     // energized/unknown driver in SAFE-HOLD until deliberate process-exit signal.
                     error!(
-                        "RT executor startup failed on follower '{follower}' while detached writer holds driver in SAFE-HOLD ({e}); keeping daemon alive until deliberate shutdown signal without torque-off"
+                        "RT executor startup failed on follower '{follower}' while detached writer holds driver in SAFE-HOLD ({e}); keeping daemon alive pending deliberate process shutdown"
                     );
                     supervisor
                         .set_owner_reason(armd::OwnerReason::StartupFailedDetachedSafeHold)
@@ -961,6 +906,7 @@ async fn start_control_owner_with_hooks(
                         alloc_timing,
                         apply_rt_sched,
                     )
+                    .await
                     .map_err(|leg_err| {
                         format!(
                             "RT executor startup failed ({e}) and legacy fallback control loop failed to start: {leg_err}"
@@ -997,6 +943,15 @@ async fn start_control_owner_for_cli(
         fail_control_spawn: cli.test_fail_executor_startup,
         ..Default::default()
     };
+    #[cfg(feature = "testing")]
+    let hooks = if follower == "mock" {
+        match std::env::var_os("ARMD_MOCK_TEST_STARTUP_DIR") {
+            Some(dir) => mock_startup_gate(std::path::PathBuf::from(dir), hooks)?,
+            None => hooks,
+        }
+    } else {
+        hooks
+    };
     start_control_owner_with_hooks(
         supervisor,
         follower,
@@ -1010,6 +965,39 @@ async fn start_control_owner_for_cli(
         hooks,
     )
     .await
+}
+
+#[cfg(feature = "testing")]
+fn mock_startup_gate(
+    dir: std::path::PathBuf,
+    mut hooks: armd::rt_core::executor::PersistTestHooks,
+) -> Result<armd::rt_core::executor::PersistTestHooks, String> {
+    use std::sync::{atomic::AtomicBool, Condvar, Mutex};
+    let gate = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
+    hooks.pause_in_startup_init = Some(gate.clone());
+    hooks.panic_disable_timeout = Some(Duration::from_secs(3));
+    if dir.join("refuse").exists() {
+        hooks.fail_init = Some(true);
+        hooks.panic_disable_timeout = Some(Duration::from_millis(500));
+    }
+    std::thread::Builder::new()
+        .name("mock-startup-gate".into())
+        .spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < until {
+                if gate.0.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = std::fs::write(dir.join("entered"), b"");
+                    if dir.join("release").exists() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *gate.1.lock().unwrap() = true;
+            gate.2.notify_all();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(hooks)
 }
 
 #[tokio::main]
@@ -1072,20 +1060,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m => warn!("Process memory not locked ({}); MIT tracking, when configured, is refused", m.describe()),
     }
     let follower = cli.follower.as_deref().unwrap_or("mock");
+    #[cfg(not(unix))]
+    if follower == "sim" {
+        return Err("Sim follower requires a Unix host for device-lock custody".into());
+    }
     let env_rt_owner = if cli.owner.is_none() {
         read_env_rt_owner_os(std::env::var_os("ARMD_RT_OWNER").as_deref())?
     } else {
         None
     };
     let config_rt_owner = if cli.owner.is_none() && env_rt_owner.is_none() {
-        read_app_config_armd_owner()?
+        armd::rt_core::executor::StartupOwnerSource::read_environment_config()?
     } else {
         None
     };
     let (requested_owner, _) = armd::rt_core::executor::RequestedRtOwner::resolve(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
-        config_rt_owner.as_deref(),
+        config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     if requested_owner == armd::rt_core::executor::RequestedRtOwner::Executor {
         armd::rt_core::executor::validate_startup_owner(
@@ -1099,7 +1091,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resolved_owner = armd::rt_core::executor::resolve_startup_owner(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
-        config_rt_owner.as_deref(),
+        config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
         follower,
         &config,
     )?;
@@ -1194,6 +1186,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let expected_timeout_counts = config.expected_timeout_counts.clone();
     let supervisor = Arc::new(ArmSupervisor::new(config));
     supervisor.set_owner_reason(resolved_owner.reason).await;
+    let source = config_rt_owner.map(|(_, source)| source).unwrap_or_else(|| {
+        armd::rt_core::executor::StartupOwnerSource {
+            source: resolved_owner.source,
+            file: None,
+            key: Some(resolved_owner.source.as_str()),
+        }
+    });
+    let _ = supervisor.legacy_safe_hold_control().startup_owner_source.set(source);
     // Install the process-wide lock-free/zero-alloc tiered panic coordinator strictly BEFORE
     // mounting or enabling any hardware (FU-PANIC / DRV-F1).
     armd::panic_coord::install_process_panic_coordinator(Arc::clone(
@@ -1258,7 +1258,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(target_os = "linux")]
             {
                 let port = resolved_hw_device.as_deref().unwrap_or("can0");
-                let can = armd::transport::SocketCanTransport::open(port)?;
+                let lock = armd::rt_core::executor::StartupDeviceLock::can(port)?;
+                let can = armd::transport::SocketCanTransport::open_locked(port, lock.into_file())?;
                 if follower == "rebot-dm" {
                     // Strict constructor: enable verifies TIMEOUT on every motor (profile validated above).
                     let mut driver = armd::driver::DamiaoArmDriver::new(
@@ -1299,7 +1300,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(str::to_string)
                 .unwrap_or_else(|| resolve_serial_port(cli.follower_port.as_deref()));
             let baud = 1_000_000;
-            let transport = armd::transport::SerialTransport::open_default(&port, baud)?;
+            let open = || armd::transport::SerialTransport::open_default(&port, baud);
+            #[cfg(target_os = "linux")]
+            let transport = armd::rt_core::executor::StartupDeviceLock::serial(&port)?.open(open)?;
+            #[cfg(not(target_os = "linux"))]
+            let transport = open()?;
             let mut driver = armd::driver::FeetechArmDriver::new(transport, (1..=6).collect())
                 .with_port_name(&port)
                 .with_config(cfg)
@@ -1310,7 +1315,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "fashionstar" | "star-arm102" => {
             let port = resolved_hw_device.as_deref().unwrap_or("/dev/ttyUSB0");
-            let transport = armd::transport::SerialTransport::open_default(port, 115_200)?;
+            let open = || armd::transport::SerialTransport::open_default(port, 115_200);
+            #[cfg(target_os = "linux")]
+            let transport = armd::rt_core::executor::StartupDeviceLock::serial(port)?.open(open)?;
+            #[cfg(not(target_os = "linux"))]
+            let transport = open()?;
             supervisor
                 .set_driver(Box::new(armd::driver::FashionStarArmDriver::new(
                     transport,
@@ -1319,11 +1328,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
             info!("Mounted {} on {}", follower, port);
         }
+        #[cfg(unix)]
         "sim" => {
             let addr = cli.follower_port.as_deref().unwrap_or(armd::sim_driver::DEFAULT_SIM_ADDR);
             let is_feetech = feetech_config.is_some();
-            let driver = armd::sim_driver::SimArmDriver::connect(addr, config_dof)?
-                .with_load_only_feedback(is_feetech);
+            let driver = armd::sim_driver::SimArmDriver::connect_locked(addr, config_dof, |peer| {
+                armd::rt_core::executor::StartupDeviceLock::sim(peer).map(|lock| lock.into_file())
+            })?;
+            let driver = driver.with_load_only_feedback(is_feetech);
             supervisor.set_driver(Box::new(driver)).await;
             if is_feetech {
                 info!("Mounted sim follower (physics simulator at {addr}, SO-ARM Feetech load-only feedback semantics)");
@@ -1331,16 +1343,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 info!("Mounted sim follower (physics simulator at {addr}, B601-DM semantics)");
             }
         }
-        "mock" => info!("Follower configured as mock simulation"),
+        "mock" => {
+            #[cfg(all(target_os = "linux", feature = "testing"))]
+            if let Some(dir) = std::env::var_os("ARMD_MOCK_TEST_STARTUP_DIR") {
+                let disables = std::path::Path::new(&dir).join("disables");
+                if disables.is_file() {
+                    let driver = mock_startup_driver::MockStartupDriver::open(&disables, config_dof)?;
+                    supervisor.try_set_driver(Box::new(driver)).await?;
+                }
+            }
+            info!("Follower configured as mock simulation");
+        }
         _ => unreachable!(),
     }
     let gripper_calib_path = armd::gripper_calib::path_from_env();
     if !pending_calib_commit {
         armd::gripper_calib::load_into(&supervisor, &gripper_calib_path).await;
         if follower == "rebot-dm" {
-            let _ = supervisor.startup_restore_motor_timeout().await;
+            supervisor.legacy_safe_hold_control().request_startup_timeout_restore();
         }
     } else {
+        if follower == "rebot-dm" {
+            let report = armd::driver::StartupTimeoutRestoreReport {
+                skipped_reason: Some("pending calibration commit".into()),
+                ..Default::default()
+            };
+            let _ = supervisor.legacy_safe_hold_control().startup_timeout_restore.set(report);
+        }
         armd::gripper_calib::cleanup_staged_artifacts(&gripper_calib_path);
     }
     // Complete all startup configuration BEFORE transferring ownership or starting the control loop.
@@ -1350,58 +1379,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One owner selected at startup: legacy supervisor-lock loop or the synchronous
     // RT executor OS thread owning `ArmCore` and the bus with zero Tokio entry.
     let alloc_timing = std::env::var("ARMD_ALLOC_TIMING").is_ok_and(|v| v == "1");
-    let started_owner = match mock_owner_test_mode.as_deref() {
-        Some("failed") => {
-            supervisor
-                .force_owner_failed_for_mock_test()
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            warn!("Mock test mode: forced OWNER_FAILED (startup_failed_detached_safe_hold)");
-            StartedControlOwner {
-                executor_handle: None,
-                legacy_control_stop: None,
-                fell_back_to_legacy: false,
-                #[cfg(test)]
-                fallback_error: None,
+    #[cfg(unix)]
+    let signals = {
+        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        futures_util::stream::unfold((sigterm, sigint), |(mut term, mut interrupt)| async move {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = interrupt.recv() => {},
             }
-        }
-        Some("startup_fallback") => {
-            supervisor
-                .set_owner_reason(armd::OwnerReason::StartupFallbackToLegacy)
-                .await;
-            let stop = spawn_legacy_control_loop(
+            Some(((), (term, interrupt)))
+        })
+    };
+    #[cfg(not(unix))]
+    let signals = futures_util::stream::unfold((), |()| async {
+        let _ = tokio::signal::ctrl_c().await;
+        Some(((), ()))
+    });
+    tokio::pin!(signals);
+    use futures_util::StreamExt;
+
+    // Executor startup waits synchronously for its writer. Keep the signal receiver on the
+    // runtime while startup settles on a blocking worker, even with a single runtime worker.
+    let starter = supervisor.clone();
+    let startup_follower = follower.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let mut starting_owner = tokio::task::spawn_blocking(move || runtime.block_on(async move {
+        let supervisor = starter;
+        let follower = startup_follower.as_str();
+        let started = match mock_owner_test_mode.as_deref() {
+            Some("failed") => {
+                supervisor
+                    .force_owner_failed_for_mock_test()
+                    .await?;
+                warn!("Mock test mode: forced OWNER_FAILED (startup_failed_detached_safe_hold)");
+                StartedControlOwner {
+                    executor_handle: None,
+                    legacy_control_stop: None,
+                    fell_back_to_legacy: false,
+                    #[cfg(test)]
+                    fallback_error: None,
+                }
+            }
+            Some("startup_fallback") => {
+                supervisor
+                    .set_owner_reason(armd::OwnerReason::StartupFallbackToLegacy)
+                    .await;
+                let stop = spawn_legacy_control_loop(
+                    &supervisor,
+                    period,
+                    rt_sched,
+                    memory_lock,
+                    alloc_timing,
+                    false,
+                )
+                .await?;
+                warn!("Mock test mode: forced legacy fallback (startup_fallback_to_legacy)");
+                StartedControlOwner {
+                    executor_handle: None,
+                    legacy_control_stop: Some(stop),
+                    fell_back_to_legacy: true,
+                    #[cfg(test)]
+                    fallback_error: None,
+                }
+            }
+            Some(_) => unreachable!("ARMD_MOCK_TEST_OWNER_MODE validated before hardware mount"),
+            None => start_control_owner_for_cli(
                 &supervisor,
+                follower,
+                rt_owner,
                 period,
                 rt_sched,
                 memory_lock,
                 alloc_timing,
-                false,
+                true,
+                armd::rt_core::executor::PanicPolicy::AbortProcess,
+                &cli,
             )
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            warn!("Mock test mode: forced legacy fallback (startup_fallback_to_legacy)");
-            StartedControlOwner {
-                executor_handle: None,
-                legacy_control_stop: Some(stop),
-                fell_back_to_legacy: true,
-                #[cfg(test)]
-                fallback_error: None,
-            }
+            .await?,
+        };
+        Ok::<_, String>(started)
+    }));
+    let mut shutdown_during_startup = false;
+    let started_owner = tokio::select! {
+        biased;
+        _ = signals.next() => {
+            supervisor.revoke_startup_activation();
+            info!("Shutdown signal received during owner startup; activation revoked");
+            shutdown_during_startup = true;
+            starting_owner.await??
         }
-        Some(_) => unreachable!("ARMD_MOCK_TEST_OWNER_MODE validated before hardware mount"),
-        None => start_control_owner_for_cli(
-            &supervisor,
-            follower,
-            rt_owner,
-            period,
-            rt_sched,
-            memory_lock,
-            alloc_timing,
-            true,
-            armd::rt_core::executor::PanicPolicy::AbortProcess,
-            &cli,
-        )
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+        started = &mut starting_owner => started??,
     };
     let legacy_control_stop = started_owner.legacy_control_stop;
     let executor_handle = started_owner.executor_handle;
@@ -1421,26 +1489,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
     });
     let mut server_finished = false;
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
     let mut shutdown_deadline;
     let mut detached_safe_hold_sig_seen = false;
+    let late_startup_close = supervisor.wait_for_late_startup_close();
+    tokio::pin!(late_startup_close);
     loop {
-        tokio::select! {
-            result = &mut server_handle, if !server_finished => {
-                server_finished = true;
-                warn!("HTTP server exited: {:?}", result);
-            }
-            _ = async {
-                #[cfg(unix)]
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = sigterm.recv() => {},
+        if shutdown_during_startup {
+            shutdown_during_startup = false;
+        } else {
+            tokio::select! {
+                _ = &mut late_startup_close => {
+                    server_handle.abort();
+                    info!("Startup writer closed the confirmed-disarmed transport; exiting");
+                    return Ok(());
                 }
-                #[cfg(not(unix))]
-                { let _ = tokio::signal::ctrl_c().await; }
-            } => {}
+                result = &mut server_handle, if !server_finished => {
+                    server_finished = true;
+                    warn!("HTTP server exited: {:?}", result);
+                    continue;
+                }
+                _ = signals.next() => {}
+            }
         }
 
         // B3: Start ONE absolute deadline at daemon shutdown request entry and carry it across
@@ -1448,17 +1517,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_deadline = std::time::Instant::now()
             + armd::supervisor::PANIC_DISABLE_TIMEOUT
             + Duration::from_millis(100);
-        if supervisor.has_detached_safe_hold() {
-            if detached_safe_hold_sig_seen {
-                warn!("Repeated shutdown signal while detached SAFE-HOLD holds driver: proceeding to deliberate ProcessExit protective disable");
-                break;
-            }
-            detached_safe_hold_sig_seen = true;
-            warn!("Shutdown signal received while detached SAFE-HOLD holds driver: arm stays held; send shutdown signal again for deliberate ProcessExit protective disable");
-            continue;
-        }
-        match supervisor.request_shutdown_until(shutdown_deadline).await {
+        match supervisor
+            .request_daemon_shutdown_until(shutdown_deadline, &mut detached_safe_hold_sig_seen)
+            .await
+        {
             Ok(true) => break,
+            Ok(false) if detached_safe_hold_sig_seen => {
+                warn!("Shutdown signal received while detached SAFE-HOLD holds driver: arm stays held; send shutdown signal again for deliberate ProcessExit protective disable");
+            }
             Ok(false) => {
                 warn!("Shutdown refused: hardware disable is not confirmed. Stop is latched; control loop and API remain available. Explicit fault recovery and rearming are required before further motion.");
             }

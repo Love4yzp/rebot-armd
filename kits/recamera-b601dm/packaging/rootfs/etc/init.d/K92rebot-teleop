@@ -80,12 +80,6 @@ STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
 # PIN to /userdata/rebot-teleop/operator.pin (root only) at every start.
 OPERATOR_PIN=""
-# Control-loop owner (arm.armd_owner or top-level armd_owner in rebot-teleop.config.json):
-# unset/empty omits --owner so armd resolves Auto (executor on rebot-dm/mock, legacy otherwise);
-# explicitly stored values ('auto', 'legacy', 'executor') are forwarded.
-ARMD_OWNER=""
-ARMD_OWNER_INVALID=""
-
 CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
 
 # config_shell_vars <config.json>: shell assignments for the settings in the file, each value
@@ -103,12 +97,6 @@ try:
     sec = cfg.get('security', {})
     if 'follower_model' in arm and arm['follower_model']: put('FOLLOWER_MODEL', arm['follower_model'])
     if 'serial_port' in arm and arm['serial_port']: put('FOLLOWER_PORT', arm['serial_port'])
-    owner_raw = arm.get('armd_owner')
-    if owner_raw is None:
-        owner_raw = cfg.get('armd_owner', '')
-    owner = str(owner_raw or '').strip()
-    if owner in ('auto', 'legacy', 'executor'): put('ARMD_OWNER', owner)
-    elif owner: put('ARMD_OWNER_INVALID', '1')
     port = str(cfg.get('port') or '').strip()
     if port: put('PORT', port)
     if 'ap_ssid' in net and net['ap_ssid']: put('AP_SSID', net['ap_ssid'])
@@ -803,7 +791,7 @@ launch_armd() {
         else
             unset ARMD_OPERATOR_PIN
         fi
-        start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
+        ARMD_APP_CONFIG="$CONFIG_JSON" start-stop-daemon -S -b -m -p "$PIDFILE" -a /bin/sh -- -c 'log=$1; shift; exec "$@" >>"$log" 2>&1' sh "$LOGFILE" "$DAEMON" "$@"
     )
 }
 
@@ -886,17 +874,6 @@ start() {
     # armd runs as root; it falls back to stdout only when these cannot be written
     mkdir -p "$PERSIST_LOG_DIR" "$BLACKBOX_DIR" "$EPISODES_DIR" 2>/dev/null || true
     set -- "$@" --log-dir "$PERSIST_LOG_DIR" --blackbox-dir "$BLACKBOX_DIR" --episodes-dir "$EPISODES_DIR"
-    ARMD_RT_OWNER_TRIMMED=$(printf '%s' "${ARMD_RT_OWNER:-}" | tr -d ' \t\r\n')
-    if [ -z "$ARMD_RT_OWNER_TRIMMED" ]; then
-        if [ "$ARMD_OWNER_INVALID" = 1 ]; then
-            echo "[rebot-teleop] Invalid arm.armd_owner setting (use 'auto', 'legacy' or 'executor'); refusing to start"
-            return 1
-        fi
-        if [ -n "$ARMD_OWNER" ]; then
-            set -- "$@" --owner "$ARMD_OWNER"
-        fi
-    fi
-
     if [ "$OPERATOR_PIN_INVALID" = 1 ]; then
         echo "[rebot-teleop] Operator PIN setting ignored (use 4-12 digits); armd writes a random PIN to /userdata/rebot-teleop/operator.pin"
     fi
@@ -1038,6 +1015,7 @@ stop() {
 
     # armd may refuse shutdown while hardware disable is unconfirmed; stop companion
     # processes only after armd exits so a refused stop leaves vision/app intact.
+    echo "Stopping armd turns the motors off in any pose; support the arm first."
     kill -TERM "$PID" 2>/dev/null || return 1
     i=0
     while [ "$i" -lt 16 ]; do
