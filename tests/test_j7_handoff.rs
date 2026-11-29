@@ -229,43 +229,118 @@ fn both_owners_refuse_stale_cartesian_children_before_install() {
     }
 }
 
+fn certificate(
+    inner: &SupervisorInner,
+    input: &PlanInput,
+    path: &JointPath,
+    spec: ChildSpec,
+) -> armd::chain::ReturnCertificate {
+    let ws = input.ws.as_ref().expect("active workspace");
+    WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset)
+        .certify_timed_cartesian_path_from_measured(
+            Some(&inner.measured_positions),
+            path,
+            inner.workspace_revision,
+            input.epoch,
+            "plan",
+        )
+        .unwrap()
+        .with_identity(
+            inner.current_stop_gen(),
+            spec.ticket.parent.0,
+            spec.ticket.child_seq,
+        )
+}
+
+fn certified_slot(
+    inner: &SupervisorInner,
+    start: &[f32],
+    path: &JointPath,
+    spec: ChildSpec,
+    cert: armd::chain::ReturnCertificate,
+) -> PlanSlot {
+    let mut slot = prepare_child_cartesian_slot(start, path, None, spec).unwrap();
+    let Primitive::Action(StagedAction::Cartesian {
+        measured_start,
+        has_measured_start,
+        ..
+    }) = &mut slot.primitive
+    else {
+        unreachable!("expected a staged Cartesian child")
+    };
+    measured_start[..path.dof].copy_from_slice(&inner.measured_positions);
+    *has_measured_start = true;
+    slot.return_cert = Some(cert);
+    slot
+}
+
+fn assert_stale(
+    inner: &SupervisorInner,
+    parent: ActionId,
+    result: Result<armd::rt_core::requests::actions::InstalledMacroChild, ArmError>,
+    case: impl std::fmt::Debug,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(ArmError::Motion(armd::motion::MotionError::PlanStale(_)))
+        ),
+        "{case:?}: expected PLAN_STALE, got {result:?}"
+    );
+    assert!(inner.active_trajectory.is_none());
+    assert_eq!(inner.macro_children(parent.0), Some(0));
+}
+
+#[test]
+fn cartesian_children_refuse_interior_j7_changes() {
+    for owner in [Owner::Legacy, Owner::Executor] {
+        let (mut inner, parent, input, mut path) = fixture(true);
+        inner.rt_executor_owned = matches!(owner, Owner::Executor);
+        let g = inner.config.gripper_index().unwrap();
+        let spec = child_spec(parent, 1);
+        // Ensure an interior sample even when the planner needs only one interval.
+        path.q.insert(1, path.q[0]);
+        path.s.insert(1, path.s[1] / 2.0);
+        let cert = certificate(&inner, &input, &path, spec);
+        path.q[1][g] -= 0.001;
+        let start = &inner.commanded_positions;
+        let payload = match owner {
+            Owner::Legacy => staged(owner, start, input, path, spec, false),
+            Owner::Executor => pin(certified_slot(&inner, start, &path, spec, cert)),
+        };
+        let ctx = OwnerCheckCtx {
+            require_rt_feedback: inner.rt_executor_owned,
+            ..OwnerCheckCtx::for_legacy(&inner)
+        };
+        let deadline = ctx.now + Duration::from_secs(10);
+        let stamp = ActionSnapshot::from_inner(&inner, inner.current_admission_stamp(), deadline)
+            .stamp
+            .for_child(parent, deadline);
+        let result = install_macro_child(&mut inner, &stamp, &ctx, true, payload);
+        assert_stale(&inner, parent, result, owner);
+    }
+}
+
 #[test]
 fn cartesian_child_certificate_binds_arm_samples_and_timing() {
-    for axis in [Some(6), Some(0), None] {
+    for changed_axis in [Some(6), Some(0), None] {
         let (mut inner, parent, input, mut path) = fixture(true);
         inner.rt_executor_owned = true;
+        let g = inner.config.gripper_index().unwrap();
         let spec = child_spec(parent, 1);
-        let ws = input.ws.as_ref().expect("active workspace");
-        let measured = &inner.measured_positions;
-        let cert = WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset)
-            .certify_timed_cartesian_path_from_measured(
-                Some(measured),
-                &path,
-                inner.workspace_revision,
-                input.epoch,
-                "plan",
-            )
-            .unwrap()
-            .with_identity(inner.current_stop_gen(), parent.0, 1);
-        if let Some(axis) = axis {
-            path.q.last_mut().unwrap()[axis] -= 0.001;
-        } else {
-            path.duration += 0.01;
+        let cert = certificate(&inner, &input, &path, spec);
+        let mut start = inner.commanded_positions.clone();
+        match changed_axis {
+            Some(axis) if axis == g => {
+                start[g] -= 0.1;
+                for sample in &mut path.q {
+                    sample[g] = start[g];
+                }
+            }
+            Some(axis) => path.q.last_mut().unwrap()[axis] -= 0.001,
+            None => path.duration += 0.01,
         }
-        let mut slot =
-            prepare_child_cartesian_slot(&inner.commanded_positions, &path, None, spec).unwrap();
-        if let Primitive::Action(StagedAction::Cartesian {
-            measured_start,
-            has_measured_start,
-            ..
-        }) = &mut slot.primitive
-        {
-            measured_start[..path.dof].copy_from_slice(measured);
-            *has_measured_start = true;
-        } else {
-            unreachable!("expected a staged Cartesian child");
-        }
-        slot.return_cert = Some(cert);
+        let slot = certified_slot(&inner, &start, &path, spec, cert);
         let deadline = Instant::now() + Duration::from_secs(10);
         let snap = ActionSnapshot::from_inner(&inner, inner.current_admission_stamp(), deadline);
         let stamp = snap.stamp.for_child(parent, deadline);
@@ -273,24 +348,13 @@ fn cartesian_child_certificate_binds_arm_samples_and_timing() {
             require_rt_feedback: true,
             ..OwnerCheckCtx::for_legacy(&inner)
         };
+        let live_j7 = inner.commanded_positions[g];
         let result = install_macro_child(&mut inner, &stamp, &ctx, true, pin(slot));
-        if axis == Some(6) {
+        if changed_axis == Some(g) {
             assert_eq!(result.unwrap().ticket, spec.ticket);
-            assert_eq!(
-                inner.target_positions[6],
-                path.last()[6],
-                "the child commands J7"
-            );
+            assert_child_output(&mut inner, spec.ticket, &path.last(), live_j7);
         } else {
-            assert!(
-                matches!(
-                    result,
-                    Err(ArmError::Motion(armd::motion::MotionError::PlanStale(_)))
-                ),
-                "axis {axis:?}: {result:?}"
-            );
-            assert!(inner.active_trajectory.is_none());
-            assert_eq!(inner.macro_children(parent.0), Some(0));
+            assert_stale(&inner, parent, result, changed_axis);
         }
     }
 }

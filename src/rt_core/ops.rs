@@ -1571,7 +1571,8 @@ impl CoreOps for SupervisorInner {
         match kind {
             PathKind::Cartesian => {
                 let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], path.samples()));
-                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7)
+                    || (hold_j7.is_none() && !self.cartesian_samples_keep_j7(&start[..n], path.samples())) {
                     return Err("PLAN_STALE");
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1653,7 +1654,8 @@ impl CoreOps for SupervisorInner {
         match kind {
             PathKind::Cartesian => {
                 let hold_j7 = child.and_then(|_| self.cartesian_child_hold_j7(&start[..n], slot.path.samples()));
-                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7) {
+                if !Self::start_matches(&start[..n], &self.commanded_positions, hold_j7)
+                    || (hold_j7.is_none() && !self.cartesian_samples_keep_j7(&start[..n], slot.path.samples())) {
                     return Err(CommitRefusal::code("PLAN_STALE"));
                 }
                 #[cfg(not(target_arch = "wasm32"))]

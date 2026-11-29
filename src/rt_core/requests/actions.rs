@@ -3477,6 +3477,7 @@ pub fn install_move_cartesian(
                 .q
                 .last()
                 .ok_or_else(|| ActionRefusal::new("PLAN_STALE").into_arm_error(inner))?;
+            if !inner.cartesian_samples_keep_j7(&prep.start, &prep.resolved.path.q) { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(inner)); }
             check_measured_fresh(inner, &prep.measured_start, end_q, "plan")
                 .map_err(|r| commit_refusal_to_arm_error(inner, CommitRefusal::code(r.code)))?;
             check_cartesian_path_planning_legacy(inner, &inner.commanded_positions, &prep.resolved.path)?;
@@ -3566,6 +3567,7 @@ fn install_move_cartesian_slot_rt(
     let (post_dof, _) = inner.post_quiesce_commanded_positions(&mut post_q);
     check_start_fresh(&post_q[..post_dof], &start[..dof]).map_err(|r| CommitRefusal::code(r.code))?;
     inner.validate_prepared_joint_path(dof, &slot.path, duration_s)?;
+    if !inner.cartesian_samples_keep_j7(&start[..dof], slot.path.samples()) { return Err(CommitRefusal::code("PLAN_STALE")); }
     let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
     let mut last_buf = [0.0f32; MAX_DOF];
     last_buf[..dof].copy_from_slice(last_slice);
@@ -4797,6 +4799,7 @@ pub fn install_macro_child(
                 .then(|| inner.cartesian_child_hold_j7(&start, &resolved.path.q)).flatten();
             let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, hold_j7)
                 .map_err(|r| r.into_arm_error(inner))?;
+            if hold_j7.is_none() && !inner.cartesian_samples_keep_j7(&start, &resolved.path.q) { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(inner)); }
             check_cartesian_path_planning_legacy(inner, &inner.commanded_positions, &resolved.path)?;
             if let Some(leg) = resolved.approach_leg.as_ref() {
                 motion::check_quintic_planning_limits(
@@ -5288,6 +5291,7 @@ fn install_macro_child_slot_rt(
                 return Err(CommitRefusal::code("INVALID_COMMAND"));
             }
             inner.validate_prepared_joint_path(dof, &slot.path, duration_s)?;
+            if hold_j7.is_none() && !inner.cartesian_samples_keep_j7(start, slot.path.samples()) { return Err(CommitRefusal::code("PLAN_STALE")); }
             let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];
             let last_buf = inner.cartesian_child_endpoint(last_slice, hold_j7);
             let child_id = Some((parent_id, spec.ticket.child_seq));

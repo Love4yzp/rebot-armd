@@ -1859,7 +1859,12 @@ impl SupervisorInner {
 
     /// A sampled Cartesian child preserves live J7 only when every sample keeps its staged jaw.
     pub(crate) fn cartesian_child_hold_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> Option<usize> {
-        self.config.gripper_index().filter(|&g| {
+        self.config.gripper_index().filter(|_| self.cartesian_samples_keep_j7(start, samples))
+    }
+
+    /// Cartesian samples executed without a live hold must keep the staged jaw.
+    pub(crate) fn cartesian_samples_keep_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> bool {
+        self.config.gripper_index().is_none_or(|g| {
             g < N && start.get(g).is_some_and(|j7| !samples.is_empty() && samples.iter().all(|q| q[g] == *j7))
         })
     }
