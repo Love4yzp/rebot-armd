@@ -187,10 +187,10 @@ def cam_rig(request, tmp_path):
         extra = [*extra, "--camera-rot-deg", str(v8[0]), "--camera-tilt-deg", str(v8[1])]
     udp, http_port, video, percep = free_port(socket.SOCK_DGRAM), free_port(), free_port(), free_port()
     sim = subprocess.Popen([sys.executable, "-m", "rebot_sim.server", "--port", str(udp), "--headless", "--stats", "2",
-                            "--camera", "--video-port", str(video), "--perception-port", str(percep), *extra],
+                            "--hold-start-pose", "--camera", "--video-port", str(video), "--perception-port", str(percep), *extra],
                            stdout=open(tmp_path / "sim.log", "w"), stderr=subprocess.STDOUT)
     base = f"http://127.0.0.1:{percep}"
-    wait_http(base + "/sim/camera", sim, tmp_path / "sim.log", udp_hold=udp)
+    wait_http(base + "/sim/camera", sim, tmp_path / "sim.log")
     cam = http(base + "/sim/camera")
     profile = json.loads(PROFILE.read_text())
     # armd gets the simulator's mount (lens centre, and rot / tilt overridden by the case)

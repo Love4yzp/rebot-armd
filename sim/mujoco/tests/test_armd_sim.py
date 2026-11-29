@@ -134,7 +134,8 @@ class Fk:
 @pytest.fixture()
 def rig(tmp_path):
     udp, http = free_port(socket.SOCK_DGRAM), free_port()
-    sim = subprocess.Popen([sys.executable, "-m", "rebot_sim.server", "--port", str(udp), "--headless", "--stats", "2"],
+    sim = subprocess.Popen([sys.executable, "-m", "rebot_sim.server", "--port", str(udp), "--headless", "--stats", "2",
+                            "--hold-start-pose"],
                            stdout=open(tmp_path / "sim.log", "w"), stderr=subprocess.STDOUT)
     env = dict(os.environ, ARMD_POSES=str(tmp_path / "poses.json"), ARMD_KEEPOUT=str(tmp_path / "keepout.json"),
                ARMD_GRASP_SETUP=str(tmp_path / "grasp.json"), RUST_LOG="armd=info")
@@ -170,6 +171,7 @@ def test_armd_on_simulator(rig):
         time.sleep(0.1)
     print(f"\nboot: feedback_valid={obs['feedback_valid']} enable_state={obs['enable_state']} positions={np.round(obs['positions'], 3).tolist()}")
     assert obs["feedback_valid"], "simulator feedback not reaching armd"
+    np.testing.assert_allclose(obs["positions"], np.zeros(7), rtol=0, atol=0.005)
 
     # 1. enable
     client.command("/api/v1/torque", {"enable": True})
@@ -177,8 +179,6 @@ def test_armd_on_simulator(rig):
     print(f"enable: is_torqued={obs['is_torqued']} enable_state={obs['enable_state']} safety={obs['safety_state']}")
     assert obs["is_torqued"] and obs["enable_state"] == "Enabled"
 
-    # The wrist droops while the motors are off, by an amount that depends on timing:
-    # start every run from the profile's home pose.
     rec = client.wait_action(client.command("/api/v1/motion/home", {})["action_id"])
     print(f"home: {rec['state']} positions={np.round(client.observation()['positions'], 3).tolist()}")
     assert rec["state"] == "done", json.dumps(rec)
