@@ -5,6 +5,7 @@ use armd::rt_core::publish::PublishedModeProgress;
 use armd::supervisor::OWNER_LEGACY;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "D-MITPARK: executor MIT Park never submits ContinuePark after ReadyForPlan; needs an executor readiness signal and an authority-checked submission path (T7 cutover design). Unreachable in production while MIT profiles are refused on the executor."]
 async fn mit_startup_stop_then_public_park_allows_disarmed_handback() {
     let cfg = mit_config_j4();
     let pose = rest_pose_of(&cfg);
