@@ -499,14 +499,14 @@ impl SupervisorInner {
             _ => return Err("INVALID_COMMAND"),
         };
         if matches!(primitive, Primitive::CartesianPath { n, .. } if *n != 1) {
-            this.commit_child_checks(&spec, start)?;
+            this.commit_child_checks(&spec, start, None)?;
             return Err("UNSUPPORTED");
         }
         // Zero-allocation stale-J7 fast-fail before entering `commit_child_install` (preserves
         // exact refusal precedence while keeping `armd-control` strictly 0 alloc / 0 free).
         match primitive {
             Primitive::Gripper { .. } => {
-                this.commit_child_checks(&spec, start)?;
+                this.commit_child_checks(&spec, start, None)?;
                 if this.config.gripper_index().is_none() || this.config.gripper_policy.is_none() {
                     return Err("UNSUPPORTED");
                 }
@@ -518,7 +518,7 @@ impl SupervisorInner {
                 this.check_pos_force_gripper_fresh_static()?;
             }
             Primitive::JointQuinticLimited { dof, q, .. } => {
-                this.commit_child_checks(&spec, start)?;
+                this.commit_child_checks(&spec, start, None)?;
                 let epoch = this.macro_run.as_ref().map(|m| m.epoch).unwrap_or(0);
                 if epoch != this.safety.epoch_id() {
                     return Err("PLAN_STALE");
@@ -540,7 +540,7 @@ impl SupervisorInner {
                 }
             }
             Primitive::Replay { gripper, .. } => {
-                this.commit_child_checks(&spec, start)?;
+                this.commit_child_checks(&spec, start, None)?;
                 if *gripper && this.config.gripper_index().is_some() {
                     if this.config.active_tool.commissioning_required {
                         return Err("COMMISSIONING_REQUIRED");
@@ -552,7 +552,11 @@ impl SupervisorInner {
             _ => {}
         }
         let primitive = *primitive;
-        this.commit_child_install(spec, start, now, move |this, id| match primitive {
+        let hold_j7 = match primitive {
+            Primitive::CartesianPath { .. } => this.config.gripper_index(),
+            _ => None,
+        };
+        this.commit_child_install(spec, start, hold_j7, now, move |this, id| match primitive {
             Primitive::JointQuinticLimited { dof, q, max_velocity, .. } => {
                 let mut limits = this.planning_limits();
                 for (i, l) in limits.iter_mut().enumerate().take(usize::from(dof)) {
@@ -573,7 +577,7 @@ impl SupervisorInner {
                 this.plan_input().and_then(|input| {
                     let speed = crate::motion::Speed { linear: f64::from(speed_mps), angular: crate::motion::DEFAULT_ANGULAR_RPS };
                     let path = crate::motion::plan_cartesian(&input, goal, speed).map_err(ArmError::from)?;
-                    this.install_macro_path_inner(&proof, id, &input, path).map(drop)
+                    this.install_macro_path_inner_with_j7_lock(&proof, id, &input, path, hold_j7.is_some()).map(drop)
                 })
             }
             Primitive::Replay { episode, speed, gripper, .. } => {
@@ -589,15 +593,13 @@ impl SupervisorInner {
 
     /// The checks of a child commit before anything is installed: the ticket's parent is the
     /// running macro, the ticket is its next child, no child runs, and `start` is the
-    /// commanded position (every joint, gripper included, `>= START_TOLERANCE`).
-    pub(crate) fn commit_child_checks(&self, spec: &crate::rt_core::ops::ChildSpec, start: &[f32]) -> Result<u64, &'static str> {
-        use crate::rt_core::ops::START_TOLERANCE;
+    /// commanded position within tolerance for every axis the child controls.
+    pub(crate) fn commit_child_checks(&self, spec: &crate::rt_core::ops::ChildSpec, start: &[f32], hold_j7: Option<usize>) -> Result<u64, &'static str> {
         let id = spec.ticket.parent.0;
         let Some(run) = self.macro_run.as_ref().filter(|m| m.id == id && self.macro_alive(id)) else { return Err("PARENT_REPLACED"); };
         if spec.ticket.child_seq != run.child.seq.wrapping_add(1) { return Err("PLAN_STALE"); }
         if run.sub == SubState::Running { return Err("MOTION_BUSY"); }
-        if start.len() != self.commanded_positions.len()
-            || start.iter().zip(&self.commanded_positions).any(|(s, c)| !s.is_finite() || (s - c).abs() >= START_TOLERANCE) {
+        if !Self::start_matches(start, &self.commanded_positions, hold_j7) {
             return Err("PLAN_STALE");
         }
         Ok(id)
@@ -606,9 +608,9 @@ impl SupervisorInner {
     /// Commits one child of the running macro: [`Self::commit_child_checks`], the child's
     /// contact guard, `install(self, parent id)`, then its RT deadline. A refused install
     /// leaves no guard armed. Returns the parent.
-    pub(crate) fn commit_child_install(&mut self, spec: crate::rt_core::ops::ChildSpec, start: &[f32], now: Instant,
+    pub(crate) fn commit_child_install(&mut self, spec: crate::rt_core::ops::ChildSpec, start: &[f32], hold_j7: Option<usize>, now: Instant,
         install: impl FnOnce(&mut Self, u64) -> Result<(), ArmError>) -> Result<crate::rt_core::broker::ActionId, &'static str> {
-        let id = self.commit_child_checks(&spec, start)?;
+        let id = self.commit_child_checks(&spec, start, hold_j7)?;
         self.guard_next_macro_child(id, spec.contact);
         if let Err(e) = install(self, id) {
             self.guard_next_macro_child(id, None);
@@ -626,35 +628,52 @@ impl SupervisorInner {
 
     /// Installs a prepared Cartesian path as a sub-motion of macro action `id` (the RT
     /// commit of a `Primitive::Prepared` child: no IK). Returns its planned duration.
-    pub(crate) fn install_macro_prepared_path(admitted: Admitted<'_>, id: u64, path: JointPath, power_noted: bool) -> Result<f64, ArmError> {
+    pub(crate) fn install_macro_prepared_path(admitted: Admitted<'_>, id: u64, path: JointPath, power_noted: bool, hold_j7: Option<usize>) -> Result<f64, ArmError> {
         let (this, proof) = admitted.consume()?;
         let epoch = this.macro_sub_ready(id)?;
         this.check_prepared_fresh(epoch)?;
-        let duration = this.start_path_motion_at_inner(&proof, epoch, &path)?;
+        let endpoint = this.cartesian_child_endpoint(path.last_slice(), hold_j7);
+        let duration = this.start_path_motion_slice_inner(&proof, epoch, &endpoint[..path.dof], path.duration)?;
         if power_noted { this.note_action_power_scale(id, path.power_scale); }
-        this.active_trajectory = Some(ActiveTrajectory::new(Some(id), Reference::Path(PathTrajectory::new(path))));
+        this.active_trajectory = Some(ActiveTrajectory::new(Some(id), Reference::Path(PathTrajectory::new(path).with_hold_j7(hold_j7))));
         this.set_macro_sub_running(id);
         Ok(duration + 0.5)
+    }
+
+    /// Refuse an invalid live-held endpoint before consuming the broker admission stamp.
+    pub(crate) fn preflight_pinned_cartesian_child(&self, id: u64, dof: usize, path: &crate::rt_core::ops::PreparedPath, duration_s: f64, hold_j7: Option<usize>) -> Result<(), ArmError> {
+        let (Some(g), Some(last)) = (hold_j7, path.samples().last()) else { return Ok(()); };
+        let endpoint = self.cartesian_child_endpoint(&last[..dof], Some(g));
+        if self.validate_cartesian_child_endpoint_rt(self.safety.epoch_id(), &endpoint[..dof]).is_ok() {
+            return Ok(());
+        }
+        // Keep the installer's readiness and shape checks ahead of an endpoint refusal.
+        let epoch = self.macro_sub_ready(id)?;
+        self.validate_prepared_joint_path(dof, path, duration_s)
+            .map_err(|_| MotionError::InvalidCommand("invalid prepared Cartesian path".into()))?;
+        self.check_prepared_fresh(epoch)?;
+        // After shape, epoch and operational checks, the remaining refusal is a position error.
+        Err(crate::safety::SafetyError::InvalidValue.into())
     }
 
     /// Installs a prepared Cartesian path borrowing directly from an immutable pinned
     /// [`crate::rt_core::broker::PlanSlotRef`] as a sub-motion of macro action `id` (zero
     /// sample/param vector copies). Returns its planned duration.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn install_macro_prepared_path_slot(admitted: Admitted<'_>, id: u64, dof: usize, slot: crate::rt_core::broker::PlanSlotRef<crate::rt_core::ops::PlanSlot>, duration_s: f64, power_scale: Option<f64>) -> Result<f64, ArmError> {
+    pub(crate) fn install_macro_prepared_path_slot(admitted: Admitted<'_>, id: u64, dof: usize, slot: crate::rt_core::broker::PlanSlotRef<crate::rt_core::ops::PlanSlot>, duration_s: f64, power_scale: Option<f64>, hold_j7: Option<usize>) -> Result<f64, ArmError> {
         let (this, proof) = admitted.consume()?;
         let epoch = this.macro_sub_ready(id)?;
         this.validate_prepared_joint_path(dof, &slot.path, duration_s)
             .map_err(|_| ArmError::Motion(MotionError::InvalidCommand("invalid prepared Cartesian path".into())))?;
         this.check_prepared_fresh(epoch)?;
-        let last = &slot.path.samples()[slot.path.len() - 1][..dof];
-        let duration = this.start_path_motion_slice_inner(&proof, epoch, last, duration_s)?;
+        let endpoint = this.cartesian_child_endpoint(&slot.path.samples()[slot.path.len() - 1][..dof], hold_j7);
+        let duration = this.start_path_motion_slice_inner(&proof, epoch, &endpoint[..dof], duration_s)?;
         let scale = power_scale.unwrap_or(1.0);
         if power_scale.is_some() { this.note_action_power_scale(id, scale); }
         let arm_dof = this.config.arm_dof();
         this.active_trajectory = Some(ActiveTrajectory::new(
             Some(id),
-            Reference::Path(PathTrajectory::from_plan_slot(slot, dof, arm_dof, duration_s)),
+            Reference::Path(PathTrajectory::from_plan_slot(slot, dof, arm_dof, duration_s).with_hold_j7(hold_j7)),
         ));
         this.set_macro_sub_running(id);
         Ok(duration + 0.5)

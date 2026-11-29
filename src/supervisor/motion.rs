@@ -1849,6 +1849,63 @@ impl SupervisorInner {
         limits
     }
 
+    /// Validate the whole start vector, with an optional live-held joint exempt from displacement.
+    pub(crate) fn start_matches(start: &[f32], commanded: &[f32], hold_j7: Option<usize>) -> bool {
+        let tolerance = crate::rt_core::ops::START_TOLERANCE;
+        start.len() == commanded.len() && start.iter().zip(commanded).enumerate().all(|(i, (s, c))| {
+            s.is_finite() && c.is_finite() && (hold_j7 == Some(i) || (s - c).abs() < tolerance)
+        })
+    }
+
+    /// A sampled Cartesian child preserves live J7 only when every sample keeps its staged jaw.
+    pub(crate) fn cartesian_child_hold_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> Option<usize> {
+        self.config.gripper_index().filter(|_| !samples.is_empty() && self.cartesian_samples_keep_j7(start, samples))
+    }
+
+    /// Cartesian samples executed without a live hold must keep the staged jaw.
+    pub(crate) fn cartesian_samples_keep_j7<const N: usize>(&self, start: &[f32], samples: &[[f32; N]]) -> bool {
+        self.config.gripper_index().is_none_or(|g| {
+            g < N && start.get(g).is_some_and(|j7| samples.iter().all(|q| q[g] == *j7))
+        })
+    }
+
+    /// Copy a path endpoint for safety validation and the owner's target state.
+    pub(crate) fn cartesian_child_endpoint(&self, last: &[f32], hold_j7: Option<usize>) -> [f32; crate::rt_core::mailbox::MAX_DOF] {
+        let mut endpoint = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        endpoint[..last.len()].copy_from_slice(last);
+        if let Some(g) = hold_j7 { endpoint[g] = self.commanded_positions[g]; }
+        endpoint
+    }
+
+    /// Preserve the path installer's refusal codes without constructing an owned limit error.
+    pub(crate) fn validate_cartesian_child_endpoint_rt(&self, epoch: u64, endpoint: &[f32]) -> Result<(), &'static str> {
+        self.safety.validate_motion_command_rt(Some(epoch), endpoint, &self.config.limits)
+            .map_err(|(code, _)| match code {
+                "SOFT_LIMIT_EXCEEDED" | "SAFETY_ERROR" => "REJECTED",
+                code => code,
+            })
+    }
+
+    /// Check legacy Cartesian arm samples against planning limits.
+    pub(crate) fn check_cartesian_path_planning_legacy(
+        &self,
+        live_q: &[f32],
+        path: &JointPath,
+    ) -> Result<(), ArmError> {
+        let scope = crate::model::PlanningScope::arm_only(&self.config);
+        crate::motion::check_start_planning_limits_f32(live_q, &self.config.limits, scope, Some(0.0))?;
+        let n = path.q.len();
+        for (idx, q) in path.q.iter().enumerate() {
+            let s = path.s.get(idx).copied().unwrap_or(if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 });
+            if idx == 0 {
+                crate::motion::check_start_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            } else {
+                crate::motion::check_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            }
+        }
+        Ok(())
+    }
+
     /// PLAN_STALE checks shared by every installed plan.
     pub(crate) fn check_plan_fresh(&self, input: &PlanInput) -> Result<(), ArmError> {
         if self.safety.epoch_id() != input.epoch {
