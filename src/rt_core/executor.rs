@@ -1106,17 +1106,16 @@ fn control_thread_main_inner(
                             injected_job_probe = probe;
                         }
                     }
-                    core.begin_driver_release_accounting();
                     core.begin_tick_phases(body_start);
                     core.service_internal_fault_lane();
 
-                    let report = engine.step_with_pre_commit_budget_with_now(
+                    let report = engine.step_with_pre_commit_budget(
                         &mut *core,
                         now_inst,
                         dt,
                         release_deadline,
                         publish_gen,
-                        |core, ctx, release_budget, _| {
+                        |core, ctx, release_budget| {
                             // Run persistence reconciliation and at most one bounded maintenance op
                             // strictly AFTER Step 2 fresh feedback intake and strictly BEFORE Step 3
                             // commit, Step 5 output, and Step 6 publication. Hold E-stop acknowledgements
@@ -1621,7 +1620,6 @@ fn control_thread_main_inner(
 
         // ---- Single release-completion point (full wall time from wake through all release work) ----
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
-        core.end_driver_release_accounting();
         if let Some(delay) = state
             .hooks
             .post_publish_delay_once

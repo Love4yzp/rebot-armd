@@ -168,7 +168,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             pf_last_fresh_feedback: None,
             pf_last_fresh_position: None,
             tx_release_deadline: None,
-            rt_tx_used: Default::default(),
+            rt_ordinary_tx_attempts: 0,
             rt_begin_rx_empty_seq: 0,
             rt_torque_tx_seq: vec![None; dof],
             rt_feedback_boundary_seq: vec![0; dof],
@@ -1216,7 +1216,7 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     /// Optional absolute driver-clock ceiling on the active control release's TX start-cutoff
     /// (`release_deadline - publish_margin`), set during a release and cleared afterwards.
     pub(in crate::driver::can_servo) tx_release_deadline: Option<Instant>,
-    rt_tx_used: rt_adapter::TxUsed,
+    rt_ordinary_tx_attempts: u16,
     rt_begin_rx_empty_seq: u64,
     rt_torque_tx_seq: Vec<Option<u64>>,
     pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,

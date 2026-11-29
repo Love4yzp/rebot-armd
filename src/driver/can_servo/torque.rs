@@ -345,7 +345,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 
     #[inline]
     pub(in crate::driver::can_servo) fn is_disable_tx_kind(kind: TxKind) -> bool {
-        Self::disable_tx_exemption(kind).is_some()
+        matches!(
+            kind,
+            TxKind::DisableRequested { .. }
+                | TxKind::ClientParkDisable { .. }
+                | TxKind::DisableProtective { .. }
+                | TxKind::DisableProbe
+        )
     }
 
     #[inline]

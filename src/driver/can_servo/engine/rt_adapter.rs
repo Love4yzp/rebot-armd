@@ -1,6 +1,5 @@
 //! Release contract on top of the existing CAN engine and arbitration.
 
-use crate::driver::can_servo::{ContinuityBypass, TxKind};
 use crate::driver::rt_contract::*;
 use crate::driver::{
     ArmDriver, ArmDriverError, BoundedTxExt, JointTarget, DAMIAO_DISABLE_REPEATS,
@@ -14,26 +13,19 @@ use std::time::Duration;
 
 use super::DamiaoArmDriver;
 
-#[derive(Default)]
-pub(super) struct TxUsed {
-    pub(super) motion: u16,
-    accounting_active: bool,
-    exempt: [u16; ExemptTxClass::COUNT],
-}
-
 impl<C: CanTransport> DamiaoArmDriver<C> {
-    fn exempt_tx_limit(&self, class: ExemptTxClass) -> u16 {
+    fn declared_exempt_tx_bound(&self, class: ExemptTxClass) -> u16 {
         let axes = self.motor_ids.len().min(u16::MAX as usize) as u16;
         match class {
             // The existing pass cap includes continuity, including retry attempts.
             ExemptTxClass::WatchdogContinuity => {
                 self.tx_budget.max_frames.min(u16::MAX as usize) as u16
             }
-            // Allow the initial dispatch and the full bounded repeat sequence.
+            // Initial dispatch and the full bounded repeat sequence.
             ExemptTxClass::RequestedDisable | ExemptTxClass::ClientParkDisable => {
                 axes.saturating_mul(u16::from(DAMIAO_DISABLE_REPEATS))
             }
-            // Allow the bounded initial/continuation passes plus SAFE-HOLD retry work.
+            // Bounded initial/continuation passes plus SAFE-HOLD retry work.
             ExemptTxClass::ProtectiveDisable => {
                 axes.saturating_mul(u16::from(DAMIAO_DISABLE_REPEATS) + 1)
             }
@@ -47,42 +39,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 axes.saturating_mul(rounds.saturating_add(1))
             }
         }
-    }
-
-    pub(in crate::driver::can_servo) fn disable_tx_exemption(
-        kind: TxKind,
-    ) -> Option<ExemptTxClass> {
-        Some(match kind {
-            TxKind::DisableRequested { .. } => ExemptTxClass::RequestedDisable,
-            TxKind::ClientParkDisable { .. } => ExemptTxClass::ClientParkDisable,
-            TxKind::DisableProbe => ExemptTxClass::DisableProbe,
-            TxKind::DisableProtective { .. } => ExemptTxClass::ProtectiveDisable,
-            _ => return None,
-        })
-    }
-
-    /// Account immediately before CAN submission, including transport errors and
-    /// WouldBlock. The pre-existing pass counter still governs CAN arbitration.
-    pub(super) fn charge_rt_tx(&mut self, kind: TxKind, bypass: ContinuityBypass) -> bool {
-        let class = Self::disable_tx_exemption(kind).or_else(|| {
-            bypass
-                .bypasses_ledger()
-                .then_some(ExemptTxClass::WatchdogContinuity)
-        });
-        let Some(class) = class else {
-            self.rt_tx_used.motion = self.rt_tx_used.motion.saturating_add(1);
-            return true;
-        };
-        if !self.rt_tx_used.accounting_active {
-            return true;
-        }
-        let limit = self.exempt_tx_limit(class);
-        let attempts = &mut self.rt_tx_used.exempt[class as usize];
-        if *attempts >= limit {
-            return false;
-        }
-        *attempts += 1;
-        true
     }
 
     /// Per-axis acceptance bit written by the legacy feedback correlator.
@@ -145,7 +101,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
             ProtectiveDisable,
         ] {
             exempt_tx[class as usize] = ExemptTxBound {
-                max_attempts: self.exempt_tx_limit(class),
+                max_attempts: self.declared_exempt_tx_bound(class),
                 // All these classes have a baseline path that may bypass the
                 // owner cutoff. Individual operations can set stricter deadlines.
                 may_cross_cutoff: true,
@@ -174,21 +130,8 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         }
     }
 
-    fn begin_release_accounting(&mut self) -> bool {
-        if self.rt_tx_used.accounting_active {
-            return false;
-        }
-        self.rt_tx_used = TxUsed { accounting_active: true, ..TxUsed::default() };
-        self.rt_begin_rx_empty_seq = self.rx_empty_seq;
-        true
-    }
-
-    fn end_release_accounting(&mut self) {
-        self.rt_tx_used.accounting_active = false;
-    }
-
     fn begin_release(&mut self, io: ReleaseIo) {
-        self.begin_release_accounting();
+        self.rt_begin_rx_empty_seq = self.rx_empty_seq;
         self.begin_control_release(io.release_seq);
         self.set_tx_release_deadline(Some(io.tx_cutoff));
         self.sync_release_budget_limits(io.rx_remaining, io.tx_remaining);
@@ -197,11 +140,9 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
     fn end_release(&mut self) -> ReleaseIoUsed {
         let used = ReleaseIoUsed {
             rx: self.release_rx_frames,
-            tx: self.rt_tx_used.motion,
-            exempt_tx: self.rt_tx_used.exempt,
+            tx: self.rt_ordinary_tx_attempts,
             rx_drained: self.last_read_drained && self.rx_empty_seq > self.rt_begin_rx_empty_seq,
         };
-        self.end_release_accounting();
         self.set_tx_release_deadline(None);
         used
     }
@@ -238,7 +179,3 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "rt_adapter_tests.rs"]
-mod tests;

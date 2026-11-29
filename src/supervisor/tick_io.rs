@@ -4,20 +4,6 @@
 use super::*;
 
 impl SupervisorInner {
-    pub(super) fn tick_control_inner(
-        &mut self,
-        dt: f64,
-        release_deadline: Option<Instant>,
-        now_fn: &mut dyn FnMut() -> Instant,
-    ) -> f64 {
-        let opened = self.begin_driver_release_accounting();
-        let timestamp = self.tick_control_output(dt, release_deadline, now_fn);
-        if opened {
-            self.end_driver_release_accounting();
-        }
-        timestamp
-    }
-
 
     /// One control tick and its observation ([`Self::tick_control`], then
     /// [`Self::current_observation`] at the tick's timestamp).

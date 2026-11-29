@@ -4,7 +4,7 @@ use armd::driver::{JointMode, JointTarget, ModeSwitchExt, TxBatchOutcome};
 use armd::motor_mode::ModeTxResult;
 
 #[test]
-fn damiao_rt_continuity_uses_its_own_allowance_across_the_cutoff() {
+fn damiao_rt_continuity_crosses_the_ordinary_cutoff() {
     continuity_release(false);
 }
 
@@ -85,7 +85,6 @@ fn continuity_release(mixed: bool) {
     assert!(bound.may_cross_cutoff);
     assert!(bound.max_attempts >= 7);
     assert_eq!(used.tx, u16::from(mixed));
-    assert_eq!(used.exempt_tx[class], 7, "one refused attempt counts");
     bus.with(|s| {
         assert_eq!(s.tx_log.len(), 7 + usize::from(mixed));
         assert_eq!(

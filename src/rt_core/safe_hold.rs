@@ -446,29 +446,21 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
-        if let Some(rt) = drv.rt_ext_mut() {
-            rt.begin_release_accounting();
-        }
         let dof = self.dof.min(MAX_DOF);
         // 1. Conservative driver-clock-first release cap; reject expired cutoffs before staging.
         let Some(owner_cap) = release_deadline.checked_sub(self.tx_publish_margin) else {
-            if let Some(rt) = drv.rt_ext_mut() {
-                rt.end_release_accounting();
-            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };
         let Ok((drv_now, _, drv_cap)) =
             translate_driver_cutoff_conservative(drv, owner_cap, now_fn)
         else {
-            if let Some(rt) = drv.rt_ext_mut() {
-                rt.end_release_accounting();
-            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };
         let release_seq = ctrl.ticks.load(Ordering::Acquire).saturating_add(1);
-        let driver_seq = 0x8000_0000_0000_0000u64 | release_seq;
+        drv.begin_control_release(0x8000_0000_0000_0000u64 | release_seq);
+        drv.set_tx_release_deadline(Some(drv_cap));
         let tx_cap = drv
             .tx().tx_budget_max_frames()
             .unwrap_or(super::budget::DEFAULT_TX_ATTEMPT_BUDGET);
@@ -479,17 +471,6 @@ impl SafeHoldBuffers {
             RX_FRAME_BUDGET,
             tx_cap,
         );
-        if let Some(rt) = drv.rt_ext_mut() {
-            rt.begin_release(crate::driver::rt_contract::ReleaseIo {
-                release_seq: driver_seq,
-                tx_cutoff: drv_cap,
-                rx_remaining: ledger.rx_remaining(),
-                tx_remaining: ledger.tx_remaining(),
-            });
-        } else {
-            drv.begin_control_release(driver_seq);
-            drv.set_tx_release_deadline(Some(drv_cap));
-        }
         let thermal_confirmed = ctrl.thermal_disable_confirmed.load(Ordering::Acquire);
         if let Some(ref mut sh) = shadow {
             sh.enqueue(crate::torque::shadow::ShadowInputKind::Release {
@@ -648,7 +629,7 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            crate::driver::rt_contract::end_driver_release(drv);
+            drv.set_tx_release_deadline(None);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
@@ -821,7 +802,7 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        crate::driver::rt_contract::end_driver_release(drv);
+        drv.set_tx_release_deadline(None);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

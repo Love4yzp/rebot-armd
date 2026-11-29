@@ -30,7 +30,7 @@ impl SupervisorInner {
             budget.max_rx_frames,
             self.release_tx_budget_limit(),
         );
-        self.poll_hardware_scoped(&mut ledger, Some(budget.deadline), release_deadline.is_some(), now_fn)
+        self.poll_hardware_with_budget_inner(&mut ledger, Some(budget.deadline), release_deadline.is_some(), now_fn)
     }
 
     /// Ledger-threaded Step-2 hardware poll owned by [`crate::rt_core::ops::ReleaseEngine`].
@@ -39,25 +39,10 @@ impl SupervisorInner {
         budget: &mut crate::rt_core::budget::ReleaseBudget,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> crate::rt_core::ops::HardwarePoll {
-        self.poll_hardware_scoped(budget, None, true, now_fn)
+        self.poll_hardware_with_budget_inner(budget, None, true, now_fn)
     }
 
-    fn poll_hardware_scoped(
-        &mut self,
-        budget: &mut crate::rt_core::budget::ReleaseBudget,
-        rx_deadline_override: Option<Instant>,
-        install_tx_cap: bool,
-        now_fn: &mut dyn FnMut() -> Instant,
-    ) -> crate::rt_core::ops::HardwarePoll {
-        let opened = self.begin_driver_release_accounting();
-        let poll = self.poll_hardware_with_budget_inner(budget, rx_deadline_override, install_tx_cap, now_fn);
-        if opened {
-            self.end_driver_release_accounting();
-        }
-        poll
-    }
-
-    fn poll_hardware_with_budget_inner(
+    pub(super) fn poll_hardware_with_budget_inner(
         &mut self,
         budget: &mut crate::rt_core::budget::ReleaseBudget,
         rx_deadline_override: Option<Instant>,
@@ -91,7 +76,7 @@ impl SupervisorInner {
         // If the release cutoff has already expired, stage ZERO driver deadline and skip budgeted
         // Step-2 TX/poll work cleanly (`budget_exhausted = true`).
         let cap_outcome = if install_tx_cap {
-            self.begin_driver_step2_release(budget, now_fn)
+            self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
         } else {
             DriverTxCapOutcome::NotInstalled
         };
@@ -192,7 +177,6 @@ impl SupervisorInner {
             let rx_marker = transition_rx.map(|(_, ex)| (0u16, ex));
             let mut rx = self.poll_hardware_rx_with_clock(Some(&sb_rx), rx_marker, None, now_fn);
             if applied_step2_tx_cap {
-                // Thermal dispatch runs without the Step-2 cutoff and still uses its accounting.
                 self.clear_driver_tx_release_cap();
             }
             self.charge_driver_budget_after(budget, before_rx, rx.rx_frames, rx.budget_exhausted, 0);

@@ -920,7 +920,7 @@ impl SupervisorInner {
 
 
     #[inline(never)]
-    fn tick_control_output(
+    fn tick_control_inner(
         &mut self,
         dt: f64,
         release_deadline: Option<Instant>,

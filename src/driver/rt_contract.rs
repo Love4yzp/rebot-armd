@@ -12,7 +12,7 @@ pub enum IoUnit {
     UdpPacket,
 }
 
-/// Driver TX work funded separately from the ordinary motion allowance.
+/// TX classes declared for release capacity analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 pub enum ExemptTxClass {
@@ -44,8 +44,8 @@ pub struct RtIoBounds {
     pub axis_watchdog: Option<Duration>,
     pub stall_limit: Duration,
     pub evidence_reads_required: u8,
-    /// Indexed by `ExemptTxClass`. Include these attempts as interference
-    /// when sizing a release. Zero means the class is unavailable.
+    /// Indexed by `ExemptTxClass`. These are capacity declarations based on
+    /// the driver paths, for use when sizing a release. Zero means unavailable.
     pub exempt_tx: [ExemptTxBound; ExemptTxClass::COUNT],
 }
 
@@ -62,7 +62,6 @@ pub struct ReleaseIo {
 pub struct ReleaseIoUsed {
     pub rx: u16,
     pub tx: u16,
-    pub exempt_tx: [u16; ExemptTxClass::COUNT],
     /// Whether the driver observed an empty input queue.
     pub rx_drained: bool,
 }
@@ -108,17 +107,9 @@ pub enum StopOutput {
 pub trait RtDriverExt {
     fn rt_io_bounds(&self) -> RtIoBounds;
 
-    /// Opens exemption accounting before any owner I/O. Returns whether this
-    /// caller opened the scope, so nested polling can leave it to the owner.
-    fn begin_release_accounting(&mut self) -> bool { false }
-
-    /// Closes exemption accounting without touching the TX cutoff.
-    fn end_release_accounting(&mut self) {}
-
     /// Begins a release. Each TX started, including a failed attempt, and each
     /// RX unit processed or discarded consumes an allowance. A zero allowance
-    /// permits no new budgeted I/O. Declared exempt TX classes have their own
-    /// attempt limits and cutoff rules.
+    /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
 
     /// Reports consumption and clears the TX cutoff.
@@ -138,14 +129,5 @@ pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static st
         (TxBatchOutcome::Expired { .. }, IoUnit::CanFrame) => Some("CAN_TX_STALLED"),
         (TxBatchOutcome::Expired { .. }, _) => Some("DRIVER_WRITE_FAILED"),
         _ => None,
-    }
-}
-
-/// Preserve the legacy cutoff cleanup for drivers awaiting an adapter.
-pub(crate) fn end_driver_release(driver: &mut dyn super::ArmDriver) {
-    if let Some(rt) = driver.rt_ext_mut() {
-        let _ = rt.end_release();
-    } else {
-        driver.set_tx_release_deadline(None);
     }
 }

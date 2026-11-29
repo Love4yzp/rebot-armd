@@ -625,14 +625,6 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext().expect("RT adapter").rt_io_bounds()
     }
 
-    fn begin_release_accounting(&mut self) -> bool {
-        self.inner.rt_ext_mut().expect("RT adapter").begin_release_accounting()
-    }
-
-    fn end_release_accounting(&mut self) {
-        self.inner.rt_ext_mut().expect("RT adapter").end_release_accounting();
-    }
-
     fn begin_release(&mut self, io: rt_contract::ReleaseIo) {
         self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
     }

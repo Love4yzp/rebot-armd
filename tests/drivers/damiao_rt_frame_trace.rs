@@ -1,5 +1,5 @@
 use super::*;
-use armd::driver::rt_contract::{ExemptTxClass, ReleaseIo};
+use armd::driver::rt_contract::ReleaseIo;
 
 use std::fmt::Write;
 
@@ -65,7 +65,6 @@ fn trace() -> String {
         .unwrap();
     let used = driver.rt_ext_mut().unwrap().end_release();
     assert_eq!(used.tx, 0);
-    assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
     append_frames(&mut frames, "protective", bus.take_tx());
     frames
 }

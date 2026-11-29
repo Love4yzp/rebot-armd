@@ -105,6 +105,5 @@ fn damiao_owner_j7_emitter_accounts_and_respects_tx_allowance() {
         let used = driver.rt_ext_mut().unwrap().end_release();
         assert_eq!(j7_commands(&bus.tx_log()).len(), expected);
         assert_eq!(used.tx, expected as u16);
-        assert_eq!(used.exempt_tx, [0; 5]);
     }
 }

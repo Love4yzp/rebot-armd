@@ -1,8 +1,6 @@
 use super::*;
 use crate::rt_contract_conformance::{assert_observed, zero_tx_allowance, Rig};
-use armd::driver::rt_contract::{
-    ExemptTxClass, ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg,
-};
+use armd::driver::rt_contract::{ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg};
 use armd::driver::{DisableKind, DisableProtectiveReason};
 
 struct DamiaoRig {
@@ -101,7 +99,6 @@ fn damiao_evidence_rejects_status_queued_during_disable_and_retry() {
             .unwrap();
         let used = rig.adapter().end_release();
         assert_eq!(used.tx, 0);
-        assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
 
         if retry {
             rig.bus.rx.lock().unwrap().clear();
@@ -114,8 +111,7 @@ fn damiao_evidence_rejects_status_queued_during_disable_and_retry() {
                 tx_remaining: 0,
             });
             rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
-            let used = rig.adapter().end_release();
-            assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
+            rig.adapter().end_release();
         }
 
         // The scripted bus queues Off statuses inside transmit(), after

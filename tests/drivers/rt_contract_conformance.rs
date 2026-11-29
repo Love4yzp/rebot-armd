@@ -26,7 +26,6 @@ pub(super) fn zero_tx_allowance(rig: &mut impl Rig, hold: &[JointTarget]) {
     );
     let used = adapter.end_release();
     assert_eq!((used.rx, used.tx), (0, 0));
-    assert_eq!(used.exempt_tx, [0; ExemptTxClass::COUNT]);
     assert_eq!(rig.attempted(), before);
 }
 
@@ -70,7 +69,6 @@ impl RtDriverExt for ScriptedTransport {
         ReleaseIoUsed {
             rx: 0,
             tx: self.used,
-            exempt_tx: Default::default(),
             rx_drained: false,
         }
     }

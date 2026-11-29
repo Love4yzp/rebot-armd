@@ -498,10 +498,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             {
                 break 'send_body Err(TxRefusal::DeadlinePassed);
             }
-            if !self.charge_rt_tx(kind, effective_bypass) {
-                break 'send_body Err(TxRefusal::Deferred);
-            }
             if budgeted {
+                if !effective_bypass.bypasses_ledger() {
+                    self.rt_ordinary_tx_attempts = self.rt_ordinary_tx_attempts.saturating_add(1);
+                }
                 self.record_tx_pass_attempt();
             }
             let res = self.can.transmit(&frame);
