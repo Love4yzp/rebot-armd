@@ -413,15 +413,20 @@ impl SafeHoldBuffers {
     }
 
     #[inline]
-    fn acknowledge_stops_for_safe_hold(&self) {
+    fn acknowledge_stops_for_safe_hold(&self) -> bool {
+        let mut stopped = false;
         if let (Some(es), Some(applied)) = (self.estop_state.as_ref(), self.estop_applied.as_ref())
         {
             es.latch();
-            applied.fetch_max(es.requested_count(), Ordering::SeqCst);
+            let requested = es.requested_count();
+            stopped = requested > applied.fetch_max(requested, Ordering::SeqCst);
         }
         if let Some(stops) = self.stop_requests.as_ref() {
-            stops.mark_applied(stops.current());
+            let requested = stops.current();
+            stopped |= requested > stops.applied();
+            stops.mark_applied(requested);
         }
+        stopped
     }
 
     /// Mirrors the latest fresh measured hold positions from a healthy `SupervisorInner` tick
@@ -728,7 +733,7 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, now_fn);
+            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
@@ -790,11 +795,12 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
+        let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
             // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
-            self.acknowledge_stops_for_safe_hold();
+            stopped_this_release = self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
             hold_tx_failed = hold_res.is_err();
@@ -907,7 +913,7 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        self.service_post_output(&mut release, ctrl, &ledger, owner_cap, now_fn);
+        self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }

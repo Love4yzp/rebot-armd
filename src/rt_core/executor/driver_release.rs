@@ -155,6 +155,7 @@ pub(super) fn end_executor_release(
     core: &mut SupervisorInner,
     engine: &mut ReleaseEngine,
     clean: bool,
+    stopped_this_release: bool,
     control_stop: &AtomicBool,
     now_fn: &mut dyn FnMut() -> Instant,
 ) -> Result<Result<(), ArmDriverError>, Box<dyn Any + Send>> {
@@ -194,7 +195,8 @@ pub(super) fn end_executor_release(
                 .ok()
                 .map(|(_, _, translated)| translated)
         });
-        let blocked = control_stop.load(Ordering::Acquire)
+        let blocked = stopped_this_release
+            || control_stop.load(Ordering::Acquire)
             || engine.has_pending_urgent(core)
             || core.estop_state.is_latched()
             || core.sessions.is_safe_hold_requested()

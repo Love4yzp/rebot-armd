@@ -8,6 +8,7 @@ impl SafeHoldBuffers {
         ctrl: &SafeHoldControl,
         ledger: &ReleaseBudget,
         owner_cap: Instant,
+        stopped_this_release: bool,
         now_fn: &mut dyn FnMut() -> Instant,
     ) {
         let Some(adapter) = &mut release.adapter_release else {
@@ -30,7 +31,9 @@ impl SafeHoldBuffers {
                 });
         // The ProcessExit request remains set during permanent hold after the
         // bounded disable attempt has already finished.
-        let blocked = stop_pending || (ctrl.process_exit_requested() && !ctrl.is_exited());
+        let blocked = stopped_this_release
+            || stop_pending
+            || (ctrl.process_exit_requested() && !ctrl.is_exited());
         if let Err(err) = service_post_output(
             drv,
             adapter,

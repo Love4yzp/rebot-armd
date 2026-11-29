@@ -1476,6 +1476,7 @@ fn control_thread_main_inner(
         let mut step_shadow_flush_ns: u64 = 0;
         let mut step_wake_sleep_ns: u64 = 0;
         let mut step_wake_poll_ns: u64 = 0;
+        let mut stopped_this_release = false;
         let step_res: Result<(), Box<dyn Any + Send>> = match release_res {
             Err(err) => Err(err),
             Ok(None) => Ok(()),
@@ -1487,6 +1488,7 @@ fn control_thread_main_inner(
                 shadow_ns,
                 (mut report, release_deadline, next_release_ns, wake_budget),
             ))) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stopped_this_release = report.stopped;
                 step_sample = Some(sample);
                 step_post_t0 = Some(post_t0);
                 step_return_ns = Some(ret_ns);
@@ -1626,6 +1628,7 @@ fn control_thread_main_inner(
                 if let Some(err) = wake_err {
                     std::panic::resume_unwind(err);
                 }
+                stopped_this_release |= report.stopped;
             })),
         };
 
@@ -1637,7 +1640,8 @@ fn control_thread_main_inner(
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
                 driver_release::end_executor_release(
-                    core, &mut engine, step_res.is_ok(), &control_stop, &mut || now_inst(),
+                    core, &mut engine, step_res.is_ok(), stopped_this_release,
+                    &control_stop, &mut || now_inst(),
                 )
             }));
             match end_res.and_then(|result| result) {
