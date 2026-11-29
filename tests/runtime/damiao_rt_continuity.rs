@@ -1,9 +1,19 @@
 use super::*;
 use armd::driver::rt_contract::{ExemptTxClass, ReleaseIo};
-use armd::driver::{JointMode, JointTarget, TxBatchOutcome};
+use armd::driver::{JointMode, JointTarget, ModeSwitchExt, TxBatchOutcome};
+use armd::motor_mode::ModeTxResult;
 
 #[test]
 fn damiao_rt_continuity_uses_its_own_allowance_across_the_cutoff() {
+    continuity_release(false);
+}
+
+#[test]
+fn damiao_rt_continuity_and_ordinary_tx_share_the_legacy_pass_ledger() {
+    continuity_release(true);
+}
+
+fn continuity_release(mixed: bool) {
     let clock = MockClock::new();
     let (bus, mut driver, _) = make_bus_and_driver(Some(clock.clone()), 16, true);
     bus.with(|s| {
@@ -47,28 +57,41 @@ fn damiao_rt_continuity_uses_its_own_allowance_across_the_cutoff() {
         s.tx_step = Duration::from_millis(1);
         s.fail_tx_once_after = Some(2);
     });
-    let cutoff = clock.now() + Duration::from_micros(2_500);
+    let cutoff = clock.now() + Duration::from_micros(if mixed { 20_000 } else { 2_500 });
     driver.rt_ext_mut().unwrap().begin_release(ReleaseIo {
         release_seq: 2,
         tx_cutoff: cutoff,
         rx_remaining: 64,
-        tx_remaining: 0,
+        tx_remaining: if mixed { 8 } else { 0 },
     });
     driver.service_release_watchdog_fallback(0x3f, None);
     assert!(driver.mit_fence_trip().is_none());
+    assert_eq!(driver.release_budget_consumed().1, 7);
+    if mixed {
+        driver.sync_release_budget_limits(64, 1);
+        assert!(matches!(
+            driver.mode_switch_try_send_status_refresh(6, cutoff, &mut || Ok(())),
+            ModeTxResult::Sent { .. }
+        ));
+        assert!(matches!(
+            driver.mode_switch_try_send_status_refresh(6, cutoff, &mut || Ok(())),
+            ModeTxResult::Backpressure
+        ));
+        assert_eq!(driver.release_budget_consumed().1, 8);
+    }
     let used = driver.rt_ext_mut().unwrap().end_release();
     let class = ExemptTxClass::WatchdogContinuity as usize;
     let bound = driver.rt_ext().unwrap().rt_io_bounds().exempt_tx[class];
     assert!(bound.may_cross_cutoff);
     assert!(bound.max_attempts >= 7);
-    assert_eq!(used.tx, 0);
-    assert_eq!(driver.release_budget_consumed().1, 0);
+    assert_eq!(used.tx, u16::from(mixed));
     assert_eq!(used.exempt_tx[class], 7, "one refused attempt counts");
     bus.with(|s| {
+        assert_eq!(s.tx_log.len(), 7 + usize::from(mixed));
         assert_eq!(
-            s.tx_log.iter().map(|f| f.id).collect::<Vec<_>>(),
+            s.tx_log[..7].iter().map(|f| f.id).collect::<Vec<_>>(),
             [1, 2, 3, 3, 4, 5, 6]
         );
-        assert!(s.tx_times.iter().flatten().any(|&at| at >= cutoff));
+        assert_eq!(s.tx_times.iter().flatten().any(|&at| at >= cutoff), !mixed);
     });
 }

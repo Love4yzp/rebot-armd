@@ -1190,15 +1190,19 @@ impl<C: CanTransport> BoundedTxExt for DamiaoArmDriver<C> {
     }
 
     fn release_budget_consumed(&self) -> (u16, u16) {
-        (self.release_rx_frames, self.rt_tx_used.motion)
+        let tx = self
+            .tick_tx
+            .map_or(0, |p| p.attempts.min(u16::MAX as usize) as u16);
+        (self.release_rx_frames, tx)
     }
 
     fn sync_release_budget_limits(&mut self, rx_remaining: u16, tx_remaining: u16) {
         let new_rx_lim = self.release_rx_frames.saturating_add(rx_remaining);
         self.release_rx_limit = self.release_rx_limit.min(new_rx_lim);
-        // The owner allots ordinary I/O. Local pass arbitration still
-        // accounts for continuity using the original total-attempt cap.
-        let new_tx_lim = self.rt_tx_used.motion.saturating_add(tx_remaining);
+        let cur_tx = self
+            .tick_tx
+            .map_or(0, |p| p.attempts.min(u16::MAX as usize) as u16);
+        let new_tx_lim = cur_tx.saturating_add(tx_remaining);
         self.release_tx_limit = Some(
             self.release_tx_limit
                 .map_or(new_tx_lim, |prev| prev.min(new_tx_lim)),
