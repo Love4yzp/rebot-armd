@@ -541,8 +541,9 @@ impl SupervisorInner {
     ///
     /// Every check point (end_link origin, `check_points_end_m`, camera offset) moves along
     /// an interval `[t0, t1]` at most `L = sum_j travel_j * reach_j`, with `travel` an upper
-    /// bound on each joint's travel and `reach_j` the largest distance from joint `j`'s axis to
-    /// a check point ([`ArmModel::joint_reach`](crate::chain::ArmModel::joint_reach)). A
+    /// bound on each joint's travel and `reach_j` an upper bound on check-point motion per
+    /// commanded radian of joint `j`, including any increase from its angular gain
+    /// ([`ArmModel::joint_reach`](crate::chain::ArmModel::joint_reach)). A
     /// point at Euclidean distances `d0`, `d1` from a box at the interval ends cannot enter
     /// it when `d0 + d1 > L`. An interval where that fails for some point and box is split at
     /// its midpoint; one with `L` at most [`WORKSPACE_EPS`](crate::kinematics::WORKSPACE_EPS)
