@@ -702,8 +702,8 @@ impl Orchestrator {
         let speed = Speed { linear: route.insert_mps, angular: motion::DEFAULT_ANGULAR_RPS };
         let env_pts = self.envelope.clone();
         let table_bound_z = self.setup.table_z_m + TABLE_CLEARANCE_M;
-        let planned = tokio::task::spawn_blocking(move || {
-            let path = motion::plan_cartesian_opts(&input, withdraw_goal, speed, motion::PathOpts::default())?;
+        let plan_withdraw = move |input: &motion::PlanInput| -> Result<motion::JointPath, ArmError> {
+            let path = motion::plan_cartesian_opts(input, withdraw_goal, speed, motion::PathOpts::default())?;
             crate::backlash::check_table_clear(
                 &input.arm,
                 &env_pts,
@@ -726,9 +726,13 @@ impl Orchestrator {
                     joint,
                     dq: jd,
                     yaw_off_deg: None,
-                });
+                }.into());
             }
-            Ok((input, path))
+            Ok(path)
+        };
+        let planned = tokio::task::spawn_blocking({
+            let plan = plan_withdraw.clone();
+            move || plan(&input).map(|path| (input, path))
         })
         .await;
         let (input, path) = match planned {
@@ -749,7 +753,7 @@ impl Orchestrator {
         }
         match self
             .ctx
-            .install_adaptive_path_child(phase, &snap, &input, withdraw_goal, path, rev, None)
+            .install_adaptive_path_child(phase, &snap, &input, withdraw_goal, path, rev, None, plan_withdraw)
             .await
         {
             Ok(_) => Ok(()),
@@ -850,35 +854,39 @@ impl Orchestrator {
         let pre_mode = route.pregrasp_mode;
         let pre_speed = Speed { linear: route.approach_mps, angular: motion::DEFAULT_ANGULAR_RPS };
         let env_pts = self.envelope.clone();
-        let (input_pre, pre_path) = tokio::task::spawn_blocking(move || {
-            let plan_res: Result<motion::JointPath, ArmError> = (|| {
-                if pre_mode == PregraspMode::Cartesian {
-                    if let Ok(p) = motion::plan_cartesian_opts(
-                        &input_pre,
-                        pre_goal,
-                        pre_speed,
-                        motion::PathOpts::default(),
-                    ) {
-                        let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
-                        let table_ok = crate::backlash::check_table_clear(
-                            &input_pre.arm,
-                            &env_pts,
-                            table_bound_z,
-                            p.q.iter().map(|q| q.as_slice()),
-                        )
-                        .is_ok();
-                        if table_ok
-                            && max_joint_diff(&q_end, &q_pre_target, input_pre.arm.arm_dof())
-                                <= BRANCH_CONSISTENCY_TOL_RAD
-                        {
-                            return Ok(p);
-                        }
+        let plan_pregrasp = move |input: &motion::PlanInput| -> Result<motion::JointPath, ArmError> {
+            if pre_mode == PregraspMode::Cartesian {
+                if let Ok(p) = motion::plan_cartesian_opts(
+                    input,
+                    pre_goal,
+                    pre_speed,
+                    motion::PathOpts::default(),
+                ) {
+                    let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
+                    let table_ok = crate::backlash::check_table_clear(
+                        &input.arm,
+                        &env_pts,
+                        table_bound_z,
+                        p.q.iter().map(|q| q.as_slice()),
+                    )
+                    .is_ok();
+                    if table_ok
+                        && max_joint_diff(&q_end, &q_pre_target, input.arm.arm_dof())
+                            <= BRANCH_CONSISTENCY_TOL_RAD
+                    {
+                        return Ok(p);
                     }
                 }
-                plan_swept_joint_path(&input_pre, q_pre_target, &env_pts, table_bound_z)
-                    .map_err(ArmError::from)
-            })();
-            (input_pre, plan_res)
+            }
+            plan_swept_joint_path(input, q_pre_target, &env_pts, table_bound_z)
+                .map_err(ArmError::from)
+        };
+        let (input_pre, pre_path) = tokio::task::spawn_blocking({
+            let plan = plan_pregrasp.clone();
+            move || {
+                let result = plan(&input_pre);
+                (input_pre, result)
+            }
         })
         .await
         .map_err(|e| fail("INTERNAL", format!("[pregrasp] planner task failed: {e}")))?;
@@ -897,7 +905,7 @@ impl Orchestrator {
         }
         let _ = self
             .ctx
-            .install_adaptive_path_child("pregrasp", &snap_pre, &input_pre, pre_goal, pre_path, rev, None)
+            .install_adaptive_path_child("pregrasp", &snap_pre, &input_pre, pre_goal, pre_path, rev, None, plan_pregrasp)
             .await
             .map_err(|(stop, _)| stop)?;
 
@@ -1021,37 +1029,41 @@ impl Orchestrator {
         let q_grasp_ref = route.plan.q_grasp;
         let ins_speed = Speed { linear: route.insert_mps, angular: motion::DEFAULT_ANGULAR_RPS };
         let env_pts = self.envelope.clone();
-        let (input_ins, ins_path) = tokio::task::spawn_blocking(move || {
-            let res: Result<motion::JointPath, ArmError> = (|| {
-                let p = motion::plan_cartesian_opts(
-                    &input_ins,
-                    grasp_goal,
-                    ins_speed,
-                    motion::PathOpts::default(),
-                )?;
-                crate::backlash::check_table_clear(
-                    &input_ins.arm,
-                    &env_pts,
-                    table_bound_z,
-                    p.q.iter().map(|q| q.as_slice()),
-                )
-                .map_err(|v| ArmError::from(v.into_motion_error()))?;
-                let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
-                let jd = max_joint_diff(&q_end, &q_grasp_ref, input_ins.arm.arm_dof());
-                if jd > BRANCH_CONSISTENCY_TOL_RAD {
-                    let joint = (0..input_ins.arm.arm_dof().min(6))
-                        .max_by(|&a, &b| (q_end[a] - q_grasp_ref[a]).abs().total_cmp(&(q_end[b] - q_grasp_ref[b]).abs()))
-                        .unwrap_or(0);
-                    return Err(ArmError::from(MotionError::IkBranchFlip {
-                        s: 1.0,
-                        joint,
-                        dq: jd,
-                        yaw_off_deg: None,
-                    }));
-                }
-                Ok(p)
-            })();
-            (input_ins, res)
+        let plan_insert = move |input: &motion::PlanInput| -> Result<motion::JointPath, ArmError> {
+            let p = motion::plan_cartesian_opts(
+                input,
+                grasp_goal,
+                ins_speed,
+                motion::PathOpts::default(),
+            )?;
+            crate::backlash::check_table_clear(
+                &input.arm,
+                &env_pts,
+                table_bound_z,
+                p.q.iter().map(|q| q.as_slice()),
+            )
+            .map_err(|v| ArmError::from(v.into_motion_error()))?;
+            let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
+            let jd = max_joint_diff(&q_end, &q_grasp_ref, input.arm.arm_dof());
+            if jd > BRANCH_CONSISTENCY_TOL_RAD {
+                let joint = (0..input.arm.arm_dof().min(6))
+                    .max_by(|&a, &b| (q_end[a] - q_grasp_ref[a]).abs().total_cmp(&(q_end[b] - q_grasp_ref[b]).abs()))
+                    .unwrap_or(0);
+                return Err(ArmError::from(MotionError::IkBranchFlip {
+                    s: 1.0,
+                    joint,
+                    dq: jd,
+                    yaw_off_deg: None,
+                }));
+            }
+            Ok(p)
+        };
+        let (input_ins, ins_path) = tokio::task::spawn_blocking({
+            let plan = plan_insert.clone();
+            move || {
+                let result = plan(&input_ins);
+                (input_ins, result)
+            }
         })
         .await
         .map_err(|e| fail("INTERNAL", format!("[insert] planner task failed: {e}")))?;
@@ -1075,6 +1087,7 @@ impl Orchestrator {
                 ins_path,
                 rev,
                 Some(route.contact_guard),
+                plan_insert,
             )
             .await;
         let (_ins_done, watch) = match ins_res {
@@ -1200,36 +1213,40 @@ impl Orchestrator {
         let payload_kg = route.payload_kg;
         let torque_limits = route.torque_limits.clone();
         let has_gravity_model = route.has_gravity_model;
-        let (input_sep, sep_path) = tokio::task::spawn_blocking(move || {
-            let res: Result<motion::JointPath, ArmError> = (|| {
-                let p = motion::plan_cartesian_opts(
-                    &input_sep,
-                    sep_goal,
-                    loaded_speed,
-                    motion::PathOpts::default(),
-                )?;
-                let leg_params = crate::grasp_select::feasibility::LoadedLegParams {
-                    arm: &input_sep.arm,
-                    tcp_offset: &input_sep.tcp_offset,
-                    ws: input_sep.ws.as_ref(),
-                    envelope: &env_pts,
-                    table_z_m,
-                    phase_timeout_s,
-                    obj_box: &obj_box,
-                    payload_kg,
-                    torque_limits: torque_limits.as_deref(),
-                    has_gravity_model,
-                    fail_on_insufficient_evidence: true,
-                };
-                crate::grasp_select::feasibility::validate_loaded_leg(&leg_params, &p, "separation")
-                    .map_err(|r| ArmError::Rejected {
-                        status: 422,
-                        code: r.code,
-                        message: r.message,
-                    })?;
-                Ok(p)
-            })();
-            (input_sep, res)
+        let plan_separation = move |input: &motion::PlanInput| -> Result<motion::JointPath, ArmError> {
+            let p = motion::plan_cartesian_opts(
+                input,
+                sep_goal,
+                loaded_speed,
+                motion::PathOpts::default(),
+            )?;
+            let leg_params = crate::grasp_select::feasibility::LoadedLegParams {
+                arm: &input.arm,
+                tcp_offset: &input.tcp_offset,
+                ws: input.ws.as_ref(),
+                envelope: &env_pts,
+                table_z_m,
+                phase_timeout_s,
+                obj_box: &obj_box,
+                payload_kg,
+                torque_limits: torque_limits.as_deref(),
+                has_gravity_model,
+                fail_on_insufficient_evidence: true,
+            };
+            crate::grasp_select::feasibility::validate_loaded_leg(&leg_params, &p, "separation")
+                .map_err(|r| ArmError::Rejected {
+                    status: 422,
+                    code: r.code,
+                    message: r.message,
+                })?;
+            Ok(p)
+        };
+        let (input_sep, sep_path) = tokio::task::spawn_blocking({
+            let plan = plan_separation.clone();
+            move || {
+                let result = plan(&input_sep);
+                (input_sep, result)
+            }
         })
         .await
         .map_err(|e| fail("INTERNAL", format!("[separation] planner task failed: {e}")))?;
@@ -1239,7 +1256,7 @@ impl Orchestrator {
         })?;
         let _ = self
             .ctx
-            .install_adaptive_path_child("separation", &snap_sep, &input_sep, sep_goal, sep_path, rev, None)
+            .install_adaptive_path_child("separation", &snap_sep, &input_sep, sep_goal, sep_path, rev, None, plan_separation)
             .await
             .map_err(|(stop, _)| stop)?;
 
@@ -1256,49 +1273,53 @@ impl Orchestrator {
             let q_lift_ref = route.plan.q_lift;
             let env_pts = self.envelope.clone();
             let torque_limits = route.torque_limits.clone();
-            let (input_lift, lift_path) = tokio::task::spawn_blocking(move || {
-                let res: Result<motion::JointPath, ArmError> = (|| {
-                    let p = motion::plan_cartesian_opts(
-                        &input_lift,
-                        lift_goal,
-                        loaded_speed,
-                        motion::PathOpts::default(),
-                    )?;
-                    let leg_params = crate::grasp_select::feasibility::LoadedLegParams {
-                        arm: &input_lift.arm,
-                        tcp_offset: &input_lift.tcp_offset,
-                        ws: input_lift.ws.as_ref(),
-                        envelope: &env_pts,
-                        table_z_m,
-                        phase_timeout_s,
-                        obj_box: &obj_box,
-                        payload_kg,
-                        torque_limits: torque_limits.as_deref(),
-                        has_gravity_model,
-                        fail_on_insufficient_evidence: true,
-                    };
-                    crate::grasp_select::feasibility::validate_loaded_leg(&leg_params, &p, "lift")
-                        .map_err(|r| ArmError::Rejected {
-                            status: 422,
-                            code: r.code,
-                            message: r.message,
-                        })?;
-                    let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
-                    let jd = max_joint_diff(&q_end, &q_lift_ref, input_lift.arm.arm_dof());
-                    if jd > BRANCH_CONSISTENCY_TOL_RAD {
-                        let joint = (0..input_lift.arm.arm_dof().min(6))
-                            .max_by(|&a, &b| (q_end[a] - q_lift_ref[a]).abs().total_cmp(&(q_end[b] - q_lift_ref[b]).abs()))
-                            .unwrap_or(0);
-                        return Err(ArmError::from(MotionError::IkBranchFlip {
-                            s: 1.0,
-                            joint,
-                            dq: jd,
-                            yaw_off_deg: None,
-                        }));
-                    }
-                    Ok(p)
-                })();
-                (input_lift, res)
+            let plan_lift = move |input: &motion::PlanInput| -> Result<motion::JointPath, ArmError> {
+                let p = motion::plan_cartesian_opts(
+                    input,
+                    lift_goal,
+                    loaded_speed,
+                    motion::PathOpts::default(),
+                )?;
+                let leg_params = crate::grasp_select::feasibility::LoadedLegParams {
+                    arm: &input.arm,
+                    tcp_offset: &input.tcp_offset,
+                    ws: input.ws.as_ref(),
+                    envelope: &env_pts,
+                    table_z_m,
+                    phase_timeout_s,
+                    obj_box: &obj_box,
+                    payload_kg,
+                    torque_limits: torque_limits.as_deref(),
+                    has_gravity_model,
+                    fail_on_insufficient_evidence: true,
+                };
+                crate::grasp_select::feasibility::validate_loaded_leg(&leg_params, &p, "lift")
+                    .map_err(|r| ArmError::Rejected {
+                        status: 422,
+                        code: r.code,
+                        message: r.message,
+                    })?;
+                let q_end: [f64; 6] = std::array::from_fn(|i| f64::from(p.last()[i]));
+                let jd = max_joint_diff(&q_end, &q_lift_ref, input.arm.arm_dof());
+                if jd > BRANCH_CONSISTENCY_TOL_RAD {
+                    let joint = (0..input.arm.arm_dof().min(6))
+                        .max_by(|&a, &b| (q_end[a] - q_lift_ref[a]).abs().total_cmp(&(q_end[b] - q_lift_ref[b]).abs()))
+                        .unwrap_or(0);
+                    return Err(ArmError::from(MotionError::IkBranchFlip {
+                        s: 1.0,
+                        joint,
+                        dq: jd,
+                        yaw_off_deg: None,
+                    }));
+                }
+                Ok(p)
+            };
+            let (input_lift, lift_path) = tokio::task::spawn_blocking({
+                let plan = plan_lift.clone();
+                move || {
+                    let result = plan(&input_lift);
+                    (input_lift, result)
+                }
             })
             .await
             .map_err(|e| fail("INTERNAL", format!("[lift] planner task failed: {e}")))?;
@@ -1308,7 +1329,7 @@ impl Orchestrator {
             })?;
             let _ = self
                 .ctx
-                .install_adaptive_path_child("lift", &snap_lift, &input_lift, lift_goal, lift_path, rev, None)
+                .install_adaptive_path_child("lift", &snap_lift, &input_lift, lift_goal, lift_path, rev, None, plan_lift)
                 .await
                 .map_err(|(stop, _)| stop)?;
         }

@@ -1548,3 +1548,6 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         );
     }
 }
+
+#[path = "workspace_budget_support/adaptive_retry.rs"]
+mod adaptive_retry;

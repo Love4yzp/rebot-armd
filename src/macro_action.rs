@@ -1144,6 +1144,7 @@ impl MacroCtx {
         path: motion::JointPath,
         revisions: crate::grasp_select::AdaptiveRevisions,
         contact: Option<ContactGuard>,
+        replan: impl Fn(&motion::PlanInput) -> Result<motion::JointPath, ArmError> + Send + Clone + 'static,
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
@@ -1166,18 +1167,10 @@ impl MacroCtx {
                 .then(|| m.child_seq.checked_add(1))
                 .flatten()
                 .ok_or_else(|| before(Stop::Cancelled))?;
+            let ticket = ChildTicket { parent: ActionId(self.id), child_seq: next_seq };
             let timeout_s = ((path.duration + 0.5) * 2.0 + 5.0).min(self.phase_timeout_s);
-            let child_spec = ChildSpec {
-                ticket: ChildTicket {
-                    parent: ActionId(self.id),
-                    child_seq: next_seq,
-                },
-                timeout_s,
-                timeout_code: self.timeout_code,
-                contact,
-            };
             let mut snapshot = snap.clone();
-            let mut path = path;
+            let mut initial_path = Some(path);
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -1194,8 +1187,7 @@ impl MacroCtx {
                 if Instant::now() >= self.deadline {
                     return Err(before(fail(self.timeout_code, self.timeout_message.clone())));
                 }
-                let input_c = input.clone();
-                // Adaptive selection and the path remain tied to the original revisions.
+                // Adaptive selection and the goal remain tied to the original revisions.
                 if snapshot.env.workspace_revision != revisions.workspace_revision
                     || snapshot.env.calibration_revision != revisions.calibration_revision
                     || snapshot.env.grasp_setup_revision != revisions.grasp_setup_revision
@@ -1205,37 +1197,50 @@ impl MacroCtx {
                 {
                     return Err(before(tag_phase_stop(phase, fail("PLAN_STALE", "adaptive path inputs changed"))));
                 }
+                let input_c = if attempt == 1 {
+                    input.clone()
+                } else {
+                    snapshot.plan_input_in(input.goal_frame)
+                        .map_err(|e| before(tag_phase_stop(phase, arm_fail(e))))?
+                };
+                let power_budget_present = input_c.power.is_some();
+                let static_restricted = input_c.static_restricted;
                 let meas_c = snapshot.measured_positions.clone();
+                let first = initial_path.take();
+                let plan = replan.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    let r = SupervisorInner::certify_cartesian_path_off_lock(
+                    let path = match first { Some(path) => path, None => plan(&input_c)? };
+                    let cert = SupervisorInner::certify_cartesian_path_off_lock(
                         &input_c, Some(&meas_c), &path, "plan",
                     )
                     .map_err(|(s, wf)| {
                         crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s), None)
-                    });
-                    (path, r)
+                    })?;
+                    Ok::<_, ArmError>((path, cert))
                 });
-                let (certified_path, cert_res) = tokio::time::timeout_at(self.deadline.into(), task)
+                let result = tokio::time::timeout_at(self.deadline.into(), task)
                     .await
                     .map_err(|_| before(fail(self.timeout_code, self.timeout_message.clone())))?
-                    .map_err(|e| before(fail("INTERNAL", format!("[{phase}] cert task failed: {e}"))))?;
-                path = certified_path;
-                let return_cert = match cert_res {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(detail) = e.workspace_detail() {
-                            self.sup.hub().push_action_workspace_violation(self.id, detail);
-                        }
-                        return Err(before(tag_phase_stop(phase, arm_fail(e))));
+                    .map_err(|e| before(fail("INTERNAL", format!("[{phase}] planner task failed: {e}"))))?;
+                let (path, return_cert) = result.map_err(|e| {
+                    if let Some(detail) = e.workspace_detail() {
+                        self.sup.hub().push_action_workspace_violation(self.id, detail);
                     }
+                    before(tag_phase_stop(phase, arm_fail(e)))
+                })?;
+                let child_spec = ChildSpec {
+                    ticket,
+                    timeout_s,
+                    timeout_code: self.timeout_code,
+                    contact,
                 };
                 if !self.alive().await {
                     return Err(before(Stop::Cancelled));
                 }
                 let mut slot = req::prepare_child_cartesian_slot_with_options(
-                    &snap.commanded_positions,
+                    &snapshot.commanded_positions,
                     &path,
-                    input.power.as_ref().map(|_| path.power_scale),
+                    power_budget_present.then_some(path.power_scale),
                     None,
                     true,
                     child_spec,
@@ -1250,7 +1255,7 @@ impl MacroCtx {
                     }
                 }
                 slot.return_cert = return_cert.map(|c| c.with_identity(child_stamp.admission.stop_gen, self.id, next_seq));
-                slot.static_restricted = input.static_restricted;
+                slot.static_restricted = static_restricted;
                 match self.submit_child_slot_executor(
                     &child_stamp, slot, true, Some(revisions.calibration_revision),
                 ).await {
