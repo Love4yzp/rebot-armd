@@ -125,6 +125,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         if self.control_release_id != release_seq {
             self.control_release_id = release_seq;
             self.release_rx_frames = 0;
+            self.rt_tx_used = Default::default();
             self.release_rx_limit = crate::rt_core::ops::RX_FRAME_BUDGET;
             self.release_tx_limit = None;
             self.begin_tx_tick();
@@ -1010,6 +1011,8 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     ) -> Result<StartupTimeoutOutcome, ArmDriverError> {
         self.reconcile_startup_timeout_impl(joint, counts, estop_ok)
     }
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { Some(self) }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
     fn mode_switch_ext(&self) -> Option<&dyn ModeSwitchExt> { Some(self) }

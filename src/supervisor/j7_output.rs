@@ -1374,16 +1374,45 @@ impl SupervisorInner {
         release_deadline: Instant,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> DriverTxCapOutcome {
+        self.install_driver_release_cutoff(release_deadline, None, now_fn)
+    }
+
+    pub(crate) fn begin_driver_step2_release(
+        &mut self,
+        budget: &crate::rt_core::budget::ReleaseBudget,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> DriverTxCapOutcome {
+        self.install_driver_release_cutoff(budget.deadline(), Some(budget), now_fn)
+    }
+
+    fn install_driver_release_cutoff(
+        &mut self,
+        release_deadline: Instant,
+        budget: Option<&crate::rt_core::budget::ReleaseBudget>,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> DriverTxCapOutcome {
         let margin = self.tx_release_publish_margin();
         let Some(owner_cap) = release_deadline.checked_sub(margin) else {
             return DriverTxCapOutcome::Expired;
         };
+        let release_seq = self.control_release_seq;
         let Some(d) = self.driver.as_mut() else {
             return DriverTxCapOutcome::NotInstalled;
         };
         d.try_with_mut(|driver| {
             match translate_driver_cutoff_conservative(driver, owner_cap, now_fn) {
                 Ok((_, _, cap)) => {
+                    if let Some(budget) = budget {
+                        if let Some(rt) = driver.rt_ext_mut() {
+                            rt.begin_release(crate::driver::rt_contract::ReleaseIo {
+                                release_seq,
+                                tx_cutoff: cap,
+                                rx_remaining: budget.rx_remaining(),
+                                tx_remaining: budget.tx_remaining(),
+                            });
+                            return DriverTxCapOutcome::Installed;
+                        }
+                    }
                     driver.set_tx_release_deadline(Some(cap));
                     DriverTxCapOutcome::Installed
                 }
@@ -1391,6 +1420,12 @@ impl SupervisorInner {
             }
         })
         .unwrap_or(DriverTxCapOutcome::NotInstalled)
+    }
+
+    pub(crate) fn end_driver_step2_release(&mut self) {
+        if let Some(d) = self.driver.as_mut() {
+            let _ = d.try_with_mut(crate::driver::rt_contract::end_driver_release);
+        }
     }
 
     /// Clears any active per-release TX deadline cap on the attached driver.

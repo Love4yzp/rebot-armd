@@ -262,14 +262,26 @@ impl PendingTxQueue {
     /// Drop entries with `now - queued_at >= max_age` (inclusive), compacting in place.
     /// Returns `(dropped_count, oldest_expired_age)`.
     pub(in crate::driver::can_servo) fn drop_stale(&mut self, now: Instant, max_age: Duration) -> (usize, Option<Duration>) {
+        let (count, age, _) = self.drop_stale_with_axis(now, max_age);
+        (count, age)
+    }
+
+    /// Also returns the first expired axis for callers reporting a stop stall.
+    pub(in crate::driver::can_servo) fn drop_stale_with_axis(
+        &mut self,
+        now: Instant,
+        max_age: Duration,
+    ) -> (usize, Option<Duration>, Option<usize>) {
         let mut write = 0usize;
         let mut dropped = 0usize;
+        let mut first_axis = None;
         let mut oldest: Option<Duration> = None;
         for read in 0..self.len {
             if let Some(entry) = self.buf[read] {
                 let age = now.saturating_duration_since(entry.queued_at);
                 if age >= max_age {
                     dropped += 1;
+                    first_axis.get_or_insert(entry.joint);
                     oldest = Some(oldest.map_or(age, |o| o.max(age)));
                 } else {
                     self.buf[write] = Some(entry);
@@ -281,7 +293,7 @@ impl PendingTxQueue {
             *slot = None;
         }
         self.len = write;
-        (dropped, oldest)
+        (dropped, oldest, first_axis)
     }
 
     /// Maximum age among currently queued entries, or `None` when empty.

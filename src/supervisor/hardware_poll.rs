@@ -76,7 +76,7 @@ impl SupervisorInner {
         // If the release cutoff has already expired, stage ZERO driver deadline and skip budgeted
         // Step-2 TX/poll work cleanly (`budget_exhausted = true`).
         let cap_outcome = if install_tx_cap {
-            self.install_driver_tx_release_cap_with_clock(budget.deadline(), now_fn)
+            self.begin_driver_step2_release(budget, now_fn)
         } else {
             DriverTxCapOutcome::NotInstalled
         };
@@ -177,7 +177,7 @@ impl SupervisorInner {
             let rx_marker = transition_rx.map(|(_, ex)| (0u16, ex));
             let mut rx = self.poll_hardware_rx_with_clock(Some(&sb_rx), rx_marker, None, now_fn);
             if applied_step2_tx_cap {
-                self.clear_driver_tx_release_cap();
+                self.end_driver_step2_release();
             }
             self.charge_driver_budget_after(budget, before_rx, rx.rx_frames, rx.budget_exhausted, 0);
             rx.rx_frames = budget.rx_used();

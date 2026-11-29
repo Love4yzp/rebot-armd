@@ -1,0 +1,169 @@
+use super::*;
+use crate::rt_contract_conformance::{assert_observed, zero_tx_allowance, Rig};
+use armd::driver::rt_contract::{
+    ExemptTxClass, ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg,
+};
+use armd::driver::{DisableKind, DisableProtectiveReason};
+
+struct DamiaoRig {
+    bus: ForwardingTestBus,
+    clock: Arc<MockClock>,
+    driver: DamiaoArmDriver<ForwardingTestBus>,
+}
+
+impl DamiaoRig {
+    fn enabled() -> Self {
+        let (bus, clock) = ForwardingTestBus::new();
+        let driver = enable_two_joint_driver(&bus, &clock);
+        Self { bus, clock, driver }
+    }
+
+    fn sample(&mut self, axis: u8, state: u8, timestamp: Instant) {
+        self.bus.rx.lock().unwrap().push_back((
+            ForwardingTestBus::feedback_frame(axis, state, 0.0),
+            Some(timestamp),
+        ));
+    }
+}
+
+impl Rig for DamiaoRig {
+    fn adapter(&mut self) -> &mut dyn RtDriverExt {
+        self.driver.rt_ext_mut().unwrap()
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    fn attempted(&self) -> usize {
+        self.bus.tx.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn damiao_ordinary_hold_respects_zero_tx_and_shared_rx_allowance() {
+    let mut rig = DamiaoRig::enabled();
+    rig.clock.advance(Duration::from_millis(5));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    zero_tx_allowance(&mut rig, &hold);
+
+    let cutoff = rig.now() + Duration::from_millis(10);
+    let now = rig.now();
+    rig.sample(1, 1, now);
+    rig.sample(2, 1, now);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 1,
+        tx_remaining: 1,
+    });
+    let mut states = Vec::new();
+    for expected in [1, 0] {
+        assert_eq!(
+            rig.driver
+                .read_joint_states_budgeted(&mut states, cutoff, 64)
+                .unwrap(),
+            (expected, true)
+        );
+    }
+    let used = rig.adapter().end_release();
+    assert_eq!((used.rx, used.tx, used.rx_drained), (1, 0, false));
+}
+
+#[test]
+fn damiao_evidence_rejects_cached_and_pre_retry_feedback_per_axis() {
+    let mut rig = DamiaoRig::enabled();
+    let mut samples = [TorqueEvidence::UNKNOWN; 2];
+    assert_eq!(rig.adapter().torque_evidence_into(&mut samples[..1]), 1);
+    assert_observed(samples[0], TorqueReg::On, 1);
+    assert_eq!(samples[1].state, TorqueReg::Unknown);
+
+    let old_at = rig.now();
+    rig.clock.advance(Duration::from_millis(5));
+    let cutoff = rig.now();
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
+    rig.driver
+        .begin_disable_torque_budgeted(
+            DisableKind::DisableProtective {
+                reason: DisableProtectiveReason::ProcessExit,
+            },
+            0,
+        )
+        .unwrap();
+    assert_eq!(rig.adapter().torque_evidence_into(&mut samples), 2);
+    assert!(samples.iter().all(|s| s.state == TorqueReg::Unknown));
+    let used = rig.adapter().end_release();
+    assert_eq!(used.tx, 0);
+    assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
+
+    // Replace transport replies with a stale wrong-axis observation and a
+    // causal status for axis 1. A stale packet dequeued now proves nothing.
+    rig.bus.rx.lock().unwrap().clear();
+    rig.sample(2, 0, old_at);
+    rig.sample(1, 0, rig.now());
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().torque_evidence_into(&mut samples);
+    assert_observed(samples[0], TorqueReg::Off, 1);
+    assert!(samples[0].request_seq > samples[0].last_torque_tx_seq);
+    assert_eq!(samples[1].state, TorqueReg::Unknown);
+
+    let before_retry = samples[0].at.unwrap();
+    rig.clock.advance(Duration::from_millis(20));
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
+    rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+    let used = rig.adapter().end_release();
+    assert_eq!(used.exempt_tx[ExemptTxClass::ProtectiveDisable as usize], 2);
+    rig.bus.rx.lock().unwrap().clear();
+    rig.sample(1, 0, before_retry);
+    rig.sample(2, 0, rig.now());
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().torque_evidence_into(&mut samples);
+    assert_eq!(samples[0].state, TorqueReg::Unknown);
+    assert_observed(samples[1], TorqueReg::Off, 1);
+}
+
+#[test]
+fn damiao_stop_reports_the_axis_of_expired_hold_work() {
+    let mut rig = DamiaoRig::enabled();
+    rig.clock.advance(Duration::from_millis(5));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 1,
+    });
+    let output = rig.adapter().write_stop_hold(&hold).unwrap();
+    let StopOutput::Deferred { unsent_mask } = output else {
+        panic!("expected one pending axis, got {output:?}");
+    };
+    assert_eq!(unsent_mask.count_ones(), 1);
+    rig.adapter().end_release();
+    rig.clock.advance(Duration::from_millis(45));
+    let cutoff = rig.now() + Duration::from_millis(10);
+    rig.adapter().begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 2,
+    });
+    assert_eq!(
+        rig.adapter().write_stop_hold(&hold).unwrap(),
+        StopOutput::Stalled {
+            axis: unsent_mask.trailing_zeros() as u8
+        }
+    );
+    rig.adapter().end_release();
+}

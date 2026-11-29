@@ -12,3 +12,6 @@
 
 include!("rt_release_budget_part_1.rs");
 include!("rt_release_budget_part_2.rs");
+
+#[path = "damiao_rt_continuity.rs"]
+mod damiao_rt_continuity;

@@ -26,10 +26,13 @@ pub(super) fn zero_tx_allowance(rig: &mut impl Rig, hold: &[JointTarget]) {
     );
     let used = adapter.end_release();
     assert_eq!((used.rx, used.tx), (0, 0));
+    assert_eq!(used.exempt_tx, [0; ExemptTxClass::COUNT]);
     assert_eq!(rig.attempted(), before);
 }
 
-struct ScriptedSerial {
+struct ScriptedTransport {
+    bounds: RtIoBounds,
+    evidence: TorqueEvidence,
     now: Instant,
     release: Option<ReleaseIo>,
     attempts: usize,
@@ -37,7 +40,7 @@ struct ScriptedSerial {
     accept: bool,
 }
 
-impl Rig for ScriptedSerial {
+impl Rig for ScriptedTransport {
     fn adapter(&mut self) -> &mut dyn RtDriverExt {
         self
     }
@@ -51,17 +54,9 @@ impl Rig for ScriptedSerial {
     }
 }
 
-impl RtDriverExt for ScriptedSerial {
+impl RtDriverExt for ScriptedTransport {
     fn rt_io_bounds(&self) -> RtIoBounds {
-        RtIoBounds {
-            unit: IoUnit::SerialTransaction,
-            max_tx_per_release: 2,
-            max_rx_per_release: 2,
-            worst_unit_time: Duration::from_millis(1),
-            axis_watchdog: None,
-            stall_limit: Duration::from_millis(50),
-            evidence_reads_required: 2,
-        }
+        self.bounds
     }
 
     fn begin_release(&mut self, mut io: ReleaseIo) {
@@ -75,13 +70,14 @@ impl RtDriverExt for ScriptedSerial {
         ReleaseIoUsed {
             rx: 0,
             tx: self.used,
+            exempt_tx: Default::default(),
             rx_drained: false,
         }
     }
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
         if let Some(slot) = out.first_mut() {
-            *slot = TorqueEvidence::UNKNOWN;
+            *slot = self.evidence;
             1
         } else {
             0
@@ -106,7 +102,18 @@ impl RtDriverExt for ScriptedSerial {
 
 #[test]
 fn serial_broadcast_charges_one_attempt_even_when_refused() {
-    let mut rig = ScriptedSerial {
+    let mut rig = ScriptedTransport {
+        bounds: RtIoBounds {
+            unit: IoUnit::SerialTransaction,
+            max_tx_per_release: 2,
+            max_rx_per_release: 2,
+            worst_unit_time: Duration::from_millis(1),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(50),
+            evidence_reads_required: 2,
+            exempt_tx: Default::default(),
+        },
+        evidence: TorqueEvidence::UNKNOWN,
         now: Instant::now(),
         release: None,
         attempts: 0,
@@ -153,4 +160,47 @@ fn expiry_maps_to_existing_transport_faults() {
         );
         assert_eq!(fault_for_tx(TxBatchOutcome::Complete, unit), None);
     }
+}
+
+pub(super) fn assert_observed(sample: TorqueEvidence, state: TorqueReg, reads_required: u8) {
+    assert_eq!(sample.state, state);
+    assert!(sample.at.is_some());
+    assert!(sample.request_seq >= sample.last_torque_tx_seq);
+    assert!(sample.reads >= reads_required);
+}
+
+#[test]
+fn adapter_can_expose_requestless_state_with_no_owner_rx() {
+    let now = Instant::now();
+    let mut rig = ScriptedTransport {
+        bounds: RtIoBounds {
+            unit: IoUnit::UdpPacket,
+            max_tx_per_release: 1,
+            max_rx_per_release: 0,
+            worst_unit_time: Duration::from_millis(1),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(50),
+            evidence_reads_required: 1,
+            exempt_tx: Default::default(),
+        },
+        evidence: TorqueEvidence {
+            state: TorqueReg::Off,
+            request_seq: 7,
+            last_torque_tx_seq: 7,
+            at: Some(now),
+            reads: 1,
+        },
+        now,
+        release: None,
+        attempts: 0,
+        used: 0,
+        accept: true,
+    };
+    let bounds = rig.adapter().rt_io_bounds();
+    assert_eq!(bounds.max_rx_per_release, 0);
+    zero_tx_allowance(&mut rig, &[JointTarget::position(0.0)]);
+    let mut evidence = [TorqueEvidence::UNKNOWN];
+    assert_eq!(rig.torque_evidence_into(&mut evidence), 1);
+    assert_observed(evidence[0], TorqueReg::Off, bounds.evidence_reads_required);
+    assert_eq!(rig.attempted(), 0);
 }

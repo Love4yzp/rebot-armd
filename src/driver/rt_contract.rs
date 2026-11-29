@@ -12,6 +12,29 @@ pub enum IoUnit {
     UdpPacket,
 }
 
+/// Driver TX work funded separately from the ordinary motion allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ExemptTxClass {
+    WatchdogContinuity,
+    RequestedDisable,
+    ClientParkDisable,
+    DisableProbe,
+    ProtectiveDisable,
+}
+
+impl ExemptTxClass {
+    pub const COUNT: usize = 5;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExemptTxBound {
+    pub max_attempts: u16,
+    /// Whether this class can exceed the owner's TX cutoff. Driver-local
+    /// deadlines and authorization checks still apply.
+    pub may_cross_cutoff: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RtIoBounds {
     pub unit: IoUnit,
@@ -21,6 +44,9 @@ pub struct RtIoBounds {
     pub axis_watchdog: Option<Duration>,
     pub stall_limit: Duration,
     pub evidence_reads_required: u8,
+    /// Indexed by `ExemptTxClass`. Include these attempts as interference
+    /// when sizing a release. Zero means the class is unavailable.
+    pub exempt_tx: [ExemptTxBound; ExemptTxClass::COUNT],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +62,7 @@ pub struct ReleaseIo {
 pub struct ReleaseIoUsed {
     pub rx: u16,
     pub tx: u16,
+    pub exempt_tx: [u16; ExemptTxClass::COUNT],
     /// Whether the driver observed an empty input queue.
     pub rx_drained: bool,
 }
@@ -48,8 +75,10 @@ pub enum TorqueReg {
 }
 
 /// Attributable post-TX torque-state observation. Sequence numbers share a
-/// driver-local ordering. For requestless status feedback, `request_seq` is
-/// the causal observation sequence. A write receipt alone carries no evidence.
+/// driver-local ordering. For requestless feedback, `request_seq` identifies
+/// the causal observation or the acknowledged state transition. Equality with
+/// the TX sequence is valid when the observation acknowledges applied state
+/// with that sequence. A write receipt alone carries no evidence.
 #[derive(Debug, Clone, Copy)]
 pub struct TorqueEvidence {
     pub state: TorqueReg,
@@ -81,7 +110,8 @@ pub trait RtDriverExt {
 
     /// Begins a release. Each TX started, including a failed attempt, and each
     /// RX unit processed or discarded consumes an allowance. A zero allowance
-    /// permits no new budgeted I/O. Bounded protective disable is exempt.
+    /// permits no new budgeted I/O. Declared exempt TX classes have their own
+    /// attempt limits and cutoff rules.
     fn begin_release(&mut self, io: ReleaseIo);
 
     /// Reports consumption and clears the TX cutoff.
@@ -101,5 +131,14 @@ pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static st
         (TxBatchOutcome::Expired { .. }, IoUnit::CanFrame) => Some("CAN_TX_STALLED"),
         (TxBatchOutcome::Expired { .. }, _) => Some("DRIVER_WRITE_FAILED"),
         _ => None,
+    }
+}
+
+/// Preserve the legacy cutoff cleanup for drivers awaiting an adapter.
+pub(crate) fn end_driver_release(driver: &mut dyn super::ArmDriver) {
+    if let Some(rt) = driver.rt_ext_mut() {
+        let _ = rt.end_release();
+    } else {
+        driver.set_tx_release_deadline(None);
     }
 }

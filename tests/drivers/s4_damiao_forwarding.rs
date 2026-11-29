@@ -265,3 +265,9 @@ fn write_joint_targets_bounded_forwarding_contract() {
 
 #[path = "driver_common_contract.rs"]
 mod driver_common_contract;
+
+#[path = "damiao_rt_frame_trace.rs"]
+mod damiao_rt_frame_trace;
+
+#[path = "damiao_rt_contract.rs"]
+mod damiao_rt_contract;

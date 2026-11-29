@@ -409,6 +409,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 None
             };
             let mut motion_idx: Option<usize> = None;
+            let mut mode_write_idx = None;
             if !frame.is_extended
                 && !frame.is_rtr
                 && frame.dlc == 8
@@ -422,6 +423,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     let target_id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
                     if let Some(idx) = self.motor_ids.iter().position(|&id| id == target_id) {
                         self.mode_readback_boundary[idx] = None;
+                        mode_write_idx = Some(idx);
                     }
                 } else if matches!(kind, TxKind::Target | TxKind::Recovery) {
                     if let Some(idx) = self.damiao_command_motor_index(&frame) {
@@ -496,10 +498,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             {
                 break 'send_body Err(TxRefusal::DeadlinePassed);
             }
+            if !self.charge_rt_tx(kind, effective_bypass) {
+                break 'send_body Err(TxRefusal::Deferred);
+            }
             if budgeted {
                 self.record_tx_pass_attempt();
             }
             let res = self.can.transmit(&frame);
+            if !res.as_ref().is_err_and(|err| err.is_tx_backpressure()) {
+                if let Some(axis) = enable_motor_idx.or(disable_motor_idx)
+                    .or(pre_enable_pf_hold_idx).or(mode_write_idx)
+                {
+                    self.rt_torque_tx[axis] = Some((tx_seq_mark, tx_started_mark));
+                }
+            }
             if res.is_ok() {
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
                 if let Some(idx) = enable_motor_idx {
@@ -1178,19 +1190,15 @@ impl<C: CanTransport> BoundedTxExt for DamiaoArmDriver<C> {
     }
 
     fn release_budget_consumed(&self) -> (u16, u16) {
-        let tx = self
-            .tick_tx
-            .map_or(0, |p| p.attempts.min(u16::MAX as usize) as u16);
-        (self.release_rx_frames, tx)
+        (self.release_rx_frames, self.rt_tx_used.motion)
     }
 
     fn sync_release_budget_limits(&mut self, rx_remaining: u16, tx_remaining: u16) {
         let new_rx_lim = self.release_rx_frames.saturating_add(rx_remaining);
         self.release_rx_limit = self.release_rx_limit.min(new_rx_lim);
-        let cur_tx = self
-            .tick_tx
-            .map_or(0, |p| p.attempts.min(u16::MAX as usize) as u16);
-        let new_tx_lim = cur_tx.saturating_add(tx_remaining);
+        // The owner allots ordinary I/O. Local pass arbitration still
+        // accounts for continuity using the original total-attempt cap.
+        let new_tx_lim = self.rt_tx_used.motion.saturating_add(tx_remaining);
         self.release_tx_limit = Some(
             self.release_tx_limit
                 .map_or(new_tx_lim, |prev| prev.min(new_tx_lim)),
