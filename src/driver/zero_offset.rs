@@ -622,6 +622,10 @@ impl JointZeroExt for ZeroOffsetDriver {
 
 
 impl rt_contract::RtDriverExt for ZeroOffsetDriver {
+    fn min_tx_per_release(&self) -> u32 {
+        self.inner.rt_ext().expect("RT adapter").min_tx_per_release()
+    }
+
     fn rt_io_bounds(&self) -> rt_contract::RtIoBounds {
         self.inner.rt_ext().expect("RT adapter").rt_io_bounds()
     }

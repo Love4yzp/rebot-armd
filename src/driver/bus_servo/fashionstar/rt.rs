@@ -4,12 +4,14 @@ use super::*;
 use crate::driver::rt_contract::*;
 use crate::rt_core::mailbox::MAX_DOF;
 
-// Reserve an entire supported motion/hold batch after angle traffic.
+// Allow a full output batch followed by a bounded freshness pass.
 const MAX_TX: u16 = MAX_DOF as u16 + MAX_ANGLE_QUERIES;
 const MAX_RX: u16 = 16;
 // At 50 Hz, three queries per release revisit six axes every 40 ms.
 const MAX_ANGLE_QUERIES: u16 = MAX_DOF.div_ceil(2) as u16;
-const MAX_READ_CALLS: u16 = 4;
+const MAX_INTAKE_READS: u16 = 4;
+// A serialized transaction may need a reply read and an empty-queue check.
+const MAX_READ_CALLS: u16 = MAX_INTAKE_READS + 2 * MAX_DOF as u16;
 // Software cutoff for congestion reporting. Hardware timing is unqualified.
 const STALL_LIMIT: Duration = Duration::from_millis(100);
 
@@ -30,9 +32,12 @@ pub(super) struct ReleaseState {
     release_stop_stamp: (u64, u64),
     used: ReleaseIoUsed,
     protective_attempts: u16,
+    ordinary_output_requested: bool,
     next_motion_axis: usize,
     debt: Vec<Option<Instant>>,
-    hold_cycle_mask: u64,
+    held_this_release: u64,
+    hold_stop_stamp: (u64, u64),
+    hold_pose: Vec<Option<f32>>,
     hold_pose_needed: u64,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
@@ -48,9 +53,18 @@ pub(super) struct ReleaseState {
     parse_steps: u16,
     input: [u8; 261],
     input_len: usize,
-    angle_pending: [Option<Instant>; MAX_DOF],
+    pending_query: Option<PendingQuery>,
     angle_issued: u64,
+    angle_expired_this_release: u64,
+    status_issued: u64,
     startup_cursor: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PendingQuery {
+    axis: usize,
+    command: u8,
+    issued: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -72,9 +86,12 @@ impl ReleaseState {
                 rx_drained: false,
             },
             protective_attempts: 0,
+            ordinary_output_requested: false,
             next_motion_axis: 0,
             debt: vec![None; dof],
-            hold_cycle_mask: 0,
+            held_this_release: 0,
+            hold_stop_stamp: (0, 0),
+            hold_pose: vec![None; dof],
             hold_pose_needed: 0,
             protective_mask: 0,
             enable: None,
@@ -89,8 +106,10 @@ impl ReleaseState {
             parse_steps: 0,
             input: [0; 261],
             input_len: 0,
-            angle_pending: [None; MAX_DOF],
+            pending_query: None,
             angle_issued: 0,
+            angle_expired_this_release: 0,
+            status_issued: 0,
             startup_cursor: 0,
         }
     }
@@ -125,19 +144,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             rx_remaining: MAX_RX,
             tx_remaining: 1,
         });
-        let axis = self.rt.startup_cursor;
-        let request = Request::new(self.servo_ids[axis], fashionstar::CMD_QUERY_STATUS, &[]);
-        // An empty host queue is only an I/O observation. It is not a
-        // wire attribution fence. Discard replies regardless of their status.
-        if let Ok((_, false)) = self.rt_intake(deadline, MAX_RX, false) {
-            if self
-                .rt_submit(request.as_slice(), axis, Output::Read)
-                .is_ok_and(|sent| sent)
-            {
-                self.rt.startup_cursor = (axis + 1) % self.servo_ids.len();
-                let _ = self.rt_intake(deadline, MAX_RX, false);
-            }
-        }
+        let _ = self.rt_startup_query();
         self.end_release();
         (
             self.control_release_id,
@@ -147,7 +154,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         false
     }
 
-    /// Query every configured servo using the startup TX/RX budget and deadline.
+    /// Probe configured servos in sequence within the startup budget and deadline.
     /// Status replies have no qualified torque-state interpretation.
     pub fn rt_probe_startup(&mut self, deadline: Instant) -> TorqueOutcome {
         if self.rt_active() || !self.rt_available() || self.now() >= deadline {
@@ -164,14 +171,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
             rx_remaining: MAX_RX,
             tx_remaining: MAX_TX,
         });
-        self.rt.angle_pending.fill(None);
-        if let Ok((_, false)) = self.rt_intake(deadline, MAX_RX, false) {
-            for axis in 0..self.servo_ids.len() {
-                let request =
-                    Request::new(self.servo_ids[axis], fashionstar::CMD_QUERY_STATUS, &[]);
-                let _ = self.rt_submit(request.as_slice(), axis, Output::Read);
+        for _ in 0..self.servo_ids.len() {
+            if !self.rt_startup_query().is_ok_and(|sent| sent) {
+                break;
             }
-            let _ = self.rt_intake(deadline, MAX_RX, false);
         }
         self.end_release();
         (
@@ -180,6 +183,26 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.tx_release_deadline,
         ) = previous_release;
         TorqueOutcome::Unconfirmed
+    }
+
+    fn rt_startup_query(&mut self) -> Result<bool, ArmDriverError> {
+        let axis = self.rt.startup_cursor;
+        let io = self.rt.io.expect("active release");
+        if !self.rt.used.rx_drained {
+            self.rt_drain_input(io.tx_cutoff, io.rx_remaining, MAX_READ_CALLS, true)?;
+        }
+        if self.rt.used.rx >= io.rx_remaining || !self.rt_query_line_ready() {
+            return Ok(false);
+        }
+        if self.rt.status_issued & (1 << axis) != 0 && !self.rt_query_fence(io.tx_cutoff)? {
+            return Ok(false);
+        }
+        let sent = self.rt_send_query(axis, fashionstar::CMD_QUERY_STATUS)?;
+        if sent {
+            self.rt.startup_cursor = (axis + 1) % self.servo_ids.len();
+            self.rt_drain_input(io.tx_cutoff, io.rx_remaining, MAX_READ_CALLS, true)?;
+        }
+        Ok(sent)
     }
 
     pub(super) fn rt_abort_enable(&mut self) {
@@ -236,8 +259,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             }
             Output::Read => crate::driver::common::stop::check_stop(
                 || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
-                None::<()>,
-                || (),
+                Some(self.rt.release_stop_stamp),
+                || self.current_stop_stamp(),
             ),
         }
     }
@@ -264,16 +287,16 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 return Ok(false);
             }
         } else if self.rt.used.tx - self.rt.protective_attempts >= io.tx_remaining
-            || self.now() >= io.tx_cutoff
+            || self.now() >= self.rt_output_cutoff(io, output)
         {
             return Ok(false);
         }
-        if !self.rt_serial_ready()? {
+        if (!protective && self.rt.pending_query.is_some()) || !self.rt_serial_ready()? {
             return Ok(false);
         }
         // Recheck after allowance and any backend recovery work.
         self.rt_authorize(output)?;
-        if !protective && self.now() >= io.tx_cutoff {
+        if !protective && self.now() >= self.rt_output_cutoff(io, output) {
             return Ok(false);
         }
         if !matches!(output, Output::Read) {
@@ -292,6 +315,15 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
     }
 
+    fn rt_output_cutoff(&self, io: ReleaseIo, output: Output) -> Instant {
+        if matches!(output, Output::Read) {
+            io.tx_cutoff
+                .min(self.tx_release_deadline.unwrap_or(io.tx_cutoff))
+        } else {
+            io.tx_cutoff
+        }
+    }
+
     pub(super) fn rt_motion(
         &mut self,
         targets: &[JointTarget],
@@ -299,11 +331,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt_check_targets(targets)?;
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
+        self.rt.ordinary_output_requested = true;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
             return Ok(TxBatchOutcome::Deferred {
                 pending: targets.len(),
             });
         }
+        self.rt.requested_disable = None;
         // Callers supply current targets on each pass. Carry only the position
         // in the batch across releases, so a retry uses the latest target.
         for (axis, target) in targets.iter().enumerate().skip(self.rt.next_motion_axis) {
@@ -320,6 +354,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 });
             }
             self.rt.next_motion_axis = axis + 1;
+            self.rt.hold_pose[axis] = None;
             self.rt_record_motion(axis);
         }
         self.rt.next_motion_axis = 0;
@@ -347,71 +382,62 @@ impl<T: Transport> FashionStarArmDriver<T> {
         let stamp = self.current_stop_stamp();
         self.rt_authorize(Output::Hold(stamp))?;
         self.rt.next_motion_axis = 0;
+        self.rt_sync_hold_stamp(stamp);
         let mask =
             mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
         let now = self.now();
         self.rt.hold_pose_needed = 0;
         for (axis, target) in targets.iter().enumerate() {
             let bit = 1 << axis;
-            if self.disable_dispatched_mask & bit != 0 {
+            let fresh = self.fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+            if mask & bit == 0 {
+                self.rt.debt[axis] = None;
+                self.rt.hold_pose[axis] = None;
+                if fresh.is_none() && self.disable_dispatched_mask & bit == 0 {
+                    report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+                }
                 continue;
             }
-            let fresh = self.fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh.is_none() && (mask & bit == 0 || !target.position.is_finite()) {
-                report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+            if self.rt.held_this_release & bit == 0 {
+                self.rt.debt[axis].get_or_insert(now);
             }
-            if mask & bit != 0 && !target.position.is_finite() {
-                self.rt.hold_pose_needed |= bit;
-            }
-        }
-        let debt = self.hold_debt() & mask;
-        let newly_requested = mask & !self.rt.hold_cycle_mask;
-        self.rt.hold_cycle_mask = mask;
-        for (axis, since) in self.rt.debt.iter_mut().enumerate() {
-            let bit = 1 << axis;
-            if mask & bit == 0 {
-                *since = None;
-            } else if debt == 0 || newly_requested & bit != 0 {
-                *since = Some(now);
+            if !target.position.is_finite() {
+                self.rt.hold_pose[axis] = self.rt.hold_pose[axis].or(fresh);
+                if self.rt.hold_pose[axis].is_none() {
+                    self.rt.hold_pose_needed |= bit;
+                    report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+                }
             }
         }
-        let mut sent = 0;
-        let mut eligible = mask;
-        while let Some((axis, since)) = self
-            .rt
-            .debt
-            .iter()
-            .enumerate()
-            .filter(|(axis, _)| eligible & (1 << axis) != 0)
-            .filter_map(|(axis, since)| since.map(|since| (axis, since)))
-            .min_by_key(|&(axis, since)| (since, axis))
-        {
-            if self.since(since) >= STALL_LIMIT {
+        let debt = self.hold_debt();
+        if let Some((axis, since)) = self.rt_oldest_due(debt) {
+            if now.saturating_duration_since(since) >= STALL_LIMIT {
                 report.outcome = TxBatchOutcome::Expired {
                     dropped: 1,
-                    pending: self.hold_debt().count_ones() as usize - 1,
+                    pending: debt.count_ones() as usize - 1,
                 };
                 return Ok((StopOutput::Stalled { axis: axis as u8 }, report));
             }
-            let fresh = self.fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+        }
+        self.rt.ordinary_output_requested |= mask != 0;
+        let eligible = debt & !self.rt.hold_pose_needed;
+        while let Some((axis, _)) = self.rt_oldest_due(eligible) {
             let mut target = targets[axis].clone();
             if !target.position.is_finite() {
-                let Some(position) = fresh else {
-                    report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
-                    eligible &= !(1 << axis);
-                    continue;
-                };
-                target.position = position;
+                target.position = self.rt.hold_pose[axis].expect("eligible hold pose");
             }
             let frame = self.rt_target(axis, &target, true);
             if !self.rt_submit(frame.as_slice(), axis, Output::Hold(stamp))? {
                 break;
             }
             self.rt.debt[axis] = None;
+            self.rt.held_this_release |= 1 << axis;
             self.rt_record_motion(axis);
-            sent |= 1 << axis;
             report.sent_any = true;
-            report.joint_status[axis] = if fresh.is_some() {
+            report.joint_status[axis] = if self
+                .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+                .is_some()
+            {
                 JointHoldStatus::Held
             } else {
                 JointHoldStatus::HeldStaleTarget
@@ -419,13 +445,38 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
         let unsent_mask = self.hold_debt();
         if unsent_mask == 0 {
-            Ok((StopOutput::Sent { mask: sent }, report))
+            Ok((
+                StopOutput::Sent {
+                    mask: self.rt.held_this_release & mask,
+                },
+                report,
+            ))
         } else {
             report.outcome = TxBatchOutcome::Deferred {
                 pending: unsent_mask.count_ones() as usize,
             };
             Ok((StopOutput::Deferred { unsent_mask }, report))
         }
+    }
+
+    fn rt_sync_hold_stamp(&mut self, stamp: (u64, u64)) {
+        if self.rt.hold_stop_stamp != stamp {
+            self.rt.hold_stop_stamp = stamp;
+            self.rt.held_this_release = 0;
+            self.rt.debt.fill(None);
+            self.rt.hold_pose.fill(None);
+            self.rt.hold_pose_needed = 0;
+        }
+    }
+
+    fn rt_oldest_due(&self, mask: u64) -> Option<(usize, Instant)> {
+        self.rt
+            .debt
+            .iter()
+            .enumerate()
+            .filter(|(axis, _)| mask & (1 << axis) != 0)
+            .filter_map(|(axis, since)| since.map(|since| (axis, since)))
+            .min_by_key(|&(axis, since)| (since, axis))
     }
 
     pub(super) fn rt_begin_torque(
@@ -463,6 +514,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         for axis in first..self.servo_ids.len() {
             let frame = self.rt_torque_frame(axis, true);
             self.strict_stop_check(Some(stamp))?;
+            self.rt.ordinary_output_requested = true;
             if self.now() >= deadline
                 || !self.rt_submit(frame.as_slice(), axis, Output::Motion(stamp))?
             {
@@ -470,6 +522,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 return Ok(TorqueProgress::Pending { wake: self.now() });
             }
             self.disable_dispatched_mask &= !(1 << axis);
+            self.rt.hold_pose[axis] = None;
             self.rt_record_motion(axis);
         }
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
@@ -503,7 +556,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             });
         self.rt.requested_disable = Some(request);
         if rx > 0 {
-            self.rt_intake(self.rt.io.expect("active release").tx_cutoff, rx, false)?;
+            self.rt_intake(self.rt.io.expect("active release").tx_cutoff, rx)?;
         }
         let output = Output::Disable {
             kind,
@@ -511,6 +564,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             park: park.is_some(),
         };
         self.rt_authorize(output)?;
+        self.rt.ordinary_output_requested |= request.dispatched != self.axis_mask();
         self.rt.next_motion_axis = 0;
         for axis in 0..self.servo_ids.len() {
             let bit = 1 << axis;
@@ -525,6 +579,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.rt.requested_disable = Some(request);
             self.disable_dispatched_mask |= bit;
             self.rt.debt[axis] = None;
+            self.rt.hold_pose[axis] = None;
+            self.rt.hold_pose_needed &= !bit;
         }
         self.rt_authorize(output)?;
         self.rt.protective_mask = 0;
@@ -536,6 +592,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt.next_motion_axis = 0;
         self.rt.requested_disable = None;
         self.rt.debt.fill(None);
+        self.rt.hold_pose.fill(None);
+        self.rt.hold_pose_needed = 0;
         self.rt.protective_mask = self.axis_mask();
         let mut failure = None;
         for axis in 0..self.servo_ids.len() {
@@ -578,7 +636,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         deadline: Instant,
         rx: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
-        let usage = self.rt_intake(deadline, rx, true)?;
+        let usage = self.rt_intake(deadline, rx)?;
         out.clear();
         out.extend_from_slice(&self.cached_states);
         Ok(usage)
@@ -586,6 +644,38 @@ impl<T: Transport> FashionStarArmDriver<T> {
 }
 
 impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
+    fn min_tx_per_release(&self) -> u32 {
+        self.servo_ids.len() as u32 + 1
+    }
+
+    fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        let io = self
+            .rt
+            .io
+            .ok_or(ArmDriverError::ProtocolStatic("no active RT release"))?;
+        self.rt_poll_angles(ReleaseIo {
+            tx_cutoff: self.rt_output_cutoff(io, Output::Read),
+            ..io
+        })
+    }
+
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        self.rt.io.map(|_| (self.rt.used.rx, self.rt.used.tx))
+    }
+
+    fn tighten_release_allowance(&mut self, rx_remaining: u16, tx_remaining: u16) -> bool {
+        if let Some(io) = &mut self.rt.io {
+            let ordinary_tx = self.rt.used.tx - self.rt.protective_attempts;
+            io.rx_remaining = io
+                .rx_remaining
+                .min(self.rt.used.rx.saturating_add(rx_remaining));
+            io.tx_remaining = io
+                .tx_remaining
+                .min(ordinary_tx.saturating_add(tx_remaining));
+        }
+        true
+    }
+
     fn rt_io_bounds(&self) -> RtIoBounds {
         let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
         exempt_tx[ExemptTxClass::ProtectiveDisable as usize] = ExemptTxBound {
@@ -617,6 +707,8 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         if self.rt.release_stop_stamp != stamp {
             self.rt.next_motion_axis = 0;
         }
+        self.rt_sync_hold_stamp(stamp);
+        self.rt.held_this_release = 0;
         self.rt.release_stop_stamp = stamp;
         self.rt.used = ReleaseIoUsed {
             rx: 0,
@@ -624,11 +716,13 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
             rx_drained: false,
         };
         self.rt.protective_attempts = 0;
+        self.rt.ordinary_output_requested = false;
         self.rt.recovery_attempted = false;
         self.rt.read_calls = 0;
         self.rt.read_bytes = 0;
         self.rt.parse_steps = 0;
         self.rt.angle_queries = 0;
+        self.rt.angle_expired_this_release = 0;
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
@@ -679,6 +773,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
     /// Install single-attempt serial primitives. All three calls must be nonblocking.
     /// Read zero (or WouldBlock) means the receive queue is empty. Write returns the
     /// number of bytes accepted. A WouldBlock/NoBufferSpace write accepts no bytes.
+    /// On a half-duplex backend the write primitive must only submit when the
+    /// line is ready to transmit. An empty host RX queue alone does not prove
+    /// that the previous reply has finished on the wire.
     /// Recovery may return false while a destructive framing reset is in progress.
     /// True certifies that no partial request or pre-reset reply can survive in the
     /// device parser or any host/adapter FIFO. When invoked on a clean TX line
@@ -719,8 +816,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
             return Ok(false);
         }
         self.rt.input_len = 0;
-        self.rt.angle_pending.fill(None);
+        self.rt.pending_query = None;
         self.rt.angle_issued = 0;
+        self.rt.status_issued = 0;
         Ok(true)
     }
 
@@ -732,7 +830,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             result => {
                 self.rt.partial_write = true;
                 self.rt.input_len = 0;
-                self.rt.angle_pending.fill(None);
+                self.rt.pending_query = None;
                 self.last_feedback_instant.fill(None);
                 for epoch in &mut self.feedback_continuity_epoch {
                     *epoch = epoch.wrapping_add(1);
@@ -768,128 +866,211 @@ impl<T: Transport> FashionStarArmDriver<T> {
         // post-motion rest window.
     }
 
-    fn rt_intake(
-        &mut self,
-        deadline: Instant,
-        limit: u16,
-        poll_angle: bool,
-    ) -> Result<(u16, bool), ArmDriverError> {
+    fn rt_intake(&mut self, deadline: Instant, limit: u16) -> Result<(u16, bool), ArmDriverError> {
         let io = self
             .rt
             .io
             .ok_or(ArmDriverError::ProtocolStatic("no active RT release"))?;
-        let limit = limit.min(io.rx_remaining - self.rt.used.rx);
-        if limit == 0 {
-            return Ok((0, !self.rt.used.rx_drained));
-        }
-
         let before = self.rt.used.rx;
-        self.rt_expire_angle_queries(self.now());
-        self.rt.used.rx_drained = false;
-        self.rt_drain_input(deadline, before + limit)?;
-        if poll_angle
-            && self.rt.protective_mask == 0
-            && self.rt.enable.is_none()
-            && self.rt.used.rx_drained
-            && self.rt.input_len == 0
-            && self.now() < deadline
-        {
-            self.rt_poll_angles(deadline)?;
+        self.rt_expire_query(self.now());
+        let cap = before + limit.min(io.rx_remaining - before);
+        if cap > before {
+            self.rt_drain_input(deadline, cap, MAX_INTAKE_READS, false)?;
         }
         Ok((self.rt.used.rx - before, !self.rt.used.rx_drained))
     }
 
-    fn rt_poll_angles(&mut self, deadline: Instant) -> Result<(), ArmDriverError> {
+    fn rt_poll_angles(&mut self, io: ReleaseIo) -> Result<(), ArmDriverError> {
+        if io.tx_remaining == self.rt.used.tx - self.rt.protective_attempts
+            || self.rt.used.rx >= io.rx_remaining
+            || self.now() >= io.tx_cutoff
+            || self.rt.protective_mask != 0
+            || self.rt.enable.is_some()
+        {
+            return Ok(());
+        }
+        let below_min = u32::from(io.tx_remaining) < self.min_tx_per_release();
+        self.rt_drain_input(io.tx_cutoff, io.rx_remaining, MAX_READ_CALLS, true)?;
+        let mut prerequisites = self.rt.hold_pose_needed & self.hold_debt();
+        for axis in 0..self.servo_ids.len() {
+            if self
+                .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+                .is_some()
+            {
+                prerequisites &= !(1 << axis);
+            }
+        }
+        // Keep a prerequisite pass focused on this cohort. Its replies become
+        // eligible for output at the next hold pass.
+        let prerequisite_pass = prerequisites != 0;
+        if !prerequisite_pass && below_min && self.rt.ordinary_output_requested {
+            return Ok(());
+        }
+
+        let mut queried = 0;
+        let dof = self.servo_ids.len();
         let settled = self
             .last_motion_write_at
             .iter()
             .flatten()
             .all(|&at| self.since(at) > TORQUE_CAUSAL_SETTLE_WINDOW);
-        let flush_motion = self.rx_needs_post_motion_flush && settled;
-        if flush_motion && self.rt_serial_fence()? {
-            self.rx_needs_post_motion_flush = false;
-        }
-
-        let io = self.rt.io.expect("active release");
-        // Intake can run before the caller stages output. Leave room for a
-        // full configured-axis motion, hold, or requested-disable batch.
-        let tx_before_output = io.tx_remaining.saturating_sub(self.servo_ids.len() as u16);
-        let query_limit = self.servo_ids.len().div_ceil(2) as u16;
-        while self.rt.angle_queries < query_limit
-            && self.rt.used.tx - self.rt.protective_attempts < tx_before_output
-            && self.now() < deadline.min(io.tx_cutoff)
+        let mut query_limit = dof.div_ceil(2);
+        if !self.rt.ordinary_output_requested
+            && settled
+            && self
+                .stopped_disable_gate
+                .as_ref()
+                .is_some_and(|gate| gate.has_resting_pose)
         {
-            let axis = if let Some(axis) = self.rt_next_poll_axis(!self.rt.angle_issued) {
-                axis
-            } else {
-                // A reply carries the servo ID but no request sequence. A
-                // completed query could still have a duplicate reply in flight.
-                let Some(axis) = self.rt_next_poll_axis(self.rt.angle_issued) else {
-                    break;
-                };
-                if self.rt.angle_pending.iter().any(Option::is_some) || !self.rt_serial_fence()? {
-                    break;
-                }
-                axis
-            };
-            let req = Request::new(
-                self.servo_ids[axis],
-                fashionstar::CMD_QUERY_SERVO_ANGLE,
-                &[],
-            );
-            self.rt.angle_queries += 1;
-            if !self.rt_submit(req.as_slice(), axis, Output::Read)? {
+            // At 50 Hz the output phase can use at most five previous tails
+            // in a 100 ms evidence window. Collect three observations per axis.
+            query_limit = query_limit.max((dof * usize::from(EVIDENCE_WINDOW_SAMPLES)).div_ceil(5));
+        }
+        while self.rt.used.tx - self.rt.protective_attempts < io.tx_remaining
+            && self.rt.used.rx < io.rx_remaining
+            && self.now() < io.tx_cutoff
+        {
+            self.rt_authorize(Output::Read)?;
+            if !self.rt_query_line_ready() {
                 break;
             }
-            self.rt.angle_pending[axis] = Some(self.now());
-            self.rt.angle_issued |= 1 << axis;
-            self.poll_cursor = (axis + 1) % self.servo_ids.len();
+            if !prerequisite_pass && usize::from(self.rt.angle_queries) >= query_limit {
+                break;
+            }
+            let candidates = if prerequisite_pass {
+                prerequisites & !self.rt.angle_expired_this_release
+            } else {
+                !queried
+            };
+            let flush_motion = self.rx_needs_post_motion_flush && settled;
+            let Some(axis) = self.rt_select_angle_query(
+                candidates,
+                prerequisite_pass,
+                flush_motion,
+                io.tx_cutoff,
+            )?
+            else {
+                break;
+            };
+            if !self.rt_send_query(axis, fashionstar::CMD_QUERY_SERVO_ANGLE)? {
+                break;
+            }
+            queried |= 1 << axis;
+            prerequisites &= !(1 << axis);
+            if !prerequisite_pass {
+                self.rt.angle_queries += 1;
+                self.poll_cursor = (axis + 1) % self.servo_ids.len();
+            }
+            self.rt_drain_input(io.tx_cutoff, io.rx_remaining, MAX_READ_CALLS, true)?;
         }
         Ok(())
     }
 
+    fn rt_select_angle_query(
+        &mut self,
+        allowed: u64,
+        prerequisites: bool,
+        flush_motion: bool,
+        cutoff: Instant,
+    ) -> Result<Option<usize>, ArmDriverError> {
+        let select = |driver: &Self, mask| {
+            if prerequisites {
+                driver.rt_oldest_due(mask).map(|(axis, _)| axis)
+            } else {
+                driver.rt_next_poll_axis(mask)
+            }
+        };
+        let Some(axis) = select(self, allowed) else {
+            return Ok(None);
+        };
+        if flush_motion || self.rt.angle_issued & (1 << axis) != 0 {
+            if self.rt_query_fence(cutoff)? {
+                self.rx_needs_post_motion_flush &= !flush_motion;
+            } else {
+                // A retired identity can be temporarily ineligible while
+                // other axes still need their first attributable reply.
+                return Ok(select(self, allowed & !self.rt.angle_issued));
+            }
+        }
+        Ok(Some(axis))
+    }
+
+    fn rt_query_fence(&mut self, cutoff: Instant) -> Result<bool, ArmDriverError> {
+        if self.now() >= cutoff {
+            return Ok(false);
+        }
+        self.rt_authorize(Output::Read)?;
+        Ok(self.rt_serial_fence()?)
+    }
+
     fn rt_next_poll_axis(&self, allowed: u64) -> Option<usize> {
-        let debt = self.hold_debt();
         let dof = self.servo_ids.len();
         (0..dof)
             .map(|offset| (self.poll_cursor + offset) % dof)
-            .find(|&axis| {
-                allowed & (1 << axis) != 0
-                    && self.rt.angle_pending[axis].is_none()
-                    && (debt == 0
-                        || (debt & self.rt.hold_pose_needed & (1 << axis) != 0
-                            && self
-                                .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
-                                .is_none()))
-            })
+            .find(|&axis| allowed & (1 << axis) != 0)
     }
 
-    fn rt_expire_angle_queries(&mut self, now: Instant) {
-        let mut expired = false;
-        for pending in &mut self.rt.angle_pending {
-            if pending.is_some_and(|sent| now.saturating_duration_since(sent) >= STALL_LIMIT) {
-                *pending = None;
-                expired = true;
-            }
+    fn rt_query_line_ready(&self) -> bool {
+        self.rt.pending_query.is_none() && self.rt.used.rx_drained && self.rt.input_len == 0
+    }
+
+    fn rt_send_query(&mut self, axis: usize, command: u8) -> Result<bool, ArmDriverError> {
+        let req = Request::new(self.servo_ids[axis], command, &[]);
+        if !self.rt_submit(req.as_slice(), axis, Output::Read)? {
+            return Ok(false);
         }
-        if expired {
+        self.rt.pending_query = Some(PendingQuery {
+            axis,
+            command,
+            issued: self.now(),
+        });
+        if command == fashionstar::CMD_QUERY_SERVO_ANGLE {
+            self.rt.angle_issued |= 1 << axis;
+        } else {
+            self.rt.status_issued |= 1 << axis;
+        }
+        Ok(true)
+    }
+
+    fn rt_expire_query(&mut self, now: Instant) {
+        if let Some(query) = self
+            .rt
+            .pending_query
+            .filter(|query| now.saturating_duration_since(query.issued) >= STALL_LIMIT)
+        {
+            if query.command == fashionstar::CMD_QUERY_SERVO_ANGLE {
+                // Let other missing axes make progress in the release that
+                // discovers this timeout. Retry the expired prerequisite later.
+                self.rt.angle_expired_this_release |= 1 << query.axis;
+            }
+            self.rt.pending_query = None;
             self.poison_line(now);
         }
     }
 
-    fn rt_drain_input(&mut self, deadline: Instant, rx_cap: u16) -> Result<(), ArmDriverError> {
+    fn rt_drain_input(
+        &mut self,
+        deadline: Instant,
+        rx_cap: u16,
+        read_cap: u16,
+        authorize_tail: bool,
+    ) -> Result<(), ArmDriverError> {
+        self.rt.used.rx_drained = false;
         let read = self.bounded_io.as_ref().expect("bounded serial").read;
         while self.rt.used.rx < rx_cap && self.rt.parse_steps < 256 {
             let now = self.now();
             if now >= deadline {
                 break;
             }
+            if authorize_tail {
+                self.rt_authorize(Output::Read)?;
+            }
             self.rt.parse_steps += 1;
-            self.rt_expire_angle_queries(now);
+            self.rt_expire_query(now);
             if self.rt_parse_input(now) {
                 continue;
             }
-            if self.rt.read_calls >= MAX_READ_CALLS || self.rt.read_bytes == 256 {
+            if self.rt.read_calls >= read_cap || self.rt.read_bytes == 256 {
                 break;
             }
             let start = self.rt.input_len;
@@ -897,10 +1078,16 @@ impl<T: Transport> FashionStarArmDriver<T> {
             if end == start {
                 break;
             }
+            if authorize_tail {
+                if self.now() >= deadline {
+                    break;
+                }
+                self.rt_authorize(Output::Read)?;
+            }
             self.rt.read_calls += 1;
             match read(&mut self.transport, &mut self.rt.input[start..end]) {
                 Ok(0) | Err(TransportError::WouldBlock) => {
-                    if self.rt.angle_pending.iter().all(Option::is_none) && self.rt.input_len != 0 {
+                    if self.rt.pending_query.is_none() && self.rt.input_len != 0 {
                         self.rt.input_len = 0;
                         self.poison_line(self.now());
                     }
@@ -954,24 +1141,25 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.poison_line(now);
             return true;
         }
-        let sample = if length == 3
-            && header == fashionstar::FASHIONSTAR_RESPONSE_HEADER
-            && buf[2] == fashionstar::CMD_QUERY_SERVO_ANGLE
-        {
-            self.servo_ids
-                .iter()
-                .position(|&id| id == buf[4])
-                .and_then(|axis| {
-                    self.rt.angle_pending[axis]
-                        .map(|sent| (axis, sent, i16::from_le_bytes([buf[5], buf[6]])))
-                })
-        } else {
-            None
-        };
+        let matched = self.rt.pending_query.filter(|query| {
+            header == fashionstar::FASHIONSTAR_RESPONSE_HEADER
+                && buf[2] == query.command
+                && buf[4] == self.servo_ids[query.axis]
+                && match query.command {
+                    fashionstar::CMD_QUERY_SERVO_ANGLE => length == 3,
+                    fashionstar::CMD_QUERY_STATUS => length == 7,
+                    _ => false,
+                }
+        });
+        let angle = matched
+            .filter(|query| query.command == fashionstar::CMD_QUERY_SERVO_ANGLE)
+            .map(|_| i16::from_le_bytes([buf[5], buf[6]]));
         self.rt_consume(size);
-        if let Some((axis, issued, angle)) = sample {
-            self.rt.angle_pending[axis] = None;
-            self.rt_accept_angle(axis, issued, angle, now);
+        if let Some(query) = matched {
+            self.rt.pending_query = None;
+            if let Some(angle) = angle {
+                self.rt_accept_angle(query.axis, query.issued, angle, now);
+            }
         } else if header != fashionstar::FASHIONSTAR_REQUEST_HEADER {
             self.poison_line(now);
         }

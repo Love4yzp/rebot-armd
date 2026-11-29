@@ -114,6 +114,11 @@ pub enum StopOutput {
 }
 
 pub trait RtDriverExt {
+    /// Minimum ordinary TX grant needed for continuous output and feedback.
+    fn min_tx_per_release(&self) -> u32 {
+        0
+    }
+
     fn rt_io_bounds(&self) -> RtIoBounds;
 
     /// Starts a fresh release. The owner must call this once per owner release.
