@@ -97,12 +97,12 @@ pub(super) fn end_executor_release(core: &mut SupervisorInner, engine: &mut Rele
     };
     // The metering callback cannot prevent the matching end callback.
     let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drv.tx().release_budget_consumed()
+        drv.release_budget_consumed()
     }));
     let used = drv.rt_ext_mut().map(|rt| rt.end_release());
     let before = before.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     if let Some(used) = used {
-        let after = drv.tx().release_budget_consumed();
+        let after = drv.release_budget_consumed();
         let tail = (
             after.0.saturating_sub(before.0),
             after.1.saturating_sub(before.1),

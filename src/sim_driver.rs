@@ -1408,9 +1408,6 @@ impl ArmDriver for SimArmDriver {
         }
     }
 
-    fn tx_ext(&self) -> Option<&dyn crate::driver::BoundedTxExt> { Some(self) }
-    fn tx_ext_mut(&mut self) -> Option<&mut dyn crate::driver::BoundedTxExt> { Some(self) }
-
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::set_current("simulator", true, vec!["the new zero is an offset in armd's simulated encoder; it is lost when armd restarts".into()])
     }

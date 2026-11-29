@@ -207,9 +207,9 @@ impl SupervisorInner {
                     }
                     Ok(())
                 };
-                let before_budget = drv.tx().release_budget_consumed();
+                let before_budget = drv.release_budget_consumed();
                 if let Some((rx_rem, tx_rem)) = mit_budget_rem {
-                    drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+                    drv.sync_release_budget_limits(rx_rem, tx_rem);
                 }
                 drv.set_tx_release_deadline(Some(drv_deadline));
                 let r = drv.mit_mut().mit_expiry_recover_budgeted(
@@ -218,7 +218,7 @@ impl SupervisorInner {
                     &mut pre_tx_gate,
                 );
                 drv.set_tx_release_deadline(None);
-                let after_budget = drv.tx().release_budget_consumed();
+                let after_budget = drv.release_budget_consumed();
                 mit_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                 mit_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                 if let Some(auth_err) = auth_abort {
@@ -693,9 +693,9 @@ impl SupervisorInner {
                     else {
                         return BudgetedProbeAttempt::BudgetExpired;
                     };
-                    let before_budget = drv.tx().release_budget_consumed();
+                    let before_budget = drv.release_budget_consumed();
                     if let Some((rx_rem, tx_rem)) = budget_rem {
-                        drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+                        drv.sync_release_budget_limits(rx_rem, tx_rem);
                     } else {
                         // Standalone off-release clear_fault call: exit any prior managed release
                         // and open a fresh TX pass before installing the release-margin deadline
@@ -705,7 +705,7 @@ impl SupervisorInner {
                     drv.set_tx_release_deadline(Some(drv_deadline));
                     let res = drv.tx_mut().probe_tx_ready_budgeted(drv_deadline);
                     drv.set_tx_release_deadline(None);
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     probe_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     probe_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     drv.feedback_ages_into(&mut scratch_ages);
@@ -819,14 +819,14 @@ impl SupervisorInner {
                             else {
                                 return BudgetedResetAttempt::Refusal(R::BudgetExpired);
                             };
-                            let before_budget = drv.tx().release_budget_consumed();
+                            let before_budget = drv.release_budget_consumed();
                             if let Some((rx_rem, tx_rem)) = budget_rem {
-                                drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+                                drv.sync_release_budget_limits(rx_rem, tx_rem);
                             }
                             drv.set_tx_release_deadline(Some(drv_deadline));
                             let res = drv.clear_fault_budgeted(drv_deadline);
                             drv.set_tx_release_deadline(None);
-                            let after_budget = drv.tx().release_budget_consumed();
+                            let after_budget = drv.release_budget_consumed();
                             reset_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                             reset_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                             BudgetedResetAttempt::Ran(res)

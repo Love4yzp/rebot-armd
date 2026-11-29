@@ -3,7 +3,7 @@ use crate::driver::rt_contract::{
     ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
     StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriver, ArmDriverError, BoundedTxExt, JointTarget};
+use crate::driver::{ArmDriver, ArmDriverError, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -150,20 +150,19 @@ impl SimArmDriver {
     }
 }
 
-impl BoundedTxExt for SimArmDriver {
-    fn release_budget_consumed(&self) -> (u16, u16) {
-        (0, self.release_tx_attempts)
+impl RtDriverExt for SimArmDriver {
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        Some((0, self.release_tx_attempts))
     }
 
-    fn sync_release_budget_limits(&mut self, _rx_remaining: u16, tx_remaining: u16) {
+    fn tighten_release_allowance(&mut self, _rx_remaining: u16, tx_remaining: u16) -> bool {
         if let Some(release) = &mut self.release {
             let limit = self.release_tx_attempts.saturating_add(tx_remaining);
             release.io.tx_remaining = release.io.tx_remaining.min(limit);
         }
+        true
     }
-}
 
-impl RtDriverExt for SimArmDriver {
     fn rt_io_bounds(&self) -> RtIoBounds {
         let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
         for class in [

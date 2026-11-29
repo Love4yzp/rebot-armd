@@ -634,6 +634,16 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").end_release()
     }
 
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        self.inner.rt_ext().and_then(rt_contract::RtDriverExt::metered_release_usage)
+    }
+
+    fn tighten_release_allowance(&mut self, rx_remaining: u16, tx_remaining: u16) -> bool {
+        self.inner.rt_ext_mut().is_some_and(|rt| {
+            rt.tighten_release_allowance(rx_remaining, tx_remaining)
+        })
+    }
+
     fn torque_evidence_into(&self, out: &mut [rt_contract::TorqueEvidence]) -> usize {
         self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
     }

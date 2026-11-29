@@ -1575,7 +1575,7 @@ pub mod switch {
             self.drv.tx().check_watchdog_tx_budget_for_energized()
         }
         fn release_budget_consumed(&self) -> Option<(u16, u16)> {
-            Some(self.drv.tx().release_budget_consumed())
+            Some(self.drv.release_budget_consumed())
         }
         fn axis_confirmed_mode(&self, joint: usize) -> Option<ControlMode> { self.drv.mode_switch().axis_confirmed_mode(joint) }
         fn set_axis_confirmed_mode(&mut self, joint: usize, mode: Option<ControlMode>) {

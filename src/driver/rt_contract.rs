@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ArmDriverError, JointTarget, TxBatchOutcome};
+use super::{ArmDriver, ArmDriverError, JointTarget, TxBatchOutcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoUnit {
@@ -124,6 +124,16 @@ pub trait RtDriverExt {
     /// Reports consumption and clears the TX cutoff.
     fn end_release(&mut self) -> ReleaseIoUsed;
 
+    /// Cumulative release usage for adapters that own the meter.
+    fn metered_release_usage(&self) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// Tightens the current release allowance. Returns true when handled by the adapter.
+    fn tighten_release_allowance(&mut self, _rx_remaining: u16, _tx_remaining: u16) -> bool {
+        false
+    }
+
     /// Copies evidence for the axes that fit in the caller's buffer.
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
@@ -131,6 +141,22 @@ pub trait RtDriverExt {
     /// Services stop output subject to the release allowance and the final
     /// transport authorization check.
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError>;
+}
+
+impl dyn ArmDriver + '_ {
+    pub(crate) fn release_budget_consumed(&self) -> (u16, u16) {
+        self.rt_ext()
+            .and_then(RtDriverExt::metered_release_usage)
+            .unwrap_or_else(|| self.tx().release_budget_consumed())
+    }
+
+    pub(crate) fn sync_release_budget_limits(&mut self, rx_remaining: u16, tx_remaining: u16) {
+        if !self.rt_ext_mut().is_some_and(|rt| {
+            rt.tighten_release_allowance(rx_remaining, tx_remaining)
+        }) {
+            self.tx_mut().sync_release_budget_limits(rx_remaining, tx_remaining);
+        }
+    }
 }
 
 pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static str> {
