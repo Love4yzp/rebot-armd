@@ -1173,7 +1173,6 @@ impl<C: CanTransport> BoundedTxExt for DamiaoArmDriver<C> {
     }
 
     fn reset_standalone_tx_pass(&mut self) {
-        self.rt_release_adopted = false;
         self.control_release_managed = false;
         self.begin_tx_tick();
     }

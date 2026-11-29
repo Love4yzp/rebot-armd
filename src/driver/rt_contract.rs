@@ -115,7 +115,8 @@ pub enum StopOutput {
 pub trait RtDriverExt {
     fn rt_io_bounds(&self) -> RtIoBounds;
 
-    /// Begins a release. Each TX started, including a failed attempt, and each
+    /// Starts a fresh release. The owner must call this once per owner release.
+    /// Each TX started, including a failed attempt, and each
     /// RX unit processed or discarded consumes an allowance. A zero allowance
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);

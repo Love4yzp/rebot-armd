@@ -122,7 +122,6 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn begin_control_release(&mut self, release_seq: u64) {
-        self.rt_release_adopted = false;
         if self.control_release_id != release_seq {
             self.start_control_release(release_seq);
         }
