@@ -472,6 +472,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         io.tx_remaining = io.tx_remaining.min(MAX_TX);
         io.rx_remaining = io.rx_remaining.min(MAX_RX);
         self.begin_control_release(io.release_seq);
+        self.tx_release_deadline = None;
         self.rt.io = Some(io);
         self.rt.release_stop_stamp = self.current_stop_stamp();
         self.rt.used = ReleaseIoUsed {
