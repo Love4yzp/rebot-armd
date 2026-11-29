@@ -741,23 +741,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 
     #[inline]
     pub(in crate::driver::can_servo) fn strict_stop_check(&self, expected_stamp: Option<StopStamp>) -> Result<(), ArmDriverError> {
-        if self.is_stop_pending()
-            || self.is_stop_latched()
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
-        Ok(())
+        crate::driver::common::stop::check_stop(
+            || self.is_stop_pending() || self.is_stop_latched(),
+            expected_stamp,
+            || self.current_stop_stamp(),
+        )
     }
 
     #[inline]
     pub(in crate::driver::can_servo) fn pending_stop_check(&self, expected_stamp: Option<StopStamp>) -> Result<(), ArmDriverError> {
-        if self.is_stop_pending()
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
-        Ok(())
+        crate::driver::common::stop::check_stop(
+            || self.is_stop_pending(),
+            expected_stamp,
+            || self.current_stop_stamp(),
+        )
     }
 
     /// Base mode of joint `i` (what `JointMode::Position` and an enable restore mean).
