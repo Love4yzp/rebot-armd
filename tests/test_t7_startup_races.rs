@@ -536,6 +536,7 @@ async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() 
 
 #[test]
 fn damiao_identity_exchange_returning_late_cannot_start_the_next_register_read() {
+    use armd::protocol::damiao;
     use armd::transport::{CanFrame, CanTransport, TransportError};
 
     #[derive(Default)]
@@ -550,11 +551,15 @@ fn damiao_identity_exchange_returning_late_cannot_start_the_next_register_read()
         fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
             let mut wire = self.0.lock().unwrap();
             if let Some(cutoff) = wire.cutoff {
-                wire.frames.push(*frame);
-                if wire.frames.len() == 1 {
-                    std::thread::sleep(
-                        cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
-                    );
+                let first_register = damiao::build_read_register_frame(1, damiao::RID_ESC_ID);
+                if frame.id == first_register.id && frame.data[2] == first_register.data[2] {
+                    wire.frames.push(*frame);
+                    if wire.frames.len() == 1 {
+                        std::thread::sleep(
+                            cutoff.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(5),
+                        );
+                    }
                 }
             }
             Ok(())
@@ -574,7 +579,11 @@ fn damiao_identity_exchange_returning_late_cannot_start_the_next_register_read()
         (1..=config.dof as u16).collect(),
         config.expected_timeout_counts.clone().unwrap(),
     )
-    .unwrap();
+    .unwrap()
+    .with_tx_budget(armd::driver::TxBudget {
+        max_frames: 32,
+        max_duration: Duration::from_secs(2),
+    });
     let supervisor = ArmSupervisor::new(config).with_driver(Box::new(driver));
     let status = supervisor.legacy_safe_hold_control();
     status.request_startup_timeout_restore();
