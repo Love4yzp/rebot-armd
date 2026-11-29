@@ -58,6 +58,7 @@ struct Driver {
 }
 
 enum Restore {
+    Match,
     Panic,
     Block(Arc<Barrier>),
 }
@@ -92,6 +93,7 @@ impl ArmDriver for Driver {
         self.counts.exchanges.fetch_add(1, Ordering::Relaxed);
         check()?;
         match self.restore.as_ref().unwrap() {
+            Restore::Match => Ok(StartupTimeoutOutcome::AlreadyMatches),
             Restore::Panic => panic!("injected panic inside restore exchange"),
             Restore::Block(barrier) if joint == 0 => {
                 barrier.park();
@@ -462,6 +464,40 @@ fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Ar
         .legacy_safe_hold_control()
         .request_startup_timeout_restore();
     (supervisor, counts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writer_watchdog_allows_activation_wait_inside_timeout_restore_deadline() {
+    let (supervisor, counts) = restore_fixture(Restore::Match, false);
+    let barrier = Arc::new(Barrier::default());
+    let activation = barrier.clone();
+    hooks(&supervisor, MockClock::new(), move |final_check| {
+        if !final_check {
+            activation.park();
+        }
+    });
+    let caller = {
+        let supervisor = supervisor.clone();
+        tokio::spawn(async move {
+            supervisor
+                .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+                .await
+        })
+    };
+    until(|| barrier.entered.load(Ordering::Acquire)).await;
+    // The old staging phase timed out at 590 ms. This activation wait fits
+    // within the startup deadline extended by pending TIMEOUT restoration.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mode_while_waiting = supervisor.owner_mode();
+    let fenced_while_waiting = supervisor.internal_fault_fenced();
+    let estop_while_waiting = supervisor.test_estop_latched();
+    barrier.release();
+    let handle = caller.await.unwrap().expect("activate within startup deadline");
+    handle.stop_and_join();
+    assert_eq!(mode_while_waiting, OWNER_TRANSFERRING);
+    assert!(!fenced_while_waiting);
+    assert!(!estop_while_waiting);
+    assert!(counts.exchanges.load(Ordering::Relaxed) > 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -894,7 +894,9 @@ fn control_thread_main_inner(
         }
     };
 
-    if startup_gate.try_settle_ready(ready_payload).is_err() || !startup_gate.wait_activation() || progress.tripped() {
+    let activated = startup_gate.try_settle_ready(ready_payload).is_ok()
+        && startup_gate.wait_activation();
+    if !activated || progress.tripped() {
         *startup_settled = true;
         // Caller timed out or failed activation before `OWNER_EXECUTOR` was published:
         // retire warmed observations off-thread (0 RT frees) and keep energized/unknown driver in SAFE-HOLD.
@@ -907,6 +909,7 @@ fn control_thread_main_inner(
         );
         return;
     }
+    progress.enter(Phase::Staging);
     *startup_settled = true;
 
     // Activation succeeded: install private producer observation slots without allocating/freeing

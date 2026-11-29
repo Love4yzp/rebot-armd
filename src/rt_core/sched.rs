@@ -260,10 +260,14 @@ impl RtReadiness {
 
 static READINESS: std::sync::RwLock<Option<RtReadiness>> = std::sync::RwLock::new(None);
 
+pub(crate) fn lock_readiness() -> std::sync::RwLockWriteGuard<'static, Option<RtReadiness>> {
+    READINESS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Records the active control owner's scheduling readiness (updated atomically at executor
 /// startup activation so a newly activated RT executor never retains stale legacy readiness).
 pub fn set_readiness(r: RtReadiness) {
-    *READINESS.write().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    *lock_readiness() = Some(r);
 }
 
 /// Returns a snapshot of the current recorded scheduling readiness, if any.

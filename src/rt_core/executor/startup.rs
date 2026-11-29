@@ -1,6 +1,7 @@
 //! Executor startup orchestration, readiness gate, and abort guard.
 
 use super::*;
+use crate::rt_core::writer_monitor::WriterProgress;
 
 /// Privately staged executor startup snapshots transferred across [`StartupGate`] and committed
 /// atomically with `OWNER_EXECUTOR` outside the gate mutex (R5 Major 2 / M2).
@@ -45,7 +46,13 @@ pub(crate) fn spawn_executor(
     internal_fault_lane: Arc<crate::panic_coord::InternalFaultLane>,
     startup_status: Arc<super::safe_hold::SafeHoldControl>,
     hooks: PersistTestHooks,
-) -> Result<(RtExecutorHandle, Arc<OffThreadSinks>, Box<StartupReadyPayload>, StartupGate), SpawnExecutorError> {
+) -> Result<(
+    RtExecutorHandle,
+    Arc<OffThreadSinks>,
+    Box<StartupReadyPayload>,
+    StartupGate,
+    crate::rt_core::writer_monitor::StartupWatch,
+), SpawnExecutorError> {
     let hub = core.core.hub().clone();
     let estop_state = core.estop_state.clone();
     let baseline_identity = BaselineIdentity {
@@ -243,10 +250,14 @@ pub(crate) fn spawn_executor(
     };
     let persist_park_thread = persist_thread.thread().clone();
 
-    let _startup_monitor = crate::rt_core::writer_monitor::StartupWatch::new(
-        &startup_status.starting_writer, safe_hold_ctrl.progress.clone(),
+    let startup_watch = crate::rt_core::writer_monitor::StartupWatch::new(
+        startup_status.clone(), safe_hold_ctrl.progress.clone(),
     );
-    let startup_gate = StartupGate::with_deadline(startup_deadline, startup_status.clone());
+    let startup_gate = StartupGate::with_deadline(
+        startup_deadline,
+        startup_status.clone(),
+        safe_hold_ctrl.progress.clone(),
+    );
     let (core_tx, core_rx) = mpsc::sync_channel::<Box<SupervisorInner>>(1);
     let estop_state_caller = Arc::clone(&estop_state);
     let control_thread = {
@@ -483,7 +494,7 @@ pub(crate) fn spawn_executor(
         baseline_identity,
         zero_check_contexts,
     });
-    Ok((RtExecutorHandle { shared }, sinks, ready_payload, startup_gate))
+    Ok((RtExecutorHandle { shared }, sinks, ready_payload, startup_gate, startup_watch))
 }
 
 
@@ -516,6 +527,7 @@ pub(super) const ACT_ABORTED: u8 = 2;
 pub(super) struct StartupGateInner {
     pub(super) deadline: Instant,
     startup_status: Arc<super::safe_hold::SafeHoldControl>,
+    progress: Arc<WriterProgress>,
     pub(super) slot: Mutex<StartupSlot>,
     pub(super) cv: Condvar,
     pub(super) activation: AtomicU8,
@@ -529,10 +541,15 @@ pub(super) struct StartupGateInner {
 pub(crate) struct StartupGate(Arc<StartupGateInner>);
 
 impl StartupGate {
-    pub(super) fn with_deadline(deadline: Instant, startup_status: Arc<super::safe_hold::SafeHoldControl>) -> Self {
+    pub(super) fn with_deadline(
+        deadline: Instant,
+        startup_status: Arc<super::safe_hold::SafeHoldControl>,
+        progress: Arc<WriterProgress>,
+    ) -> Self {
         Self(Arc::new(StartupGateInner {
             deadline,
             startup_status,
+            progress,
             slot: Mutex::new(StartupSlot::Pending),
             cv: Condvar::new(),
             activation: AtomicU8::new(ACT_PENDING),
@@ -589,6 +606,7 @@ impl StartupGate {
             return Err(payload);
         }
         *self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
+        self.0.progress.enter_activation_wait(self.0.deadline);
         *g = StartupSlot::Ready(payload);
         self.0.cv.notify_all();
         Ok(())
@@ -662,10 +680,19 @@ impl StartupGate {
         if self.0.activation.load(Ordering::Acquire) != ACT_PENDING || self.expired() {
             return false;
         }
+        // During the routing commit the writer is still waiting on this gate.
+        // The monitor wins if it has already claimed the startup sample.
+        let Some(activation) = self.0.progress.reserve_activation() else {
+            return false;
+        };
+        if self.expired() {
+            return false;
+        }
         if !publish() {
             return false;
         }
         self.0.activation.store(ACT_ACTIVATED, Ordering::Release);
+        activation.complete();
         if let Some(worker) = worker.as_ref() {
             worker.unpark();
         }
@@ -701,6 +728,7 @@ impl StartupGate {
         }
     }
 }
+
 
 /// Lock-free offload helper for `armd-control`: pushes a heap-owning item into `offload_reclaim_tx`
 /// and never drops/frees it on `armd-control` if the ring is full (B8).
@@ -739,5 +767,85 @@ impl Drop for StartupAbortGuard {
             self.exited.store(true, Ordering::Release);
             self.hub.wake();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panic_coord::InternalFaultLane;
+    use crate::rt_core::safe_hold::SafeHoldControl;
+    use crate::rt_core::urgent::EstopState;
+
+    fn waiting_for_activation() -> (StartupGate, Arc<WriterProgress>, Instant) {
+        let startup_status = Arc::new(SafeHoldControl::new());
+        let progress = Arc::new(WriterProgress::new());
+        let startup_window = Duration::from_secs(30);
+        // Simulate the old cutoff inside the new staging allowance, without
+        // requiring the test thread to activate at a precise wall-clock time.
+        progress.configure(startup_window);
+        let deadline = Instant::now() + startup_window;
+        progress.enter_activation_wait(deadline);
+        (
+            StartupGate::with_deadline(deadline, startup_status, progress.clone()),
+            progress,
+            deadline,
+        )
+    }
+
+    #[test]
+    fn activation_rearms_staging_after_the_routing_commit() {
+        let (gate, progress, deadline) = waiting_for_activation();
+        let estop = EstopState::new();
+        let fence = InternalFaultLane::default();
+
+        let after_both_deadlines = deadline + Duration::from_secs(90);
+        assert!(gate.mark_activated(|| {
+            assert!(!progress.poll_at_for_test(after_both_deadlines, &estop, &fence));
+            assert!(!estop.is_latched());
+            assert!(!fence.is_fenced());
+            true
+        }));
+        assert!(gate.wait_activation());
+        assert!(progress.poll_at_for_test(after_both_deadlines, &estop, &fence));
+    }
+
+    #[test]
+    fn activation_refusal_and_unwind_restore_the_wait_deadline() {
+        for unwind in [false, true] {
+            let (gate, progress, deadline) = waiting_for_activation();
+            let estop = EstopState::new();
+            let fence = InternalFaultLane::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gate.mark_activated(|| {
+                    assert!(!progress.poll_at_for_test(deadline, &estop, &fence));
+                    assert!(!unwind, "injected publication unwind");
+                    false
+                })
+            }));
+            if unwind {
+                assert!(result.is_err());
+            } else {
+                assert!(!result.unwrap());
+            }
+            assert_eq!(gate.0.activation.load(Ordering::Acquire), ACT_PENDING);
+            assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+            assert!(progress.hung());
+        }
+    }
+
+    #[test]
+    fn activation_refuses_a_trip_and_preserves_its_alarm() {
+        let (gate, progress, deadline) = waiting_for_activation();
+        let estop = EstopState::new();
+        let fence = InternalFaultLane::default();
+        assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+        assert!(progress.hung());
+        assert!(!gate.mark_activated(|| panic!("routing published after a watchdog claim")));
+        assert!(progress.hung());
+        assert!(estop.is_latched());
+        assert!(fence.is_fenced());
+        assert_eq!(gate.0.activation.load(Ordering::Acquire), ACT_PENDING);
     }
 }

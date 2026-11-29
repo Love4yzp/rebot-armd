@@ -1,4 +1,5 @@
-//! Supervisor-side liveness detection. Only the writer advances progress.
+//! Supervisor-side liveness detection. The writer tracks its work and the
+//! startup caller records the activation commit.
 //! Tolerances are provisional until measured under load on SG2002.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,22 +20,27 @@ pub(crate) enum Phase {
     Restore,
     DisarmProof,
     Staging,
+    ActivationWait,
     Release,
     SafeHold,
     ProtectiveDisable,
+    ActivationCommit,
 }
 
 // The phase and timestamp are one CAS operand. A sampled phase cannot trip a
 // newer phase, and writer progress clears the live alarm while retaining TRIPPED.
 const HUNG: u64 = 1;
 const TRIPPED: u64 = 2;
-const TIME_SHIFT: u32 = 5;
+const PHASE_SHIFT: u32 = 2;
+const PHASE_MASK: u64 = 0xf;
+const TIME_SHIFT: u32 = 6;
 
 pub(crate) struct WriterProgress {
     origin: Instant,
     state: AtomicU64,
     period_ns: AtomicU64,
     release_bound_ns: AtomicU64,
+    activation_deadline_ns: AtomicU64,
     pub(crate) finished: AtomicBool,
 }
 
@@ -45,12 +51,50 @@ impl WriterProgress {
             state: AtomicU64::new(0),
             period_ns: AtomicU64::new(0),
             release_bound_ns: AtomicU64::new(0),
+            activation_deadline_ns: AtomicU64::new(0),
             finished: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn configure(&self, period: Duration) {
         self.period_ns.store(ns(period).max(1), Ordering::Release);
+    }
+
+    pub(crate) fn reserve_activation(&self) -> Option<ActivationReservation<'_>> {
+        let old = self.state.load(Ordering::Acquire);
+        let phase = (old >> PHASE_SHIFT) & PHASE_MASK;
+        if phase != Phase::ActivationWait as u64 || old & TRIPPED != 0 {
+            return None;
+        }
+        let sample = self.activation_sample_after(old, Phase::ActivationCommit);
+        self.state
+            .compare_exchange(old, sample, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ActivationReservation {
+                progress: self,
+                sample,
+                next_phase: Phase::ActivationWait,
+            })
+    }
+
+    fn activation_sample_after(&self, sample: u64, phase: Phase) -> u64 {
+        let entered = ns(self.origin.elapsed()).max((sample >> TIME_SHIFT) + 1);
+        (entered << TIME_SHIFT) | ((phase as u64) << PHASE_SHIFT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_at_for_test(
+        &self,
+        now: Instant,
+        estop: &EstopState,
+        fence: &InternalFaultLane,
+    ) -> bool {
+        self.trip_sample(
+            self.state.load(Ordering::Acquire),
+            now.saturating_duration_since(self.origin),
+            estop,
+            fence,
+        )
     }
 
     pub(crate) fn set_driver_bounds(&self, bounds: Option<RtIoBounds>) {
@@ -73,12 +117,20 @@ impl WriterProgress {
         }
     }
 
+    pub(crate) fn enter_activation_wait(&self, deadline: Instant) {
+        self.activation_deadline_ns.store(
+            ns(deadline.saturating_duration_since(self.origin)),
+            Ordering::Relaxed,
+        );
+        self.enter(Phase::ActivationWait);
+    }
+
     fn enter_at(&self, phase: Phase, elapsed: Duration) {
         let _ = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 let entered = ns(elapsed).max((old >> TIME_SHIFT) + 1);
-                Some((entered << TIME_SHIFT) | ((phase as u64) << 2) | (old & TRIPPED))
+                Some((entered << TIME_SHIFT) | ((phase as u64) << PHASE_SHIFT) | (old & TRIPPED))
             });
     }
 
@@ -116,6 +168,16 @@ impl WriterProgress {
         work + Duration::from_nanos(self.period_ns.load(Ordering::Acquire)) * 2 + POLL_INTERVAL
     }
 
+    fn sample_expired(&self, phase: u64, entered: Duration, elapsed: Duration) -> bool {
+        if phase == Phase::ActivationCommit as u64 {
+            false
+        } else if phase == Phase::ActivationWait as u64 {
+            elapsed >= Duration::from_nanos(self.activation_deadline_ns.load(Ordering::Relaxed))
+        } else {
+            elapsed.saturating_sub(entered) >= self.threshold(phase)
+        }
+    }
+
     fn trip_sample(
         &self,
         sample: u64,
@@ -123,11 +185,11 @@ impl WriterProgress {
         estop: &EstopState,
         fence: &InternalFaultLane,
     ) -> bool {
-        let phase = (sample >> 2) & 7;
+        let phase = (sample >> PHASE_SHIFT) & PHASE_MASK;
         let entered = Duration::from_nanos(sample >> TIME_SHIFT);
         if phase == 0
             || sample & HUNG != 0
-            || elapsed.saturating_sub(entered) < self.threshold(phase)
+            || !self.sample_expired(phase, entered, elapsed)
         {
             return false;
         }
@@ -164,21 +226,49 @@ fn ns(duration: Duration) -> u64 {
 }
 
 /// Makes startup progress visible while routing still reports Transferring.
-pub(crate) struct StartupWatch<'a>(&'a arc_swap::ArcSwapOption<WriterProgress>);
+pub(crate) struct StartupWatch {
+    status: Arc<super::safe_hold::SafeHoldControl>,
+    progress: Arc<WriterProgress>,
+}
 
-impl<'a> StartupWatch<'a> {
-    pub(crate) fn new(
-        slot: &'a arc_swap::ArcSwapOption<WriterProgress>,
-        progress: Arc<WriterProgress>,
-    ) -> Self {
-        slot.store(Some(progress));
-        Self(slot)
+impl StartupWatch {
+    pub(crate) fn new(status: Arc<super::safe_hold::SafeHoldControl>, progress: Arc<WriterProgress>) -> Self {
+        status.starting_writer.store(Some(progress.clone()));
+        Self { status, progress }
     }
 }
 
-impl Drop for StartupWatch<'_> {
+impl Drop for StartupWatch {
     fn drop(&mut self) {
-        self.0.store(None);
+        self.status
+            .starting_writer
+            .compare_and_swap(Arc::as_ptr(&self.progress), None);
+    }
+}
+
+/// Suspends startup monitoring for the caller's routing commit after its locks
+/// are held. Refusal or unwind restores the original absolute activation cutoff.
+pub(crate) struct ActivationReservation<'a> {
+    progress: &'a WriterProgress,
+    sample: u64,
+    next_phase: Phase,
+}
+
+impl ActivationReservation<'_> {
+    pub(crate) fn complete(mut self) {
+        self.next_phase = Phase::Staging;
+    }
+}
+
+impl Drop for ActivationReservation<'_> {
+    fn drop(&mut self) {
+        let next = self.progress.activation_sample_after(self.sample, self.next_phase);
+        let _ = self.progress.state.compare_exchange(
+            self.sample,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -194,6 +284,42 @@ impl Drop for WriterExit<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_reservation_keeps_newer_writer_progress() {
+        for activated in [false, true] {
+            let progress = WriterProgress::new();
+            progress.configure(Duration::from_millis(20));
+            progress.enter_activation_wait(progress.origin + Duration::from_secs(3));
+            let reservation = progress.reserve_activation().unwrap();
+            progress.enter(Phase::Release);
+            let writer_sample = progress.state.load(Ordering::Acquire);
+            if activated {
+                reservation.complete();
+            } else {
+                drop(reservation);
+            }
+            assert_eq!(progress.state.load(Ordering::Acquire), writer_sample);
+        }
+    }
+
+    #[test]
+    fn activation_wait_uses_the_absolute_startup_deadline() {
+        let progress = WriterProgress::new();
+        let estop = EstopState::new();
+        let fence = InternalFaultLane::default();
+        let deadline = Duration::from_millis(3500);
+        progress.configure(Duration::from_millis(20));
+        progress.enter_activation_wait(progress.origin + deadline);
+        let sample = progress.state.load(Ordering::Acquire);
+        let elapsed = Duration::from_nanos(sample >> TIME_SHIFT);
+        assert!(deadline - elapsed > progress.threshold(Phase::Staging as u64));
+        assert!(!progress.trip_sample(sample, deadline - Duration::from_nanos(1), &estop, &fence));
+        assert!(!estop.is_latched());
+        assert!(!fence.is_fenced());
+        assert!(progress.trip_sample(sample, deadline, &estop, &fence));
+        assert!(progress.hung());
+    }
 
     #[test]
     fn writer_phase_threshold_and_stale_sample_are_checked_before_fencing() {

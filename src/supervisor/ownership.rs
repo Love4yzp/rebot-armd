@@ -1015,7 +1015,7 @@ impl ArmSupervisor {
             Arc::clone(&self.legacy_safe_hold),
             hooks,
         ) {
-            Ok((handle, sinks, ready_payload, startup_gate)) => {
+            Ok((handle, sinks, ready_payload, startup_gate, _startup_watch)) => {
                 // Single startup activation barrier (R5 Major 2 / M2):
                 // Commit staged hub snapshots, observation prewarm, scheduler readiness,
                 // published_config and sinks before releasing `armd-control`. Publish the executor
@@ -1074,23 +1074,31 @@ impl ArmSupervisor {
                     .unwrap_or_else(|e| e.into_inner()) = staged_hover_jobs;
                 *self.sinks.lock().unwrap_or_else(|e| e.into_inner()) = Some(sinks);
                 self.executor_base_gen.store(initial_gen, Ordering::Release);
-                let staged_readiness = ready_payload.staged_readiness;
+                let mut staged_readiness = ready_payload.staged_readiness;
                 startup_gate.check_commit_hook(true);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
                     let mut writer = self.update_safe_hold_routing();
+                    let mut readiness = staged_readiness
+                        .as_ref()
+                        .map(|_| crate::rt_core::sched::lock_readiness());
+                    let mut displaced_readiness = None;
                     let activated = startup_gate.mark_activated(|| {
                         if self.startup_mutations_fenced() {
                             return false;
                         }
-                        if let Some(readiness) = staged_readiness {
-                            crate::rt_core::sched::set_readiness(readiness);
+                        if let (Some(guard), Some(staged)) =
+                            (readiness.as_mut(), staged_readiness.take())
+                        {
+                            displaced_readiness = guard.replace(staged);
                         }
                         *slot = OwnerSlot::Executor(handle.clone());
                         *writer = WriterEndpoint::Executor(handle.clone());
                         self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
                         true
                     });
+                    drop(readiness);
+                    drop(displaced_readiness);
                     if !activated {
                         startup_gate.mark_aborted();
                         self.published_config.set_available(false);
