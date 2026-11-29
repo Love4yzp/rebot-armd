@@ -511,7 +511,7 @@ pub struct LegacyOnlyRoutes {
     pub ws: &'static [&'static str],
 }
 
-/// Lock-free, never-gated owner status returned by `GET /api/v1/owner/status`.
+/// Ungated owner status returned by `GET /api/v1/owner/status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerStatusResponse {
     pub effective_owner: &'static str,
@@ -591,22 +591,38 @@ pub async fn get_owner_status(
         },
         unheld_axis_mask: hold.unheld_axis_mask(),
         hung_worker: hold.startup_worker_hung(),
-        timeout_restore: restore.map(|report| serde_json::json!({
-            "disarmed_confirmed": report.disarmed_confirmed,
-            "skipped_reason": report.skipped_reason,
-            "overwritten": report.overwritten,
-            "uncertain": report.uncertain,
-            "failed": report.failed,
-            "written": report.written.iter().map(|write| serde_json::json!({
-                "joint": write.joint,
-                "joint_name": write.joint_name,
-                "motor_id": write.motor_id,
-                "counts": write.counts,
-                "before": write.before,
-                "ack": write.ack,
-                "readback": write.readback,
-            })).collect::<Vec<_>>(),
-        })),
+        timeout_restore: restore.map(|report| {
+            let outcome = if !report.uncertain.is_empty() {
+                "delivery_uncertain"
+            } else if !report.failed.is_empty() {
+                "interrupted"
+            } else if report.skipped_reason.is_some() {
+                "skipped"
+            } else if !report.disarmed_confirmed {
+                "disarm_unconfirmed"
+            } else if report.written.is_empty() {
+                "already_matches"
+            } else {
+                "writes_submitted"
+            };
+            serde_json::json!({
+                "outcome": outcome,
+                "disarmed_confirmed": report.disarmed_confirmed,
+                "skipped_reason": report.skipped_reason,
+                "overwritten": report.overwritten,
+                "uncertain": report.uncertain,
+                "failed": report.failed,
+                "written": report.written.iter().map(|write| serde_json::json!({
+                    "joint": write.joint,
+                    "joint_name": write.joint_name,
+                    "motor_id": write.motor_id,
+                    "counts": write.counts,
+                    "before": write.before,
+                    "ack": write.ack,
+                    "readback": write.readback,
+                })).collect::<Vec<_>>(),
+            })
+        }),
         legacy_only_routes: LegacyOnlyRoutes {
             rest: crate::api::routes::legacy_only_rest_routes(),
             ws: crate::api::routes::legacy_only_ws_commands(),

@@ -271,9 +271,12 @@ pub(crate) fn spawn_executor(
                 let _lock_counter_guard =
                     super::rt_gate::bind_executor_lock_counter(Arc::clone(&stats));
                 let _panic_scope = crate::panic_coord::ControlPanicScope::enter();
-                let Ok(core) = core_rx.recv() else {
+                let Ok(mut core) = core_rx.recv() else {
                     return;
                 };
+                if let Some(slot) = core.driver.as_mut() {
+                    slot.bind_current_thread();
+                }
                 control_thread_main(
                     core,
                     engine,
@@ -461,6 +464,14 @@ pub(crate) fn spawn_executor(
 }
 
 
+/// Socket-free startup fixture controls, configured before spawning the writer.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub struct StartupRaceHooks {
+    pub clock: crate::transport::MockClock,
+    pub on_commit_check: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
 pub(super) enum StartupSlot {
     Pending,
     Ready(Box<StartupReadyPayload>),
@@ -510,13 +521,30 @@ impl StartupGate {
         super::startup_restore::run(core, &self.0.startup_status);
     }
 
-    pub(crate) fn deadline(&self) -> Instant {
-        self.0.deadline
+    fn remaining(&self) -> Duration {
+        let wall = self.0.deadline.saturating_duration_since(Instant::now());
+        #[cfg(feature = "testing")]
+        if let Some(hooks) = self.0.startup_status.startup_race_hooks.get() {
+            let simulated = self.0.deadline.saturating_duration_since(hooks.clock.now());
+            return wall.min(simulated);
+        }
+        wall
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    pub(crate) fn check_commit_hook(&self, _final_check: bool) {
+        #[cfg(feature = "testing")]
+        if let Some(hooks) = self.0.startup_status.startup_race_hooks.get() {
+            (hooks.on_commit_check)(_final_check);
+        }
     }
 
     #[inline]
     pub(super) fn expire_if_past_deadline(&self, g: &mut StartupSlot) {
-        if matches!(*g, StartupSlot::Pending) && Instant::now() >= self.0.deadline {
+        if matches!(*g, StartupSlot::Pending) && self.expired() {
             *g = StartupSlot::TimedOut;
             self.0.cv.notify_all();
         }
@@ -570,23 +598,30 @@ impl StartupGate {
             if !matches!(*g, StartupSlot::Pending) {
                 break;
             }
-            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            let rem = self.remaining();
             if rem.is_zero() {
                 *g = StartupSlot::TimedOut;
                 return StartupWaitOutcome::TimedOut;
             }
-            let (next, res) = self
+            #[cfg(feature = "testing")]
+            let rem = if self.0.startup_status.startup_race_hooks.get().is_some() {
+                rem.min(Duration::from_millis(1))
+            } else {
+                rem
+            };
+            let (next, _) = self
                 .0
                 .cv
                 .wait_timeout(g, rem)
                 .unwrap_or_else(|e| e.into_inner());
             g = next;
-            if matches!(*g, StartupSlot::Pending)
-                && (res.timed_out() || Instant::now() >= self.0.deadline)
-            {
+            if matches!(*g, StartupSlot::Pending) && self.expired() {
                 *g = StartupSlot::TimedOut;
                 return StartupWaitOutcome::TimedOut;
             }
+        }
+        if matches!(*g, StartupSlot::TimedOut) {
+            return StartupWaitOutcome::TimedOut;
         }
         match std::mem::replace(&mut *g, StartupSlot::Taken) {
             StartupSlot::Ready(payload) => StartupWaitOutcome::Ready(payload),
@@ -597,47 +632,31 @@ impl StartupGate {
         }
     }
 
-    /// Caller-side commit barrier: called strictly AFTER hub snapshots, readiness, and
-    /// `OWNER_EXECUTOR` have been installed, releasing `armd-control` to enter Release #1.
-    pub(crate) fn mark_activated(&self) -> bool {
-        let ok = self
-            .0
-            .activation
-            .compare_exchange(
-                ACT_PENDING,
-                ACT_ACTIVATED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok();
-        if let Some(t) = self
-            .0
-            .control_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            t.unpark();
+    /// Commits routing before releasing the control thread. Timeout and abort
+    /// take the same lock, so publication happens only after the last refusal point.
+    pub(crate) fn mark_activated(&self, publish: impl FnOnce() -> bool) -> bool {
+        let worker = self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.activation.load(Ordering::Acquire) != ACT_PENDING || self.expired() {
+            return false;
         }
-        ok
+        if !publish() {
+            return false;
+        }
+        self.0.activation.store(ACT_ACTIVATED, Ordering::Release);
+        if let Some(worker) = worker.as_ref() {
+            worker.unpark();
+        }
+        true
     }
 
-    /// Caller-side abort barrier: called if deadline expires before activation completes.
+    /// Revokes activation while the worker is still parked.
     pub(crate) fn mark_aborted(&self) {
-        let _ = self.0.activation.compare_exchange(
-            ACT_PENDING,
-            ACT_ABORTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        if let Some(t) = self
-            .0
-            .control_thread
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            t.unpark();
+        let worker = self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.activation.load(Ordering::Acquire) == ACT_PENDING {
+            self.0.activation.store(ACT_ABORTED, Ordering::Release);
+        }
+        if let Some(worker) = worker.as_ref() {
+            worker.unpark();
         }
     }
 
@@ -650,14 +669,9 @@ impl StartupGate {
                 ACT_ABORTED => return false,
                 _ => {}
             }
-            let rem = self.0.deadline.saturating_duration_since(Instant::now());
+            let rem = self.remaining();
             if rem.is_zero() {
-                let _ = self.0.activation.compare_exchange(
-                    ACT_PENDING,
-                    ACT_ABORTED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                self.mark_aborted();
                 return self.0.activation.load(Ordering::Acquire) == ACT_ACTIVATED;
             }
             thread::park_timeout(rem.min(Duration::from_millis(1)));

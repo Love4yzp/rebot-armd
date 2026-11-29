@@ -1387,8 +1387,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut shutdown_deadline;
     let mut detached_safe_hold_sig_seen = false;
+    let late_startup_close = supervisor.wait_for_late_startup_close();
+    tokio::pin!(late_startup_close);
     loop {
         tokio::select! {
+            _ = &mut late_startup_close => {
+                server_handle.abort();
+                info!("Startup writer closed the confirmed-disarmed transport; exiting");
+                return Ok(());
+            }
             result = &mut server_handle, if !server_finished => {
                 server_finished = true;
                 warn!("HTTP server exited: {:?}", result);

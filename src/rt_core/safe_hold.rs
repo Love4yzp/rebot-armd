@@ -79,6 +79,9 @@ pub struct SafeHoldControl {
     unheld_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
+    #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub startup_race_hooks: std::sync::OnceLock<crate::rt_core::executor::StartupRaceHooks>,
     pub startup_timeout_restore: std::sync::OnceLock<crate::driver::StartupTimeoutRestoreReport>,
     process_exit_requested: AtomicBool,
     process_exit_deadline_ns: AtomicU64,
@@ -119,6 +122,8 @@ impl SafeHoldControl {
             unheld_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
+            #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+            startup_race_hooks: std::sync::OnceLock::new(),
             startup_timeout_restore: std::sync::OnceLock::new(),
             process_exit_requested: AtomicBool::new(false),
             process_exit_deadline_ns: AtomicU64::new(0),

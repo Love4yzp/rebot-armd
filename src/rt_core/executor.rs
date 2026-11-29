@@ -143,6 +143,9 @@ use servo_dispatch::ServoStreamReplySink;
 pub use handle::RtExecutorHandle;
 pub(crate) use startup::{spawn_executor, SpawnExecutorError, StartupReadyPayload};
 pub(crate) use startup::StartupGate;
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub use startup::StartupRaceHooks;
 use startup::{push_offload_no_rt_free, StartupAbortGuard};
 pub(crate) use teardown::{core_is_confirmed_disarmed, core_is_confirmed_disarmed_or_probe_until};
 use teardown::{
@@ -622,9 +625,6 @@ fn control_thread_main_inner(
                 .is_none_or(crate::supervisor_lock::DriverSlot::is_exclusive),
             "RT executor must exclusively own driver without mutex"
         );
-        if let Some(ref mut slot) = core.driver {
-            slot.bind_current_thread();
-        }
         if let Some(return_core) = hooks.fail_init {
             return if return_core {
                 StartupStepOutcome::Recoverable {

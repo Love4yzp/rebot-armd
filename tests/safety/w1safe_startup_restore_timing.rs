@@ -8,13 +8,12 @@ async fn t7_restore_runs_on_writer_before_ready_with_bounded_fake_bus_time() {
         let supervisor = ArmSupervisor::new(config.clone());
         supervisor.try_set_driver(Box::new(driver)).await.unwrap();
         bus.clear_log();
-        let wrong_thread = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = Arc::new(std::sync::OnceLock::new());
         bus.with(|state| {
-            let wrong_thread = Arc::clone(&wrong_thread);
+            let writer = Arc::clone(&writer);
             state.on_tx = Some(Arc::new(move || {
-                if std::thread::current().name() != Some("armd-control") {
-                    wrong_thread.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
+                let id = std::thread::current().id();
+                assert_eq!(*writer.get_or_init(|| id), id, "restore changed writers");
             }));
             if case == "healthy" {
                 for (motor, expected) in state
@@ -45,7 +44,10 @@ async fn t7_restore_runs_on_writer_before_ready_with_bounded_fake_bus_time() {
             .startup_timeout_restore
             .get()
             .expect("report before readiness");
-        assert!(!wrong_thread.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            *writer.get().expect("restore sent read probes"),
+            handle.executor_thread_id()
+        );
         assert_eq!(report.disarmed_confirmed, case != "timeout");
         assert_eq!(report.failed.len(), usize::from(case == "timeout"));
         let writes = count_timeout_writes(&bus);

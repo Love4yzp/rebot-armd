@@ -465,6 +465,11 @@ impl ArmSupervisor {
         crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
+    fn startup_mutations_fenced(&self) -> bool {
+        // Deliberate process-exit disable is routed to the writer after handoff.
+        self.internal_fault_fenced() && !self.process_exit_requested.load(Ordering::Acquire)
+    }
+
     /// Run the legacy writer's startup commissioning before its first tick.
     pub fn run_legacy_startup_restore(&self) {
         if self.legacy_safe_hold.startup_timeout_requested() {
@@ -529,6 +534,22 @@ impl ArmSupervisor {
                 safe_hold.is_active() && !safe_hold.is_exited()
             }
             WriterEndpoint::Transferring => false,
+        }
+    }
+
+    /// Wait for a late startup loser to close a confirmed-disarmed transport.
+    pub async fn wait_for_late_startup_close(&self) {
+        let WriterEndpoint::DetachedSafeHold { safe_hold, .. } = self.active_writer_endpoint() else {
+            return std::future::pending().await;
+        };
+        loop {
+            if safe_hold.is_active() || safe_hold.process_exit_requested() {
+                return std::future::pending().await;
+            }
+            if safe_hold.is_exited() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -945,9 +966,10 @@ impl ArmSupervisor {
             Ok((handle, sinks, ready_payload, startup_gate)) => {
                 // Single startup activation barrier (R5 Major 2 / M2):
                 // Commit staged hub snapshots, observation prewarm, scheduler readiness,
-                // published_config, sinks, and `OWNER_EXECUTOR` atomically strictly OUTSIDE the
-                // StartupGate mutex and strictly BEFORE releasing `armd-control` to Release #1.
-                if Instant::now() >= startup_gate.deadline() || self.internal_fault_fenced() {
+                // published_config and sinks before releasing `armd-control`. Publish the executor
+                // endpoint at the activation commit, with both routing locks held.
+                startup_gate.check_commit_hook(false);
+                if startup_gate.expired() || self.startup_mutations_fenced() {
                     startup_gate.mark_aborted();
                     let mut any_settled = false;
                     for slot in &handoff_slots {
@@ -995,9 +1017,6 @@ impl ArmSupervisor {
                     .control_sched
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(ready_payload.staged_sched);
-                if let Some(readiness) = ready_payload.staged_readiness {
-                    crate::rt_core::sched::set_readiness(readiness);
-                }
                 self.published_config.publish(candidate_pub_cfg, initial_gen);
                 *self
                     .executor_hover_jobs
@@ -1005,37 +1024,41 @@ impl ArmSupervisor {
                     .unwrap_or_else(|e| e.into_inner()) = staged_hover_jobs;
                 *self.sinks.lock().unwrap_or_else(|e| e.into_inner()) = Some(sinks);
                 self.executor_base_gen.store(initial_gen, Ordering::Release);
+                let staged_readiness = ready_payload.staged_readiness;
+                startup_gate.check_commit_hook(true);
                 {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                    *slot = OwnerSlot::Executor(handle.clone());
-                    self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
-                }
-                {
-                    let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
-                    *w = WriterEndpoint::Executor(handle.clone());
-                }
-                if self.internal_fault_fenced() || !startup_gate.mark_activated() {
-                    startup_gate.mark_aborted();
-                    // `armd-control` already timed out waiting for activation: roll owner to
-                    // `Failed` and record detached SAFE-HOLD endpoint.
-                    self.published_config.set_available(false);
-                    {
-                        let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+                    let activated = startup_gate.mark_activated(|| {
+                        if self.startup_mutations_fenced() {
+                            return false;
+                        }
+                        if let Some(readiness) = staged_readiness {
+                            crate::rt_core::sched::set_readiness(readiness);
+                        }
+                        *slot = OwnerSlot::Executor(handle.clone());
+                        *writer = WriterEndpoint::Executor(handle.clone());
+                        self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
+                        true
+                    });
+                    if !activated {
+                        startup_gate.mark_aborted();
+                        self.published_config.set_available(false);
                         *slot = OwnerSlot::Failed;
-                        self.owner_mode.store(OWNER_FAILED, Ordering::Release);
-                    }
-                    {
-                        let mut w = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
-                        *w = WriterEndpoint::DetachedSafeHold {
+                        *writer = WriterEndpoint::DetachedSafeHold {
                             safe_hold: handle.safe_hold_control(),
                             control_stop: Arc::new(AtomicBool::new(true)),
                         };
+                        self.owner_mode.store(OWNER_FAILED, Ordering::Release);
+                        rollback.armed = false;
+                        drop(guard);
+                        if any_settled {
+                            self.legacy_torque_notify.notify_waiters();
+                        }
+                        return Err(ArmError::Internal(
+                            "RT executor startup activation expired or was fenced".into(),
+                        ));
                     }
-                    rollback.armed = false;
-                    drop(guard);
-                    return Err(ArmError::Internal(
-                        "RT executor startup activation expired".into(),
-                    ));
                 }
                 rollback.armed = false;
                 drop(guard);
