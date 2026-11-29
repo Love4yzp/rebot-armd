@@ -565,7 +565,6 @@ impl SafeHoldBuffers {
                 rx_remaining: ledger.rx_remaining(),
                 tx_remaining: ledger.tx_remaining(),
             },
-            true,
             &mut release.adapter_release_entered,
         );
         release.legacy_deadline_staged = !adapter_meters_io;

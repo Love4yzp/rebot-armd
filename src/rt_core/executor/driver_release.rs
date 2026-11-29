@@ -28,7 +28,6 @@ fn has_metered_adapter(drv: &dyn ArmDriver) -> bool {
 pub(crate) fn begin_driver_release(
     drv: &mut dyn ArmDriver,
     mut io: ReleaseIo,
-    live: bool,
     adapter_release_entered: &mut bool,
 ) -> bool {
     if let Some(rt) = drv.rt_ext_mut() {
@@ -41,9 +40,7 @@ pub(crate) fn begin_driver_release(
             return true;
         }
     }
-    if live {
-        drv.set_tx_release_deadline(Some(io.tx_cutoff));
-    }
+    drv.set_tx_release_deadline(Some(io.tx_cutoff));
     false
 }
 
@@ -58,12 +55,15 @@ pub(crate) fn begin_step2_adapter_release(
     let release_seq = core.control_release_seq;
     let drv = core.driver.as_mut()?.as_exclusive_mut()?;
     drv.rt_ext()?;
-    let (tx_cutoff, live) = match owner_cap {
-        Some(cap) => match translate_driver_cutoff_conservative(drv, cap, now_fn) {
-            Ok((_, _, cutoff)) => (cutoff, true),
-            Err((drv_now, _)) => (drv_now, false),
-        },
-        None => (drv.clock_now(), false),
+    let Some((_, _, tx_cutoff)) = owner_cap
+        .and_then(|cap| translate_driver_cutoff_conservative(drv, cap, now_fn).ok())
+    else {
+        // Feedback still runs in the publication margin. Preserve the legacy
+        // release marker without opening a managed TX window.
+        if has_metered_adapter(drv) {
+            drv.begin_control_release(release_seq);
+        }
+        return Some(DriverTxCapOutcome::Expired);
     };
     begin_driver_release(
         drv,
@@ -73,14 +73,9 @@ pub(crate) fn begin_step2_adapter_release(
             rx_remaining: budget.rx_remaining(),
             tx_remaining: budget.tx_remaining(),
         },
-        live,
         &mut core.core.adapter_release_entered,
     );
-    Some(if live {
-        DriverTxCapOutcome::Installed
-    } else {
-        DriverTxCapOutcome::Expired
-    })
+    Some(DriverTxCapOutcome::Installed)
 }
 
 pub(crate) fn end_driver_release(drv: &mut dyn ArmDriver) {

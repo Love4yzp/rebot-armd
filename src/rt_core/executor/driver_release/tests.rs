@@ -146,7 +146,7 @@ fn writer_dispatch_clamps_to_adapter_bounds_and_preserves_pending_hooks() {
     };
 
     begin_legacy_release_if_needed(&mut probe, io.release_seq);
-    assert!(begin_driver_release(&mut probe, io, true, &mut false));
+    assert!(begin_driver_release(&mut probe, io, &mut false));
     let actual = probe.active.unwrap();
     assert_eq!(actual.release_seq, 7);
     assert_eq!(actual.tx_cutoff, io.tx_cutoff);
@@ -157,7 +157,7 @@ fn writer_dispatch_clamps_to_adapter_bounds_and_preserves_pending_hooks() {
 
     probe.has_adapter = false;
     begin_legacy_release_if_needed(&mut probe, io.release_seq);
-    assert!(!begin_driver_release(&mut probe, io, true, &mut false));
+    assert!(!begin_driver_release(&mut probe, io, &mut false));
     assert!(probe.active.is_none());
     assert_eq!(probe.legacy_seq, Some(7));
     assert_eq!(probe.legacy_cap, Some(io.tx_cutoff));
