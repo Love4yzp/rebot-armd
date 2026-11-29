@@ -94,19 +94,28 @@ Sources: [S1] Seeed wiki, Damiao series parameter table, https://wiki.seeedstudi
 
 Damping and Coulomb friction can be identified on the arm with `rebot-sysid` (below) and passed to the simulator with `--damping` / `--frictionloss`.
 
-### Wire protocol (UDP, JSON, version 1)
+### Wire protocol (UDP, JSON, version 2)
 
-One JSON object per datagram.
+Each UDP datagram carries one JSON object with `v: 2` and a `type` field. Use a protocol v2 build of `rebot-sim`. If armd times out waiting for the hello reply, check that the simulator is running and update it to protocol v2.
 
-| direction | message |
-|---|---|
-| armd → sim | `{"v":1,"type":"cmd","seq":N,"enable":bool\|null,"targets":[T × 7] \| null}`: target packets omit `enable` (preserving the simulator's torque state); explicit `enable: true\|false` (`targets: null`) changes torque |
-| armd → sim | `{"v":1,"type":"poll","seq":0,...}` keep-alive every 20 ms without other traffic |
-| sim → armd | `{"v":1,"type":"state","session":S,"seq":N,"ack":N,"enabled":bool,"q":[7],"dq":[7],"tau":[7],"temp":[7],"t":s}` to the sender of the last datagram |
+| Direction | Type | Fields |
+|---|---|---|
+| armd → sim | `hello` | `hello_timestamp_ns` is the client’s Unix time in nanoseconds at connect. `seq` is a nonzero random tiebreak. |
+| armd → sim | `cmd` | `session`, `writer_id`, `seq`, and at least one non-null `enable`, `targets`, or `hold_targets` field. |
+| armd → sim | `poll` | `seq: 0`. Keepalive every 20 ms without other traffic. |
+| sim → armd | `state` | `session`, `writer_id`, `hello_nonce`, `seq`, `applied_seq`, `enable_seq`, `enabled`, `modes`, `mode_seq`, `q`, `dq`, `tau`, `temp`, and `t` (seconds). Joint arrays have one entry per axis. |
 
-`T` is `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or `{"mode":"mit","q":rad,"dq":rad/s,"kp":N·m/rad,"kd":N·m·s/rad,"tau":N·m}`. `ack` is the `seq` of the last applied command; `session` is random per simulator start.
+The simulator chooses a random `session` at startup. A hello whose `(hello_timestamp_ns, seq)` is greater than the current pair binds its sender address to a new `writer_id` and resets the command sequence and enable/mode evidence. Older pairs and retries leave the current writer and its evidence intact. armd waits for a state with `hello_nonce` matching its random `seq` and a nonzero `writer_id`. Polls can discover a restart without granting write authority or advancing the command sequence.
 
-armd side (`src/sim_driver.rs`): a background thread receives state into a cache; driver calls inside the control tick do not wait on the network. State with a wrong version, wrong array length, non-finite values or a `seq` not above the last one of the same session is dropped. Feedback older than 200 ms makes `is_feedback_valid` false and the enable state Unknown; the supervisor latches `BUS_LOSS` after 500 ms without fresh feedback (`BUS_LOSS_TIMEOUT`), as on hardware. Enable waits up to 80 ms for a state that acknowledges the enable command (disable: 25 ms), like the Damiao handshake.
+A legacy hello that omits the timestamp sorts as timestamp zero. Update armd and rebot-sim together. Synchronize clocks when changing client hosts. If clock skew or rollback blocks a handoff, correct the client clock and restart rebot-sim to clear the current generation.
+
+Commands must come from the current writer's address and carry its `session` and `writer_id`. The unsigned 64-bit command `seq` must exceed `applied_seq`, the last applied command sequence. Gaps are allowed. Duplicates and reordered older commands are rejected. State packets have a separate `seq`, which armd checks for strict increase within a simulator session.
+
+Targets are `{"mode":"pos_vel","q":rad,"vlim":rad/s}` or `{"mode":"mit","q":rad,"dq":rad/s,"kp":N·m/rad,"kd":N·m·s/rad,"tau":N·m}`. A `hold_targets` packet may skip axes with null entries and excludes `targets`. armd sends explicit `enable: true` or `enable: false` to change torque and omits `enable` on target packets to preserve the current enabled state.
+
+armd requires evidence matching the session, writer and relevant command sequence. `enable_seq` attributes the reported `enabled` state to an enable or disable command, and `mode_seq` attributes `modes` per axis. A later `applied_seq` alone cannot confirm a lost enable or mode command.
+
+A background thread caches state from `src/sim_driver.rs`. It drops packets with a wrong version or array length, or with non-finite values. Control-tick reads use the cache. Feedback older than 200 ms makes `is_feedback_valid` false and the enable state Unknown. The supervisor latches `BUS_LOSS` after 500 ms without fresh feedback (`BUS_LOSS_TIMEOUT`). The enable/disable confirmation waits are bounded at 80 ms and 25 ms, respectively.
 
 ## Camera, perception and scene
 

@@ -15,6 +15,12 @@ pub mod ext;
 pub mod zero_offset;
 pub mod handshake;
 pub mod rt_contract;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RtWriterState {
+    Confirmed,
+    Unconfirmed,
+}
 pub(crate) mod common;
 pub(crate) mod bus_servo;
 pub use bus_servo::FashionStarArmDriver;
@@ -2651,6 +2657,8 @@ pub trait ArmDriver: Send {
     /// Enables or disables strict non-sleeping RT mode on the driver (set `true` once
     /// ownership transfers to `armd-control`).
     fn set_rt_mode(&mut self, _rt: bool) {}
+
+    fn rt_writer_state(&self) -> RtWriterState { RtWriterState::Confirmed }
 
     /// Check if real physical telemetry feedback has been received for all joints
     fn is_feedback_valid(&self) -> bool {

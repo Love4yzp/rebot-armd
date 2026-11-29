@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -39,29 +40,51 @@ def http(url: str, body: dict | None = None, timeout: float = 10.0) -> dict:
         return json.loads(r.read())
 
 
-def hold_arm(udp_port: int) -> None:
+def hold_arm(udp_port: int) -> bool:
     """Enable the simulated motors with no target, so they hold where they are (armd disables
     them again when it connects). The real wrist stays at rest with the torque off (resting_pose
     J4 tolerance 0.08 rad); the simulated J4 has no holding friction and droops during the camera
     start-up until the jaws, horizontal at rest, wedge on the table, where the velocity servo's
     stall torque cannot lift them."""
-    msg = json.dumps({"v": PROTOCOL_VERSION, "type": "cmd", "seq": 0, "enable": True}).encode()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.sendto(msg, ("127.0.0.1", udp_port))
+        s.settimeout(0.1)
+        s.connect(("127.0.0.1", udp_port))
+        try:
+            nonce = random.randrange(1, 1 << 64)
+            s.send(json.dumps({
+                "v": PROTOCOL_VERSION,
+                "type": "hello",
+                "seq": nonce,
+                "hello_timestamp_ns": time.time_ns(),
+            }).encode())
+            state = json.loads(s.recv(65536))
+            if state.get("hello_nonce") != nonce:
+                return False
+            s.send(json.dumps({
+                "v": PROTOCOL_VERSION,
+                "type": "cmd",
+                "session": state["session"],
+                "writer_id": state["writer_id"],
+                "seq": state["applied_seq"] + 1,
+                "enable": True,
+            }).encode())
+        except (TimeoutError, ConnectionRefusedError):
+            return False
+    return True
 
 
 def wait_http(url: str, proc: subprocess.Popen, log, timeout: float = 30.0, udp_hold: int | None = None) -> None:
     deadline = time.time() + timeout
     while True:
-        if udp_hold is not None:
-            hold_arm(udp_hold)
-        try:
-            urllib.request.urlopen(url, timeout=1)
-            return
-        except OSError:
-            if time.time() > deadline or proc.poll() is not None:
-                raise RuntimeError(log.read_text())
-            time.sleep(0.2)
+        if udp_hold is None or hold_arm(udp_hold):
+            try:
+                urllib.request.urlopen(url, timeout=1)
+                return
+            except OSError:
+                pass
+        if time.time() > deadline or proc.poll() is not None:
+            raise RuntimeError(log.read_text())
+        time.sleep(0.2)
 
 
 # (simulator scene arguments, camera mount (rot_deg, tilt_deg) or None for the kit profile's v5

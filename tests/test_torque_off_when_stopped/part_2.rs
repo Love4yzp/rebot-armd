@@ -336,9 +336,11 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
         enabled: bool,
         q: [f32; 7],
         ack: u64,
+        enable_seq: u64,
         disable_cmds: Vec<u64>,
         enable_cmds: Vec<u64>,
         client: Option<SocketAddr>,
+        hello_nonce: Option<u64>,
     }
 
     async fn run_sigterm_for_owner(rt_owner: &str) {
@@ -352,9 +354,11 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
             enabled: false,
             q: [0.0; 7],
             ack: 0,
+            enable_seq: 0,
             disable_cmds: Vec::new(),
             enable_cmds: Vec::new(),
             client: None,
+            hello_nonce: None,
         }));
         let peer_stop = Arc::new(AtomicBool::new(false));
         let peer_thread = {
@@ -369,8 +373,10 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                         if let Ok(cmd) = serde_json::from_slice::<armd::sim_driver::SimCommand>(&buf[..n]) {
                             let mut s = state.lock().unwrap();
                             s.client = Some(src);
-                            if cmd.kind == "cmd" {
-                                s.ack = s.ack.max(cmd.seq);
+                            if cmd.kind == "hello" { s.hello_nonce = Some(cmd.seq); }
+                            if cmd.kind == "cmd" && cmd.seq > s.ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
+                                s.ack = cmd.seq;
+                                if cmd.enable.is_some() { s.enable_seq = cmd.seq; }
                                 match cmd.enable {
                                     Some(true) => {
                                         s.enabled = true;
@@ -384,11 +390,16 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                                 }
                                 seq += 1;
                                 let reply = armd::sim_driver::SimState {
-                                    v: 1,
+                                    v: 2,
                                     kind: "state".into(),
                                     session: 1,
+                                    writer_id: 1,
+                                    hello_nonce: s.hello_nonce,
                                     seq,
-                                    ack: s.ack,
+                                    applied_seq: s.ack,
+                                    enable_seq: s.enable_seq,
+                                    modes: vec![armd::sim_driver::SimMode::PosVel; 7],
+                                    mode_seq: vec![0; 7],
                                     enabled: s.enabled,
                                     q: s.q.to_vec(),
                                     dq: vec![0.0; 7],
@@ -408,11 +419,16 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
                         if let Some(dst) = s.client {
                             seq += 1;
                             let reply = armd::sim_driver::SimState {
-                                v: 1,
+                                v: 2,
                                 kind: "state".into(),
                                 session: 1,
+                                writer_id: 1,
+                                hello_nonce: s.hello_nonce,
                                 seq,
-                                ack: s.ack,
+                                applied_seq: s.ack,
+                                enable_seq: s.enable_seq,
+                                modes: vec![armd::sim_driver::SimMode::PosVel; 7],
+                                mode_seq: vec![0; 7],
                                 enabled: s.enabled,
                                 q: s.q.to_vec(),
                                 dq: vec![0.0; 7],

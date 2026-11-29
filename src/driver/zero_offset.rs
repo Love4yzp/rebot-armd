@@ -300,6 +300,7 @@ impl ArmDriver for ZeroOffsetDriver {
     fn unconfirmed_disable_joints(&self) -> Vec<usize> { self.inner.unconfirmed_disable_joints() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
     fn set_rt_mode(&mut self, rt: bool) { self.inner.set_rt_mode(rt) }
+    fn rt_writer_state(&self) -> super::RtWriterState { self.inner.rt_writer_state() }
     fn clock_pause(&self, d: Duration) { self.inner.clock_pause(d) }
     fn is_feedback_valid(&self) -> bool { self.inner.is_feedback_valid() }
     fn check_hardware_status(&self) -> Result<(), ArmDriverError> { self.inner.check_hardware_status() }

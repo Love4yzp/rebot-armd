@@ -94,19 +94,28 @@ cd sim/mujoco && uv run pytest -s -m "not slow"   # 跳过约 3.5 分钟的 sysi
 
 阻尼和库仑摩擦可用 `rebot-sysid`（见下文）在机械臂上辨识，再通过 `--damping` / `--frictionloss` 传给仿真器。
 
-### 通信协议（UDP，JSON，版本 1）
+### 通信协议（UDP，JSON，版本 2）
 
-每个数据报一个 JSON 对象。
+每个 UDP 数据报包含一个 JSON 对象，带有 `v: 2` 和 `type` 字段。请使用支持协议 v2 的 `rebot-sim`。若 armd 等待 hello 回应超时，请检查仿真器是否运行，并将其升级到协议 v2。
 
-| 方向 | 消息 |
-|---|---|
-| armd → sim | `{"v":1,"type":"cmd","seq":N,"enable":bool,"targets":[T × 7] \| null}`，每个控制周期及使能 / 失能时发送（`targets: null`） |
-| armd → sim | `{"v":1,"type":"poll","seq":0,...}`，无其他报文时每 20 ms 一次保活 |
-| sim → armd | `{"v":1,"type":"state","session":S,"seq":N,"ack":N,"enabled":bool,"q":[7],"dq":[7],"tau":[7],"temp":[7],"t":s}`，发往最近一个数据报的来源地址 |
+| 方向 | 类型 | 字段 |
+|---|---|---|
+| armd → sim | `hello` | `hello_timestamp_ns` 是客户端连接时的 Unix 时间（纳秒），`seq` 是同一时间戳下用于排序的非零随机数。 |
+| armd → sim | `cmd` | `session`、`writer_id`、`seq`，以及至少一个非 null 的 `enable`、`targets` 或 `hold_targets` 字段。 |
+| armd → sim | `poll` | `seq: 0`。无其他报文时每 20 ms 发送一次保活。 |
+| sim → armd | `state` | `session`、`writer_id`、`hello_nonce`、`seq`、`applied_seq`、`enable_seq`、`enabled`、`modes`、`mode_seq`、`q`、`dq`、`tau`、`temp`、`t`（秒）。关节数组每轴一项。 |
 
-`T` 为 `{"mode":"pos_vel","q":rad,"vlim":rad/s}` 或 `{"mode":"mit","q":rad,"dq":rad/s,"kp":N·m/rad,"kd":N·m·s/rad,"tau":N·m}`。`ack` 为最近应用的指令 `seq`；`session` 在每次启动仿真器时随机生成。
+仿真器启动时随机生成 `session`。当 hello 的 `(hello_timestamp_ns, seq)` 大于当前记录时，仿真器将发送地址绑定到新的 `writer_id`，并重置指令序号及使能、模式的确认记录。更旧的记录和重传均保留当前写入者及其确认记录。armd 等待 `hello_nonce` 与随机 `seq` 匹配且 `writer_id` 非零的状态报文。poll 可以发现仿真器重启，且不会授予写入权限或推进指令序号。
 
-armd 侧（`src/sim_driver.rs`）：后台线程把状态收进缓存，控制周期内的驱动调用不等待网络。版本不符、数组长度不符、含非有限值、或同一 session 内 `seq` 未递增的状态报文被丢弃。反馈超过 200 ms 时 `is_feedback_valid` 为 false、使能状态为 Unknown；连续 500 ms（`BUS_LOSS_TIMEOUT`）无新反馈时监督器锁存 `BUS_LOSS`，与硬件一致。上使能最多等待 80 ms 收到确认该指令的状态（失能 25 ms），与 Damiao 握手相同。
+旧版 hello 省略时间戳时按零排序。请同时升级 armd 和 rebot-sim。切换客户端主机时，请同步时钟。如果时钟偏差或回拨导致无法交接写入权，请校准客户端时钟并重启 rebot-sim，以清除当前记录。
+
+指令必须来自当前写入者的地址，并携带匹配的 `session` 和 `writer_id`。64 位无符号指令序号 `seq` 必须大于最近应用的指令序号 `applied_seq`。允许跳号，拒绝重复指令和乱序到达的旧指令。状态报文使用独立的 `seq`，armd 检查其在同一仿真会话内严格递增。
+
+目标项为 `{"mode":"pos_vel","q":rad,"vlim":rad/s}` 或 `{"mode":"mit","q":rad,"dq":rad/s,"kp":N·m/rad,"kd":N·m·s/rad,"tau":N·m}`。`hold_targets` 可用 null 跳过部分轴，且不能与 `targets` 同时发送。armd 通过显式发送 `enable: true` 或 `enable: false` 切换力矩使能，目标报文省略 `enable`，以保留当前使能状态。
+
+armd 要求确认依据与会话、写入者及相关指令序号匹配。`enable_seq` 标明 `enabled` 来自哪条使能或失能指令，`mode_seq` 逐轴标明设置 `modes` 的指令。单凭更大的 `applied_seq` 无法确认丢失的使能或模式指令。
+
+`src/sim_driver.rs` 的后台线程缓存状态，丢弃版本或数组长度不符以及包含非有限值的报文。控制周期从缓存读取反馈。反馈超过 200 ms 时，`is_feedback_valid` 为 false，使能状态为 Unknown。连续 500 ms（`BUS_LOSS_TIMEOUT`）无新反馈时，监督器锁存 `BUS_LOSS`。使能和失能分别最多等待 80 ms 和 25 ms 确认。
 
 ## 相机、感知与场景
 
