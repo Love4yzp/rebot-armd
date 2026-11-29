@@ -25,6 +25,7 @@ struct ForwardingTestBus {
     rx: Arc<Mutex<VecDeque<(CanFrame, Option<Instant>)>>>,
     motor_states: Arc<Mutex<[u8; 2]>>,
     disable_tx_delay: Duration,
+    enqueue_disable_only: bool,
     motor_pos: Arc<Mutex<[f32; 2]>>,
 }
 
@@ -37,6 +38,7 @@ impl ForwardingTestBus {
             rx: Arc::new(Mutex::new(VecDeque::new())),
             motor_states: Arc::new(Mutex::new([0, 0])),
             disable_tx_delay: Duration::ZERO,
+            enqueue_disable_only: false,
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -101,6 +103,9 @@ impl CanTransport for ForwardingTestBus {
             let pos = self.motor_pos.lock().unwrap()[idx];
             rx.push_back((Self::feedback_frame(frame.id as u8, 1, pos), Some(now)));
         } else if (frame.id == 1 || frame.id == 2) && frame.data == CMD_DISABLE {
+            if self.enqueue_disable_only {
+                return Ok(());
+            }
             let idx = (frame.id - 1) as usize;
             let pos = self.motor_pos.lock().unwrap()[idx];
             if !self.disable_tx_delay.is_zero() {
