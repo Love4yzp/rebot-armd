@@ -676,6 +676,8 @@ fn commit_time_velocity_drift_refused_dual_owner() {
         // 5b. RT Executor commit path (same hold + sentinel check):
         {
             let mut rt = common::sim_at(cfg.clone(), &start_q);
+            rt.rt_executor_owned = true;
+            rt.prewarm_rt_buffers();
             rt.torque_guard.hold = Some(armd::torque_guard::TorqueHold {
                 joint: 0,
                 hold_q: 0.05,
