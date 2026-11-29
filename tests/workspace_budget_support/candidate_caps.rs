@@ -1,0 +1,302 @@
+use super::{base_cfg, count_release_heap, OffsetFollowDriver};
+use crate::common::{sim_at, INSPECT};
+use armd::chain::{
+    EvalBufs, ReturnWitnessKind, RtCertBudget, WorkspaceEvaluator, WorkspaceFailureKindRt,
+};
+use armd::diagnostics::alloc::AllocCounts;
+use armd::model::KeepoutBox;
+use armd::rt_core::broker::{Capacities, ClientId, Submit};
+use armd::rt_core::ops::{CoreOps, ReleaseFixture};
+use armd::rt_core::requests::motion::{
+    install_jog_at, prepare_motion, stage_jog, MotionInstallError, MotionPlanSnapshot,
+    MotionRequest,
+};
+use armd::safety::FaultCode;
+use armd::tracking::{JointTrackingConfig, TrackingStrategy};
+use std::time::{Duration, Instant};
+
+#[test]
+fn t1_bridge_needing_subdivision_is_stale_until_feedback_converges_and_a_fresh_plan_installs() {
+    let mut cfg = base_cfg();
+    let mut start = INSPECT;
+    start[0] = 0.009;
+    let mut measured = start;
+    measured[0] = -0.009;
+    let mut goal = start;
+    goal[0] = 0.05;
+    // A thin barrier at the quarter point leaves the bridge midpoint and endpoints clear.
+    let mut quarter = start;
+    quarter[0] = measured[0] + (start[0] - measured[0]) * 0.25;
+    let p = cfg.arm_model.fk_f32(&quarter).unwrap().p.map(|v| v as f32);
+    cfg.base_check_points_end_m = vec![[0.0; 3]];
+    cfg.permanent_tool_check_points_end_m.clear();
+    cfg.transient_payload_check_points_end_m.clear();
+    cfg.camera_mount = Default::default();
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.floor_z_m = -2.0;
+    ws.box_min_m = [-2.0; 3];
+    ws.box_max_m = [2.0; 3];
+    ws.max_reach_m = None;
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.check_points_end_m = cfg.base_check_points_end_m.clone();
+    ws.keepout_boxes = vec![KeepoutBox {
+        name: "bridge_quarter".into(),
+        min_m: [p[0] - 0.01, p[1] - 0.0005, p[2] - 0.01],
+        max_m: [p[0] + 0.01, p[1] + 0.0005, p[2] + 0.01],
+    }];
+
+    // Establish independently that the full linear cell is unresolved and the walk reaches cell two.
+    let mut bufs = EvalBufs::default();
+    bufs.prepare_for(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
+    let eval = WorkspaceEvaluator::new_with_tcp_in(
+        &cfg.arm_model,
+        ws,
+        &cfg.camera_mount,
+        cfg.tcp_offset,
+        &mut bufs,
+    );
+    let mut clearance = eval.alloc_buf();
+    eval.eval_into(&measured, &mut clearance, "bridge_fixture")
+        .unwrap();
+    let mut depths = eval.init_min_depths(&clearance);
+    let mut proof_budget = RtCertBudget::for_cells(2, eval.total_slots, cfg.arm_model.arm_dof());
+    let result = eval.certify_linear_step_rt(
+        &measured,
+        &start,
+        0,
+        clearance.as_slice(),
+        depths.as_mut_slice(),
+        &mut proof_budget,
+        "bridge_fixture",
+        &mut bufs,
+    );
+    assert!(
+        matches!(result, Err(err) if matches!(err.kind,
+        WorkspaceFailureKindRt::ReturnCertificate { witness, .. }
+            if witness.kind == ReturnWitnessKind::ReturnUnverified)),
+        "bridge fixture: {result:?}"
+    );
+    assert_eq!(
+        proof_budget.cells_used, 2,
+        "bridge fixture must reach a second cell"
+    );
+    eval.recycle(&mut bufs);
+
+    let mut owner = sim_at(cfg, &start);
+    owner.rt_executor_owned = true;
+    owner.prewarm_rt_buffers();
+    let snapshot = MotionPlanSnapshot::from_supervisor(&owner);
+    let request = MotionRequest::jog(goal.to_vec(), Some(0.4), None);
+    let plan = prepare_motion(&snapshot, &request).expect("certify commanded trajectory");
+    owner.measured_positions.copy_from_slice(&measured);
+    let boot = owner.boot_id();
+    for _ in 0..2 {
+        owner.begin_release_cert_budget();
+        let stamp = owner.current_admission_stamp();
+        let refused = install_jog_at(
+            &mut owner,
+            stamp,
+            &plan.slot,
+            None,
+            None,
+            false,
+            boot,
+            Instant::now(),
+        );
+        owner.end_release_cert_budget();
+        assert!(
+            matches!(refused, Err(MotionInstallError::PlanStale)),
+            "{refused:?}"
+        );
+        assert!(owner.active_trajectory.is_none());
+        assert_eq!(owner.commanded_positions, start);
+        assert_eq!(
+            owner.release_cert_cells_used(),
+            1,
+            "T1 unresolved live bridge charged cells"
+        );
+        assert_eq!(
+            owner.release_raw_cert_cells_used(),
+            1,
+            "T1 unresolved live bridge evaluated cells"
+        );
+        assert_eq!(
+            owner.release_fk_evals_used(),
+            3,
+            "T1 unresolved live bridge point FKs"
+        );
+    }
+
+    owner.measured_positions.copy_from_slice(&start);
+    let fresh = MotionPlanSnapshot::from_supervisor(&owner).with_authority(snapshot.authority);
+    assert_eq!(fresh.authority.deadline, snapshot.authority.deadline);
+    let plan = prepare_motion(&fresh, &request).expect("recertify with converged feedback");
+    owner.begin_release_cert_budget();
+    let stamp = owner.current_admission_stamp();
+    install_jog_at(
+        &mut owner,
+        stamp,
+        &plan.slot,
+        plan.heap_traj,
+        None,
+        false,
+        boot,
+        Instant::now(),
+    )
+    .expect("fresh same-pose install");
+    owner.end_release_cert_budget();
+    assert!(owner.active_trajectory.is_some());
+    assert_eq!(
+        owner.release_cert_cells_used(),
+        0,
+        "T1 same-pose install charged cells"
+    );
+    assert_eq!(
+        owner.release_raw_cert_cells_used(),
+        0,
+        "T1 same-pose install evaluated cells"
+    );
+    assert_eq!(owner.release_fk_evals_used(), 2, "T1 same-pose install FKs");
+}
+
+#[test]
+fn t4_owner_release_installs_bridge_then_rejects_lead_and_brakes() {
+    let mut cfg = base_cfg();
+    let start = INSPECT;
+    let mut previous = start;
+    previous[0] = -0.025;
+    let mut goal = start;
+    goal[0] = 0.025;
+    let p_prev = cfg.arm_model.fk_f32(&previous).unwrap().p;
+    let p_start = cfg.arm_model.fk_f32(&start).unwrap().p;
+    let dy = p_start[1] - p_prev[1];
+    let y_edges = [p_prev[1] - dy * 0.04, p_prev[1] + dy * 0.8];
+    let ws = cfg.workspace.as_mut().unwrap();
+    ws.floor_z_m = -2.0;
+    ws.box_min_m = [-2.0; 3];
+    ws.box_max_m = [2.0; 3];
+    ws.max_reach_m = Some(2.0);
+    ws.link_capsules.clear();
+    ws.self_collision_enabled = false;
+    ws.self_collision_pairs.clear();
+    ws.keepout_boxes = vec![KeepoutBox {
+        name: "lead_barrier".into(),
+        min_m: [
+            (p_prev[0] - 0.05) as f32,
+            y_edges[0].min(y_edges[1]) as f32,
+            (p_prev[2] - 0.05) as f32,
+        ],
+        max_m: [
+            (p_prev[0] + 0.05) as f32,
+            y_edges[0].max(y_edges[1]) as f32,
+            (p_prev[2] + 0.05) as f32,
+        ],
+    }];
+    let mut tracking = JointTrackingConfig::rebot_dm();
+    tracking.enabled = true;
+    for joint in &mut tracking.joints {
+        joint.strategy = TrackingStrategy::Position;
+    }
+    tracking.joints[0].strategy = TrackingStrategy::PositionLead;
+    tracking.joints[0].lag_s = 0.01;
+    cfg.joint_tracking = Some(tracking);
+    cfg.limits[0].max_velocity = 10.0;
+    cfg.limits[0].max_acceleration = 200.0;
+    cfg.planned_max_velocity = None;
+    cfg.speed_cap = None;
+
+    let driver = OffsetFollowDriver::stationary(&start, &[0.0; 7]);
+    let feedback = driver.positions.clone();
+    let written = driver.written.clone();
+    let mut owner = sim_at(cfg, &start).with_driver(Box::new(driver));
+    owner.rt_executor_owned = true;
+    owner.safety.set_off_thread_reclaim(true);
+    owner.prewarm_rt_buffers();
+    owner.tracking.seed(&start);
+    let (mut fx, mut broker, _, _) = ReleaseFixture::new_fresh(owner, Capacities::default());
+    // Fill the reusable observation slots before counting the full owner release.
+    for _ in 0..4 {
+        fx.step();
+        assert!(
+            fx.core.safety.fault().is_none(),
+            "owner warmup: {:?}",
+            fx.core.safety.fault()
+        );
+    }
+    fx.core.tracking.seed(&previous);
+
+    let snapshot = MotionPlanSnapshot::from_supervisor(&fx.core);
+    let plan = prepare_motion(
+        &snapshot,
+        &MotionRequest::jog(goal.to_vec(), Some(0.4), None),
+    )
+    .expect("the nominal jog moves away from the lead barrier");
+    let now = fx.now();
+    let request = broker
+        .submit(
+            ClientId(0),
+            1,
+            fx.core.authority(&fx.ctx(now)),
+            snapshot.authority.deadline,
+            Submit::Install(&|slot| stage_jog(slot, &plan.slot)),
+        )
+        .unwrap();
+    feedback.lock().unwrap()[0] += 1e-4;
+    written.lock().unwrap().clear();
+
+    let clock = fx.clock().clone();
+    let (release, heap) = count_release_heap(|| {
+        fx.step_with_clock(|| {
+            clock.advance(Duration::from_micros(20));
+            clock.now()
+        })
+    });
+    assert!(
+        matches!(release.command, Some((id, Ok(_))) if id == request),
+        "{release:?}"
+    );
+    assert!(
+        fx.core.safety.fault().is_some_and(|f| {
+            f.code == FaultCode::Other && f.message.contains("tracking output rejected")
+        }),
+        "expected lead rejection after installation: {:?}",
+        fx.core.safety.fault()
+    );
+    let frame = written.lock().unwrap();
+    assert_eq!(
+        frame.len(),
+        start.len(),
+        "same release must transmit a braking frame"
+    );
+    assert_eq!(
+        frame[0].position, previous[0],
+        "braking stays at the last issued pose"
+    );
+    assert_eq!(frame[0].velocity, Some(0.0));
+    assert!(
+        fx.core.tracking.holding_fallback_pose,
+        "braking reached a confirmed hold"
+    );
+    assert_eq!(
+        fx.core.release_cert_cells_used(),
+        1,
+        "T4 owner release charged cells"
+    );
+    assert_eq!(
+        fx.core.release_raw_cert_cells_used(),
+        1,
+        "T4 owner release evaluated cells"
+    );
+    assert_eq!(
+        heap,
+        AllocCounts::ZERO,
+        "T4 owner release allocations and frees"
+    );
+    assert_eq!(
+        fx.core.tracking.last_tick_sweep_evals, 3,
+        "T4 owner release bisections"
+    );
+    assert_eq!(fx.core.release_fk_evals_used(), 12, "T4 owner release FKs");
+}

@@ -1248,12 +1248,11 @@ fn f6_shared_per_tick_cert_budget_and_f8_certificate_binding_checks() {
         eval.recycle(&mut bufs);
     }
 
-    // F6 (V2/V3): Derived per-revision fallback cert slice caps fallback cert cells at 119 slots
-    // (1 cell) and 0 cells at 256 slots (handing off to 1.6.1 sweep).
+    // F6: Braking uses the legacy sweep at both workspace sizes.
     {
         let caps_119 = RtWorkspaceCaps::derive(119, 6);
         let caps_256 = RtWorkspaceCaps::derive(256, 6);
-        assert_eq!(caps_119.fallback_cert_cells, 1);
+        assert_eq!(caps_119.fallback_cert_cells, 0);
         assert_eq!(caps_256.fallback_cert_cells, 0);
         let q0 = INSPECT;
         let p0 = ArmModel::REBOT_DEV_ARM.fk_f32(&q0).unwrap().p;
@@ -1717,12 +1716,11 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
     }
 }
 
-/// G4(b): Ramp-out proved by continuous return certificate MUST NOT be faulted by legacy 64-FK sweep.
+/// G4(b): Ramp-out uses the legacy 64-bisection sweep with the certificate shortcut disabled.
 #[test]
-fn g4b_ramp_out_proved_by_certificate_not_faulted_by_legacy_sweep() {
+fn g4b_ramp_out_uses_legacy_sweep_with_certificate_shortcut_disabled() {
     let q0 = INSPECT;
-    // (4b) Ramp-out: certificate-proved pure J1 ramp-out under `floor_z_m = 5.0` MUST NOT be faulted
-    // by legacy 64-FK sweep!
+    // Pure J1 keeps height constant below the floor. The legacy bound exhausts its parity pool.
     {
         let mut cfg = base_cfg();
         let mut jt = JointTrackingConfig::rebot_dm();
@@ -1747,14 +1745,16 @@ fn g4b_ramp_out_proved_by_certificate_not_faulted_by_legacy_sweep() {
         prev[0] = q0[0] + 0.05;
         inner.tracking.record_issued(prev, vec![0.0; 7]);
 
+        inner.begin_release_cert_budget();
         let obs = inner.tick(0.02);
-        assert_eq!(
-            obs.safety_state,
-            SafetyState::Armed,
-            "G4: certificate-proved pure-J1 ramp-out under floor_z=5.0 MUST NOT be faulted by legacy 64-FK sweep: {:?}",
-            obs.fault
-        );
-        assert!(obs.fault.is_none(), "no fault on proved ramp-out: {:?}", obs.fault);
+        inner.end_release_cert_budget();
+        assert!(matches!(obs.safety_state, SafetyState::Fault(_)));
+        let fault = obs.fault.expect("legacy ramp-out rejection");
+        assert_eq!(fault.code, FaultCode::Other);
+        assert_eq!(fault.message, "Joint tracking output rejected: sweep_budget (tracking_ramp_out)");
+        assert_eq!(inner.release_cert_cells_used(), 0);
+        let caps = inner.rt_workspace_caps();
+        assert_eq!(inner.tracking.last_tick_sweep_evals, caps.parity_sweep_fks + caps.fallback_sweep_fks);
     }
 }
 
@@ -2120,7 +2120,7 @@ fn j4_install_and_lead_separate_slices_110slots_7dof_same_release() {
     inner.prewarm_rt_buffers();
     inner.tracking.record_issued(q0.to_vec(), vec![0.0; 7]);
 
-    // ONE single release: off-thread certified install (distinct live bridge <= 2 cells) +
+    // ONE single release: off-thread certified install (distinct live bridge uses one cell) +
     // first outside-start lead step at 110×7 -> MUST succeed without ReturnUnverified/fault!
     let msnap = MotionPlanSnapshot::from_supervisor(&inner);
     let plan = prepare_motion(&msnap, &MotionRequest::jog(q_goal.to_vec(), Some(0.4), None))
@@ -2188,7 +2188,7 @@ fn j4_no_sim_time_zero_reset_outside_release() {
     let mut q_goal = q0;
     q_goal[0] += 0.05;
     let mut cfg = base_cfg();
-    // Compact workspace so two 20-segment installs both fit inside one install slice when accumulated.
+    // A compact workspace still has only one live bridge cell per release.
     let ws = cfg.workspace.as_mut().unwrap();
     ws.keepout_boxes.clear();
     ws.link_capsules.clear();
@@ -2214,24 +2214,23 @@ fn j4_no_sim_time_zero_reset_outside_release() {
         let s = inner.current_admission_stamp();
         let boot = inner.boot_id();
         install_jog_at(inner, s, &plan.slot, plan.heap_traj, None, false, boot, Instant::now())
-            .expect("certified install must succeed");
     };
-    // Inside a release at sim_time_s == 0.0, repeated installs accumulate in release_cert_budget
-    // (bridge_cells = 2 at <= 135 slots so two 1-cell installs both fit!).
+    // At sim_time_s == 0.0 the first bridge exhausts the release's install budget.
     inner.begin_release_cert_budget();
-    run_install(&mut inner);
+    run_install(&mut inner).expect("first certified install must succeed");
     let cells_1 = inner.release_cert_cells_used();
     assert_eq!(cells_1, 1, "first distinct-bridge install must charge 1 cell");
     inner.stop_motion();
-    run_install(&mut inner);
+    assert!(matches!(run_install(&mut inner), Err(MotionInstallError::PlanStale)),
+        "second distinct bridge must refuse in the same release");
     let cells_2 = inner.release_cert_cells_used();
-    assert_eq!(cells_2, 2, "release budget accumulates across installs in one release");
+    assert_eq!(cells_2, 1, "refused install must keep the exhausted budget");
     inner.end_release_cert_budget();
 
     // Outside a release at sim_time_s == 0.0, a standalone install uses default_install_rt()
     // without resetting or clobbering the closed release_cert_budget keyed on sim_time_s == 0.0.
     inner.stop_motion();
-    run_install(&mut inner);
+    run_install(&mut inner).expect("standalone certified install must succeed");
     assert_eq!(
         inner.release_cert_cells_used(),
         cells_2,
@@ -2245,7 +2244,7 @@ fn j4_no_sim_time_zero_reset_outside_release() {
     inner.stop_motion();
     inner.begin_release_cert_budget();
     assert_eq!(inner.release_cert_cells_used(), 0);
-    run_install(&mut inner);
+    run_install(&mut inner).expect("certified install in a new release must succeed");
     inner.end_release_cert_budget();
     assert_eq!(
         inner.release_cert_cells_used(), cells_1,
