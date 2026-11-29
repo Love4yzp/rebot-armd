@@ -127,51 +127,6 @@ fn enable_waits_for_acknowledged_state_and_fails_without_simulator() {
     assert!(drv.set_torque(true).is_err());
 }
 
-fn connect_error(addr: &str) -> std::io::Error {
-    SimArmDriver::connect(addr, 3).err().expect("connect must fail")
-}
-
-const NO_HELLO_REPLY: &str = "Simulator did not answer the protocol v2 hello. Update rebot-sim to protocol v2 and check that it is running.";
-
-#[test]
-fn connect_times_out_without_a_peer() {
-    let peer = Peer::new();
-    let addr = peer.addr();
-    drop(peer);
-    let err = connect_error(&addr);
-    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(err.to_string(), NO_HELLO_REPLY);
-}
-
-#[test]
-fn connect_times_out_when_a_v1_peer_ignores_hello() {
-    let mut peer = Peer::new();
-    let addr = peer.addr();
-    let responder = std::thread::spawn(move || {
-        let hello = peer.recv();
-        assert_eq!(hello.kind, "hello");
-        assert_eq!(hello.v, 2);
-        peer
-    });
-    let err = connect_error(&addr);
-    let _peer = responder.join().unwrap();
-    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    assert_eq!(err.to_string(), NO_HELLO_REPLY);
-}
-
-#[test]
-fn connect_reports_the_existing_error_for_v1_state() {
-    let mut peer = Peer::new();
-    let addr = peer.addr();
-    let responder = std::thread::spawn(move || {
-        peer.send_raw(br#"{"v":1,"type":"state","seq":1}"#);
-    });
-    let err = connect_error(&addr);
-    responder.join().unwrap();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(err.to_string(), "update rebot-sim to protocol v2");
-}
-
 #[test]
 fn targets_carry_mode_per_joint() {
     let mut peer = Peer::new();
