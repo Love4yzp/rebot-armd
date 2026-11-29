@@ -7,7 +7,11 @@ use crate::driver::can_servo::*;
 use crate::transport::{CanTransport, TransportError};
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
-    pub(in crate::driver::can_servo) fn write_estop_hold_bounded_impl(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+    pub(in crate::driver::can_servo) fn write_estop_hold_bounded_impl(
+        &mut self,
+        targets: &[JointTarget],
+        report_awaiting_first_fresh: bool,
+    ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.discard_pending_tx_stopped();
         self.last_hold_tx_sent_any = false;
         self.last_hold_tx_due_mask = 0;
@@ -747,7 +751,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             hold_bypass,
         ) {
             Ok(PosForceEmitOutcome::NotApplicable) => arm_res,
-            Ok(PosForceEmitOutcome::AwaitingFirstFresh { pf_status, .. }) => {
+            Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint, pf_status }) => {
+                if report_awaiting_first_fresh {
+                    let pf_bit = joint.saturating_mul(2);
+                    if pf_bit < 64 {
+                        self.last_hold_tx_due_mask |= 1u64 << pf_bit;
+                    }
+                }
                 self.last_tx_pf_status = pf_status;
                 arm_res
             }

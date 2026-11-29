@@ -196,7 +196,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
     }
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
-        self.write_estop_hold_bounded(hold)?;
+        self.write_estop_hold_bounded_impl(hold, true)?;
         if let Some(axis) = self.rt_expired_hold_axis {
             return Ok(StopOutput::Stalled { axis: axis as u8 });
         }

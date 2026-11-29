@@ -1351,3 +1351,32 @@ fn send_without_pos_force_emitter_token_rejects_forged_0x307_frame() {
     assert_eq!(u16::from_le_bytes([tx_h[0].data[4], tx_h[0].data[5]]), 0);
     assert_eq!(u16::from_le_bytes([tx_h[0].data[6], tx_h[0].data[7]]), 460);
 }
+
+#[test]
+fn damiao_stop_reports_j7_unserved_while_awaiting_first_fresh() {
+    use crate::driver::rt_contract::{RtDriverExt, StopOutput};
+
+    let (bus, _) = TestBus::new();
+    let pf = GripperPosForce {
+        joint: 0,
+        current_raw: 460,
+        close_speed_rad_s: 0.30,
+        closed_rad: 0.0,
+        open_rad: -5.7,
+        calibrated: false,
+        ceiling_torque_nm: None,
+        torque_reference: None,
+    };
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![7])
+        .with_gripper_pos_force(pf)
+        .unwrap();
+    driver.pos_force_verified = true;
+    driver.joint_modes[0] = Some(DamiaoControlMode::PosForce);
+    driver.is_enabled = true;
+
+    assert_eq!(
+        driver.write_stop_hold(&[JointTarget::position(0.0)]).unwrap(),
+        StopOutput::Deferred { unsent_mask: 1 }
+    );
+    assert!(bus.tx_frames().iter().all(|frame| frame.id != 0x307));
+}

@@ -752,7 +752,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     }
 
     fn write_estop_hold_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
-        self.write_estop_hold_bounded_impl(targets)
+        self.write_estop_hold_bounded_impl(targets, false)
     }
 
     /// Masked per-joint measured-position hold pass (§2/§3, zero heap allocation):
