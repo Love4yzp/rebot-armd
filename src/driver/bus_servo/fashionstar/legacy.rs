@@ -128,9 +128,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
     fn strict_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
         let latched = self.abort_flag.as_ref().is_some_and(|f| f.load(Ordering::SeqCst));
         let pending = self.estop_gate.as_ref().is_some_and(|g| g.pending());
-        if latched || pending || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s) {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || latched || pending, expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -139,11 +139,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
 
     #[inline]
     fn pending_stop_check(&self, expected_stamp: Option<(u64, u64)>) -> Result<(), ArmDriverError> {
-        if self.estop_gate.as_ref().is_some_and(|g| g.pending())
-            || expected_stamp.is_some_and(|s| self.current_stop_stamp() != s)
-        {
-            return Err(ArmDriverError::EstopInhibited);
-        }
+        crate::driver::common::stop::check_stop(
+            || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+            expected_stamp, || self.current_stop_stamp(),
+        )?;
         if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
             return Err(ArmDriverError::Transport(TransportError::Timeout));
         }
@@ -161,52 +160,24 @@ impl<T: Transport> FashionStarArmDriver<T> {
     }
 
     fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let Some(ref gate) = self.stopped_disable_gate else {
-            return RestPoseGateStatus::RefusedNonRest;
-        };
-        if !gate.has_resting_pose {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let arm_joints = gate.arm_joint_indices();
-        if arm_joints.is_empty() {
+        if self.stopped_disable_gate.as_ref().is_none_or(|gate|
+            !gate.has_resting_pose || gate.arm_joint_indices().is_empty()
+        ) {
             return RestPoseGateStatus::RefusedNonRest;
         }
-        let now = self.now();
-        let caps = self.capabilities();
-        let mut missing_fresh = false;
-        let mut window_incomplete = false;
-        for &i in arm_joints {
-            let Some(s) = self.cached_states.get(i) else {
-                return RestPoseGateStatus::RefusedNonRest;
-            };
-            let fresh = self
-                .last_feedback_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|t| now.saturating_duration_since(t) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh {
-                if !joint_state_valid(s, caps) || !gate.joint_at_rest(i, s.position) {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-            } else {
-                missing_fresh = true;
-            }
-            if !self
-                .rest_pose_window
-                .get(i)
-                .is_some_and(|w| w.is_confirmed(now, STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-            {
-                window_incomplete = true;
-            }
-        }
-        if missing_fresh {
-            RestPoseGateStatus::StaleOrMissing
-        } else if window_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else {
-            RestPoseGateStatus::Confirmed
-        }
+        crate::driver::common::rest::scalar(
+            self.stopped_disable_gate.as_ref(), self.servo_ids.len(),
+            crate::driver::common::rest::RestEvidence {
+                states: &self.cached_states,
+                caps: self.capabilities(),
+                pose_times: &self.last_feedback_instant,
+                queue_bounds: &self.last_feedback_instant,
+                now: self.now(),
+                age_limit: STOPPED_DISABLE_FEEDBACK_MAX_AGE,
+                drain_incomplete: false,
+            },
+            &self.rest_pose_window,
+        )
     }
 
     fn check_disable_requested(&self, started_at: Instant) -> Result<(), ArmDriverError> {
@@ -327,20 +298,18 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
     }
 
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))).collect()
+        self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))).collect()
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.clear();
-        out.extend(self.last_feedback_instant.iter().map(|t| t.map(|t| self.since(t))));
+        out.extend(self.last_feedback_instant.iter().map(|t| crate::driver::common::feedback::age(*t, |t| self.since(t))));
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
-        self.last_feedback_instant.len() == dof
-            && self
-                .last_feedback_instant
-                .iter()
-                .all(|t| t.is_some_and(|t| self.since(t) <= max_age))
+        crate::driver::common::feedback::all_within(
+            &self.last_feedback_instant, dof, max_age, |at| self.since(at),
+        )
     }
 
     fn feedback_instants(&self) -> Vec<Option<Instant>> {
