@@ -541,3 +541,32 @@ fn both_owners_refuse_composite_cartesian_child_with_j7_only_drift() {
         assert_eq!(inner.target_positions, target_before);
     }
 }
+
+#[test]
+fn executor_certified_cartesian_child_preserves_live_j7() {
+    let (mut inner, parent, input, path) = fixture(true);
+    inner.rt_executor_owned = true;
+    let g = inner.config.gripper_index().unwrap();
+    let spec = child_spec(parent, 1);
+    let cert = certificate(&inner, &input, &path, spec);
+    let payload = pin(certified_slot(
+        &inner,
+        &inner.commanded_positions,
+        &path,
+        spec,
+        cert,
+    ));
+    let ctx = OwnerCheckCtx {
+        require_rt_feedback: true,
+        ..OwnerCheckCtx::for_legacy(&inner)
+    };
+    let deadline = ctx.now + Duration::from_secs(10);
+    let stamp = ActionSnapshot::from_inner(&inner, inner.current_admission_stamp(), deadline)
+        .stamp
+        .for_child(parent, deadline);
+
+    inner.commanded_positions[g] = -0.5;
+    let result = install_macro_child(&mut inner, &stamp, &ctx, true, payload).unwrap();
+    assert_eq!(result.ticket, spec.ticket);
+    assert_child_output(&mut inner, spec.ticket, &path.last(), -0.5);
+}
