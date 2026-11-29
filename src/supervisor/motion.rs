@@ -1886,6 +1886,26 @@ impl SupervisorInner {
             })
     }
 
+    /// Check legacy Cartesian arm samples against planning limits.
+    pub(crate) fn check_cartesian_path_planning_legacy(
+        &self,
+        live_q: &[f32],
+        path: &JointPath,
+    ) -> Result<(), ArmError> {
+        let scope = crate::model::PlanningScope::arm_only(&self.config);
+        crate::motion::check_start_planning_limits_f32(live_q, &self.config.limits, scope, Some(0.0))?;
+        let n = path.q.len();
+        for (idx, q) in path.q.iter().enumerate() {
+            let s = path.s.get(idx).copied().unwrap_or(if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 });
+            if idx == 0 {
+                crate::motion::check_start_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            } else {
+                crate::motion::check_planning_limits_f32(&q[..path.dof], &self.config.limits, scope, Some(s))?;
+            }
+        }
+        Ok(())
+    }
+
     /// PLAN_STALE checks shared by every installed plan.
     pub(crate) fn check_plan_fresh(&self, input: &PlanInput) -> Result<(), ArmError> {
         if self.safety.epoch_id() != input.epoch {

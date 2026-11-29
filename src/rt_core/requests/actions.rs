@@ -901,25 +901,6 @@ pub(crate) fn check_cartesian_path_planning_rt(
     Ok(())
 }
 
-fn check_cartesian_path_planning_legacy(
-    inner: &SupervisorInner,
-    live_q: &[f32],
-    path: &JointPath,
-) -> Result<(), ArmError> {
-    let scope = crate::model::PlanningScope::arm_only(&inner.config);
-    motion::check_start_planning_limits_f32(live_q, &inner.config.limits, scope, Some(0.0))?;
-    let n = path.q.len();
-    for (idx, q) in path.q.iter().enumerate() {
-        let s = path.s.get(idx).copied().unwrap_or(if n <= 1 { 0.0 } else { idx as f64 / (n - 1) as f64 });
-        if idx == 0 {
-            motion::check_start_planning_limits_f32(&q[..path.dof], &inner.config.limits, scope, Some(s))?;
-        } else {
-            motion::check_planning_limits_f32(&q[..path.dof], &inner.config.limits, scope, Some(s))?;
-        }
-    }
-    Ok(())
-}
-
 /// **Single entry point for authority checks** (boot, arm, deadline, stop generation, epoch,
 /// lease generation, domain revisions, parent generation, config inhibition, RT feedback, and
 /// A1 preflight admission including `ClosedConnections` / `ClosedBitset` / `ConsumedStamps`).
@@ -3480,7 +3461,7 @@ pub fn install_move_cartesian(
             if !inner.cartesian_samples_keep_j7(&prep.start, &prep.resolved.path.q) { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(inner)); }
             check_measured_fresh(inner, &prep.measured_start, end_q, "plan")
                 .map_err(|r| commit_refusal_to_arm_error(inner, CommitRefusal::code(r.code)))?;
-            check_cartesian_path_planning_legacy(inner, &inner.commanded_positions, &prep.resolved.path)?;
+            inner.check_cartesian_path_planning_legacy(&inner.commanded_positions, &prep.resolved.path)?;
             if let Some(leg) = prep.resolved.approach_leg.as_ref() {
                 motion::check_quintic_planning_limits(&leg.seg, &inner.config.limits, crate::model::PlanningScope::arm_only(&inner.config))?;
             }
@@ -4771,9 +4752,18 @@ pub struct InstalledMacroChild {
 
 /// **6. ONE owner-side install for `InstallChild` (A7)**.
 ///
-/// Authority, parent identity and deadline, child sequence, quiescence, start freshness,
-/// and payload are checked in order before consuming admission and installing the child.
-/// The child deadline is bounded by the parent's deadline.
+/// Checks and installation run in this order:
+/// 1. Authority: arm, boot, child deadline, stop, epoch, lease, revisions, parent generation,
+///    configuration inhibition, RT feedback, and A1 connection and admission checks.
+/// 2. Parent identity (`spec.ticket.parent.0 == stamp.parent_generation != 0`) and liveness (`macro_alive`).
+/// 3. Parent macro deadline (`DEADLINE_EXPIRED` before A1 consumption).
+/// 4. Strictly monotonic child sequence (`PLAN_STALE` for a mismatch or overflow).
+/// 5. No child currently running or settling (`MOTION_BUSY`).
+/// 6. Start freshness: check full shape and finiteness, skipping J7 displacement only for
+///    ordinary single-leg Cartesian children whose samples keep the staged jaw.
+/// 7. Structural and payload validation.
+/// 8. Single-use A1 admission consumption (`consume_action_admission`).
+/// 9. Child installation with a contact guard and RT child deadline bounded by the parent deadline.
 pub fn install_macro_child(
     inner: &mut SupervisorInner,
     stamp: &ActionStamp,
@@ -4800,7 +4790,7 @@ pub fn install_macro_child(
             let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, hold_j7)
                 .map_err(|r| r.into_arm_error(inner))?;
             if hold_j7.is_none() && !inner.cartesian_samples_keep_j7(&start, &resolved.path.q) { return Err(ActionRefusal::new("PLAN_STALE").into_arm_error(inner)); }
-            check_cartesian_path_planning_legacy(inner, &inner.commanded_positions, &resolved.path)?;
+            inner.check_cartesian_path_planning_legacy(&inner.commanded_positions, &resolved.path)?;
             if let Some(leg) = resolved.approach_leg.as_ref() {
                 motion::check_quintic_planning_limits(
                     &leg.seg,
