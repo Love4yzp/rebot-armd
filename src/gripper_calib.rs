@@ -306,12 +306,28 @@ pub fn take_baseline_snapshot(inner: &mut SupervisorInner) -> Option<(PathBuf, c
 /// (zero-alloc/zero-free maintenance handoff through [`crate::rt_core::executor::RtExecutorHandle`]).
 /// Returns `false` once an executor owner has permanently stopped (or ownership transfer failed).
 pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
-    step_baseline_persister(supervisor, &mut None).await
+    step_baseline_persister(supervisor, || {}, async {}).await
 }
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub async fn step_baseline_persister_with_write_gate(
+    supervisor: &ArmSupervisor,
+    before_lock: impl FnOnce() + Send,
+    before_write: impl std::future::Future<Output = ()> + Send,
+) -> bool {
+    step_baseline_persister(supervisor, before_lock, before_write).await
+}
+
+// The process-wide disk writer is already serial. Serialize executor baseline authorization
+// with dispatch so a queued old snapshot cannot overwrite a newer baseline even if the
+// newer write renamed the file and then failed to sync its directory.
+static BASELINE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn step_baseline_persister(
     supervisor: &ArmSupervisor,
-    last_written_generation: &mut Option<u64>,
+    before_lock: impl FnOnce() + Send,
+    before_write: impl std::future::Future<Output = ()> + Send,
 ) -> bool {
     if let Some(handle) = supervisor.executor_handle() {
         let id = handle.baseline_identity().clone();
@@ -370,23 +386,27 @@ async fn step_baseline_persister(
             }
         }
         if let Some((path, baseline, generation)) = to_persist {
-            if last_written_generation.is_some_and(|written| generation < written) {
-                return true;
-            }
-            if *last_written_generation != Some(generation) {
-                let text = match serde_json::to_string_pretty(&baseline) {
-                    Ok(text) => text,
-                    Err(err) => {
-                        tracing::warn!("Failed to serialize gripper baseline {}: {err}", path.display());
-                        return true;
-                    }
-                };
-                if let Err(err) = PendingWrite::new(path.clone(), text).run().await {
-                    tracing::warn!("Failed to write gripper baseline {}: {err}", path.display());
+            use crate::rt_core::executor::{MaintenanceOp, MaintenanceResult, OwnerError};
+            let text = match serde_json::to_string_pretty(&baseline) {
+                Ok(text) => text,
+                Err(err) => {
+                    tracing::warn!("Failed to serialize gripper baseline {}: {err}", path.display());
                     return true;
                 }
-                *last_written_generation = Some(generation);
+            };
+            before_lock();
+            let write_guard = BASELINE_WRITE_LOCK.lock().await;
+            match handle.call_maintenance_async(MaintenanceOp::BaselineGeneration).await {
+                Ok(MaintenanceResult::BaselineGeneration(current)) if current == generation => {}
+                Err(OwnerError::Stopped) => return false,
+                _ => return true,
             }
+            before_write.await;
+            if let Err(err) = PendingWrite::new(path.clone(), text).run().await {
+                tracing::warn!("Failed to write gripper baseline {}: {err}", path.display());
+                return true;
+            }
+            drop(write_guard);
             // Dirty stays set through serialization, write and acknowledgement failures.
             // An acknowledgement cannot clear the dirty flag for a newer generation.
             match handle.acknowledge_baseline_write(generation).await {
@@ -438,10 +458,9 @@ pub fn spawn_baseline_persister_with_interval(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
-        let mut last_written_generation = None;
         loop {
             tick.tick().await;
-            if !step_baseline_persister(&supervisor, &mut last_written_generation).await {
+            if !step_baseline_persister_once(&supervisor).await {
                 break;
             }
         }

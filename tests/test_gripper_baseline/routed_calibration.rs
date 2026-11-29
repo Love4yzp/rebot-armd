@@ -589,3 +589,209 @@ impl CalibrationLoopFixture {
         (id, resume_tx)
     }
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_stop_before_calibration_commit_keeps_baseline_and_resumes_learning() {
+    let fixture = CalibrationLoopFixture::with_alloc_timing(true).await;
+    let (connection, generation) = fixture.acquire_lease().await;
+    let stats = fixture.handle.stats();
+    let heap_before = stats.total_allocs();
+    let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+    let disk_before = std::fs::read(&fixture.baseline_path).unwrap();
+    let (id, resume) = fixture.start_gated_worker(connection, generation).await;
+    let stop = fixture.handle.stop_requests().request();
+    let terminal = fixture.wait_terminal(id).await;
+    assert_eq!(terminal.state.as_str(), "cancelled");
+    assert_eq!(terminal.code.as_deref(), Some("STOPPED"));
+    assert_eq!(fixture.handle.stop_requests().applied(), stop);
+    resume.send(()).unwrap();
+    fixture.assert_baseline_unchanged(&before, &disk_before).await;
+    assert_eq!(stats.total_allocs(), heap_before);
+
+    fixture.run_ordinary_gripper(connection, generation, "close").await;
+    fixture.run_ordinary_gripper(connection, generation, "open").await;
+    let learned = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(learned.generation, before.generation);
+    assert_eq!(learned.moves.len(), 1);
+    assert_eq!(learned.moves[0].direction, armd::gripper_baseline::Direction::Open);
+    assert!(!learned.moves[0].calibration);
+    assert!(!learned.moves[0].samples.is_empty());
+    assert_eq!(stats.total_allocs(), heap_before);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn releasing_the_lease_before_calibration_commit_cancels_the_running_action() {
+    let fixture = CalibrationLoopFixture::new().await;
+    let (connection, generation) = fixture.acquire_lease().await;
+    let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+    let disk_before = std::fs::read(&fixture.baseline_path).unwrap();
+    let (id, resume) = fixture.start_gated_worker(connection, generation).await;
+    fixture.release_lease(connection, generation).await;
+    let terminal = fixture.wait_terminal(id).await;
+    assert_eq!(terminal.state.as_str(), "cancelled");
+    resume.send(()).unwrap();
+    fixture.assert_baseline_unchanged(&before, &disk_before).await;
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calibration_commit_survives_a_later_stop_and_lease_release_during_an_older_write() {
+    use armd::gripper_baseline::FreeTorqueBaseline;
+
+    let fixture = CalibrationLoopFixture::new().await;
+    let (connection, generation) = fixture.acquire_lease().await;
+    assert!(matches!(
+        fixture.handle.call_maintenance_async(
+            armd::rt_core::executor::MaintenanceOp::MarkBaselineDirty,
+        ).await.unwrap(),
+        armd::rt_core::executor::MaintenanceResult::BaselineDirtyMarked,
+    ));
+    let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+    let (id, resume) = fixture.start_gated_worker(connection, generation).await;
+    let (write_ready, ready) = tokio::sync::oneshot::channel();
+    let (resume_writer, write_resume) = tokio::sync::oneshot::channel();
+    let sup = fixture.sup.clone();
+    let old_write = tokio::spawn(async move {
+        armd::gripper_calib::step_baseline_persister_with_write_gate(&sup, || {}, async move {
+            write_ready.send(()).unwrap();
+            write_resume.await.unwrap();
+        }).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), ready).await.unwrap().unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(fixture.wait_terminal(id).await.state.as_str(), "done");
+    let committed = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(committed.generation, before.generation + 1);
+    let data = committed.current.unwrap();
+    assert_eq!((data.open_moves, data.close_moves), (7, 7));
+    assert!(committed.dirty);
+
+    let stop = fixture.handle.stop_requests().request();
+    fixture.release_lease(connection, generation).await;
+    assert_eq!(fixture.handle.stop_requests().applied(), stop);
+    assert_eq!(fixture.wait_terminal(id).await.state.as_str(), "done");
+
+    let (contending, wait_contending) = tokio::sync::oneshot::channel();
+    let (new_ready, mut wait_new_ready) = tokio::sync::oneshot::channel();
+    let (resume_new, new_resume) = tokio::sync::oneshot::channel();
+    let sup = fixture.sup.clone();
+    let new_write = tokio::spawn(async move {
+        armd::gripper_calib::step_baseline_persister_with_write_gate(
+            &sup,
+            move || contending.send(()).unwrap(),
+            async move {
+                new_ready.send(()).unwrap();
+                new_resume.await.unwrap();
+            },
+        ).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), wait_contending).await.unwrap().unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(100), &mut wait_new_ready).await.is_err());
+
+    resume_writer.send(()).unwrap();
+    assert!(old_write.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), wait_new_ready).await.unwrap().unwrap();
+    let old_bytes = std::fs::read(&fixture.baseline_path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<FreeTorqueBaseline>(&old_bytes).unwrap().data_snapshot(),
+        before.current.unwrap()
+    );
+    let after_old = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(after_old.generation, committed.generation);
+    assert_eq!(after_old.current, Some(data));
+    assert!(after_old.dirty);
+
+    resume_new.send(()).unwrap();
+    assert!(new_write.await.unwrap());
+    let bytes = std::fs::read(&fixture.baseline_path).unwrap();
+    assert_eq!(serde_json::from_slice::<FreeTorqueBaseline>(&bytes).unwrap().data_snapshot(), data);
+    let after = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(after.generation, committed.generation);
+    assert_eq!(after.current, Some(data));
+    assert!(!after.dirty);
+}
+
+#[cfg(feature = "testing")]
+impl CalibrationLoopFixture {
+    async fn assert_baseline_unchanged(
+        &self,
+        before: &armd::rt_core::executor::BaselineTakeReply,
+        disk_before: &[u8],
+    ) {
+        let after = self.handle.take_baseline_pending_async().await.unwrap();
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.current, before.current);
+        assert_eq!(after.dirty, before.dirty);
+        assert!(after.moves.is_empty());
+        assert_eq!(std::fs::read(&self.baseline_path).unwrap(), disk_before);
+    }
+
+    async fn release_lease(
+        &self,
+        connection: armd::rt_core::requests::lease::ConnectionHandle,
+        generation: u64,
+    ) {
+        use armd::rt_core::requests::lease::LeaseOutcome;
+        let released = self.sup.release_lease_ws(connection, generation).await.unwrap();
+        assert_eq!(released, LeaseOutcome::Released { released: true, displaced_generation: generation });
+    }
+
+    async fn run_ordinary_gripper(
+        &self,
+        connection: armd::rt_core::requests::lease::ConnectionHandle,
+        generation: u64,
+        command: &str,
+    ) {
+        use armd::rt_core::broker::{ClientId, Reply};
+        use armd::rt_core::reply_router::ExternalDestinationPolicy;
+        use armd::rt_core::requests::actions::{self, ActionSnapshot, ActionSubmit, PreparedActionKind};
+
+        let mut stamp = self.sup.capture_admission_stamp();
+        stamp.connection_id = connection.id();
+        stamp.lease_gen = generation;
+        let snap = ActionSnapshot::capture(&self.sup, stamp, std::time::Instant::now() + Duration::from_secs(2))
+            .await.unwrap();
+        let g = actions::prepare_gripper(
+            &snap,
+            &serde_json::json!({ "command": command, "grasp": false, "speed": 0.8 }),
+            armd::supervisor::GripperBaselineCmd::None,
+        ).unwrap();
+        let slot = g.to_plan_slot(None).unwrap();
+        let (_, mut rx, ack) = self.handle.submit_external_action(
+            ClientId(connection.id()),
+            0,
+            g.stamp.broker_authority(),
+            g.stamp.deadline,
+            ActionSubmit::InstallPrepared {
+                write: &|d| *d = slot.clone(),
+                kind: PreparedActionKind::Gripper,
+                prepared_boot: g.stamp.boot,
+                admission_request_id: g.stamp.admission.request_id,
+                check_workspace_revision: false,
+                poses_revision: None,
+                calibration_revision: g.stamp.calibration_revision,
+                gripper_calib_revision: g.stamp.gripper_calib_revision,
+                power_budget_revision: g.stamp.power_budget_revision,
+            },
+            ExternalDestinationPolicy::ConnectionOnly,
+            false,
+            None,
+        ).unwrap();
+        let id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                self.handle.pump_broker_replies();
+                if let Ok(reply) = rx.try_recv() {
+                    let Reply::Ack { action: Some(id), .. } = reply.unwrap() else {
+                        panic!("ordinary gripper command was refused");
+                    };
+                    break id.0;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        ack.confirm_enqueued();
+        assert_eq!(self.wait_terminal(id).await.state.as_str(), "done");
+    }
+}
