@@ -692,6 +692,14 @@ impl ControlState {
                 core.gripper_baseline_dirty = true;
                 MaintenanceResult::BaselineDirtyMarked
             }
+            MaintenanceOp::AcknowledgeBaselineWrite { generation } => {
+                let current = core.gripper_baseline_generation == generation
+                    && !crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane);
+                if current {
+                    core.gripper_baseline_dirty = false;
+                }
+                MaintenanceResult::BaselineWriteAcknowledged(current)
+            }
             MaintenanceOp::TakeCalibrationStroke { action, child_seq, mut fresh_samples } => {
                 let stroke = if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) {
                     Err("SAFE_HOLD")

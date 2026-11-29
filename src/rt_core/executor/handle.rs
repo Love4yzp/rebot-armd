@@ -1064,6 +1064,16 @@ impl RtExecutorHandle {
         }
     }
 
+    pub(crate) async fn acknowledge_baseline_write(
+        &self,
+        generation: u64,
+    ) -> Result<bool, OwnerError> {
+        match self.call_maintenance_async(MaintenanceOp::AcknowledgeBaselineWrite { generation }).await? {
+            MaintenanceResult::BaselineWriteAcknowledged(current) => Ok(current),
+            _ => Err(OwnerError::Protocol),
+        }
+    }
+
     pub async fn mark_baseline_dirty_async(&self) -> Result<(), OwnerError> {
         match self.call_maintenance_async(MaintenanceOp::MarkBaselineDirty).await? {
             MaintenanceResult::BaselineDirtyMarked => Ok(()),

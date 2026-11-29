@@ -303,14 +303,21 @@ pub fn take_baseline_snapshot(inner: &mut SupervisorInner) -> Option<(PathBuf, c
 /// (zero-alloc/zero-free maintenance handoff through [`crate::rt_core::executor::RtExecutorHandle`]).
 /// Returns `false` once an executor owner has permanently stopped (or ownership transfer failed).
 pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
+    step_baseline_persister(supervisor, &mut None).await
+}
+
+async fn step_baseline_persister(
+    supervisor: &ArmSupervisor,
+    last_written_generation: &mut Option<u64>,
+) -> bool {
     if let Some(handle) = supervisor.executor_handle() {
         let id = handle.baseline_identity().clone();
-        let taken = match handle.take_baseline_pending_async(id.path.is_some()).await {
+        let taken = match handle.take_baseline_pending_async(false).await {
             Ok(t) => t,
             Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
             Err(_) => return true,
         };
-        let mut to_persist: Option<(PathBuf, crate::gripper_baseline::FreeTorqueBaseline)> = None;
+        let mut to_persist = None;
         if !taken.moves.is_empty() {
             if let Some((closed_rad, open_rad, init_max, calib_init_max)) = taken.policy {
                 let lo = closed_rad.min(open_rad);
@@ -338,9 +345,8 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                 let mut job = (taken.moves, base, taken.generation, (init_max, calib_init_max));
                 if run_learn_job(&mut job) {
                     base = job.1;
-                    let persist_copy = id.path.as_ref().map(|p| (p.clone(), base.clone()));
-                    let mark_dirty = id.path.is_none();
-                    match handle.store_baseline_async(base, taken.generation, mark_dirty).await {
+                    let persist_copy = id.path.as_ref().map(|p| (p.clone(), base.clone(), taken.generation + 1));
+                    match handle.store_baseline_async(base, taken.generation, true).await {
                         Ok(true) => to_persist = persist_copy,
                         Ok(false) => {}
                         Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
@@ -348,7 +354,8 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                     }
                 }
             }
-        } else if taken.dirty {
+        }
+        if to_persist.is_none() && taken.dirty {
             if let (Some(path), Some(data)) = (id.path.clone(), taken.current) {
                 let base = crate::gripper_baseline::FreeTorqueBaseline::from_data(
                     data,
@@ -356,21 +363,33 @@ pub async fn step_baseline_persister_once(supervisor: &ArmSupervisor) -> bool {
                     Some(id.tool_config_digest.clone()),
                     id.follower.clone(),
                 );
-                to_persist = Some((path, base));
+                to_persist = Some((path, base, taken.generation));
             }
         }
-        if let Some((path, b)) = to_persist {
-            match serde_json::to_string_pretty(&b) {
-                Ok(text) => {
-                    if let Err(e) = PendingWrite::new(path.clone(), text).run().await {
-                        tracing::warn!("Failed to write gripper baseline {}: {e}", path.display());
-                        let _ = handle.mark_baseline_dirty_async().await;
+        if let Some((path, baseline, generation)) = to_persist {
+            if last_written_generation.is_some_and(|written| generation < written) {
+                return true;
+            }
+            if *last_written_generation != Some(generation) {
+                let text = match serde_json::to_string_pretty(&baseline) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        tracing::warn!("Failed to serialize gripper baseline {}: {err}", path.display());
+                        return true;
                     }
+                };
+                if let Err(err) = PendingWrite::new(path.clone(), text).run().await {
+                    tracing::warn!("Failed to write gripper baseline {}: {err}", path.display());
+                    return true;
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to serialize gripper baseline {}: {e}", path.display());
-                    let _ = handle.mark_baseline_dirty_async().await;
-                }
+                *last_written_generation = Some(generation);
+            }
+            // Dirty stays set through serialization, write and acknowledgement failures.
+            // An acknowledgement cannot clear the dirty flag for a newer generation.
+            match handle.acknowledge_baseline_write(generation).await {
+                Ok(_) => {}
+                Err(crate::rt_core::executor::OwnerError::Stopped) => return false,
+                Err(err) => tracing::warn!("Gripper baseline write acknowledgement failed: {err}"),
             }
         }
         return true;
@@ -416,9 +435,10 @@ pub fn spawn_baseline_persister_with_interval(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
+        let mut last_written_generation = None;
         loop {
             tick.tick().await;
-            if !step_baseline_persister_once(&supervisor).await {
+            if !step_baseline_persister(&supervisor, &mut last_written_generation).await {
                 break;
             }
         }
