@@ -32,6 +32,9 @@ use crate::supervisor::{
     PANIC_DISABLE_TIMEOUT, THERMAL_FEEDBACK_FRESHNESS_LIMIT,
 };
 
+mod endpoint;
+pub(crate) use endpoint::SafeHoldSample;
+
 struct SafeHoldDriverRelease<'a> {
     driver: &'a mut dyn ArmDriver,
     adapter_release: Option<AdapterRelease>,
@@ -66,29 +69,7 @@ pub fn mutations_fenced(lane: &crate::panic_coord::InternalFaultLane) -> bool {
 }
 
 /// Why the control thread entered SAFE-HOLD.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SafeHoldReason {
-    None = 0,
-    ControlPanic = 1,
-    TeardownWhileEnergized = 2,
-    StartupTimeoutLoser = 3,
-    HandbackStalled = 4,
-    SessionUncertainState = 5,
-}
-
-impl SafeHoldReason {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::ControlPanic,
-            2 => Self::TeardownWhileEnergized,
-            3 => Self::StartupTimeoutLoser,
-            4 => Self::HandbackStalled,
-            5 => Self::SessionUncertainState,
-            _ => Self::None,
-        }
-    }
-}
+pub use crate::model::SafeHoldReason;
 
 /// Shared lock-free control and observability block for a SAFE-HOLD control thread.
 ///
@@ -96,6 +77,7 @@ impl SafeHoldReason {
 /// Callers off-control read status atomics and may request an explicit `ProcessExit` protective
 /// disable through [`Self::request_process_exit_disable`].
 pub struct SafeHoldControl {
+    pub(crate) endpoint: endpoint::SafeHoldEndpoint,
     epoch: Instant,
     active: AtomicBool,
     reason: AtomicU8,
@@ -138,7 +120,12 @@ impl Default for SafeHoldControl {
 
 impl SafeHoldControl {
     pub fn new() -> Self {
+        Self::with_stop_requests(StopRequests::new())
+    }
+
+    pub(crate) fn with_stop_requests(stops: StopRequests) -> Self {
         Self {
+            endpoint: endpoint::SafeHoldEndpoint::new(stops),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
             reason: AtomicU8::new(SafeHoldReason::None as u8),
@@ -350,6 +337,8 @@ pub struct SafeHoldBuffers {
     pub gripper_index: Option<usize>,
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
+    feedback_sequences: Vec<u64>,
+    feedback_loads: Vec<f32>,
     rx_states: Vec<JointState>,
     ages_buf: Vec<Option<Duration>>,
     pos_buf: [f32; 1],
@@ -358,6 +347,7 @@ pub struct SafeHoldBuffers {
     estop_state: Option<std::sync::Arc<EstopState>>,
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
     stop_requests: Option<StopRequests>,
+    owner_stop_generation: Option<std::sync::Arc<AtomicU64>>,
 }
 
 impl SafeHoldBuffers {
@@ -382,6 +372,8 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
+            feedback_sequences: Vec::with_capacity(MAX_DOF),
+            feedback_loads: Vec::with_capacity(MAX_DOF),
             rx_states,
             ages_buf,
             pos_buf: [0.0; 1],
@@ -394,6 +386,7 @@ impl SafeHoldBuffers {
             estop_state: None,
             estop_applied: None,
             stop_requests: None,
+            owner_stop_generation: None,
         }
     }
 
@@ -471,6 +464,7 @@ impl SafeHoldBuffers {
     /// fresh positions if `core` was partially mutated before unwinding).
     #[inline]
     pub fn seed_on_entry(&mut self, core: &SupervisorInner) {
+        self.owner_stop_generation = Some(core.stop_gen.clone());
         let dof = core.config.dof.min(MAX_DOF);
         self.dof = dof;
         self.max_temperature = core.config.max_temperature;
@@ -609,6 +603,9 @@ impl SafeHoldBuffers {
 
         // 3. Zero-alloc feedback ages and fresh measured position capture.
         drv.feedback_ages_into(&mut self.ages_buf);
+        let captured_at = now_fn();
+        let stop_request = ctrl.endpoint.stops.current();
+        let estop_request = self.estop_state.as_ref().map_or(0, |state| state.requested_count());
         let has_fresh_api = drv.has_driver_fresh_position_api();
         for j in 0..dof {
             let age_fresh = self
@@ -733,11 +730,14 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
+            ctrl.unheld_axis_mask.store((1u64 << dof) - 1, Ordering::Release);
+            let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stop_request > ctrl.endpoint.stops.applied(), now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
+            self.publish_sample(ctrl, sample, stop_request, estop_request);
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         }
@@ -795,12 +795,12 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
-        let mut stopped_this_release = false;
+        let mut stopped_this_release = stop_request > ctrl.endpoint.stops.applied();
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
             // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
-            stopped_this_release = self.acknowledge_stops_for_safe_hold();
+            stopped_this_release |= self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
             hold_tx_failed = hold_res.is_err();
@@ -913,8 +913,10 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
+        let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
+        self.publish_sample(ctrl, sample, stop_request, estop_request);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

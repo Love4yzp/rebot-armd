@@ -384,6 +384,10 @@ pub struct StopRequests {
 impl StopRequests {
     pub fn new() -> Self { Self::default() }
 
+    pub(crate) fn with_generation(generation: Arc<AtomicU64>) -> Self {
+        Self { generation, applied: Arc::new(AtomicU64::new(0)) }
+    }
+
     /// Requests a stop; returns its generation (lock and allocation free).
     pub fn request(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
 

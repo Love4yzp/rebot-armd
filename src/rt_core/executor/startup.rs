@@ -156,7 +156,9 @@ pub(crate) fn spawn_executor(
     let persist_worker_exited = Arc::new(AtomicBool::new(false));
     let persist_exited_cv = Arc::new((Mutex::new(false), Condvar::new()));
     let teardown_disable = Arc::new(TeardownDisable::default());
-    let safe_hold_ctrl = Arc::new(super::safe_hold::SafeHoldControl::new());
+    let safe_hold_ctrl = Arc::new(super::safe_hold::SafeHoldControl::with_stop_requests(
+        stop_requests.clone(),
+    ));
     let lifecycle = Arc::new(LifecycleControl::new(Arc::clone(&safe_hold_ctrl)));
     let stats = Arc::new(ExecutorStats::default());
 
