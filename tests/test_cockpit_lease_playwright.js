@@ -630,7 +630,7 @@ async function runScenario9OwnerHonesty(browserInst) {
       assert.equal(st.effective_owner, 'executor');
       assert.equal(st.owner_reason, 'auto_qualified');
       assert.equal(st.is_fallback, false);
-      assert(st.legacy_only_routes.ws.includes('/api/v1/action/gripper_calibrate'));
+      assert(!st.legacy_only_routes.ws.includes('/api/v1/action/gripper_calibrate'));
 
       for (const lang of langs) {
         for (const vp of viewports) {
@@ -651,7 +651,7 @@ async function runScenario9OwnerHonesty(browserInst) {
             // Ensure arm is Armed + torqued so torque precondition is satisfied.
             await ensureArmedUnleased(port, page);
 
-            // Open Settings -> Gripper calibration: #gb-run must be disabled up front with specific legacy reason.
+            // Open Settings -> Gripper calibration: #gb-run offers the empty-jaw confirmation.
             await page.click('#btn-sset');
             await waitShown(page, '#sset', 3000);
             await page.click('#tool-gripper');
@@ -670,17 +670,17 @@ async function runScenario9OwnerHonesty(browserInst) {
                 iw: window.innerWidth,
               };
             });
-            assert.equal(gbInfo.disabled, true, `${tag}: #gb-run must be disabled on executor`);
-            assert.equal(gbInfo.ariaDisabled, 'true', `${tag}: #gb-run aria-disabled must be true`);
-            assert(gbInfo.whyText.includes('arm.armd_owner') && /legacy/i.test(gbInfo.whyText), `${tag}: #gb-owner-why missing config fix: ${gbInfo.whyText}`);
-            assert(lang.code === 'zh' ? /完整夹爪行程标定/.test(gbInfo.whyText) : /Full gripper stroke calibration/i.test(gbInfo.whyText), `${tag}: wrong lang in #gb-owner-why: ${gbInfo.whyText}`);
+            assert.equal(gbInfo.disabled, false, `${tag}: #gb-run must be enabled on executor`);
+            assert.notEqual(gbInfo.ariaDisabled, 'true', `${tag}: #gb-run must be accessible`);
+            assert.equal(gbInfo.whyText, '', `${tag}: legacy explanation must be absent`);
             assert(gbInfo.sw <= gbInfo.iw, `${tag}: horizontal overflow in gtool (${gbInfo.sw} > ${gbInfo.iw})`);
             const markGb = rec.mark();
-            await page.evaluate(() => { document.getElementById('gb-run')?.click(); });
-            await page.waitForTimeout(150);
-            assert.equal(rec.commands('/api/v1/action/gripper_calibrate', markGb).length, 0, `${tag}: disabled #gb-run must not send WS command`);
+            await page.click('#gb-run');
+            await waitFn(page, () => document.getElementById('gb-run')?.textContent === t('gb.confirm'), null, 3000);
+            assert.equal(rec.commands('/api/v1/action/gripper_calibrate', markGb).length, 0, `${tag}: first click must only request confirmation`);
+            await page.evaluate(() => { GB.armedUntil = 0; gtRender(); });
 
-            const strokeShot = path.join(SHOT_DIR, `owner_executor_stroke_gated_${lang.code}_${vp.tag}.png`);
+            const strokeShot = path.join(SHOT_DIR, `owner_executor_stroke_available_${lang.code}_${vp.tag}.png`);
             await page.screenshot({ path: strokeShot });
             log(`Saved screenshot: ${strokeShot}`);
             await page.click('#gtool-close');

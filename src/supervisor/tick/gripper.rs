@@ -360,7 +360,9 @@ impl SupervisorInner {
                     };
                     self.gripper_stream_contact.is_none()
                         && torque_high
-                        && (self.gripper_calibration.is_none() || gap.abs() > GRIPPER_STALL_MIN_LEAD_RAD)
+                        && (gap.abs() > GRIPPER_STALL_MIN_LEAD_RAD
+                            || (self.gripper_calibration.is_none()
+                                && !self.macro_run.as_ref().is_some_and(|run| run.calibration.is_some())))
                 } else {
                     let stall_load_thresh = self.config.gripper_policy.as_ref()
                         .filter(|p| p.holding_mode == crate::model::HoldingMode::LoadAndGap)

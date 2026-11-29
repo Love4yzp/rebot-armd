@@ -909,6 +909,10 @@ mod tests {
         assert!(legacy_only_rest_routes().is_empty(), "{:?}", legacy_only_rest_routes());
         assert!(legacy_only_ws_commands().contains(&LEGACY_ONLY_WS_PROBE));
         assert_eq!(
+            lookup(RouteKey::ws_command(crate::gripper_calib::CALIBRATE_PATH)).unwrap().ownership,
+            RouteOwnership::ExecutorRequest
+        );
+        assert_eq!(
             lookup(RouteKey::rest(RestMethod::Post, crate::vision_detector::MODELS_PATH)).unwrap().ownership,
             RouteOwnership::ExecutorRequest
         );
@@ -1258,7 +1262,7 @@ mod tests {
         assert_eq!(st_leg["is_fallback"], true);
         assert_eq!(st_leg["detached_safe_hold"], false);
         assert!(
-            st_leg["legacy_only_routes"]["ws"]
+            !st_leg["legacy_only_routes"]["ws"]
                 .as_array()
                 .unwrap()
                 .iter()

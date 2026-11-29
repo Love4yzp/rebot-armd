@@ -1,0 +1,320 @@
+/// Replay the production WS command against the executor and the torque-feedback rig.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_executor_calibration_replaces_baseline_once_and_preserves_it_on_obstruction() {
+    use armd::OperatorAuth;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let fixture = CalibrationLoopFixture::new().await;
+    let sup = &fixture.sup;
+    let router = armd::api::create_router(sup.clone(), OperatorAuth::disabled());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        json!({
+            "type": "acquire_lease", "seq": 1, "client_id": "stroke-test"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    async fn next_frame(
+        ws: &mut (impl futures_util::Stream<
+            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+        > + Unpin),
+    ) -> Value {
+        loop {
+            if let Message::Text(raw) = ws.next().await.unwrap().unwrap() {
+                return serde_json::from_str(&raw).unwrap();
+            }
+        }
+    }
+
+    let generation = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = next_frame(&mut ws).await;
+            assert_ne!(frame["type"], "lease_rejected", "{frame}");
+            if frame["type"] == "lease_granted" {
+                break frame["generation"].as_u64().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let (mut writer, mut reader) = ws.split();
+    let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let drain = tokio::spawn(async move {
+        while let Some(Ok(message)) = reader.next().await {
+            if let Message::Text(raw) = message {
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                if frame["request_id"].is_u64() && reply_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    fixture
+        .assert_stroke_loop(async |request_id| {
+            writer
+                .send(Message::Text(
+                    json!({
+                        "type": "command", "request_id": request_id,
+                        "path": armd::gripper_calib::CALIBRATE_PATH, "body": {},
+                        "epoch_id": sup.get_observation().await.epoch_id, "generation": generation
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = replies.recv().await.unwrap();
+                    if frame["request_id"] == request_id {
+                        assert_eq!(frame["type"], "command_ack", "{frame}");
+                        break frame["action_id"].as_u64().unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+    writer.close().await.unwrap();
+    drain.abort();
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_calibration_worker_runs_broker_child_loop_and_preserves_obstructed_baseline() {
+    use armd::rt_core::broker::{DeliveryDecision, Outcome, Reply};
+    use armd::rt_core::reply_router::WsWireAckTracker;
+    use armd::rt_core::requests::{actions::ActionSnapshot, lease::ConnectionHandle};
+
+    let fixture = CalibrationLoopFixture::new().await;
+    let connection = ConnectionHandle::from_ws_id(1).unwrap();
+    let (terminal_tx, mut terminal_rx) = tokio::sync::mpsc::unbounded_channel();
+    fixture
+        .handle
+        .open_connection_with_reply_sink_async(
+            connection.id(),
+            Arc::new(move |_, reply| {
+                if let Reply::Terminal { outcome, .. } = reply {
+                    terminal_tx.send(outcome).unwrap();
+                }
+                DeliveryDecision::Delivered
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let armd::rt_core::requests::lease::LeaseOutcome::Granted { generation, .. } = fixture
+        .sup
+        .acquire_lease_ws(connection, "stroke-test", 1)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a lease grant");
+    };
+    fixture
+        .assert_stroke_loop(async |_request_id| {
+            let mut stamp = fixture.sup.capture_admission_stamp();
+            stamp.connection_id = connection.id();
+            stamp.lease_gen = generation;
+            let snap = ActionSnapshot::capture(
+                &fixture.sup,
+                stamp,
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let tracker = Arc::new(WsWireAckTracker::new());
+            let ((id, _), ack) = armd::gripper_calib::begin_calibration_executor_ws(
+                &fixture.sup,
+                snap,
+                None,
+                tracker.clone(),
+            )
+            .await
+            .unwrap();
+            tracker.mark_ack_queued_for_wire(id);
+            ack.confirm_enqueued();
+            tracker.mark_wire_ack_written(id);
+            id
+        })
+        .await;
+    for expected in [
+        Outcome::Completed,
+        Outcome::Failed("CALIBRATION_OBSTRUCTED"),
+    ] {
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                fixture.handle.pump_broker_replies();
+                if let Ok(outcome) = terminal_rx.try_recv() {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, expected);
+    }
+}
+
+struct CalibrationLoopFixture {
+    sup: Arc<armd::ArmSupervisor>,
+    handle: armd::rt_core::executor::RtExecutorHandle,
+    rig: Arc<Mutex<Rig>>,
+    baseline_path: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for CalibrationLoopFixture {
+    fn drop(&mut self) {
+        self.handle.stop_and_join();
+    }
+}
+
+impl CalibrationLoopFixture {
+    async fn new() -> Self {
+        use armd::gripper_baseline::FreeTorqueBaseline;
+        use armd::rt_core::executor::ExecutorConfig;
+        use armd::ArmSupervisor;
+
+        let mut config = ArmConfig::rebot_dm();
+        config.grasp = None;
+        let policy = config.gripper_policy.as_mut().unwrap();
+        // Keep enough travel for the sampling guards and several bins, with a shorter sweep.
+        policy.open_rad = -1.8;
+        policy.close_speed_rad_s = Some(0.8);
+        let mut q = INSPECT;
+        q[6] = -1.71;
+        let rig = Arc::new(Mutex::new(Rig {
+            q,
+            v: [0.0; 7],
+            tau: [0.0; 7],
+            enabled: EnableState::Disabled,
+            finger: Finger::Old,
+            load: Load::Free,
+            seed: 7,
+            offset: 0.0,
+            broke: false,
+            peak_tau: 0.0,
+            pressed: 0,
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let baseline_path = dir.path().join("baseline.json");
+        let sup =
+            Arc::new(ArmSupervisor::new(config).with_driver(Box::new(RigDriver(rig.clone()))));
+        {
+            let mut inner = sup.inner().write().await;
+            inner.lease_timeout = Duration::from_secs(120);
+            inner.follower = Some("rig".into());
+            inner.gripper_baseline_path = Some(baseline_path.clone());
+            let mut baseline = FreeTorqueBaseline::new(
+                0.0,
+                -1.8,
+                Some(inner.config.active_tool.id.clone()),
+                Some(inner.config.active_tool.config_digest.clone()),
+                inner.follower.clone(),
+            );
+            baseline.open_moves = 42;
+            std::fs::write(&baseline_path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+            inner.gripper_baseline = Some(baseline);
+            inner.lease_enabled = false;
+            inner.tick(DT);
+            let stamp = inner.current_admission_stamp();
+            let admitted = inner.check_admission(stamp).unwrap();
+            SupervisorInner::enable_torque(admitted).unwrap();
+            inner.lease_enabled = true;
+        }
+
+        let handle = sup
+            .start_executor(ExecutorConfig::for_tests(Duration::from_secs_f64(DT)))
+            .await
+            .unwrap();
+        Self {
+            sup,
+            handle,
+            rig,
+            baseline_path,
+            _dir: dir,
+        }
+    }
+
+    async fn assert_stroke_loop(&self, mut command: impl AsyncFnMut(u64) -> u64) {
+        use armd::gripper_baseline::FreeTorqueBaseline;
+
+        let initial = self
+            .handle
+            .take_baseline_pending_async(false)
+            .await
+            .unwrap();
+        assert_eq!(initial.current.unwrap().open_moves, 42);
+        let mut successful = None;
+        for request_id in [1, 2] {
+            if request_id == 2 {
+                self.rig.lock().unwrap().load = Load::CloseBlock(-0.8, 30.0);
+            }
+            let id = command(request_id).await;
+            let terminal = tokio::time::timeout(Duration::from_secs(90), async {
+                loop {
+                    let obs = self.sup.get_observation().await;
+                    if let Some(action) = [obs.action, obs.previous_action]
+                        .into_iter()
+                        .flatten()
+                        .find(|a| a.id == id && !a.is_running())
+                    {
+                        break action;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("calibration action did not terminate");
+            assert_eq!(terminal.kind.as_str(), "gripper_calibrate");
+            let baseline = self
+                .handle
+                .take_baseline_pending_async(false)
+                .await
+                .unwrap();
+            assert_eq!(baseline.generation, initial.generation + 1, "{terminal:?}");
+            assert!(
+                baseline.moves.is_empty(),
+                "calibration entered ordinary learning"
+            );
+            let learned = baseline.current.unwrap();
+            assert_eq!((learned.open_moves, learned.close_moves), (7, 7));
+            if request_id == 1 {
+                assert_eq!(terminal.state.as_str(), "done", "{terminal:?}");
+                assert!(baseline.dirty);
+                assert!(armd::gripper_calib::step_baseline_persister_once(&self.sup).await);
+                let bytes = std::fs::read(&self.baseline_path).unwrap();
+                let persisted: FreeTorqueBaseline = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(persisted.data_snapshot(), learned);
+                successful = Some((learned, bytes));
+            } else {
+                assert_eq!(terminal.state.as_str(), "failed", "{terminal:?}");
+                assert_eq!(
+                    terminal.code.as_ref().map(|code| code.as_str()),
+                    Some("CALIBRATION_OBSTRUCTED")
+                );
+                assert!(!baseline.dirty);
+                let (previous, bytes) = successful.as_ref().unwrap();
+                assert_eq!(&learned, previous);
+                assert_eq!(&std::fs::read(&self.baseline_path).unwrap(), bytes);
+            }
+        }
+    }
+}

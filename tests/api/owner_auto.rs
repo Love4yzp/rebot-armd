@@ -576,7 +576,7 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         assert_eq!(owner_st["owner_reason"], "startup_failed_detached_safe_hold");
         assert_eq!(owner_st["is_fallback"], true);
         assert!(
-            owner_st["legacy_only_routes"]["ws"]
+            !owner_st["legacy_only_routes"]["ws"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -725,8 +725,6 @@ const dict = {{
   'owner.banner.startup_fallback.sub': 'Inspect armd logs or set arm.armd_owner=legacy.',
   'owner.banner.auto_fallback.title': 'Auto fallback to legacy: {{reason}}',
   'owner.banner.auto_fallback.sub': 'Use a qualified profile for RT executor.',
-  'gb.legacy_only': 'Stroke calibration needs legacy mode: set arm.armd_owner=legacy and restart.',
-  'gb.owner_unavailable': 'Control owner unavailable.',
   'owner.legacy_only.generic': 'Requires legacy mode.',
 }};
 const t = (k, p) => {{
@@ -747,8 +745,8 @@ function assert(cond, msg) {{ if (!cond) {{ console.error(msg); process.exit(1);
   assert(badge.attrs['aria-label'] === badge.title, 'aria-label must match title');
   assert(banner.hidden === true, 'normal executor must hide owner banner');
   assert(
-    legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only')?.includes('arm.armd_owner=legacy'),
-    'gripper_calibrate must be blocked on executor'
+    legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only') === null,
+    'gripper_calibrate must be enabled on executor'
   );
   assert(
     legacyOnlyRouteBlock('/api/v1/action/gripper_zero_check', 'gb.legacy_only') === null,

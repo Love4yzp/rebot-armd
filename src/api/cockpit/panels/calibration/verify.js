@@ -884,7 +884,6 @@ function ownerReasonLabel(reason) {
   const translated = t(k);
   return translated === k ? String(reason) : translated;
 }
-const DEFAULT_LEGACY_ONLY_ROUTES = { rest: ['/api/v1/diagnostics/power'], ws: ['/api/v1/action/gripper_calibrate'] };
 function effectiveOwnerState() {
   const obs = S.obs;
   const diag = S.ownerDiag;
@@ -900,7 +899,7 @@ function effectiveOwnerState() {
       : (obs && typeof obs.owner_reason === 'string' ? obs.owner_reason : ''));
   const routes = diag && diag.legacy_only_routes && typeof diag.legacy_only_routes === 'object'
     ? diag.legacy_only_routes
-    : DEFAULT_LEGACY_ONLY_ROUTES;
+    : { rest: [], ws: [] };
   const detachedSafeHold = !useObs && !!(diag && diag.detached_safe_hold);
   return { owner, reason, routes, detachedSafeHold };
 }
@@ -916,7 +915,7 @@ function legacyOnlyRouteBlock(routePath, specificKey) {
   const { owner } = effectiveOwnerState();
   if (!owner || owner === 'legacy') return null;
   if (owner === 'failed' || owner === 'transferring') {
-    return t(specificKey === 'gb.legacy_only' ? 'gb.owner_unavailable' : 'owner.unavailable.generic');
+    return t('owner.unavailable.generic');
   }
   return t(specificKey || 'owner.legacy_only.generic');
 }

@@ -390,8 +390,6 @@ Object.assign(I18N.zh, {
   'gb.run': '空夹校准', 'gb.confirm': '夹爪内确认无物体？再点一次开始', 'gb.torque': '空夹校准需要先使能机械臂。',
   'gb.prog': '第 {i}/{n} 个行程', 'gb.start': '开始…', 'gb.done': '完成：{st}', 'gb.err': '已停止：{m}', 'gb.op': '需要操作员解锁；解锁后再点一次「空夹校准」。',
   'gb.obst': '夹爪运动受阻，未学习：{m}',
-  'gb.legacy_only': '完整夹爪行程标定需要 legacy 维护模式（当前由实时执行器控制）：在应用配置（rebot-teleop.config.json）中将 arm.armd_owner 设为 legacy（或以 --owner legacy 启动）并重启 armd。',
-  'gb.owner_unavailable': '控制循环当前不可用，无法执行空夹校准；请先按顶部横幅说明排查并重启 armd。',
 });
 // motor zero tool (mz*)
 Object.assign(I18N.zh, {
