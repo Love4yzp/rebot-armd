@@ -213,14 +213,12 @@ impl ArmSupervisor {
                                 {
                                     let mut slot =
                                         self.owner.lock().unwrap_or_else(|e| e.into_inner());
-                                    *slot = OwnerSlot::Failed;
-                                    self.owner_mode.store(OWNER_FAILED, Ordering::Release);
-                                }
-                                {
                                     let mut w = self
                                         .active_writer
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
+                                    *slot = OwnerSlot::Failed;
+                                    self.owner_mode.store(OWNER_FAILED, Ordering::Release);
                                     *w = WriterEndpoint::DetachedSafeHold {
                                         safe_hold: Arc::clone(&safe_hold_ctrl),
                                         control_stop: Arc::clone(&control_stop),

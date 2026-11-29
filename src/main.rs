@@ -1057,6 +1057,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         m => warn!("Process memory not locked ({}); MIT tracking, when configured, is refused", m.describe()),
     }
     let follower = cli.follower.as_deref().unwrap_or("mock");
+    #[cfg(not(unix))]
+    if follower == "sim" {
+        return Err("Sim follower requires a Unix host for device-lock custody".into());
+    }
     let env_rt_owner = if cli.owner.is_none() {
         read_env_rt_owner_os(std::env::var_os("ARMD_RT_OWNER").as_deref())?
     } else {
@@ -1321,15 +1325,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
             info!("Mounted {} on {}", follower, port);
         }
+        #[cfg(unix)]
         "sim" => {
             let addr = cli.follower_port.as_deref().unwrap_or(armd::sim_driver::DEFAULT_SIM_ADDR);
             let is_feetech = feetech_config.is_some();
-            #[cfg(unix)]
             let driver = armd::sim_driver::SimArmDriver::connect_locked(addr, config_dof, |peer| {
                 armd::rt_core::executor::StartupDeviceLock::sim(peer).map(|lock| lock.into_file())
             })?;
-            #[cfg(not(unix))]
-            let driver = armd::sim_driver::SimArmDriver::connect(addr, config_dof)?;
             let driver = driver.with_load_only_feedback(is_feetech);
             supervisor.set_driver(Box::new(driver)).await;
             if is_feetech {

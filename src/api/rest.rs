@@ -539,12 +539,11 @@ pub struct OwnerStatusResponse {
 pub async fn get_owner_status(
     State(supervisor): State<Arc<ArmSupervisor>>,
 ) -> Json<OwnerStatusResponse> {
-    let effective = supervisor.effective_owner();
-    let reason = supervisor.owner_reason();
+    let (effective, reason, endpoint) = supervisor.owner_routing_snapshot();
     let owner_str = effective.as_str();
     use crate::supervisor::WriterEndpoint;
     let startup = supervisor.legacy_safe_hold_control();
-    let (hold, detached_endpoint) = match supervisor.active_writer_endpoint() {
+    let (hold, detached_endpoint) = match endpoint {
         WriterEndpoint::DetachedSafeHold { safe_hold, .. } => (safe_hold, true),
         WriterEndpoint::Executor(handle) => (handle.safe_hold_control(), false),
         WriterEndpoint::Legacy { safe_hold, .. } => (safe_hold, false),
