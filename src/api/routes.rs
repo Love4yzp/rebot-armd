@@ -756,7 +756,10 @@ fn rest_gate_rejection(
         return None;
     }
     if safe_hold {
-        return (!spec.is_some_and(|s| s.safe_hold == SafeHoldAvailability::Allowed))
+        return (!spec.is_some_and(|s| {
+            s.safe_hold == SafeHoldAvailability::Allowed
+                && matches!(s.ownership, RouteOwnership::OwnerAgnostic | RouteOwnership::ExecutorRequest)
+        }))
             .then(|| rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SAFE-HOLD active; commands and rearm are fenced".into(),
