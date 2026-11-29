@@ -471,11 +471,11 @@ impl ArmSupervisor {
     }
 
     /// Run the legacy writer's startup commissioning before its first tick.
-    pub fn run_legacy_startup_restore(&self) {
+    pub fn run_legacy_startup_restore(&self, deadline: Instant) {
         if self.legacy_safe_hold.startup_timeout_requested() {
             let mut core = self.inner.blocking_write();
             if self.check_legacy_under_guard(&core).is_ok() {
-                crate::rt_core::executor::startup_restore::run(&mut core, &self.legacy_safe_hold);
+                crate::rt_core::executor::startup_restore::run(&mut core, &self.legacy_safe_hold, deadline, &|| false);
             }
         }
     }

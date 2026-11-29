@@ -518,7 +518,7 @@ impl StartupGate {
     }
 
     pub(super) fn restore_timeout(&self, core: &mut SupervisorInner) {
-        super::startup_restore::run(core, &self.0.startup_status);
+        super::startup_restore::run(core, &self.0.startup_status, self.0.deadline, &|| self.expired());
     }
 
     fn remaining(&self) -> Duration {

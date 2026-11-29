@@ -114,6 +114,7 @@ mod servo_dispatch;
 mod handle;
 mod startup;
 pub(crate) mod startup_restore;
+pub use startup_restore::STARTUP_RESTORE_BUDGET;
 mod teardown;
 mod control_state;
 mod control_persist;

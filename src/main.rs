@@ -725,7 +725,7 @@ struct StartedControlOwner {
     fallback_error: Option<String>,
 }
 
-fn spawn_legacy_control_loop(
+async fn spawn_legacy_control_loop(
     supervisor: &Arc<ArmSupervisor>,
     period: Duration,
     rt_sched: armd::rt_core::sched::RtSchedConfig,
@@ -740,11 +740,12 @@ fn spawn_legacy_control_loop(
     supervisor.attach_legacy_loop_stats(executor_stats.clone());
     let loop_stats = executor_stats.clone();
     let runtime = tokio::runtime::Handle::current();
-    let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + armd::rt_core::executor::STARTUP_RESTORE_BUDGET;
+    let (startup_tx, startup_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("armd-control".into())
         .spawn(move || {
-            control_supervisor.run_legacy_startup_restore();
+            control_supervisor.run_legacy_startup_restore(deadline);
             let _ = startup_tx.send(());
             let sched = if apply_rt_sched {
                 let s = armd::rt_core::sched::apply_to_current_thread(&rt_sched, &memory_lock);
@@ -782,7 +783,11 @@ fn spawn_legacy_control_loop(
             );
         })
         .map_err(|e| format!("Failed to spawn legacy control loop thread: {e}"))?;
-    startup_rx.recv().map_err(|_| "Legacy control writer exited during startup".to_owned())?;
+    match tokio::time::timeout_at(deadline.into(), startup_rx).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err("Legacy control writer exited during startup".into()),
+        Err(_) => warn!("Legacy startup TIMEOUT restore exceeded its deadline; writer retains custody"),
+    }
     if let Err(e) = executor_stats.spawn_monitor(control_stop.clone()) {
         warn!(
             "Failed to spawn legacy control stats monitor ({e}); continuing with running Legacy control loop"
@@ -812,7 +817,7 @@ async fn start_control_owner_with_hooks(
                 memory_lock,
                 alloc_timing,
                 apply_rt_sched,
-            )?;
+            ).await?;
             Ok(StartedControlOwner {
                 executor_handle: None,
                 legacy_control_stop: Some(stop),
@@ -898,6 +903,7 @@ async fn start_control_owner_with_hooks(
                         alloc_timing,
                         apply_rt_sched,
                     )
+                    .await
                     .map_err(|leg_err| {
                         format!(
                             "RT executor startup failed ({e}) and legacy fallback control loop failed to start: {leg_err}"
@@ -1343,6 +1349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 alloc_timing,
                 false,
             )
+            .await
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             warn!("Mock test mode: forced legacy fallback (startup_fallback_to_legacy)");
             StartedControlOwner {

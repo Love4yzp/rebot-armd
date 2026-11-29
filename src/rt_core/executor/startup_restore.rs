@@ -1,6 +1,6 @@
 //! Run Damiao commissioning before the chosen writer begins its periodic releases.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     driver::StartupTimeoutRestoreReport, rt_core::safe_hold::SafeHoldControl, SupervisorInner,
@@ -8,13 +8,18 @@ use crate::{
 
 // Six joints, each with register exchanges and up to four rest-evidence
 // attempts, plus the final all-axis probe and startup staging.
-pub(super) const STARTUP_RESTORE_BUDGET: Duration = Duration::from_secs(3);
+pub const STARTUP_RESTORE_BUDGET: Duration = Duration::from_secs(3);
 
 pub(super) fn pending(status: &SafeHoldControl) -> bool {
     status.startup_timeout_requested() && status.startup_timeout_restore.get().is_none()
 }
 
-pub(crate) fn run(core: &mut SupervisorInner, status: &SafeHoldControl) {
+pub(crate) fn run(
+    core: &mut SupervisorInner,
+    status: &SafeHoldControl,
+    deadline: Instant,
+    expired: &dyn Fn() -> bool,
+) {
     if !pending(status) {
         return;
     }
@@ -24,7 +29,7 @@ pub(crate) fn run(core: &mut SupervisorInner, status: &SafeHoldControl) {
             ..Default::default()
         }
     } else {
-        core.startup_restore_motor_timeout()
+        core.startup_restore_motor_timeout_until(Some(deadline), expired)
     };
     let _ = status.startup_timeout_restore.set(report);
 }
