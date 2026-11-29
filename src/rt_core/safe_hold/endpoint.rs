@@ -53,18 +53,19 @@ unsafe impl Sync for SampleSlot {}
 pub(crate) struct SafeHoldEndpoint {
     latest: AtomicUsize,
     slots: [SampleSlot; 3],
+    // SAFE-HOLD receipts are independent of all driver output gates.
     pub stops: StopRequests,
 }
 
 impl SafeHoldEndpoint {
-    pub(super) fn new(stops: StopRequests) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             latest: AtomicUsize::new(NO_SAMPLE),
             slots: std::array::from_fn(|_| SampleSlot {
                 users: AtomicUsize::new(0),
                 sample: UnsafeCell::new(None),
             }),
-            stops,
+            stops: StopRequests::new(),
         }
     }
 
@@ -131,9 +132,6 @@ impl SafeHoldBuffers {
         estop: u64,
     ) {
         ctrl.endpoint.stops.mark_applied(stop);
-        if let Some(mirror) = &self.owner_stop_generation {
-            mirror.fetch_max(stop, Ordering::SeqCst);
-        }
         sample.stop_applied = stop;
         sample.estop_applied = estop;
         ctrl.endpoint.publish(sample);

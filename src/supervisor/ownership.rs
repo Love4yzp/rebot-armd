@@ -312,9 +312,7 @@ impl ArmSupervisor {
         let policy_backend_permits = Arc::new(tokio::sync::Semaphore::new(2));
         let terminals = Arc::new(TerminalBroadcaster::default());
         let internal_fault_lane = Arc::new(crate::panic_coord::InternalFaultLane::new());
-        let legacy_safe_hold = Arc::new(crate::rt_core::safe_hold::SafeHoldControl::with_stop_requests(
-            crate::rt_core::urgent::StopRequests::with_generation(stop_gen.clone()),
-        ));
+        let legacy_safe_hold = Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new());
         let (terminal_capture_tx, terminal_capture_channel) =
             terminal_capture::TerminalCaptureChannel::new();
         let mut inner = SupervisorInner::new(config);

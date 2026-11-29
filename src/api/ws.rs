@@ -970,6 +970,7 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
             gen: sup.stop_generation(),
             code: "ESTOP_ACTIVE",
             epoch: cancel_epoch,
+            safe_hold: false,
         }));
     });
     closed
@@ -1886,7 +1887,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 Ok(()) = cancel_rx.changed() => {
                     let sig = *cancel_rx.borrow_and_update();
                     if let Some(sig) = sig {
-                        if macro_check.as_ref().is_some_and(|c| sig.code == "ESTOP_ACTIVE" || sig.gen > c.stamp.stop_gen) {
+                        if macro_check.as_ref().is_some_and(|c| sig.safe_hold || sig.code == "ESTOP_ACTIVE" || sig.gen > c.stamp.stop_gen) {
                             let check = macro_check.take().expect("checked above");
                             check.abort.0.abort();
                             let mut r = json!({"type":"command_reject", "request_id":check.request_id, "status":409, "code":sig.code, "error":sig.code, "message":"Stopped before the action began"});

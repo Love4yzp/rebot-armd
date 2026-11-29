@@ -120,12 +120,8 @@ impl Default for SafeHoldControl {
 
 impl SafeHoldControl {
     pub fn new() -> Self {
-        Self::with_stop_requests(StopRequests::new())
-    }
-
-    pub(crate) fn with_stop_requests(stops: StopRequests) -> Self {
         Self {
-            endpoint: endpoint::SafeHoldEndpoint::new(stops),
+            endpoint: endpoint::SafeHoldEndpoint::new(),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
             reason: AtomicU8::new(SafeHoldReason::None as u8),
@@ -347,7 +343,6 @@ pub struct SafeHoldBuffers {
     estop_state: Option<std::sync::Arc<EstopState>>,
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
     stop_requests: Option<StopRequests>,
-    owner_stop_generation: Option<std::sync::Arc<AtomicU64>>,
 }
 
 impl SafeHoldBuffers {
@@ -386,7 +381,6 @@ impl SafeHoldBuffers {
             estop_state: None,
             estop_applied: None,
             stop_requests: None,
-            owner_stop_generation: None,
         }
     }
 
@@ -464,7 +458,6 @@ impl SafeHoldBuffers {
     /// fresh positions if `core` was partially mutated before unwinding).
     #[inline]
     pub fn seed_on_entry(&mut self, core: &SupervisorInner) {
-        self.owner_stop_generation = Some(core.stop_gen.clone());
         let dof = core.config.dof.min(MAX_DOF);
         self.dof = dof;
         self.max_temperature = core.config.max_temperature;
@@ -732,7 +725,7 @@ impl SafeHoldBuffers {
             }
             ctrl.unheld_axis_mask.store((1u64 << dof) - 1, Ordering::Release);
             let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
-            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stop_request > ctrl.endpoint.stops.applied(), now_fn);
+            self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
@@ -795,7 +788,7 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
-        let mut stopped_this_release = stop_request > ctrl.endpoint.stops.applied();
+        let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
             // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set

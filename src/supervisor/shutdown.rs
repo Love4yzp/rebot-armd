@@ -649,10 +649,25 @@ impl ArmSupervisor {
         safe_hold_authorized: bool,
         on_legacy_applied: impl FnOnce(u64, u64),
     ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
+        self.urgent_stop_with_receipts(stop, safe_hold_authorized, &SafeHoldStopReceipts::default(), |epoch, generation, safe_hold| {
+            if !safe_hold {
+                on_legacy_applied(epoch, generation);
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn urgent_stop_with_receipts(
+        &self,
+        stop: crate::rt_core::urgent::UrgentStop,
+        safe_hold_authorized: bool,
+        receipts: &SafeHoldStopReceipts,
+        on_applied: impl FnOnce(u64, u64, bool),
+    ) -> Result<crate::rt_core::urgent::UrgentStopOutcome, ArmError> {
         use crate::rt_core::urgent::UrgentStopOutcome;
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::urgent_stop");
         if let Some(route) = self.safety_route() {
-            return self.stop_in_safe_hold(route, stop, safe_hold_authorized).await;
+            return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
         }
         match self.owner_mode() {
             OWNER_EXECUTOR => {
@@ -686,7 +701,7 @@ impl ArmSupervisor {
                         guard.advance_stop_generation()
                     };
                     let applied_epoch = guard.safety.epoch_id();
-                    on_legacy_applied(applied_epoch, stop_gen);
+                    on_applied(applied_epoch, stop_gen, false);
                     return Ok(UrgentStopOutcome::Applied {
                         stop_generation: stop_gen,
                         applied_to_motion,
@@ -698,7 +713,7 @@ impl ArmSupervisor {
                 }
                 drop(guard);
                 if let Some(route) = self.safety_route() {
-                    return self.stop_in_safe_hold(route, stop, safe_hold_authorized).await;
+                    return self.stop_in_safe_hold_with_receipts(route, stop, safe_hold_authorized, receipts, on_applied).await;
                 }
                 if self.owner_mode() == OWNER_EXECUTOR {
                     let h = self.executor_handle().ok_or_else(executor_unavailable)?;

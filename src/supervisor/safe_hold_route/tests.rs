@@ -101,6 +101,9 @@ async fn safe_hold_entry_preserves_prior_registry_ack_and_completes_pending_wait
 async fn safe_hold_stop_validates_connection_and_waits_for_completed_tick() {
     let config = ArmConfig::default();
     let supervisor = ArmSupervisor::new(config.clone());
+    // Enter with an existing owner Stop generation. SAFE-HOLD receipts must
+    // leave this generation untouched.
+    supervisor.inner.write().await.advance_stop_generation();
     let hold = supervisor.legacy_safe_hold_control();
     hold.mark_active(SafeHoldReason::ControlPanic);
     supervisor.estop_state.latch();

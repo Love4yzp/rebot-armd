@@ -18,7 +18,7 @@ impl SafeHoldBuffers {
         let cutoff = translate_driver_cutoff_conservative(drv, owner_cap, now_fn)
             .ok()
             .map(|(_, _, cutoff)| cutoff.min(ledger.deadline()));
-        let stop_pending = ctrl.endpoint.stops.pending() || self
+        let stop_pending = self
             .stop_requests
             .as_ref()
             .is_some_and(StopRequests::pending)

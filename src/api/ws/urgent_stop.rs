@@ -5,6 +5,7 @@ pub(super) struct CancelSignal {
     pub(super) gen: u64,
     pub(super) code: &'static str,
     pub(super) epoch: Option<u64>,
+    pub(super) safe_hold: bool,
 }
 
 struct CoalescedStopWaiter {
@@ -25,6 +26,7 @@ struct ActiveStopBatch {
 
 #[derive(Default)]
 pub(super) struct InFlightStopState {
+    safe_hold_receipts: Arc<crate::supervisor::SafeHoldStopReceipts>,
     next_leader_id: u64,
     active: Option<ActiveStopBatch>,
 }
@@ -100,11 +102,10 @@ async fn deliver_urgent_stop_batch(
         _ => None,
     };
     let cancelled = if let Some(drained) = pre_drained {
-        // Legacy path already advanced owner `stop_gen`, signalled `cancel_tx`, and drained
-        // `ordinary_queue` atomically under `inner.write()`.
+        // The legacy or SAFE-HOLD path already signalled cancellation and drained the queue.
         drained
     } else if let Some((epoch, stop_gen)) = applied {
-        let _ = cancel_tx.send(Some(CancelSignal { gen: stop_gen, code: "STOPPED", epoch: Some(epoch) }));
+        let _ = cancel_tx.send(Some(CancelSignal { gen: stop_gen, code: "STOPPED", epoch: Some(epoch), safe_hold: false }));
         ordinary_queue.drain_cancellable("STOPPED", Some(epoch))
     } else {
         Vec::new()
@@ -154,6 +155,11 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
         Err(mpsc::error::TrySendError::Closed(())) => return true,
     };
     let hold_route = ctx.reader_supervisor.safety_route();
+    // A fatal close is already in progress. Keep servicing E-stop on the
+    // reader without spawning Stop waiters beyond the reserved reply capacity.
+    if hold_route.is_some() && permit.is_none() {
+        return false;
+    }
     let local_gen = ctx.reader_generation.load(Ordering::SeqCst);
     let supplied_gen = ctx
         .value
@@ -197,8 +203,7 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
         let request_id_valid =
             parsed_request_id.is_some_and(|id| high_water.is_none_or(|last| id > last));
         if hold_route.is_some() && request_id_valid {
-            // SAFE-HOLD requests do not coalesce. Reserve the ID before another
-            // frame can enqueue the same Stop while its completion is pending.
+            // Reserve each request ID independently of the coalesced receipt.
             last_request_advance(ctx.reader_last_request, parsed_request_id);
         }
         let waiter = CoalescedStopWaiter {
@@ -319,32 +324,29 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
                 let writer_c = ctx.reader_writer.clone();
                 let auth = ctx.reader_ws_auth.clone();
                 let conn_id = ctx.reader_conn_id;
+                let receipts = ctx.reader_in_flight_stop
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .safe_hold_receipts
+                    .clone();
                 ctx.reader_tasks.spawn(async move {
                     let _stop_guard = stop_guard;
-                    let mut pre_drained: Option<Vec<Value>> = None;
+                    let mut pre_drained = None;
                     let authenticated =
                         auth.is_operator() && !sup_c.is_connection_fenced_closed(conn_id);
+                    let on_applied = |epoch, generation, safe_hold| {
+                        let _ = cancel_tx_c.send(Some(CancelSignal {
+                            gen: generation,
+                            code: "STOPPED",
+                            epoch: Some(epoch),
+                            safe_hold,
+                        }));
+                        pre_drained = Some(ord_q_c.drain_cancellable("STOPPED", Some(epoch)));
+                    };
                     let stop_res = if let Some(route) = hold_route {
-                        sup_c.stop_in_safe_hold(route, stop, authenticated).await
+                        sup_c.stop_in_safe_hold_with_receipts(route, stop, authenticated, &receipts, on_applied).await
                     } else {
-                        sup_c
-                            .urgent_stop_with_legacy_hook(
-                                stop,
-                                authenticated,
-                                |applied_epoch, next_gen| {
-                                    // Owner `stop_gen` was already advanced under `inner.write()`;
-                                    // notify macro cancellation and drain the ordinary queue atomically.
-                                    let _ = cancel_tx_c.send(Some(CancelSignal {
-                                        gen: next_gen,
-                                        code: "STOPPED",
-                                        epoch: Some(applied_epoch),
-                                    }));
-                                    pre_drained = Some(
-                                        ord_q_c.drain_cancellable("STOPPED", Some(applied_epoch)),
-                                    );
-                                },
-                            )
-                            .await
+                        sup_c.urgent_stop_with_receipts(stop, authenticated, &receipts, on_applied).await
                     };
                     let waiters = take_waiters(&in_flight_c, leader_id, single_waiter);
                     deliver_urgent_stop_batch(

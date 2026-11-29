@@ -11,6 +11,29 @@ pub(crate) struct SafeHoldRoute {
     owner_reason: crate::model::OwnerReason,
 }
 
+/// At most one unacknowledged SAFE-HOLD Stop receipt per connection.
+#[derive(Default)]
+pub(crate) struct SafeHoldStopReceipts {
+    pending: std::sync::Mutex<Option<(std::sync::Weak<SafeHoldControl>, u64)>>,
+}
+
+impl SafeHoldStopReceipts {
+    pub(crate) fn request(&self, control: &Arc<SafeHoldControl>) -> u64 {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoint = Arc::downgrade(control);
+        if let Some((previous, sequence)) = pending.as_ref() {
+            if previous.ptr_eq(&endpoint)
+                && control.endpoint.latest().is_none_or(|s| s.stop_applied < *sequence)
+            {
+                return *sequence;
+            }
+        }
+        let sequence = control.endpoint.stops.request();
+        *pending = Some((endpoint, sequence));
+        sequence
+    }
+}
+
 impl ArmSupervisor {
     pub(crate) fn safety_route(&self) -> Option<SafeHoldRoute> {
         let (owner, owner_reason, endpoint) = self.owner_routing_snapshot();
@@ -244,11 +267,23 @@ impl ArmSupervisor {
             })
     }
 
+    #[cfg(test)]
     pub(crate) async fn stop_in_safe_hold(
         &self,
         route: SafeHoldRoute,
         stop: UrgentStop,
         authenticated: bool,
+    ) -> Result<UrgentStopOutcome, ArmError> {
+        self.stop_in_safe_hold_with_receipts(route, stop, authenticated, &SafeHoldStopReceipts::default(), |_, _, _| {}).await
+    }
+
+    pub(crate) async fn stop_in_safe_hold_with_receipts(
+        &self,
+        route: SafeHoldRoute,
+        stop: UrgentStop,
+        authenticated: bool,
+        receipts: &SafeHoldStopReceipts,
+        on_applied: impl FnOnce(u64, u64, bool),
     ) -> Result<UrgentStopOutcome, ArmError> {
         if !authenticated {
             return Err(ArmError::Rejected {
@@ -264,7 +299,8 @@ impl ArmSupervisor {
         if let Some(message) = stop.body_error {
             return Ok(UrgentStopOutcome::InvalidBody { message, epoch });
         }
-        let generation = route.control.endpoint.stops.request();
+        let generation = receipts.request(&route.control);
+        on_applied(epoch, self.stop_generation(), true);
         let sample = self
             .wait_hold_sample(&route, self.hold_ack_bound(&route), |s| {
                 s.stop_applied >= generation
@@ -273,10 +309,7 @@ impl ArmSupervisor {
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "STOP_UNCONFIRMED".into(),
-                message: format!(
-                    "SAFE-HOLD writer did not acknowledge Stop ({:?})",
-                    route.control.reason()
-                ),
+                message: "The SAFE-HOLD writer did not acknowledge Stop. Check writer and bus status. If holding cannot be confirmed, support the arm and cut arm power.".into(),
             })?;
         Ok(UrgentStopOutcome::Applied {
             stop_generation: generation,

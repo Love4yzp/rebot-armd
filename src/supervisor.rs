@@ -40,6 +40,7 @@ mod shutdown_park;
 mod diagnostics;
 mod shutdown;
 mod safe_hold_route;
+pub(crate) use safe_hold_route::SafeHoldStopReceipts;
 mod ws_lease;
 mod ws_torque;
 mod j7_output;

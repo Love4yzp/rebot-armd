@@ -31,6 +31,7 @@ struct ReleaseProbe {
     clock_panics_after_begin: bool,
     stop_on_thermal_disable: Option<crate::rt_core::urgent::StopRequests>,
     events: std::cell::RefCell<Vec<Callback>>,
+    before_hold_flush: Option<Box<dyn FnMut() -> crate::driver::HoldPassReport + Send>>,
 }
 
 impl ReleaseProbe {
@@ -101,7 +102,10 @@ impl ArmDriver for ReleaseProbe {
         assert_eq!(mask, 1);
         assert_eq!(targets[0].position, 0.25);
         self.callback(Callback::Hold);
-        Ok(crate::driver::HoldPassReport::empty(targets.len()))
+        Ok(self.before_hold_flush.as_mut().map_or_else(
+            || crate::driver::HoldPassReport::empty(targets.len()),
+            |flush| flush(),
+        ))
     }
 
     fn begin_disable_torque_budgeted(
@@ -192,6 +196,7 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: std::cell::RefCell::new(Vec::new()),
+        before_hold_flush: None,
     };
 
     hold.step_driver(&mut driver, &control, now, &mut || now);
@@ -243,6 +248,7 @@ fn safe_hold_unwind_services_begun_release_with_zero_io_before_end() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        before_hold_flush: None,
     };
     let panic = catch_unwind(AssertUnwindSafe(|| {
         hold.step_driver(&mut driver, &control, now + period, &mut || now);
@@ -273,6 +279,7 @@ fn safe_hold_unwind_uses_the_release_clock_sample_if_the_driver_clock_panics() {
         clock_panics_after_begin: true,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        before_hold_flush: None,
     };
 
     let panic = catch_unwind(AssertUnwindSafe(|| {
@@ -310,6 +317,7 @@ fn safe_hold_hook_has_no_io_after_acknowledging_a_stop_during_feedback() {
         stop_on_feedback: Some(stops.clone()),
         stop_on_thermal_disable: None,
         events: Default::default(),
+        before_hold_flush: None,
     };
 
     hold.step_driver(&mut driver, &control, now + period, &mut || now);
@@ -348,6 +356,7 @@ fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
         stop_on_feedback: None,
         stop_on_thermal_disable: Some(stops),
         events: std::cell::RefCell::new(Vec::new()),
+        before_hold_flush: None,
     };
 
     hold.step_driver(&mut driver, &control, now, &mut || now);
@@ -373,5 +382,80 @@ fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
         assert!(control.holding_unconfirmed());
         assert!(driver.active.is_none());
         driver.events.get_mut().clear();
+    }
+}
+
+#[test]
+fn looping_safe_hold_stops_preserve_every_flush_and_the_watchdog() {
+    use crate::driver::{HoldPassReport, JointHoldStatus, TxBatchOutcome};
+    use crate::rt_core::urgent::{EstopGate, EstopState, StopRequests};
+    use crate::supervisor::SafeHoldStopReceipts;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::AtomicU64;
+
+    let period = Duration::from_millis(20);
+    let initial = Instant::now();
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    hold.last_fresh_positions[0] = Some(0.25);
+    let control = Arc::new(SafeHoldControl::new());
+    let owner_stops = StopRequests::new();
+    let estop = Arc::new(EstopState::default());
+    let applied = Arc::new(AtomicU64::new(0));
+    let gate = EstopGate::from_state(estop.clone(), applied.clone())
+        .with_stops(owner_stops.clone())
+        .with_owner_stop_gen(Arc::new(AtomicU64::new(19)));
+    hold.attach_stop_mirrors(estop, applied, Some(owner_stops));
+
+    let client = Arc::new(SafeHoldStopReceipts::default());
+    let now = Arc::new(Mutex::new(initial));
+    let last_tx = Arc::new(Mutex::new(initial));
+    let flush = {
+        let (client, now, last_tx) = (client.clone(), now.clone(), last_tx.clone());
+        let control = control.clone();
+        move || {
+            // This callback runs after the writer's acknowledge step, immediately before flush.
+            let queued_stamp = gate.generations();
+            let receipt = client.request(&control);
+            for _ in 0..8 {
+                assert_eq!(client.request(&control), receipt);
+            }
+            let mut report = HoldPassReport::empty(1);
+            if gate.pending() || gate.generations() != queued_stamp {
+                report.outcome = TxBatchOutcome::Deferred { pending: 1 };
+                return report;
+            }
+            let at = *now.lock().unwrap();
+            let mut last_tx = last_tx.lock().unwrap();
+            assert!(at.duration_since(*last_tx) < Duration::from_millis(100));
+            *last_tx = at;
+            report.sent_any = true;
+            report.joint_status[0] = JointHoldStatus::Held;
+            report
+        }
+    };
+    let mut driver = ReleaseProbe {
+        now: initial,
+        active: None,
+        panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+        before_hold_flush: Some(Box::new(flush)),
+    };
+
+    for tick in 1..=25 {
+        let at = initial + period * tick;
+        *now.lock().unwrap() = at;
+        driver.now = at;
+        hold.step_driver(&mut driver, &control, at + period, &mut || at);
+        assert_eq!(control.hold_tx_count(), u64::from(tick));
+        assert_eq!(*last_tx.lock().unwrap(), at);
+        assert_eq!(control.endpoint.latest().unwrap().stop_applied, u64::from(tick / 2));
+        assert_eq!(control.endpoint.stops.current(), u64::from(tick.div_ceil(2)));
+        assert_eq!(driver.tail_allowance, Some((3, 3)));
     }
 }
