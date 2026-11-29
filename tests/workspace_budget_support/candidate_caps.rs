@@ -100,19 +100,27 @@ fn t1_bridge_needing_subdivision_is_stale_until_feedback_converges_and_a_fresh_p
     owner.measured_positions.copy_from_slice(&measured);
     let boot = owner.boot_id();
     for _ in 0..2 {
-        owner.begin_release_cert_budget();
-        let stamp = owner.current_admission_stamp();
-        let refused = install_jog_at(
-            &mut owner,
-            stamp,
-            &plan.slot,
-            None,
-            None,
-            false,
-            boot,
-            Instant::now(),
+        let (refused, heap) = count_release_heap(|| {
+            owner.begin_release_cert_budget();
+            let stamp = owner.current_admission_stamp();
+            let refused = install_jog_at(
+                &mut owner,
+                stamp,
+                &plan.slot,
+                None,
+                None,
+                false,
+                boot,
+                Instant::now(),
+            );
+            owner.end_release_cert_budget();
+            refused
+        });
+        assert_eq!(
+            heap,
+            AllocCounts::ZERO,
+            "bridge refusal release heap operations"
         );
-        owner.end_release_cert_budget();
         assert!(
             matches!(refused, Err(MotionInstallError::PlanStale)),
             "{refused:?}"
@@ -390,4 +398,67 @@ fn t4_preseeded_tracking_release_exact_counts() {
             "T4({label}): tracking needs no bisections"
         );
     }
+}
+
+#[test]
+fn t4_servo_release_exhausts_shared_sweep_without_heap_operations() {
+    use armd::rt_core::mailbox::{Submitted, TargetFrame, MAX_DOF};
+    use armd::SupervisorInner;
+
+    let start = INSPECT;
+    let mut cfg = base_cfg();
+    cfg.workspace.as_mut().unwrap().floor_z_m = 5.0;
+    cfg.limits[0].max_velocity = 30.0;
+    cfg.limits[0].max_acceleration = 500.0;
+    cfg.planned_max_velocity = None;
+    cfg.speed_cap = None;
+    cfg.max_jerk = None;
+    cfg.servo_max_velocity = Some(vec![Some(30.0); 7]);
+    let mut owner = sim_at(cfg, &start);
+    owner.rt_executor_owned = true;
+    owner.safety.set_off_thread_reclaim(true);
+    owner.lease_enabled = true;
+    let lease = owner.acquire_lease("sweep-exhaustion").unwrap();
+    let stamp = owner.current_admission_stamp();
+    SupervisorInner::authorize_servo_stream(owner.check_admission(stamp).unwrap(), lease).unwrap();
+    owner.prewarm_rt_buffers();
+    let (mut fx, _broker, mut targets, _) = ReleaseFixture::new_fresh(owner, Capacities::default());
+    for _ in 0..4 {
+        fx.step();
+    }
+    let now = fx.now();
+    let ctx = fx.ctx(now);
+    let mut q = [0.0; MAX_DOF];
+    q[..start.len()].copy_from_slice(&start);
+    q[0] += 0.1;
+    let frame = TargetFrame {
+        arm: ctx.arm,
+        boot: ctx.boot,
+        stream: fx.core.core.target_authority().stream.unwrap(),
+        seq: 1,
+        authority: fx.core.authority(&ctx),
+        policy_generation: 0,
+        input_at: now,
+        vision_at: None,
+        vision_frame_id: None,
+        deadline: now + Duration::from_secs(1),
+        dof: start.len() as u8,
+        q,
+        replaceable: true,
+    };
+    assert_eq!(targets.submit(frame), Submitted::Accepted);
+    let (report, heap) = count_release_heap(|| fx.step());
+    assert!(matches!(report.target, Some((1, Ok(())))), "{report:?}");
+    assert_eq!(fx.core.tracking.last_tick_sweep_evals, 64);
+    assert_eq!(fx.core.release_cert_cells_used(), 0);
+    assert_eq!(
+        fx.core
+            .workspace_violation
+            .as_ref()
+            .unwrap()
+            .constraint_id
+            .as_deref(),
+        Some("sweep_budget")
+    );
+    assert_eq!(heap, AllocCounts::ZERO);
 }
