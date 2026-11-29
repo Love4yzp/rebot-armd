@@ -339,6 +339,8 @@ pub struct SafeHoldBuffers {
     ages_buf: Vec<Option<Duration>>,
     pos_buf: [f32; 1],
     thermal_disable_started: bool,
+    confirmed_estop: u64,
+    hold_tail_max: Duration,
     j7_stamp: PosForceIntentStamp,
     estop_state: Option<std::sync::Arc<EstopState>>,
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
@@ -373,6 +375,8 @@ impl SafeHoldBuffers {
             ages_buf,
             pos_buf: [0.0; 1],
             thermal_disable_started: false,
+            confirmed_estop: 0,
+            hold_tail_max: Duration::ZERO,
             j7_stamp: PosForceIntentStamp {
                 stop_gen: 0,
                 estop_epoch: 0,
@@ -730,7 +734,7 @@ impl SafeHoldBuffers {
             if let Some(ref mut sh) = shadow {
                 sh.flush_deferred_steps();
             }
-            self.publish_sample(ctrl, sample, stop_request, estop_request);
+            self.publish_sample(ctrl, sample, stop_request);
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         }
@@ -781,6 +785,7 @@ impl SafeHoldBuffers {
             .map_or(0u64, |j| 1u64 << j);
         let arm_hold_mask = hold_mask & !j7_bit;
         let has_arm_axes = (0..dof).any(|j| self.gripper_index != Some(j));
+        let hold_started_at = now_fn();
         let mut sent_hold_mask = 0u64;
         let mut sent_arm_hold_mask = 0u64;
         let mut stale_hold_mask = 0u64;
@@ -788,6 +793,7 @@ impl SafeHoldBuffers {
         // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
+        let mut estop_hold_sent = false;
         let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
@@ -835,6 +841,17 @@ impl SafeHoldBuffers {
                         _ => {}
                     }
                 }
+                // A completed report must attest to an actual arm hold frame
+                // when the arm has axes apart from the gripper.
+                let held_relevant_axis = if has_arm_axes {
+                    sent_arm_hold_mask != 0
+                } else {
+                    sent_hold_mask != 0
+                };
+                estop_hold_sent = report.sent_any
+                    && outcome_complete
+                    && held_relevant_axis
+                    && (unverified_mask & arm_hold_mask) == 0;
                 // Fallback only for minimal drivers that do not populate `joint_status` when the
                 // batch completed with frames transmitted; never mask a deferred/expired outcome.
                 if sent_hold_mask == 0 && report.sent_any && outcome_complete {
@@ -874,6 +891,9 @@ impl SafeHoldBuffers {
             }
         }
         ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !sent_hold_mask, Ordering::Release);
+        if estop_hold_sent && !hold_tx_failed {
+            self.confirmed_estop = self.confirmed_estop.max(estop_request);
+        }
         if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
@@ -909,7 +929,8 @@ impl SafeHoldBuffers {
         let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
-        self.publish_sample(ctrl, sample, stop_request, estop_request);
+        self.hold_tail_max = self.hold_tail_max.max(now_fn().saturating_duration_since(hold_started_at));
+        self.publish_sample(ctrl, sample, stop_request);
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 

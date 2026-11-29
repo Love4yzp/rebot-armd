@@ -4,7 +4,10 @@ use crate::model::{ArmConfig, JointState};
 use crate::rt_core::executor::{EstopAck, EstopWait};
 use crate::rt_core::safe_hold::{SafeHoldBuffers, SafeHoldReason};
 
-struct NoBus;
+#[derive(Default)]
+struct NoBus {
+    report_hold: bool,
+}
 
 impl ArmDriver for NoBus {
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
@@ -13,6 +16,19 @@ impl ArmDriver for NoBus {
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
         unreachable!("no feedback and no hold targets")
+    }
+
+    fn write_measured_hold_masked(
+        &mut self,
+        mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<crate::driver::HoldPassReport, ArmDriverError> {
+        assert!(self.report_hold);
+        assert_eq!(mask, 1);
+        let mut report = crate::driver::HoldPassReport::empty(targets.len());
+        report.sent_any = true;
+        report.joint_status[0] = crate::driver::JointHoldStatus::Held;
+        Ok(report)
     }
 
     fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> {
@@ -66,8 +82,9 @@ async fn safe_hold_entry_preserves_prior_registry_ack_and_completes_pending_wait
     let mut waiting = std::pin::pin!(supervisor.await_estop_waiter(2, receiver));
     assert!(futures_util::poll!(&mut waiting).is_pending());
     let now = Instant::now();
+    buffers.last_fresh_positions[0] = Some(0.25);
     buffers.step_driver(
-        &mut NoBus,
+        &mut NoBus { report_hold: true },
         &hold,
         now + Duration::from_millis(20),
         &mut || now,
@@ -158,7 +175,7 @@ async fn safe_hold_stop_validates_connection_and_waits_for_completed_tick() {
     let now = Instant::now();
     let mut buffers = SafeHoldBuffers::from_config(&config, Duration::from_millis(20));
     buffers.step_driver(
-        &mut NoBus,
+        &mut NoBus::default(),
         &hold,
         now + Duration::from_millis(20),
         &mut || now,

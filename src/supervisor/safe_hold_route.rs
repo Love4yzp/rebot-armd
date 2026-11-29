@@ -322,12 +322,13 @@ impl ArmSupervisor {
     }
 
     fn hold_ack_bound(&self, route: &SafeHoldRoute) -> Duration {
-        let tick_bound = route
-            .control
-            .endpoint
-            .latest()
-            .map_or_else(|| self.wait_bound(), |s| s.period * 2);
-        tick_bound + crate::rt_core::ops::RX_TIME_BUDGET
+        let sample = route.control.endpoint.latest();
+        let tick_bound = sample.map_or_else(|| self.wait_bound(), |s| s.period * 2);
+        // Include the observed hold/output finalization high-water mark. Before a
+        // measurement, reserve one period for TX and scheduling. The actual
+        // end-to-end bound on SG2002 still needs measurement.
+        let tail = sample.map_or(Duration::ZERO, |s| s.hold_tail_max);
+        tick_bound + crate::rt_core::ops::RX_TIME_BUDGET + tail.max(tick_bound / 2)
     }
 
     async fn wait_hold_sample(

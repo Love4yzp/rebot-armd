@@ -22,6 +22,7 @@ pub(crate) struct SafeHoldSample {
     pub bus_loss: bool,
     pub stop_applied: u64,
     pub estop_applied: u64,
+    pub hold_tail_max: Duration,
 }
 
 impl SafeHoldSample {
@@ -129,11 +130,11 @@ impl SafeHoldBuffers {
         ctrl: &SafeHoldControl,
         mut sample: SafeHoldSample,
         stop: u64,
-        estop: u64,
     ) {
         ctrl.endpoint.stops.mark_applied(stop);
         sample.stop_applied = stop;
-        sample.estop_applied = estop;
+        sample.estop_applied = self.confirmed_estop;
+        sample.hold_tail_max = self.hold_tail_max;
         ctrl.endpoint.publish(sample);
     }
 
@@ -200,6 +201,7 @@ impl SafeHoldBuffers {
             bus_loss: ctrl.bus_loss_latched(),
             stop_applied: 0,
             estop_applied: 0,
+            hold_tail_max: Duration::ZERO,
         }
     }
 }
