@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,9 +6,9 @@ use super::Probe;
 use crate::driver::rt_contract::{
     ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence,
 };
-use crate::driver::{ArmDriver, ArmDriverError, EnableState, JointTarget};
+use crate::driver::{ArmDriver, ArmDriverError, BoundedTxExt, EnableState, JointTarget};
 use crate::model::JointState;
-use crate::rt_core::executor::{in_rt_release, ExecutorConfig};
+use crate::rt_core::executor::{in_rt_release, ExecutorClock, ExecutorConfig, PersistTestHooks};
 use crate::{ArmConfig, ArmSupervisor};
 
 #[derive(Default)]
@@ -18,15 +18,66 @@ struct Calls {
     end: AtomicUsize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnwindAt {
+    BeforeBegin,
+    Begin,
+    WakeAdmission,
+}
+
+struct WakeClock {
+    origin: Instant,
+    elapsed_ns: AtomicU64,
+    armed: AtomicBool,
+    calls: Arc<Calls>,
+}
+
+impl ExecutorClock for WakeClock {
+    fn now(&self) -> Instant {
+        if !in_rt_release() && self.armed.swap(false, Relaxed) {
+            self.calls.fired.store(true, Relaxed);
+            panic!("injected clock unwind during Window 2 admission");
+        }
+        self.origin + Duration::from_nanos(self.now_ns())
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.elapsed_ns.load(Relaxed)
+    }
+
+    fn sleep_until_ns(&self, target_ns: u64, _: &AtomicBool) -> bool {
+        self.elapsed_ns.fetch_max(target_ns, Relaxed) < target_ns
+    }
+
+    fn sleep(&self, duration: Duration, _: &AtomicBool) {
+        self.elapsed_ns
+            .fetch_add(duration.as_nanos() as u64, Relaxed);
+    }
+}
+
 struct UnwindDriver {
     calls: Arc<Calls>,
-    before_begin: bool,
+    unwind_at: UnwindAt,
     active: Option<bool>,
+    attempts: u16,
 }
 
 impl ArmDriver for UnwindDriver {
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         Ok(vec![JointState::default(); 7])
+    }
+
+    fn read_joint_states_budgeted(
+        &mut self,
+        out: &mut Vec<JointState>,
+        _: Instant,
+        _: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        if self.active == Some(true) {
+            self.attempts += 1; // Feedback used a bypass TX excluded from the adapter total.
+        }
+        out.resize(7, JointState::default());
+        Ok((0, false))
     }
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
@@ -46,7 +97,10 @@ impl ArmDriver for UnwindDriver {
     }
 
     fn clock_now(&self) -> Instant {
-        if self.before_begin && in_rt_release() && !self.calls.fired.swap(true, Relaxed) {
+        if self.unwind_at == UnwindAt::BeforeBegin
+            && in_rt_release()
+            && !self.calls.fired.swap(true, Relaxed)
+        {
             panic!("injected clock unwind before adapter begin");
         }
         Instant::now()
@@ -59,6 +113,16 @@ impl ArmDriver for UnwindDriver {
     fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> {
         Some(self)
     }
+
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> {
+        Some(self)
+    }
+}
+
+impl BoundedTxExt for UnwindDriver {
+    fn release_budget_consumed(&self) -> (u16, u16) {
+        (0, self.attempts)
+    }
 }
 
 impl RtDriverExt for UnwindDriver {
@@ -70,9 +134,10 @@ impl RtDriverExt for UnwindDriver {
         // Panic teardown can subsequently run a detached SAFE-HOLD tick.
         let executor_release = io.release_seq >> 63 == 0;
         assert!(self.active.replace(executor_release).is_none());
+        self.attempts = 0;
         if executor_release {
             self.calls.begin.fetch_add(1, Relaxed);
-            if !self.calls.fired.swap(true, Relaxed) {
+            if self.unwind_at == UnwindAt::Begin && !self.calls.fired.swap(true, Relaxed) {
                 panic!("injected unwind after adapter entered");
             }
         }
@@ -84,9 +149,11 @@ impl RtDriverExt for UnwindDriver {
             self.calls.end.fetch_add(1, Relaxed);
         }
         assert!(active.is_some());
+        let tail_tx = u16::from(active == Some(true));
+        self.attempts += tail_tx;
         ReleaseIoUsed {
             rx: 0,
-            tx: 0,
+            tx: tail_tx,
             rx_drained: true,
         }
     }
@@ -100,15 +167,34 @@ impl RtDriverExt for UnwindDriver {
     }
 }
 
-async fn unwind_writer(before_begin: bool, expected: usize) {
+async fn unwind_writer(unwind_at: UnwindAt, expected_pairs: usize, expected_tx: usize) {
     let calls = Arc::new(Calls::default());
+    let final_tx = Arc::new(AtomicUsize::new(usize::MAX));
+    let observed_tx = final_tx.clone();
     let sup = ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(UnwindDriver {
         calls: calls.clone(),
-        before_begin,
+        unwind_at,
         active: None,
+        attempts: 0,
     }));
+    let mut hooks = PersistTestHooks {
+        after_release_ledger: Some(Arc::new(move |ledger| {
+            observed_tx.store(usize::from(ledger.tx_used()), Relaxed);
+        })),
+        ..PersistTestHooks::default()
+    };
+    if unwind_at == UnwindAt::WakeAdmission {
+        let clock = Arc::new(WakeClock {
+            origin: Instant::now(),
+            elapsed_ns: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+            calls: calls.clone(),
+        });
+        hooks.clock = Some(clock.clone());
+        hooks.before_publish = Some(Arc::new(move || clock.armed.store(true, Relaxed)));
+    }
     let writer = sup
-        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(20)), hooks)
         .await
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -119,16 +205,22 @@ async fn unwind_writer(before_begin: bool, expected: usize) {
         .await
         .unwrap();
     assert!(calls.fired.load(Relaxed));
-    assert_eq!(calls.begin.load(Relaxed), expected);
-    assert_eq!(calls.end.load(Relaxed), expected);
+    assert_eq!(calls.begin.load(Relaxed), expected_pairs);
+    assert_eq!(calls.end.load(Relaxed), expected_pairs);
+    assert_eq!(final_tx.load(Relaxed), expected_tx);
 }
 
 #[tokio::test]
 async fn writer_does_not_end_adapter_when_clock_panics_before_begin() {
-    unwind_writer(true, 0).await;
+    unwind_writer(UnwindAt::BeforeBegin, 0, 0).await;
 }
 
 #[tokio::test]
 async fn writer_ends_adapter_once_when_begin_callback_unwinds() {
-    unwind_writer(false, 1).await;
+    unwind_writer(UnwindAt::Begin, 1, 1).await;
+}
+
+#[tokio::test]
+async fn writer_ends_adapter_and_meters_tail_when_wake_admission_unwinds() {
+    unwind_writer(UnwindAt::WakeAdmission, 1, 2).await;
 }

@@ -216,6 +216,7 @@ pub struct SimArmDriver {
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
+    release_tx_attempts: u16,
     stop_unsent_since: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
     #[cfg(any(test, feature = "testing"))]
     test_next_datagram_outcome: Option<MotorWriteOutcome>,
@@ -338,6 +339,7 @@ impl SimArmDriver {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             release: None,
+            release_tx_attempts: 0,
             stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
             #[cfg(any(test, feature = "testing"))]
             test_next_datagram_outcome: None,
@@ -763,12 +765,6 @@ impl SimArmDriver {
         self.send_ref(true, false, None, SendGate::Target, Some(start_stamp))
     }
 
-    fn maybe_send_owner_keepalive(&mut self) {
-        if self.release.is_none() {
-            self.maybe_send_keepalive();
-        }
-    }
-
     /// Refreshes the owner-local coherent snapshot from the receiver cache. In RT mode uses
     /// strictly non-blocking `try_lock()`, retaining the last coherent snapshot if contended.
     fn refresh_from_rx(&mut self) {
@@ -1158,7 +1154,7 @@ impl ArmDriver for SimArmDriver {
     }
 
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _deadline: Instant, _max_rx_frames: u16) -> Result<(u16, bool), ArmDriverError> {
-        self.maybe_send_owner_keepalive();
+        self.maybe_send_keepalive();
         self.read_joint_states_into(out)?;
         Ok((0, false))
     }
@@ -1310,7 +1306,7 @@ impl ArmDriver for SimArmDriver {
         if enabled {
             self.enable_estop_inhibited()?;
         }
-        self.maybe_send_owner_keepalive();
+        self.maybe_send_keepalive();
         self.refresh_from_rx();
         if enabled {
             self.enable_estop_inhibited()?;
@@ -1393,6 +1389,13 @@ impl ArmDriver for SimArmDriver {
     fn set_tx_release_deadline(&mut self, deadline: Option<Instant>) {
         self.tx_release_deadline = deadline;
     }
+
+    fn begin_control_release(&mut self, _release_seq: u64) {
+        self.release_tx_attempts = 0;
+    }
+
+    fn tx_ext(&self) -> Option<&dyn crate::driver::BoundedTxExt> { Some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn crate::driver::BoundedTxExt> { Some(self) }
 
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::set_current("simulator", true, vec!["the new zero is an offset in armd's simulated encoder; it is lost when armd restarts".into()])

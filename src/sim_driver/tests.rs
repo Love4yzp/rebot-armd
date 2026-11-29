@@ -464,3 +464,6 @@ fn torque_handshake_uses_first_ack_receipt_including_the_deadline() {
         assert!(!driver.torque_transition_pending());
     }
 }
+
+#[path = "writer_keepalive_tests.rs"]
+mod writer_keepalive_tests;

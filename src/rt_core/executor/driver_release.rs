@@ -8,6 +8,7 @@ use crate::supervisor::{translate_driver_cutoff_conservative, DriverTxCapOutcome
 use crate::SupervisorInner;
 
 use crate::rt_core::budget::ReleaseBudget;
+use crate::rt_core::ops::ReleaseEngine;
 
 /// Establish the legacy marker for pending drivers and in-memory fixtures
 /// that instrument the old hooks.
@@ -88,18 +89,26 @@ pub(crate) fn end_driver_release(drv: &mut dyn ArmDriver) {
     }
 }
 
-pub(crate) fn end_executor_release(core: &mut SupervisorInner) {
-    if !std::mem::take(&mut core.core.adapter_release_entered) {
+pub(super) fn end_executor_release(core: &mut SupervisorInner, engine: &mut ReleaseEngine) {
+    let entered = std::mem::take(&mut core.core.adapter_release_entered);
+    debug_assert!(entered);
+    let Some(drv) = core.driver.as_mut().and_then(|slot| slot.as_exclusive_mut()) else {
         return;
-    }
-    if let Some(drv) = core
-        .driver
-        .as_mut()
-        .and_then(|slot| slot.as_exclusive_mut())
-    {
-        if let Some(rt) = drv.rt_ext_mut() {
-            let _ = rt.end_release();
-        }
+    };
+    // The metering callback cannot prevent the matching end callback.
+    let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drv.tx().release_budget_consumed()
+    }));
+    let used = drv.rt_ext_mut().map(|rt| rt.end_release());
+    let before = before.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Some(used) = used {
+        let after = drv.tx().release_budget_consumed();
+        let tail = (
+            after.0.saturating_sub(before.0),
+            after.1.saturating_sub(before.1),
+        );
+        let totals = (after.0.max(used.rx), after.1.max(used.tx));
+        engine.charge_adapter_release_usage(totals, tail);
     }
 }
 

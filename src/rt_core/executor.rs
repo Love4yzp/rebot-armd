@@ -1633,12 +1633,19 @@ fn control_thread_main_inner(
         let step_res = if core.core.adapter_release_entered {
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
-                driver_release::end_executor_release(core);
+                driver_release::end_executor_release(core, &mut engine);
             }));
             step_res.and(end_res)
         } else {
             step_res
         };
+        #[cfg(test)]
+        if let (Some(probe), Some(ledger)) = (
+            &state.hooks.after_release_ledger,
+            engine.last_release_budget(),
+        ) {
+            probe(ledger);
+        }
         if let Some(delay) = state
             .hooks
             .post_publish_delay_once

@@ -152,6 +152,8 @@ pub struct PersistTestHooks {
     pub on_panic_disable_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs on `armd-control` strictly before Step 6 `StateHub` publication.
     pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_release_ledger: Option<Arc<dyn Fn(crate::rt_core::budget::ReleaseBudget) + Send + Sync>>,
     /// Overrides the bounded reconciliation retry interval for `armd-persist` dir-fsync recovery.
     pub reconcile_retry_interval: Option<Duration>,
     /// Overrides the maximum reconciliation retry attempts for `armd-persist` dir-fsync recovery.

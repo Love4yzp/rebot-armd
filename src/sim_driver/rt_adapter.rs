@@ -3,7 +3,7 @@ use crate::driver::rt_contract::{
     ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
     StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriverError, JointTarget};
+use crate::driver::{ArmDriverError, BoundedTxExt, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -14,7 +14,6 @@ const MAX_TX: u16 = 3;
 
 pub(super) struct Release {
     io: ReleaseIo,
-    tx: u16,
     requested_disable: bool,
     protective_disable: bool,
     stop_called: bool,
@@ -60,13 +59,16 @@ impl SimArmDriver {
                     return Err(ArmDriverError::TxDeferred { pending: 1 });
                 }
                 SendGate::Target | SendGate::Enable => {
-                    if release.tx >= release.io.tx_remaining.min(MAX_TX)
-                        || now >= release.io.tx_cutoff
-                        || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
+                    // Feedback polls consume a TX slot but retain their legacy eligibility
+                    // after the command cutoff.
+                    if self.release_tx_attempts >= release.io.tx_remaining.min(MAX_TX)
+                        || (command
+                            && (now >= release.io.tx_cutoff
+                                || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)))
                     {
                         return Err(ArmDriverError::TxDeferred { pending: 1 });
                     }
-                    release.tx += 1;
+                    self.release_tx_attempts += 1;
                 }
             }
         } else if command
@@ -76,6 +78,10 @@ impl SimArmDriver {
             return Err(ArmDriverError::Transport(
                 crate::transport::TransportError::Timeout,
             ));
+        } else if !command && self.writer.is_rt() {
+            // The expired Step 2 path keeps legacy feedback polling without
+            // entering the adapter. Its poll still consumes an owner TX attempt.
+            self.release_tx_attempts = self.release_tx_attempts.saturating_add(1);
         }
 
         #[cfg(feature = "testing")]
@@ -140,6 +146,19 @@ impl SimArmDriver {
     }
 }
 
+impl BoundedTxExt for SimArmDriver {
+    fn release_budget_consumed(&self) -> (u16, u16) {
+        (0, self.release_tx_attempts)
+    }
+
+    fn sync_release_budget_limits(&mut self, _rx_remaining: u16, tx_remaining: u16) {
+        if let Some(release) = &mut self.release {
+            let limit = self.release_tx_attempts.saturating_add(tx_remaining);
+            release.io.tx_remaining = release.io.tx_remaining.min(limit);
+        }
+    }
+}
+
 impl RtDriverExt for SimArmDriver {
     fn rt_io_bounds(&self) -> RtIoBounds {
         let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
@@ -166,9 +185,9 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn begin_release(&mut self, io: ReleaseIo) {
+        self.release_tx_attempts = 0;
         self.release = Some(Release {
             io,
-            tx: 0,
             requested_disable: false,
             protective_disable: false,
             stop_called: false,
@@ -177,11 +196,6 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
-        if self.release.as_ref().is_some_and(|release| {
-            release.tx == 0 && !release.requested_disable && !release.protective_disable
-        }) {
-            self.maybe_send_keepalive();
-        }
         let release = self.release.take();
         if release.as_ref().is_some_and(|release| !release.stop_called) {
             self.stop_unsent_since.fill(None);
@@ -189,7 +203,7 @@ impl RtDriverExt for SimArmDriver {
         self.tx_release_deadline = None;
         ReleaseIoUsed {
             rx: 0,
-            tx: release.map_or(0, |release| release.tx),
+            tx: release.map_or(0, |_| self.release_tx_attempts),
             rx_drained: true,
         }
     }
