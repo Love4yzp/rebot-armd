@@ -155,7 +155,11 @@ impl ZeroAllocDriver {
     }
 }
 
+armd::memory_rt_ext!(ZeroAllocDriver);
+
 impl ArmDriver for ZeroAllocDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

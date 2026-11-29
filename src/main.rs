@@ -1555,7 +1555,13 @@ mod shutdown_tests {
     use armd::safety::{FaultReason, SafetyState};
 
     struct ConfirmedDriver(EnableState);
+    #[cfg(feature = "testing")]
+    armd::memory_rt_ext!(ConfirmedDriver);
+
     impl ArmDriver for ConfirmedDriver {
+        #[cfg(feature = "testing")]
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,
@@ -1681,7 +1687,13 @@ mod shutdown_tests {
         disable_sent: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(feature = "testing")]
+    armd::memory_rt_ext!(ToggleableRtDriver);
+
     impl ArmDriver for ToggleableRtDriver {
+        #[cfg(feature = "testing")]
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

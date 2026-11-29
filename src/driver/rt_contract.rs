@@ -140,3 +140,6 @@ pub fn fault_for_tx(outcome: TxBatchOutcome, unit: IoUnit) -> Option<&'static st
         _ => None,
     }
 }
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;

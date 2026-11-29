@@ -124,7 +124,11 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
         release_disable: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
+    armd::memory_rt_ext!(BlockingDisableDriver);
+
     impl ArmDriver for BlockingDisableDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,
@@ -460,7 +464,11 @@ async fn step2_simultaneous_disable_confirm_and_overtemp_latches_thermal_trip() 
         disables_sent: Arc<AtomicUsize>,
     }
 
+    armd::memory_rt_ext!(HotDisableConfirmDriver);
+
     impl ArmDriver for HotDisableConfirmDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,
@@ -1046,7 +1054,11 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
         release: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
+    armd::memory_rt_ext!(StalledDisableDriver);
+
     impl ArmDriver for StalledDisableDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

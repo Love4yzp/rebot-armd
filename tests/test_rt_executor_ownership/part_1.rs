@@ -146,7 +146,11 @@ impl ThreadAuditDriver {
     }
 }
 
+armd::memory_rt_ext!(ThreadAuditDriver);
+
 impl ArmDriver for ThreadAuditDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,
@@ -755,7 +759,11 @@ struct StepConfirmDriver {
     pending: Option<bool>,
 }
 
+armd::memory_rt_ext!(StepConfirmDriver);
+
 impl ArmDriver for StepConfirmDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,

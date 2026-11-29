@@ -457,7 +457,11 @@ impl DelayedWakeDriver {
     }
 }
 
+armd::memory_rt_ext!(DelayedWakeDriver);
+
 impl ArmDriver for DelayedWakeDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

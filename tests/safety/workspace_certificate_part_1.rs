@@ -503,7 +503,11 @@ impl MovingParkTestDriver {
     }
 }
 
+armd::memory_rt_ext!(MovingParkTestDriver);
+
 impl ArmDriver for MovingParkTestDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {

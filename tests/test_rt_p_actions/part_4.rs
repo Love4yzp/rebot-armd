@@ -1,5 +1,9 @@
 
+armd::memory_rt_ext!(RecordingHoldDriver);
+
 impl armd::driver::ArmDriver for RecordingHoldDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> armd::driver::DriverCapabilities {
         armd::driver::DriverCapabilities {
             velocity_feedback: true,
@@ -456,6 +460,14 @@ impl LockCriticalSectionDriver {
 }
 
 impl armd::driver::ArmDriver for LockCriticalSectionDriver {
+    fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext()
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+        self.inner.rt_ext_mut()
+    }
+
     fn capabilities(&self) -> armd::driver::DriverCapabilities { self.inner.capabilities() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
     fn clock_now(&self) -> Instant { self.inner.clock_now() }

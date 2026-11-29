@@ -1,0 +1,115 @@
+//! Adapters for fixtures with no transport I/O.
+
+/// Implement the adapter for an in-memory driver. Use the `accessors` arm
+/// inside its existing `ArmDriver` implementation.
+#[macro_export]
+macro_rules! memory_rt_ext {
+    (accessors) => {
+        fn rt_ext(&self) -> Option<&dyn $crate::driver::rt_contract::RtDriverExt> {
+            Some(self)
+        }
+
+        fn rt_ext_mut(&mut self) -> Option<&mut dyn $crate::driver::rt_contract::RtDriverExt> {
+            Some(self)
+        }
+    };
+    ($driver:ty) => {
+        impl $crate::driver::rt_contract::RtDriverExt for $driver {
+            fn rt_io_bounds(&self) -> $crate::driver::rt_contract::RtIoBounds {
+                use $crate::driver::rt_contract::{
+                    ExemptTxBound, ExemptTxClass, IoUnit, RtIoBounds,
+                };
+                RtIoBounds {
+                    unit: IoUnit::CanFrame,
+                    max_tx_per_release: 0,
+                    max_rx_per_release: 0,
+                    worst_unit_time: std::time::Duration::from_nanos(1),
+                    axis_watchdog: None,
+                    stall_limit: std::time::Duration::from_millis(100),
+                    evidence_reads_required: 1,
+                    exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+                }
+            }
+
+            fn begin_release(&mut self, _: $crate::driver::rt_contract::ReleaseIo) {}
+
+            fn end_release(&mut self) -> $crate::driver::rt_contract::ReleaseIoUsed {
+                $crate::driver::rt_contract::ReleaseIoUsed {
+                    rx: 0,
+                    tx: 0,
+                    rx_drained: true,
+                }
+            }
+
+            fn torque_evidence_into(
+                &self,
+                _: &mut [$crate::driver::rt_contract::TorqueEvidence],
+            ) -> usize {
+                0
+            }
+
+            fn write_stop_hold(
+                &mut self,
+                hold: &[$crate::driver::JointTarget],
+            ) -> Result<$crate::driver::rt_contract::StopOutput, $crate::driver::ArmDriverError>
+            {
+                $crate::driver::ArmDriver::write_estop_hold(self, hold)?;
+                let mask =
+                    (1u64.checked_shl(hold.len().min(64) as u32).unwrap_or(0)).wrapping_sub(1);
+                Ok($crate::driver::rt_contract::StopOutput::Sent { mask })
+            }
+        }
+    };
+}
+
+pub use crate::memory_rt_ext;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn memory_adapter_is_confined_to_test_sources() {
+        use std::path::Path;
+
+        fn scan(dir: &Path, root: &Path) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, root);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    // Assemble the name so this check does not match itself.
+                    let macro_name = concat!("memory_", "rt_ext");
+                    if !source.contains(macro_name) {
+                        continue;
+                    }
+                    match relative {
+                        "driver/rt_contract/testing.rs"
+                        | "supervisor/observation_snapshot_tests.rs"
+                        | "supervisor/driver_transitions/panic_disable_tests.rs"
+                        | "mock_startup_driver.rs" => {}
+                        "main.rs" => {
+                            for (previous, line) in source.lines().zip(source.lines().skip(1)) {
+                                if line.contains(macro_name) {
+                                    assert_eq!(previous.trim(), "#[cfg(feature = \"testing\")]");
+                                }
+                            }
+                        }
+                        _ => panic!("memory adapter referenced from {relative}"),
+                    }
+                }
+            }
+        }
+
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (file, declaration) in [
+            ("driver/rt_contract.rs", "#[cfg(any(test, feature = \"testing\"))]\npub mod testing;"),
+            ("main.rs", "#[cfg(all(target_os = \"linux\", feature = \"testing\"))]\nmod mock_startup_driver;"),
+            ("supervisor.rs", "#[cfg(test)]\nmod observation_snapshot_tests;"),
+            ("supervisor/driver_transitions/mod.rs", "#[cfg(test)]\nmod panic_disable_tests;"),
+        ] {
+            assert!(std::fs::read_to_string(src.join(file)).unwrap().contains(declaration), "{file}");
+        }
+        scan(&src, &src);
+    }
+}

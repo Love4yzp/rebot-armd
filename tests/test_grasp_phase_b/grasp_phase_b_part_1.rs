@@ -179,7 +179,11 @@ impl PhaseBDriver {
     }
 }
 
+armd::memory_rt_ext!(PhaseBDriver);
+
 impl ArmDriver for PhaseBDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             torque_feedback: true,

@@ -70,7 +70,11 @@ impl Drop for Driver {
     }
 }
 
+armd::memory_rt_ext!(Driver);
+
 impl ArmDriver for Driver {
+    armd::memory_rt_ext!(accessors);
+
     fn commissioning_ext(&self) -> Option<&dyn armd::driver::CommissioningExt> {
         self.restore
             .as_ref()

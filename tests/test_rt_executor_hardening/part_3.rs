@@ -226,7 +226,11 @@ fn j7_refresh_drain_counts_against_release_rx_budget_and_reports_consumed_frames
         seen_read_budget: Arc<AtomicUsize>,
         read_returns: u16,
     }
+    armd::memory_rt_ext!(NonCachingAccountingDriver);
+
     impl ArmDriver for NonCachingAccountingDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities {
                 velocity_feedback: true,

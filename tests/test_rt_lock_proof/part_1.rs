@@ -342,7 +342,11 @@ struct LifecycleAuditDriver {
     marks: Arc<Mutex<LifecycleMarks>>,
 }
 
+armd::memory_rt_ext!(LifecycleAuditDriver);
+
 impl ArmDriver for LifecycleAuditDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,
