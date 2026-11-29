@@ -320,52 +320,62 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn confirmed_enable_state(&self) -> EnableState {
         self.enable_state()
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_tx_echo_state(&mut self, tx_echo: Option<bool>, auto: bool) {
         self.tx_echo = tx_echo;
         self.tx_echo_auto = auto;
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn read_poll_count(&self) -> u64 {
         self.read_poll_count
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_read_poll_count(&mut self, count: u64) {
         self.read_poll_count = count;
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn incomplete_chunk_idx(&self) -> Option<usize> {
         self.incomplete_chunk_idx
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_incomplete_chunk_idx(&mut self, idx: Option<usize>) {
         self.incomplete_chunk_idx = idx;
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn incomplete_frame_started_at(&self) -> Option<Instant> {
         self.incomplete_frame_started_at
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_incomplete_frame_started_at(&mut self, instant: Option<Instant>) {
         self.incomplete_frame_started_at = instant;
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn partial_pos_rx(&self) -> &[u8] {
         &self.partial_pos_rx
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_partial_pos_rx(&mut self, bytes: &[u8]) {
         self.partial_pos_rx = bytes.to_vec();
         let now = self.clock_now();

@@ -2872,8 +2872,8 @@ mod tests {
     }
 
     /// Planned durations of the view moves on the B601-DM profile (`ArmConfig::rebot_dm`, kept
-    /// equal to kits/recamera-b601dm/profile by tests/test_arm_profile.rs) from the start pose of
-    /// tests/test_measure_multiview.rs, as `move_joints` plans them (joint_goal_limits at
+    /// equal to kits/recamera-b601dm/profile by tests/test_arm_profile/main.rs) from the start pose of
+    /// tests/test_measure_multiview/main.rs, as `move_joints` plans them (joint_goal_limits at
     /// speed_scale 0.3, the quintic, the power fit): each duration is the larger of the velocity
     /// bound 1.875 |dq| / v and the acceleration bound sqrt(5.7735 |dq| / a) of the joint that needs
     /// longest, above the 0.04 s floor; nothing stretches it. `--nocapture` prints the table.

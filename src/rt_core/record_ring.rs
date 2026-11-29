@@ -85,10 +85,12 @@ impl RecordRing {
 
     /// Constructs a standalone ring for RT lock-boundary tests.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn new_for_test(dof: usize) -> Self { Self::new(dof) }
 
     /// Holds the consumer mutex (tests: a preempted dispatcher).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn consumer_guard(&self) -> impl Drop + '_ { self.assembly.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// Moves the pushed samples of the current session into its frames (allocates; never

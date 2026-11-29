@@ -289,6 +289,7 @@ impl ArmSupervisor {
 
     /// Test-only override for legacy WS `/api/v1/torque` request deadline (0 / `None` = default 5 s).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_legacy_torque_deadline_for_test(&self, deadline: Option<Duration>) {
         let ms = deadline.map_or(0, |d| d.as_millis().clamp(1, u128::from(u64::MAX)) as u64);
         self.legacy_torque_deadline_override_ms

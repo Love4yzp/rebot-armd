@@ -1,0 +1,1349 @@
+#[path = "../mit_support/mod.rs"]
+mod mit_support;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use armd::diagnostics::tick::{reset_tx_metrics, take_tx_metrics};
+use armd::driver::{BoundedTxExt, JointModeExt, MitExt, PosForceExt,
+    is_estop_inhibited, ArmDriver, DamiaoArmDriver, JointTarget,
+    TxBatchOutcome, TxBudget, DAMIAO_TX_FRAME_MAX_AGE, DAMIAO_TX_MAX_DURATION,
+    DAMIAO_TX_MAX_FRAMES, DAMIAO_TX_RELEASE_PUBLISH_MARGIN,
+};
+use armd::motion::{GripperCommand, GripperRequest};
+use armd::protocol::damiao::DamiaoLimits;
+use armd::rt_core::broker::{BootId, Broker, Capacities, ClientId, Submit, TransitionOp};
+use armd::rt_core::ops::{Checkpoint, CoreOps, PlanSlot, ReleaseFixture, VirtualClock};
+use armd::rt_core::urgent::{EstopGate, StopRequests};
+use armd::safety::{FaultCode, FaultReason, SafetyState};
+use armd::supervisor::HeldObject;
+use armd::transport::MockClock;
+use armd::{ArmConfig, SupervisorInner};
+use mit_support::FakeBus;
+
+const DT: f64 = 0.02;
+
+fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+fn us(n: u64) -> Duration { Duration::from_micros(n) }
+
+fn dm_limits() -> Vec<DamiaoLimits> {
+    ArmConfig::rebot_dm()
+        .damiao_ranges
+        .unwrap()
+        .iter()
+        .map(|r| r.limits())
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Legacy,
+    Executor,
+}
+
+enum RigOwner {
+    Legacy(Box<SupervisorInner>),
+    Executor {
+        fx: Box<ReleaseFixture<SupervisorInner>>,
+        broker: Box<Broker<PlanSlot>>,
+        next_req: u64,
+    },
+}
+
+struct DualRig {
+    owner: RigOwner,
+    bus: FakeBus,
+    clock: MockClock,
+}
+
+impl DualRig {
+    fn new(kind: Owner, cfg: ArmConfig, budget: Option<TxBudget>) -> Self {
+        let limits = dm_limits();
+        let clock = MockClock::new();
+        let bus = FakeBus::with_clock(&limits, clock.clone());
+        bus.with(|s| {
+            s.immediate_replies = false;
+            s.follow_commands = true;
+            s.push_all_feedback();
+        });
+        let tx_budget = budget.unwrap_or_else(|| cfg.damiao_tx_budget());
+        let enable_budget = TxBudget {
+            max_frames: tx_budget.max_frames.max(8),
+            ..tx_budget
+        };
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            .with_joint_limits(limits)
+            .unwrap()
+            .with_tx_budget(enable_budget);
+        drv.read_joint_states().unwrap();
+        drv.check_mapping_ranges();
+
+        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+        inner.lease_enabled = false;
+        inner.register_live_connection(1).unwrap();
+        inner.tick(DT);
+        let stamp = inner.current_admission_stamp();
+        let admitted = inner.check_admission(stamp).unwrap();
+        SupervisorInner::enable_torque(admitted).expect("initial arm");
+        if tx_budget.max_frames != enable_budget.max_frames {
+            inner.driver.as_mut().unwrap().with_mut(|d| d.tx_mut().set_tx_budget(tx_budget)).unwrap();
+        }
+        // Only run warmup output ticks when the configured budget can complete a full 7-joint batch
+        // in one tick; constrained-budget tests (e.g. max_frames = 4) start armed immediately.
+        if tx_budget.max_frames >= 7 {
+            for _ in 0..3 {
+                clock.advance(ms(20));
+                bus.with(|s| s.push_all_feedback());
+                inner.tick(DT);
+            }
+        }
+        assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.state());
+
+        let owner = match kind {
+            Owner::Legacy => RigOwner::Legacy(Box::new(inner)),
+            Owner::Executor => {
+                inner.rt_executor_owned = true;
+                // Drive BOTH FakeBus/DamiaoArmDriver and ReleaseFixture from ONE shared clock.
+                let (fx, broker, _tw, _stop) = ReleaseFixture::new_with_clock(
+                    inner,
+                    BootId(77),
+                    Capacities { commands: 8, plans: 4, replies: 16 },
+                    VirtualClock::from_mock_clock(clock.clone()),
+                );
+                RigOwner::Executor { fx: Box::new(fx), broker: Box::new(broker), next_req: 1 }
+            }
+        };
+        bus.clear_log();
+        reset_tx_metrics();
+        Self { owner, bus, clock }
+    }
+
+    fn inner(&self) -> &SupervisorInner {
+        match &self.owner {
+            RigOwner::Legacy(inner) => inner,
+            RigOwner::Executor { fx, .. } => &fx.core,
+        }
+    }
+
+    fn inner_mut(&mut self) -> &mut SupervisorInner {
+        match &mut self.owner {
+            RigOwner::Legacy(inner) => inner,
+            RigOwner::Executor { fx, .. } => &mut fx.core,
+        }
+    }
+
+    fn step_dt(&mut self, dt: f64, push_feedback: bool) {
+        let started = self.clock.now();
+        let release_deadline = started + Duration::from_secs_f64(dt);
+        if push_feedback {
+            self.bus.with(|s| s.push_all_feedback());
+        }
+        match &mut self.owner {
+            RigOwner::Legacy(inner) => {
+                inner.tick_with_release_deadline(dt, self.clock.now(), release_deadline);
+                self.clock.advance(release_deadline.saturating_duration_since(self.clock.now()));
+            }
+            RigOwner::Executor { fx, .. } => {
+                fx.dt = dt;
+                fx.step();
+            }
+        }
+    }
+
+    fn enter_gravity_comp(&mut self) {
+        use armd::auth::OperatorRequirement;
+        use armd::rt_core::ops::CommitCtx;
+        use armd::rt_core::requests::config::{
+            handle_config_exchange, ConfigExchange, ConfigReply, ConfigRequest,
+            GravityCompEnterOutcome,
+        };
+        let now = match &self.owner {
+            RigOwner::Legacy(_) => self.clock.now(),
+            RigOwner::Executor { fx, .. } => fx.now(),
+        };
+        let mut ex = {
+            let inner = self.inner_mut();
+            let stamp = inner.current_admission_stamp();
+            let policy = inner.config.gravity_comp.clone();
+            let ctx = CommitCtx {
+                arm: inner.core.id(),
+                boot: BootId(77),
+                now,
+                stop_generation: inner.current_stop_gen(),
+            };
+            let mut ex = ConfigExchange::new(ConfigRequest::StartGravityCompEnter {
+                admission: stamp,
+                lease_holder: None,
+                policy,
+                scale: None,
+                damping_kd: None,
+                operator: OperatorRequirement::NotRequired,
+                deadline: now + Duration::from_secs(5),
+                client: ClientId(0),
+                reservation: None,
+            });
+            handle_config_exchange(inner, &ctx, &mut ex);
+            ex
+        };
+        assert!(
+            matches!(
+                ex.reply.take(),
+                Some(ConfigReply::GravityCompEnterStarted(Ok(
+                    GravityCompEnterOutcome::Session(_) | GravityCompEnterOutcome::Immediate(_)
+                )))
+            ),
+            "StartGravityCompEnter must succeed"
+        );
+        let prev_imm = self.bus.with(|s| {
+            let prev = s.immediate_replies;
+            s.immediate_replies = true;
+            prev
+        });
+        for _ in 0..40 {
+            if self.inner().gravity_comp.is_some() {
+                break;
+            }
+            self.step();
+        }
+        self.bus.with(|s| s.immediate_replies = prev_imm);
+        assert!(
+            self.inner().gravity_comp.is_some(),
+            "gravity_comp ModeSwitch entry must complete within 40 steps"
+        );
+    }
+
+    fn step(&mut self) {
+        self.step_dt(DT, true);
+    }
+
+    fn clear_fault_and_enable(&mut self) {
+        match &mut self.owner {
+            RigOwner::Legacy(inner) => {
+                inner.clear_fault().expect("legacy clear_fault");
+                assert_eq!(*inner.safety.state(), SafetyState::Idle);
+                self.clock.advance(ms(20));
+                self.bus.with(|s| s.push_all_feedback());
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::enable_torque(admitted).expect("legacy re-enable");
+                for _ in 0..3 {
+                    self.clock.advance(ms(20));
+                    self.bus.with(|s| s.push_all_feedback());
+                    inner.tick(DT);
+                }
+            }
+            RigOwner::Executor { fx, broker, next_req } => {
+                // ClearFault via the RT executor's budgeted maintenance op, then TorqueOn via broker.
+                self.bus.with(|s| s.push_all_feedback());
+                let dl = armd::transport::DriverClock::now(&self.clock) + ms(200);
+                fx.core.clear_fault_executor(dl).expect("executor clear_fault_executor");
+                assert_eq!(*fx.core.safety.state(), SafetyState::Idle);
+
+                self.bus.with(|s| s.push_all_feedback());
+                let auth = fx.core.authority(&fx.ctx(fx.now()));
+                let id = *next_req;
+                *next_req += 1;
+                broker
+                    .submit(
+                        ClientId(1),
+                        id,
+                        auth,
+                        fx.now() + Duration::from_secs(5),
+                        Submit::Transition(TransitionOp::TorqueOn),
+                    )
+                    .expect("submit TorqueOn transition");
+                let rep = fx.step();
+                assert!(rep.command.as_ref().is_some_and(|(_, r)| r.is_ok()), "TorqueOn: {rep:?}");
+                for _ in 0..20 {
+                    if fx.core.safety.state().is_operational() {
+                        break;
+                    }
+                    self.bus.with(|s| s.push_all_feedback());
+                    fx.step();
+                }
+            }
+        }
+        assert!(
+            self.inner().safety.state().is_operational(),
+            "expected operational after clear_fault + enable: {:?}",
+            self.inner().safety.state()
+        );
+    }
+}
+
+fn base_cfg() -> ArmConfig {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 600_000;
+    cfg.workspace = None;
+    cfg.collision = None;
+    cfg.torque_guard = None;
+    cfg.power_budget = None;
+    cfg
+}
+
+/// Item 2 + Item 4:
+/// 1. Deterministic frame-start comparison on the exact same realistic 0.45 ms/frame + 1 ms
+///    periodic spike bus: 5 ms cutoff defers on spike ticks, whereas the 10 ms default completes
+///    with 0 deferrals and 0 faults.
+/// 2. Full 7-motor jog followed by home under 0.45 ms/frame + 1 ms periodic spikes completes
+///    with 0 faults on BOTH owners (Legacy and Executor).
+#[test]
+fn dual_owner_7_motor_jog_and_home_with_realistic_tx_timing_and_budget_comparison() {
+    // Part A: deterministic frame-start comparison (5 ms vs 10 ms) on 0.45 ms/frame + 1 ms spikes.
+    // On a 7-motor batch where every 3rd frame incurs a +1 ms SPI spike:
+    //   frame 0 -> 0.45 ms
+    //   frame 1 -> 0.90 ms
+    //   frame 2 -> 2.35 ms (spike)
+    //   frame 3 -> 2.80 ms
+    //   frame 4 -> 3.25 ms
+    //   frame 5 -> 4.70 ms (spike)
+    //   frame 6 -> starts at 4.70 ms, finishes at 5.15 ms -> if a 2-frame spike or 0.45 ms + 1 ms
+    //   every 2nd frame runs: frame 0=0.45, frame 1=1.90, frame 2=2.35, frame 3=3.80,
+    //   frame 4=4.25, frame 5=5.70 -> frame 6 start is 5.70 ms (>= 5 ms cutoff, < 10 ms cutoff)!
+    // Part A1: Direct driver 7 targets + 1 due 0xCC refresh (8 frames total, ~0.45 ms/frame +
+    // 1 ms spike every 2nd frame) under 5 ms cutoff vs 10 ms default.
+    // Make J1 silent during read_joint_states after advancing > refresh threshold so 0xCC refresh
+    // consumes 1 attempt inside the same tick's TX pass before the 7 target frames.
+    for (budget_ms, expect_deferred) in [(5u64, true), (10u64, false)] {
+        let limits = dm_limits();
+        let clock = MockClock::new();
+        let bus = FakeBus::with_clock(&limits, clock.clone());
+        bus.with(|s| {
+            s.immediate_replies = true;
+            s.push_all_feedback();
+        });
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            .with_joint_limits(limits)
+            .unwrap()
+            .with_tx_budget(TxBudget {
+                max_frames: DAMIAO_TX_MAX_FRAMES,
+                max_duration: ms(budget_ms),
+                frame_max_age: DAMIAO_TX_FRAME_MAX_AGE,
+            });
+        drv.read_joint_states().unwrap();
+        drv.set_torque(true).unwrap();
+        // Advance clock past the 150 ms feedback-refresh threshold so read_joint_states emits a
+        // due 0xCC status refresh for J1 (keeping J2..J7 fresh via push_feedback).
+        clock.advance(ms(160));
+        bus.with(|s| {
+            for i in 1..7 { s.push_feedback(i); }
+            s.tx_log.clear();
+            s.tx_attempts = 0;
+            s.tx_step = us(450);
+            s.tx_spike_every = 2;
+            s.tx_spike_step = ms(1);
+        });
+        reset_tx_metrics();
+        drv.read_joint_states().unwrap();
+        let refresh_sent = bus.tx_log().iter().any(|f| f.id == 0x7FF && f.data[2] == 0xCC);
+        assert!(refresh_sent, "budget={budget_ms}ms: expected a due 0xCC refresh frame in this tick");
+        let targets: Vec<JointTarget> = (0..7).map(|_| JointTarget::position(0.1)).collect();
+        let out = drv.write_joint_targets_bounded(&targets).unwrap();
+        if expect_deferred {
+            assert!(
+                matches!(out, TxBatchOutcome::Deferred { pending } if pending >= 1),
+                "5 ms cutoff must defer with 1 due refresh + 7 targets, got {out:?}"
+            );
+            assert!(take_tx_metrics().deferred > 0, "5 ms cutoff must record deferred frames");
+        } else {
+            assert_eq!(out, TxBatchOutcome::Complete, "10 ms default must complete due refresh + 7 targets");
+            assert_eq!(take_tx_metrics().deferred, 0);
+        }
+    }
+
+    // Part A2: Isolated 11 ms in-flight frame tail (matching real B601-DM `max_tx` 11.381 ms)
+    // started before the 10 ms cutoff finishes cleanly and rejects starting the next frame
+    // (`Deferred { pending: 6 }`), then drains cleanly on the next tick with 0 faults.
+    {
+        let limits = dm_limits();
+        let clock = MockClock::new();
+        let bus = FakeBus::with_clock(&limits, clock.clone());
+        bus.with(|s| {
+            s.immediate_replies = true;
+            s.push_all_feedback();
+        });
+        let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+            .with_joint_limits(limits)
+            .unwrap()
+            .with_tx_budget(TxBudget {
+                max_frames: DAMIAO_TX_MAX_FRAMES,
+                max_duration: ms(10),
+                frame_max_age: DAMIAO_TX_FRAME_MAX_AGE,
+            });
+        drv.read_joint_states().unwrap();
+        drv.set_torque(true).unwrap();
+        bus.with(|s| {
+            s.tx_log.clear();
+            s.tx_attempts = 0;
+            s.tx_step = ms(11);
+        });
+        drv.begin_tx_tick();
+        let targets: Vec<JointTarget> = (0..7).map(|_| JointTarget::position(0.1)).collect();
+        let out = drv.write_joint_targets_bounded(&targets).unwrap();
+        assert_eq!(
+            out,
+            TxBatchOutcome::Deferred { pending: 6 },
+            "11 ms in-flight frame 0 must finish cleanly and reject starting frame 1"
+        );
+        assert_eq!(bus.tx_log().len(), 1, "only frame 0 started before 10 ms cutoff");
+        // Next tick (normal 0.45 ms/frame): drains carried + fresh batch cleanly!
+        clock.advance(ms(9));
+        bus.with(|s| {
+            s.tx_step = us(450);
+            s.push_all_feedback();
+        });
+        drv.read_joint_states().unwrap();
+        assert_eq!(drv.write_joint_targets_bounded(&targets).unwrap(), TxBatchOutcome::Complete);
+    }
+
+    // Part B: 7-motor jog + home under realistic 0.45 ms/frame + periodic spikes on BOTH owners.
+    // - 10 ms default with frequent 1 ms spikes (every 2nd frame): 0 deferrals, 0 faults.
+    // - 5 ms budget with occasional 2.5 ms spikes (every 14th frame, i.e. every 2nd tick):
+    //   defers transiently on spike ticks, drains on the next tick, and completes with 0 faults.
+    for owner in [Owner::Legacy, Owner::Executor] {
+        for (budget_ms, spike_every, spike_step) in [
+            (10u64, 2usize, ms(1)),
+            (5u64, 10usize, us(2_500)),
+        ] {
+            let mut cfg = base_cfg();
+            cfg.tx_budget_ms = Some(budget_ms);
+            let mut rig = DualRig::new(owner, cfg, None);
+            rig.bus.with(|s| {
+                s.tx_attempts = 0;
+                s.tx_step = us(450);
+                s.tx_spike_every = spike_every;
+                s.tx_spike_step = spike_step;
+            });
+            reset_tx_metrics();
+
+            // 1. 7-motor jog to nonzero pose across all 7 joints (including gripper).
+            let jog_goal = vec![0.18, -0.15, -0.18, 0.20, -0.15, 0.22, -0.60];
+            let epoch = rig.inner().safety.epoch_id();
+            let (_, jog_id, _) = {
+                let inner = rig.inner_mut();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::jog_action(admitted, jog_goal.clone(), Some(0.5), Some(epoch), "joint_move")
+            }
+            .expect("start 7-motor jog");
+
+            let mut jog_done = false;
+            for _ in 0..80 {
+                rig.step();
+                assert!(
+                    rig.inner().safety.state().is_operational(),
+                    "{owner:?} budget={budget_ms}ms faulted during jog: {:?}",
+                    rig.inner().safety.fault()
+                );
+                if rig.inner().last_action.as_ref().is_some_and(|a| a.id == jog_id && a.state == "done") {
+                    jog_done = true;
+                    break;
+                }
+            }
+            assert!(jog_done, "{owner:?} budget={budget_ms}ms: 7-motor jog did not finish");
+            for (j, &goal) in jog_goal.iter().enumerate() {
+                assert!(
+                    (rig.inner().measured_positions[j] - goal).abs() < 0.03,
+                    "{owner:?} budget={budget_ms}ms J{}: measured={} vs goal={goal}",
+                    j + 1,
+                    rig.inner().measured_positions[j]
+                );
+            }
+
+            // 2. Home back to [0; 7].
+            let home_goal = vec![0.0; 7];
+            let epoch = rig.inner().safety.epoch_id();
+            let (_, home_id, _) = {
+                let inner = rig.inner_mut();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::jog_action(admitted, home_goal.clone(), Some(0.5), Some(epoch), "home")
+            }
+            .expect("start 7-motor home");
+
+            let mut home_done = false;
+            for _ in 0..80 {
+                rig.step();
+                assert!(
+                    rig.inner().safety.state().is_operational(),
+                    "{owner:?} budget={budget_ms}ms faulted during home: {:?}",
+                    rig.inner().safety.fault()
+                );
+                if rig.inner().last_action.as_ref().is_some_and(|a| a.id == home_id && a.state == "done") {
+                    home_done = true;
+                    break;
+                }
+            }
+            assert!(home_done, "{owner:?} budget={budget_ms}ms: 7-motor home did not finish");
+            for (j, &goal) in home_goal.iter().enumerate() {
+                assert!(
+                    (rig.inner().measured_positions[j] - goal).abs() < 0.03,
+                    "{owner:?} budget={budget_ms}ms J{}: measured={} vs home={goal}",
+                    j + 1,
+                    rig.inner().measured_positions[j]
+                );
+            }
+            let m = take_tx_metrics();
+            if budget_ms == 10 {
+                assert_eq!(
+                    m.deferred,
+                    0,
+                    "{owner:?} 10 ms default should complete 0.45 ms/frame + 1 ms spike with 0 deferrals"
+                );
+            } else {
+                assert!(
+                    m.deferred > 0,
+                    "{owner:?} 5 ms budget with 2.5 ms spikes must actually exercise deferral carryover"
+                );
+            }
+        }
+    }
+
+    // Part C: Exercise the real `ArmSupervisor::home` async entry point under 10 ms default with
+    // 0.45 ms/frame + 1 ms spikes: completes back to `config.home_positions` with 0 faults.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let limits = dm_limits();
+            let clock = MockClock::new();
+            let bus = FakeBus::with_clock(&limits, clock.clone());
+            bus.with(|s| {
+                s.immediate_replies = true;
+                s.follow_commands = true;
+                s.push_all_feedback();
+            });
+            let cfg = base_cfg();
+            let home_goal = cfg.home_positions.clone();
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+                .with_joint_limits(limits)
+                .unwrap()
+                .with_tx_budget(cfg.damiao_tx_budget());
+            drv.read_joint_states().unwrap();
+            drv.check_mapping_ranges();
+            let sup = armd::ArmSupervisor::new(cfg).with_driver(Box::new(drv));
+            {
+                let mut inner = sup.inner().write().await;
+                inner.lease_enabled = false;
+                inner.tick(DT);
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::enable_torque(admitted).expect("arm");
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::jog_action(admitted, vec![0.15, -0.1, -0.1, 0.1, 0.0, 0.0, 0.0], Some(0.2), None, "joint_move").unwrap();
+                for _ in 0..20 {
+                    clock.advance(ms(20));
+                    bus.with(|s| s.push_all_feedback());
+                    inner.tick(DT);
+                }
+            }
+            bus.with(|s| {
+                s.tx_attempts = 0;
+                s.tx_step = us(450);
+                s.tx_spike_every = 2;
+                s.tx_spike_step = ms(1);
+            });
+            reset_tx_metrics();
+            sup.home(sup.capture_admission_stamp(), Some(0.4), None).await.expect("ArmSupervisor::home");
+            let mut home_done = false;
+            for _ in 0..50 {
+                clock.advance(ms(20));
+                bus.with(|s| s.push_all_feedback());
+                let mut inner = sup.inner().write().await;
+                inner.tick(DT);
+                assert!(inner.safety.state().is_operational(), "home faulted: {:?}", inner.safety.fault());
+                if inner.last_action.as_ref().is_some_and(|a| a.kind == "home" && a.state == "done") {
+                    home_done = true;
+                    break;
+                }
+            }
+            assert!(home_done, "ArmSupervisor::home did not finish");
+            let inner = sup.inner().read().await;
+            for (j, &goal) in home_goal.iter().enumerate() {
+                assert!((inner.measured_positions[j] - goal).abs() < 0.03, "home J{} drifted", j + 1);
+            }
+            assert_eq!(take_tx_metrics().deferred, 0);
+        });
+    }
+}
+
+/// Item 1 + Item 4:
+/// Sustained deferral beyond 45 ms (with preserved `queued_at` across continuous 20 ms target
+/// replacement) or beyond `tx_stall_ticks` latches exactly ONE `CAN_TX_STALLED` on both owners,
+/// with a message naming queued/dropped frames and age, and `epoch_id` stays constant on further
+/// stalled ticks. Also verifies mid-drain head expiry breaks immediately (0 later motion sends).
+#[test]
+fn dual_owner_sustained_deferral_beyond_45ms_latches_single_can_tx_stalled() {
+    for owner in [Owner::Legacy, Owner::Executor] {
+        // (a) High tx_stall_ticks (100): proves 45 ms age limit fires even under continuous
+        //     20 ms target coalescing (preserved `queued_at` prevents deadline renewal).
+        let mut cfg = base_cfg();
+        cfg.tx_stall_ticks = Some(100);
+        let mut rig = DualRig::new(owner, cfg, Some(TxBudget {
+            max_frames: 16,
+            max_duration: ms(10),
+            frame_max_age: ms(45),
+        }));
+        rig.bus.with(|s| s.tx_enobufs = true);
+
+        // t = 20 ms (tick 1): queued at t=20 (age 0) -> Deferred, NOT faulted.
+        rig.step();
+        assert!(rig.inner().safety.state().is_operational(), "{owner:?}: tick 1 should defer");
+        // t = 40 ms (tick 2): queued_at still t=20 (age 20 ms < 45 ms) -> Deferred, NOT faulted.
+        rig.step();
+        assert!(rig.inner().safety.state().is_operational(), "{owner:?}: tick 2 (20 ms) should defer");
+        // t = 60 ms (tick 3): queued_at still t=20 (age 40 ms < 45 ms) -> Deferred, NOT faulted.
+        rig.step();
+        assert!(rig.inner().safety.state().is_operational(), "{owner:?}: tick 3 (40 ms) should defer");
+        // t = 80 ms (tick 4): age 60 ms >= 45 ms -> Expired -> latches CAN_TX_STALLED!
+        rig.step();
+        assert_eq!(
+            *rig.inner().safety.state(),
+            SafetyState::Fault(FaultReason::CanTxStalled),
+            "{owner:?}: age >= 45 ms must latch CanTxStalled"
+        );
+        let fault = rig.inner().safety.fault().expect("fault info");
+        assert_eq!(fault.code, FaultCode::CanTxStalled);
+        assert!(!fault.recoverable);
+        assert!(
+            fault.message.contains("expired") && fault.message.contains("ms") && fault.message.contains("frames"),
+            "{owner:?}: fault message should name frames & age: {}",
+            fault.message
+        );
+        let latched_epoch = rig.inner().safety.epoch_id();
+
+        // Further stalled ticks while stopped must NOT re-latch or bump epoch_id.
+        for _ in 0..8 {
+            rig.step();
+            assert_eq!(
+                rig.inner().safety.epoch_id(),
+                latched_epoch,
+                "{owner:?}: stalled ticks after CAN_TX_STALLED must not re-latch"
+            );
+            assert_eq!(rig.inner().safety.fault().map(|f| f.code), Some(FaultCode::CanTxStalled));
+        }
+
+        // (b) Custom tx_stall_ticks = Some(4) (minimum at 50 Hz = ceil(45/20) + 1) under per-motor
+        //     starvation (max_frames = 1 so J5..J7 miss 4 consecutive ticks while frame_max_age = 150 ms
+        //     prevents expiry before tick 4): latches CAN_TX_STALLED on exact tick 4.
+        let mut cfg2 = base_cfg();
+        cfg2.tx_stall_ticks = Some(4);
+        let mut rig2 = DualRig::new(
+            owner,
+            cfg2,
+            Some(TxBudget {
+                max_frames: 1,
+                max_duration: ms(10),
+                frame_max_age: ms(150),
+            }),
+        );
+        for tick in 1..=3 {
+            rig2.step();
+            assert!(
+                rig2.inner().safety.state().is_operational(),
+                "{owner:?}: partial deferral tick {tick} < 4 must stay operational"
+            );
+        }
+        rig2.step();
+        assert_eq!(rig2.inner().safety.fault().map(|f| f.code), Some(FaultCode::CanTxStalled));
+        let msg = rig2.inner().safety.fault().unwrap().message;
+        assert!(msg.contains("queued") && msg.contains("4 consecutive ticks"), "{msg}");
+    }
+
+    // (c) Mid-drain head expiry followed by a younger fresh slot: breaks immediately on the
+    //     first expired head and submits ZERO later motion frames in that pass.
+    let limits = dm_limits();
+    let clock = MockClock::new();
+    let bus = FakeBus::with_clock(&limits, clock.clone());
+    bus.with(|s| {
+        s.immediate_replies = true;
+        s.push_all_feedback();
+    });
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        .with_joint_limits(limits)
+        .unwrap()
+        .with_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) });
+    drv.read_joint_states().unwrap();
+    drv.set_torque(true).unwrap();
+    drv.set_tx_budget(TxBudget { max_frames: 4, max_duration: ms(10), frame_max_age: ms(45) });
+
+    // Tick 1 (t=0): sends J1..J4, queues J5..J7 with queued_at = 0.
+    drv.begin_tx_tick();
+    assert_eq!(
+        drv.write_joint_targets_bounded(&(0..7).map(|_| JointTarget::position(0.1)).collect::<Vec<_>>()).unwrap(),
+        TxBatchOutcome::Deferred { pending: 3 }
+    );
+    // Tick 2 (t=20 ms): J5..J7 (at head, queued_at=0) + J1..J4 (pushed at back, queued_at=20 ms).
+    // Give budget max_frames=1 and tx_step=25 ms so J5 transmits at t=20 -> finishes at t=45 ms!
+    // Wait: raise max_frames=16 so after J5 finishes at t=45 ms, J6 (queued_at=0, age=45 ms)
+    // hits DeadlinePassed -> MUST break immediately and NOT transmit J7 or fresh J1..J4!
+    clock.advance(ms(20));
+    bus.clear_log();
+    bus.with(|s| s.tx_step = ms(25));
+    drv.set_tx_budget(TxBudget { max_frames: 16, max_duration: ms(100), frame_max_age: ms(45) });
+    drv.begin_tx_tick();
+    let out = drv
+        .write_joint_targets_bounded(&(0..7).map(|_| JointTarget::position(0.2)).collect::<Vec<_>>())
+        .unwrap();
+    // J6 hits DeadlinePassed in the loop (1) and J7 (also queued at t=0) expires in post-flush drop_stale (1);
+    // fresh J1..J4 (queued at t=20 ms) are discarded with ZERO subsequent motion frames transmitted.
+    assert_eq!(out, TxBatchOutcome::Expired { dropped: 2, pending: 0 }, "{out:?}");
+    assert_eq!(drv.pending_tx_len(), 0);
+    let sent_ids: Vec<u32> = bus.tx_log().into_iter().map(|f| f.id).collect();
+    assert_eq!(sent_ids, vec![0x105], "mid-drain head expiry must send zero subsequent motion frames");
+}
+
+/// Item 3 + Item 4:
+/// Stopped-hold deferral in Fault on BOTH owners:
+/// (a) Partial deferral (max_frames = 4) at 50 Hz: 0 repeated faults, constant epoch, all 7 joints
+///     receive fresh holds, and `clear_fault` + `enable` works cleanly.
+/// (b) Slow-cadence (100 ms) partial progress (`sent_any == true`): `hold_cursor` rotates across
+///     all 7 joints with 0 false `CAN_TX_STALLED`.
+/// (c) Zero-progress hold (`tx_enobufs = true`) > 45 ms: latches `CAN_TX_STALLED` once, logs <= 1/s,
+///     resumes holds once bus clears, and `clear_fault` + `enable` works cleanly.
+/// (d) Fault precedence: zero-progress hold > 45 ms never overwrites `EStop`, `ThermalTrip`, or
+///     `MitOwner::Lost`.
+/// (e) Stop arriving mid-hold-tx drops `pending_hold_tx` carryover cleanly.
+#[test]
+fn dual_owner_stopped_hold_deferral_escalation_precedence_and_recovery() {
+    for owner in [Owner::Legacy, Owner::Executor] {
+        // (a) Partial hold deferral in Fault -> 0 repeated faults + clear_fault + enable succeeds.
+        let mut rig = DualRig::new(
+            owner,
+            base_cfg(),
+            Some(TxBudget { max_frames: 4, max_duration: ms(10), frame_max_age: ms(45) }),
+        );
+        rig.inner_mut()
+            .safety
+            .trigger_fault_coded(FaultCode::Other, FaultReason::Other("injected test fault".into()));
+        let fault_epoch = rig.inner().safety.epoch_id();
+        rig.bus.clear_log();
+        for _ in 0..6 {
+            rig.step();
+            assert_eq!(rig.inner().safety.epoch_id(), fault_epoch, "{owner:?}: partial hold deferral must not re-latch");
+            assert_eq!(rig.inner().safety.fault().map(|f| f.code), Some(FaultCode::Other));
+        }
+        // Every joint 1..=7 must have received at least one hold frame (0x101..=0x107).
+        let ids: std::collections::HashSet<u32> = rig.bus.tx_log().into_iter().map(|f| f.id).collect();
+        for j in 1u32..=7 {
+            assert!(ids.contains(&(0x100 + j)), "{owner:?}: joint {j} starved during partial hold deferral");
+        }
+        // In Part (a), verify re-enable refuses invalid `max_frames = 4` (< 7+1=8), then restore
+        // valid `max_frames = 8` and verify clear_fault + enable returns to Armed/operational cleanly!
+        match &mut rig.owner {
+            RigOwner::Legacy(inner) => {
+                inner.clear_fault().expect("legacy clear_fault");
+                assert_eq!(*inner.safety.state(), SafetyState::Idle);
+                rig.clock.advance(ms(20));
+                rig.bus.with(|s| s.push_all_feedback());
+                let stamp_refuse = inner.current_admission_stamp();
+                let admitted_refuse = inner.check_admission(stamp_refuse).unwrap();
+                let err = SupervisorInner::enable_torque(admitted_refuse).unwrap_err();
+                assert!(
+                    err.to_string().contains("WATCHDOG_BUDGET_INSUFFICIENT"),
+                    "legacy re-enable under max_frames=4 must refuse with WATCHDOG_BUDGET_INSUFFICIENT, got {err}"
+                );
+                inner
+                    .driver
+                    .as_mut()
+                    .unwrap()
+                    .with_mut(|d| d.tx_mut().set_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) }))
+                    .unwrap();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::enable_torque(admitted).expect("legacy re-enable");
+                assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.state());
+            }
+            RigOwner::Executor { fx, broker, next_req } => {
+                rig.bus.with(|s| s.push_all_feedback());
+                let dl = armd::transport::DriverClock::now(&rig.clock) + ms(200);
+                fx.core.clear_fault_executor(dl).expect("executor clear_fault_executor");
+                assert_eq!(*fx.core.safety.state(), SafetyState::Idle);
+                fx.core
+                    .driver
+                    .as_mut()
+                    .unwrap()
+                    .with_mut(|d| d.tx_mut().set_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) }))
+                    .unwrap();
+
+                rig.bus.with(|s| s.push_all_feedback());
+                let auth = fx.core.authority(&fx.ctx(fx.now()));
+                let id = *next_req;
+                *next_req += 1;
+                broker
+                    .submit(
+                        ClientId(1),
+                        id,
+                        auth,
+                        fx.now() + Duration::from_secs(5),
+                        Submit::Transition(TransitionOp::TorqueOn),
+                    )
+                    .expect("submit TorqueOn");
+                let rep = fx.step();
+                assert!(rep.command.as_ref().is_some_and(|(_, r)| r.is_ok()), "{rep:?}");
+                // Advance until TorqueOn confirms Armed (at most 10 releases; enable handshake
+                // uses its own budgeted passes and does not run operational target ticks until Armed).
+                for _ in 0..10 {
+                    if fx.core.safety.state().is_operational() {
+                        break;
+                    }
+                    rig.bus.with(|s| s.push_all_feedback());
+                    fx.step();
+                }
+                assert!(fx.core.safety.state().is_operational(), "{:?}", fx.core.safety.state());
+            }
+        }
+
+        // (b) Slow-cadence (100 ms) partial progress: every tick sends 4 frames (sent_any == true)
+        //     even though carried frames from 100 ms ago expire -> hold_cursor rotates through all
+        //     7 joints with ZERO false CAN_TX_STALLED.
+        let mut rig_slow = DualRig::new(
+            owner,
+            base_cfg(),
+            Some(TxBudget { max_frames: 4, max_duration: ms(10), frame_max_age: ms(45) }),
+        );
+        rig_slow.inner_mut()
+            .safety
+            .trigger_fault_coded(FaultCode::Other, FaultReason::Other("slow-cadence hold test".into()));
+        let slow_epoch = rig_slow.inner().safety.epoch_id();
+        rig_slow.bus.clear_log();
+        for _ in 0..4 {
+            // Advance 90 ms (keeps feedback <= 100 ms fresh while exceeding 45 ms hold frame age!)
+            rig_slow.step_dt(0.09, true);
+            assert_eq!(
+                rig_slow.inner().safety.epoch_id(),
+                slow_epoch,
+                "{owner:?}: slow-cadence partial hold progress must not falsely escalate"
+            );
+            assert_eq!(rig_slow.inner().safety.fault().map(|f| f.code), Some(FaultCode::Other));
+        }
+        let slow_ids: std::collections::HashSet<u32> = rig_slow.bus.tx_log().into_iter().map(|f| f.id).collect();
+        for j in 1u32..=7 {
+            assert!(slow_ids.contains(&(0x100 + j)), "{owner:?}: slow-cadence hold_cursor starved joint {j}");
+        }
+
+        // (c) Zero-progress hold > 45 ms -> latches CAN_TX_STALLED ONCE with a SINGLE log event
+        //     on transition and <= 1/s log rate across 60 subsequent stalled ticks (1.2 s),
+        //     resumes when bus clears, and clear_fault + enable recovers.
+        let mut rig_stall = DualRig::new(owner, base_cfg(), None);
+        rig_stall.inner_mut()
+            .safety
+            .trigger_fault_coded(FaultCode::Other, FaultReason::Other("initial fault".into()));
+        let init_epoch = rig_stall.inner().safety.epoch_id();
+        rig_stall.bus.with(|s| s.tx_enobufs = true);
+
+        struct CountWarnErrorSubscriber(Arc<AtomicU64>);
+        impl tracing::Subscriber for CountWarnErrorSubscriber {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                *meta.level() <= tracing::Level::WARN
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if *event.metadata().level() <= tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let log_events = Arc::new(AtomicU64::new(0));
+        let sub = CountWarnErrorSubscriber(Arc::clone(&log_events));
+        let stalled_epoch = tracing::subscriber::with_default(sub, || {
+            rig_stall.step(); // t = 20 (age 0)
+            assert_eq!(rig_stall.inner().safety.epoch_id(), init_epoch);
+            rig_stall.step(); // t = 40 (age 20)
+            assert_eq!(rig_stall.inner().safety.epoch_id(), init_epoch);
+            rig_stall.step(); // t = 60 (age 40)
+            assert_eq!(rig_stall.inner().safety.epoch_id(), init_epoch);
+            assert_eq!(log_events.load(Ordering::SeqCst), 0, "{owner:?}: no stall logs before 45 ms");
+
+            rig_stall.step(); // t = 80 (age 60 >= 45) -> escalates ONCE to CAN_TX_STALLED!
+            assert_eq!(
+                rig_stall.inner().safety.fault().map(|f| f.code),
+                Some(FaultCode::CanTxStalled),
+                "{owner:?}: zero-progress hold > 45 ms must latch CAN_TX_STALLED"
+            );
+            let stalled_epoch = rig_stall.inner().safety.epoch_id();
+            assert_eq!(stalled_epoch, init_epoch + 1);
+            assert_eq!(
+                log_events.load(Ordering::SeqCst),
+                1,
+                "{owner:?}: first stopped-hold escalation must emit exactly 1 log event (no duplicate WARN+ERROR)"
+            );
+
+            // Next 60 stalled ticks (1.2 s on driver clock): epoch never advances again, and
+            // rate-limited logs emit at most once more (~1.0 s after transition -> <= 2 total).
+            for _ in 0..60 {
+                rig_stall.step();
+                assert_eq!(rig_stall.inner().safety.epoch_id(), stalled_epoch);
+                assert_eq!(rig_stall.inner().safety.fault().map(|f| f.code), Some(FaultCode::CanTxStalled));
+            }
+            let total_events = log_events.load(Ordering::SeqCst);
+            assert!(
+                total_events <= 2,
+                "{owner:?}: expected <= 2 stall log events across 1.2 s (<= 1/s), got {total_events}"
+            );
+            stalled_epoch
+        });
+        assert_eq!(stalled_epoch, init_epoch + 1);
+
+        // Bus clears -> fresh holds resume immediately, and clear_fault + enable succeeds!
+        rig_stall.bus.with(|s| s.tx_enobufs = false);
+        rig_stall.bus.clear_log();
+        rig_stall.step();
+        let resumed_ids: std::collections::HashSet<u32> = rig_stall.bus.tx_log().into_iter().map(|f| f.id).collect();
+        for j in 1u32..=7 {
+            assert!(resumed_ids.contains(&(0x100 + j)), "{owner:?}: joint {j} did not resume hold after bus cleared");
+        }
+        rig_stall.clear_fault_and_enable();
+
+        // (c2) Hard transport errors with live RX (`fail_tx_after = Some(2)` partial hard error
+        //      and `tx_error = true` full hard error): per-motor lack of progress on failing
+        //      motors latches `CAN_TX_STALLED` once lack of progress reaches >= 45 ms, and
+        //      recovers cleanly once the bus clears.
+        {
+            let mut rig_err = DualRig::new(owner, base_cfg(), None);
+            rig_err.inner_mut()
+                .safety
+                .trigger_fault_coded(FaultCode::Other, FaultReason::Other("hard-error hold test".into()));
+            // Partial submission: 2 frames accepted (J1-J2) then hard error on frame 3 (J3-J7
+            // fail to reach transport) -> latches CAN_TX_STALLED once >= 45 ms elapses.
+            let mut partial_stalled = false;
+            for _ in 0..6 {
+                rig_err.bus.with(|s| s.fail_tx_after = Some(2));
+                rig_err.step();
+                if rig_err.inner().safety.fault().map(|f| f.code) == Some(FaultCode::CanTxStalled) {
+                    partial_stalled = true;
+                    break;
+                }
+            }
+            assert!(
+                partial_stalled,
+                "{owner:?}: partial hard-error stopped-hold streak (J3-J7 failing) must latch CAN_TX_STALLED"
+            );
+            rig_err.bus.with(|s| s.fail_tx_after = None);
+            rig_err.step();
+            rig_err.clear_fault_and_enable();
+
+            // Hard error on frame 0 (`tx_error = true`, live RX) -> latches CAN_TX_STALLED once
+            // >= 45 ms elapses, and resumes cleanly when bus clears.
+            rig_err.inner_mut()
+                .safety
+                .trigger_fault_coded(FaultCode::Other, FaultReason::Other("hard-error-0 hold test".into()));
+            rig_err.bus.with(|s| s.tx_error = true);
+            let mut full_stalled = false;
+            for _ in 0..6 {
+                rig_err.step();
+                if rig_err.inner().safety.fault().map(|f| f.code) == Some(FaultCode::CanTxStalled) {
+                    full_stalled = true;
+                    break;
+                }
+            }
+            assert!(
+                full_stalled,
+                "{owner:?}: full hard-error stopped-hold streak with live RX must latch CAN_TX_STALLED"
+            );
+            rig_err.bus.with(|s| s.tx_error = false);
+            rig_err.bus.clear_log();
+            rig_err.step();
+            let resumed: std::collections::HashSet<u32> =
+                rig_err.bus.tx_log().into_iter().map(|f| f.id).collect();
+            for j in 1u32..=7 {
+                assert!(resumed.contains(&(0x100 + j)), "{owner:?}: joint {j} did not resume hold after tx_error cleared");
+            }
+        }
+
+        // (d) Fault precedence: EStop, ThermalTrip, and MitOwner::Lost are NEVER overwritten.
+        for kind in ["estop", "thermal", "mit_lost"] {
+            let mut rig_p = DualRig::new(owner, base_cfg(), None);
+            match kind {
+                "estop" => {
+                    rig_p.inner_mut().e_stop_latched.store(true, Ordering::SeqCst);
+                    rig_p.inner_mut().safety.trigger_e_stop();
+                }
+                "thermal" => {
+                    rig_p.inner_mut().safety.trigger_fault(FaultReason::ThermalTrip {
+                        joint_idx: 0,
+                        temperature: 85.0,
+                        limit: 70.0,
+                    });
+                }
+                "mit_lost" => {
+                    rig_p.inner_mut().mit.owner = armd::mit::MitOwner::Lost;
+                    rig_p.inner_mut().safety.trigger_fault_coded(
+                        FaultCode::BusLoss,
+                        FaultReason::Other("MIT_LOST test".into()),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let expected_state = rig_p.inner().safety.state().clone();
+            let expected_epoch = rig_p.inner().safety.epoch_id();
+            rig_p.bus.with(|s| s.tx_enobufs = true);
+            for _ in 0..6 {
+                rig_p.step();
+                assert_eq!(
+                    *rig_p.inner().safety.state(),
+                    expected_state,
+                    "{owner:?} {kind}: stopped-hold stall must not overwrite stronger fault"
+                );
+                assert_eq!(rig_p.inner().safety.epoch_id(), expected_epoch);
+            }
+        }
+    }
+
+    // (e) Urgent stop arriving mid-hold-tx drops pending_hold_tx cleanly.
+    let limits = dm_limits();
+    let clock = MockClock::new();
+    let bus = FakeBus::with_clock(&limits, clock);
+    bus.with(|s| {
+        s.immediate_replies = true;
+        s.push_all_feedback();
+    });
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        .with_joint_limits(limits)
+        .unwrap()
+        .with_tx_budget(TxBudget { max_frames: 8, max_duration: ms(10), frame_max_age: ms(45) });
+    drv.read_joint_states().unwrap();
+    drv.set_torque(true).unwrap();
+    drv.set_tx_budget(TxBudget { max_frames: 4, max_duration: ms(10), frame_max_age: ms(45) });
+    let stops = StopRequests::new();
+    let req = Arc::new(AtomicU64::new(0));
+    let app = Arc::new(AtomicU64::new(0));
+    drv.set_estop_gate(EstopGate::new(req.clone(), app).with_stops(stops.clone()));
+    let hold_targets: Vec<JointTarget> = (0..7).map(|_| JointTarget::position(0.0)).collect();
+    drv.begin_tx_tick();
+    assert_eq!(drv.write_estop_hold_bounded(&hold_targets).unwrap(), TxBatchOutcome::Deferred { pending: 3 });
+    assert_eq!(drv.pending_hold_tx_len(), 3);
+
+    // Raise urgent stop during next hold transmit -> EstopInhibited + pending_hold_tx cleared.
+    let req_cb = req.clone();
+    bus.with(|s| {
+        s.on_tx = Some(Arc::new(move || {
+            req_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+    });
+    drv.begin_tx_tick();
+    let err = drv.write_estop_hold_bounded(&hold_targets).unwrap_err();
+    assert!(is_estop_inhibited(&err), "{err:?}");
+    assert_eq!(drv.pending_hold_tx_len(), 0, "mid-hold urgent stop must discard pending_hold_tx");
+}
+
+/// Item 1 + Item 4 control-gate regression coverage on BOTH owners (tracking off & on):
+/// - Deferred final gripper release waits for Complete before publishing `done` / clearing `releasing`
+/// - Gravity-comp `Exiting` does not advance `exit_hold` or switch back on `Deferred` ticks
+/// - Park `unload_settle` invalidates continuous stationary window on a `Deferred` output gap
+#[test]
+fn dual_owner_deferred_action_gravity_and_park_gates() {
+    for owner in [Owner::Legacy, Owner::Executor] {
+        // 1. Deferred final gripper release with tracking OFF (real B601-DM default).
+        //    Measure exact `done_tick` on a clean run, then inject transient ENOBUFS on `done_tick`:
+        //    release MUST stay `running` with `releasing == true` and `held.is_some()`, then commit
+        //    `done` and clear `releasing`/`held` on the very next `Complete` tick!
+        let open_rad = base_cfg().gripper_policy.as_ref().unwrap().open_rad;
+        let make_release_rig = || {
+            let mut r = DualRig::new(owner, base_cfg(), None);
+            r.bus.with(|s| {
+                s.motors[6].q = open_rad;
+                s.push_all_feedback();
+            });
+            r.inner_mut().commanded_positions[6] = open_rad;
+            r.inner_mut().measured_positions[6] = open_rad;
+            r.inner_mut().held = Some(HeldObject { label: "cup".into(), spill_safe: false });
+            r.inner_mut().releasing = true;
+            let epoch = r.inner().safety.epoch_id();
+            let (rel_id, _) = {
+                let inner = r.inner_mut();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::start_gripper(
+                    admitted,
+                    GripperRequest {
+                        command: GripperCommand::Open,
+                        fraction: None,
+                        grasp: false,
+                        speed: 5.0,
+                        timeout_s: None,
+                        tag: None,
+                    },
+                    epoch,
+                )
+            }
+            .expect("start release");
+            (r, rel_id)
+        };
+        let done_tick = {
+            let (mut probe, rel_id) = make_release_rig();
+            (1..=40)
+                .find(|_| {
+                    probe.step();
+                    probe.inner().last_action.as_ref().is_some_and(|a| a.id == rel_id && a.state == "done")
+                })
+                .expect("clean release reaches done")
+        };
+        let (mut rig_rel, rel_id) = make_release_rig();
+        for _ in 1..done_tick {
+            rig_rel.step();
+            assert_eq!(rig_rel.inner().last_action.as_ref().unwrap().state, "running");
+        }
+        // Final tick: transient ENOBUFS deferral -> trajectory finishes into pending_deferred_done,
+        // action stays running, releasing & held preserved.
+        rig_rel.bus.with(|s| s.tx_enobufs = true);
+        rig_rel.step();
+        assert!(rig_rel.inner().safety.state().is_operational());
+        assert!(rig_rel.inner().active_trajectory.is_none());
+        assert_eq!(rig_rel.inner().last_action.as_ref().unwrap().id, rel_id);
+        assert_eq!(rig_rel.inner().last_action.as_ref().unwrap().state, "running");
+        assert!(rig_rel.inner().releasing, "{owner:?}: deferred final release must not clear releasing");
+        assert!(rig_rel.inner().held.is_some(), "{owner:?}: deferred final release must not clear held");
+        // Next tick: bus clears -> Complete -> commits `done` and clears releasing/held!
+        rig_rel.bus.with(|s| s.tx_enobufs = false);
+        rig_rel.step();
+        assert_eq!(rig_rel.inner().last_action.as_ref().unwrap().state, "done");
+        assert!(!rig_rel.inner().releasing);
+        assert!(rig_rel.inner().held.is_none());
+
+        // 2. Gravity-comp Exiting: deferred stiff holds must NOT advance exit_hold or switch back.
+        let mut rig_gc = DualRig::new(owner, base_cfg(), None);
+        rig_gc.enter_gravity_comp();
+        rig_gc.step();
+        rig_gc.inner_mut().exit_gravity_comp("REQUESTED", "test");
+        assert!(rig_gc.inner().gravity_comp.is_some());
+        // Inject 2 transient deferred ticks (< 3 stall threshold): Exiting must not switch back
+        // or advance elapsed_s.
+        rig_gc.bus.with(|s| s.tx_enobufs = true);
+        for _ in 0..2 {
+            rig_gc.step();
+            assert!(rig_gc.inner().safety.state().is_operational());
+            match rig_gc.inner().gravity_comp.as_ref().map(|g| &g.phase) {
+                Some(armd::gravity_comp::GravityCompPhase::Exiting { elapsed_s, .. }) => {
+                    assert_eq!(*elapsed_s, 0.0, "{owner:?}: deferred stiff hold must not advance Exiting elapsed_s");
+                }
+                other => panic!("{owner:?}: expected Exiting with elapsed_s == 0, got {other:?}"),
+            }
+        }
+        // Bus clears -> Complete ticks advance `exit_hold_ms` (100 ms) and drive the shared
+        // PR0C non-blocking MIT -> POS_VEL ModeSwitch handback to completion on both owners!
+        rig_gc.bus.with(|s| s.tx_enobufs = false);
+        for _ in 0..32 {
+            rig_gc.step();
+            if rig_gc.inner().gravity_comp.is_none() {
+                break;
+            }
+        }
+        assert!(rig_gc.inner().gravity_comp.is_none(), "{owner:?}: gravity comp should hand back after Complete ticks");
+        assert!(rig_gc.inner().safety.state().is_operational());
+
+        // 3. Park unload_settle: a Deferred output gap invalidates the continuous stationary window
+        //    and does not cut torque on the deferred tick.
+        let mut rig_pk = DualRig::new(owner, base_cfg(), None);
+        rig_pk.inner_mut().pending_normal_unload = true;
+        // Accumulate 10 Complete ticks (~200 ms) of resting-pose settle.
+        for _ in 0..10 {
+            rig_pk.step();
+        }
+        let held_before = rig_pk
+            .inner()
+            .unload_settle
+            .as_ref()
+            .expect("unload_settle active")
+            .held_s;
+        assert!(held_before > 0.1, "{owner:?}: expected positive held_s before gap, got {held_before}");
+        // Inject a single Deferred tick -> continuous settle window MUST reset!
+        rig_pk.bus.with(|s| s.tx_enobufs = true);
+        rig_pk.step();
+        assert!(rig_pk.inner().is_torqued, "{owner:?}: must not cut torque on deferred settle tick");
+        let settle = rig_pk.inner().unload_settle.as_ref().expect("settle still active");
+        assert_eq!(settle.held_s, 0.0, "{owner:?}: output gap must invalidate continuous settle held_s");
+        assert!(settle.samples.is_empty(), "{owner:?}: output gap must clear continuous settle samples");
+
+        // 4. Major 1: Macro contact guard (success-on-contact, `stop_code: None`) on a Deferred
+        //    tick stops the trajectory and locks target to measured immediately, but withholds
+        //    `SubState::Done` until the replacement hold completes (`Complete`).
+        {
+            let mut rig_mc = DualRig::new(owner, base_cfg(), None);
+            let epoch = rig_mc.inner().safety.epoch_id();
+            let id = {
+                let inner = rig_mc.inner_mut();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::begin_orchestrated_action(admitted, "grasp", None, epoch)
+            }
+            .expect("begin macro");
+            let mut max_res = [0.0f32; armd::rt_core::mailbox::MAX_DOF];
+            max_res[1] = 2.0; // J2 contact threshold 2.0 N·m
+            let guard = armd::macro_action::ContactGuard { max_residual_nm: max_res, stop_code: None };
+            rig_mc.inner_mut().guard_next_macro_child(id, Some(guard));
+            let mut goal = rig_mc.inner().commanded_positions.clone();
+            goal[0] += 0.35;
+            let limits = rig_mc.inner().planning_limits();
+            {
+                let inner = rig_mc.inner_mut();
+                let stamp = inner.current_admission_stamp();
+                let admitted = inner.check_admission(stamp).unwrap();
+                SupervisorInner::install_macro_quintic(admitted, id, goal, &limits)
+            }
+            .expect("install macro child");
+            let ticket = rig_mc.inner().macro_run.as_ref().unwrap().ticket().unwrap();
+            rig_mc.step();
+            assert_eq!(rig_mc.inner().macro_child_state(ticket), Some(armd::macro_action::SubState::Running));
+
+            // Inject high J2 torque (creating residual > 2.0 N·m) AND transient ENOBUFS deferral!
+            rig_mc.bus.with(|s| {
+                s.motors[1].tau = 8.0;
+                s.tx_enobufs = true;
+            });
+            rig_mc.step();
+            assert!(rig_mc.inner().safety.state().is_operational());
+            assert!(
+                rig_mc.inner().active_trajectory.is_none(),
+                "{owner:?}: contact guard must immediately stop descent trajectory even when TX defers"
+            );
+            assert_eq!(
+                rig_mc.inner().macro_child_watch(ticket).and_then(|w| w.contact_joint),
+                Some(1),
+                "{owner:?}: contact_joint must be recorded on contact tick"
+            );
+            assert_eq!(
+                rig_mc.inner().macro_child_state(ticket),
+                Some(armd::macro_action::SubState::Running),
+                "{owner:?}: SubState::Done must be withheld while replacement hold TX is Deferred"
+            );
+            // Bus clears -> replacement hold completes -> SubState::Done commits!
+            rig_mc.bus.with(|s| s.tx_enobufs = false);
+            rig_mc.step();
+            assert!(
+                matches!(rig_mc.inner().macro_child_state(ticket), Some(armd::macro_action::SubState::Done(_))),
+                "{owner:?}: SubState::Done must commit once replacement hold completes, got {:?}",
+                rig_mc.inner().macro_child_state(ticket)
+            );
+        }
+
+        // 5. Major 2: Gravity-comp with tracking enabled + arm moving past `exit_hold_ms`:
+        //    on the first stationary tick, if stiff hold TX returns `Deferred`, POS_VEL handback
+        //    must NOT start before TX acceptance; once `Complete`, the dedicated transition
+        //    release completes handback without resetting the active TX pass.
+        {
+            let mut jt = armd::model::JointTrackingConfig::rebot_dm();
+            jt.enabled = true;
+            let cfg_jt = ArmConfig {
+                joint_tracking: Some(jt),
+                ..base_cfg()
+            };
+            let mut rig_jt = DualRig::new(owner, cfg_jt, None);
+            rig_jt.enter_gravity_comp();
+            rig_jt.step();
+            rig_jt.inner_mut().exit_gravity_comp("REQUESTED", "major2");
+            // Keep arm moving for 6 ticks (120 ms > 100 ms exit_hold_ms).
+            rig_jt.bus.with(|s| {
+                s.follow_commands = false;
+                s.motors[0].v = 0.20;
+            });
+            for _ in 0..6 {
+                rig_jt.step();
+                assert!(rig_jt.inner().gravity_comp.is_some());
+            }
+            // First stationary tick, BUT TX returns Deferred -> must NOT hand back to POS_VEL!
+            rig_jt.bus.with(|s| {
+                s.motors[0].v = 0.0;
+                s.tx_enobufs = true;
+            });
+            rig_jt.step();
+            assert!(
+                rig_jt.inner().gravity_comp.is_some(),
+                "{owner:?}: stationary tick whose stiff hold deferred must NOT start POS_VEL handback"
+            );
+            assert!(rig_jt.inner().safety.state().is_operational());
+            // Bus clears -> 1 Complete tick arms handback; both owners start the shared PR0C
+            // ModeSwitch handback on the scheduled transition release and complete all 6 axes cleanly.
+            rig_jt.bus.with(|s| s.tx_enobufs = false);
+            rig_jt.step();
+            assert!(rig_jt.inner().gravity_comp.is_some(), "{owner:?}: handback waits for scheduled transition release");
+            for _ in 0..30 {
+                rig_jt.step();
+                if rig_jt.inner().gravity_comp.is_none() {
+                    break;
+                }
+            }
+            assert!(rig_jt.inner().gravity_comp.is_none(), "{owner:?}: scheduled transition release completes handback");
+            assert!(rig_jt.inner().safety.state().is_operational());
+        }
+
+        // 6. Major 8: Off-tick gravity exit deferral must NOT count toward periodic `tx_stall_ticks`,
+        //    and an intervening unattempted release (`TickOutput::None` with no pending motion)
+        //    resets the periodic deferral streak.
+        {
+            let mut cfg_s2 = base_cfg();
+            cfg_s2.tx_stall_ticks = Some(4); // minimum at 50 Hz = ceil(45/20) + 1
+            let mut rig_s2 = DualRig::new(owner, cfg_s2, None);
+            rig_s2.enter_gravity_comp();
+            rig_s2.step();
+            // Inject ENOBUFS during off-tick `exit_gravity_comp` -> immediate write defers,
+            // must NOT increment periodic `tx_deferral_streak`!
+            rig_s2.bus.with(|s| s.tx_enobufs = true);
+            rig_s2.inner_mut().exit_gravity_comp("REQUESTED", "major8");
+            // Clear the off-tick pending queue so periodic ticks start fresh from tick 1 without
+            // hitting 45 ms expiry early; if off-tick exit had counted as streak 1, then 3 periodic
+            // deferred releases would reach streak 4 and trip CAN_TX_STALLED.
+            rig_s2.inner_mut().driver.as_mut().unwrap().write().unwrap().tx_mut().discard_pending_tx();
+            for tick in 1..=3 {
+                rig_s2.step();
+                assert!(
+                    rig_s2.inner().safety.state().is_operational(),
+                    "{owner:?}: off-tick exit deferral + {tick} control releases must not trip tx_stall_ticks=4"
+                );
+            }
+            // Bus clears on next tick after discarding aged frames -> recovers cleanly!
+            rig_s2.inner_mut().driver.as_mut().unwrap().write().unwrap().tx_mut().discard_pending_tx();
+            rig_s2.bus.with(|s| s.tx_enobufs = false);
+            for _ in 0..32 {
+                rig_s2.step();
+                if rig_s2.inner().gravity_comp.is_none() {
+                    break;
+                }
+            }
+            assert!(rig_s2.inner().gravity_comp.is_none());
+            assert!(rig_s2.inner().safety.state().is_operational());
+
+            // Also verify `TickOutput::None` with no pending motion resets an active streak:
+            // with tracking enabled, `recovery_suspended = true` produces `TickOutput::None`
+            // while torqued and operational. 2 deferred releases (streak = 2) -> discard pending &
+            // skip output (resets streak to 0) -> 3 deferred releases (ages 0, 20, 40 ms; streak = 3 < 4)
+            // MUST stay operational (without reset, streak would hit 4 on release 2)!
+            let mut jt = armd::model::JointTrackingConfig::rebot_dm();
+            jt.enabled = true;
+            let mut cfg_none = base_cfg();
+            cfg_none.tx_stall_ticks = Some(4);
+            cfg_none.joint_tracking = Some(jt);
+            let mut rig_none = DualRig::new(owner, cfg_none, None);
+            rig_none.bus.with(|s| s.tx_enobufs = true);
+            rig_none.step(); // streak = 1 (< 4)
+            rig_none.step(); // streak = 2 (< 4)
+            assert!(rig_none.inner().safety.state().is_operational());
+            if let Some(d) = rig_none.inner_mut().driver.as_mut() {
+                d.write().unwrap().tx_mut().discard_pending_tx();
+            }
+            rig_none.inner_mut().tracking.recovery_suspended = true;
+            rig_none.inner_mut().tracking.recovery_joints.push((0, std::time::Instant::now()));
+            // Advance 20 ms without pushing fresh feedback (age = 20 ms > recovery since.elapsed()
+            // while still < 250 ms BusLoss), so recovery stays suspended -> TickOutput::None!
+            rig_none.step_dt(0.02, false);
+            rig_none.inner_mut().tracking.recovery_joints.clear();
+            rig_none.inner_mut().tracking.recovery_suspended = false;
+            for tick in 1..=3 {
+                rig_none.step(); // streak = 1, 2, 3 (< 4; ages 0, 20, 40 ms < 45 ms)
+                assert!(
+                    rig_none.inner().safety.state().is_operational(),
+                    "{owner:?}: TickOutput::None without pending motion must reset tx_deferral_streak (tick {tick}): {:?}",
+                    rig_none.inner().safety.fault()
+                );
+            }
+        }
+    }
+}

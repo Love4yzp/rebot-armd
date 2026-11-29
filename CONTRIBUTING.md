@@ -16,8 +16,8 @@ cargo run -- --follower mock     # simulated arm, cockpit at http://localhost:87
 Run these before opening a pull request; CI (`.github/workflows/ci.yml`) runs the same.
 
 ```bash
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --features testing -- -D warnings
+cargo test --features testing
 node scripts/view_ik_selftest.mjs
 node scripts/calib_selftest.mjs
 node tests/test_rpc_error_contract.js
@@ -34,30 +34,33 @@ test binaries; `.config/nextest.toml` holds the profiles.
 
 ```bash
 cargo install cargo-nextest --locked                    # once
-cargo nextest run --workspace --profile quick           # iteration lane: excludes slow integration suites, 10 s slow warning
-cargo nextest run --workspace --profile fast            # day to day (~1375 of ~1550 tests)
-cargo nextest run --workspace                           # every test (test-threads = "num-cpus")
-cargo nextest run --workspace --profile ci              # full suite before a merge, then `cargo test --workspace` once
-cargo nextest run --workspace -j $(( $(nproc) * 2 ))    # more test processes than CPUs (see below)
+cargo nextest run --workspace --features testing --profile quick           # iteration lane: excludes slow integration suites, 10 s slow warning
+cargo nextest run --workspace --features testing --profile fast            # day to day
+cargo nextest run --workspace --features testing                           # every test (test-threads = "num-cpus")
+cargo nextest run --workspace --features testing --profile ci              # full suite before a merge, then `cargo test --workspace --features testing` once
+cargo nextest run --workspace --features testing -j $(( $(nproc) * 2 ))    # more test processes than CPUs (see below)
 ```
 
 - `quick` is the fast iteration lane: it excludes the slow motion, vision, replay and multi-view
-  integration suites (`test_mview_gray_bundle`, `test_ws_replay`, `test_move_path_joint`,
-  `test_place`, `test_grasp`, `test_replay`, `test_poses`, `test_yaw_outward`,
-  `test_teach_sequences`, `test_measure_multiview`, `test_mview_stereo`, `test_calib_hover`,
-  and `test_5dof_place_execution_lateral_target`) and warns after 10 s.
-- `fast` leaves out the ten test binaries that drive simulated motions or the multi-view
-  measurement in real time (`test_grasp`, `test_measure_multiview`, `test_mview_stereo`,
-  `test_mview_gray_bundle`, `test_move_path_joint`, `test_place`, `test_calib_hover`,
-  `test_yaw_outward`, `test_teach_sequences`, `test_poses`). Run `ci` (or the default profile,
+  integration suites (`test_mview_gray_bundle`, `test_ws_replay`, `motion::move_path_joint`,
+  `motion::place`, `test_grasp`, `teach::replay`, `teach::poses`, `motion::yaw_outward`,
+  `teach::teach_sequences`, `test_measure_multiview`, `vision::mview_stereo`, `test_calib_hover`,
+  and `stage3_so_arm101::test_5dof_place_execution_lateral_target`) and warns after 10 s.
+- `fast` leaves out the ten suites that drive simulated motions or the multi-view
+  measurement in real time (`test_grasp`, `test_measure_multiview`, `vision::mview_stereo`,
+  `test_mview_gray_bundle`, `motion::move_path_joint`, `motion::place`, `test_calib_hover`,
+  `motion::yaw_outward`, `teach::teach_sequences`, `teach::poses`). Run `ci` (or the default profile,
   which uses `test-threads = "num-cpus"`) when a change touches grasp, place, measurement,
   calibration hover, replay or motion planning, and before a merge.
 - No profile retries a failing test, except `ci` for the wall-clock-rate tests
-  (`test_damiao_smoothness`, `test_obs_rate`, `test_kincal_timing`, `test_alloc_timing`), which also
+  (`drivers::damiao_smoothness`, `runtime::obs_rate`, `model::kincal_timing`, `test_alloc_timing`), which also
   run one at a time. A test is reported SLOW after 30 s and killed after 3 min.
 - Most of the slow tests wait for 50 Hz simulated motion rather than use the CPU, so more test
   processes than CPUs shorten the run. Measured on spark (20 cores), full run: 117.8 s with
   `-j 20`, 76.6 s with `-j 40`.
+
+Keep suites that write process-global state in separate integration targets when other suites use
+the same state. This includes vision model switches that update `VISION_USE`.
 
 Build settings that keep the test cycle short (in `Cargo.toml` and `.cargo/config.toml`):
 

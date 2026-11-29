@@ -2074,16 +2074,16 @@ impl SafetyManager {
     pub fn latched_fault_detail(&self, kind: FaultKind) -> Option<&LatchedFaultDetail> {
         self.latched_fault_details[kind as usize].as_ref()
     }
-
     /// Sets an arbitrary bit in the latched-kind bitmask for fail-closed unknown-kind tests.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn record_unknown_kind_bit_for_test(&mut self, bit: u16) {
         self.latched_fault_kinds |= bit;
         self.sync_stopped_flag();
     }
-
     /// Empties every preallocated fault-slot pool for deterministic exhaustion tests.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn drain_fault_arc_pool_for_test(&mut self) -> Vec<Arc<SafetyState>> {
         let mut drained = Vec::with_capacity(
             self.fault_arc_pool_len + self.formatted_fault_arc_pool_len + self.joint_limit_arc_pool_len,

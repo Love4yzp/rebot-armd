@@ -1210,9 +1210,9 @@ impl TrackingRuntime {
         self.holding_fallback_pose = false;
         retired
     }
-
     /// Test hook exposing [`Self::invalidate_retiring`] as an opaque drop-deferred token.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn invalidate_retiring_for_test(&mut self) -> impl Sized {
         self.invalidate_retiring()
     }

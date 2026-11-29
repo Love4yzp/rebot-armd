@@ -93,7 +93,7 @@ Not in the profile today:
 Arm model with `Urdf` (`src/urdf.rs`, `src/chain.rs`): the chain `base_link -> tip_link`
 with 1..8 revolute joints; fixed joints are folded in; links that hang off the chain
 (fingers) count for gravity at joint position 0. The chain gives FK, the geometric Jacobian,
-damped-least-squares IK and gravity torques. `tests/test_chain.rs` builds the chain from the
+damped-least-squares IK and gravity torques. `tests/model/chain.rs` builds the chain from the
 B601-DM URDF and compares it with the built-in model over random joint vectors (FK 6e-16 m,
 IK 2e-12 rad, gravity 1e-14 N·m). What each feature needs:
 
@@ -117,7 +117,7 @@ hardware), template [`kits/_template/profile/example_urdf.json`](../kits/_templa
   logged at start and renamed to `<name>.bad-<unix seconds>`.
 
 The official kit ships the B601-DM profile as data,
-`kits/recamera-b601dm/profile/rebot-b601dm.json`; `tests/test_arm_profile.rs` fails when it
+`kits/recamera-b601dm/profile/rebot-b601dm.json`; `tests/test_arm_profile/main.rs` fails when it
 differs from `rebot_dm()`.
 
 ### 2. Perception provider API

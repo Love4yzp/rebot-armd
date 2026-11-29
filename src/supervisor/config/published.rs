@@ -55,10 +55,12 @@ trait PublishedConfigHooks {
 struct NoopPublishedConfigHooks;
 impl PublishedConfigHooks for NoopPublishedConfigHooks {}
 
+#[cfg(any(test, feature = "testing"))]
 struct AfterCaptureOnlyHook<F> {
     after_capture: F,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl<F, Fut> PublishedConfigHooks for AfterCaptureOnlyHook<F>
 where
     F: FnMut(u64) -> Fut,
@@ -69,11 +71,13 @@ where
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct DriverBusyClosureHooks<F1, F2> {
     on_before_driver_borrow: F1,
     on_driver_busy: F2,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl<F1, F2> PublishedConfigHooks for DriverBusyClosureHooks<F1, F2>
 where
     F1: FnMut(),
@@ -88,11 +92,13 @@ where
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 struct CacheCheckClosureHooks<F1, F2> {
     on_before_cache_check: F1,
     on_after_cache_read: F2,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl<F1, Fut1, F2, Fut2> PublishedConfigHooks for CacheCheckClosureHooks<F1, F2>
 where
     F1: FnMut() -> Fut1,
@@ -579,6 +585,7 @@ impl ArmSupervisor {
     /// publish pipeline with a deterministic hook invoked after dropping `SupervisorLock::read()`
     /// and before finalizing/publishing into `PublishedConfigHub`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn published_config_with_after_capture_hook<F, Fut>(
         &self,
         after_capture: F,
@@ -595,6 +602,7 @@ impl ArmSupervisor {
     /// invoked right before borrowing the legacy driver and right after releasing
     /// `SupervisorLock::read()` on `DriverLock::try_lock` `WouldBlock`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn published_config_with_driver_busy_hooks<F1, F2>(
         &self,
         on_before_driver_borrow: F1,
@@ -614,6 +622,7 @@ impl ArmSupervisor {
     /// Test-accessible entry point executing `published_config()` with deterministic async hooks
     /// around the Legacy cache-hit fast path (`on_before_cache_check` and `on_after_cache_read`).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn published_config_with_cache_check_hooks<F1, Fut1, F2, Fut2>(
         &self,
         on_before_cache_check: F1,

@@ -104,3 +104,8 @@ pub use trajectory::{
 
 #[cfg(all(not(target_arch = "wasm32"), target_os = "linux"))]
 pub use transport::SocketCanTransport;
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+#[path = "api/cockpit/assembler/assemble.rs"]
+pub mod cockpit_assembler;

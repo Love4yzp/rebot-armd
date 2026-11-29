@@ -433,6 +433,7 @@ pub(crate) fn spawn_executor(
         exited,
         control_rt_state: std::sync::atomic::AtomicU8::new(RT_STATE_RUNNING),
         _control_exited_cv: control_exited_cv,
+        #[cfg(any(test, feature = "testing"))]
         persist_worker_exited,
         persist_exited_cv,
         shutdown_confirmed: Arc::new(AtomicBool::new(false)),

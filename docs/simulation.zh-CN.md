@@ -50,7 +50,7 @@ cockpit 地址 `http://127.0.0.1:8765/`。`--follower-port` 默认 `udp://127.0.
 
 ```bash
 cargo test --lib sim_driver            # 驱动 + 假 UDP 对端
-cargo test --test test_sim_fk          # armd 正运动学 vs MuJoCo end_link 位姿
+cargo test --features testing --test model sim_fk::          # armd 正运动学 vs MuJoCo end_link 位姿
 cd sim/mujoco && uv run pytest -s      # 仿真器 + armd 端到端，FK fixture 是否最新，sysid 回收
 cd sim/mujoco && uv run pytest -s -m "not slow"   # 跳过约 3.5 分钟的 sysid 回收测试和抓取 / 标定端到端测试
 ```
@@ -219,7 +219,7 @@ scripts/tracking_lead_sim.sh /path/to/rebot-b601dm.json 0.68,0.65,0.71,0.17,0,0,
 scripts/tracking_lead_sim.sh "" "" 0.005 10                   # 所有 lead 关节 max_lead_rad 0.005，RMS 降幅 >= 10 % 即通过
 ```
 
-脚本执行 `cargo test --locked --test test_joint_tracking tracking_lead_b601_joint_move_ab -- --nocapture --exact`（环境变量 `REBOT_TRACKING_PROFILE`、`REBOT_TRACKING_PLANT_TAU`、`REBOT_TRACKING_MAX_LEAD`、`REBOT_TRACKING_MIN_RMS_REDUCTION_PCT`；参数为空时用默认值）。测试调用 `SupervisorInner::tick`（armd 的输出路径），被控对象为逐关节一阶 POS_VEL 滞后 `dq/dt = (q_out − q) / τ`，默认 τ 为 B601-DM 拟合值 J1..J4 0.68、0.65、0.71、0.17 s。`rebot-sim` 不模拟这一滞后（见「未仿真 / 限制」），所以该检查不用 `armd --follower sim`。动作序列：home → A，然后 A → B → A 三次，每次停 3 s；A = (0.255, 0.08, 0.43)，B = (0.255, 0.12, 0.43)，pitch 41°，`yaw: "outward"`，`path: "joint"`，`speed_scale` 0.3；控制周期在 18–26 ms 之间轮换。跟踪关闭、开启各跑一次，按每个 lead 关节输出参考运动期间 q_m − q_d 的 RMS 和峰值（mrad）以及每次停止后 1 s 的误差；按每个臂关节输出关闭 / 开启时的下发速度 |v_out| 与加速度 |a_out| 峰值（由相邻下发帧计算）、|lead| 峰值、每 tick |Δlead| 峰值；以及每次运行的收回 tick 数（`TrackingRuntime::withdrawal_ticks`：lead 候选未通过、改发收回的 tick）。以下任一情况判失败：
+脚本执行 `cargo test --locked --features testing --test model joint_tracking::tracking_lead_b601_joint_move_ab -- --nocapture --exact`（环境变量 `REBOT_TRACKING_PROFILE`、`REBOT_TRACKING_PLANT_TAU`、`REBOT_TRACKING_MAX_LEAD`、`REBOT_TRACKING_MIN_RMS_REDUCTION_PCT`；参数为空时用默认值）。测试调用 `SupervisorInner::tick`（armd 的输出路径），被控对象为逐关节一阶 POS_VEL 滞后 `dq/dt = (q_out − q) / τ`，默认 τ 为 B601-DM 拟合值 J1..J4 0.68、0.65、0.71、0.17 s。`rebot-sim` 不模拟这一滞后（见「未仿真 / 限制」），所以该检查不用 `armd --follower sim`。动作序列：home → A，然后 A → B → A 三次，每次停 3 s；A = (0.255, 0.08, 0.43)，B = (0.255, 0.12, 0.43)，pitch 41°，`yaw: "outward"`，`path: "joint"`，`speed_scale` 0.3；控制周期在 18–26 ms 之间轮换。跟踪关闭、开启各跑一次，按每个 lead 关节输出参考运动期间 q_m − q_d 的 RMS 和峰值（mrad）以及每次停止后 1 s 的误差；按每个臂关节输出关闭 / 开启时的下发速度 |v_out| 与加速度 |a_out| 峰值（由相邻下发帧计算）、|lead| 峰值、每 tick |Δlead| 峰值；以及每次运行的收回 tick 数（`TrackingRuntime::withdrawal_ticks`：lead 候选未通过、改发收回的 tick）。以下任一情况判失败：
 
 - 出现任何故障，或完成的 A ↔ B 动作少于 6 次；
 - 运动 RMS 降幅低于 30 %（或指定的最小值），或峰值误差、终点误差高于跟踪关闭时；
@@ -313,7 +313,7 @@ armd 以 50 Hz 运行：每个周期先读电机反馈，再发送下一个位�
 |---|---|
 | 不限速物理（`rebot-sim --benchmark 20000`） | 36,960 与 37,045 步/秒（2 次） |
 | 实时节拍仿真器（`--stats 2`） | 500.0–500.5 Hz |
-| armd 与 MuJoCo 正运动学一致性（`test_sim_fk`，7 组关节角） | 最大 0.0001 mm、0.0000° |
+| armd 与 MuJoCo 正运动学一致性（`model::sim_fk`，7 组关节角） | 最大 0.0001 mm、0.0000° |
 | 工具朝下 `move_to` [0.30, 0, 0.12]，稳定后 TCP 误差 | 0.02 mm（此前假设 armature 0.05 / 0.01、J7 上限 1.5 N·m 时为 0.04 mm） |
 | 该姿态保持力矩（J1..J7，N·m） | 0.01, 7.06, −5.89, −0.23, 0.00, 0.00, 0.00（此前：0.01, 7.05, −5.90, −0.23, 0.01, 0.00, 0.00） |
 | 以 2.0 rad/s 张开夹爪（应答到完成） | 3.56 s（此前 3.52 s） |

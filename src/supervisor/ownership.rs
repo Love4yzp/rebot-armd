@@ -451,6 +451,7 @@ impl ArmSupervisor {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_fail_drop_safe_hold_spawn_for_test(&self, fail: bool) {
         self.fail_drop_safe_hold_spawn.store(fail, Ordering::Release);
     }

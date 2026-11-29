@@ -3545,10 +3545,10 @@ impl<O: CoreOps> ReleaseFixture<O> {
         self.clock.advance(fixture_deadline.saturating_duration_since(self.clock.now()));
         report
     }
-
     /// Test helper: explicitly run one Window-2 sub-release transition wake at an arbitrary
     /// deterministic clock instant (used to reproduce sub-release repeat-disable wake timing).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn service_wake_at_clock(
         &mut self,
         now_fn: impl FnMut() -> Instant,

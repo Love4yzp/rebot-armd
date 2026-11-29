@@ -35,4 +35,4 @@ if [ $# -ge 4 ] && [ -n "$4" ]; then
     export REBOT_TRACKING_MIN_RMS_REDUCTION_PCT
 fi
 cd "$HERE/.."
-exec timeout 1800 cargo test --locked --test test_joint_tracking tracking_lead_b601_joint_move_ab -- --nocapture --exact
+exec timeout 1800 cargo test --locked --features testing --test model joint_tracking::tracking_lead_b601_joint_move_ab -- --nocapture --exact

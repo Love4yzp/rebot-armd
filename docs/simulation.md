@@ -50,7 +50,7 @@ Open the cockpit at `http://127.0.0.1:8765/`. `--follower-port` defaults to `udp
 
 ```bash
 cargo test --lib sim_driver            # driver against a fake UDP peer
-cargo test --test test_sim_fk          # armd FK vs MuJoCo end_link poses
+cargo test --features testing --test model sim_fk::          # armd FK vs MuJoCo end_link poses
 cd sim/mujoco && uv run pytest -s      # simulator + armd end to end, FK fixture current, sysid recovery
 cd sim/mujoco && uv run pytest -s -m "not slow"   # without the 3.5 min sysid recovery test and the grasp / calibration e2e
 ```
@@ -219,7 +219,7 @@ scripts/tracking_lead_sim.sh /path/to/rebot-b601dm.json 0.68,0.65,0.71,0.17,0,0,
 scripts/tracking_lead_sim.sh "" "" 0.005 10                   # max_lead_rad 0.005 for every lead joint, pass at >= 10 % RMS reduction
 ```
 
-The script runs `cargo test --locked --test test_joint_tracking tracking_lead_b601_joint_move_ab -- --nocapture --exact` (`REBOT_TRACKING_PROFILE`, `REBOT_TRACKING_PLANT_TAU`, `REBOT_TRACKING_MAX_LEAD`, `REBOT_TRACKING_MIN_RMS_REDUCTION_PCT`; an empty argument keeps the default). The test drives `SupervisorInner::tick` (the output path of armd) with a first-order POS_VEL lag plant, `dq/dt = (q_out − q) / τ` per joint; the default τ are the B601-DM fits J1..J4 0.68, 0.65, 0.71, 0.17 s. `rebot-sim` does not model this lag (see "Not simulated"), so the check does not use `armd --follower sim`. Sequence: home → A, then A → B → A three times with 3 s holds, A = (0.255, 0.08, 0.43), B = (0.255, 0.12, 0.43), pitch 41°, `yaw: "outward"`, `path: "joint"`, `speed_scale` 0.3; tick periods cycle through 18–26 ms. It runs once with tracking off and once on, prints per lead joint the moving RMS and peak of q_m − q_d (mrad, while the reference moves) and the error 1 s after each stop; per arm joint, off and on, the peak issued velocity |v_out| and acceleration |a_out| (from consecutive issued frames), peak |lead| and peak |Δlead| per tick; and the withdrawal ticks of each run (`TrackingRuntime::withdrawal_ticks`: ticks whose output was the lead withdrawal after the lead candidate failed). It fails on:
+The script runs `cargo test --locked --features testing --test model joint_tracking::tracking_lead_b601_joint_move_ab -- --nocapture --exact` (`REBOT_TRACKING_PROFILE`, `REBOT_TRACKING_PLANT_TAU`, `REBOT_TRACKING_MAX_LEAD`, `REBOT_TRACKING_MIN_RMS_REDUCTION_PCT`; an empty argument keeps the default). The test drives `SupervisorInner::tick` (the output path of armd) with a first-order POS_VEL lag plant, `dq/dt = (q_out − q) / τ` per joint; the default τ are the B601-DM fits J1..J4 0.68, 0.65, 0.71, 0.17 s. `rebot-sim` does not model this lag (see "Not simulated"), so the check does not use `armd --follower sim`. Sequence: home → A, then A → B → A three times with 3 s holds, A = (0.255, 0.08, 0.43), B = (0.255, 0.12, 0.43), pitch 41°, `yaw: "outward"`, `path: "joint"`, `speed_scale` 0.3; tick periods cycle through 18–26 ms. It runs once with tracking off and once on, prints per lead joint the moving RMS and peak of q_m − q_d (mrad, while the reference moves) and the error 1 s after each stop; per arm joint, off and on, the peak issued velocity |v_out| and acceleration |a_out| (from consecutive issued frames), peak |lead| and peak |Δlead| per tick; and the withdrawal ticks of each run (`TrackingRuntime::withdrawal_ticks`: ticks whose output was the lead withdrawal after the lead candidate failed). It fails on:
 
 - any fault, or fewer than six completed A ↔ B moves;
 - a moving-RMS reduction below 30 % (or the given minimum), a higher peak error, or a higher endpoint error than with tracking off;
@@ -313,7 +313,7 @@ Host spark-6124 (aarch64, Cortex-X925, 20 cores), MuJoCo 4.0.0, Python 3.13:
 |---|---|
 | unpaced physics (`rebot-sim --benchmark 20000`) | 36,960 and 37,045 steps/s (2 runs) |
 | paced simulator (`--stats 2`) | 500.0–500.5 Hz |
-| FK agreement armd vs MuJoCo (`test_sim_fk`, 7 joint vectors) | worst 0.0001 mm, 0.0000° |
+| FK agreement armd vs MuJoCo (`model::sim_fk`, 7 joint vectors) | worst 0.0001 mm, 0.0000° |
 | `move_to` [0.30, 0, 0.12] tool down, TCP error after settle | 0.02 mm (0.04 mm with the earlier assumed armature 0.05 / 0.01 and J7 limit 1.5 N·m) |
 | hold torques at that pose (J1..J7, N·m) | 0.01, 7.06, −5.89, −0.23, 0.00, 0.00, 0.00 (before: 0.01, 7.05, −5.90, −0.23, 0.01, 0.00, 0.00) |
 | gripper open at 2.0 rad/s (ack to done) | 3.56 s (before: 3.52 s) |

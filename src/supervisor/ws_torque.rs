@@ -314,6 +314,7 @@ impl ArmSupervisor {
                 req::MotionKind::Park => "/api/v1/motion/unload",
             });
             self.check_legacy_under_guard(&inner)?;
+            #[cfg(any(test, feature = "testing"))]
             if let Some(hook) = inner.before_install_hook.take() { hook(&mut inner); }
             let plan = prepared?;
             let res = match request.kind {

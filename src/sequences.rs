@@ -2,8 +2,11 @@
 //! References are by id (poses: [`crate::poses::NamedPose::id`], episodes: the episode id);
 //! a referenced pose or episode cannot be deleted (IN_USE).
 use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "testing"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+#[cfg(any(test, feature = "testing"))]
+use std::sync::{mpsc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1033,14 +1036,18 @@ pub fn begin_macro_spec(
     spec
 }
 
+#[cfg(any(test, feature = "testing"))]
 type CleanupPauseHook = (String, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+#[cfg(any(test, feature = "testing"))]
 static TEST_CLEANUP_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "testing"))]
 static TEST_CLEANUP_PAUSE: OnceLock<std::sync::Mutex<Option<CleanupPauseHook>>> = OnceLock::new();
 
 /// Test hook: pauses `cleanup()` for `sequence_id` immediately after the sequence action reaches
 /// its terminal state and before `sequences.pins` is cleared, signalling `entered_rx` when paused
 /// until `release_tx` is signalled or dropped.
 #[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub fn arm_test_cleanup_pause(sequence_id: String) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
     let (entered_tx, entered_rx) = mpsc::sync_channel(1);
     let (release_tx, release_rx) = mpsc::sync_channel(1);
@@ -1052,6 +1059,7 @@ pub fn arm_test_cleanup_pause(sequence_id: String) -> (mpsc::Receiver<()>, mpsc:
 
 /// Clears any armed [`arm_test_cleanup_pause`] hook (for RAII test cleanup).
 #[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub fn clear_test_cleanup_pause() {
     TEST_CLEANUP_PAUSE_ARMED.store(false, Ordering::Release);
     if let Some(slot) = TEST_CLEANUP_PAUSE.get() {
@@ -1059,6 +1067,7 @@ pub fn clear_test_cleanup_pause() {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 async fn maybe_pause_test_cleanup(sequence_id: &str) {
     if !TEST_CLEANUP_PAUSE_ARMED.load(Ordering::Acquire) {
         return;
@@ -1345,11 +1354,13 @@ async fn begin_executor_inner(
 async fn cleanup(
     sup: &Arc<ArmSupervisor>,
     id: u64,
+    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
     sequence_id: &str,
     stamp: crate::supervisor::AdmissionStamp,
     deadline: Instant,
     panic: Option<String>,
 ) {
+    #[cfg(any(test, feature = "testing"))]
     maybe_pause_test_cleanup(sequence_id).await;
     if sup.owner_mode() == crate::supervisor::OWNER_EXECUTOR {
         let owner = crate::teach::RecorderOwner::Sequence { action_id: id };

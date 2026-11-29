@@ -460,8 +460,10 @@ pub(super) async fn complete_pending_motion(
         let snap_for_plan = snapshot.clone();
         let req_for_plan = request.clone();
         let cancel = worker_closing.clone();
+        #[cfg(any(test, feature = "testing"))]
         let plan_conn = recv_connection.to_string();
         let planned = tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "testing"))]
             maybe_pause_blocking_plan(&plan_conn);
             if cancel.load(Ordering::Acquire) { return None; }
             let res = req::prepare_motion(&snap_for_plan, &req_for_plan);
@@ -491,6 +493,7 @@ pub(super) async fn complete_pending_motion(
             } else if inner.detached {
                 InstallStep::Detached
             } else {
+                #[cfg(any(test, feature = "testing"))]
                 if let Some(hook) = inner.before_install_hook.take() { hook(&mut inner); }
                 if recv_generation.load(Ordering::SeqCst) != generation || !inner.validate_servo_lease(recv_connection, generation) {
                     InstallStep::LeaseLost { epoch: inner.safety.epoch_id() }
@@ -608,6 +611,7 @@ fn spawn_park_continuation(
     epoch: u64,
     request_stop_gen: u64,
     deadline: Instant,
+    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
     connection_id: String,
     notify: Arc<tokio::sync::Notify>,
     supervisor: Arc<ArmSupervisor>,
@@ -663,8 +667,10 @@ fn spawn_park_continuation(
                 supervisor.hub().set_legacy_motion_config_if_newer(Arc::clone(&snap.config));
             }
             let cancel = closing.clone();
+            #[cfg(any(test, feature = "testing"))]
             let plan_conn = connection_id.clone();
             let planned = tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "testing"))]
                 maybe_pause_blocking_plan(&plan_conn);
                 if cancel.load(Ordering::Acquire) { return None; }
                 Some(req::prepare_motion(&snap, &req::MotionRequest::park()))
@@ -1160,8 +1166,10 @@ pub(super) async fn handle_executor_ws_motion(
         let config_revision = plan_snap.workspace_revision;
         let req_for_plan = request.clone();
         let cancel = Arc::clone(worker_closing);
+        #[cfg(any(test, feature = "testing"))]
         let plan_conn = recv_connection.to_string();
         let planned = tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "testing"))]
             maybe_pause_blocking_plan(&plan_conn);
             if cancel.load(Ordering::Acquire) {
                 return None;

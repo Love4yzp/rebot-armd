@@ -104,9 +104,11 @@ struct Shared {
 /// Opaque test handle allowing another thread to hold `SimArmDriver`'s internal RX mutex
 /// to verify that RT releases never block behind `armd-sim-rx`.
 #[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub struct SimRxLockHandle(Arc<Mutex<Shared>>);
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 impl SimRxLockHandle {
     pub fn lock(&self) -> impl Drop + '_ {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,8 +118,10 @@ impl SimRxLockHandle {
 /// Opaque test guard simulating `armd-sim-rx` paused inside its keepalive send window,
 /// verifying that `set_rt_mode(true)` sleeps on the condvar rather than busy-yielding.
 #[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub struct SimRxKeepaliveGuard(Arc<(Mutex<bool>, Condvar)>);
 
+#[cfg(any(test, feature = "testing"))]
 impl Drop for SimRxKeepaliveGuard {
     fn drop(&mut self) {
         let mut active = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
@@ -333,6 +337,7 @@ impl SimArmDriver {
     /// Installs a deterministic test hook invoked inside `send_ref` right after serialization and
     /// immediately before the final E-stop send gate + `send_nonblocking`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_before_send_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         self.before_send_hook = hook;
     }
@@ -350,6 +355,7 @@ impl SimArmDriver {
     /// Test helper: cloneable handle to the internal RX shared mutex so another thread can hold
     /// it while RT releases execute (proving strictly non-blocking RT reads).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_rx_lock_handle(&self) -> SimRxLockHandle {
         SimRxLockHandle(Arc::clone(&self.shared))
     }
@@ -357,6 +363,7 @@ impl SimArmDriver {
     /// Test helper: mark the RX keepalive handshake active until the returned guard drops, so tests
     /// can verify `set_rt_mode(true)` waits cleanly on the condvar without spinning.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_hold_rx_keepalive(&self) -> SimRxKeepaliveGuard {
         let mut active = self.rx_keepalive_sync.0.lock().unwrap_or_else(|e| e.into_inner());
         *active = true;

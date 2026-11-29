@@ -73,7 +73,7 @@ rebot-armd 分三层。核心可在任何受支持的控制器上运行；套件
 
 - 内置 URDF 校验：使用 `RebotDevArm` 时模型编译在 armd 内，armd 在固定路径（`assets/`、`/usr/share/rebot-teleop/assets/`、`/usr/share/rebot-teleop/`）校验 `reBot-DevArm_gripper.urdf` 的 sha256；reCamera 套件的 deb 负责安装该文件。该路径不是 profile 字段；需要从自定路径读取 URDF 的 profile 使用 `Urdf` + `urdf`。
 
-`Urdf` 的手臂模型（`src/urdf.rs`、`src/chain.rs`）：`base_link -> tip_link` 的链，含 1..8 个转动关节；固定关节并入相邻变换；挂在链外的连杆（手指）按关节位置 0 计入重力。链提供 FK、几何雅可比、阻尼最小二乘 IK 和重力力矩。`tests/test_chain.rs` 用 B601-DM 的 URDF 建链，在随机关节向量上与内置模型对比（FK 6e-16 m，IK 2e-12 rad，重力 1e-14 N·m）。各功能的要求：
+`Urdf` 的手臂模型（`src/urdf.rs`、`src/chain.rs`）：`base_link -> tip_link` 的链，含 1..8 个转动关节；固定关节并入相邻变换；挂在链外的连杆（手指）按关节位置 0 计入重力。链提供 FK、几何雅可比、阻尼最小二乘 IK 和重力力矩。`tests/model/chain.rs` 用 B601-DM 的 URDF 建链，在随机关节向量上与内置模型对比（FK 6e-16 m，IK 2e-12 rad，重力 1e-14 N·m）。各功能的要求：
 
 | 功能 | 要求 |
 |---|---|
@@ -85,7 +85,7 @@ tip 坐标系是工作空间检查点和笛卡尔目标所在的坐标系；使�
 - 抓取设置也可来自 `ARMD_GRASP_SETUP`（运行时修改并持久化）。
 - 运行时禁入盒（`ARMD_KEEPOUT`，默认 `/userdata/rebot-teleop/keepout.json`）存在时追加到 `workspace.keepout_boxes`（不能删除 profile 中的禁入盒）；命名姿态保存在 `ARMD_POSES`（默认 `/userdata/rebot-teleop/poses.json`）；运行时碰撞保护设置保存在 `ARMD_COLLISION`（默认 `/userdata/rebot-teleop/collision.json`），存在时替换 `collision.enabled`。这些文件由单个写入线程按顺序写入（唯一临时文件、fsync、重命名、目录 fsync；旧状态不会覆盖新状态）；启动时文件无效则记录日志并重命名为 `<name>.bad-<unix 秒>`。
 
-官方套件把 B601-DM profile 以数据形式提供：`kits/recamera-b601dm/profile/rebot-b601dm.json`；与 `rebot_dm()` 不一致时 `tests/test_arm_profile.rs` 失败。
+官方套件把 B601-DM profile 以数据形式提供：`kits/recamera-b601dm/profile/rebot-b601dm.json`；与 `rebot_dm()` 不一致时 `tests/test_arm_profile/main.rs` 失败。
 
 ### 2. 感知服务 API
 

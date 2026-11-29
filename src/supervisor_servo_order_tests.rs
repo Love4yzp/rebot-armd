@@ -267,7 +267,7 @@ fn report(name: &str, d: f32, w: &Worst) {
 }
 
 /// Bound on the lead excess: one tick of travel at the servo speed cap (the stepper brakes
-/// towards meas + lead and may pass it by one step), as in tests/test_servo_guard.rs EPS.
+/// towards meas + lead and may pass it by one step), as in tests/motion/servo_guard.rs EPS.
 fn lead_tol(config: &ArmConfig) -> f32 {
     config.servo_limits().iter().take(6).map(|l| l.max_velocity).fold(0.0, f32::max) * 0.1
 }

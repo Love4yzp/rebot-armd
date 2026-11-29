@@ -83,7 +83,7 @@
 | 平台 | 状态 |
 |---|---|
 | Seeed reCamera（SG2002，RISC-V，musl 静态编译）+ B4 CAN 底板 | 已用 reBot B601-DM 真机验证（参考平台） |
-| x86_64 Linux | CI 中可编译并通过 `cargo test`（使用 `mock` 从动臂）；未接真机运行 |
+| x86_64 Linux | CI 中可编译并通过 `cargo test --features testing`（使用 `mock` 从动臂）；未接真机运行 |
 | 其他带 SocketCAN 接口（例如显示为 `can0` 的 USB-CAN 适配器）或串口总线的 Linux 主机 | 按代码应可运行；未验证 |
 
 ### 机械臂
@@ -120,7 +120,7 @@ ARMD_DETECTOR_URL=http://127.0.0.1:8090 cargo run --bin armd -- --follower sim \
 
 不加 `--camera` 时仿真器只运行物理（`uv run rebot-sim --port 47600 --headless`）。依赖、选项、通信协议和仿真实测结果见 [docs/simulation.zh-CN.md](docs/simulation.zh-CN.md)。
 
-验证中驱动的协议编码由单元测试覆盖（`tests/test_protocol_vectors.rs`、`tests/test_driver_capabilities.rs`）。它们使用通用 6 关节 profile，没有运动学和工作空间，笛卡尔动作返回 `UNSUPPORTED`。达妙驱动另有带重力前馈的 MIT 模式，但只能在代码中启用（`DamiaoArmDriver::with_control_mode`），命令行和 profile 都不能选择。重力补偿模式在运行时把 J1–J6 切到 MIT 再切回（见[网页驾驶舱](#网页驾驶舱)），该切换已在 B601-DM 上实机验证。
+验证中驱动的协议编码由单元测试覆盖（`tests/api/protocol_vectors.rs`、`tests/drivers/driver_capabilities.rs`）。它们使用通用 6 关节 profile，没有运动学和工作空间，笛卡尔动作返回 `UNSUPPORTED`。达妙驱动另有带重力前馈的 MIT 模式，但只能在代码中启用（`DamiaoArmDriver::with_control_mode`），命令行和 profile 都不能选择。重力补偿模式在运行时把 J1–J6 切到 MIT 再切回（见[网页驾驶舱](#网页驾驶舱)），该切换已在 B601-DM 上实机验证。
 
 其他机械臂可以从 profile 指定的 URDF 获取运动学和重力模型（`"kinematics": "Urdf"`，字段 `urdf`、`chain`；见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)）。`profiles/rebot_b601_rs.json` 为 B601-RS 提供这样的 profile（`--follower rebot-rs --config profiles/rebot_b601_rs.json`）：FK 和重力在测试中与 RS 的 MuJoCo 模型和 URDF 对比；关节方向、零位偏置、限位和质量未在真实机械臂上验证。它有 6 个手臂关节、没有夹爪关节，因此有工作空间检查和重力模型，没有笛卡尔动作。
 
@@ -202,7 +202,7 @@ armd 通过 `http://127.0.0.1:8090` 访问视觉进程（可用 `ARMD_DETECTOR_U
 
 ```bash
 cargo build --release
-cargo test
+cargo test --features testing
 
 # 用仿真机械臂运行，然后打开 http://localhost:8765/
 cargo run --release -- --follower mock
@@ -408,11 +408,11 @@ curl -X DELETE http://192.168.42.1:8765/api/v1/dataset/episodes/episode_001
 
 片段保存为片段目录下的 `<episode_id>.parquet` 与 sidecar `<episode_id>.json`（见[示教](#示教片段录制归属序列)）：目录由 `--episodes-dir`（或 `$ARMD_EPISODES_DIR`）指定，`/userdata` 存在时默认 `/userdata/rebot-teleop/episodes`，否则为工作目录下的 `./data/episodes`；`off` 关闭录制与回放。片段 id 须匹配 `^[A-Za-z0-9_-]{1,64}$`（默认为新的 ULID），已存在的 id 返回 `409 EPISODE_EXISTS`。`output_path` 必须指向该目录下的 `<id>.parquet`，否则返回 `400 INVALID_OUTPUT_PATH`。目录达到 500 个文件或 200 MB 时，开始和保存录制返回 `507 EPISODES_FULL`，磁盘空闲空间少于 200 MB 时开始录制返回 `507 RECORD_NO_SPACE`；保存被拒绝时录制保留，删除片段后可再保存。列名沿用 LeRobot 的命名，但 armd 每个片段写一个普通 Parquet 文件，不是 LeRobot 数据集（没有 `meta/` 文件、片段与帧索引，也没有相机画面）。本仓库不提供转换为 LeRobot 数据集的工具，也未测试用它训练。
 
-**回放。** WS 动作 `/api/v1/action/replay` `{"episode", "speed": 0.5 | 1.0, "gripper": true}`（需租约）先以规划关节运动移动到录制的第一帧，再跟随按控制频率重采样的实测角度（`observation.state`）。运动前 armd 检查每一帧的关节限位、工作空间与禁入盒，以及所选回放速度下各关节速度是否超过规划运动限速（B601-DM 为 0.45 rad/s）；不通过时以错误码拒绝（`REPLAY_TOO_FAST` 给出关节和可通过的最高回放速度）。录制中、重力补偿中、碰撞保护中或其他运动进行中拒绝回放；停止、急停和租约丢失会结束回放。用其他关节零位录制的片段返回 `DATA_STALE`，除非传 `allow_stale: true`。规则见 [动作接口](docs/agent_action_api.md#replay--回放) 与 [安全契约](docs/control_safety_contract.md#episode-replay--片段回放)。已在仿真中测试（`tests/test_replay.rs`），尚未在机械臂上运行。
+**回放。** WS 动作 `/api/v1/action/replay` `{"episode", "speed": 0.5 | 1.0, "gripper": true}`（需租约）先以规划关节运动移动到录制的第一帧，再跟随按控制频率重采样的实测角度（`observation.state`）。运动前 armd 检查每一帧的关节限位、工作空间与禁入盒，以及所选回放速度下各关节速度是否超过规划运动限速（B601-DM 为 0.45 rad/s）；不通过时以错误码拒绝（`REPLAY_TOO_FAST` 给出关节和可通过的最高回放速度）。录制中、重力补偿中、碰撞保护中或其他运动进行中拒绝回放；停止、急停和租约丢失会结束回放。用其他关节零位录制的片段返回 `DATA_STALE`，除非传 `allow_stale: true`。规则见 [动作接口](docs/agent_action_api.md#replay--回放) 与 [安全契约](docs/control_safety_contract.md#episode-replay--片段回放)。已在仿真中测试（`tests/teach/replay.rs`），尚未在机械臂上运行。
 
 ## 示教：片段、录制归属、序列
 
-`capabilities.teach` = `{"version": 1, "episodes": true, "sequences": true}`（capabilities 版本 11）。完整规则见 [动作接口「示教 v1」](docs/agent_action_api.md#teach-v1-episodes-recording-sequences--示教-v1片段录制序列)。已用 mock follower 测试（`tests/test_teach_episodes.rs`、`tests/test_teach_sequences.rs`），尚未在机械臂上运行。
+`capabilities.teach` = `{"version": 1, "episodes": true, "sequences": true}`（capabilities 版本 11）。完整规则见 [动作接口「示教 v1」](docs/agent_action_api.md#teach-v1-episodes-recording-sequences--示教-v1片段录制序列)。已用 mock follower 测试（`tests/teach/teach_episodes.rs`、`tests/teach/teach_sequences.rs`），尚未在机械臂上运行。
 
 **片段。** 每个片段不可修改：`<id>.parquet`（带 armd 单调时钟时间戳的实测采样，不重采样）与 `<id>.json`（数据集、任务、来源、结果、关节名、`units: "rad"`、录制时的关节零位、profile 与 armd 版本）。数据集（`datasets.json`，默认 `default`）用于分组。录制后某关节零位变化超过 0.5° 时片段标记为 `stale`。启动时 armd 删除未写完的临时文件，用 parquet 尾部元数据恢复崩溃时丢失的 sidecar，并收编 teach v1 之前录制的片段。
 
@@ -511,11 +511,11 @@ armd 驱动的真实机械臂有足以伤人和损坏物品的力量。使用风
 ## 开发
 
 ```bash
-cargo test                                  # 316 个测试（2 个 ignored），使用仿真机械臂，不需要硬件
-cargo nextest run --workspace --profile quick  # 迭代快速通道：排除慢集成套件并设 10 s 慢测警告
-cargo nextest run --workspace --profile fast   # 日常快速通道（cargo-nextest；见 CONTRIBUTING.md「Faster test runs」）
-cargo nextest run --workspace --profile ci     # 全量测试，合并前运行（default profile 默认 test-threads = "num-cpus"）
-cargo clippy --all-targets -- -D warnings
+cargo test --features testing                                  # 使用仿真机械臂运行集成测试
+cargo nextest run --workspace --features testing --profile quick  # 迭代快速通道：排除慢集成套件并设 10 s 慢测警告
+cargo nextest run --workspace --features testing --profile fast   # 日常快速通道（cargo-nextest；见 CONTRIBUTING.md「Faster test runs」）
+cargo nextest run --workspace --features testing --profile ci     # 全量测试，合并前运行（default profile 默认 test-threads = "num-cpus"）
+cargo clippy --all-targets --features testing -- -D warnings
 node scripts/view_ik_selftest.mjs          # 驾驶舱视角坐标系 IK
 node scripts/calib_selftest.mjs            # 驾驶舱手眼标定（c 部分需要 ../rebot-companion 和 uv）
 node scripts/calib_wizard_selftest.mjs     # 相机标定向导的求解器与位姿生成（合成数据）
@@ -523,7 +523,7 @@ node scripts/kincal_selftest.mjs           # 精校求解器（合成数据；�
 node tests/test_rpc_error_contract.js      # 驾驶舱 RPC 错误处理
 ```
 
-CI（`.github/workflows/ci.yml`）运行以上检查，并对套件 init 脚本执行 `sh -n`。未强制 `cargo fmt --check`：代码尚未按 rustfmt 格式化。RISC-V 交叉编译不在 CI 中，因为它需要 SG2002 工具链的库文件。`test_damiao_smoothness::stale_posvel_gripper_recovery_uses_posvel_frame` 对时序敏感，机器负载高时可能失败，重跑即可。
+CI（`.github/workflows/ci.yml`）运行以上检查，并对套件 init 脚本执行 `sh -n`。未强制 `cargo fmt --check`：代码尚未按 rustfmt 格式化。RISC-V 交叉编译不在 CI 中，因为它需要 SG2002 工具链的库文件。`drivers::damiao_smoothness::stale_posvel_gripper_recovery_uses_posvel_frame` 对时序敏感，机器负载高时可能失败，重跑即可。
 
 Playwright 脚本（`scripts/*_shots.mjs`、`scripts/ux_walkthrough.mjs`、`tests/test_*_playwright.js`、`tests/test_single_origin_e2e.js`）用于驾驶舱截图；需要 Playwright（可用 `PLAYWRIGHT=<模块路径>` 指定）和 Chromium（`CHROME=<路径>`），部分脚本需要运行中的 armd。`scripts/devplat_shots.mjs`（故障说明、碰撞保护、点位）不需要 armd，需要 Playwright 1.48 或更高版本。`scripts/*_shots.mjs` 写到 `.cache/`（或 `OUT`），`tests/*.js` 写到 `tests/artifacts/`，两者都已被 git 忽略。`scripts/` 中的 Python 脚本用于台架诊断：有的直接向电机发送 CAN 帧，有的通过 API 驱动运行中的 armd。只在机械臂有支撑、工作区已清空时运行。
 

@@ -11,7 +11,7 @@
 //! The built-in B601-DM model (`kinematics.rs`, `gravity.rs`) stays the default ([`ArmModel`]
 //! maps motor to model angles there with the profile's `model_offsets_rad`); this module
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
-//! `tests/test_chain.rs` checks that a chain built from the DM URDF reproduces the built-in
+//! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
 pub mod workspace_certificate;
 pub use workspace_certificate::{

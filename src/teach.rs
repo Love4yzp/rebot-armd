@@ -376,6 +376,7 @@ impl ExecutorRecorder {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn lock_for_test(&self) -> impl Drop + '_ {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1977,6 +1978,7 @@ impl ArmSupervisor {
     /// Save with a caller-supplied parquet writer (tests). The lock is held only to move the
     /// frames out and to record the outcome; the write runs on a blocking thread.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn save_recording_with<W>(&self, write: W) -> Result<PathBuf, ArmError>
     where
         W: FnOnce(&Path, &[RecordFrame]) -> Result<(), ParquetRecordingError> + Send + 'static,

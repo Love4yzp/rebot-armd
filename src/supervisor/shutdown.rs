@@ -49,6 +49,7 @@ impl ArmSupervisor {
     /// release, and channel handoff before `rx.recv_timeout` triggers `TimedOut`.
     /// Explicit test-only authorization hook for legacy `ProcessExit` protective disable tests.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn authorize_process_exit_for_test(&self) {
         self.process_exit_requested.store(true, Ordering::Release);
     }
@@ -432,12 +433,14 @@ impl ArmSupervisor {
     /// Test-only hook: holds the ACK-drain `estop_reg` mutex so tests can prove the WS reader
     /// E-stop path latches and increments `requested_estop_count` purely via lock-free atomics.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_lock_estop_registry(&self) -> impl Drop + '_ {
         self.estop_reg.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Test-only accessor for the monotonic lock-free E-stop request counter.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_requested_estop_count(&self) -> u64 {
         self.requested_estop_count.load(Ordering::SeqCst)
     }

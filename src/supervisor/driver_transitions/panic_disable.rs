@@ -16,6 +16,7 @@ impl SupervisorInner {
 
     /// Explicit test-only ProcessExit authorization on `SupervisorInner` (DRV-F1 B7).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn authorize_process_exit_for_test(&mut self) {
         self.process_exit_authorized = true;
     }

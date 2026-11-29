@@ -971,6 +971,7 @@ impl SupervisorInner {
     /// Test hook exposing [`Self::rt_step_cert_or_sweep`] directly for differential testing (T3).
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_rt_step_cert_or_sweep(
         eval: &crate::chain::WorkspaceEvaluator<'_>,
         a: &[f32],
@@ -996,6 +997,7 @@ impl SupervisorInner {
     /// Test hook clearing both `workspace_violation` and `workspace_violation_spare` to verify F7
     /// (zero RT allocations even when both refusal detail buffers are absent).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn clear_workspace_violation_buffers_for_test(&mut self) {
         self.workspace_violation = None;
         self.workspace_violation_spare = None;

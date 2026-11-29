@@ -1,9 +1,9 @@
 # cargo-nextest configuration (https://nexte.st). Install: `cargo install cargo-nextest --locked`.
 #
-#   cargo nextest run --workspace                  # every test, one process per test
-#   cargo nextest run --workspace --profile quick  # iteration: excludes slow motion/vision/replay integration suites
-#   cargo nextest run --workspace --profile fast   # day-to-day: without the slow motion/vision binaries
-#   cargo nextest run --workspace --profile ci     # full suite before a merge (and `cargo test --workspace` once)
+#   cargo nextest run --workspace --features testing                  # every test, one process per test
+#   cargo nextest run --workspace --features testing --profile quick  # iteration: excludes slow motion/vision/replay integration suites
+#   cargo nextest run --workspace --features testing --profile fast   # day-to-day: without the slow motion/vision binaries
+#   cargo nextest run --workspace --features testing --profile ci     # full suite before a merge (and `cargo test --workspace --features testing` once)
 #
 # Each test runs in its own process, so tests of one binary do not share statics or env vars.
 
@@ -28,11 +28,11 @@ junit = { path = "junit.xml" }
 # early on slow tests (10 s). Keep `ci` (or default) for full verification before merging.
 [profile.quick]
 default-filter = """
-not (binary(test_mview_gray_bundle) | binary(test_ws_replay) | binary(test_move_path_joint)
-     | binary(test_place) | binary(test_grasp) | binary(test_replay) | binary(test_poses)
-     | binary(test_yaw_outward) | binary(test_teach_sequences) | binary(test_measure_multiview)
-     | binary(test_mview_stereo) | binary(test_calib_hover)
-     | test(=test_5dof_place_execution_lateral_target))
+not (binary(=test_mview_gray_bundle) | binary(=test_ws_replay) | (binary(=motion) & test(/^move_path_joint::/))
+     | (binary(=motion) & test(/^place::/)) | binary(=test_grasp) | (binary(=teach) & test(/^replay::/)) | (binary(=teach) & test(/^poses::/))
+     | (binary(=motion) & test(/^yaw_outward::/)) | (binary(=teach) & test(/^teach_sequences::/)) | binary(=test_measure_multiview)
+     | (binary(=vision) & test(/^mview_stereo::/)) | binary(=test_calib_hover)
+     | test(=stage3_so_arm101::test_5dof_place_execution_lateral_target))
 """
 retries = 0
 fail-fast = true
@@ -45,10 +45,10 @@ final-status-level = "slow"
 # planning, and always before a merge.
 [profile.fast]
 default-filter = """
-not (binary(test_grasp) | binary(test_measure_multiview) | binary(test_mview_stereo)
-     | binary(test_mview_gray_bundle) | binary(test_move_path_joint) | binary(test_place)
-     | binary(test_calib_hover) | binary(test_yaw_outward) | binary(test_teach_sequences)
-     | binary(test_poses))
+not (binary(=test_grasp) | binary(=test_measure_multiview) | (binary(=vision) & test(/^mview_stereo::/))
+     | binary(=test_mview_gray_bundle) | (binary(=motion) & test(/^move_path_joint::/)) | (binary(=motion) & test(/^place::/))
+     | binary(=test_calib_hover) | (binary(=motion) & test(/^yaw_outward::/)) | (binary(=teach) & test(/^teach_sequences::/))
+     | (binary(=teach) & test(/^poses::/)))
 """
 retries = 0
 fail-fast = true
@@ -63,27 +63,27 @@ armd-process = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = """
-binary(test_damiao_smoothness) | binary(test_obs_rate) | binary(test_kincal_timing)
-| binary(test_alloc_timing)
-| (binary(test_rt_m_motion) & (test(=legacy_home_and_jog_write_lock_hold_under_2ms_with_no_in_lock_fallback) | test(=m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_alloc)))
-| (binary(test_rt_s_servo) & test(=b2_m1_executor_large_workspace_32_endpoints_keepout_refusal_and_config_commit_zero_alloc))
+(binary(=drivers) & test(/^damiao_smoothness::/)) | (binary(=runtime) & test(/^obs_rate::/)) | (binary(=model) & test(/^kincal_timing::/))
+| binary(=test_alloc_timing)
+| (binary(=test_rt_m_motion) & (test(=legacy_home_and_jog_write_lock_hold_under_2ms_with_no_in_lock_fallback) | test(=m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_alloc)))
+| (binary(=test_rt_s_servo) & test(=b2_m1_executor_large_workspace_32_endpoints_keepout_refusal_and_config_commit_zero_alloc))
 """
 test-group = "timing"
 
 [[profile.default.overrides]]
-filter = "binary(test_startup_shutdown) | binary(test_arm_profile)"
+filter = "binary(=test_startup_shutdown) | binary(=test_arm_profile)"
 test-group = "armd-process"
 
 [[profile.ci.overrides]]
 filter = """
-binary(test_damiao_smoothness) | binary(test_obs_rate) | binary(test_kincal_timing)
-| binary(test_alloc_timing)
-| (binary(test_rt_m_motion) & (test(=legacy_home_and_jog_write_lock_hold_under_2ms_with_no_in_lock_fallback) | test(=m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_alloc)))
-| (binary(test_rt_s_servo) & test(=b2_m1_executor_large_workspace_32_endpoints_keepout_refusal_and_config_commit_zero_alloc))
+(binary(=drivers) & test(/^damiao_smoothness::/)) | (binary(=runtime) & test(/^obs_rate::/)) | (binary(=model) & test(/^kincal_timing::/))
+| binary(=test_alloc_timing)
+| (binary(=test_rt_m_motion) & (test(=legacy_home_and_jog_write_lock_hold_under_2ms_with_no_in_lock_fallback) | test(=m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_alloc)))
+| (binary(=test_rt_s_servo) & test(=b2_m1_executor_large_workspace_32_endpoints_keepout_refusal_and_config_commit_zero_alloc))
 """
 test-group = "timing"
 retries = 1
 
 [[profile.ci.overrides]]
-filter = "binary(test_startup_shutdown) | binary(test_arm_profile)"
+filter = "binary(=test_startup_shutdown) | binary(=test_arm_profile)"
 test-group = "armd-process"

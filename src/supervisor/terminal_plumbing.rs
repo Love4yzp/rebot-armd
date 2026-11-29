@@ -549,12 +549,14 @@ impl TerminalBroadcaster {
         all_earlier_flushed
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn set_capacity(&self, capacity: usize) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.capacity = capacity.max(1);
         self.recompute_atomics(&g);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn set_dispatch_paused(&self, paused: bool) {
         self.dispatch_paused.store(paused, Ordering::Release);
     }
@@ -563,10 +565,12 @@ impl TerminalBroadcaster {
         self.pending_total.load(Ordering::Acquire)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn lock_for_test(&self) -> impl Drop + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn try_lock_for_test(&self) -> bool {
         self.inner.try_lock().is_ok()
     }
@@ -691,6 +695,7 @@ impl SupervisorInner {
         invoke_hook: bool,
     ) -> terminal_capture::TerminalCaptureRecord {
         if invoke_hook {
+            #[cfg(any(test, feature = "testing"))]
             if let Some(hook) = self.terminal_capture_test_hook.as_ref() {
                 hook(self, true);
             }
@@ -702,6 +707,7 @@ impl SupervisorInner {
             obs_timestamp,
         );
         if invoke_hook {
+            #[cfg(any(test, feature = "testing"))]
             if let Some(hook) = self.terminal_capture_test_hook.as_ref() {
                 hook(self, false);
             }
@@ -948,6 +954,7 @@ impl SupervisorInner {
         publish_seq: Option<u64>,
     ) -> (u32, bool) {
         let t0 = Instant::now();
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = self.terminal_capture_test_hook.as_ref() {
             hook(self, true);
         }
@@ -1021,6 +1028,7 @@ impl SupervisorInner {
             }
         }
         let elapsed_us = crate::diagnostics::tick::us(t0.elapsed());
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = self.terminal_capture_test_hook.as_ref() {
             hook(self, false);
         }
@@ -1032,6 +1040,7 @@ impl SupervisorInner {
     /// Test-only helper: begins and immediately finishes a zero-alloc RT action inside the
     /// deferred terminal-capture staging buffer so unit/integration tests can stage an edge.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_stage_completed_action_rt(&mut self, kind: &str) -> u64 {
         let prev = self.defer_terminal_capture;
         self.defer_terminal_capture = true;
@@ -1046,6 +1055,7 @@ impl SupervisorInner {
     /// completion -> `finish_action` -> `capture_from` -> SPSC push path with zero unrelated
     /// trajectory deallocations.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_start_zero_heap_jog_rt(&mut self, delta_j0: f32, duration_s: f64) -> u64 {
         let prev = self.defer_terminal_capture;
         self.defer_terminal_capture = true;
@@ -1228,6 +1238,7 @@ impl ArmSupervisor {
 
     /// Test-only hook: configure per-connection bounded terminal FIFO and capture admission capacity.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_terminal_fifo_capacity(&self, capacity: usize) {
         self.terminals.set_capacity(capacity);
         self.terminal_capture_channel.set_admission_cap(capacity);
@@ -1235,6 +1246,7 @@ impl ArmSupervisor {
 
     /// Test-only hook: pause or resume draining of the SPSC terminal capture ring.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_terminal_capture_drain_paused(&self, paused: bool) {
         self.terminal_capture_channel.set_drain_paused(paused);
         if !paused {
@@ -1245,6 +1257,7 @@ impl ArmSupervisor {
     /// Test-only hook: configure effective push capacity of the SPSC terminal capture ring
     /// (for deterministic ring-saturation tests).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_terminal_capture_push_cap(&self, cap: usize) {
         self.terminal_capture_channel.set_test_push_cap(cap);
     }
@@ -1253,6 +1266,7 @@ impl ArmSupervisor {
     /// `TerminalBroadcaster` and flush subscriber queues (for deterministic tests without waiting
     /// on dispatcher wake jitter).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_drain_terminal_captures(&self) -> usize {
         let latest = self.hub.latest();
         let drained = self.terminal_capture_channel.drain_into(
@@ -1276,6 +1290,7 @@ impl ArmSupervisor {
 
     /// Test-only accessor for lock-free terminal capture statistics.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_terminal_capture_stats(&self) -> crate::diagnostics::tick::TerminalCaptureStats {
         self.terminal_capture_channel.stats()
     }
@@ -1283,36 +1298,42 @@ impl ArmSupervisor {
     /// Test-only accessor for forbidden `TerminalCaptureChannel` (`rx` / `rich_action_cache`)
     /// lock attempts detected on the marked RT control thread.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_terminal_capture_control_lock_attempts(&self) -> u64 {
         self.terminal_capture_channel.control_thread_lock_attempts()
     }
 
     /// Test-only hook: hold `TerminalCaptureChannel::rx` mutex (for executor lock proofs).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_lock_terminal_capture_rx(&self) -> impl Drop + '_ {
         self.terminal_capture_channel.lock_rx_for_test()
     }
 
     /// Test-only hook: hold `TerminalCaptureChannel::rich_action_cache` mutex (for executor lock proofs).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_lock_terminal_capture_rich_cache(&self) -> impl Drop + '_ {
         self.terminal_capture_channel.lock_rich_cache_for_test()
     }
 
     /// Test-only positive control: attempt `TerminalCaptureChannel::rx` lock on the current thread.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_touch_terminal_capture_rx_lock(&self) {
         self.terminal_capture_channel.touch_rx_lock_for_test();
     }
 
     /// Test-only positive control: attempt `TerminalCaptureChannel::rich_action_cache` lock on the current thread.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_touch_terminal_capture_rich_cache_lock(&self) {
         self.terminal_capture_channel.touch_rich_cache_lock_for_test();
     }
 
     /// Test-only hook: hold `TerminalBroadcaster`'s internal mutex (for deterministic lock proofs).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_lock_terminal_broadcaster(&self) -> impl Drop + '_ {
         self.terminals.lock_for_test()
     }
@@ -1320,12 +1341,14 @@ impl ArmSupervisor {
     /// Test-only hook: non-blocking `try_lock` on `TerminalBroadcaster`'s internal mutex
     /// (positive control for lock proofs).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_try_lock_terminal_broadcaster(&self) -> bool {
         self.terminals.try_lock_for_test()
     }
 
     /// Test-only hook: pause or resume draining of per-connection terminal FIFOs in `armd-dispatch`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_terminal_dispatch_paused(&self, paused: bool) {
         self.terminals.set_dispatch_paused(paused);
         if !paused {
@@ -1338,6 +1361,7 @@ impl ArmSupervisor {
     /// `drain_paused`, without flushing subscriber sinks) so immediate post-tick checks observe
     /// deterministic FIFO occupancy.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_pending_terminal_count(&self) -> usize {
         let latest = self.hub.latest();
         let _ = self.terminal_capture_channel.drain_into(
@@ -1353,12 +1377,14 @@ impl ArmSupervisor {
 
     /// Test-only accessor for subscribed WS terminal FIFO count.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_terminal_subscriber_count(&self) -> usize {
         self.terminals.subscriber_count.load(Ordering::Acquire)
     }
 
     /// Test-only hook: subscribe to the lossless `TerminalBroadcaster` terminal stream.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_subscribe_action_terminals(
         &self,
         sink: impl Fn(&ArmObservation) -> bool + Send + Sync + 'static,

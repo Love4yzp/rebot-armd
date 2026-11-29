@@ -1099,8 +1099,10 @@ pub(super) async fn handle_executor_ws_action(
             }
             let body_owned = body.clone();
             let cancel = Arc::clone(worker_closing);
+            #[cfg(any(test, feature = "testing"))]
             let plan_conn = recv_connection.to_string();
             let task = tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "testing"))]
                 maybe_pause_blocking_plan(&plan_conn);
                 if cancel.load(Ordering::Acquire) {
                     return None;
@@ -1889,8 +1891,10 @@ pub(super) async fn complete_pending_plan(
     } = plan;
     let is_replay = kind == PendingPlanKind::Replay;
     let cancel = worker_closing.clone();
+    #[cfg(any(test, feature = "testing"))]
     let plan_conn = recv_connection.to_string();
     let prepared = tokio::task::spawn_blocking(move || {
+        #[cfg(any(test, feature = "testing"))]
         maybe_pause_blocking_plan(&plan_conn);
         if cancel.load(Ordering::Acquire) {
             return None;
@@ -1947,6 +1951,7 @@ pub(super) async fn complete_pending_plan(
         } else if inner.detached {
             PlanInstallOutcome::Detached
         } else {
+            #[cfg(any(test, feature = "testing"))]
             if let Some(hook) = inner.before_install_hook.take() {
                 hook(&mut inner);
             }
@@ -2095,12 +2100,14 @@ pub(super) fn spawn_macro_check(
     stamp: crate::supervisor::AdmissionStamp,
     recv_deps: &crate::grasp::GraspDeps,
     worker_closing: &Arc<AtomicBool>,
+    #[cfg_attr(not(any(test, feature = "testing")), allow(unused_variables))]
     recv_connection: &str,
     worker_tasks: &ConnectionTasks,
 ) -> MacroCheck {
     let command_path = pending.command_path();
     let source = recv_deps.source.clone();
     let cancel = worker_closing.clone();
+    #[cfg(any(test, feature = "testing"))]
     let plan_conn = recv_connection.to_string();
     let (res_tx, res_rx) = tokio::sync::oneshot::channel();
     let abort = worker_tasks.spawn_abortable(async move {
@@ -2111,6 +2118,7 @@ pub(super) fn spawn_macro_check(
                 g.set_cancel(cancel_blk.clone());
             }
             let mut planned = tokio::task::spawn_blocking(move || {
+                #[cfg(any(test, feature = "testing"))]
                 maybe_pause_blocking_plan(&plan_conn);
                 if cancel_blk.load(Ordering::Acquire) {
                     return Err(ArmError::Safety(SafetyError::Stopped));
@@ -2166,8 +2174,10 @@ pub(super) async fn complete_pending_replay(
     command_reply_pending: &Arc<AtomicBool>,
 ) -> Option<(Option<Value>, Option<CommandReplyGateGuard>)> {
     let cancel = worker_closing.clone();
+    #[cfg(any(test, feature = "testing"))]
     let plan_conn = recv_connection.to_string();
     let planned = tokio::task::spawn_blocking(move || {
+        #[cfg(any(test, feature = "testing"))]
         maybe_pause_blocking_plan(&plan_conn);
         if cancel.load(Ordering::Acquire) {
             return None;

@@ -868,11 +868,13 @@ impl VideoEmbeddingHub {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_test_now_ms(&self, now_ms: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.test_now_ms = now_ms;
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn advance_test_now_ms(&self, delta_ms: u64) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next = inner.now_ms().saturating_add(delta_ms);
@@ -944,6 +946,7 @@ impl VideoEmbeddingHub {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_counters_for_test(&self, server_model_epoch: u64, invalidation_generation: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.server_model_epoch = server_model_epoch;

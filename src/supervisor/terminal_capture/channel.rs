@@ -632,20 +632,24 @@ impl TerminalCaptureChannel {
         self.control_thread_lock_attempts.load(Ordering::Acquire)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn lock_rx_for_test(&self) -> impl Drop + '_ {
         self.rx.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn lock_rich_cache_for_test(&self) -> impl Drop + '_ {
         self.rich_action_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn touch_rx_lock_for_test(&self) {
         let _g = self.lock_rx();
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn touch_rich_cache_lock_for_test(&self) {
         let _g = self.lock_rich_cache();
     }
@@ -808,15 +812,18 @@ impl TerminalCaptureChannel {
         self.admission_cap.load(Ordering::Acquire)
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn set_admission_cap(&self, cap: usize) {
         self.admission_cap.store(cap.max(1), Ordering::Release);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn set_test_push_cap(&self, cap: usize) {
         self.test_push_cap
             .store(cap.clamp(1, TERMINAL_CAPTURE_RING_CAPACITY), Ordering::Release);
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn set_drain_paused(&self, paused: bool) {
         self.drain_paused.store(paused, Ordering::Release);
     }

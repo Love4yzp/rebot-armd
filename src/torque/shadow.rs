@@ -4506,9 +4506,9 @@ impl TorqueShadowHub {
         // Strictly lock-free: do NOT call `wake()` (which attempts `wake_mu.try_lock()`) from
         // `Drop` on `armd-control`. The off-thread worker reclaims on its next poll or shutdown.
     }
-
     /// Test-only counter of retired `ShadowRuntimeInner` allocations reclaimed off-thread.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_retired_reclaimed_count(&self) -> u64 {
         self.core.retired_reclaimed.load(Ordering::Relaxed)
     }

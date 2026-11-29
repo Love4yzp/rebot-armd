@@ -151,6 +151,7 @@ impl ArmSupervisor {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_config_commit_test_hooks(
         &self,
         hooks: crate::rt_core::requests::config::ConfigCommitTestHooks,

@@ -1,4 +1,4 @@
-//! Cockpit page assembler, shared by `build.rs` and `tests/test_cockpit_assembly.rs` (`#[path]`).
+//! Cockpit page assembler, shared by `build.rs` and `tests/test_cockpit_assembly/main.rs` (`#[path]`).
 //!
 //! The cockpit is one inline HTML page (`src/api/index.html`, the shell) whose CSS and scripts
 //! live in fragments under `src/api/cockpit/`. A splice point is a shell line that is exactly

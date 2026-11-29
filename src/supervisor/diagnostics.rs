@@ -276,7 +276,7 @@ impl ArmSupervisor {
     }
 
     pub async fn set_operator_auth_enforced(&self, enforced: bool) {
-        self.set_operator_auth_enforced_with_after_drop_hook(enforced, |_| std::future::ready(()))
+        self.set_operator_auth_enforced_inner(enforced, |_| std::future::ready(()))
             .await;
     }
 
@@ -284,7 +284,19 @@ impl ArmSupervisor {
     /// immediately after releasing `SupervisorLock::write()` and before publishing the captured
     /// Legacy snapshot into `PublishedConfigHub`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn set_operator_auth_enforced_with_after_drop_hook<F, Fut>(
+        &self,
+        enforced: bool,
+        after_drop: F,
+    ) where
+        F: FnMut(u64) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        self.set_operator_auth_enforced_inner(enforced, after_drop).await
+    }
+
+    async fn set_operator_auth_enforced_inner<F, Fut>(
         &self,
         enforced: bool,
         mut after_drop: F,
@@ -395,6 +407,7 @@ impl ArmSupervisor {
 
     /// Exposes the lock-free tick ring for deterministic paused-reader contention tests.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn tick_stats_ring_for_test(&self) -> &Arc<crate::diagnostics::tick::LockFreeTickStats> {
         &self.tick_stats
     }

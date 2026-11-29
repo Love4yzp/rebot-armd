@@ -1,4 +1,4 @@
-"""tests/fixtures/mujoco_fk_samples.json (read by armd's tests/test_sim_fk.rs) must match the scene."""
+"""tests/fixtures/mujoco_fk_samples.json (read by armd's tests/model/sim_fk.rs) must match the scene."""
 import json
 from pathlib import Path
 

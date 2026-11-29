@@ -10,7 +10,7 @@
 //!
 //! The built-in B601-DM model (`ArmModel::RebotDevArm`) uses a chain built once from the
 //! embedded `assets/reBot-DevArm_gripper.urdf` (`base_link -> end_link`, joints 1..6); its
-//! gravity term matches `gravity.rs` (`tests/test_dynamics.rs`).
+//! gravity term matches `gravity.rs` (`tests/model/dynamics.rs`).
 //!
 //! Computed in the base frame with forward velocity / acceleration propagation and a backward
 //! force / moment pass; gravity enters as an upward acceleration of the base. O(n), no
