@@ -236,6 +236,16 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         self.rt_authorize(Output::Hold(stamp))?;
         let mask =
             mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
+        for axis in 0..targets.len() {
+            let bit = 1 << axis;
+            if (mask | self.disable_dispatched_mask) & bit == 0
+                && self
+                    .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+                    .is_none()
+            {
+                report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+            }
+        }
         let now = self.now();
         let debt = self.hold_debt() & mask;
         let newly_requested = mask & !self.rt.hold_cycle_mask;
