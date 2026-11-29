@@ -77,7 +77,16 @@ impl RtDriverExt for ScriptedTransport {
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
         if let Some(slot) = out.first_mut() {
-            *slot = self.evidence;
+            *slot = if self.bounds.max_rx_per_release == 0
+                && (self.evidence.request_seq < self.evidence.last_torque_tx_seq
+                    || self.evidence.at.is_none_or(|at| {
+                        self.now.saturating_duration_since(at) > Duration::from_millis(200)
+                    }))
+            {
+                TorqueEvidence::UNKNOWN
+            } else {
+                self.evidence
+            };
             1
         } else {
             0
@@ -202,5 +211,17 @@ fn adapter_can_expose_requestless_state_with_no_owner_rx() {
     let mut evidence = [TorqueEvidence::UNKNOWN];
     assert_eq!(rig.torque_evidence_into(&mut evidence), 1);
     assert_observed(evidence[0], TorqueReg::Off, bounds.evidence_reads_required);
+
+    rig.now += Duration::from_millis(200);
+    assert_eq!(rig.torque_evidence_into(&mut evidence), 1);
+    assert_observed(evidence[0], TorqueReg::Off, bounds.evidence_reads_required);
+    rig.now += Duration::from_nanos(1);
+    assert_eq!(rig.torque_evidence_into(&mut evidence), 1);
+    assert_eq!(evidence[0].state, TorqueReg::Unknown);
+
+    rig.evidence.at = Some(rig.now);
+    rig.evidence.request_seq = 6;
+    assert_eq!(rig.torque_evidence_into(&mut evidence), 1);
+    assert_eq!(evidence[0].state, TorqueReg::Unknown);
     assert_eq!(rig.attempted(), 0);
 }
