@@ -1150,6 +1150,12 @@ fn control_thread_main_inner(
                         release_deadline,
                         publish_gen,
                         |core, ctx, release_budget| {
+                            // A watchdog claim fences this writer before the monitor publishes
+                            // the admission fence. Other internal faults still need maintenance
+                            // replies while their existing recovery sequence runs.
+                            if progress.tripped() || control_stop.load(Ordering::Acquire) {
+                                return true;
+                            }
                             // Run persistence reconciliation and at most one bounded maintenance op
                             // strictly AFTER Step 2 fresh feedback intake and strictly BEFORE Step 3
                             // commit, Step 5 output, and Step 6 publication. Hold E-stop acknowledgements
@@ -1157,6 +1163,9 @@ fn control_thread_main_inner(
                             // deliver them ONLY after Step 6 publishes the corresponding snapshot.
                             state.service_persistence(core, ctx);
                             state.service_watchdog_park_plan(core);
+                            if progress.tripped() || control_stop.load(Ordering::Acquire) {
+                                return true;
+                            }
                             state.service_one_maintenance(
                                 core,
                                 ctx,
@@ -1165,10 +1174,11 @@ fn control_thread_main_inner(
                                 &mut release_flags,
                                 &mut maint_req_id,
                             );
-                            if !control_stop.load(Ordering::Acquire) && !core.internal_fault_lane.is_fenced() {
+                            if !progress.tripped() && !control_stop.load(Ordering::Acquire) && !core.internal_fault_lane.is_fenced() {
                                 core.service_sessions_release_with_budget(ctx, release_budget, &now_inst);
                             }
                             control_stop.load(Ordering::Acquire)
+                                || progress.tripped()
                                 || core.sessions.is_safe_hold_requested()
                         },
                     );
@@ -1662,7 +1672,7 @@ fn control_thread_main_inner(
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
                 driver_release::end_executor_release(
-                    core, &mut engine, step_res.is_ok(), stopped_this_release,
+                    core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
                     &control_stop, &mut || now_inst(),
                 )
             }));

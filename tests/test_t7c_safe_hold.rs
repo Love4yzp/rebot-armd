@@ -5,7 +5,7 @@ use armd::driver::{
     JointTarget,
 };
 use armd::model::{ArmConfig, JointState};
-use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks, RtExecutorHandle};
+use armd::rt_core::executor::{ExecutorConfig, OwnerError, PanicPolicy, PersistTestHooks, RtExecutorHandle};
 use armd::{supervisor::PanicDisableOutcome, ArmSupervisor};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ struct Feedback {
     entered: AtomicBool,
     writes: AtomicU32,
     foreign_writes: AtomicU32,
+    disarm_probes: AtomicU32,
 }
 
 struct Driver {
@@ -120,6 +121,11 @@ impl ArmDriver for Driver {
         self.enabled = enabled;
         Ok(())
     }
+
+    fn probe_hardware_disarmed_until(&mut self, _: Instant) -> bool {
+        self.shared.disarm_probes.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -163,6 +169,7 @@ fn fixture_driver() -> (Arc<ArmSupervisor>, Arc<Feedback>) {
         entered: AtomicBool::new(false),
         writes: AtomicU32::new(0),
         foreign_writes: AtomicU32::new(0),
+        disarm_probes: AtomicU32::new(0),
     });
     let supervisor = Arc::new(
         ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(Driver {
@@ -421,14 +428,25 @@ async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer(
     let control = handle.safe_hold_control();
     shared.paused.store(true, Ordering::Release);
     until(|| shared.entered.load(Ordering::Acquire)).await;
-    let writes_at_block = shared.writes.load(Ordering::Acquire);
-    until(|| control.writer_hung()).await;
-    assert!(supervisor.internal_fault_fenced());
-    assert_eq!(shared.writes.load(Ordering::Acquire), writes_at_block);
-    assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
-    assert!(!supervisor.is_detached_safe_hold_active());
+    let disarm_probes_at_block = shared.disarm_probes.load(Ordering::Acquire);
+    let shutdown_result = {
+        let mut request = std::pin::pin!(
+            handle.request_shutdown_until(Instant::now() + Duration::from_secs(2))
+        );
+        // Poll once while feedback is still blocked to put RequestShutdown in the queue.
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let writes_at_block = shared.writes.load(Ordering::Acquire);
+        until(|| control.writer_hung()).await;
+        assert!(supervisor.internal_fault_fenced());
+        assert_eq!(shared.writes.load(Ordering::Acquire), writes_at_block);
+        assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
+        assert!(!supervisor.is_detached_safe_hold_active());
 
-    shared.paused.store(false, Ordering::Release);
+        shared.paused.store(false, Ordering::Release);
+        request.await
+    };
+    assert!(matches!(shutdown_result, Err(OwnerError::Stopped)), "{shutdown_result:?}");
+    assert_eq!(shared.disarm_probes.load(Ordering::Acquire), disarm_probes_at_block);
     until(|| control.ticks() > 0 && !control.writer_hung()).await;
     assert!(Arc::ptr_eq(&control, &supervisor.active_safe_hold_control()));
     assert!(supervisor.is_detached_safe_hold_active());
