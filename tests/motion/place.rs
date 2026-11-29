@@ -1,6 +1,7 @@
 //! Place action (`/api/v1/action/place`) over WS against the simulated follower with the
 //! B601-DM kit profile.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};

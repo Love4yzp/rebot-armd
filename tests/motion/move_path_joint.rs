@@ -6,6 +6,7 @@
 //! sweep (poses 6, 38, 42, 79, 80 skipped with IK_BRANCH_FLIP) and a lateral move at pitch 15°.
 //! They are reproduced with that arm's kinematic correction (L2 fit installed on the device) and
 //! the joints the sweep recorded at the pose before.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;
@@ -385,7 +386,7 @@ async fn joint_move_replans_under_the_lock_when_the_start_changed() {
 
 /// Line of the `path: "joint"` install's write guard in src/api/ws/actions.rs.
 fn install_line() -> u32 {
-    let src = include_str!("../src/api/ws/actions.rs");
+    let src = include_str!("../../src/api/ws/actions.rs");
     let at = src
         .find("req::install_move_joint(")
         .or_else(|| src.find("SupervisorInner::install_joint_goal_prepared("))

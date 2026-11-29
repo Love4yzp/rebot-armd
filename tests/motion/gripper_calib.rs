@@ -1,5 +1,6 @@
 //! Gripper zero check (`/api/v1/action/gripper_zero_check`) and runtime calibration (`/api/v1/gripper/calibration`).
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

@@ -1,5 +1,6 @@
 //! `yaw: "outward"` for move_to / move_relative / place (yaw = atan2(y, x) of the target, the
 //! path's yaw follows atan2(y, x) of each sample) and the IK failure hint (B601-DM profile).
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

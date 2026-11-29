@@ -1,5 +1,6 @@
 //! Profile `speed_cap`: min() with request speeds and planned_max_velocity for planned motion.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use armd::kinematics;

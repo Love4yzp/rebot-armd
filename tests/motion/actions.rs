@@ -1,4 +1,5 @@
 //! Action executor and status (spec 2.2 / 2.3, tests 4.4).
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::{Arc, Mutex};

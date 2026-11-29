@@ -20,7 +20,9 @@
 //!   rearm/recovery, while still faulting genuine hard-limit conflicts.
 //! - `f32` Cartesian interpolation endpoint clamping (no overshoot past `0.04f32`).
 #![allow(clippy::approx_constant)]
+#[path = "../common/mod.rs"]
 mod common;
+#[path = "../workspace_rt_support/mod.rs"]
 mod workspace_rt_support;
 
 use std::net::SocketAddr;

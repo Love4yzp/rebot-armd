@@ -1,6 +1,7 @@
 //! Child primitives of macro actions (armd 1.6 RT core, track E): child identity and count,
 //! cancellation between preparation and install, late results after the parent was replaced,
 //! the RT deadline of a child and the contact guard evaluated by the control tick.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};
