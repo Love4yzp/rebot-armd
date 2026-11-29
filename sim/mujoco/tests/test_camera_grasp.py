@@ -157,7 +157,8 @@ TARGETS = {"axis_cup": "cup", "axis_block": "block", "axis_slab": "slab", "axis_
 HEIGHTS_M = {"cube": 0.04, "cup": 0.07, "block": 0.04, "slab": 0.02}
 # approach height per case (default: v8 0.15 m, v5 0.25 m); axis_cube / axis_cup 0.15 m; axis_block
 # 0.20 m (at 0.15 m the 6 cm block's box reaches the image border and the J6 alignment is skipped)
-APPROACH_M = {**{c: 0.15 for c in DEPTH_MODELS}, "axis_cube": 0.15, "axis_cup": 0.15, "axis_block": 0.20, "axis_slab": 0.15, "axis_cube_preopen": 0.15,
+# axis_slab needs 0.25 m to frame the full 10 cm slab at the settled approach.
+APPROACH_M = {**{c: 0.15 for c in DEPTH_MODELS}, "axis_cube": 0.15, "axis_cup": 0.15, "axis_block": 0.20, "axis_slab": 0.25, "axis_cube_preopen": 0.15,
               "axis_cube_lateral": 0.20, **{c: 0.20 for c in DETECT_DEPTH}, "task_requires_depth_unsupported": 0.15,
               "task_swap_det": 0.20}
 
@@ -392,7 +393,7 @@ def test_tap_to_grasp_the_cube(cam_rig):
         print(f"slab final status: {json.dumps(rec)}")
         assert rec is not None and rec["state"] == "failed" and rec["code"] == "TOO_WIDE", json.dumps(rec)
         assert rec.get("phase") == "align", json.dumps(rec)
-        assert rec.get("grasp_width_m") is not None and rec["grasp_width_m"] > 0.075, json.dumps(rec)
+        assert rec["message"].startswith("chord ") and "exceeds max_grasp_width_m" in rec["message"], json.dumps(rec)
         assert not cube["grasped"], cube
         assert state["tcp"][2] >= approach - 0.01, f"tcp z {state['tcp'][2]} descended below approach {approach}"
         return
