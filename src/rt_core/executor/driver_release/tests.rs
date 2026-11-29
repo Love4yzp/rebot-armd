@@ -190,3 +190,6 @@ fn adapter_table_covers_the_cli_followers() {
     }
     assert_eq!(ADAPTER_STATUS.len(), 8);
 }
+
+#[path = "writer_unwind.rs"]
+mod writer_unwind;

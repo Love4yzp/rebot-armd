@@ -1038,7 +1038,6 @@ fn control_thread_main_inner(
         stats.mark_release_started();
         let wake_skipped;
         let step_num;
-        let previous_release_seq = core.control_release_seq;
 
         // ---- Window 1: Whole release (disjoint from sub-release wakes) ----
         let release_res = {
@@ -1486,7 +1485,7 @@ fn control_thread_main_inner(
                 cpu_ns,
                 shadow_ns,
                 (mut report, release_deadline, next_release_ns, wake_budget),
-            ))) => {
+            ))) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 step_sample = Some(sample);
                 step_post_t0 = Some(post_t0);
                 step_return_ns = Some(ret_ns);
@@ -1623,16 +1622,15 @@ fn control_thread_main_inner(
                         }
                     }
                 }
-                match wake_err {
-                    Some(err) => Err(err),
-                    None => Ok(()),
+                if let Some(err) = wake_err {
+                    std::panic::resume_unwind(err);
                 }
-            }
+            })),
         };
 
         // ---- Single release-completion point (full wall time from wake through all release work) ----
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
-        let step_res = if core.control_release_seq != previous_release_seq {
+        let step_res = if core.core.adapter_release_entered {
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
                 driver_release::end_executor_release(core);

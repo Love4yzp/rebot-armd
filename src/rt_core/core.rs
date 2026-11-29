@@ -80,6 +80,9 @@ pub struct ArmCore {
     targets: TargetAuthority,
     /// The driver transition in flight and its latest progress (`ops::CoreOps::commit_transition`).
     transition: Option<Result<TorqueProgress, &'static str>>,
+    /// The writer entered the driver's adapter release callback for this tick.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) adapter_release_entered: bool,
     /// The terminal record of the last macro action that ended.
     last_macro: Option<MacroTerminal>,
 }
@@ -107,6 +110,8 @@ impl ArmCore {
             config: ConfigHold::default(),
             targets: TargetAuthority::default(),
             transition: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            adapter_release_entered: false,
             last_macro: None,
         }
     }

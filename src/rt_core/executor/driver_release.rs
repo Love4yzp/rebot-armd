@@ -74,7 +74,7 @@ pub(crate) fn begin_step2_adapter_release(
             tx_remaining: budget.tx_remaining(),
         },
         live,
-        &mut false,
+        &mut core.core.adapter_release_entered,
     );
     Some(if live {
         DriverTxCapOutcome::Installed
@@ -94,6 +94,9 @@ pub(crate) fn end_driver_release(drv: &mut dyn ArmDriver) {
 }
 
 pub(crate) fn end_executor_release(core: &mut SupervisorInner) {
+    if !std::mem::take(&mut core.core.adapter_release_entered) {
+        return;
+    }
     if let Some(drv) = core
         .driver
         .as_mut()
