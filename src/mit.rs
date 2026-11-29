@@ -1342,7 +1342,6 @@ impl crate::supervisor::SupervisorInner {
         }
         Some(self.gripper_hold_vel_ceiling.map_or(ceiling, |hold_v| ceiling.min(hold_v)))
     }
-
     pub(crate) fn write_output_slice(
         &mut self,
         targets: &mut [JointTarget],
@@ -1392,6 +1391,7 @@ impl crate::supervisor::SupervisorInner {
         } else {
             0
         };
+        #[cfg(any(test, feature = "testing"))]
         if let Some(ref hook) = self.post_stop_check_hook {
             hook();
         }

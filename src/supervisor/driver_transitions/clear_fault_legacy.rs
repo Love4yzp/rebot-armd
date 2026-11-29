@@ -993,6 +993,7 @@ impl SupervisorInner {
         self.output_suspended = false;
         self.reset_gripper_stall();
         self.handover_settling_since = None;
+        #[cfg(any(test, feature = "testing"))]
         if let Some(hook) = self.before_estop_unlatch_hook.take() {
             hook();
         }

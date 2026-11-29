@@ -250,16 +250,19 @@ impl SupervisorInner {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn owner_hold_mask(&self) -> u64 {
         self.measured_hold.owner_hold_mask
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn owner_pending_hold_mask(&self) -> u64 {
         self.measured_hold.owner_pending_hold_mask
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn invalidate_owner_driver_snapshot_for_test(&mut self) {
         self.owner_driver_snapshot.invalidate();
     }
@@ -268,6 +271,7 @@ impl SupervisorInner {
     /// `f(self)` (which must not replace or drop `self.driver`), then releases and joins the
     /// holder thread before returning.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_contended_driver_for_test<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         let Some(driver_lock) = self
             .driver

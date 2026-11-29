@@ -1447,6 +1447,7 @@ impl StateHub {
 
     /// Number of threads currently waiting on the hub mutex inside [`Self::latest`] (tests).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn latest_waiters(&self) -> usize {
         self.latest_waiters.load(Ordering::Acquire)
     }
@@ -1515,6 +1516,7 @@ impl StateHub {
 
     /// Holds the readers' mutex (tests: a preempted reader).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn reader_guard(&self) -> impl Drop + '_ { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
     /// [`latest`](Self::latest) without waiting: `Busy` while another reader holds the hub.
@@ -1796,6 +1798,7 @@ impl StateHub {
 
     /// Test helper: pause/unpause the action diagnostic stream consumer to test drop-newest overflow.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_action_diag_consumer_paused_for_tests(&self, paused: bool) {
         self.action_diag_consumer_paused
             .store(paused, Ordering::Release);
@@ -1970,6 +1973,7 @@ impl StateHub {
 
     /// Returns true if a pre-warmed observation template has been installed on the hub.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn has_prewarm_template(&self) -> bool {
         self.prewarm_template
             .read()

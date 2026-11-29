@@ -19,13 +19,18 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         motor_ids: Vec<u16>,
         expected_timeout_counts: Vec<Option<u32>>,
     ) -> Result<Self, ArmDriverError> {
-        Self::new_without_timeout_check(can, motor_ids).with_timeout_verification(Some(expected_timeout_counts))
+        Self::new_inner(can, motor_ids).with_timeout_verification(Some(expected_timeout_counts))
     }
 
     /// Constructor WITHOUT the enable-time TIMEOUT check: a motor that lost power (TIMEOUT 0)
     /// can be enabled. For tests and benches only; production code uses [`Self::new`].
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn new_without_timeout_check(can: C, motor_ids: Vec<u16>) -> Self {
+        Self::new_inner(can, motor_ids)
+    }
+
+    fn new_inner(can: C, motor_ids: Vec<u16>) -> Self {
         let dof = motor_ids.len();
         let clock = can.clock();
         let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
@@ -875,6 +880,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_before_final_tx_gate_hook(
         mut self,
         hook: std::sync::Arc<dyn Fn(&CanFrame) + Send + Sync>,

@@ -495,6 +495,7 @@ impl RecorderAssembly {
 
     /// Test-only hook: holds the off-RT assembly mutex to prove `armd-control` never contends on it.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn lock_for_test(&self) -> impl Drop + '_ {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }

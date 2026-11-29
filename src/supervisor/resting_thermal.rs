@@ -676,6 +676,7 @@ impl SupervisorInner {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn request_and_consume_estop_for_test(&mut self) -> bool {
         let _ = self.estop_state.request_and_latch();
         self.consume_pending_estop()

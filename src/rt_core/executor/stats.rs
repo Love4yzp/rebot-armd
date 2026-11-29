@@ -536,6 +536,7 @@ impl ExecutorStats {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_odd_stats_seq_for_test(&self, odd: bool) {
         let cur = self.stats_seq.load(Ordering::Relaxed);
         let target = if odd { cur | 1 } else { cur & !1 };

@@ -266,8 +266,10 @@ pub(super) fn spawn_policy_start(
             };
         let sandbox_load = sandbox_c.clone();
         let cancel_policy = ws_closed_c.clone();
+        #[cfg(any(test, feature = "testing"))]
         let plan_conn = conn.clone();
         let prepared = tokio::task::spawn_blocking(move || {
+            #[cfg(any(test, feature = "testing"))]
             maybe_pause_blocking_plan(&plan_conn);
             let delay_ms = sandbox_load.policy_load_delay_ms();
             if delay_ms > 0 && !sleep_cancellable_ms(delay_ms, &cancel_policy) {
@@ -407,6 +409,7 @@ pub(super) fn spawn_policy_start(
                 } else {
                     None
                 };
+                #[cfg(any(test, feature = "testing"))]
                 maybe_pause_worker_before_lock(&conn).await;
 
                 let mut inner = sup.inner().write().await;
@@ -925,6 +928,7 @@ pub(super) async fn handle_executor_ws_policy(
     let sup = recv_supervisor.clone();
     let sandbox_c = recv_sandbox.clone();
     let vision_src = recv_deps.source.clone();
+    #[cfg(any(test, feature = "testing"))]
     let conn = recv_connection.to_string();
     let gen_now = recv_generation.clone();
     let tx = ack_tx.clone();
@@ -979,6 +983,7 @@ pub(super) async fn handle_executor_ws_policy(
         let stop_requests_load = handle.stop_requests().clone();
         let initial_stop_gen = reserve_authority.stop_generation;
         let qual_coord_load = sup.policy_qualification().clone();
+        #[cfg(any(test, feature = "testing"))]
         let plan_conn = conn.clone();
         let policy_id_load = policy_id.clone();
         let backend_permit = match sup.policy_backend_permits().clone().try_acquire_owned() {
@@ -1005,6 +1010,7 @@ pub(super) async fn handle_executor_ws_policy(
                     || cancel_slots_load.is_cancelled(cancel_slot_idx, cancel_token_val)
                     || stop_requests_load.current() != initial_stop_gen
             };
+            #[cfg(any(test, feature = "testing"))]
             maybe_pause_blocking_plan(&plan_conn);
             let delay_ms = sandbox_load.policy_load_delay_ms();
             if delay_ms > 0 {
@@ -1151,6 +1157,7 @@ pub(super) async fn handle_executor_ws_policy(
                 } else {
                     None
                 };
+                #[cfg(any(test, feature = "testing"))]
                 maybe_pause_worker_before_lock(&conn).await;
 
                 if ws_closed_c.load(Ordering::SeqCst) {

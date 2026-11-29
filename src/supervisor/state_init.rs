@@ -201,6 +201,7 @@ impl SupervisorInner {
             #[cfg(feature = "policy-runtime")]
             policy_ledger_path: crate::policy_runtime::qualification::ledger_path_from_env(),
             quintic_settle: None,
+            #[cfg(any(test, feature = "testing"))]
             before_install_hook: None,
             last_heartbeat: now,
             last_motion_frame: now,
@@ -308,6 +309,7 @@ impl SupervisorInner {
             e_stop_latched,
             requested_estop_count,
             applied_estop_count: 0,
+            #[cfg(any(test, feature = "testing"))]
             before_estop_unlatch_hook: None,
             estop_applied: Arc::new(AtomicU64::new(0)),
             stop_gen: Arc::new(AtomicU64::new(0)),
@@ -418,6 +420,7 @@ impl SupervisorInner {
             last_mid_csw_start: None,
             capture_driver_cache: terminal_capture::CaptureDriverCache::default(),
             template_obs_for_drain: None,
+            #[cfg(any(test, feature = "testing"))]
             terminal_capture_test_hook: None,
             safety_log_ring_dropped: 0,
             before_publish_hook: None,
@@ -466,6 +469,7 @@ impl SupervisorInner {
             j7_intent: None,
             j7_admitted_stamp: None,
             rt_j7_pf_gate: None,
+            #[cfg(any(test, feature = "testing"))]
             post_stop_check_hook: None,
             gripper_motion_spare: None,
             move_samples_spares: Vec::new(),

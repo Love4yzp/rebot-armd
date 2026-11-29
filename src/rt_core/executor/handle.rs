@@ -611,6 +611,7 @@ impl RtExecutorHandle {
     }
     pub fn baseline_identity(&self) -> &BaselineIdentity { &self.shared.baseline_identity }
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn persist_worker_exited(&self) -> bool { self.shared.persist_worker_exited.load(Ordering::Acquire) }
 
     pub fn call_maintenance(&self, op: MaintenanceOp) -> Result<MaintenanceResult, OwnerError> {
@@ -1071,6 +1072,7 @@ impl RtExecutorHandle {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn probe_owned_payload(&self, payload: Box<dyn Any + Send>) -> Result<(), OwnerError> {
         match self.call_maintenance(MaintenanceOp::ProbeOwnedPayload { payload })? {
             MaintenanceResult::ProbeReturned => Ok(()),
@@ -1143,6 +1145,7 @@ impl RtExecutorHandle {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn lifecycle_owner_state(&self) -> u8 {
         self.shared.lifecycle.owner_state()
     }
@@ -1404,6 +1407,7 @@ impl RtExecutorHandle {
     }
 
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn last_teardown_disable_outcome(&self) -> Option<crate::supervisor::PanicDisableOutcome> {
         self.shared
             .teardown_disable

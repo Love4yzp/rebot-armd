@@ -348,6 +348,7 @@ impl<T> SupervisorLock<T> {
     /// Enable or disable per-hold history recording (for lock-proof tests asserting every guard
     /// hold, not only window maxima). Clears any buffered history when toggled.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_hold_history_enabled(&self, enabled: bool) {
         self.holds.history_enabled.store(enabled, Ordering::Release);
         let mut h = self.holds.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,6 +401,7 @@ impl<T> SupervisorLock<T> {
 
     /// Drain all individual [`HoldRecord`] entries recorded while hold history was enabled.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn take_hold_history(&self) -> Vec<HoldRecord> {
         std::mem::take(&mut *self.holds.history.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -702,12 +704,14 @@ impl DriverLock {
 
     /// Extracts the underlying `std::sync::Mutex` (for legacy multi-thread contention tests).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_raw_mutex(self) -> std::sync::Mutex<Box<dyn crate::driver::ArmDriver>> {
         self.lock
     }
 
     /// Borrows the underlying `std::sync::Mutex` (for legacy contention tests on a non-RT thread).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn raw_mutex(&self) -> &std::sync::Mutex<Box<dyn crate::driver::ArmDriver>> {
         &self.lock
     }
@@ -905,6 +909,7 @@ impl DriverSlot {
 
     /// Extracts the underlying `std::sync::Mutex` if in `Legacy` mode (for legacy contention tests).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn into_legacy_mutex(self) -> Option<std::sync::Mutex<Box<dyn crate::driver::ArmDriver>>> {
         match self {
             Self::Legacy(lock) => Some(lock.into_raw_mutex()),

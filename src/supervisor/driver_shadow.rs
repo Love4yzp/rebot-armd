@@ -126,6 +126,7 @@ impl SupervisorInner {
     /// tests (`tests/test_target_consume_alloc/main.rs`).
     #[doc(hidden)]
     #[cfg(feature = "policy-runtime")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn init_rt_policy_spare_for_test(
         &mut self,
         boot: crate::rt_core::broker::BootId,
@@ -485,6 +486,7 @@ impl SupervisorInner {
     /// Test-only shadow fault injection setter on `SupervisorInner` (never exposed via HTTP/WS/CLI/env/JSON).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_torque_shadow_fault(&mut self, fault: crate::torque::shadow::ShadowFaultInjection) {
         self.torque_shadow.set_injected_fault(fault);
     }
@@ -492,6 +494,7 @@ impl SupervisorInner {
     /// Test-only synchronous flush + drain on `SupervisorInner`.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_flush_and_drain_torque_shadow(&mut self) {
         self.torque_shadow.flush_and_drain_sync();
     }
@@ -499,6 +502,7 @@ impl SupervisorInner {
     /// Test-only flush of pending shadow steps without blocking on the off-thread consumer.
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn torque_shadow_flush_for_test(&mut self) {
         self.flush_torque_shadow();
     }
@@ -507,6 +511,7 @@ impl SupervisorInner {
     /// alloc/lock proofs on `armd-control`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_record_post_panic_disable_shadow(
         &mut self,
         is_caught_panic: bool,
@@ -518,6 +523,7 @@ impl SupervisorInner {
     /// Test-only conversion of `SupervisorInner`'s mounted `DriverSlot::Legacy` into
     /// `DriverSlot::Exclusive` (for hard-RT teardown proofs without spawning the executor thread).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_into_exclusive_driver(&mut self) -> Result<(), &'static str> {
         if let Some(slot) = self.driver.take() {
             match slot.into_exclusive() {
@@ -537,6 +543,7 @@ impl SupervisorInner {
 
     /// Test-only read of the `DriverSlot` mutex lock-attempt counter on `SupervisorInner`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_driver_lock_attempts(&self) -> u64 {
         self.driver_lock_attempts.load(Ordering::Acquire)
     }
@@ -544,6 +551,7 @@ impl SupervisorInner {
     /// Test-only setter for torque shadow owner attribution (mirrors `handoff_to_executor`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_set_torque_shadow_owner(&mut self, owner: crate::torque::shadow::ShadowOwner) {
         self.flush_torque_shadow();
         self.torque_shadow.set_owner(owner);

@@ -12,6 +12,8 @@ categories = ["science::robotics"]
 publish = false
 
 [features]
+# Opt in to integration-only test hooks.
+testing = []
 # The device build carries the policy runtime with both backends (RMLP and tract ONNX);
 # the package manifest picks the backend. `--no-default-features` builds armd without it.
 default = ["policy-tract"]
@@ -134,3 +136,300 @@ opt-level = 3
 opt-level = 2
 [profile.dev.package."*"]
 opt-level = 2
+
+# Integration suites that use feature-gated test interfaces.
+
+[[test]]
+name = "api"
+path = "tests/api/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "auth_bearer_isolation"
+path = "tests/auth_bearer_isolation/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "config"
+path = "tests/config/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "drivers"
+path = "tests/drivers/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "grasp"
+path = "tests/grasp/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "model"
+path = "tests/model/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "motion"
+path = "tests/motion/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "policy"
+path = "tests/policy/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "runtime"
+path = "tests/runtime/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "safety"
+path = "tests/safety/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "teach"
+path = "tests/teach/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_collision_executor"
+path = "tests/test_collision_executor/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_config_versioned"
+path = "tests/test_config_versioned/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_cons_authority_pr1"
+path = "tests/test_cons_authority_pr1/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_drv_f1_alloc"
+path = "tests/test_drv_f1_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_drv_f1_lifecycle"
+path = "tests/test_drv_f1_lifecycle/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_exec_gripper_zero"
+path = "tests/test_exec_gripper_zero/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_g_real_follower"
+path = "tests/test_g_real_follower/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_keepout"
+path = "tests/test_keepout/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_legacy_config_lock"
+path = "tests/test_legacy_config_lock/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_legacy_torque_lock"
+path = "tests/test_legacy_torque_lock/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_legacy_torque_release_alloc"
+path = "tests/test_legacy_torque_release_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_measure_multiview"
+path = "tests/test_measure_multiview/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_mit_rt_gate"
+path = "tests/test_mit_rt_gate/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_operator_auth"
+path = "tests/test_operator_auth/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_park_settle_noise"
+path = "tests/test_park_settle_noise/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_refusal_logging"
+path = "tests/test_refusal_logging/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_a1_stop"
+path = "tests/test_rt_a1_stop/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_adapter4_gravity_mit"
+path = "tests/test_rt_adapter4_gravity_mit/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_b3_alloc"
+path = "tests/test_rt_b3_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_c_config"
+path = "tests/test_rt_c_config/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_cf1_hw"
+path = "tests/test_rt_cf1_hw/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_exec_recording"
+path = "tests/test_rt_exec_recording/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_executor_hardening"
+path = "tests/test_rt_executor_hardening/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_executor_ownership"
+path = "tests/test_rt_executor_ownership/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_l_lease"
+path = "tests/test_rt_l_lease/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_lock_proof"
+path = "tests/test_rt_lock_proof/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_m_motion"
+path = "tests/test_rt_m_motion/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_p_actions"
+path = "tests/test_rt_p_actions/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_p_alloc"
+path = "tests/test_rt_p_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_pf1_replies"
+path = "tests/test_rt_pf1_replies/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_s_servo"
+path = "tests/test_rt_s_servo/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_svc_mode_switch"
+path = "tests/test_rt_svc_mode_switch/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_svc_session_stream"
+path = "tests/test_rt_svc_session_stream/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_tick_alloc"
+path = "tests/test_rt_tick_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_timing_diagnostics"
+path = "tests/test_rt_timing_diagnostics/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_tx_alloc"
+path = "tests/test_rt_tx_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_whole_release_alloc"
+path = "tests/test_rt_whole_release_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_rt_y_policy"
+path = "tests/test_rt_y_policy/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_shutdown_disarm_proof"
+path = "tests/test_shutdown_disarm_proof/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_target_consume_alloc"
+path = "tests/test_target_consume_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_tick_extract_golden"
+path = "tests/test_tick_extract_golden/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_torque_off_rt_alloc"
+path = "tests/test_torque_off_rt_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_torque_off_when_stopped"
+path = "tests/test_torque_off_when_stopped/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_w1safe_rt_alloc"
+path = "tests/test_w1safe_rt_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_workspace_certificate_rt_budget"
+path = "tests/test_workspace_certificate_rt_budget/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_workspace_return_alloc"
+path = "tests/test_workspace_return_alloc/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_workspace_return_r2"
+path = "tests/test_workspace_return_r2/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_ws_replay"
+path = "tests/test_ws_replay.rs"
+required-features = ["testing"]

@@ -774,6 +774,7 @@ impl SupervisorInner {
 
     /// Test-only accessor for the current RT learning-buffer spare pool depth.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn test_move_samples_spare_count(&self) -> usize {
         self.move_samples_spares.len()
     }

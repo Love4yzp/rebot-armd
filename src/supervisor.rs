@@ -6,7 +6,6 @@ use tokio::sync::broadcast;
 use crate::supervisor_lock::SupervisorLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-
 use crate::rt_core::scratch::{copy_into, fill_n};
 use crate::driver::{ArmDriver, JointTarget, EnableState, DriverCapabilities};
 use crate::model::{ArmConfig, ArmObservation, MotionLimit, MotionLimitReason, ObservationSchema, RestingPosePolicy};
@@ -18,7 +17,6 @@ use crate::motion::{
     ActionStatus, ActiveTrajectory, GripperCommand, GripperMotion, GripperRequest, JointPath, MotionError, PathTrajectory,
     PlanInput, Reference, Settle, StepCtx, StepOut, StepStatus,
 };
-
 // supervisor leaf modules (armd 1.6 RT-core foundation)
 mod driver_transitions;
 pub(crate) mod config;
@@ -47,7 +45,6 @@ mod j7_output;
 mod hardware_poll;
 mod tick_io;
 mod tick;
-
 /// Broker side of the servo, teleop and policy latest-target path (track D); the WS loop
 /// and the policy runner submit through it once they route through the mailbox.
 pub use streams::targets;
@@ -119,7 +116,6 @@ use ownership::OwnerSlot;
 pub(crate) use resting_thermal::ThermalCooldown;
 pub use ws_lease::WriterEndpoint;
 use ws_lease::WsConnectionSlotPool;
-
 pub struct SupervisorInner {
     pub config: ArmConfig,
     /// Optional startup-resolved multi-arm cell context (off by default, never touched on RT).
@@ -327,6 +323,7 @@ pub struct SupervisorInner {
     pub policy_ledger_path: Option<std::path::PathBuf>,
     /// Test hook run once by the WS action handler between planning and install.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub before_install_hook: Option<Box<dyn FnOnce(&mut SupervisorInner) + Send + Sync>>,
     pub last_heartbeat: Instant,
     pub last_motion_frame: Instant,
@@ -541,6 +538,7 @@ pub struct SupervisorInner {
     /// Deterministic test hook fired strictly after `safety.clear_with_check` commits and
     /// immediately before `estop_state.try_clear_if_generation` attempts to clear bit 0.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub before_estop_unlatch_hook: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// `applied_estop_count` for the bus driver's E-stop gate (`crate::rt_core::urgent`).
     pub estop_applied: Arc<AtomicU64>,
@@ -780,6 +778,7 @@ pub struct SupervisorInner {
     /// Doc-hidden deterministic test seam invoked at entry (`true`) and exit (`false`) of
     /// `capture_edge_terminals` (`None` in production, 0 alloc).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub terminal_capture_test_hook: Option<Arc<dyn Fn(&SupervisorInner, bool) + Send + Sync>>,
     /// Monotonic count of deferred safety log events dropped at the RT->off-thread SPSC ring.
     pub(crate) safety_log_ring_dropped: u64,
@@ -892,6 +891,7 @@ pub struct SupervisorInner {
     /// Optional deterministic test seam invoked right after `mit.rs` checks
     /// `urgent_stop_unapplied()` and before J7 intent stamping (`None` in production, 0 alloc).
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub post_stop_check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Preallocated reusable `Box<GripperMotion>` shell for zero-alloc / zero-free RT gripper actions.
     pub(crate) gripper_motion_spare: Option<Box<GripperMotion>>,

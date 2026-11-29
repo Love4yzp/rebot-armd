@@ -493,6 +493,7 @@ pub(super) struct RtExecutorShared {
     pub(super) exited: Arc<AtomicBool>,
     pub(super) control_rt_state: std::sync::atomic::AtomicU8,
     pub(super) _control_exited_cv: Arc<(Mutex<ControlExitState>, Condvar)>,
+    #[cfg(any(test, feature = "testing"))]
     pub(super) persist_worker_exited: Arc<AtomicBool>,
     pub(super) persist_exited_cv: Arc<(Mutex<bool>, Condvar)>,
     pub(super) shutdown_confirmed: Arc<AtomicBool>,

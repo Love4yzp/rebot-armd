@@ -444,15 +444,14 @@ static STOPPED_HOLD_CONTENTION_ESCALATIONS: AtomicU64 = AtomicU64::new(0);
 pub fn record_stopped_hold_lock_contended() {
     STOPPED_HOLD_LOCK_CONTENDED.fetch_add(1, Ordering::Relaxed);
 }
-
 /// Total stopped-hold TX ticks skipped due to driver mutex contention since boot.
 #[inline]
 pub fn stopped_hold_lock_contended_count() -> u64 {
     STOPPED_HOLD_LOCK_CONTENDED.load(Ordering::Relaxed)
 }
-
 /// Reset the stopped-hold driver lock contention counter (tests).
 #[inline]
+#[cfg(any(test, feature = "testing"))]
 pub fn reset_stopped_hold_lock_contended() {
     STOPPED_HOLD_LOCK_CONTENDED.store(0, Ordering::Relaxed);
 }
@@ -468,9 +467,9 @@ pub fn record_stopped_hold_contention_escalation() {
 pub fn stopped_hold_contention_escalations_count() -> u64 {
     STOPPED_HOLD_CONTENTION_ESCALATIONS.load(Ordering::Relaxed)
 }
-
 /// Reset the stopped-hold `try_lock` contention escalation counter (tests).
 #[inline]
+#[cfg(any(test, feature = "testing"))]
 pub fn reset_stopped_hold_contention_escalations() {
     STOPPED_HOLD_CONTENTION_ESCALATIONS.store(0, Ordering::Relaxed);
 }
@@ -493,9 +492,9 @@ pub fn record_disable_lock_contended() {
 pub fn disable_lock_contended_count() -> u64 {
     DISABLE_LOCK_CONTENDED.load(Ordering::Relaxed)
 }
-
 /// Reset the RT disable driver lock contention counter (tests).
 #[inline]
+#[cfg(any(test, feature = "testing"))]
 pub fn reset_disable_lock_contended() {
     DISABLE_LOCK_CONTENDED.store(0, Ordering::Relaxed);
 }
@@ -511,9 +510,9 @@ pub fn record_disable_contention_escalation() {
 pub fn disable_contention_escalations_count() -> u64 {
     DISABLE_CONTENTION_ESCALATIONS.load(Ordering::Relaxed)
 }
-
 /// Reset the RT disable `try_lock` contention escalation counter (tests).
 #[inline]
+#[cfg(any(test, feature = "testing"))]
 pub fn reset_disable_contention_escalations() {
     DISABLE_CONTENTION_ESCALATIONS.store(0, Ordering::Relaxed);
 }
@@ -1389,7 +1388,6 @@ impl TickStats {
         self.tx_totals.dropped_stale = self.tx_totals.dropped_stale.saturating_add(u64::from(s.usage.tx_dropped_stale));
         self.tx_totals.dropped_stopped = self.tx_totals.dropped_stopped.saturating_add(u64::from(s.usage.tx_dropped_stopped));
     }
-
     /// Rows oldest first.
     pub fn window(&self) -> TickWindow {
         let start = if self.len < TICK_WINDOW { 0 } else { self.next };
@@ -2422,12 +2420,16 @@ impl LockFreeTickStats {
 
     /// Lock-free coherent snapshot of the last `min(ticks, TICK_WINDOW)` samples, oldest first.
     pub fn window(&self) -> TickWindow {
-        self.window_with_hook(|_| {})
+        self.window_inner(|_| {})
     }
 
     /// [`Self::window`] with a per-slot callback for deterministic concurrency / lap tests.
     #[doc(hidden)]
-    pub fn window_with_hook(&self, mut on_slot_read: impl FnMut(usize)) -> TickWindow {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn window_with_hook(&self, on_slot_read: impl FnMut(usize)) -> TickWindow {
+        self.window_inner(on_slot_read)
+    }
+    fn window_inner(&self, mut on_slot_read: impl FnMut(usize)) -> TickWindow {
         for _ in 0..MAX_WINDOW_ATTEMPTS {
             let Some((end_seq, late_count, tx_totals)) = self.read_meta_seqlock() else {
                 self.reader_window_retries.fetch_add(1, Ordering::Relaxed);
@@ -2485,23 +2487,21 @@ impl LockFreeTickStats {
     pub fn reader_window_retries(&self) -> u64 {
         self.reader_window_retries.load(Ordering::Relaxed)
     }
-
     pub fn reader_lapped_snapshots(&self) -> u64 {
         self.reader_lapped_snapshots.load(Ordering::Relaxed)
     }
-
     pub fn writer_contention_drops(&self) -> u64 {
         self.writer_contention_drops.load(Ordering::Relaxed)
     }
-
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_odd_meta_seq_for_test(&self, odd: bool) {
         let cur = self.meta_seq.load(Ordering::Relaxed);
         let target = if odd { cur | 1 } else { cur & !1 };
         self.meta_seq.store(target, Ordering::Release);
     }
-
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_odd_slot_seq_for_test(&self, slot_idx: usize, odd: bool) {
         let slot = &self.slots[slot_idx & (LOCK_FREE_RING_CAPACITY - 1)];
         let cur = slot.seq.load(Ordering::Relaxed);

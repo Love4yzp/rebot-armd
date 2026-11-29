@@ -590,6 +590,7 @@ pub enum TakeDatasetOutcome {
 
 type SummaryCache = Arc<Mutex<HashMap<String, (SystemTime, u64, EpisodeInfo)>>>;
 
+#[cfg(any(test, feature = "testing"))]
 type PublishPauseHook = (std::sync::mpsc::SyncSender<String>, std::sync::mpsc::Receiver<()>);
 
 /// Episode directory and its catalog; `dir == None` means storage is off. Clones share the
@@ -600,8 +601,10 @@ pub struct EpisodeStore {
     cache: SummaryCache,
     catalog: Arc<Mutex<Catalog>>,
     /// Test hook: free bytes reported instead of the file system's.
+    #[cfg(any(test, feature = "testing"))]
     free_override: Arc<Mutex<Option<u64>>>,
     /// Test hook: optional one-shot pause inside Phase 2 of `publish_complete_episode`.
+    #[cfg(any(test, feature = "testing"))]
     publish_pause: Arc<Mutex<Option<PublishPauseHook>>>,
     /// Serialises sidecar / manifest rewrites.
     write_lock: Arc<Mutex<()>>,
@@ -1486,6 +1489,7 @@ impl EpisodeStore {
         }
         // Phase 2 (off write_lock): parquet write (temp + fsync + atomic rename) so unrelated
         // dataset/sidecar queries never block behind a large episode write.
+        #[cfg(any(test, feature = "testing"))]
         if let Some((entered_tx, release_rx)) = self
             .publish_pause
             .lock()
@@ -1559,6 +1563,7 @@ impl EpisodeStore {
     // ---- recording checks ----
 
     /// Set the free bytes reported by [`free_bytes`](Self::free_bytes) (tests). None: the file system.
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_free_bytes_override(&self, bytes: Option<u64>) {
         *self.free_override.lock().unwrap_or_else(|e| e.into_inner()) = bytes;
     }
@@ -1566,6 +1571,7 @@ impl EpisodeStore {
     /// Test hook: arms a one-shot pause inside Phase 2 of [`Self::publish_complete_episode`].
     /// Returns `(entered_rx, release_tx)` where `entered_rx` receives the episode id once paused.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn arm_test_publish_pause(
         &self,
     ) -> (std::sync::mpsc::Receiver<String>, std::sync::mpsc::SyncSender<()>) {
@@ -1577,6 +1583,7 @@ impl EpisodeStore {
 
     /// Free bytes on the file system of the episode directory (its nearest existing ancestor).
     pub fn free_bytes(&self) -> Option<u64> {
+        #[cfg(any(test, feature = "testing"))]
         if let Some(b) = *self.free_override.lock().unwrap_or_else(|e| e.into_inner()) { return Some(b); }
         let dir = self.dir.as_deref()?;
         let mut p = std::path::absolute(dir).ok()?;
