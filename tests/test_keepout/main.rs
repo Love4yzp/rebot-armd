@@ -1,5 +1,6 @@
 //! Keep-out boxes: profile list, runtime list over WS, persistence.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

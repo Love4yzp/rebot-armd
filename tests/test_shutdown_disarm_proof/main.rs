@@ -1,6 +1,7 @@
 //! Regression tests for active read-only `0xCC` shutdown disarm proof across RT executor and
 //! legacy owners (dev21 Stage C: cold-boot idle disarmed arm receiving SIGTERM / `stop_and_join`).
 
+#[path = "../mit_support/mod.rs"]
 mod mit_support;
 
 use std::io::Write;
