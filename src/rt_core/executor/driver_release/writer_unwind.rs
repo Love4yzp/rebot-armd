@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Probe;
@@ -9,6 +9,7 @@ use crate::driver::rt_contract::{
 use crate::driver::{ArmDriver, ArmDriverError, BoundedTxExt, EnableState, JointTarget};
 use crate::model::JointState;
 use crate::rt_core::executor::{in_rt_release, ExecutorClock, ExecutorConfig, PersistTestHooks};
+use crate::rt_core::urgent::StopRequests;
 use crate::{ArmConfig, ArmSupervisor};
 
 #[derive(Default)]
@@ -27,6 +28,7 @@ enum UnwindAt {
     Begin,
     WakeAdmission,
     PostOutput,
+    ReturnedError,
     BeforeTailMeter,
     AfterTailMeter,
     None,
@@ -70,6 +72,8 @@ struct UnwindDriver {
     cutoff: Option<Instant>,
     tail_tx_remaining: u16,
     tail_rx_remaining: u16,
+    clock: Option<Arc<WakeClock>>,
+    tail_probe: Option<Arc<TailProbe>>,
 }
 
 impl ArmDriver for UnwindDriver {
@@ -117,7 +121,7 @@ impl ArmDriver for UnwindDriver {
         {
             panic!("injected clock unwind before adapter begin");
         }
-        Instant::now()
+        self.clock.as_ref().map_or_else(Instant::now, |clock| clock.now())
     }
 
     fn rt_ext(&self) -> Option<&dyn RtDriverExt> {
@@ -146,7 +150,11 @@ impl BoundedTxExt for UnwindDriver {
 
 impl RtDriverExt for UnwindDriver {
     fn rt_io_bounds(&self) -> RtIoBounds {
-        Probe::ready().rt_io_bounds()
+        let mut bounds = Probe::ready().rt_io_bounds();
+        if self.tail_probe.is_some() {
+            bounds.max_rx_per_release = 3;
+        }
+        bounds
     }
 
     fn begin_release(&mut self, io: ReleaseIo) {
@@ -204,6 +212,24 @@ impl RtDriverExt for UnwindDriver {
                 self.calls.fired.store(true, Relaxed);
                 panic!("injected unwind after post-output TX");
             }
+            if self.unwind_at == UnwindAt::ReturnedError {
+                assert!(self.tail_tx_remaining > 0);
+                self.attempts += 1;
+                self.calls.fired.store(true, Relaxed);
+                return Err(ArmDriverError::ProtocolStatic("fixture hook error"));
+            }
+            if let Some(probe) = &self.tail_probe {
+                if probe.started.load(Relaxed) && !self.calls.fired.load(Relaxed) {
+                    if !probe.expired {
+                        let stops = probe.stops.get().unwrap();
+                        assert_eq!((stops.current(), stops.applied()), (1, 1));
+                    }
+                    assert_eq!((self.tail_rx_remaining, self.tail_tx_remaining), (0, 0));
+                    assert!(self.cutoff.is_some_and(|cutoff| cutoff <= self.clock_now()));
+                    self.calls.fired.store(true, Relaxed);
+                }
+                return Ok(());
+            }
             if self.unwind_at != UnwindAt::AfterTailMeter {
                 self.calls.fired.store(true, Relaxed);
             }
@@ -242,6 +268,8 @@ async fn unwind_writer(
         cutoff: None,
         tail_tx_remaining: 0,
         tail_rx_remaining: 0,
+        clock: None,
+        tail_probe: None,
     }));
     let mut hooks = PersistTestHooks {
         after_release_ledger: Some(Arc::new(move |_, ledger| {
@@ -270,6 +298,12 @@ async fn unwind_writer(
     let deadline = Instant::now() + Duration::from_secs(2);
     while !calls.fired.load(Relaxed) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    if unwind_at == UnwindAt::ReturnedError {
+        while !writer.is_in_safe_hold() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(writer.is_in_safe_hold(), "unconfirmed disarm retains the owner");
     }
     tokio::task::spawn_blocking(move || writer.stop_and_join())
         .await
@@ -321,6 +355,8 @@ async fn writer_services_post_output_once_per_idle_release() {
         cutoff: None,
         tail_tx_remaining: 0,
         tail_rx_remaining: 0,
+        clock: None,
+        tail_probe: None,
     }));
     let writer = sup
         .start_executor_with_hooks(
@@ -348,5 +384,78 @@ async fn writer_accounts_for_end_release_when_a_tail_usage_sample_panics() {
         let calls = unwind_writer(phase, 1, 2).await;
         assert!(calls.meter_panicked.load(Relaxed));
         assert_eq!(calls.post_output.load(Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn writer_finalizes_and_accounts_for_a_returned_hook_error() {
+    let calls = unwind_writer(UnwindAt::ReturnedError, 1, 3).await;
+    assert_eq!(calls.post_output.load(Relaxed), 1);
+}
+
+struct TailProbe {
+    expired: bool,
+    started: AtomicBool,
+    stops: OnceLock<StopRequests>,
+}
+
+#[tokio::test]
+async fn writer_hook_has_no_io_after_window_two_stop_or_expired_tail() {
+    let period = Duration::from_millis(20);
+    for expired in [false, true] {
+        let calls = Arc::new(Calls::default());
+        let clock = Arc::new(WakeClock {
+            origin: Instant::now(),
+            elapsed_ns: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+            calls: calls.clone(),
+        });
+        let probe = Arc::new(TailProbe {
+            expired,
+            started: AtomicBool::new(false),
+            stops: OnceLock::new(),
+        });
+        let sup = ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(UnwindDriver {
+            calls: calls.clone(),
+            unwind_at: UnwindAt::None,
+            active: None,
+            attempts: 0,
+            cutoff: None,
+            tail_tx_remaining: 0,
+            tail_rx_remaining: 0,
+            clock: Some(clock.clone()),
+            tail_probe: Some(probe.clone()),
+        }));
+        let hook_probe = probe.clone();
+        let hook_clock = clock.clone();
+        let hooks = PersistTestHooks {
+            clock: Some(clock),
+            before_publish: Some(Arc::new(move || {
+                if let Some(stops) = hook_probe.stops.get() {
+                    if !hook_probe.started.swap(true, Relaxed) {
+                        if expired {
+                            hook_clock.elapsed_ns.fetch_add(period.as_nanos() as u64, Relaxed);
+                        } else {
+                            stops.request();
+                        }
+                    }
+                }
+            })),
+            ..Default::default()
+        };
+        let writer = sup.start_executor_with_hooks(ExecutorConfig::for_tests(period), hooks)
+            .await.unwrap();
+        assert!(probe.stops.set(writer.stop_requests().clone()).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !calls.fired.load(Relaxed) && !writer.is_exited() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        let wakes = writer.stats().wakes.load(Relaxed);
+        tokio::task::spawn_blocking(move || writer.stop_and_join()).await.unwrap();
+        assert!(calls.fired.load(Relaxed), "expired tail: {expired}");
+        assert_eq!(calls.end.load(Relaxed), calls.begin.load(Relaxed));
+        if !expired {
+            assert!(wakes >= 1);
+        }
     }
 }
