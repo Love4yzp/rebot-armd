@@ -1,0 +1,80 @@
+use super::*;
+use armd::driver::rt_contract::ReleaseIo;
+use std::fmt::Write;
+
+#[test]
+fn scripted_j7_frame_trace_matches_pre_t1() {
+    let (mut driver, bus, clock) = rig(true);
+    driver.set_torque(true).unwrap();
+    driver.read_joint_states().unwrap();
+    let mut target = targets(-0.5);
+    target[J7].velocity = Some(0.30);
+    let mut trace = String::new();
+
+    for (seq, phase) in [(1, "target"), (2, "freeze"), (3, "stop")] {
+        if phase == "freeze" {
+            bus.with(|s| {
+                s.motors[J7].mute_feedback = true;
+                s.rx.clear();
+                s.pending.clear();
+            });
+            clock.advance(Duration::from_millis(110));
+        } else {
+            clock.advance(Duration::from_millis(5));
+            if phase == "stop" {
+                bus.with(|s| s.motors[J7].mute_feedback = false);
+            }
+        }
+        driver.read_joint_states().unwrap();
+        if phase != "freeze" {
+            bus.with(|s| s.push_all_feedback());
+            driver.read_joint_states().unwrap();
+        }
+        assert_eq!(driver.pos_force_feedback_fresh(), phase != "freeze");
+        bus.clear_log();
+
+        let cutoff = clock.now() + Duration::from_millis(10);
+        driver.rt_ext_mut().unwrap().begin_release(ReleaseIo {
+            release_seq: seq,
+            tx_cutoff: cutoff,
+            rx_remaining: 64,
+            tx_remaining: 16,
+        });
+        if phase == "stop" {
+            driver
+                .rt_ext_mut()
+                .unwrap()
+                .write_stop_hold(&target)
+                .unwrap();
+        } else {
+            driver.write_joint_targets_bounded(&target).unwrap();
+        }
+        driver.rt_ext_mut().unwrap().end_release();
+
+        let frames = bus.tx_log();
+        let j7 = j7_commands(&frames);
+        assert_eq!(j7.len(), 1, "{phase}");
+        assert_eq!(j7[0].id, 0x307, "{phase}");
+        assert_eq!(
+            u16::from_le_bytes([j7[0].data[4], j7[0].data[5]]) == 0,
+            phase != "target",
+            "{phase}"
+        );
+        writeln!(trace, "{phase}").unwrap();
+        for frame in frames {
+            writeln!(
+                trace,
+                "{:08x} {} {} {:02x} {:02x?}",
+                frame.id,
+                u8::from(frame.is_extended),
+                u8::from(frame.is_rtr),
+                frame.dlc,
+                frame.data
+            )
+            .unwrap();
+        }
+    }
+
+    // Captured from the same seven-motor script at dfdc85a8.
+    assert_eq!(trace, include_str!("damiao_rt_j7_trace.pre-t1.txt"));
+}

@@ -8,3 +8,6 @@ include!("mit_gripper_posforce_part_2.rs");
 include!("mit_gripper_posforce_part_3.rs");
 include!("mit_gripper_posforce_part_4.rs");
 include!("mit_gripper_posforce_part_5.rs");
+
+#[path = "damiao_rt_j7_trace.rs"]
+mod damiao_rt_j7_trace;
