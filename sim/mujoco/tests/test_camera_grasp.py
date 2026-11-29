@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -411,10 +412,19 @@ def test_tap_to_grasp_the_cube(cam_rig):
         assert abs(rec["close_height_m"] - expect_close) < 1e-3, json.dumps(rec)
     if case == "axis_cube_preopen":
         assert rec["pre_open"] == "done", json.dumps(rec)
-        assert rec.get("pre_open_m") is not None and abs(rec["pre_open_m"] - 0.055) < 0.008, json.dumps(rec)
+        # armd logs the live fit's minimum opening to four decimal places.
+        log = (logs / "armd.log").read_text()
+        fit = re.search(rf"Grasp {rec['id']}: live jaw gate \(pre_descend\) PASS [^\n]* min_open=(\d+\.\d+) m", log)
+        assert fit is not None, log
+        floor = float(fit[1])
+        base_target = rec["grasp_width_m"] + 0.015  # default pre_open_margin_m
+        assert base_target < floor and floor == pytest.approx(0.0667, abs=0.003), json.dumps(rec)
+        expect_open = floor + 1e-6 if base_target < floor else base_target
+        assert rec.get("pre_open_m") == pytest.approx(expect_open, abs=0.0001), json.dumps(rec)
         assert rec.get("held_width_m") is not None and abs(rec["held_width_m"] - 0.040) < 0.010, json.dumps(rec)
-        if pre_descend_j7 is not None:
-            assert abs(pre_descend_j7 - (-3.688)) < 0.4, f"pre-descend j7 {pre_descend_j7}"
+        # Sim's fallback JawOpening curve runs from (0 rad, 0 m) to (-5.7 rad, 0.085 m).
+        expect_j7 = -5.7 * expect_open / 0.085
+        assert pre_descend_j7 == pytest.approx(expect_j7, abs=0.4), pre_descend_j7
     if case == "axis_block":
         # the jaws turned from the mask angle, and after the lift the block lies across them
         # (block long side, body x, about perpendicular to the jaw closing direction, tool y)
