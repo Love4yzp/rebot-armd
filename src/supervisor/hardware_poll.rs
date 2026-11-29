@@ -177,7 +177,8 @@ impl SupervisorInner {
             let rx_marker = transition_rx.map(|(_, ex)| (0u16, ex));
             let mut rx = self.poll_hardware_rx_with_clock(Some(&sb_rx), rx_marker, None, now_fn);
             if applied_step2_tx_cap {
-                self.end_driver_step2_release();
+                // Thermal dispatch runs without the Step-2 cutoff and still uses its accounting.
+                self.clear_driver_tx_release_cap();
             }
             self.charge_driver_budget_after(budget, before_rx, rx.rx_frames, rx.budget_exhausted, 0);
             rx.rx_frames = budget.rx_used();
@@ -192,6 +193,9 @@ impl SupervisorInner {
         // over-temperature sample arriving on the same poll as confirmed disable or enabling
         // cannot suppress `ThermalTrip`.
         self.check_thermal_protection_inner(was_thermal_active, true);
+        if applied_step2_tx_cap {
+            self.end_driver_step2_release();
+        }
         let _ = self.confirm_background_disable_if_ready();
         let budget_exhausted =
             release_cap_expired || budget.deadline_exceeded(step_now) || rx_exhausted || budget.rx_exhausted();

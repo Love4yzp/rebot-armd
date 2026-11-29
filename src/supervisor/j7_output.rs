@@ -1424,7 +1424,11 @@ impl SupervisorInner {
 
     pub(crate) fn end_driver_step2_release(&mut self) {
         if let Some(d) = self.driver.as_mut() {
-            let _ = d.try_with_mut(crate::driver::rt_contract::end_driver_release);
+            let _ = d.try_with_mut(|driver| {
+                if let Some(rt) = driver.rt_ext_mut() {
+                    let _ = rt.end_release();
+                }
+            });
         }
     }
 

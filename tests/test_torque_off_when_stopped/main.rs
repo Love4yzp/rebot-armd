@@ -11,3 +11,5 @@ include!("part_7.rs");
 include!("part_8.rs");
 include!("part_9.rs");
 include!("part_10.rs");
+
+mod thermal_release_accounting;

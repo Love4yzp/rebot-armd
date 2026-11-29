@@ -17,6 +17,7 @@ use super::DamiaoArmDriver;
 #[derive(Default)]
 pub(super) struct TxUsed {
     pub(super) motion: u16,
+    accounting_active: bool,
     exempt: [u16; ExemptTxClass::COUNT],
 }
 
@@ -72,7 +73,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.rt_tx_used.motion = self.rt_tx_used.motion.saturating_add(1);
             return true;
         };
-        if !self.in_active_control_release() {
+        if !self.rt_tx_used.accounting_active && !self.in_active_control_release() {
             return true;
         }
         let limit = self.exempt_tx_limit(class);
@@ -168,6 +169,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
 
     fn begin_release(&mut self, io: ReleaseIo) {
         self.begin_control_release(io.release_seq);
+        self.rt_tx_used.accounting_active = true;
         self.rt_begin_rx_empty_seq = self.rx_empty_seq;
         self.set_tx_release_deadline(Some(io.tx_cutoff));
         self.sync_release_budget_limits(io.rx_remaining, io.tx_remaining);
@@ -180,6 +182,7 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
             exempt_tx: self.rt_tx_used.exempt,
             rx_drained: self.last_read_drained && self.rx_empty_seq > self.rt_begin_rx_empty_seq,
         };
+        self.rt_tx_used.accounting_active = false;
         self.set_tx_release_deadline(None);
         used
     }
