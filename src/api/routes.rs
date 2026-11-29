@@ -733,6 +733,7 @@ pub(super) async fn dispatch_rest_gate(
             let allowed = spec.is_some_and(|s| {
                 s.owner_unavailable == OwnerUnavailableAvailability::Allowed
                     || (supervisor.owner_mode() == crate::supervisor::OWNER_FAILED
+                        && supervisor.has_detached_safe_hold()
                         && s.fault == FaultAvailability::Allowed
                         && ((*method == Method::GET && s.ownership == RouteOwnership::ExecutorRequest)
                             || path == "/api/v1/safety/e_stop"))

@@ -494,8 +494,9 @@ async fn blocked_restore_returning_after_deadline_does_not_start_another_exchang
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() {
     use axum::http::StatusCode;
-    let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::default()));
-    supervisor.force_owner_failed_for_mock_test().await.unwrap();
+    let (supervisor, counts, _) = fixture(None, false, true);
+    rejected(supervisor.clone(), true).await;
+    until(|| supervisor.is_detached_safe_hold_active()).await;
     // An incomplete handshake reaches Axum's extractor and fails there.
     assert_eq!(
         route(&supervisor, "GET", "/api/v1/ws").await.status(),
@@ -508,6 +509,11 @@ async fn owner_failed_allows_the_urgent_handshake_and_latch_but_fences_torque() 
     let before = supervisor.estop_state.snapshot().0;
     let _ = route(&supervisor, "POST", "/api/v1/safety/e_stop").await;
     assert_eq!(supervisor.estop_state.snapshot(), (before + 1, true));
+    assert_no_commands(&counts);
+    let outcome = supervisor
+        .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(1))
+        .await;
+    assert_eq!(outcome, armd::supervisor::PanicDisableOutcome::Confirmed);
 }
 
 const K92: &str =
