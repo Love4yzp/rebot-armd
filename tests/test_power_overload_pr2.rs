@@ -2,6 +2,8 @@
 //! shaped-increment recheck, discrete jog on both owners, policy stream refusal, and host
 //! microbench for the 4-gravity-solve per-release budget.
 
+mod workspace_rt_support;
+
 use std::time::{Duration, Instant};
 
 use armd::chain::ArmModel;
@@ -754,10 +756,9 @@ fn r2_m4_macro_static_load_abort_finishes_last_action_and_core_macro_consistentl
 
 #[test]
 fn post_prepare_torque_hold_clamp_returns_plan_stale_dual_owner_when_static_admission_enabled() {
-    use armd::rt_core::ops::Primitive;
     use armd::rt_core::requests::actions::{
         install_move_joint, prepare_move_to, ActionSnapshot, JointInstallPayload, OwnerCheckCtx,
-        PreparedMoveAction, StagedAction, DEFAULT_ACTION_DEADLINE,
+        PreparedMoveAction, DEFAULT_ACTION_DEADLINE,
     };
     use serde_json::json;
 
@@ -815,45 +816,8 @@ fn post_prepare_torque_hold_clamp_returns_plan_stale_dual_owner_when_static_admi
         };
         rt.torque_guard.hold = Some(hold);
         let slot = prep.to_plan_slot(None).unwrap();
-        let Primitive::Action(StagedAction::Joint {
-            kind,
-            dof,
-            start,
-            v0,
-            target,
-            duration_s,
-            max_velocity,
-            power_scale,
-            settle,
-            approach_then,
-            checked_joints,
-            ..
-        }) = slot.primitive
-        else {
-            panic!("expected StagedAction::Joint");
-        };
-        let ctx = OwnerCheckCtx::for_legacy(&rt);
-        let err = install_move_joint(
-            &mut rt,
-            &prep.stamp,
-            &ctx,
-            JointInstallPayload::Rt {
-                kind,
-                dof: usize::from(dof),
-                start,
-                v0,
-                target,
-                duration_s,
-                max_velocity,
-                power_scale,
-                settle,
-                approach_then,
-                checked_joints,
-            },
-        )
-        .unwrap_err();
-        let api = armd::api::rest::ApiError::from(err);
-        assert_eq!(api.code.as_deref(), Some("PLAN_STALE"), "RT must return PLAN_STALE: {api:?}");
+        let err = workspace_rt_support::commit_joint_action(&mut rt, prep.stamp, slot).unwrap_err();
+        assert_eq!(err.code, "PLAN_STALE");
         assert!(rt.active_trajectory.is_none(), "RT refused move must start zero motion");
         assert!(rt.motion_limit.is_none(), "RT refusal must not mutate motion_limit");
     }

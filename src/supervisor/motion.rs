@@ -1779,7 +1779,7 @@ impl SupervisorInner {
     }
 
     /// [`install_joint_goal`](Self::install_joint_goal) with the quintic prepared without the
-    /// lock ([`prepare_quintic`]); used when its inputs still match.
+    /// lock; used when its inputs still match.
     #[allow(clippy::too_many_arguments)]
     pub fn install_joint_goal_prepared(admitted: Admitted<'_>, input: &PlanInput, q: &[f64; 6], speed_scale: f64, kind: &str, tag: Option<String>,
         same_side: Option<crate::backlash::Request>, prepared: Option<PreparedQuintic>) -> Result<(u64, f64), ArmError> {
@@ -1795,7 +1795,7 @@ impl SupervisorInner {
         Ok((id, duration))
     }
 
-    /// What [`prepare_quintic`] needs from the supervisor for a `path: "joint"` move: the
+    /// Off-thread inputs from the supervisor for a `path: "joint"` move: the
     /// commanded joints and velocities and the quintic's limits (taken under the lock).
     pub fn joint_goal_snapshot(&self, speed_scale: f64) -> JointGoalSnapshot {
         JointGoalSnapshot {

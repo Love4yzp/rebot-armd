@@ -644,12 +644,20 @@ async fn submit_prepared_executor_ws(
 
     let client = ClientId(conn_id);
     let auth = stamp.broker_authority();
-    let submit_deadline = stamp.deadline.max(Instant::now() + DEFAULT_ACTION_DEADLINE);
+    let submit_deadline = match kind {
+        PreparedActionKind::MoveToLinear | PreparedActionKind::MoveRelativeLinear
+        | PreparedActionKind::MoveToJoint | PreparedActionKind::MoveRelativeJoint
+        | PreparedActionKind::MoveToPose => stamp.deadline,
+        _ => stamp.deadline.max(Instant::now() + DEFAULT_ACTION_DEADLINE),
+    };
     let prepared_boot = stamp.boot;
     let admission_request_id = stamp.admission.request_id;
     let retry_until = Instant::now() + Duration::from_millis(50);
 
     let (_req_id, mut rx, ack_guard) = loop {
+        if Instant::now() >= submit_deadline {
+            return Err(ActionRefusal::new("DEADLINE_EXPIRED").into_arm_error_with_epoch(auth.epoch));
+        }
         let write = |dst: &mut PlanSlot| *dst = slot.clone();
         match handle.submit_external_action_with_zero_check_ctx(
             client,
@@ -1081,133 +1089,166 @@ pub(super) async fn handle_executor_ws_action(
             _ => unreachable!(),
         };
         let is_replay = kind == PendingPlanKind::Replay;
-        let body_owned = body.clone();
-        let cancel = Arc::clone(worker_closing);
-        let plan_conn = recv_connection.to_string();
-        let prepared = tokio::task::spawn_blocking(move || {
-            maybe_pause_blocking_plan(&plan_conn);
-            if cancel.load(Ordering::Acquire) {
-                return None;
+        let retryable = matches!(kind, PendingPlanKind::MoveTo | PendingPlanKind::MoveRelative | PendingPlanKind::MoveToPose);
+        let original_boot = snap.stamp.boot;
+        let mut snap = snap;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            if worker_closing.load(Ordering::Acquire) {
+                return Some(ExecutorActionDispatch::Closed);
             }
-            let res: Result<PreparedWsAction, (ArmError, bool)> = match kind {
-                PendingPlanKind::MoveTo => {
-                    req::prepare_move_with_branch_hint(&snap, &body_owned, false).map(|m| match m {
-                        req::PreparedMoveAction::Cartesian(c) => PreparedWsAction::Cartesian(c),
-                        req::PreparedMoveAction::Joint(j) => PreparedWsAction::Joint(j),
-                    })
+            let body_owned = body.clone();
+            let cancel = Arc::clone(worker_closing);
+            let plan_conn = recv_connection.to_string();
+            let task = tokio::task::spawn_blocking(move || {
+                maybe_pause_blocking_plan(&plan_conn);
+                if cancel.load(Ordering::Acquire) {
+                    return None;
                 }
-                PendingPlanKind::MoveRelative => {
-                    req::prepare_move_with_branch_hint(&snap, &body_owned, true).map(|m| match m {
-                        req::PreparedMoveAction::Cartesian(c) => PreparedWsAction::Cartesian(c),
-                        req::PreparedMoveAction::Joint(j) => PreparedWsAction::Joint(j),
-                    })
-                }
-                PendingPlanKind::MoveToPose => req::prepare_saved_pose(&snap, &body_owned)
-                    .map(PreparedWsAction::Joint)
-                    .map_err(|e| (e, false)),
-                PendingPlanKind::Gripper => {
-                    req::prepare_gripper(&snap, &body_owned, crate::supervisor::GripperBaselineCmd::None)
-                        .map(PreparedWsAction::Gripper)
-                        .map_err(|e| (e, false))
-                }
-                PendingPlanKind::Replay => req::prepare_replay(&snap, &body_owned)
-                    .map(PreparedWsAction::Replay)
-                    .map_err(|e| (e, false)),
-            };
-            if cancel.load(Ordering::Acquire) {
-                return None;
-            }
-            Some(res)
-        })
-        .await;
-
-        if worker_closing.load(Ordering::SeqCst) {
-            return Some(ExecutorActionDispatch::Closed);
-        }
-        let cur_epoch = recv_supervisor
-            .hub()
-            .latest()
-            .map_or(epoch, |s| s.obs.epoch_id);
-        if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
-            return immediate(off_lock_action_reject(
-                &request_id_val,
-                cur_epoch,
-                ArmError::Rejected {
-                    status: 503,
-                    code: "EXECUTOR_UNAVAILABLE".into(),
-                    message: "RT executor is no longer active".into(),
-                }
-                .into(),
-            ));
-        }
-        let prepared = match prepared {
-            Ok(None) => return Some(ExecutorActionDispatch::Closed),
-            Err(e) => {
-                let label = if is_replay {
-                    "replay check task failed"
-                } else {
-                    "planner task failed"
+                let res: Result<PreparedWsAction, (ArmError, bool)> = match kind {
+                    PendingPlanKind::MoveTo => {
+                        req::prepare_move_with_branch_hint(&snap, &body_owned, false).map(|m| match m {
+                            req::PreparedMoveAction::Cartesian(c) => PreparedWsAction::Cartesian(c),
+                            req::PreparedMoveAction::Joint(j) => PreparedWsAction::Joint(j),
+                        })
+                    }
+                    PendingPlanKind::MoveRelative => {
+                        req::prepare_move_with_branch_hint(&snap, &body_owned, true).map(|m| match m {
+                            req::PreparedMoveAction::Cartesian(c) => PreparedWsAction::Cartesian(c),
+                            req::PreparedMoveAction::Joint(j) => PreparedWsAction::Joint(j),
+                        })
+                    }
+                    PendingPlanKind::MoveToPose => req::prepare_saved_pose(&snap, &body_owned)
+                        .map(PreparedWsAction::Joint)
+                        .map_err(|e| (e, false)),
+                    PendingPlanKind::Gripper => {
+                        req::prepare_gripper(&snap, &body_owned, crate::supervisor::GripperBaselineCmd::None)
+                            .map(PreparedWsAction::Gripper)
+                            .map_err(|e| (e, false))
+                    }
+                    PendingPlanKind::Replay => req::prepare_replay(&snap, &body_owned)
+                        .map(PreparedWsAction::Replay)
+                        .map_err(|e| (e, false)),
                 };
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                Some(res)
+            });
+            let prepared = if retryable {
+                match tokio::time::timeout_at(deadline.into(), task).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let error = req::ActionRefusal::new("DEADLINE_EXPIRED").into_arm_error_with_epoch(epoch);
+                        return immediate(off_lock_action_reject(&request_id_val, epoch, error.into()));
+                    }
+                }
+            } else {
+                task.await
+            };
+
+            if worker_closing.load(Ordering::SeqCst) {
+                return Some(ExecutorActionDispatch::Closed);
+            }
+            let cur_epoch = recv_supervisor
+                .hub()
+                .latest()
+                .map_or(epoch, |s| s.obs.epoch_id);
+            if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
                 return immediate(off_lock_action_reject(
                     &request_id_val,
                     cur_epoch,
-                    ArmError::Internal(format!("{label}: {e}")).into(),
+                    ArmError::Rejected {
+                        status: 503,
+                        code: "EXECUTOR_UNAVAILABLE".into(),
+                        message: "RT executor is no longer active".into(),
+                    }
+                    .into(),
                 ));
             }
-            Ok(Some(Err((error, joint_hint)))) => {
-                let mut api: ApiError = error.into();
-                if joint_hint {
-                    api.message.push_str(crate::motion::JOINT_PATH_HINT);
+            let prepared = match prepared {
+                Ok(None) => return Some(ExecutorActionDispatch::Closed),
+                Err(e) => {
+                    let label = if is_replay {
+                        "replay check task failed"
+                    } else {
+                        "planner task failed"
+                    };
+                    return immediate(off_lock_action_reject(
+                        &request_id_val,
+                        cur_epoch,
+                        ArmError::Internal(format!("{label}: {e}")).into(),
+                    ));
                 }
-                return immediate(off_lock_action_reject(&request_id_val, cur_epoch, api));
-            }
-            Ok(Some(Ok(p))) => p,
-        };
-        if recv_generation.load(Ordering::SeqCst) != local_generation {
-            let msg = if is_replay {
-                "This connection lost the lease while the episode was checked"
-            } else {
-                "This connection lost the lease while planning"
+                Ok(Some(Err((error, joint_hint)))) => {
+                    let mut api: ApiError = error.into();
+                    if joint_hint {
+                        api.message.push_str(crate::motion::JOINT_PATH_HINT);
+                    }
+                    return immediate(off_lock_action_reject(&request_id_val, cur_epoch, api));
+                }
+                Ok(Some(Ok(p))) => p,
             };
-            return immediate(json!({
-                "type": "command_reject",
-                "request_id": request_id_val,
-                "status": 409,
-                "code": "LEASE_LOST",
-                "message": msg,
-                "error": "LEASE_LOST",
-                "epoch_id": cur_epoch
-            }));
-        }
-
-        let gate = CommandReplyGateGuard::enter_with_tracker(
-            command_reply_pending,
-            recv_supervisor.hub(),
-            wire_ack_tracker,
-        );
-        match submit_prepared_executor_ws(
-            recv_supervisor,
-            recv_conn_id,
-            prepared,
-            Arc::clone(wire_ack_tracker),
-        )
-        .await
-        {
-            Ok((started, ack_guard)) => {
-                let reply = off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), cur_epoch);
-                return Some(ExecutorActionDispatch::Reply {
-                    reply,
-                    gate: Some(gate),
-                    ack_guard: Some(ack_guard),
-                });
+            if recv_generation.load(Ordering::SeqCst) != local_generation {
+                let msg = if is_replay {
+                    "This connection lost the lease while the episode was checked"
+                } else {
+                    "This connection lost the lease while planning"
+                };
+                return immediate(json!({
+                    "type": "command_reject",
+                    "request_id": request_id_val,
+                    "status": 409,
+                    "code": "LEASE_LOST",
+                    "message": msg,
+                    "error": "LEASE_LOST",
+                    "epoch_id": cur_epoch
+                }));
             }
-            Err(error) => {
-                drop(gate);
-                let post_ep = recv_supervisor
-                    .hub()
-                    .latest()
-                    .map_or(cur_epoch, |s| s.obs.epoch_id);
-                return immediate(off_lock_action_reject(&request_id_val, post_ep, error.into()));
+
+            let gate = CommandReplyGateGuard::enter_with_tracker(
+                command_reply_pending,
+                recv_supervisor.hub(),
+                wire_ack_tracker,
+            );
+            match submit_prepared_executor_ws(
+                recv_supervisor,
+                recv_conn_id,
+                prepared,
+                Arc::clone(wire_ack_tracker),
+            )
+            .await
+            {
+                Ok((started, ack_guard)) => {
+                    let reply = off_lock_action_ack(recv_supervisor, &request_id_val, Some(started), cur_epoch);
+                    return Some(ExecutorActionDispatch::Reply {
+                        reply,
+                        gate: Some(gate),
+                        ack_guard: Some(ack_guard),
+                    });
+                }
+                Err(ArmError::Motion(crate::motion::MotionError::PlanStale(_)))
+                    if retryable && attempt < 3 && Instant::now() < deadline =>
+                {
+                    drop(gate);
+                    snap = match req::ActionSnapshot::capture(recv_supervisor, ws_stamp, deadline).await {
+                        Ok(fresh) if fresh.stamp.boot == original_boot => fresh,
+                        Ok(_) => {
+                            let error = req::ActionRefusal::new("WRONG_TARGET").into_arm_error_with_epoch(cur_epoch);
+                            return immediate(off_lock_action_reject(&request_id_val, cur_epoch, error.into()));
+                        }
+                        Err(e) => return immediate(off_lock_action_reject(&request_id_val, cur_epoch, e.into())),
+                    };
+                }
+                Err(error) => {
+                    drop(gate);
+                    let post_ep = recv_supervisor
+                        .hub()
+                        .latest()
+                        .map_or(cur_epoch, |s| s.obs.epoch_id);
+                    return immediate(off_lock_action_reject(&request_id_val, post_ep, error.into()));
+                }
             }
         }
     }

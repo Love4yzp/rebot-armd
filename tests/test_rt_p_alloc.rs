@@ -11,6 +11,8 @@
 
 mod common;
 
+mod workspace_rt_support;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ use armd::rt_core::mailbox::MAX_DOF;
 use armd::rt_core::ops::{EpisodeRef, PlanSlot, Primitive};
 use armd::rt_core::requests::actions::{
     prepare_child_cartesian_slot, prepare_child_cartesian_slot_with_options,
-    prepare_child_gripper_slot, prepare_child_joint_slot, prepare_gripper, prepare_move_to,
+    prepare_child_gripper_slot, prepare_gripper, prepare_move_to,
     ActionSnapshot, ActionSubmit, BeginMacroSpec, FinishMacroSpec, HeldUpdate, MacroKind,
     PreparedActionKind, StagedAction, DEFAULT_ACTION_DEADLINE, DEFAULT_FINISH_DEADLINE,
 };
@@ -337,10 +339,9 @@ fn certify_child_cartesian_slot(
             snap.env.config.tcp_offset,
         );
         let cert = ev
-            .certify_cartesian_path_from_measured(
+            .certify_timed_cartesian_path_from_measured(
                 Some(&snap.measured_positions),
-                &path.q,
-                path.dof,
+                path,
                 snap.env.workspace_revision,
                 snap.owner.authority.epoch,
                 "plan",
@@ -360,51 +361,6 @@ fn certify_child_cartesian_slot(
             child.ticket.parent.0,
             child.ticket.child_seq,
         ));
-    }
-    slot
-}
-
-fn certify_child_joint_slot(
-    snap: &ActionSnapshot,
-    mut slot: PlanSlot,
-    target: &[f32],
-    dur: f64,
-    child: ChildSpec,
-) -> PlanSlot {
-    if let Some(ws) = snap.env.config.workspace.as_ref() {
-        let dof = snap.commanded_positions.len();
-        let zeros = vec![0.0f32; dof];
-        let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
-            &snap.commanded_positions,
-            &zeros,
-            target,
-            &zeros,
-            dur,
-        )
-        .expect("off-thread child quintic");
-        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(
-            &snap.env.config.arm_model,
-            ws,
-            &snap.env.config.camera_mount,
-            snap.env.config.tcp_offset,
-        );
-        let cert = ev
-            .certify_quintic_from_measured(
-                Some(&snap.measured_positions),
-                &traj,
-                snap.env.workspace_revision,
-                snap.owner.authority.epoch,
-                "plan",
-            )
-            .expect("off-thread child joint cert");
-        slot.return_cert = Some(cert.with_identity(
-            snap.owner.authority.stop_generation,
-            child.ticket.parent.0,
-            child.ticket.child_seq,
-        ));
-        let mut m = [0.0f32; MAX_DOF];
-        m[..dof].copy_from_slice(&snap.measured_positions[..dof]);
-        slot.measured_start = Some(m);
     }
     slot
 }
@@ -599,13 +555,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     tgt[0] -= 0.02;
     let max_vel: Vec<f32> = snap.env.planning_limits(None).iter().map(|l| l.max_velocity).collect();
     let c2 = ChildSpec { ticket: ChildTicket { parent, child_seq: 2 }, timeout_s: 10.0, timeout_code: "GRASP_TIMEOUT", contact: None };
-    let c2_slot = certify_child_joint_slot(
-        &snap,
-        prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.2, None, c2).unwrap(),
-        &tgt,
-        0.2,
-        c2,
-    );
+    let c2_slot = workspace_rt_support::certified_joint_child(&snap, &tgt, &max_vel, 0.2, None, c2);
     {
         let write = |dst: &mut PlanSlot| *dst = c2_slot.clone();
         handle.broker().lock().unwrap().submit(ClientId(1), 7, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE,

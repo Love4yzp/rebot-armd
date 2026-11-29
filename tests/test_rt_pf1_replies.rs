@@ -16,6 +16,8 @@ mod mit_support;
 #[global_allocator]
 static ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::TimedAlloc;
 
+mod workspace_rt_support;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,7 +48,7 @@ use armd::rt_core::reply_router::{
     ExternalDestinationPolicy, ExternalSubmitError, WsWireAckTracker,
 };
 use armd::rt_core::requests::actions::{
-    prepare_child_joint_slot, prepare_gripper, prepare_move_to, ActionSnapshot, ActionSubmit,
+    prepare_gripper, prepare_move_to, ActionSnapshot, ActionSubmit,
     BeginMacroSpec, FinishMacroSpec, MacroKind, PreparedActionKind, DEFAULT_ACTION_DEADLINE,
     DEFAULT_FINISH_DEADLINE,
 };
@@ -1730,50 +1732,7 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
         timeout_code: "TIMEOUT",
         contact: None,
     };
-    let mut child_slot = prepare_child_joint_slot(
-        &snap2.commanded_positions,
-        &tgt,
-        &max_vel,
-        0.1,
-        None,
-        child_spec,
-    )
-    .unwrap();
-    if let Some(ws) = snap2.env.config.workspace.as_ref() {
-        let dof = snap2.commanded_positions.len();
-        let zeros = vec![0.0f32; dof];
-        let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
-            &snap2.commanded_positions,
-            &zeros,
-            &tgt,
-            &zeros,
-            0.1,
-        )
-        .unwrap();
-        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(
-            &snap2.env.config.arm_model,
-            ws,
-            &snap2.env.config.camera_mount,
-            snap2.env.config.tcp_offset,
-        );
-        let cert = ev
-            .certify_quintic_from_measured(
-                Some(&snap2.measured_positions),
-                &traj,
-                snap2.env.workspace_revision,
-                snap2.owner.authority.epoch,
-                "plan",
-            )
-            .unwrap();
-        child_slot.return_cert = Some(cert.with_identity(
-            snap2.owner.authority.stop_generation,
-            child_spec.ticket.parent.0,
-            child_spec.ticket.child_seq,
-        ));
-        let mut m = [0.0f32; armd::rt_core::mailbox::MAX_DOF];
-        m[..dof].copy_from_slice(&snap2.measured_positions[..dof]);
-        child_slot.measured_start = Some(m);
-    }
+    let child_slot = workspace_rt_support::certified_joint_child(&snap2, &tgt, &max_vel, 0.1, None, child_spec);
     let mut parent_auth = snap2.owner.authority;
     parent_auth.parent_generation = parent_id.0;
     let wc = |dst: &mut PlanSlot| *dst = child_slot.clone();

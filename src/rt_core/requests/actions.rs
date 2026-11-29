@@ -3147,47 +3147,6 @@ pub fn prepare_child_cartesian_slot_with_options(
     Ok(slot)
 }
 
-/// Off-thread helper: stage a prepared joint-quintic macro child into a [`PlanSlot`].
-pub fn prepare_child_joint_slot(
-    start: &[f32],
-    target: &[f32],
-    max_velocity: &[f32],
-    duration_s: f64,
-    power_scale: Option<f64>,
-    child: ChildSpec,
-) -> Result<PlanSlot, &'static str> {
-    prepare_child_joint_slot_scoped(start, target, max_velocity, duration_s, power_scale, child, None)
-}
-
-/// Off-thread helper: stage a prepared joint-quintic macro child with an explicit planning scope.
-pub fn prepare_child_joint_slot_scoped(
-    start: &[f32],
-    target: &[f32],
-    max_velocity: &[f32],
-    duration_s: f64,
-    power_scale: Option<f64>,
-    child: ChildSpec,
-    checked_joints: Option<crate::model::PlanningScope>,
-) -> Result<PlanSlot, &'static str> {
-    let dof = start.len();
-    if dof == 0 || dof > MAX_DOF || target.len() != dof || max_velocity.len() != dof {
-        return Err("INVALID_COMMAND");
-    }
-    let mut s = [0.0f32; MAX_DOF];
-    let mut t = [0.0f32; MAX_DOF];
-    let mut mv = [0.0f32; MAX_DOF];
-    s[..dof].copy_from_slice(start);
-    t[..dof].copy_from_slice(target);
-    mv[..dof].copy_from_slice(max_velocity);
-    let mut slot = PlanSlot::default();
-    slot.set(Primitive::Action(StagedAction::Joint {
-        child: Some(child), kind: PreparedActionKind::MoveToPose, dof: dof as u8,
-        start: s, v0: [0.0; MAX_DOF], target: t, requested_target: t, duration_s, max_velocity: mv, power_scale,
-        settle: true, approach_then: None, checked_joints: checked_joints.map(|c| c.mask),
-    }));
-    Ok(slot)
-}
-
 /// Stage a pre-certified [`PreparedQuintic`] macro child into a [`PlanSlot`] with V1 identity binding.
 pub fn prepare_child_joint_slot_certified(
     snap: &ActionSnapshot, prepared: &PreparedQuintic, limits: &[JointLimit], child: ChildSpec,
@@ -3885,14 +3844,6 @@ pub fn install_move_joint(
             }
             Ok((id, duration))
         }
-        JointInstallPayload::Rt {
-            kind, dof, start, v0, target, duration_s, max_velocity,
-            power_scale, settle, approach_then, checked_joints,
-        } => install_move_joint_rt(
-            inner, stamp, ctx, kind, dof, &start, None, &v0, &target, &target,
-            duration_s, max_velocity, power_scale, settle, approach_then, checked_joints, None, None,
-        )
-        .map_err(|r| commit_refusal_to_arm_error(inner, r)),
     }
 }
 
@@ -3900,19 +3851,6 @@ pub fn install_move_joint(
 #[allow(clippy::large_enum_variant)]
 pub enum JointInstallPayload {
     Legacy(Box<PreparedJointAction>),
-    Rt {
-        kind: PreparedActionKind,
-        dof: usize,
-        start: [f32; MAX_DOF],
-        v0: [f32; MAX_DOF],
-        target: [f32; MAX_DOF],
-        duration_s: f64,
-        max_velocity: [f32; MAX_DOF],
-        power_scale: Option<f64>,
-        settle: bool,
-        approach_then: Option<StagedQuinticLeg>,
-        checked_joints: Option<u16>,
-    },
 }
 
 #[allow(clippy::too_many_arguments)]

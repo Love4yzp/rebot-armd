@@ -63,8 +63,7 @@ pub struct JointGoalSnapshot {
     pub gripper_index: Option<usize>,
 }
 
-/// A joint quintic planned, power-fitted and workspace-checked without the supervisor lock
-/// ([`prepare_quintic`]), with the inputs it was made from.
+/// A joint quintic planned, power-fitted and workspace-checked off-thread with its original inputs.
 #[derive(Debug, Clone)]
 pub struct PreparedQuintic {
     pub(crate) start: Vec<f32>,
@@ -81,38 +80,6 @@ pub struct PreparedQuintic {
     pub(crate) return_cert: Option<crate::chain::ReturnCertificate>,
     pub(crate) traj: MultiJointQuinticTrajectory,
     pub(crate) power_scale: Option<f64>,
-}
-
-/// The work of [`SupervisorInner::start_quintic`] that needs no lock, for the joints `q`:
-/// quintic, power fit and continuous workspace certificate, from `input` and `snap`.
-pub fn prepare_quintic(input: &PlanInput, snap: &JointGoalSnapshot, q: &[f64; 6]) -> Option<PreparedQuintic> {
-    let target = joint_goal_target_from(&snap.start, q, snap.arm_dof, snap.gripper_index);
-    let zeros = vec![0.0; target.len()];
-    let traj = TrajectoryPlanner::plan(&snap.start, &snap.v0, &target, &zeros, None, &snap.limits).ok()?;
-    let (traj, power_scale) = crate::power::power_fit_quintic_with(
-        input.power.as_ref(), &input.arm, input.arm.arm_dof(), traj, &snap.start, &snap.v0, &target, &snap.limits, true, input.static_restricted).ok()?;
-    let return_cert = if let Some(ws) = input.ws.as_ref() {
-        let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset);
-        Some(eval.certify_quintic_from_measured(Some(&snap.measured), &traj, input.workspace_revision, input.epoch, "plan").ok()?)
-    } else {
-        None
-    };
-    Some(PreparedQuintic {
-        start: snap.start.clone(),
-        measured: snap.measured.clone(),
-        v0: snap.v0.clone(),
-        requested_target: target.clone(),
-        target,
-        limits: snap.limits.clone(),
-        workspace_revision: input.workspace_revision,
-        tcp_offset: input.tcp_offset,
-        power: input.power.clone(),
-        static_restricted: input.static_restricted,
-        checked_workspace: input.ws.is_some(),
-        return_cert,
-        traj,
-        power_scale,
-    })
 }
 
 impl SupervisorInner {

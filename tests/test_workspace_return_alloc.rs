@@ -478,7 +478,7 @@ fn rt_tracking_lead_and_ramp_out_undersized_scratch_fail_closed_zero_alloc() {
 #[test]
 fn rt_inline_quintic_refusal_witness_zero_alloc() {
     use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx, PreparedActionKind,
+        ActionSnapshot, OwnerCheckCtx, PreparedActionKind,
     };
 
     let mut cfg = ArmConfig {
@@ -596,11 +596,6 @@ fn rt_inline_quintic_refusal_witness_zero_alloc() {
         now,
         stop_generation: ctx.stop_generation,
     };
-    let _ = (install_move_joint, JointInstallPayload::Rt {
-        kind: PreparedActionKind::MoveToJoint, dof: 7, start: start_arr, v0: [0.0; 8], target: tgt_arr,
-        duration_s: 0.4, max_velocity: vel_arr, power_scale: None, settle: false, approach_then: None, checked_joints: None,
-    });
-
     let (res, a, fr) = counted(|| CoreOps::commit_action(&mut inner, &d, cmd, Some(slot_ref), &cctx));
     let refusal = res.expect_err("RT commit_staged_action must refuse neutral move");
     assert_eq!(refusal.code, "WORKSPACE_VIOLATION");

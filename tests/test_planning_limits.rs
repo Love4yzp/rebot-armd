@@ -701,44 +701,9 @@ fn commit_time_velocity_drift_refused_dual_owner() {
             rt.commanded_positions[2] += drift_pos;
             rt.commanded_velocities[2] = drift_vel;
             let slot = prep.to_plan_slot(None).unwrap();
-            let armd::rt_core::ops::Primitive::Action(armd::rt_core::requests::actions::StagedAction::Joint {
-                kind,
-                dof,
-                start,
-                v0,
-                target,
-                duration_s,
-                max_velocity,
-                power_scale,
-                settle,
-                approach_then,
-                checked_joints,
-                ..
-            }) = slot.primitive
-            else {
-                panic!("expected StagedAction::Joint");
-            };
-            let ctx = OwnerCheckCtx::for_legacy(&rt);
-            let err = install_move_joint(
-                &mut rt,
-                &prep.stamp,
-                &ctx,
-                JointInstallPayload::Rt {
-                    kind,
-                    dof: usize::from(dof),
-                    start,
-                    v0,
-                    target,
-                    duration_s,
-                    max_velocity,
-                    power_scale,
-                    settle,
-                    approach_then,
-                    checked_joints,
-                },
-            )
-            .unwrap_err();
-            let api = armd::api::rest::ApiError::from(err);
+            let refusal = workspace_rt_support::commit_joint_action(&mut rt, prep.stamp, slot).unwrap_err();
+            let err = refusal.detail.expect("planning-limit witness").into_motion_error(&rt.config.limits, None);
+            let api = armd::api::rest::ApiError::from(armd::ArmError::from(err));
             assert_eq!(api.code.as_deref(), Some("IK_UNREACHABLE"), "[rt/{case_name}] {api:?}");
             assert!(
                 api.message.contains("joint_3") && api.message.contains("0.04"),

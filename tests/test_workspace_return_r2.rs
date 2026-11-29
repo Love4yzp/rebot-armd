@@ -2,6 +2,8 @@
 
 mod common;
 
+mod workspace_rt_support;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -989,7 +991,7 @@ fn terminal_rule_rejects_sub_eps_deepening_even_when_another_slot_improves() {
 #[test]
 fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress() {
     use armd::rt_core::requests::actions::{
-        install_move_joint, ActionSnapshot, JointInstallPayload, OwnerCheckCtx,
+        ActionSnapshot,
         PreparedActionKind,
     };
     use armd::rt_core::requests::motion::{prepare_motion, MotionPlanSnapshot, MotionRequest};
@@ -1039,7 +1041,7 @@ fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress(
     //    shifted inward slightly (< 20 mrad) so the certified endpoint now:
     //    (a) deepens an off-axis end_point -> structured deepening witness;
     //    (b) makes zero net return -> structured TerminalNoProgress witness ("move makes no net return toward the workspace").
-    //    Also verify uncertified `JointInstallPayload::Rt` fails closed with PLAN_STALE (V1/V4).
+    //    Also verify uncertified RT slot fails closed with PLAN_STALE (V1/V4).
     let mut q_probe_in = q_start;
     q_probe_in[1] += 0.02;
     let inward_sign = if max_x_at(&q_probe_in) < start_max_x { 1.0f32 } else { -1.0f32 };
@@ -1057,7 +1059,7 @@ fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress(
     inner.target_positions = q_start.to_vec();
     inner.prewarm_rt_buffers();
 
-    // Uncertified JointInstallPayload::Rt must fail closed with PLAN_STALE (no inline quintic cert on RT).
+    // An uncertified RT slot must fail closed with PLAN_STALE (no inline quintic cert on RT).
     {
         let mut start_arr = [0.0f32; 8];
         let mut tgt_arr = [0.0f32; 8];
@@ -1067,16 +1069,17 @@ fn rt_inline_quintic_refusal_preserves_structured_witness_including_no_progress(
         for (i, l) in cfg.limits.iter().enumerate() { vel_arr[i] = l.max_velocity; }
         let s1 = inner.current_admission_stamp();
         let snap = ActionSnapshot::from_inner(&inner, s1, std::time::Instant::now() + Duration::from_secs(5));
-        let ctx = OwnerCheckCtx::for_legacy(&inner);
-        let err = install_move_joint(
-            &mut inner, &snap.stamp, &ctx,
-            JointInstallPayload::Rt {
-                kind: PreparedActionKind::MoveToJoint, dof: 7, start: start_arr, v0: [0.0; 8],
-                target: tgt_arr, duration_s: 0.4, max_velocity: vel_arr, power_scale: None,
-                settle: false, approach_then: None, checked_joints: None,
-            },
-        ).unwrap_err();
-        assert!(matches!(err, armd::ArmError::Motion(armd::motion::MotionError::PlanStale(_))), "expected PlanStale without cert, got {err:?}");
+        use armd::rt_core::ops::{PlanSlot, Primitive};
+        use armd::rt_core::requests::actions::StagedAction;
+        let mut slot = PlanSlot::default();
+        slot.set(Primitive::Action(StagedAction::Joint {
+            child: None, kind: PreparedActionKind::MoveToJoint, dof: 7,
+            start: start_arr, v0: [0.0; 8], target: tgt_arr, requested_target: tgt_arr,
+            duration_s: 0.4, max_velocity: vel_arr, power_scale: None,
+            settle: false, approach_then: None, checked_joints: None,
+        }));
+        let err = workspace_rt_support::commit_joint_action(&mut inner, snap.stamp, slot).unwrap_err();
+        assert_eq!(err.code, "PLAN_STALE");
     }
 
     // Prepare certified jog from q_start -> q_inward_tgt, then shift live measured pose (< 20 mrad):

@@ -1176,59 +1176,93 @@ impl MacroCtx {
                 timeout_code: self.timeout_code,
                 contact,
             };
-            let input_c = input.clone();
-            let meas_c = snap.measured_positions.clone();
-            let (path, cert_res) = tokio::task::spawn_blocking(move || {
-                let r = SupervisorInner::certify_cartesian_path_off_lock(
-                    &input_c, Some(&meas_c), &path, "plan",
-                )
-                .map_err(|(s, wf)| {
-                    crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s), None)
+            let mut snapshot = snap.clone();
+            let mut path = path;
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                if !self.alive().await {
+                    return Err(before(Stop::Cancelled));
+                }
+                let m = snapshot.owner.macro_state;
+                if snapshot.stamp.boot != snap.stamp.boot
+                    || m.active_id != self.id || !m.alive
+                    || m.child_seq.checked_add(1) != Some(next_seq)
+                {
+                    return Err(before(Stop::Cancelled));
+                }
+                if Instant::now() >= self.deadline {
+                    return Err(before(fail(self.timeout_code, self.timeout_message.clone())));
+                }
+                let input_c = input.clone();
+                // Adaptive selection and the path remain tied to the original revisions.
+                if snapshot.env.workspace_revision != revisions.workspace_revision
+                    || snapshot.env.calibration_revision != revisions.calibration_revision
+                    || snapshot.env.grasp_setup_revision != revisions.grasp_setup_revision
+                    || snapshot.env.gripper_calib_revision != revisions.gripper_calib_revision
+                    || snapshot.env.power_budget_revision != revisions.power_budget_revision
+                    || (snapshot.owner.static_restricted && !input.static_restricted)
+                {
+                    return Err(before(tag_phase_stop(phase, fail("PLAN_STALE", "adaptive path inputs changed"))));
+                }
+                let meas_c = snapshot.measured_positions.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let r = SupervisorInner::certify_cartesian_path_off_lock(
+                        &input_c, Some(&meas_c), &path, "plan",
+                    )
+                    .map_err(|(s, wf)| {
+                        crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&wf, Some(s), None)
+                    });
+                    (path, r)
                 });
-                (path, r)
-            })
-            .await
-            .map_err(|e| before(fail("INTERNAL", format!("[{phase}] cert task failed: {e}"))))?;
-            let return_cert = match cert_res {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(detail) = e.workspace_detail() {
-                        self.sup.hub().push_action_workspace_violation(self.id, detail);
+                let (certified_path, cert_res) = tokio::time::timeout_at(self.deadline.into(), task)
+                    .await
+                    .map_err(|_| before(fail(self.timeout_code, self.timeout_message.clone())))?
+                    .map_err(|e| before(fail("INTERNAL", format!("[{phase}] cert task failed: {e}"))))?;
+                path = certified_path;
+                let return_cert = match cert_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        if let Some(detail) = e.workspace_detail() {
+                            self.sup.hub().push_action_workspace_violation(self.id, detail);
+                        }
+                        return Err(before(tag_phase_stop(phase, arm_fail(e))));
                     }
-                    return Err(before(tag_phase_stop(phase, arm_fail(e))));
+                };
+                if !self.alive().await {
+                    return Err(before(Stop::Cancelled));
                 }
-            };
-            if !self.alive().await {
-                return Err(before(Stop::Cancelled));
-            }
-            let mut slot = req::prepare_child_cartesian_slot_with_options(
-                &snap.commanded_positions,
-                &path,
-                input.power.as_ref().map(|_| path.power_scale),
-                None,
-                true,
-                child_spec,
-            )
-            .map_err(|c| before(fail(c, format!("[{phase}] failed to stage adaptive path child: {c}"))))?;
-            if let crate::rt_core::ops::Primitive::Action(req::StagedAction::Cartesian {
-                measured_start, has_measured_start, ..
-            }) = &mut slot.primitive {
-                if snap.measured_positions.len() == path.dof {
-                    measured_start[..path.dof].copy_from_slice(&snap.measured_positions);
-                    *has_measured_start = true;
+                let mut slot = req::prepare_child_cartesian_slot_with_options(
+                    &snap.commanded_positions,
+                    &path,
+                    input.power.as_ref().map(|_| path.power_scale),
+                    None,
+                    true,
+                    child_spec,
+                )
+                .map_err(|c| before(fail(c, format!("[{phase}] failed to stage adaptive path child: {c}"))))?;
+                if let crate::rt_core::ops::Primitive::Action(req::StagedAction::Cartesian {
+                    measured_start, has_measured_start, ..
+                }) = &mut slot.primitive {
+                    if snapshot.measured_positions.len() == path.dof {
+                        measured_start[..path.dof].copy_from_slice(&snapshot.measured_positions);
+                        *has_measured_start = true;
+                    }
+                }
+                slot.return_cert = return_cert.map(|c| c.with_identity(child_stamp.admission.stop_gen, self.id, next_seq));
+                slot.static_restricted = input.static_restricted;
+                match self.submit_child_slot_executor(
+                    &child_stamp, slot, true, Some(revisions.calibration_revision),
+                ).await {
+                    Ok(_) => break child_spec.ticket,
+                    Err(Stop::Fail(ref code, _))
+                        if code == "PLAN_STALE" && attempt < 3 && Instant::now() < self.deadline =>
+                    {
+                        snapshot = self.snapshot(self.deadline).await.map_err(before)?;
+                    }
+                    Err(s) => return Err(before(tag_phase_stop(phase, s))),
                 }
             }
-            slot.return_cert = return_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, self.id, next_seq));
-            slot.static_restricted = input.static_restricted;
-            self.submit_child_slot_executor(
-                &child_stamp,
-                slot,
-                true,
-                Some(revisions.calibration_revision),
-            )
-            .await
-            .map_err(|s| before(tag_phase_stop(phase, s)))?;
-            child_spec.ticket
         } else {
             let mut inner = self.sup.inner().write().await;
             let Some(next_seq) = inner
