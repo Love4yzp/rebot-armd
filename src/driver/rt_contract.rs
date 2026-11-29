@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use super::{ArmDriver, ArmDriverError, JointTarget, TxBatchOutcome};
+use crate::model::JointState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoUnit {
@@ -132,6 +133,16 @@ pub trait RtDriverExt {
     /// Tightens the current release allowance. Returns true when handled by the adapter.
     fn tighten_release_allowance(&mut self, _rx_remaining: u16, _tx_remaining: u16) -> bool {
         false
+    }
+
+    /// Optional feedback operation specific to executor Step 2. The owner has
+    /// synchronized the release allowance and translated the feedback deadline.
+    fn read_executor_step2_feedback(
+        &mut self,
+        _out: &mut Vec<JointState>,
+        _deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        None
     }
 
     /// Copies evidence for the axes that fit in the caller's buffer.

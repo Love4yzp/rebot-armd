@@ -604,7 +604,7 @@ impl SimArmDriver {
             }
             SendGate::DisableRequested { .. } | SendGate::DisableProtective { .. } => {}
         }
-        let send_outcome = self.submit_owner_datagram(true, gate)?;
+        let send_outcome = self.submit_owner_datagram(gate, None)?;
         self.seq = next_seq;
         // Any UDP attempt invalidates the previous evidence. The owner publishes the new
         // stamp before it can read evidence again, and RX only updates its separate snapshot.
@@ -1161,8 +1161,8 @@ impl ArmDriver for SimArmDriver {
         Ok(())
     }
 
-    fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _deadline: Instant, _max_rx_frames: u16) -> Result<(u16, bool), ArmDriverError> {
-        self.maybe_send_keepalive();
+    fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, deadline: Instant, _max_rx_frames: u16) -> Result<(u16, bool), ArmDriverError> {
+        self.maybe_send_keepalive(rt_adapter::FeedbackPoll::Budgeted(deadline));
         self.read_joint_states_into(out)?;
         Ok((0, false))
     }
@@ -1314,7 +1314,7 @@ impl ArmDriver for SimArmDriver {
         if enabled {
             self.enable_estop_inhibited()?;
         }
-        self.maybe_send_keepalive();
+        self.maybe_send_keepalive(rt_adapter::FeedbackPoll::TorqueTransition);
         self.refresh_from_rx();
         if enabled {
             self.enable_estop_inhibited()?;

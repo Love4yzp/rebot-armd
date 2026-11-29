@@ -644,6 +644,22 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         })
     }
 
+    fn read_executor_step2_feedback(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        let result = self.inner.rt_ext_mut()?.read_executor_step2_feedback(out, deadline)?;
+        Some(result.inspect(|_| {
+            for (i, state) in out.iter_mut().enumerate() {
+                let offset = self.off(i);
+                if offset != 0.0 {
+                    state.position -= offset;
+                }
+            }
+        }))
+    }
+
     fn torque_evidence_into(&self, out: &mut [rt_contract::TorqueEvidence]) -> usize {
         self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
     }

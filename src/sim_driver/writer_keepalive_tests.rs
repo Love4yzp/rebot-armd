@@ -291,11 +291,47 @@ fn expired_step2_feedback_checks_owner_tx_allowance_without_adapter_entry() {
         // RX intake repeats the legacy marker after the owner snapshots usage
         // and supplies the allowance.
         drv.begin_control_release(seq);
-        drv.read_joint_states_budgeted(&mut states, Instant::now() + KEEPALIVE, 1)
+        drv.read_executor_step2_feedback(&mut states, Instant::now() + Duration::from_secs(1))
+            .unwrap()
             .unwrap();
         assert_eq!(states.len(), drv.dof);
         assert_eq!(drv.metered_release_usage(), Some((0, expected)));
         assert_eq!(drv.owner_keepalives_sent(), u64::from(expected));
     }
+    assert_eq!(peer.recv().kind, "poll");
+}
+
+#[test]
+fn safe_hold_feedback_respects_cutoff_but_executor_step2_feedback_can_send() {
+    use crate::driver::rt_contract::{ReleaseIo, RtDriverExt};
+
+    let mut peer = Peer::new();
+    let mut drv = peer.connect(7);
+    let rx_writer = drv.test_hold_rx_keepalive();
+    drv.set_rt_mode(true);
+    drop(rx_writer);
+    drv.epoch = Instant::now() - KEEPALIVE;
+    drv.last_send_ms.store(0, Ordering::Relaxed);
+
+    let cutoff = Instant::now();
+    drv.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: 1,
+    });
+    let mut states = Vec::with_capacity(drv.dof);
+    // The adapter cutoff still applies when the feedback deadline is later.
+    drv.read_joint_states_safe_hold(&mut states, Instant::now() + KEEPALIVE, 0)
+        .unwrap();
+    assert_eq!(states.len(), drv.dof);
+    assert_eq!(drv.metered_release_usage(), Some((0, 0)));
+    assert_eq!(drv.owner_keepalives_sent(), 0);
+
+    drv.read_executor_step2_feedback(&mut states, Instant::now() + Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(drv.end_release().tx, 1);
+    assert_eq!(drv.owner_keepalives_sent(), 1);
     assert_eq!(peer.recv().kind, "poll");
 }

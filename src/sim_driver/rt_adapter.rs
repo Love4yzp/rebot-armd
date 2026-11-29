@@ -12,6 +12,13 @@ use std::time::{Duration, Instant};
 const STALL_LIMIT: Duration = Duration::from_millis(45);
 const MAX_TX: u16 = 3;
 
+#[derive(Clone, Copy)]
+pub(super) enum FeedbackPoll {
+    Budgeted(Instant),
+    ExecutorStep2(Instant),
+    TorqueTransition,
+}
+
 pub(super) struct Release {
     tx_cutoff: Instant,
     requested_disable: bool,
@@ -27,8 +34,8 @@ impl SimArmDriver {
     /// Sole owner-side UDP send boundary. The RX thread has its own writer permit.
     pub(super) fn submit_owner_datagram(
         &mut self,
-        command: bool,
         gate: SendGate,
+        poll: Option<FeedbackPoll>,
     ) -> Result<MotorWriteOutcome, ArmDriverError> {
         if (self.writer.is_rt() || self.release.is_some()) && !self.writer.owner_ready() {
             return Err(ArmDriverError::TxDeferred { pending: 1 });
@@ -51,6 +58,17 @@ impl SimArmDriver {
         let now = self.test_clock.as_ref().map_or(sent_at, |clock| clock.now());
         #[cfg(not(test))]
         let now = sent_at;
+        let command = poll.is_none();
+        if matches!(
+            poll,
+            Some(FeedbackPoll::Budgeted(deadline) | FeedbackPoll::ExecutorStep2(deadline))
+                if now >= deadline
+        ) {
+            return Err(ArmDriverError::TxDeferred { pending: 1 });
+        }
+        let apply_cutoff = !matches!(poll, Some(FeedbackPoll::ExecutorStep2(_)));
+        let staged_cutoff_expired = apply_cutoff
+            && self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff);
         let allowance_exhausted = self.release_tx_allowance_exhausted();
         if let Some(release) = &mut self.release {
             match gate {
@@ -64,12 +82,11 @@ impl SimArmDriver {
                     return Err(ArmDriverError::TxDeferred { pending: 1 });
                 }
                 SendGate::Target | SendGate::Enable => {
-                    // Feedback polls consume a TX slot but retain their legacy eligibility
-                    // after the command cutoff.
+                    // Executor Step 2 feedback may cross the command cutoff,
+                    // while still spending an owner TX slot.
                     if allowance_exhausted
-                        || (command
-                            && (now >= release.tx_cutoff
-                                || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)))
+                        || staged_cutoff_expired
+                        || (apply_cutoff && now >= release.tx_cutoff)
                     {
                         return Err(ArmDriverError::TxDeferred { pending: 1 });
                     }
@@ -78,7 +95,7 @@ impl SimArmDriver {
             }
         } else if command
             && matches!(gate, SendGate::Target | SendGate::Enable)
-            && self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
+            && staged_cutoff_expired
         {
             return Err(ArmDriverError::Transport(
                 crate::transport::TransportError::Timeout,
@@ -86,7 +103,7 @@ impl SimArmDriver {
         } else if !command && self.writer.is_rt() {
             // The expired Step 2 path keeps legacy feedback polling without
             // entering the adapter. Its poll still consumes an owner TX attempt.
-            if allowance_exhausted {
+            if allowance_exhausted || staged_cutoff_expired {
                 return Err(ArmDriverError::TxDeferred { pending: 1 });
             }
             self.release_tx_attempts = self.release_tx_attempts.saturating_add(1);
@@ -122,7 +139,7 @@ impl SimArmDriver {
             .is_some_and(|limit| self.release_tx_attempts >= limit)
     }
 
-    pub(super) fn maybe_send_keepalive(&mut self) {
+    pub(super) fn maybe_send_keepalive(&mut self, poll: FeedbackPoll) {
         if !self.writer.owner_ready() {
             return;
         }
@@ -130,7 +147,7 @@ impl SimArmDriver {
         if elapsed_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed))
             >= KEEPALIVE.as_millis() as u64
             && matches!(
-                self.submit_owner_datagram(false, SendGate::Target),
+                self.submit_owner_datagram(SendGate::Target, Some(poll)),
                 Ok(MotorWriteOutcome::Sent)
             )
         {
@@ -218,6 +235,15 @@ impl RtDriverExt for SimArmDriver {
             tx: release.map_or(0, |_| self.release_tx_attempts),
             rx_drained: true,
         }
+    }
+
+    fn read_executor_step2_feedback(
+        &mut self,
+        out: &mut Vec<crate::model::JointState>,
+        deadline: Instant,
+    ) -> Option<Result<(u16, bool), ArmDriverError>> {
+        self.maybe_send_keepalive(FeedbackPoll::ExecutorStep2(deadline));
+        Some(self.read_joint_states_into(out).map(|()| (0, false)))
     }
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
