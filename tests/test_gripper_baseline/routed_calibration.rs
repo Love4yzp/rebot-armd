@@ -515,3 +515,77 @@ impl CalibrationLoopFixture {
         .expect("calibration did not terminate")
     }
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_worker_reports_refused_finish_after_baseline_generation_changes() {
+    let fixture = CalibrationLoopFixture::new().await;
+    let (connection, generation) = fixture.acquire_lease().await;
+    let (id, resume) = fixture.start_gated_worker(connection, generation).await;
+    let before = fixture.handle.take_baseline_pending_async().await.unwrap();
+    let identity = fixture.handle.baseline_identity();
+    let mut replacement = armd::gripper_baseline::FreeTorqueBaseline::from_data(
+        before.current.unwrap(),
+        Some(identity.tool_id.clone()),
+        Some(identity.tool_config_digest.clone()),
+        identity.follower.clone(),
+    );
+    replacement.open_moves = 43;
+    assert!(fixture.handle.store_baseline_async(replacement, before.generation).await.unwrap());
+    resume.send(()).unwrap();
+
+    let terminal = tokio::time::timeout(Duration::from_secs(2), fixture.wait_terminal(id))
+        .await
+        .expect("worker must publish a failed terminal promptly");
+    assert_eq!(terminal.state.as_str(), "failed");
+    assert_eq!(terminal.code.as_deref(), Some("CALIBRATION_CHANGED"));
+    let after = fixture.handle.take_baseline_pending_async().await.unwrap();
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.current.unwrap().open_moves, 43);
+}
+
+#[cfg(feature = "testing")]
+impl CalibrationLoopFixture {
+    async fn start_gated_worker(
+        &self,
+        connection: armd::rt_core::requests::lease::ConnectionHandle,
+        generation: u64,
+    ) -> (u64, tokio::sync::oneshot::Sender<()>) {
+        use armd::rt_core::reply_router::WsWireAckTracker;
+        use armd::rt_core::requests::actions::ActionSnapshot;
+
+        let mut stamp = self.sup.capture_admission_stamp();
+        stamp.connection_id = connection.id();
+        stamp.lease_gen = generation;
+        let snap = ActionSnapshot::capture(
+            &self.sup,
+            stamp,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let tracker = Arc::new(WsWireAckTracker::new());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        let ((id, _), ack) = armd::gripper_calib::begin_calibration_executor_with_finish_gate(
+            &self.sup,
+            snap,
+            None,
+            tracker.clone(),
+            async move {
+                let _ = ready_tx.send(());
+                let _ = resume_rx.await;
+            },
+        )
+        .await
+        .unwrap();
+        tracker.mark_ack_queued_for_wire(id);
+        ack.confirm_enqueued();
+        tracker.mark_wire_ack_written(id);
+        tokio::time::timeout(Duration::from_secs(90), ready_rx)
+            .await
+            .expect("worker did not reach the finish gate")
+            .expect("worker left before staging its baseline");
+        (id, resume_tx)
+    }
+}

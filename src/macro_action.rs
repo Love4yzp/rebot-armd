@@ -717,7 +717,7 @@ impl MacroCtx {
             {
                 Ok(_) => return Ok(()),
                 Err(Stop::Cancelled) => return Ok(()),
-                Err(Stop::Fail(c, _)) if fence.is_some() => {
+                Err(Stop::Fail(c, _)) => {
                     let code: &'static str = crate::rt_core::ops::TERMINAL_CODES
                         .iter()
                         .copied()
@@ -728,11 +728,11 @@ impl MacroCtx {
                             "MOTION_BUSY" => "MOTION_BUSY",
                             "DEADLINE_EXPIRED" => "DEADLINE_EXPIRED",
                             "CALIBRATION_CHANGED" => "CALIBRATION_CHANGED",
-                            _ => "PLAN_STALE",
+                            _ if fence.is_some() => "PLAN_STALE",
+                            _ => "FAILED",
                         });
                     return Err(code);
                 }
-                Err(_) => return Ok(()),
             }
         }
         let mut inner = self.sup.inner().write().await;

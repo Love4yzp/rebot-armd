@@ -1,5 +1,7 @@
 //! Owner-side stroke state for the executor calibration macro.
 
+use std::future::Future;
+
 use crate::gripper_baseline::MoveRecord;
 use crate::supervisor::SupervisorInner;
 
@@ -217,6 +219,28 @@ pub async fn begin_calibration_executor_ws(
     tag: Option<String>,
     wire_tracker: Arc<WsWireAckTracker>,
 ) -> Result<((u64, f64), AckCommitGuard), ArmError> {
+    begin_calibration_executor(sup, snap, tag, wire_tracker, async {}).await
+}
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub async fn begin_calibration_executor_with_finish_gate(
+    sup: &Arc<ArmSupervisor>,
+    snap: ActionSnapshot,
+    tag: Option<String>,
+    wire_tracker: Arc<WsWireAckTracker>,
+    before_finish: impl Future<Output = ()> + Send + 'static,
+) -> Result<((u64, f64), AckCommitGuard), ArmError> {
+    begin_calibration_executor(sup, snap, tag, wire_tracker, before_finish).await
+}
+
+async fn begin_calibration_executor(
+    sup: &Arc<ArmSupervisor>,
+    snap: ActionSnapshot,
+    tag: Option<String>,
+    wire_tracker: Arc<WsWireAckTracker>,
+    before_finish: impl Future<Output = ()> + Send + 'static,
+) -> Result<((u64, f64), AckCommitGuard), ArmError> {
     let config = &snap.env.config;
     let (Some(jaw), Some(policy)) = (config.gripper_index(), config.gripper_policy.as_ref()) else {
         return Err(MotionError::Unsupported(
@@ -303,7 +327,7 @@ pub async fn begin_calibration_executor_ws(
         timeout_code: CALIBRATION_TIMEOUT,
         timeout_message: "the gripper calibration did not finish within its time bound".into(),
     });
-    spawn_worker(ctx, handle, plan);
+    spawn_worker(ctx, handle, plan, before_finish);
     Ok(((id, expected), ack_guard))
 }
 
@@ -317,7 +341,12 @@ struct ExecutorCalibration {
     revisions: (u64, u64),
 }
 
-fn spawn_worker(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: ExecutorCalibration) {
+fn spawn_worker(
+    ctx: Arc<MacroCtx>,
+    handle: RtExecutorHandle,
+    plan: ExecutorCalibration,
+    before_finish: impl Future<Output = ()> + Send + 'static,
+) {
     tokio::spawn(async move {
         let worker = tokio::spawn(run_strokes(Arc::clone(&ctx), handle, plan));
         let result = match worker.await {
@@ -330,6 +359,7 @@ fn spawn_worker(ctx: Arc<MacroCtx>, handle: RtExecutorHandle, plan: ExecutorCali
         };
         let (state, code, message) = match result {
             Ok(()) => {
+                before_finish.await;
                 match ctx
                     .finish_fenced(
                         FinishState::Done,

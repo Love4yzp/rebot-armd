@@ -1,6 +1,8 @@
 //! Runtime gripper calibration (`/api/v1/gripper/calibration`), persisted to `ARMD_GRIPPER_CALIB`.
 
 pub(crate) mod executor;
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub use executor::begin_calibration_executor_with_finish_gate;
 pub use executor::{begin_calibration_executor_ws, CalibrationCandidate};
 
 use std::path::{Path, PathBuf};
