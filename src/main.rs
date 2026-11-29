@@ -740,9 +740,12 @@ fn spawn_legacy_control_loop(
     supervisor.attach_legacy_loop_stats(executor_stats.clone());
     let loop_stats = executor_stats.clone();
     let runtime = tokio::runtime::Handle::current();
+    let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("armd-control".into())
         .spawn(move || {
+            control_supervisor.run_legacy_startup_restore();
+            let _ = startup_tx.send(());
             let sched = if apply_rt_sched {
                 let s = armd::rt_core::sched::apply_to_current_thread(&rt_sched, &memory_lock);
                 if s.realtime {
@@ -779,6 +782,7 @@ fn spawn_legacy_control_loop(
             );
         })
         .map_err(|e| format!("Failed to spawn legacy control loop thread: {e}"))?;
+    startup_rx.recv().map_err(|_| "Legacy control writer exited during startup".to_owned())?;
     if let Err(e) = executor_stats.spawn_monitor(control_stop.clone()) {
         warn!(
             "Failed to spawn legacy control stats monitor ({e}); continuing with running Legacy control loop"
@@ -1288,10 +1292,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !pending_calib_commit {
         armd::gripper_calib::load_into(&supervisor, &gripper_calib_path).await;
         if follower == "rebot-dm" {
-            let report = supervisor.startup_restore_motor_timeout().await;
-            let _ = supervisor.legacy_safe_hold_control().startup_timeout_restore.set(report);
+            supervisor.legacy_safe_hold_control().request_startup_timeout_restore();
         }
     } else {
+        if follower == "rebot-dm" {
+            let report = armd::driver::StartupTimeoutRestoreReport {
+                skipped_reason: Some("pending calibration commit".into()),
+                ..Default::default()
+            };
+            let _ = supervisor.legacy_safe_hold_control().startup_timeout_restore.set(report);
+        }
         armd::gripper_calib::cleanup_staged_artifacts(&gripper_calib_path);
     }
     // Complete all startup configuration BEFORE transferring ownership or starting the control loop.

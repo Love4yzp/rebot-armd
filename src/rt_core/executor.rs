@@ -113,6 +113,7 @@ mod lifecycle;
 mod servo_dispatch;
 mod handle;
 mod startup;
+pub(crate) mod startup_restore;
 mod teardown;
 mod control_state;
 mod control_persist;
@@ -657,6 +658,10 @@ fn control_thread_main_inner(
         if startup_gate.is_timed_out() {
             return StartupStepOutcome::TimedOut;
         }
+        startup_gate.restore_timeout(core);
+        if startup_gate.is_timed_out() {
+            return StartupStepOutcome::TimedOut;
+        }
         core.cached_driver_pos_limits = cached_pos;
         let staged_motion_cfg = Arc::new(
             super::requests::motion::MotionConfigSnapshot::from_supervisor(core),
@@ -742,6 +747,7 @@ fn control_thread_main_inner(
                     c.shutdown_committed = true;
                     drop(c);
                 }
+                lifecycle.safe_hold.mark_exited();
                 mark_control_exited(&exited, &control_exited_cv, &hub);
             } else {
                 let safe_hold_bufs = safe_hold_bufs_slot.as_mut().expect("safe_hold_bufs initialized");

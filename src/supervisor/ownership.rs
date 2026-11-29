@@ -465,6 +465,16 @@ impl ArmSupervisor {
         crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
+    /// Run the legacy writer's startup commissioning before its first tick.
+    pub fn run_legacy_startup_restore(&self) {
+        if self.legacy_safe_hold.startup_timeout_requested() {
+            let mut core = self.inner.blocking_write();
+            if self.check_legacy_under_guard(&core).is_ok() {
+                crate::rt_core::executor::startup_restore::run(&mut core, &self.legacy_safe_hold);
+            }
+        }
+    }
+
     pub fn legacy_safe_hold_control(&self) -> Arc<crate::rt_core::safe_hold::SafeHoldControl> {
         Arc::clone(&self.legacy_safe_hold)
     }
@@ -929,6 +939,7 @@ impl ArmSupervisor {
             Arc::clone(&self.control_sched),
             Arc::clone(&self.control_period_us),
             Arc::clone(&self.internal_fault_lane),
+            Arc::clone(&self.legacy_safe_hold),
             hooks,
         ) {
             Ok((handle, sinks, ready_payload, startup_gate)) => {

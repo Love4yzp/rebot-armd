@@ -18,7 +18,11 @@ impl StartupDeviceLock {
         // SAFETY: name is a valid NUL-terminated string for the duration of the call.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         if index == 0 {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("Cannot resolve CAN interface {interface}: {error}"),
+            ));
         }
         let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
         Self::acquire(

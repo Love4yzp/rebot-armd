@@ -78,6 +78,7 @@ pub struct SafeHoldControl {
     startup_worker_overdue: AtomicBool,
     unheld_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
+    startup_timeout_requested: AtomicBool,
     pub startup_timeout_restore: std::sync::OnceLock<crate::driver::StartupTimeoutRestoreReport>,
     process_exit_requested: AtomicBool,
     process_exit_deadline_ns: AtomicU64,
@@ -117,6 +118,7 @@ impl SafeHoldControl {
             startup_worker_overdue: AtomicBool::new(false),
             unheld_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
+            startup_timeout_requested: AtomicBool::new(false),
             startup_timeout_restore: std::sync::OnceLock::new(),
             process_exit_requested: AtomicBool::new(false),
             process_exit_deadline_ns: AtomicU64::new(0),
@@ -178,6 +180,14 @@ impl SafeHoldControl {
     }
 
     #[inline]
+    pub fn request_startup_timeout_restore(&self) {
+        self.startup_timeout_requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn startup_timeout_requested(&self) -> bool {
+        self.startup_timeout_requested.load(Ordering::Acquire)
+    }
+
     pub fn unheld_axis_mask(&self) -> u64 {
         self.unheld_axis_mask.load(Ordering::Acquire)
     }

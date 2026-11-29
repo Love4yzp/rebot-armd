@@ -43,6 +43,7 @@ pub(crate) fn spawn_executor(
     control_sched: Arc<Mutex<Option<crate::diagnostics::tick::ControlThreadSched>>>,
     control_period_us: Arc<AtomicU64>,
     internal_fault_lane: Arc<crate::panic_coord::InternalFaultLane>,
+    startup_status: Arc<super::safe_hold::SafeHoldControl>,
     hooks: PersistTestHooks,
 ) -> Result<(RtExecutorHandle, Arc<OffThreadSinks>, Box<StartupReadyPayload>, StartupGate), SpawnExecutorError> {
     let hub = core.core.hub().clone();
@@ -200,7 +201,12 @@ pub(crate) fn spawn_executor(
     let startup_bound = hooks
         .panic_disable_timeout
         .unwrap_or(crate::supervisor::PANIC_DISABLE_TIMEOUT);
-    let startup_deadline = Instant::now() + startup_bound;
+    let restore_bound = if super::startup_restore::pending(&startup_status) {
+        super::startup_restore::STARTUP_RESTORE_BUDGET
+    } else {
+        Duration::ZERO
+    };
+    let startup_deadline = Instant::now() + startup_bound + restore_bound;
 
     // Spawn dedicated persistence worker first so its thread handle can be woken on job push.
     let persist_terminal_capture = core.terminal_capture_channel();
@@ -236,7 +242,7 @@ pub(crate) fn spawn_executor(
     };
     let persist_park_thread = persist_thread.thread().clone();
 
-    let startup_gate = StartupGate::with_deadline(startup_deadline);
+    let startup_gate = StartupGate::with_deadline(startup_deadline, startup_status);
     let (core_tx, core_rx) = mpsc::sync_channel::<Box<SupervisorInner>>(1);
     let estop_state_caller = Arc::clone(&estop_state);
     let control_thread = {
@@ -475,6 +481,7 @@ pub(super) const ACT_ABORTED: u8 = 2;
 
 pub(super) struct StartupGateInner {
     pub(super) deadline: Instant,
+    startup_status: Arc<super::safe_hold::SafeHoldControl>,
     pub(super) slot: Mutex<StartupSlot>,
     pub(super) cv: Condvar,
     pub(super) activation: AtomicU8,
@@ -488,14 +495,19 @@ pub(super) struct StartupGateInner {
 pub(crate) struct StartupGate(Arc<StartupGateInner>);
 
 impl StartupGate {
-    pub(super) fn with_deadline(deadline: Instant) -> Self {
+    pub(super) fn with_deadline(deadline: Instant, startup_status: Arc<super::safe_hold::SafeHoldControl>) -> Self {
         Self(Arc::new(StartupGateInner {
             deadline,
+            startup_status,
             slot: Mutex::new(StartupSlot::Pending),
             cv: Condvar::new(),
             activation: AtomicU8::new(ACT_PENDING),
             control_thread: Mutex::new(None),
         }))
+    }
+
+    pub(super) fn restore_timeout(&self, core: &mut SupervisorInner) {
+        super::startup_restore::run(core, &self.0.startup_status);
     }
 
     pub(crate) fn deadline(&self) -> Instant {
