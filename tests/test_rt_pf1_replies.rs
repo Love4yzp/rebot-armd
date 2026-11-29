@@ -1721,23 +1721,59 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
     let mut tgt = snap2.commanded_positions.clone();
     tgt[0] += 0.02;
     let max_vel = vec![1.0f32; tgt.len()];
-    let child_slot = prepare_child_joint_slot(
+    let child_spec = ChildSpec {
+        ticket: ChildTicket {
+            parent: parent_id,
+            child_seq: 1,
+        },
+        timeout_s: 5.0,
+        timeout_code: "TIMEOUT",
+        contact: None,
+    };
+    let mut child_slot = prepare_child_joint_slot(
         &snap2.commanded_positions,
         &tgt,
         &max_vel,
         0.1,
         None,
-        ChildSpec {
-            ticket: ChildTicket {
-                parent: parent_id,
-                child_seq: 1,
-            },
-            timeout_s: 5.0,
-            timeout_code: "TIMEOUT",
-            contact: None,
-        },
+        child_spec,
     )
     .unwrap();
+    if let Some(ws) = snap2.env.config.workspace.as_ref() {
+        let dof = snap2.commanded_positions.len();
+        let zeros = vec![0.0f32; dof];
+        let traj = armd::trajectory::MultiJointQuinticTrajectory::new(
+            &snap2.commanded_positions,
+            &zeros,
+            &tgt,
+            &zeros,
+            0.1,
+        )
+        .unwrap();
+        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(
+            &snap2.env.config.arm_model,
+            ws,
+            &snap2.env.config.camera_mount,
+            snap2.env.config.tcp_offset,
+        );
+        let cert = ev
+            .certify_quintic_from_measured(
+                Some(&snap2.measured_positions),
+                &traj,
+                snap2.env.workspace_revision,
+                snap2.owner.authority.epoch,
+                "plan",
+            )
+            .unwrap();
+        child_slot.return_cert = Some(cert.with_identity(
+            snap2.owner.authority.stop_generation,
+            child_spec.ticket.parent.0,
+            child_spec.ticket.child_seq,
+        ));
+        let mut m = [0.0f32; armd::rt_core::mailbox::MAX_DOF];
+        m[..dof].copy_from_slice(&snap2.measured_positions[..dof]);
+        child_slot.measured_start = Some(m);
+    }
     let mut parent_auth = snap2.owner.authority;
     parent_auth.parent_generation = parent_id.0;
     let wc = |dst: &mut PlanSlot| *dst = child_slot.clone();

@@ -159,68 +159,56 @@ fn step_until_child_done(fx: &mut Fx, ticket: ChildTicket, max: usize) -> SubSta
 }
 
 fn submit_slot_prepared(
-    broker: &mut Broker<PlanSlot>,
-    client: ClientId,
-    seq: u64,
-    authority: Authority,
-    deadline: Instant,
-    kind: PreparedActionKind,
-    prepared_boot: BootId,
-    slot: PlanSlot,
-    check_workspace_revision: bool,
-    poses_revision: Option<u64>,
-    power_budget_revision: Option<u64>,
+    broker: &mut Broker<PlanSlot>, client: ClientId, seq: u64, authority: Authority, deadline: Instant,
+    kind: PreparedActionKind, prepared_boot: BootId, slot: PlanSlot, check_workspace_revision: bool,
+    poses_revision: Option<u64>, power_budget_revision: Option<u64>,
 ) -> Result<RequestId, AdmitError> {
-    let write = |dst: &mut PlanSlot| {
-        *dst = slot.clone();
-    };
-    broker.submit(
-        client,
-        seq,
-        authority,
-        deadline,
-        Submit::Action(ActionSubmit::InstallPrepared {
-            write: &write,
-            kind,
-            prepared_boot,
-            admission_request_id: 0,
-            check_workspace_revision,
-            poses_revision,
-            calibration_revision: None,
-            gripper_calib_revision: None,
-            power_budget_revision,
-        }),
-    )
+    let write = |dst: &mut PlanSlot| *dst = slot.clone();
+    broker.submit(client, seq, authority, deadline, Submit::Action(ActionSubmit::InstallPrepared {
+        write: &write, kind, prepared_boot, admission_request_id: 0, check_workspace_revision,
+        poses_revision, calibration_revision: None, gripper_calib_revision: None, power_budget_revision,
+    }))
 }
 
 fn submit_child(
-    broker: &mut Broker<PlanSlot>,
-    client: ClientId,
-    seq: u64,
-    authority: Authority,
-    deadline: Instant,
-    prepared_boot: BootId,
-    slot: PlanSlot,
-    check_workspace_revision: bool,
+    broker: &mut Broker<PlanSlot>, client: ClientId, seq: u64, authority: Authority, deadline: Instant,
+    prepared_boot: BootId, slot: PlanSlot, check_workspace_revision: bool,
 ) -> Result<RequestId, AdmitError> {
-    let write = |dst: &mut PlanSlot| {
-        *dst = slot.clone();
-    };
-    broker.submit(
-        client,
-        seq,
-        authority,
-        deadline,
-        Submit::Action(ActionSubmit::InstallChild {
-            write: &write,
-            prepared_boot,
-            check_workspace_revision,
-            calibration_revision: None,
-            grasp_setup_revision: None,
-            gripper_calib_revision: None,
-            power_budget_revision: None,
-        }),
-    )
+    let write = |dst: &mut PlanSlot| *dst = slot.clone();
+    broker.submit(client, seq, authority, deadline, Submit::Action(ActionSubmit::InstallChild {
+        write: &write, prepared_boot, check_workspace_revision,
+        calibration_revision: None, grasp_setup_revision: None, gripper_calib_revision: None, power_budget_revision: None,
+    }))
+}
+
+fn cert_child_cartesian(snap: &ActionSnapshot, path: &armd::motion::JointPath, power_scale: Option<f64>, child: ChildSpec) -> PlanSlot {
+    let mut slot = prepare_child_cartesian_slot(&snap.commanded_positions, path, power_scale, child).unwrap();
+    if let Some(ws) = snap.env.config.workspace.as_ref() {
+        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(&snap.env.config.arm_model, ws, &snap.env.config.camera_mount, snap.env.config.tcp_offset);
+        let cert = ev.certify_cartesian_path_from_measured(Some(&snap.measured_positions), &path.q, path.dof, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "plan").unwrap();
+        if let armd::rt_core::ops::Primitive::Action(armd::rt_core::requests::actions::StagedAction::Cartesian { measured_start, has_measured_start, .. }) = &mut slot.primitive {
+            measured_start[..path.dof].copy_from_slice(&snap.measured_positions[..path.dof]);
+            *has_measured_start = true;
+        }
+        slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, child.ticket.parent.0, child.ticket.child_seq));
+    }
+    slot
+}
+
+fn cert_child_joint(snap: &ActionSnapshot, target: &[f32], max_vel: &[f32], dur: f64, power_scale: Option<f64>, child: ChildSpec) -> PlanSlot {
+    let mut slot = prepare_child_joint_slot(&snap.commanded_positions, target, max_vel, dur, power_scale, child).unwrap();
+    if let Some(ws) = snap.env.config.workspace.as_ref() {
+        let dof = snap.commanded_positions.len();
+        let zeros = vec![0.0f32; dof];
+        let traj = armd::trajectory::MultiJointQuinticTrajectory::new(&snap.commanded_positions, &zeros, target, &zeros, dur).unwrap();
+        let ev = armd::chain::WorkspaceEvaluator::new_with_tcp(&snap.env.config.arm_model, ws, &snap.env.config.camera_mount, snap.env.config.tcp_offset);
+        let cert = ev.certify_quintic_from_measured(Some(&snap.measured_positions), &traj, snap.env.workspace_revision, snap.stamp.admission.estop_epoch, "plan").unwrap();
+        slot.return_cert = Some(cert.with_identity(snap.stamp.admission.stop_gen, child.ticket.parent.0, child.ticket.child_seq));
+        let mut m = [0.0f32; MAX_DOF];
+        m[..dof].copy_from_slice(&snap.measured_positions[..dof]);
+        slot.measured_start = Some(m);
+    }
+    slot
 }
 
 // ============================================================================
@@ -748,7 +736,7 @@ fn a7_macro_begin_children_and_finish_lifecycle_with_independent_terminal() {
         timeout_code: "GRASP_TIMEOUT",
         contact: None,
     };
-    let c1_slot = prepare_child_cartesian_slot(&snap.commanded_positions, &path, None, c1_spec).unwrap();
+    let c1_slot = cert_child_cartesian(&snap, &path, None, c1_spec);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, c1_slot, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     assert!(matches!(step_until_child_done(&mut fx, c1_spec.ticket, 400), SubState::Done(_)));
@@ -793,7 +781,7 @@ fn a7_macro_begin_children_and_finish_lifecycle_with_independent_terminal() {
         timeout_code: "GRASP_TIMEOUT",
         contact: None,
     };
-    let c3_slot = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.3, None, c3_spec).unwrap();
+    let c3_slot = cert_child_joint(&snap, &tgt, &max_vel, 0.3, None, c3_spec);
     submit_child(&mut b, ClientId(1), 4, auth(&fx), dl, BOOT, c3_slot, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     assert!(matches!(step_until_child_done(&mut fx, c3_spec.ticket, 400), SubState::Done(_)));
@@ -904,7 +892,7 @@ fn a7_macro_child_seq_strict_monotonic_and_over_plan_slots_reclamation() {
         timeout_code: "SEQUENCE_TIMEOUT",
         contact: None,
     };
-    let bad_slot = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.1, None, bad_spec).unwrap();
+    let bad_slot = cert_child_joint(&snap, &tgt, &max_vel, 0.1, None, bad_spec);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, bad_slot, true).unwrap();
     assert_eq!(fx.step().command.unwrap().1, Err("PLAN_STALE"));
     let _ = drain_all(&mut b);
@@ -922,7 +910,7 @@ fn a7_macro_child_seq_strict_monotonic_and_over_plan_slots_reclamation() {
             timeout_code: "SEQUENCE_TIMEOUT",
             contact: None,
         };
-        let slot = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.06, None, spec).unwrap();
+        let slot = cert_child_joint(&snap, &tgt, &max_vel, 0.06, None, spec);
         b.reclaim_plans();
         submit_child(&mut b, ClientId(1), u64::from(seq) + 10, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot, true)
             .expect("slot must have been reclaimed");
@@ -964,7 +952,7 @@ fn a7_macro_stop_between_children_and_step1_stop_plus_step3_replacement() {
         timeout_code: "PLACE_TIMEOUT",
         contact: None,
     };
-    let slot1 = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.1, None, c1).unwrap();
+    let slot1 = cert_child_joint(&snap, &tgt, &max_vel, 0.1, None, c1);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, slot1, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     assert!(matches!(step_until_child_done(&mut fx, c1.ticket, 200), SubState::Done(_)));
@@ -1032,7 +1020,7 @@ fn a7_macro_refused_replacement_leaves_parent_and_child_intact() {
         timeout_code: "PLACE_TIMEOUT",
         contact: None,
     };
-    let slot1 = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.4, None, c1).unwrap();
+    let slot1 = cert_child_joint(&snap, &tgt, &max_vel, 0.4, None, c1);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, slot1, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     let _ = drain_all(&mut b);
@@ -1082,7 +1070,7 @@ fn a7_macro_delayed_duplicate_finish_finish_during_active_and_owner_deadline() {
         timeout_code: "PLACE_TIMEOUT",
         contact: None,
     };
-    let slot1 = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 0.5, None, c1).unwrap();
+    let slot1 = cert_child_joint(&snap, &tgt, &max_vel, 0.5, None, c1);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, slot1, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     let _ = drain_all(&mut b);
@@ -1169,7 +1157,7 @@ fn a7_macro_contact_guard_done_and_fail_modes() {
         timeout_code: "GRASP_TIMEOUT",
         contact: Some(guard_done),
     };
-    let slot1 = prepare_child_joint_slot(&snap.commanded_positions, &tgt, &max_vel, 1.0, None, c1).unwrap();
+    let slot1 = cert_child_joint(&snap, &tgt, &max_vel, 1.0, None, c1);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, slot1, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     for _ in 0..5 {
@@ -1195,7 +1183,7 @@ fn a7_macro_contact_guard_done_and_fail_modes() {
         timeout_code: "GRASP_TIMEOUT",
         contact: Some(guard_fail),
     };
-    let slot2 = prepare_child_joint_slot(&snap.commanded_positions, &tgt2, &max_vel, 1.0, None, c2).unwrap();
+    let slot2 = cert_child_joint(&snap, &tgt2, &max_vel, 1.0, None, c2);
     submit_child(&mut b, ClientId(1), 3, auth(&fx), dl, BOOT, slot2, true).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     for _ in 0..4 {
@@ -3496,7 +3484,7 @@ fn r2_m3_macro_parent_deadline_stops_output_pre_tx_with_no_advance() {
         timeout_code: "CHILD_TIMEOUT",
         contact: None,
     };
-    let slot = prepare_child_joint_slot(&snap.commanded_positions, &target, &max_vel, 0.2, None, c).unwrap();
+    let slot = cert_child_joint(&snap, &target, &max_vel, 0.2, None, c);
     submit_child(&mut b, ClientId(1), 2, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot, true).unwrap();
     // Tick 1 (t = 20ms, before 50ms parent deadline): installs child and advances one step.
     assert!(fx.step().command.unwrap().1.is_ok());
@@ -4269,7 +4257,7 @@ fn r3_m3_deadline_between_before_output_and_check_sends_no_target_both_owners() 
             timeout_code: "CHILD_TIMEOUT",
             contact: None,
         };
-        let slot = prepare_child_joint_slot(&snap.commanded_positions, &target, &max_vel, 0.2, None, c).unwrap();
+        let slot = cert_child_joint(&snap, &target, &max_vel, 0.2, None, c);
         submit_child(&mut b, ClientId(1), 2, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot, true).unwrap();
         assert!(fx.step().command.unwrap().1.is_ok());
         let _ = drain_all(&mut b);
@@ -4784,7 +4772,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             timeout_code: "CHILD_TIMEOUT",
             contact: None,
         };
-        let slot = prepare_child_joint_slot(&snap.commanded_positions, &target, &max_vel, 0.2, None, c).unwrap();
+        let slot = cert_child_joint(&snap, &target, &max_vel, 0.2, None, c);
         submit_child(&mut b, ClientId(1), 2, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot, true).unwrap();
         bus.with(|s| s.push_all_feedback());
         assert!(fx.step().command.unwrap().1.is_ok());
@@ -4906,7 +4894,7 @@ async fn r4_m3_single_effective_cutoff_blocks_tx_critical_section_on_both_owners
             timeout_code: "CHILD_TIMEOUT",
             contact: None,
         };
-        let slot = prepare_child_joint_slot(&snap.commanded_positions, &target, &max_vel, 0.2, None, c).unwrap();
+        let slot = cert_child_joint(&snap, &target, &max_vel, 0.2, None, c);
         submit_child(&mut b, ClientId(1), 2, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot, true).unwrap();
         bus.with(|s| s.push_all_feedback());
         assert!(fx.step().command.unwrap().1.is_ok());
