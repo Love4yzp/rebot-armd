@@ -1877,6 +1877,15 @@ impl SupervisorInner {
         endpoint
     }
 
+    /// Preserve the path installer's refusal codes without constructing an owned limit error.
+    pub(crate) fn validate_cartesian_child_endpoint_rt(&self, epoch: u64, endpoint: &[f32]) -> Result<(), &'static str> {
+        self.safety.validate_motion_command_rt(Some(epoch), endpoint, &self.config.limits)
+            .map_err(|(code, _)| match code {
+                "SOFT_LIMIT_EXCEEDED" | "SAFETY_ERROR" => "REJECTED",
+                code => code,
+            })
+    }
+
     /// PLAN_STALE checks shared by every installed plan.
     pub(crate) fn check_plan_fresh(&self, input: &PlanInput) -> Result<(), ArmError> {
         if self.safety.epoch_id() != input.epoch {

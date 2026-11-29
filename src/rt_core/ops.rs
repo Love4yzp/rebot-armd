@@ -1678,6 +1678,7 @@ impl CoreOps for SupervisorInner {
                     }
                     Some(spec) => self
                         .commit_child_install(spec, &start[..n], hold_j7, ctx.now, move |this, id| {
+                            this.preflight_pinned_cartesian_child(id, n, &slot.path, duration_s, hold_j7)?;
                             let admitted = this.check_admission(stamp).map_err(ArmError::from)?;
                             SupervisorInner::install_macro_prepared_path_slot(admitted, id, n, slot, duration_s, power_scale, hold_j7).map(drop)
                         })

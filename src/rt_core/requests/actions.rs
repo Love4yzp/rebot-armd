@@ -5331,6 +5331,9 @@ fn install_macro_child_slot_rt(
                 )?),
                 None => None,
             };
+            if hold_j7.is_some() {
+                inner.validate_cartesian_child_endpoint_rt(stamp.admission.estop_epoch, &last_buf[..dof])?;
+            }
             inner.guard_next_macro_child(parent_id, spec.contact);
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,

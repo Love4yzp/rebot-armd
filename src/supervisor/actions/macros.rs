@@ -640,6 +640,22 @@ impl SupervisorInner {
         Ok(duration + 0.5)
     }
 
+    /// Refuse an invalid live-held endpoint before consuming the broker admission stamp.
+    pub(crate) fn preflight_pinned_cartesian_child(&self, id: u64, dof: usize, path: &crate::rt_core::ops::PreparedPath, duration_s: f64, hold_j7: Option<usize>) -> Result<(), ArmError> {
+        let (Some(g), Some(last)) = (hold_j7, path.samples().last()) else { return Ok(()); };
+        let endpoint = self.cartesian_child_endpoint(&last[..dof], Some(g));
+        if self.validate_cartesian_child_endpoint_rt(self.safety.epoch_id(), &endpoint[..dof]).is_ok() {
+            return Ok(());
+        }
+        // Keep the installer's readiness and shape checks ahead of an endpoint refusal.
+        let epoch = self.macro_sub_ready(id)?;
+        self.validate_prepared_joint_path(dof, path, duration_s)
+            .map_err(|_| MotionError::InvalidCommand("invalid prepared Cartesian path".into()))?;
+        self.check_prepared_fresh(epoch)?;
+        // After shape, epoch and operational checks, the remaining refusal is a position error.
+        Err(crate::safety::SafetyError::InvalidValue.into())
+    }
+
     /// Installs a prepared Cartesian path borrowing directly from an immutable pinned
     /// [`crate::rt_core::broker::PlanSlotRef`] as a sub-motion of macro action `id` (zero
     /// sample/param vector copies). Returns its planned duration.
