@@ -532,6 +532,11 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                     }
                     break;
                 }
+                Err(TransportError::CanBusErrorFrame { .. }) if self.rt_active() => {
+                    frames_processed += 1;
+                    hit_err = true;
+                    break;
+                }
                 Err(_) => {
                     hit_err = true;
                     break;

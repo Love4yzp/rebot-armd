@@ -470,8 +470,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if limit == 0 {
             return Ok((0, !self.rt.used.rx_drained));
         }
+        let drain = |driver: &mut Self| {
+            driver.drain_rx_bounded(limit.into(), Some(deadline), Duration::from_millis(2))
+        };
+        #[cfg(target_os = "linux")]
         let (count, drained, error) =
-            self.drain_rx_bounded(limit.into(), Some(deadline), Duration::from_millis(2));
+            crate::transport::socketcan::with_bounded_receive(|| drain(self));
+        #[cfg(not(target_os = "linux"))]
+        let (count, drained, error) = drain(self);
         self.rt.used.rx += count;
         self.rt.used.rx_drained = drained;
         Ok((count, !drained && !error))

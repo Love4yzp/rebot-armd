@@ -28,6 +28,42 @@ const CAN_EFF_MASK: u32 = 0x1FFF_FFFF;
 #[repr(C, align(8))]
 struct CmsgBuf([u8; 128]);
 
+#[cfg(target_os = "linux")]
+std::thread_local! {
+    static BOUNDED_RECEIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The synchronous RT drain owns retries and deadlines. SocketCAN keeps its
+/// normal EINTR retry behavior outside this thread-local scope.
+#[cfg(target_os = "linux")]
+pub(crate) fn with_bounded_receive<T>(receive: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    BOUNDED_RECEIVE.with(|bounded| {
+        let _restore = Restore(bounded, bounded.replace(true));
+        receive()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn receive_with_eintr_policy<T>(
+    mut receive: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let bounded = BOUNDED_RECEIVE.get();
+    loop {
+        match receive() {
+            Err(err) if !bounded && err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 /// Read Linux `CLOCK_REALTIME` in nanoseconds since the Unix epoch — the exact kernel clock
 /// domain used by `SO_TIMESTAMPING` (software RX) and `SO_TIMESTAMPNS` (`ktime_get_real_ts64`).
 #[cfg(target_os = "linux")]
@@ -276,26 +312,24 @@ impl SocketCanTransport {
         msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = std::mem::size_of_val(&cmsg_buf.0) as _;
 
-        let n = loop {
+        let n = receive_with_eintr_policy(|| {
             let rc = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
             if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == std::io::ErrorKind::WouldBlock
-                    || err.kind() == std::io::ErrorKind::TimedOut
-                {
-                    return Err(TransportError::Timeout);
-                }
-                return Err(TransportError::SocketCanOs {
-                    op: "read",
-                    errno: err.raw_os_error(),
-                    kind: err.kind(),
-                });
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(rc)
             }
-            break rc;
-        };
+        })
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                TransportError::Timeout
+            }
+            kind => TransportError::SocketCanOs {
+                op: "read",
+                errno: err.raw_os_error(),
+                kind,
+            },
+        })?;
 
         if (n as usize) != std::mem::size_of::<libc::can_frame>() {
             return Err(TransportError::SocketCanOs {
@@ -448,6 +482,36 @@ pub fn map_socketcan_tx_error(e: std::io::Error) -> TransportError {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socketcan_retries_eintr_only_outside_bounded_receive() {
+        let check = |expected_attempts| {
+            let mut attempts = 0;
+            let result = receive_with_eintr_policy(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(libc::EINTR))
+                } else {
+                    Ok(17)
+                }
+            });
+            assert_eq!(attempts, expected_attempts);
+            if expected_attempts == 1 {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINTR));
+            } else {
+                assert_eq!(result.unwrap(), 17);
+            }
+        };
+        check(2);
+        with_bounded_receive(|| {
+            with_bounded_receive(|| check(1));
+            check(1);
+        });
+        assert!(
+            std::panic::catch_unwind(|| with_bounded_receive(|| panic!("test unwind"))).is_err()
+        );
+        check(2);
+    }
 
     #[test]
     fn socketcan_tx_error_classifies_would_block_and_enobufs() {
