@@ -620,12 +620,19 @@ impl<T: Transport> FashionStarArmDriver<T> {
     pub(super) fn rt_poll_torque(
         &mut self,
         deadline: Instant,
-        _rx: u16,
+        rx: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
-        if !self.rt_active() {
+        let Some(io) = self.rt.io else {
             return Err(ArmDriverError::ProtocolStatic(
                 "no torque transition pending",
             ));
+        };
+        if self.rt.enable.is_some() && self.rt.pending_query.is_some() {
+            let intake_deadline = deadline.min(self.rt_output_cutoff(io, Output::Read));
+            if let Err(err) = self.rt_intake(intake_deadline, rx) {
+                self.rt.enable = None;
+                return Err(err);
+            }
         }
         self.rt_service_enable(deadline)
     }
