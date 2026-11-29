@@ -891,11 +891,11 @@ impl SupervisorInner {
     pub(crate) fn record_sweep_bisections(&mut self, used: usize) {
         if self.tracking.release_cert_active {
             let b = &mut self.tracking.release_cert_budget;
-            let used = used as u16;
+            let used = u16::try_from(used).unwrap_or(u16::MAX);
             let from_shared = used.min(b.shared_sweep_rem);
-            b.shared_sweep_rem -= from_shared;
-            b.fallback_reserve_rem -= used - from_shared;
-            b.sweep_used += used;
+            b.shared_sweep_rem = b.shared_sweep_rem.saturating_sub(from_shared);
+            b.fallback_reserve_rem = b.fallback_reserve_rem.saturating_sub(used.saturating_sub(from_shared));
+            b.sweep_used = b.sweep_used.saturating_add(used);
         }
     }
 
