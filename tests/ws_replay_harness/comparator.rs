@@ -697,9 +697,10 @@ impl Normalizer {
             RecordedEvent::ServerFrame { client, frame } => {
                 m.insert("ev".into(), NormValue::Str("server_frame".into()));
                 m.insert("client".into(), NormValue::Str(client.clone()));
+                let frame = without_boot_id(frame);
                 m.insert(
                     "frame".into(),
-                    self.normalize_value(None, None, ObjectContext::default(), frame),
+                    self.normalize_value(None, None, ObjectContext::default(), &frame),
                 );
             }
             RecordedEvent::ActionTerminal {
@@ -894,6 +895,26 @@ impl Normalizer {
         }
         NormValue::Object(m)
     }
+}
+
+/// armd's per-process `boot_id` (W2-BOOT) on observations and `lease_granted` / `lease_rejected`
+/// differs on every run and is absent from the recorded corpus: drop the top-level key there.
+fn without_boot_id(frame: &Value) -> std::borrow::Cow<'_, Value> {
+    let stamped = frame.as_object().is_some_and(|m| {
+        m.contains_key("boot_id")
+            && matches!(
+                m.get("type").map(Value::as_str),
+                None | Some(Some("lease_granted" | "lease_rejected"))
+            )
+    });
+    if !stamped {
+        return std::borrow::Cow::Borrowed(frame);
+    }
+    let mut owned = frame.clone();
+    if let Some(m) = owned.as_object_mut() {
+        m.remove("boot_id");
+    }
+    std::borrow::Cow::Owned(owned)
 }
 
 fn diff_values(
