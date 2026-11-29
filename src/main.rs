@@ -972,6 +972,7 @@ fn mock_startup_gate(
     use std::sync::{atomic::AtomicBool, Condvar, Mutex};
     let gate = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
     hooks.pause_in_startup_init = Some(gate.clone());
+    hooks.panic_disable_timeout = Some(Duration::from_secs(3));
     if dir.join("refuse").exists() {
         hooks.fail_init = Some(true);
         hooks.panic_disable_timeout = Some(Duration::from_millis(500));
