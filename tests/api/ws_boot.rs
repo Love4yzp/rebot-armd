@@ -1,6 +1,7 @@
 //! W2-BOOT: every untyped WS observation and every `lease_granted` / `lease_rejected` carries
 //! `boot_id`, the 16-digit lowercase hex form of this armd run's `BootId::process()`; it is the
 //! same on every frame and across reconnects, and other typed frames do not carry it.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::sync::Arc;

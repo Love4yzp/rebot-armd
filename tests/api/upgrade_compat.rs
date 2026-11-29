@@ -2,6 +2,7 @@
 //! (tests/fixtures/b601dm_devstate): no gripper jaw curve, a tuned grasp_setup.json, a camera
 //! calibration. A missing or narrower jaw curve must not drop or block that state, and
 //! persisted intrinsics an older armd accepted must not stop the start.
+#[path = "../common/mod.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};

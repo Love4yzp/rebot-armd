@@ -1,0 +1,12 @@
+mod api_and_mock;
+mod capabilities;
+mod detection_proxy;
+mod diagnostics;
+mod exec_perception_routes;
+mod lease_preemption;
+mod owner_auto;
+mod protocol_vectors;
+mod sf_launcher_argv;
+mod tool_info_cli;
+mod upgrade_compat;
+mod ws_boot;

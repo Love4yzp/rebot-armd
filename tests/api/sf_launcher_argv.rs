@@ -5,7 +5,7 @@
 //! and feeds captured argv to the real `armd` binary to confirm D2 stays disarmed.
 
 const K92_SRC: &str =
-    include_str!("../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
+    include_str!("../../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
 
 #[test]
 fn packaged_launcher_never_emits_d2_flag_or_uses_shell_reparsed_daemon_opts() {
