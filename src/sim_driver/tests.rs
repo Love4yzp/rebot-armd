@@ -288,6 +288,12 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
     peer.send_state(1, 1, 0, true, 0.0);
     settle();
     drv.set_rt_mode(true);
+    drv.rt_ext_mut().unwrap().begin_release(crate::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
     let mut states = Vec::with_capacity(3);
     drv.read_joint_states_budgeted(&mut states, Instant::now() + Duration::from_millis(5), 64)
         .unwrap();
@@ -344,6 +350,7 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
     peer.socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
     let cmd = peer.recv_kind("cmd");
     assert_eq!(cmd.enable, Some(false));
+    drv.rt_ext_mut().unwrap().end_release();
 }
 
 #[test]
@@ -359,6 +366,12 @@ fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
         rest_pose_tolerance_rad: 0.05,
     });
     driver.set_rt_mode(true);
+    driver.rt_ext_mut().unwrap().begin_release(crate::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 0,
+    });
     assert_eq!(driver.cached_stamp.unwrap().seq, 0);
     let ready_by = Instant::now() + Duration::from_millis(200);
     while driver.rt_writer_state() != RtWriterState::Confirmed {
@@ -420,6 +433,7 @@ fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
         started_at: Instant::now(),
     }).unwrap();
     assert_eq!(peer.recv_kind("cmd").enable, Some(false));
+    driver.rt_ext_mut().unwrap().end_release();
 }
 
 #[test]

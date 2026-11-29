@@ -104,12 +104,7 @@ impl SimArmDriver {
                 }
                 (_, Some(_)) => return Err(ArmDriverError::TxDeferred { pending: 1 }),
                 (SendGate::DisableProtective { .. }, None) => {}
-                // The supervisor attaches the gate before transferring the writer,
-                // so startup and teardown also require a grant for ordinary commands.
-                (_, None)
-                    if self.writer.is_rt()
-                        && (self.estop_gate.is_some() || self.control_release_seq.is_some()) =>
-                {
+                (_, None) if self.writer.is_rt() => {
                     return Err(ArmDriverError::TxDeferred { pending: 1 });
                 }
                 (SendGate::Target | SendGate::Enable, None) if staged_cutoff_expired => {
