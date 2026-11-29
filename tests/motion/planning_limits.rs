@@ -873,7 +873,11 @@ impl NarrowLimitsDriver {
     }
 }
 
+armd::memory_rt_ext!(NarrowLimitsDriver);
+
 impl ArmDriver for NarrowLimitsDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {

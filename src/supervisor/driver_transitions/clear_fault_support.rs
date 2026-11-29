@@ -477,9 +477,9 @@ impl SupervisorInner {
         let mut scratch_status = std::mem::take(&mut self.scratch.status);
         let attempt = self
             .with_driver_and_owner_ref(|owner, drv| {
-                let before_budget = drv.tx().release_budget_consumed();
+                let before_budget = drv.release_budget_consumed();
                 if let Some((rx_rem, tx_rem)) = budget_rem {
-                    drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+                    drv.sync_release_budget_limits(rx_rem, tx_rem);
                 }
                 let drv_deadline = if let Some(dl) = deadline {
                     let Ok((_, _, translated)) =
@@ -499,7 +499,7 @@ impl SupervisorInner {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(R::DriverError(clear_fault_driver_error(&e)));
@@ -513,7 +513,7 @@ impl SupervisorInner {
                         if deadline.is_some() {
                             drv.set_tx_release_deadline(None);
                         }
-                        let after_budget = drv.tx().release_budget_consumed();
+                        let after_budget = drv.release_budget_consumed();
                         co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                         co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                         return CarryoverAttempt::Authority(auth_err);
@@ -523,7 +523,7 @@ impl SupervisorInner {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(R::EStopActive);
@@ -541,7 +541,7 @@ impl SupervisorInner {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(R::MotorErrorClearRequiresDisarmed);
@@ -550,7 +550,7 @@ impl SupervisorInner {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(R::FreshFeedbackRequiredForRestingSupport);
@@ -562,7 +562,7 @@ impl SupervisorInner {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
-                    let after_budget = drv.tx().release_budget_consumed();
+                    let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(refusal);
@@ -593,7 +593,7 @@ impl SupervisorInner {
                 if deadline.is_some() {
                     drv.set_tx_release_deadline(None);
                 }
-                let after_budget = drv.tx().release_budget_consumed();
+                let after_budget = drv.release_budget_consumed();
                 co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                 co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                 if let Ok(CarryoverMotorClearOutcome::Revoked(code)) = outcome {

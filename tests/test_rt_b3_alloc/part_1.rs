@@ -168,7 +168,11 @@ struct RestingSupportDriver {
     clock: MockClock,
 }
 
+armd::memory_rt_ext!(RestingSupportDriver);
+
 impl ArmDriver for RestingSupportDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true, torque_feedback: true, temperature_feedback: true,

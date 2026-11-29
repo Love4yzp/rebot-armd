@@ -77,15 +77,15 @@ impl SupervisorInner {
                         return BgPollStep::BudgetExpired;
                     };
                     let before_cons = if conservative_cap {
-                        let bc = drv.tx().release_budget_consumed();
-                        drv.tx_mut().sync_release_budget_limits(0, 0);
+                        let bc = drv.release_budget_consumed();
+                        drv.sync_release_budget_limits(0, 0);
                         Some(bc)
                     } else {
                         None
                     };
                     let poll_res = drv.poll_torque_budgeted(drv_deadline, budget.max_rx_frames);
                     if let Some(bc) = before_cons {
-                        let after = drv.tx().release_budget_consumed();
+                        let after = drv.release_budget_consumed();
                         cons_rx_delta = cons_rx_delta.saturating_add(after.0.saturating_sub(bc.0));
                         cons_tx_delta = cons_tx_delta.saturating_add(after.1.saturating_sub(bc.1));
                     }
@@ -735,8 +735,8 @@ impl SupervisorInner {
                             || rt_executor_owned
                             || drv.supports_rt_executor().is_ok();
                         let before_cons = if conservative_cap {
-                            let bc = drv.tx().release_budget_consumed();
-                            drv.tx_mut().sync_release_budget_limits(0, 0);
+                            let bc = drv.release_budget_consumed();
+                            drv.sync_release_budget_limits(0, 0);
                             Some(bc)
                         } else {
                             None
@@ -747,7 +747,7 @@ impl SupervisorInner {
                             drv.poll_torque(drv_deadline)
                         };
                         if let Some(bc) = before_cons {
-                            let after = drv.tx().release_budget_consumed();
+                            let after = drv.release_budget_consumed();
                             cons_rx_delta = cons_rx_delta.saturating_add(after.0.saturating_sub(bc.0));
                             cons_tx_delta = cons_tx_delta.saturating_add(after.1.saturating_sub(bc.1));
                         }

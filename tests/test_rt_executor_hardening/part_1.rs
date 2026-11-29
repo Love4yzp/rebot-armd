@@ -457,7 +457,11 @@ impl DelayedWakeDriver {
     }
 }
 
+armd::memory_rt_ext!(DelayedWakeDriver);
+
 impl ArmDriver for DelayedWakeDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,
@@ -710,6 +714,12 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     let mut instants = Vec::with_capacity(7);
     let mut status = Vec::with_capacity(7);
     let deadline = Instant::now() + Duration::from_secs(2);
+    drv_b.rt_ext_mut().unwrap().begin_release(armd::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: deadline,
+        rx_remaining: 0,
+        tx_remaining: 3,
+    });
     loop {
         drv_b.read_joint_states_budgeted(&mut states, Instant::now() + Duration::from_millis(5), 64).unwrap();
         if drv_b.is_feedback_valid() && (states[0].position - 0.05).abs() < 1e-3 {
@@ -752,6 +762,8 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     assert_eq!(ages.len(), 7);
     assert_eq!(status, vec![0u8; 7]);
 
+    drv_b.rt_ext_mut().unwrap().end_release();
+
     // (b2) Suspend the RX writer during a keepalive and request RT ownership.
     let mut drv_ka = SimArmDriver::connect(&sim_b.addr, 7).unwrap();
     let ka_guard = drv_ka.test_hold_rx_keepalive();
@@ -765,6 +777,12 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     handoff_thread.join().unwrap();
     use armd::driver::RtWriterState;
     assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Unconfirmed);
+    drv_ka.rt_ext_mut().unwrap().begin_release(armd::driver::rt_contract::ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: Instant::now() + Duration::from_secs(1),
+        rx_remaining: 0,
+        tx_remaining: 1,
+    });
     let polls_before = drv_ka.rx_keepalives_sent();
     assert!(matches!(
         drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))),
@@ -777,6 +795,7 @@ async fn sim_driver_rt_single_transport_writer_and_nonblocking_under_contended_r
     drop(ka_guard);
     assert_eq!(drv_ka.rt_writer_state(), RtWriterState::Confirmed);
     drv_ka.write_joint_targets(&std::array::from_fn::<_, 7, _>(|_| JointTarget::position(0.0))).unwrap();
+    drv_ka.rt_ext_mut().unwrap().end_release();
     for _ in 0..3 {
         drv_ka.set_rt_mode(false);
         let guard = drv_ka.test_hold_rx_keepalive();

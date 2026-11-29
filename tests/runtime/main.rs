@@ -1,6 +1,8 @@
 // Keep each former target's helper modules and their libtest cases in scope.
 #![allow(clippy::duplicate_mod)]
 
+mod damiao_writer_expired;
+mod damiao_writer_trace;
 mod executor_subrelease_budget;
 mod executor_tx_coalesce;
 mod fail_executor_startup;

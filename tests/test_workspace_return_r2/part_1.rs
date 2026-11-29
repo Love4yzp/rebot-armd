@@ -95,7 +95,11 @@ async fn park_ramp_out_deepening_floor_with_no_keepout_boxes_refused_both_owners
             inner: JitterFeedbackDriver,
             written: Arc<Mutex<Vec<Vec<JointTarget>>>>,
         }
+        armd::memory_rt_ext!(RecordingFollowDriver);
+
         impl ArmDriver for RecordingFollowDriver {
+            armd::memory_rt_ext!(accessors);
+
             fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
             fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
             fn enable_state(&self) -> EnableState { self.inner.enable_state() }
@@ -539,7 +543,11 @@ impl JitterFeedbackDriver {
     }
 }
 
+armd::memory_rt_ext!(JitterFeedbackDriver);
+
 impl ArmDriver for JitterFeedbackDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
@@ -1209,7 +1217,11 @@ async fn executor_ws_command_reply_carries_inline_workspace_witness() {
     // Driver whose reported measured pose is explicitly controlled via `drv_q` (never overwritten by
     // idle `write_joint_targets`) so we can deterministically shift live feedback while paused.
     struct PinnedFeedbackDriver(JitterFeedbackDriver);
+    armd::memory_rt_ext!(PinnedFeedbackDriver);
+
     impl ArmDriver for PinnedFeedbackDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn supports_rt_executor(&self) -> Result<(), &'static str> { self.0.supports_rt_executor() }
         fn capabilities(&self) -> DriverCapabilities { self.0.capabilities() }
         fn enable_state(&self) -> EnableState { self.0.enable_state() }

@@ -243,7 +243,11 @@ struct SyncMitSimLikeDriver {
     fail_next_switch: Arc<AtomicBool>,
 }
 
+armd::memory_rt_ext!(SyncMitSimLikeDriver);
+
 impl ArmDriver for SyncMitSimLikeDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

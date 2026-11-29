@@ -62,8 +62,8 @@ impl SupervisorInner {
         let rx_rem = budget.rx_remaining();
         let tx_rem = budget.tx_remaining();
         let apply = |drv: &mut dyn ArmDriver| {
-            let before = drv.tx().release_budget_consumed();
-            drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+            let before = drv.release_budget_consumed();
+            drv.sync_release_budget_limits(rx_rem, tx_rem);
             before
         };
         d.try_with_mut(apply).ok()
@@ -88,7 +88,7 @@ impl SupervisorInner {
                 let after = self
                     .driver
                     .as_ref()
-                    .and_then(|d| d.try_with_ref_recover(|drv| drv.tx().release_budget_consumed()))
+                    .and_then(|d| d.try_with_ref_recover(|drv| drv.release_budget_consumed()))
                     .unwrap_or(before);
                 (
                     after.0.saturating_sub(before.0).max(reported_rx),

@@ -996,7 +996,11 @@ struct StallingReadDriver {
     gate: Arc<(Mutex<bool>, Condvar)>,
 }
 
+armd::memory_rt_ext!(StallingReadDriver);
+
 impl ArmDriver for StallingReadDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         self.inner.read_joint_states()

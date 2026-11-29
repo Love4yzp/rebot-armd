@@ -46,7 +46,11 @@ impl ConfigLockTestDriver {
     }
 }
 
+armd::memory_rt_ext!(ConfigLockTestDriver);
+
 impl ArmDriver for ConfigLockTestDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

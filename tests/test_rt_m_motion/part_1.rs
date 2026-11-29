@@ -157,7 +157,11 @@ impl MotionTestDriver {
     fn now(&self) -> Instant { self.clock.as_ref().map_or_else(Instant::now, |c| c.now()) }
 }
 
+armd::memory_rt_ext!(MotionTestDriver);
+
 impl ArmDriver for MotionTestDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities { self.caps }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
     fn clock_now(&self) -> Instant { self.now() }

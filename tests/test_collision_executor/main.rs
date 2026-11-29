@@ -49,7 +49,11 @@ impl CollisionDriver {
     }
 }
 
+armd::memory_rt_ext!(CollisionDriver);
+
 impl ArmDriver for CollisionDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,

@@ -880,7 +880,11 @@ async fn tail_stall_sub_release_overrun_in_flight_stall_and_load_py_boundaries()
             wake_delay: Duration,
             wake_work_ns: u64,
         }
+        armd::memory_rt_ext!(SubReleaseOverrunDriver);
+
         impl ArmDriver for SubReleaseOverrunDriver {
+            armd::memory_rt_ext!(accessors);
+
             fn capabilities(&self) -> DriverCapabilities {
                 DriverCapabilities {
                     velocity_feedback: true,

@@ -1459,8 +1459,8 @@ impl crate::supervisor::SupervisorInner {
         let res = self.driver.as_mut().and_then(|d| {
             d.with_mut(|drv| {
                 let before_cons = if conservative_cap {
-                    let b = drv.tx().release_budget_consumed();
-                    drv.tx_mut().sync_release_budget_limits(0, 0);
+                    let b = drv.release_budget_consumed();
+                    drv.sync_release_budget_limits(0, 0);
                     Some(b)
                 } else {
                     None
@@ -1552,7 +1552,7 @@ impl crate::supervisor::SupervisorInner {
                     r
                 };
                 if let Some(b) = before_cons {
-                    let after = drv.tx().release_budget_consumed();
+                    let after = drv.release_budget_consumed();
                     cons_rx_delta = cons_rx_delta.saturating_add(after.0.saturating_sub(b.0));
                     cons_tx_delta = cons_tx_delta.saturating_add(after.1.saturating_sub(b.1));
                 }
@@ -4824,8 +4824,8 @@ impl crate::supervisor::SupervisorInner {
             let mut run_with_drv = |drv: &mut dyn crate::driver::ArmDriver| {
                 let (before_counters, eff_rx, eff_max_tx, eff_probe_tx) =
                     if let Some((rx_rem, tx_rem)) = budget_caps {
-                        let before = drv.tx().release_budget_consumed();
-                        drv.tx_mut().sync_release_budget_limits(rx_rem, tx_rem);
+                        let before = drv.release_budget_consumed();
+                        drv.sync_release_budget_limits(rx_rem, tx_rem);
                         let rx = remaining_rx.min(rx_rem.min(16));
                         let reg_tx = u16::from(max_tx).min(tx_rem).min(u16::from(u8::MAX)) as u8;
                         let probe_tx = probe_tx_cap
@@ -4922,7 +4922,7 @@ impl crate::supervisor::SupervisorInner {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.torque_shadow.drain_from_driver(drv);
                 if let Some(before) = before_counters {
-                    let after = drv.tx().release_budget_consumed();
+                    let after = drv.release_budget_consumed();
                     drv_rx_delta = after.0.saturating_sub(before.0);
                     drv_tx_delta = after.1.saturating_sub(before.1);
                 }

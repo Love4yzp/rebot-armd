@@ -310,7 +310,11 @@ struct NoAllocTrackingDriver {
     writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+armd::memory_rt_ext!(NoAllocTrackingDriver);
+
 impl armd::driver::ArmDriver for NoAllocTrackingDriver {
+    armd::memory_rt_ext!(accessors);
+
     fn supports_rt_executor(&self) -> Result<(), &'static str> {
         Ok(())
     }
@@ -770,7 +774,11 @@ fn rt_continuous_certificate_and_park_fault_zero_alloc() {
 
     // 2. Stationary-measured Park workspace-only brake hold on RT (confirmed hold): (0, 0) allocs/frees!
     struct StaticRtDriver { q: std::sync::Arc<std::sync::Mutex<[f32; 7]>>, v: [f32; 7], en: EnableState }
+    armd::memory_rt_ext!(StaticRtDriver);
+
     impl ArmDriver for StaticRtDriver {
+        armd::memory_rt_ext!(accessors);
+
         fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
         fn capabilities(&self) -> DriverCapabilities {
             DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
