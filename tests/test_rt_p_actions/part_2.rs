@@ -371,6 +371,7 @@ fn review_b2_forced_finish_and_timeout_under_rejected_bus_holds_jaw_and_refuses_
         None,
         false,
         c1,
+        armd::rt_core::requests::actions::StagedLearn::Opening,
     )
     .unwrap();
     submit_child(&mut b, ClientId(1), 2, auth(&fx), dl, BOOT, slot, false).unwrap();
@@ -500,6 +501,7 @@ fn review_b2_forced_finish_and_timeout_under_rejected_bus_holds_jaw_and_refuses_
         None,
         false,
         c2,
+        armd::rt_core::requests::actions::StagedLearn::Opening,
     )
     .unwrap();
     submit_child(&mut b, ClientId(1), 11, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE, BOOT, slot2, false).unwrap();
@@ -980,7 +982,7 @@ fn review_m4_m5_gripper_calib_and_power_budget_revision_fencing() {
     // Stale child gripper_calib_revision -> PLAN_STALE!
     fx.core.gripper_calib_revision += 1;
     let cg = ChildSpec { ticket: ChildTicket { parent, child_seq: 1 }, timeout_s: 10.0, timeout_code: "PLACE_TIMEOUT", contact: None };
-    let cg_slot = prepare_child_gripper_slot(&snap2.commanded_positions, GripperCommand::Open, None, false, 1.0, Some(8.0), None, false, cg).unwrap();
+    let cg_slot = prepare_child_gripper_slot(&snap2.commanded_positions, GripperCommand::Open, None, false, 1.0, Some(8.0), None, false, cg, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
     let wcg = |dst: &mut PlanSlot| *dst = cg_slot.clone();
     let r_cg = b
         .submit(
@@ -1110,7 +1112,7 @@ fn review_m8_m9_mixed_legacy_child_refused_and_gripper_to_jog_replacement_order(
         timeout_code: "SEQUENCE_TIMEOUT",
         contact: None,
     };
-    let cg_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Move, Some(0.1), false, 0.5, Some(8.0), None, false, cg).unwrap();
+    let cg_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Move, Some(0.1), false, 0.5, Some(8.0), None, false, cg, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
     submit_child(&mut b, ClientId(1), 3, auth(&fx), dl, BOOT, cg_slot, false).unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     fx.step();

@@ -75,7 +75,7 @@ impl SupervisorInner {
         self.gripper_ref_prev = grip_active;
         self.gripper_ref_done = false;
         self.gripper_ref_holding = false;
-        let mut grip_learned: Option<(Option<u64>, crate::gripper_baseline::MoveRecord)> = None;
+        let mut grip_learned = None;
         let cap_k = self.gripper_cap_ramp.map(|r| r.k_est);
         let mut grip_contact: Option<crate::gripper_baseline::ContactInfo> = None;
         let j7_pf_stale_before_step = self.is_pos_force_j7_stale();
@@ -134,7 +134,10 @@ impl SupervisorInner {
                     } else {
                         grip.set_cap_stiffness(cap_k);
                         grip.step_into(&ctx, &mut step_buf);
-                        grip_learned = grip.take_learning().map(|r| (active.action_id, r));
+                        grip_learned = grip.take_learning().map(|record| {
+                            let measured = ctx.measured.get(grip.gripper_index).copied().unwrap_or(f32::NAN);
+                            (active.action_id, record, grip.planned_speed, measured)
+                        });
                         if let Some(c) = grip.last_contact { grip_contact = Some(c); }
                         Stepped::Action(std::mem::take(&mut step_buf))
                     }
@@ -183,8 +186,10 @@ impl SupervisorInner {
             Some((active.action_id, out))
         } else { None };
         if let Some(c) = grip_contact { self.gripper_last_contact = Some(c); }
-        if let Some((action_id, rec)) = grip_learned {
-            if let Some(cal) = self.gripper_calibration.as_mut().filter(|c| Some(c.id) == action_id) {
+        if let Some((action_id, rec, speed, measured)) = grip_learned {
+            if rec.calibration && self.rt_executor_owned {
+                self.record_executor_calibration_stroke(action_id, rec, speed, measured);
+            } else if let Some(cal) = self.gripper_calibration.as_mut().filter(|c| Some(c.id) == action_id) {
                 // a calibration stroke: checked and learned by its orchestrator (capacity reserved)
                 if cal.records.len() < cal.records.capacity() { cal.records.push(rec); }
             } else if self.gripper_baseline_pending.len() < self.gripper_baseline_pending.capacity().min(GRIPPER_BASELINE_PENDING_MAX) {

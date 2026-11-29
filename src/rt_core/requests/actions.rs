@@ -186,6 +186,7 @@ pub enum MacroKind {
     Sequence,
     CalibHover,
     MeasureMultiview,
+    GripperCalibrate,
 }
 
 impl MacroKind {
@@ -196,6 +197,7 @@ impl MacroKind {
             Self::Sequence => "sequence",
             Self::CalibHover => "calib_hover",
             Self::MeasureMultiview => "measure_multiview",
+            Self::GripperCalibrate => "gripper_calibrate",
         }
     }
 }
@@ -270,6 +272,14 @@ pub struct StagedQuinticLeg {
     pub power_scale: Option<f64>,
 }
 
+/// Learning destination for a staged gripper motion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StagedLearn {
+    #[default]
+    Opening,
+    Calibration,
+}
+
 /// Fixed-size action payload staged into [`PlanSlot`] (`Primitive::Action(StagedAction)`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StagedAction {
@@ -310,6 +320,7 @@ pub enum StagedAction {
     },
     /// Prepared standalone or macro-child gripper motion.
     Gripper {
+        learn: StagedLearn,
         child: Option<ChildSpec>,
         dof: u8,
         start: [f32; MAX_DOF],
@@ -2088,6 +2099,7 @@ impl PreparedGripperAction {
         start[..dof].copy_from_slice(&self.start);
         let mut slot = PlanSlot::default();
         slot.set(Primitive::Action(StagedAction::Gripper {
+            learn: StagedLearn::Opening,
             child,
             dof: dof as u8,
             start,
@@ -3161,6 +3173,7 @@ pub fn prepare_child_gripper_slot(
     max_budget_s: Option<f64>,
     extend_pos_force_close_timeout: bool,
     child: ChildSpec,
+    learn: StagedLearn,
 ) -> Result<PlanSlot, &'static str> {
     let dof = start.len();
     if dof == 0 || dof > MAX_DOF {
@@ -3170,6 +3183,7 @@ pub fn prepare_child_gripper_slot(
     s[..dof].copy_from_slice(start);
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Gripper {
+        learn,
         child: Some(child),
         dof: dof as u8,
         start: s,
@@ -4509,6 +4523,14 @@ pub fn install_begin_macro(
 ) -> Result<u64, ActionRefusal> {
     check_adaptive_begin_fence(spec)?;
     check_action_authority(inner, stamp, ctx, spec.check_workspace_revision, true)?;
+    if spec.kind == MacroKind::GripperCalibrate {
+        if !inner.rt_executor_owned {
+            return Err(ActionRefusal::new("INVALID_COMMAND"));
+        }
+        if inner.macro_run.as_ref().is_some_and(|run| run.calibration.is_some()) {
+            return Err(ActionRefusal::new("CALIBRATION_BUSY"));
+        }
+    }
     if spec.check_start {
         let dof = usize::from(spec.dof);
         if dof == 0 || dof > MAX_DOF {
@@ -4593,8 +4615,9 @@ pub(crate) fn install_begin_macro_with_proof(
     legacy_tag: Option<String>,
     legacy_task: Option<String>,
 ) -> Result<u64, ArmError> {
-    if spec.j7_intent_only
-        && (check_adaptive_begin_fence(spec).is_err() || expected_workspace_revision.is_none())
+    if spec.kind == MacroKind::GripperCalibrate
+        || (spec.j7_intent_only
+            && (check_adaptive_begin_fence(spec).is_err() || expected_workspace_revision.is_none()))
     {
         return Err(ActionRefusal::new("INVALID_COMMAND").into_arm_error(this));
     }
@@ -4671,6 +4694,9 @@ fn install_begin_macro_committed(
     };
     let mut run = MacroRun::new(id, proof.stamp().estop_epoch, proof.stamp());
     run.j7_intent_only = spec.j7_intent_only;
+    if spec.kind == MacroKind::GripperCalibrate {
+        run.calibration = Some(Default::default());
+    }
     if spec.j7_intent_only {
         // Adaptive macros restrict J7 PosForce Target permission strictly to active GripperMotion
         // children; BeginMacro never grants J7 Target permission.
@@ -5503,6 +5529,7 @@ fn install_macro_child_slot_rt(
             })
         }
         StagedAction::Gripper {
+            learn,
             command,
             fraction,
             grasp,
@@ -5573,6 +5600,17 @@ fn install_macro_child_slot_rt(
                     return Err(CommitRefusal::code("INVALID_COMMAND"));
                 }
             }
+            let calibration = inner.macro_run.as_ref().and_then(|run| run.calibration.as_ref());
+            let learn = match (learn, calibration) {
+                (StagedLearn::Opening, None) => LearnMode::Opening,
+                (StagedLearn::Calibration, Some(run)) if run.stroke.is_none() => {
+                    if inner.move_samples_spares.is_empty() {
+                        return Err(CommitRefusal::code("LEARN_BUFFER_UNAVAILABLE"));
+                    }
+                    LearnMode::Calibration
+                }
+                _ => return Err(CommitRefusal::code("INVALID_COMMAND")),
+            };
             let target_g = motion.target;
             let is_open = matches!(motion.request.command, GripperCommand::Open);
             let wire_vel = motion.wire_velocity_ceiling();
@@ -5599,7 +5637,7 @@ fn install_macro_child_slot_rt(
             };
             // Infallible commit tail: take and attach a learning-buffer spare ONLY after final
             // admission, motion-start, and parent-child checks all succeed.
-            motion = this.attach_gripper_learning_rt(motion, baseline_data, LearnMode::Opening);
+            motion = this.attach_gripper_learning_rt(motion, baseline_data, learn);
             this.releasing = is_open;
             this.gripper_hold_vel_ceiling = Some(wire_vel);
             this.release_servo_target();
@@ -5845,6 +5883,7 @@ pub fn commit_action(
                     slot.return_cert.as_ref(), slot.approach_cert,
                 )?,
                 StagedAction::Gripper {
+                    learn: StagedLearn::Opening,
                     dof,
                     start,
                     command,
@@ -5867,6 +5906,7 @@ pub fn commit_action(
                     timeout_s,
                     speed_scale,
                 )?,
+                StagedAction::Gripper { .. } => return Err(CommitRefusal::code("INVALID_COMMAND")),
                 StagedAction::GripperZeroCheck {
                     dof,
                     start,

@@ -1,5 +1,7 @@
 //! Runtime gripper calibration (`/api/v1/gripper/calibration`), persisted to `ARMD_GRIPPER_CALIB`.
 
+pub(crate) mod executor;
+
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
