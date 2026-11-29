@@ -245,10 +245,7 @@ impl PublishedConfig {
     }
 
     pub fn collision_available(&self) -> bool {
-        self.config.gravity_model.is_some()
-            && self.config.arm_dof() == 6
-            && matches!(self.config.dof, 6 | 7)
-            && self.collision_torque_feedback
+        crate::collision::collision_available(&self.config, self.collision_torque_feedback)
     }
 
     pub fn collision_thresholds(&self) -> [f32; 6] {
@@ -457,7 +454,7 @@ impl PublishedConfig {
     pub fn capabilities(&self) -> Capabilities {
         let mut caps = Capabilities::from_config(&self.config);
         caps.gravity_comp = self.gravity_comp_supported;
-        caps.collision_guard &= self.driver_torque_feedback;
+        caps.collision_guard = self.collision_available();
         caps.torque_guard &= self.driver_torque_feedback;
         caps.power_budget &= self.driver_torque_feedback;
         caps.auto_yaw = self.config.arm_dof() == 5;
