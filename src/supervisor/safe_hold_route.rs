@@ -91,7 +91,17 @@ impl SafeHoldStopReceipts {
     }
 }
 
+pub(super) const WRITER_EXITED: &str =
+    "The SAFE-HOLD writer exited. Support the arm before restarting armd.";
+
 impl ArmSupervisor {
+    pub(super) fn detached_writer_exited(&self) -> bool {
+        let routing = self.safe_hold_routing.load();
+        routing.route.as_ref().is_some_and(|route| {
+            route.control.is_exited() && (routing.detached || route.control.is_active())
+        })
+    }
+
     pub(super) fn update_safe_hold_routing(&self) -> SafeHoldRoutingUpdate<'_> {
         SafeHoldRoutingUpdate {
             supervisor: self,
@@ -362,10 +372,12 @@ impl ArmSupervisor {
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "ESTOP_UNCONFIRMED".into(),
-                message: format!(
+                message: if route.control.is_exited() {
+                    WRITER_EXITED.into()
+                } else { format!(
                     "E-stop is latched. SAFE-HOLD did not confirm a hold within {} ms. The writer may have stalled or lost bus communication. Support the arm and cut arm power.",
                     millis(bound)
-                ),
+                ) },
             })
     }
 
@@ -411,7 +423,11 @@ impl ArmSupervisor {
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "STOP_UNCONFIRMED".into(),
-                message: "The SAFE-HOLD writer did not acknowledge Stop. Check writer and bus status. If holding cannot be confirmed, support the arm and cut arm power.".into(),
+                message: if route.control.is_exited() {
+                    WRITER_EXITED
+                } else {
+                    "The SAFE-HOLD writer did not acknowledge Stop. Check writer and bus status. If holding cannot be confirmed, support the arm and cut arm power."
+                }.into(),
             })?;
         Ok(UrgentStopOutcome::Applied {
             stop_generation: generation,

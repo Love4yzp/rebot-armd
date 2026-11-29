@@ -508,6 +508,13 @@ impl ArmSupervisor {
         if let Some(route) = self.safety_route() {
             return self.wait_safe_hold_estop(route, req).await;
         }
+        if self.detached_writer_exited() {
+            return Err(ArmError::Rejected {
+                status: 503,
+                code: "ESTOP_UNCONFIRMED".into(),
+                message: super::safe_hold_route::WRITER_EXITED.into(),
+            });
+        }
         // Off-reader waiter registration / early-ACK resolution (never runs on WS reader).
         let wait = self
             .estop_reg

@@ -133,7 +133,11 @@ async fn deliver_urgent_stop_batch(
         );
         match waiter.permit {
             Some(permit) => { permit.send(reply); }
-            None => { let _ = writer.try_send_stop_best_effort(reply); }
+            None => {
+                if !writer.try_send_stop_best_effort(reply) {
+                    writer.trigger_fatal(FatalClose::urgent_queue_full());
+                }
+            }
         }
     }
     for reply in cancelled {
@@ -155,8 +159,8 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
         Err(mpsc::error::TrySendError::Closed(())) => return true,
     };
     let hold_route = ctx.reader_supervisor.safety_route();
-    // A fatal close is already in progress. Keep servicing E-stop on the
-    // reader without spawning Stop waiters beyond the reserved reply capacity.
+    // The writer owns the fatal error and Close. Keep the reader alive to
+    // drain input without adding detached Stop waiters beyond reply capacity.
     if hold_route.is_some() && permit.is_none() {
         return false;
     }
@@ -376,7 +380,9 @@ pub(super) fn handle_urgent_stop_frame(ctx: &mut UrgentStopCtx<'_>) -> bool {
                             permit.send(reply);
                         }
                         None => {
-                            let _ = ctx.reader_writer.try_send_stop_best_effort(reply);
+                            if !ctx.reader_writer.try_send_stop_best_effort(reply) {
+                                ctx.reader_writer.trigger_fatal(FatalClose::urgent_queue_full());
+                            }
                         }
                     }
                 }

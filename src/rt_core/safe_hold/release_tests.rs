@@ -545,3 +545,65 @@ fn safe_hold_estop_ack_requires_hold_progress_and_excludes_late_requests() {
     hold.step_driver(&mut driver, &control, now + period, &mut || now);
     assert_eq!(control.endpoint.latest().unwrap().estop_applied, 2);
 }
+
+#[test]
+fn estop_flood_after_hold_is_stamped_preserves_every_tick_and_acknowledges_each_request() {
+    use crate::driver::{HoldPassReport, JointHoldStatus, TxBatchOutcome};
+    use crate::rt_core::urgent::{EstopGate, EstopState};
+    use std::sync::Arc;
+
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    hold.last_fresh_positions[0] = Some(0.25);
+    let control = SafeHoldControl::new();
+    let estop = Arc::new(EstopState::default());
+    let applied = Arc::<std::sync::atomic::AtomicU64>::default();
+    let gate = EstopGate::from_state(estop.clone(), applied.clone());
+    hold.attach_stop_mirrors(estop.clone(), applied, None);
+    let requests = estop.clone();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+        before_hold_flush: Some(Box::new(move || {
+            let stamp = gate.generations();
+            for _ in 0..8 {
+                requests.request_and_latch();
+            }
+            let mut report = HoldPassReport::empty(1);
+            if gate.pending() || gate.generations() != stamp {
+                report.outcome = TxBatchOutcome::Deferred { pending: 1 };
+            } else {
+                report.sent_any = true;
+                report.joint_status[0] = JointHoldStatus::Held;
+            }
+            report
+        })),
+    };
+    for tick in 1..=26 {
+        if tick == 26 {
+            driver.before_hold_flush = Some(Box::new(|| {
+                let mut report = HoldPassReport::empty(1);
+                report.sent_any = true;
+                report.joint_status[0] = JointHoldStatus::Held;
+                report
+            }));
+        }
+        let at = now + period * tick;
+        driver.now = at;
+        hold.step_driver(&mut driver, &control, at + period, &mut || at);
+        assert_eq!(control.hold_tx_count(), u64::from(tick));
+        assert_eq!(driver.tail_allowance, Some((3, 3)));
+        assert!(estop.is_latched());
+        assert_eq!(control.endpoint.latest().unwrap().estop_applied, u64::from(tick - 1) * 8);
+    }
+    assert_eq!(estop.requested_count(), 200);
+}

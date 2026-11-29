@@ -21,14 +21,7 @@ impl SafeHoldBuffers {
         let stop_pending = self
             .stop_requests
             .as_ref()
-            .is_some_and(StopRequests::pending)
-            || self
-                .estop_state
-                .as_ref()
-                .zip(self.estop_applied.as_ref())
-                .is_some_and(|(requested, applied)| {
-                    requested.requested_count() != applied.load(Ordering::SeqCst)
-                });
+            .is_some_and(StopRequests::pending);
         // The ProcessExit request remains set during permanent hold after the
         // bounded disable attempt has already finished.
         let blocked = stopped_this_release

@@ -410,7 +410,7 @@ impl SafeHoldBuffers {
         {
             es.latch();
             let requested = es.requested_count();
-            stopped = requested > applied.fetch_max(requested, Ordering::SeqCst);
+            applied.fetch_max(requested, Ordering::SeqCst);
         }
         if let Some(stops) = self.stop_requests.as_ref() {
             let requested = stops.current();
@@ -517,6 +517,9 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
+        if let Some(estop) = &self.estop_state {
+            estop.enter_safe_hold();
+        }
         let dof = self.dof.min(MAX_DOF);
         // 1. Conservative driver-clock-first release cap; reject expired cutoffs before staging.
         let Some(owner_cap) = release_deadline.checked_sub(self.tx_publish_margin) else {
@@ -797,8 +800,8 @@ impl SafeHoldBuffers {
         let mut stopped_this_release = false;
         if hold_mask != 0 || self.gripper_is_pos_force {
             let before_hold = drv.release_budget_consumed();
-            // Acknowledge any pending external E-stop/stop generations while keeping LATCH_BIT set
-            // so `EstopGate::pending()` never suppresses SAFE-HOLD measured-position hold frames.
+            // Retire normal-owner requests. Detached E-stop receipts are published
+            // only after the captured generation has a confirmed hold output.
             stopped_this_release |= self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
