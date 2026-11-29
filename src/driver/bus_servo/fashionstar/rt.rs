@@ -30,6 +30,7 @@ pub(super) struct ReleaseState {
     release_stop_stamp: (u64, u64),
     used: ReleaseIoUsed,
     protective_attempts: u16,
+    next_motion_axis: usize,
     debt: Vec<Option<Instant>>,
     hold_cycle_mask: u64,
     hold_pose_needed: u64,
@@ -71,6 +72,7 @@ impl ReleaseState {
                 rx_drained: false,
             },
             protective_attempts: 0,
+            next_motion_axis: 0,
             debt: vec![None; dof],
             hold_cycle_mask: 0,
             hold_pose_needed: 0,
@@ -302,7 +304,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 pending: targets.len(),
             });
         }
-        for (axis, target) in targets.iter().enumerate() {
+        // Callers supply current targets on each pass. Carry only the position
+        // in the batch across releases, so a retry uses the latest target.
+        for (axis, target) in targets.iter().enumerate().skip(self.rt.next_motion_axis) {
             if self.disable_dispatched_mask & (1 << axis) != 0 {
                 return Err(ArmDriverError::ProtocolStatic(
                     "motion targets a disabled axis",
@@ -315,8 +319,10 @@ impl<T: Transport> FashionStarArmDriver<T> {
                     pending: targets.len() - axis,
                 });
             }
+            self.rt.next_motion_axis = axis + 1;
             self.rt_record_motion(axis);
         }
+        self.rt.next_motion_axis = 0;
         Ok(TxBatchOutcome::Complete)
     }
 
@@ -340,6 +346,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         let mut report = HoldPassReport::empty(targets.len());
         let stamp = self.current_stop_stamp();
         self.rt_authorize(Output::Hold(stamp))?;
+        self.rt.next_motion_axis = 0;
         let mask =
             mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
         let now = self.now();
@@ -442,6 +449,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
             return Err(TransportError::WouldBlock.into());
         }
+        self.rt.next_motion_axis = 0;
         self.rt.enable = Some((stamp, 0));
         self.rt_service_enable(self.rt.io.expect("active release").tx_cutoff)
     }
@@ -503,6 +511,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             park: park.is_some(),
         };
         self.rt_authorize(output)?;
+        self.rt.next_motion_axis = 0;
         for axis in 0..self.servo_ids.len() {
             let bit = 1 << axis;
             if request.dispatched & bit != 0 {
@@ -524,6 +533,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
 
     fn rt_protective_disable(&mut self, output: Output) -> Result<TorqueProgress, ArmDriverError> {
         self.rt_authorize(output)?;
+        self.rt.next_motion_axis = 0;
         self.rt.requested_disable = None;
         self.rt.debt.fill(None);
         self.rt.protective_mask = self.axis_mask();
@@ -603,7 +613,11 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         self.begin_control_release(io.release_seq);
         self.tx_release_deadline = None;
         self.rt.io = Some(io);
-        self.rt.release_stop_stamp = self.current_stop_stamp();
+        let stamp = self.current_stop_stamp();
+        if self.rt.release_stop_stamp != stamp {
+            self.rt.next_motion_axis = 0;
+        }
+        self.rt.release_stop_stamp = stamp;
         self.rt.used = ReleaseIoUsed {
             rx: 0,
             tx: 0,
@@ -797,9 +811,12 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
 
         let io = self.rt.io.expect("active release");
+        // Intake can run before the caller stages output. Leave room for a
+        // full configured-axis motion, hold, or requested-disable batch.
+        let tx_before_output = io.tx_remaining.saturating_sub(self.servo_ids.len() as u16);
         let query_limit = self.servo_ids.len().div_ceil(2) as u16;
         while self.rt.angle_queries < query_limit
-            && self.rt.used.tx - self.rt.protective_attempts < io.tx_remaining
+            && self.rt.used.tx - self.rt.protective_attempts < tx_before_output
             && self.now() < deadline.min(io.tx_cutoff)
         {
             let axis = if let Some(axis) = self.rt_next_poll_axis(!self.rt.angle_issued) {
