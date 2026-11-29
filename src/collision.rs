@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
+use crate::model::ArmConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::motion::MotionError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::persist::{self, Loaded, PendingWrite};
@@ -306,6 +308,15 @@ pub struct CollisionSetting {
     pub sensitivity: Sensitivity,
 }
 
+/// Collision residuals require a modeled six-joint arm and measured torque.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn collision_available(config: &ArmConfig, torque_feedback: bool) -> bool {
+    torque_feedback
+        && config.gravity_model.is_some()
+        && config.arm_dof() == 6
+        && matches!(config.dof, 6 | 7)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl SupervisorInner {
     pub fn collision_policy(&self) -> CollisionPolicy {
@@ -314,7 +325,7 @@ impl SupervisorInner {
 
     /// Gravity model on a 6/7-DOF profile and a driver that reports torque.
     pub fn collision_available(&self) -> bool {
-        self.config.gravity_model.is_some() && self.config.arm_dof() == 6 && matches!(self.config.dof, 6 | 7) && self.collision.torque_feedback
+        collision_available(&self.config, self.driver.is_some() && self.driver_has_torque_feedback)
     }
 
     pub fn collision_thresholds(&self) -> [f32; 6] {
@@ -451,7 +462,17 @@ impl SupervisorInner {
         );
         self.safety.log_collision_trip(j as u8, residual, threshold, trips, p.escalate_window_s);
         if let Some(id) = self.last_action.as_ref().filter(|a| a.is_running()).map(|a| a.id) {
-            self.finish_action(id, "failed", Some("COLLISION"), Some(message.as_str().to_owned()), None, None, None);
+            let text = message.as_str();
+            let mut buf = self.take_action_msg_buf(id, text.len());
+            buf.clear();
+            let action_message = if buf.capacity() >= text.len() || !self.rt_executor_owned {
+                buf.push_str(text);
+                Some(buf)
+            } else {
+                self.recycle_action_msg_spare(buf);
+                None
+            };
+            self.finish_action(id, "failed", Some("COLLISION"), action_message, None, None, None);
         }
         self.drop_macro_run("failed", Some("COLLISION"));
         // Hold commanded = measured; the gripper keeps its command so a held object stays held.

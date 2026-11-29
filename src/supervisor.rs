@@ -1453,7 +1453,7 @@ impl SupervisorInner {
         let torque_feedback = self.driver.is_some() && self.driver_has_torque_feedback;
         self.collision.torque_feedback = torque_feedback;
         // Residuals and the collision guard are per joint of a 6-joint arm.
-        self.residual_torques = model_gravity.filter(|_| arm_dof == 6 && torque_feedback && self.feedback_numeric_valid && self.torques.len() >= 6)
+        self.residual_torques = model_gravity.filter(|_| self.collision_available() && self.feedback_numeric_valid && self.torques.len() >= 6)
             .map(|tau| std::array::from_fn(|i| self.torques[i] - tau[i]))
             .filter(|r: &[f32; 6]| r.iter().all(|v| v.is_finite()));
 
