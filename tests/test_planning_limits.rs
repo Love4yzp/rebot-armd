@@ -1273,7 +1273,7 @@ fn post_prepare_hold_preserves_leg2_continuity_and_clamp_bookkeeping_dual_owner(
         assert!(stale.approach_leg.is_some());
         set_hold(&mut rt);
         let refusal = commit_joint_action(&mut rt, stale.stamp, stale.to_plan_slot(None).unwrap())
-            .err().expect("pre-hold slot should be stale");
+            .expect_err("pre-hold slot should be stale");
         assert_eq!(refusal.code, "PLAN_STALE");
         assert!(rt.active_trajectory.is_none());
         assert!(rt.motion_limit.is_none());
