@@ -82,7 +82,7 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
     + 2;
 
 mod owner;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use owner::StartupDeviceLock;
 pub use owner::{
     check_executor_profile_eligibility, is_executor_qualified_follower, resolve_startup_owner,

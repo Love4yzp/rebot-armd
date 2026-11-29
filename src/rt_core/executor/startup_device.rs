@@ -3,7 +3,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::transport::{DriverClock, Transport, TransportError};
@@ -11,6 +13,7 @@ use crate::transport::{DriverClock, Transport, TransportError};
 pub struct StartupDeviceLock(File);
 
 impl StartupDeviceLock {
+    #[cfg(target_os = "linux")]
     pub fn can(interface: &str) -> io::Result<Self> {
         let name = std::ffi::CString::new(interface)?;
         // SAFETY: name is a valid NUL-terminated string for the duration of the call.
@@ -35,9 +38,12 @@ impl StartupDeviceLock {
                 .map_or(peer, |ip| std::net::SocketAddr::new(ip.into(), v6.port())),
             _ => peer,
         };
-        Self::acquire(&format!("sim-{peer}"), &peer.to_string())
+        // The simulator also runs as an unprivileged daemon. A fixed directory keeps
+        // cooperating processes on one key even if they have different TMPDIR values.
+        Self::acquire_at(Path::new("/tmp"), &format!("sim-{peer}"), &peer.to_string())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn serial(path: &str) -> io::Result<Self> {
         let metadata = std::fs::metadata(path)?;
         if !metadata.file_type().is_char_device() {
@@ -49,12 +55,13 @@ impl StartupDeviceLock {
         Self::acquire(&format!("serial-{}", metadata.rdev()), path)
     }
 
+    #[cfg(target_os = "linux")]
     fn acquire(key: &str, device: &str) -> io::Result<Self> {
         Self::acquire_at(Path::new("/run"), key, device)
     }
 
     #[doc(hidden)]
-    #[cfg(feature = "testing")]
+    #[cfg(all(target_os = "linux", feature = "testing"))]
     pub fn serial_at_for_test(directory: &Path, path: &str) -> io::Result<Self> {
         let metadata = std::fs::metadata(path)?;
         Self::acquire_at(directory, &format!("serial-{}", metadata.rdev()), path)
