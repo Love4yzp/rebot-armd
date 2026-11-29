@@ -299,19 +299,72 @@ fn verified_rest_allows_all_six_disable_frames_before_queries() {
             .map(|id| wire::build_set_torque(id, false))
             .collect::<Vec<_>>()
     );
-    assert!(driver.transport().delivered[6..]
-        .iter()
-        .all(|frame| frame[2] == wire::CMD_QUERY_SERVO_ANGLE));
+    assert_eq!(
+        driver.transport().delivered[6..],
+        [wire::build_query_angle(1), wire::build_query_angle(2)]
+    );
 }
+
+#[test]
+fn torque_poll_drains_delayed_query_before_retrying_enable() {
+    let (mut driver, clock, _) = rig();
+    driver.transport_mut().reply_at_rest = true;
+    driver.transport_mut().delayed_reply = Some((1, Vec::new()));
+    let query = wire::build_query_angle(1);
+    begin(&mut driver, &clock, 1, 7);
+    driver.service_post_output().unwrap();
+    assert_eq!(driver.end_release().rx, 0);
+    assert_eq!(
+        driver.transport().delivered.as_slice(),
+        std::slice::from_ref(&query)
+    );
+
+    clock.advance(Duration::from_millis(20));
+    let cutoff = begin(&mut driver, &clock, 2, 6);
+    let pending = TorqueProgress::Pending { wake: clock.now() };
+    assert_eq!(driver.begin_torque_budgeted(true, 0).unwrap(), pending);
+
+    let line = driver.transport_mut();
+    line.input = line.delayed_reply.take().unwrap().1;
+    assert!(!line.input.is_empty());
+    assert_eq!(driver.poll_torque_budgeted(cutoff, 0).unwrap(), pending);
+    assert_eq!(
+        driver.poll_torque_budgeted(clock.now(), 1).unwrap(),
+        pending
+    );
+    assert_eq!(driver.metered_release_usage(), Some((0, 0)));
+    assert_eq!(
+        driver.transport().delivered.as_slice(),
+        std::slice::from_ref(&query)
+    );
+    assert!(driver.transport().pending_reply);
+
+    assert_eq!(
+        driver.poll_torque_budgeted(cutoff, 1).unwrap(),
+        TorqueProgress::Done(TorqueOutcome::Unconfirmed)
+    );
+    assert_eq!(driver.metered_release_usage(), Some((1, 6)));
+    assert_eq!(
+        driver.transport().delivered,
+        std::iter::once(query)
+            .chain((1..=6).map(|id| wire::build_set_torque(id, true)))
+            .collect::<Vec<_>>()
+    );
+    assert!(!driver.transport().pending_reply);
+    driver.end_release();
+}
+
+type HoldRelease = (&'static [u8], &'static [u8], u64);
 
 fn check_hold_release(
     driver: &mut Driver,
     clock: &MockClock,
     release: (u64, u16),
     targets: &[JointTarget; 6],
-    expected: (u64, u64, u64),
+    expected: HoldRelease,
 ) {
     let (sent, queried, deferred) = expected;
+    let sent_mask = sent.iter().fold(0, |mask, id| mask | (1 << (id - 1)));
     let cutoff = begin(driver, clock, release.0, release.1);
     let before = driver.transport().delivered.len();
     let mut states = Vec::with_capacity(6);
@@ -323,7 +376,7 @@ fn check_hold_release(
     assert_eq!(
         output,
         if deferred == 0 {
-            StopOutput::Sent { mask: sent }
+            StopOutput::Sent { mask: sent_mask }
         } else {
             StopOutput::Deferred {
                 unsent_mask: deferred,
@@ -331,68 +384,73 @@ fn check_hold_release(
         }
     );
     let hold_end = driver.transport().delivered.len();
-    assert_eq!(hold_end - before, sent.count_ones() as usize);
     driver.service_post_output().unwrap();
     let frames = &driver.transport().delivered;
-    for (frames, cmd, mask) in [
+    for (frames, cmd, ids) in [
         (&frames[before..hold_end], wire::CMD_SET_SERVO_ANGLE, sent),
         (&frames[hold_end..], wire::CMD_QUERY_SERVO_ANGLE, queried),
     ] {
-        assert_eq!(frames.len(), mask.count_ones() as usize);
-        assert!(frames.iter().all(|frame| frame[2] == cmd));
         assert_eq!(
             frames
                 .iter()
-                .fold(0, |bits, frame| bits | (1 << (frame[4] - 1))),
-            mask
+                .map(|frame| (frame[2], frame[4]))
+                .collect::<Vec<_>>(),
+            ids.iter().map(|&id| (cmd, id)).collect::<Vec<_>>()
         );
     }
     let used = driver.end_release();
-    assert_eq!(u32::from(used.tx), sent.count_ones() + queried.count_ones());
+    assert_eq!(usize::from(used.tx), sent.len() + queried.len());
     let delayed = driver
         .transport()
         .delayed_reply
         .as_ref()
         .is_some_and(|(_, bytes)| !bytes.is_empty());
     assert_eq!(
-        u32::from(used.rx),
-        queried.count_ones() - u32::from(delayed) + u32::from(intake_rx)
+        usize::from(used.rx),
+        queried.len() - usize::from(delayed) + usize::from(intake_rx)
     );
     assert!(used.tx <= release.1);
 }
 
 #[test]
 fn six_axis_hold_matrix() {
-    // A cell is (set-angle mask, query mask, deferred mask).
-    for (missing, rows) in [
+    // A cell is (ordered set-angle IDs, ordered query IDs, deferred mask).
+    const AXIS_ORDER: &[u8] = &[1, 2, 3, 4, 5, 6];
+    const MISSING_AXIS_FIRST: &[u8] = &[6, 1, 2, 3, 4, 5];
+    const READY_AXES: &[u8] = &[1, 2, 3, 4, 5];
+    let matrix: [(_, [[HoldRelease; 2]; 4]); 3] = [
         (
             0x00,
             [
-                [(0x01, 0x00, 0x3e), (0x02, 0x00, 0x3d)],
-                [(0x3f, 0x00, 0x00), (0x3f, 0x00, 0x00)],
-                [(0x3f, 0x01, 0x00), (0x3f, 0x02, 0x00)],
-                [(0x3f, 0x03, 0x00), (0x3f, 0x0c, 0x00)],
+                [(&[1], &[], 0x3e), (&[2], &[], 0x3d)],
+                [(AXIS_ORDER, &[], 0x00), (AXIS_ORDER, &[], 0x00)],
+                [(AXIS_ORDER, &[1], 0x00), (AXIS_ORDER, &[2], 0x00)],
+                [(AXIS_ORDER, &[1, 2], 0x00), (AXIS_ORDER, &[3, 4], 0x00)],
             ],
         ),
         (
             0x3f,
             [
-                [(0x00, 0x01, 0x3f), (0x01, 0x00, 0x3e)],
-                [(0x00, 0x3f, 0x3f), (0x3f, 0x00, 0x00)],
-                [(0x00, 0x3f, 0x3f), (0x3f, 0x01, 0x00)],
-                [(0x00, 0x3f, 0x3f), (0x3f, 0x03, 0x00)],
+                [(&[], &[1], 0x3f), (&[1], &[], 0x3e)],
+                [(&[], AXIS_ORDER, 0x3f), (AXIS_ORDER, &[], 0x00)],
+                [(&[], AXIS_ORDER, 0x3f), (AXIS_ORDER, &[1], 0x00)],
+                [(&[], AXIS_ORDER, 0x3f), (AXIS_ORDER, &[1, 2], 0x00)],
             ],
         ),
         (
             0x20,
             [
-                [(0x01, 0x00, 0x3e), (0x02, 0x00, 0x3d)],
-                [(0x1f, 0x20, 0x20), (0x3f, 0x00, 0x00)],
-                [(0x1f, 0x20, 0x20), (0x3f, 0x01, 0x00)],
-                [(0x1f, 0x20, 0x20), (0x3f, 0x03, 0x00)],
+                [(&[1], &[], 0x3e), (&[2], &[], 0x3d)],
+                [(READY_AXES, &[6], 0x20), (MISSING_AXIS_FIRST, &[], 0x00)],
+                [(READY_AXES, &[6], 0x20), (MISSING_AXIS_FIRST, &[1], 0x00)],
+                [
+                    (READY_AXES, &[6], 0x20),
+                    (MISSING_AXIS_FIRST, &[1, 2], 0x00),
+                ],
             ],
         ),
-    ] {
+    ];
+    for (missing, rows) in matrix {
         for (budget, releases) in [1, 6, 7, 8].into_iter().zip(rows) {
             let (mut driver, clock, _) = rig();
             driver.transport_mut().reply_at_rest = true;
@@ -415,7 +473,7 @@ fn six_axis_hold_matrix() {
 #[test]
 fn missing_pose_debt_expires_while_a_query_is_outstanding() {
     for (age_ms, expected) in [
-        (99, StopOutput::Deferred { unsent_mask: 0x20 }),
+        (99, StopOutput::Deferred { unsent_mask: 0x3f }),
         (100, StopOutput::Stalled { axis: 5 }),
     ] {
         let (mut driver, clock, _) = rig();
@@ -449,12 +507,11 @@ fn missing_pose_debt_expires_while_a_query_is_outstanding() {
                 _ => unreachable!(),
             }
         );
-        if age_ms == 100 {
-            let full_hold = std::array::from_fn::<_, 6, _>(|axis| {
-                JointTarget::position(if axis == 5 { f32::NAN } else { 0.0 })
-            });
-            assert_eq!(driver.write_stop_hold(&full_hold).unwrap(), expected);
-        }
+        // At 99 ms the outstanding query still blocks all ordinary TX.
+        let full_hold = std::array::from_fn::<_, 6, _>(|axis| {
+            JointTarget::position(if axis == 5 { f32::NAN } else { 0.0 })
+        });
+        assert_eq!(driver.write_stop_hold(&full_hold).unwrap(), expected);
         driver.service_post_output().unwrap();
         assert_eq!(driver.end_release().tx, 0);
         assert_eq!(driver.transport().delivered, [wire::build_query_angle(6)]);
@@ -474,9 +531,9 @@ fn overdue_ready_debt_is_reported_before_a_newly_due_axis_is_sent() {
     driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 2);
     stop.store(1, Ordering::SeqCst);
-    check_hold_release(&mut driver, &clock, (2, 0), &targets, (0, 0, 0x3f));
+    check_hold_release(&mut driver, &clock, (2, 0), &targets, (&[], &[], 0x3f));
     clock.advance(Duration::from_millis(20));
-    check_hold_release(&mut driver, &clock, (3, 2), &targets, (3, 0, 0x3c));
+    check_hold_release(&mut driver, &clock, (3, 2), &targets, (&[1, 2], &[], 0x3c));
     clock.advance(Duration::from_millis(100));
     begin(&mut driver, &clock, 4, 2);
     assert_eq!(
@@ -496,12 +553,30 @@ fn nan_hold_keeps_the_latched_position_after_feedback_goes_stale() {
     let (mut driver, clock, _) = rig();
     driver.transport_mut().reply_at_rest = true;
     let targets = std::array::from_fn::<_, 6, _>(|_| JointTarget::position(f32::NAN));
-    check_hold_release(&mut driver, &clock, (1, 6), &targets, (0, 0x3f, 0x3f));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (1, 6),
+        &targets,
+        (&[], &[1, 2, 3, 4, 5, 6], 0x3f),
+    );
     driver.transport_mut().reply_at_rest = false;
     clock.advance(Duration::from_millis(20));
-    check_hold_release(&mut driver, &clock, (2, 6), &targets, (0x3f, 0, 0));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (2, 6),
+        &targets,
+        (&[1, 2, 3, 4, 5, 6], &[], 0),
+    );
     clock.advance(Duration::from_millis(101));
-    check_hold_release(&mut driver, &clock, (3, 6), &targets, (0x3f, 0, 0));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (3, 6),
+        &targets,
+        (&[1, 2, 3, 4, 5, 6], &[], 0),
+    );
     assert!(driver.transport().delivered[6..]
         .iter()
         .enumerate()
@@ -514,18 +589,36 @@ fn cold_hold_progresses_with_three_query_turns_per_release() {
     let targets = std::array::from_fn::<_, 6, _>(|_| JointTarget::position(f32::NAN));
     driver.transport_mut().reply_at_rest = true;
     driver.transport_mut().delayed_reply = Some((3, Vec::new()));
-    check_hold_release(&mut driver, &clock, (1, 7), &targets, (0, 7, 0x3f));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (1, 7),
+        &targets,
+        (&[], &[1, 2, 3], 0x3f),
+    );
 
     let line = driver.transport_mut();
     line.input = line.delayed_reply.take().unwrap().1;
     line.delayed_reply = Some((6, Vec::new()));
     clock.advance(Duration::from_millis(20));
-    check_hold_release(&mut driver, &clock, (2, 7), &targets, (7, 0x38, 0x38));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (2, 7),
+        &targets,
+        (&[1, 2, 3], &[4, 5, 6], 0x38),
+    );
 
     let line = driver.transport_mut();
     line.input = line.delayed_reply.take().unwrap().1;
     clock.advance(Duration::from_millis(20));
-    check_hold_release(&mut driver, &clock, (3, 7), &targets, (0x3f, 1, 0));
+    check_hold_release(
+        &mut driver,
+        &clock,
+        (3, 7),
+        &targets,
+        (&[4, 5, 6, 1, 2, 3], &[1], 0),
+    );
 }
 
 #[test]
