@@ -433,3 +433,34 @@ fn pending_torque_stop_hold_defers_all_axes_and_ages_to_stalled() {
     assert_eq!(driver.write_stop_hold(&hold).unwrap(), StopOutput::Sent { mask: 0b111 });
     assert!(driver.stop_unsent_since[..3].iter().all(Option::is_none));
 }
+
+#[test]
+fn torque_handshake_uses_first_ack_receipt_including_the_deadline() {
+    let mut peer = Peer::new();
+    let mut driver = peer.connect(1);
+    let deadline = Instant::now() - Duration::from_millis(5);
+    for (seq, first_ack_at, expected) in [
+        (1, deadline - Duration::from_millis(1), TorqueOutcome::Confirmed),
+        (2, deadline, TorqueOutcome::Confirmed),
+        (3, deadline + Duration::from_millis(1), TorqueOutcome::Unconfirmed),
+    ] {
+        driver.enable_seq = seq;
+        driver.torque_hs = Some((true, Deadline { at: deadline }));
+        {
+            let mut rx = driver.shared.lock().unwrap();
+            let mut ack = rx.latest.clone().unwrap();
+            ack.enabled = true;
+            ack.enable_seq = seq;
+            ack.applied_seq = seq;
+            ack.seq += 1;
+            rx.replace_state(ack.clone(), first_ack_at);
+            ack.seq += 1;
+            rx.replace_state(ack, Instant::now());
+        }
+        assert_eq!(
+            driver.poll_torque(Instant::now()).unwrap(),
+            TorqueProgress::Done(expected),
+        );
+        assert!(!driver.torque_transition_pending());
+    }
+}

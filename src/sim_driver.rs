@@ -58,8 +58,23 @@ use protocol::{connect_state, PROTOCOL_VERSION, StateError, StateStamp, UPDATE_P
 struct Shared {
     latest: Option<SimState>,
     received_at: Option<Instant>,
+    enable_ack_at: Option<Instant>,
     continuity_epoch: u64,
     incompatible: bool,
+}
+
+impl Shared {
+    fn replace_state(&mut self, state: SimState, received_at: Instant) -> Option<SimState> {
+        // Repeated broadcasts of the applied enable command retain its first receipt time.
+        if self.latest.as_ref().is_none_or(|prev| {
+            (prev.session, prev.writer_id, prev.enable_seq, prev.enabled)
+                != (state.session, state.writer_id, state.enable_seq, state.enabled)
+        }) {
+            self.enable_ack_at = Some(received_at);
+        }
+        self.received_at = Some(received_at);
+        self.latest.replace(state)
+    }
 }
 
 /// Opaque test handle allowing another thread to hold `SimArmDriver`'s internal RX mutex
@@ -231,6 +246,7 @@ impl SimArmDriver {
         let shared = Arc::new(Mutex::new(Shared {
             latest: Some(bootstrap),
             received_at: Some(Instant::now()),
+            enable_ack_at: None,
             continuity_epoch: 1,
             incompatible: false,
         }));
@@ -824,6 +840,10 @@ impl SimArmDriver {
     }
 
     fn confirmed_torque(&self) -> Option<(StateStamp, Instant)> {
+        self.torque_proof(None)
+    }
+
+    fn torque_proof(&self, ack_deadline: Option<Instant>) -> Option<(StateStamp, Instant)> {
         // An owner-local snapshot can outlive a peer restart or writer handoff.
         // Read the proof and current RX identity under the same guard.
         let rx = if self.writer.is_rt() {
@@ -837,6 +857,7 @@ impl SimArmDriver {
             && state.session == self.writer_session
             && state.writer_id == self.writer_id
             && state.enable_seq == self.enable_seq
+            && ack_deadline.is_none_or(|deadline| rx.enable_ack_at.is_some_and(|at| at <= deadline))
             && received_at.elapsed() <= SIM_FEEDBACK_STALE)
             .then_some((state, received_at))
     }
@@ -847,9 +868,9 @@ impl SimArmDriver {
 
     /// The simulator applied command `seq` and reports `enabled` in fresh feedback (no allocation,
     /// no blocking lock in RT mode).
-    fn acked(&self, seq: u64, enabled: bool) -> bool {
-        self.confirmed_torque()
-            .is_some_and(|(state, _)| state.enable_seq == seq && state.enabled == enabled)
+    fn acked(&self, enabled: bool, deadline: Deadline) -> bool {
+        self.torque_proof(Some(deadline.at))
+            .is_some_and(|(state, _)| state.enabled == enabled)
     }
 }
 
@@ -898,6 +919,7 @@ fn receiver_loop(
             // Timeout, or ECONNREFUSED while no simulator listens: keep polling.
             Err(_) => continue,
         };
+        let received_at = Instant::now();
         // Parse and drop replaced heap state strictly outside the lock; the lock only guards the swap.
         let parsed = decode_state(&buf[..n], dof);
         if matches!(parsed, Err(StateError::V1)) {
@@ -914,18 +936,15 @@ fn receiver_loop(
                 // (simulator restart) starts a new sequence.
                 Ok(state) if !retired_sessions.contains(&state.session)
                     && s.latest.as_ref().is_none_or(|l| l.session != state.session || state.seq > l.seq) => {
-                    let now = Instant::now();
                     let gap_broken = s.latest.as_ref().is_some_and(|l| l.session != state.session)
                         || s.received_at.is_none_or(|prev| {
-                            now.saturating_duration_since(prev) > crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE
+                            received_at.saturating_duration_since(prev) > crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE
                         });
                     if gap_broken {
                         s.continuity_epoch = s.continuity_epoch.wrapping_add(1);
                     }
                     s.incompatible = false;
-                    let prev = s.latest.replace(state);
-                    s.received_at = Some(now);
-                    prev
+                    s.replace_state(state, received_at)
                 }
                 other => {
                     if matches!(other, Err(StateError::V1)) && s.latest.is_none() {
@@ -1277,8 +1296,8 @@ impl ArmDriver for SimArmDriver {
         if enabled {
             self.enable_estop_inhibited()?;
         }
-        // the acknowledgement is checked before the deadline (an ack seen at the deadline counts)
-        let outcome = if self.acked(self.enable_seq, enabled) {
+        // An ACK received by the deadline may be serviced later, while feedback is fresh.
+        let outcome = if self.acked(enabled, deadline) {
             TorqueOutcome::Confirmed
         } else if deadline.passed(Instant::now()) {
             TorqueOutcome::Unconfirmed
