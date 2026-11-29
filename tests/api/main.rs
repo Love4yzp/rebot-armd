@@ -3,7 +3,6 @@
 
 mod api_and_mock;
 mod capabilities;
-mod detection_proxy;
 mod diagnostics;
 mod exec_perception_routes;
 mod lease_preemption;
