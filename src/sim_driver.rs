@@ -216,6 +216,7 @@ pub struct SimArmDriver {
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
+    control_release_seq: Option<u64>,
     release_tx_attempts: u16,
     stop_unsent_since: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
     #[cfg(any(test, feature = "testing"))]
@@ -225,6 +226,8 @@ pub struct SimArmDriver {
     /// Deterministic test hook invoked inside `send_ref` strictly after JSON serialization and
     /// immediately before the final E-stop send gate and socket transmit.
     before_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    test_clock: Option<Arc<dyn crate::rt_core::executor::ExecutorClock>>,
     #[cfg(test)]
     at_socket_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Last `(session, seq)` staged into shadow observations to avoid duplicate samples on re-reads.
@@ -339,6 +342,7 @@ impl SimArmDriver {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             release: None,
+            control_release_seq: None,
             release_tx_attempts: 0,
             stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
             #[cfg(any(test, feature = "testing"))]
@@ -346,6 +350,8 @@ impl SimArmDriver {
             #[cfg(feature = "testing")]
             test_owner_send_attempts: 0,
             before_send_hook: None,
+            #[cfg(test)]
+            test_clock: None,
             #[cfg(test)]
             at_socket_send_hook: None,
             last_shadow_sample: None,
@@ -1262,7 +1268,7 @@ impl ArmDriver for SimArmDriver {
             let (_, outcome) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
             require_torque_send(outcome)?;
             self.enable_requested = true;
-            let now = Instant::now();
+            let now = self.clock_now();
             self.torque_hs = Some((true, Deadline::after(now, ENABLE_CONFIRM_TIMEOUT)));
             Ok(TorqueProgress::Pending { wake: now })
         } else {
@@ -1285,7 +1291,7 @@ impl ArmDriver for SimArmDriver {
         self.enable_requested = false;
         self.torque_hs = None;
         require_torque_send(outcome)?;
-        let now = Instant::now();
+        let now = self.clock_now();
         self.torque_hs = Some((false, Deadline::after(now, DISABLE_CONFIRM_TIMEOUT)));
         Ok(TorqueProgress::Pending { wake: now })
     }
@@ -1314,7 +1320,7 @@ impl ArmDriver for SimArmDriver {
         // An ACK received by the deadline may be serviced later, while feedback is fresh.
         let outcome = if self.acked(enabled, deadline) {
             TorqueOutcome::Confirmed
-        } else if deadline.passed(Instant::now()) {
+        } else if deadline.passed(self.clock_now()) {
             TorqueOutcome::Unconfirmed
         } else {
             return Ok(TorqueProgress::Pending { wake: deadline.at });
@@ -1332,6 +1338,11 @@ impl ArmDriver for SimArmDriver {
             self.torque_hs = None;
             self.enable_requested = false;
         }
+    }
+
+    #[cfg(test)]
+    fn clock_now(&self) -> Instant {
+        self.test_clock.as_ref().map_or_else(Instant::now, |clock| clock.now())
     }
 
     fn rt_ext(&self) -> Option<&dyn crate::driver::rt_contract::RtDriverExt> { Some(self) }
@@ -1390,8 +1401,11 @@ impl ArmDriver for SimArmDriver {
         self.tx_release_deadline = deadline;
     }
 
-    fn begin_control_release(&mut self, _release_seq: u64) {
-        self.release_tx_attempts = 0;
+    fn begin_control_release(&mut self, release_seq: u64) {
+        if self.control_release_seq != Some(release_seq) {
+            self.control_release_seq = Some(release_seq);
+            self.release_tx_attempts = 0;
+        }
     }
 
     fn tx_ext(&self) -> Option<&dyn crate::driver::BoundedTxExt> { Some(self) }

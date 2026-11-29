@@ -1629,6 +1629,8 @@ fn control_thread_main_inner(
         };
 
         // ---- Single release-completion point (full wall time from wake through all release work) ----
+        #[cfg(test)]
+        let before_tail = engine.last_release_budget();
         let tail_alloc_start = crate::diagnostics::alloc::snapshot_counts();
         let step_res = if core.core.adapter_release_entered {
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1640,11 +1642,12 @@ fn control_thread_main_inner(
             step_res
         };
         #[cfg(test)]
-        if let (Some(probe), Some(ledger)) = (
+        if let (Some(probe), Some(before), Some(after)) = (
             &state.hooks.after_release_ledger,
+            before_tail,
             engine.last_release_budget(),
         ) {
-            probe(ledger);
+            probe(before, after);
         }
         if let Some(delay) = state
             .hooks

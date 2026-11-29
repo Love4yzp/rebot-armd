@@ -178,7 +178,7 @@ async fn unwind_writer(unwind_at: UnwindAt, expected_pairs: usize, expected_tx: 
         attempts: 0,
     }));
     let mut hooks = PersistTestHooks {
-        after_release_ledger: Some(Arc::new(move |ledger| {
+        after_release_ledger: Some(Arc::new(move |_, ledger| {
             observed_tx.store(usize::from(ledger.tx_used()), Relaxed);
         })),
         ..PersistTestHooks::default()

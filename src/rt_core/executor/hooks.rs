@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[cfg(test)]
+type ReleaseLedgerProbe = Arc<
+    dyn Fn(crate::rt_core::budget::ReleaseBudget, crate::rt_core::budget::ReleaseBudget) + Send + Sync,
+>;
+
 /// Deterministic clock hook for [`RtExecutor`] tests (`PersistTestHooks::clock`).
 /// Production runs leave `hooks.clock == None` and use real `Instant::now()`, `CLOCK_MONOTONIC`,
 /// and `clock_nanosleep` with zero overhead.
@@ -152,8 +157,9 @@ pub struct PersistTestHooks {
     pub on_panic_disable_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs on `armd-control` strictly before Step 6 `StateHub` publication.
     pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Receives the ledgers before and after adapter release cleanup.
     #[cfg(test)]
-    pub(crate) after_release_ledger: Option<Arc<dyn Fn(crate::rt_core::budget::ReleaseBudget) + Send + Sync>>,
+    pub(crate) after_release_ledger: Option<ReleaseLedgerProbe>,
     /// Overrides the bounded reconciliation retry interval for `armd-persist` dir-fsync recovery.
     pub reconcile_retry_interval: Option<Duration>,
     /// Overrides the maximum reconciliation retry attempts for `armd-persist` dir-fsync recovery.

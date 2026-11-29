@@ -3,7 +3,7 @@ use crate::driver::rt_contract::{
     ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
     StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriverError, BoundedTxExt, JointTarget};
+use crate::driver::{ArmDriver, ArmDriverError, BoundedTxExt, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -46,7 +46,11 @@ impl SimArmDriver {
         } else {
             None
         };
-        let now = Instant::now();
+        let sent_at = Instant::now();
+        #[cfg(test)]
+        let now = self.test_clock.as_ref().map_or(sent_at, |clock| clock.now());
+        #[cfg(not(test))]
+        let now = sent_at;
         if let Some(release) = &mut self.release {
             match gate {
                 SendGate::DisableRequested { .. } if !release.requested_disable => {
@@ -103,7 +107,7 @@ impl SimArmDriver {
         #[cfg(not(any(test, feature = "testing")))]
         let outcome = send_nonblocking(&self.socket, bytes);
         self.last_send_ms.store(
-            now.duration_since(self.epoch).as_millis() as u64,
+            sent_at.duration_since(self.epoch).as_millis() as u64,
             Ordering::Relaxed,
         );
         Ok(outcome)
@@ -185,7 +189,7 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn begin_release(&mut self, io: ReleaseIo) {
-        self.release_tx_attempts = 0;
+        self.begin_control_release(io.release_seq);
         self.release = Some(Release {
             io,
             requested_disable: false,
