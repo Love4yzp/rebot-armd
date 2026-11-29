@@ -149,23 +149,34 @@ if [ -z \"\$STATE_JSON\" ]; then
     exit 1
 fi
 echo \"state_json=\$STATE_JSON\"
+DIAG_JSON=\$(curl -fsS --max-time 3 '$ARMD_URL/api/v1/diagnostics/tick')
+echo \"diag_json=\$DIAG_JSON\"
+if pidof rebot-vision >/dev/null; then echo 'vision_running_before=true'; else echo 'vision_running_before=false'; fi
 ")"
 echo "$PRE_INFO"
 
 ARMD_PID_BEFORE="$(printf '%s\n' "$PRE_INFO" | sed -n 's/^armd_pid_before=//p' | head -n 1)"
 STATE_JSON="$(printf '%s\n' "$PRE_INFO" | sed -n 's/^state_json=//p' | head -n 1)"
 
-python3 - "$STATE_JSON" <<'PY'
-import json, sys
-raw = sys.argv[1]
-data = json.loads(raw)
-torqued = data.get("is_torqued")
-if torqued is None and isinstance(data.get("arm"), dict):
-    torqued = data["arm"].get("is_torqued")
-if torqued is True:
-    print("ERROR: arm torque is ON; disable torque before running rt-bench", file=sys.stderr)
-    sys.exit(1)
-print(f"[rt-bench] torque check passed (is_torqued={torqued})")
+DIAG_BEFORE="$(printf '%s\n' "$PRE_INFO" | sed -n 's/^diag_json=//p' | head -n 1)"
+
+python3 - "$STATE_JSON" "$DIAG_BEFORE" <<'PY'
+import json
+import sys
+
+state = json.loads(sys.argv[1])
+if "is_torqued" not in state and isinstance(state.get("arm"), dict):
+    state = state["arm"]
+if state.get("is_torqued") is not False:
+    sys.exit("ERROR: device state must report an explicit boolean is_torqued=false")
+
+diag = json.loads(sys.argv[2])
+for key in ("skipped_releases", "releases_over_20ms", "releases_total"):
+    if type(diag.get(key)) is not int or diag[key] < 0:
+        sys.exit(f"ERROR: missing or invalid pre-flight RT counter {key}")
+if not isinstance(diag.get("instance_id"), str) or not diag["instance_id"]:
+    sys.exit("ERROR: RT diagnostics must identify the daemon instance")
+print("[rt-bench] torque check passed (is_torqued=false)")
 PY
 
 echo "[rt-bench] pushing binary to $DEVICE:$REMOTE_BIN..."
@@ -192,7 +203,10 @@ echo "[rt-bench] post-flight: checking armd pid, loadavg, and tick diagnostics..
 POST_INFO="$("$FLEET" --timeout 30 exec "$DEVICE" "
 echo \"armd_pid_after=\$(pidof armd || true)\"
 echo \"loadavg_after=\$(cat /proc/loadavg)\"
-curl -fsS --max-time 3 '$ARMD_URL/api/v1/diagnostics/rt' 2>/dev/null || true
+set -e
+DIAG_JSON=\$(curl -fsS --max-time 3 '$ARMD_URL/api/v1/diagnostics/tick')
+echo \"diag_json=\$DIAG_JSON\"
+if pidof rebot-vision >/dev/null; then echo 'vision_running_after=true'; else echo 'vision_running_after=false'; fi
 ")"
 echo "$POST_INFO"
 
@@ -201,6 +215,25 @@ if [[ "$ARMD_PID_BEFORE" != "$ARMD_PID_AFTER" ]]; then
     echo "error: armd PID changed during benchmark ($ARMD_PID_BEFORE -> $ARMD_PID_AFTER)" >&2
     exit 1
 fi
+
+DIAG_AFTER="$(printf '%s\n' "$POST_INFO" | sed -n 's/^diag_json=//p' | head -n 1)"
+
+python3 - "$DIAG_BEFORE" "$DIAG_AFTER" <<'PY'
+import json
+import sys
+
+before, after = (json.loads(raw) for raw in sys.argv[1:])
+if after.get("instance_id") != before["instance_id"]:
+    sys.exit("ERROR: RT diagnostics instance changed during the benchmark")
+for key in ("skipped_releases", "releases_over_20ms", "releases_total"):
+    if type(after.get(key)) is not int or after[key] < before[key]:
+        sys.exit(f"ERROR: missing, invalid or reset post-flight RT counter {key}")
+    print(f"[rt-bench] {key} {before[key]} -> {after[key]}")
+if after["releases_total"] == before["releases_total"]:
+    sys.exit("ERROR: RT diagnostics show no completed releases during the benchmark")
+if any(after[key] > before[key] for key in ("skipped_releases", "releases_over_20ms")):
+    sys.exit("ERROR: control deadline misses increased during the benchmark")
+PY
 
 echo "[rt-bench] evaluating gate criteria..."
 python3 - "$OUT_FILE" "$STRICT_5MS" <<'PY'

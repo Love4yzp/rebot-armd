@@ -1039,7 +1039,8 @@ impl SupervisorInner {
     /// slot history (returning `PlanStale` if certificate is absent, binding mismatches, or live
     /// bridge exceeds cap), and rechecking terminal progress.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn check_measured_start_bridge_rt(
+    #[doc(hidden)]
+    pub fn check_measured_start_bridge_rt(
         &mut self,
         cert: Option<&crate::chain::ReturnCertificate>,
         expected_curve: crate::chain::CertCurveKind,

@@ -3,12 +3,14 @@
 //! Emits one JSON object per line covering:
 //! - Unit costs on shipped B601-DM `K=0` (119×6), `K=1` (135×6), `K=4` (183×6), and `256×8`:
 //!   `point_eval`, `sweep_1fk`, `cert_1cell`, `detail_write`, `bridge_same_pose`, `bridge_distinct`.
-//! - Composite worst-case releases with derived V1/V2/V3 caps (bridge + lead cert + fallback cert
-//!   + V3 parity sweep + 4 point pose evals + failure detail) on `min_7x6`, `K=0 (119×6)`,
+//! - Composite production checks and an allocation-counted release (bridge + lead/fallback
+//!   certificate or sweep + a successful grazing sweep + 4 point evals + failure detail) on `min_14x6`, `K=0 (119×6)`,
 //!   `K=1 (135×6)`, `K=4 (183×6)`, and `256×8`, reporting both total and non-sweep percentiles
 //!   plus per-component `p50`/`p99` and wake lateness when paced (`--period-ms 20`).
 //!
 //! Verifies `(0, 0)` RT heap allocations/frees per case via a global counting allocator.
+
+mod production;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use armd::chain::{
     ArmModel, CertCurveKind, CertIdentity, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain,
-    ReturnCertificate, RtCertBudget, RtReleaseWsBudget, RtWorkspaceCaps, WorkspaceEvaluator,
+    ReturnCertificate, RtCertBudget, RtWorkspaceCaps, WorkspaceEvaluator,
 };
 use armd::kinematics::WorkspaceViolationDetail;
 use armd::model::{ArmConfig, CameraMount, JointLimit, KeepoutBox, LinkCapsule, WorkspacePolicy};
@@ -193,7 +195,7 @@ fn parse_cli() -> Cli {
     cli
 }
 
-fn build_8dof_arm() -> ArmModel {
+fn build_8dof_arm() -> (ArmModel, ChainSpec) {
     let mut xml = String::from(r#"<robot name="rtbench8"><link name="base_link"/>"#);
     let axes = [
         "0 0 1", "0 1 0", "0 1 0", "0 1 0", "1 0 0", "0 1 0", "0 0 1", "0 1 0",
@@ -236,12 +238,13 @@ fn build_8dof_arm() -> ArmModel {
         joints: spec_joints,
     };
     let chain = KinematicChain::from_urdf_str(&xml, &spec).expect("valid 8-DOF benchmark URDF");
-    ArmModel::Chain(Arc::new(chain))
+    (ArmModel::Chain(Arc::new(chain)), spec)
 }
 
 struct Fixture {
     name: &'static str,
     model: ArmModel,
+    chain_spec: Option<ChainSpec>,
     ws: WorkspacePolicy,
     cam: CameraMount,
     q_a: Vec<f32>,
@@ -454,6 +457,7 @@ fn build_shipped_fixture(name: &'static str, k_boxes: usize, expected_slots: usi
     Fixture {
         name,
         model: cfg.arm_model,
+        chain_spec: None,
         ws: ws_val,
         cam: cfg.camera_mount,
         q_a,
@@ -469,7 +473,7 @@ fn build_shipped_fixture(name: &'static str, k_boxes: usize, expected_slots: usi
     }
 }
 
-fn build_min_7x6_fixture() -> Fixture {
+fn build_min_14x6_fixture() -> Fixture {
     let cfg = ArmConfig::rebot_dm();
     let q_a: Vec<f32> = vec![-0.02, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0];
     let mut q_b = q_a.clone();
@@ -482,7 +486,7 @@ fn build_min_7x6_fixture() -> Fixture {
         box_min_m: [-2.0, -2.0, -2.0],
         box_max_m: [2.0, 2.0, 2.0],
         max_reach_m: None,
-        check_points_end_m: Vec::new(),
+        check_points_end_m: vec![[0.0; 3]],
         keepout_boxes: Vec::new(),
         link_capsules: Vec::new(),
         self_collision_enabled: false,
@@ -507,8 +511,9 @@ fn build_min_7x6_fixture() -> Fixture {
     let (q_goal, cert, cert_id) =
         prepare_cert_for_fixture(&cfg.arm_model, &ws, &cam, &q_b, &q_goal, &cfg.limits);
     Fixture {
-        name: "min_7x6",
+        name: "min_14x6",
         model: cfg.arm_model,
+        chain_spec: None,
         ws,
         cam,
         q_a,
@@ -518,14 +523,14 @@ fn build_min_7x6_fixture() -> Fixture {
         q_in_b,
         cert,
         cert_id,
-        expected_slots: 7,
+        expected_slots: 14,
         expected_dof: 6,
         run_units: false,
     }
 }
 
 fn build_256x8_fixture() -> Fixture {
-    let model = build_8dof_arm();
+    let (model, spec) = build_8dof_arm();
     let q_a: Vec<f32> = vec![0.10, -0.40, 0.50, -0.30, 0.20, -0.25, 0.15, -0.10];
     let mut q_b = q_a.clone();
     q_b[0] += 0.08;
@@ -617,6 +622,7 @@ fn build_256x8_fixture() -> Fixture {
     Fixture {
         name: "max_256x8",
         model,
+        chain_spec: Some(spec),
         ws,
         cam,
         q_a,
@@ -971,92 +977,30 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
         }
     }
 
-    // 7. Composite worst-case release with derived V1/V2/V3 caps (bridge + lead + fallback + parity sweep + 4 point evals + detail)
+    // 7. Production workspace checks plus allocation counts from the release engine.
     let comp_case = format!("composite_{}", fx.name);
     if should_run(cli, fx.name, &comp_case) {
-        let run_one = |bufs: &mut EvalBufs, min_d: &mut [f64], detail: &mut WorkspaceViolationDetail| -> (usize, usize, [f64; 6], Result<(), armd::chain::WorkspaceFailureRt>) {
-            let mut rel = RtReleaseWsBudget::for_caps(caps);
-            let mut c = [0.0f64; 6];
-
-            let t0 = Instant::now();
-            let _ = eval.verify_live_bridge_with_identity_rt(
-                &fx.cert, fx.cert_id, &fx.q_a, &fx.q_b, &fx.q_goal, &mut rel.install, "bench_comp", bufs,
-            );
-            c[0] = t0.elapsed().as_secs_f64() * 1e6;
-
-            let t1 = Instant::now();
-            let mut last_err = None;
-            // Production V2 `rt_step_cert_or_sweep` tries at most 1 cert cell per candidate (2 lead cands).
-            for _ in 0..caps.lead_cert_cells.min(2) {
-                min_d.copy_from_slice(&md_init);
-                let mut one = RtCertBudget::for_cells(1, n, dof);
-                if let Err(e) = eval.certify_linear_step_rt(
-                    &fx.q_a, &fx.q_b, 0, &c0_init, min_d, &mut one, "bench_comp", bufs,
-                ) {
-                    last_err = Some(e);
-                }
-                rel.lead.cells_used += one.cells_used;
-            }
-            c[1] = t1.elapsed().as_secs_f64() * 1e6;
-
-            let t2 = Instant::now();
-            for _ in 0..caps.fallback_cert_cells.min(1) {
-                min_d.copy_from_slice(&md_init);
-                let mut one = RtCertBudget::for_cells(1, n, dof);
-                if let Err(e) = eval.certify_linear_step_rt(
-                    &fx.q_a, &fx.q_b, 0, &c0_init, min_d, &mut one, "bench_comp", bufs,
-                ) {
-                    last_err = Some(e);
-                }
-                rel.fallback.cells_used += one.cells_used;
-            }
-            c[2] = t2.elapsed().as_secs_f64() * 1e6;
-
-            let t3 = Instant::now();
-            min_d.copy_from_slice(&md_in_init);
-            let mut lead_rem = caps.lead_sweep_fks;
-            let lead_res = eval.sweep_linear_step_bufs_rt(
-                &fx.q_in_a, &fx.q_in_b, &c_in_init, min_d, &mut lead_rem, caps.parity_sweep_fks, "bench_comp", bufs,
-            );
-            min_d.copy_from_slice(&md_in_init);
-            let mut fb_rem = caps.fallback_sweep_fks;
-            let fb_res = eval.sweep_linear_step_bufs_rt(
-                &fx.q_in_a, &fx.q_in_b, &c_in_init, min_d, &mut fb_rem, caps.parity_sweep_fks, "bench_comp", bufs,
-            );
-            if let Err(e) = fb_res {
-                if last_err.is_none() {
-                    last_err = Some(e);
-                }
-            }
-            let sweep_used = (caps.lead_sweep_fks - lead_rem) + (caps.fallback_sweep_fks - fb_rem);
-            c[3] = t3.elapsed().as_secs_f64() * 1e6;
-
-            let t4 = Instant::now();
-            for _ in 0..4 {
-                let _ = eval.eval_into_bufs_rt(&fx.q_a, "bench_comp", bufs);
-            }
-            c[4] = t4.elapsed().as_secs_f64() * 1e6;
-
-            let t5 = Instant::now();
-            let err_ref = last_err.as_ref().unwrap_or(&sample_err);
-            eval.write_failure_detail_rt(err_ref, detail);
-            c[5] = t5.elapsed().as_secs_f64() * 1e6;
-
-            (rel.total_cells_used(), sweep_used, c, lead_res)
+        let mut production = production::ProductionProbe::new(fx, caps, &eval, &mut bufs, (&c0_init, &md_init), (&c_in_init, &md_in_init));
+        let (release_allocs, release_frees) = production.count_release();
+        let mut component_bufs = EvalBufs::default();
+        component_bufs.prepare_for(&fx.model, &fx.ws, &fx.cam, [0.0; 3]);
+        let mut run_one = |bufs: &mut EvalBufs, min_d: &mut [f64], detail: &mut WorkspaceViolationDetail| {
+            production.run(&mut production::StepInputs {
+                outside_clearance: &c0_init,
+                outside_depths: &md_init,
+                grazing_clearance: &c_in_init,
+                grazing_depths: &md_in_init,
+                failure: &sample_err,
+                bufs, min_d, detail,
+            })
         };
-
-        let ((cells_used, sweep_used, _, lead_res), allocs, frees) =
-            counted(|| run_one(&mut bufs, &mut min_d, &mut detail));
-        assert_eq!(
-            sweep_used, caps.parity_sweep_fks,
-            "{}: composite must exhaust full parity_sweep_fks ({sweep_used} != {}, lead_res={lead_res:?})",
-            fx.name, caps.parity_sweep_fks
-        );
-        ok &= allocs == 0 && frees == 0;
-
-        for _ in 0..cli.warmup {
-            let _ = run_one(&mut bufs, &mut min_d, &mut detail);
+        for _ in 0..cli.warmup.max(1) {
+            run_one(&mut component_bufs, &mut min_d, &mut detail);
         }
+        let ((cells_used, sweep_used, _), allocs, frees) =
+            counted(|| run_one(&mut component_bufs, &mut min_d, &mut detail));
+        let (allocs, frees) = (allocs + release_allocs, frees + release_frees);
+        ok &= allocs == 0 && frees == 0;
 
         let mut total_us = Vec::with_capacity(cli.iters);
         let mut non_sweep_us = Vec::with_capacity(cli.iters);
@@ -1070,7 +1014,7 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 wake_late_us.push(pace_next(&mut next_release, period));
             }
             let t0 = Instant::now();
-            let (_, _, comps, _) = run_one(&mut bufs, &mut min_d, &mut detail);
+            let (_, _, comps) = run_one(&mut component_bufs, &mut min_d, &mut detail);
             let elapsed = t0.elapsed().as_secs_f64() * 1e6;
             total_us.push(elapsed);
             non_sweep_us.push((elapsed - comps[3]).max(0.0));
@@ -1133,7 +1077,7 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
 fn main() {
     let cli = parse_cli();
     let fixtures = [
-        build_min_7x6_fixture(),
+        build_min_14x6_fixture(),
         build_shipped_fixture("shipped_k0_119x6", 0, 119),
         build_shipped_fixture("shipped_k1_135x6", 1, 135),
         build_shipped_fixture("shipped_k4_183x6", 4, 183),
