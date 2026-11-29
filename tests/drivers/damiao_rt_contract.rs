@@ -325,6 +325,8 @@ fn damiao_rt_begin_reopens_a_matching_release_pass() {
                     let _ = rig.driver.panic_disable_step(true, cutoff);
                     assert!(rig.bus.take_tx().iter().any(|f| f.data == CMD_DISABLE));
                 }
+                // Contract coverage only: the pre-r6 adoption flag already reset
+                // after this path, so this case does not distinguish r6 from r5.
                 "standalone poll and TX" => {
                     rig.driver.read_joint_states().unwrap();
                     let before = rig.driver.release_budget_consumed().1;
