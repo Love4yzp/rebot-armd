@@ -176,6 +176,8 @@ impl ArmSupervisor {
         rt.owner.gravity_comp_active = false;
         rt.owner.policy_busy = false;
         rt.owner.calibration_busy = false;
+        rt.owner.handover_settling = false;
+        rt.owner.zero_check_persisting = false;
         rt.owner.held = None;
         rt.owner.macro_state = Default::default();
         #[cfg(not(target_arch = "wasm32"))]
