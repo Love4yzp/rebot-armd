@@ -1461,9 +1461,9 @@ fn require_torque_send(outcome: MotorWriteOutcome) -> Result<(), ArmDriverError>
     match outcome {
         MotorWriteOutcome::Sent => Ok(()),
         MotorWriteOutcome::Deferred => Err(ArmDriverError::TxDeferred { pending: 1 }),
-        _ => Err(crate::transport::TransportError::Io(std::io::Error::other(
-            "simulator torque datagram send failed",
-        )).into()),
+        // Keep the RT error path allocation-free. The send boundary has already
+        // classified this as a hard I/O failure.
+        _ => Err(crate::transport::TransportError::Io(std::io::Error::from_raw_os_error(libc::EIO)).into()),
     }
 }
 
