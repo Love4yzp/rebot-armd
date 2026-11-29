@@ -218,6 +218,9 @@ impl RtDriverExt for SimArmDriver {
             release.stop_called = true;
         }
         let mask = axis_mask(self.dof);
+        if self.torque_hs.is_some() {
+            return Ok(self.stop_output(mask, 0));
+        }
         let (_, sent) = self.send_measured_hold(mask, hold)?;
         Ok(self.stop_output(mask, sent))
     }

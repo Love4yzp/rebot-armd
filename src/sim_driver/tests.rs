@@ -410,3 +410,26 @@ fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
     }).unwrap();
     assert_eq!(peer.recv_kind("cmd").enable, Some(false));
 }
+
+#[test]
+fn pending_torque_stop_hold_defers_all_axes_and_ages_to_stalled() {
+    use crate::driver::rt_contract::{RtDriverExt, StopOutput};
+
+    let mut peer = Peer::new();
+    let mut driver = peer.connect(1);
+    driver.torque_hs = Some((true, Deadline::after(Instant::now(), ENABLE_CONFIRM_TIMEOUT)));
+    let hold = [0.0, 0.1, 0.2].map(JointTarget::position);
+    let seq = driver.seq;
+    assert_eq!(
+        driver.write_stop_hold(&hold).unwrap(),
+        StopOutput::Deferred { unsent_mask: 0b111 },
+    );
+    assert!(driver.stop_unsent_since[..3].iter().all(Option::is_some));
+    driver.stop_unsent_since[0] = Some(Instant::now() - Duration::from_millis(50));
+    assert_eq!(driver.write_stop_hold(&hold).unwrap(), StopOutput::Stalled { axis: 0 });
+    assert_eq!(driver.seq, seq);
+
+    driver.abort_enable();
+    assert_eq!(driver.write_stop_hold(&hold).unwrap(), StopOutput::Sent { mask: 0b111 });
+    assert!(driver.stop_unsent_since[..3].iter().all(Option::is_none));
+}
