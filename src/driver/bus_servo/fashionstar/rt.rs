@@ -145,6 +145,41 @@ impl<T: Transport> FashionStarArmDriver<T> {
         false
     }
 
+    /// Query every configured servo using the startup TX/RX budget and deadline.
+    /// Status replies have no qualified torque-state interpretation.
+    pub fn rt_probe_startup(&mut self, deadline: Instant) -> TorqueOutcome {
+        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
+            return TorqueOutcome::Unconfirmed;
+        }
+        let previous_release = (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        );
+        self.begin_release(ReleaseIo {
+            release_seq: self.control_release_id.wrapping_add(1),
+            tx_cutoff: deadline,
+            rx_remaining: MAX_RX,
+            tx_remaining: MAX_TX,
+        });
+        self.rt.angle_pending.fill(None);
+        if let Ok((_, false)) = self.rt_intake(deadline, MAX_RX, false) {
+            for axis in 0..self.servo_ids.len() {
+                let request =
+                    Request::new(self.servo_ids[axis], fashionstar::CMD_QUERY_STATUS, &[]);
+                let _ = self.rt_submit(request.as_slice(), axis, Output::Read);
+            }
+            let _ = self.rt_intake(deadline, MAX_RX, false);
+        }
+        self.end_release();
+        (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        ) = previous_release;
+        TorqueOutcome::Unconfirmed
+    }
+
     pub(super) fn rt_abort_enable(&mut self) {
         self.rt.enable = None;
     }
