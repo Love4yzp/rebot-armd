@@ -186,29 +186,62 @@ fn adapter_enforces_allowance_cutoff_backpressure_and_stop_priority() {
 
 #[test]
 fn adapter_disable_classes_each_get_one_attempt_past_cutoff() {
-    let (peer, mut driver) = Peer::connect();
+    let (mut peer, mut driver) = Peer::connect();
+    configure_rest_pose(&mut driver);
     driver.set_rt_mode(true);
     wait_until(|| driver.rt_writer_state() == armd::driver::RtWriterState::Confirmed);
+
+    peer.state.seq += 1;
+    peer.state.q[0] = 0.2;
+    peer.publish();
+    wait_until(|| driver.fresh_measured_position_for(0, Duration::from_millis(200)) == Some(0.2));
     release(&mut driver, 1, 0, Instant::now());
-    let requested = DisableKind::DisableRequested {
+    let requested = || DisableKind::DisableRequested {
         started_at: Instant::now(),
     };
+    let attempts_before = driver.test_owner_send_attempts();
+    assert!(matches!(
+        driver.begin_disable_torque(requested()),
+        Err(ArmDriverError::TorqueOffWouldDrop)
+    ));
+    assert_eq!(driver.test_owner_send_attempts(), attempts_before);
     let protective = DisableKind::DisableProtective {
         reason: DisableProtectiveReason::Thermal,
     };
-    driver.begin_disable_torque(requested).unwrap();
-    assert!(matches!(
-        driver.begin_disable_torque(requested),
-        Err(ArmDriverError::TxDeferred { .. })
-    ));
+    // Thermal protection is allowed even while the fixture is away from rest.
     driver.begin_disable_torque(protective).unwrap();
     assert!(matches!(
         driver.begin_disable_torque(protective),
         Err(ArmDriverError::TxDeferred { .. })
     ));
+
+    // Receive a real rest sample before spending the requested-disable allowance.
+    peer.state.seq += 1;
+    peer.state.q[0] = 0.0;
+    peer.publish();
+    wait_until(|| driver.fresh_measured_position_for(0, Duration::from_millis(200)) == Some(0.0));
+    driver.begin_disable_torque(requested()).unwrap();
+    assert!(matches!(
+        driver.begin_disable_torque(requested()),
+        Err(ArmDriverError::TxDeferred { .. })
+    ));
+    assert_eq!(driver.test_owner_send_attempts(), attempts_before + 2);
     end(&mut driver, 0);
     assert_eq!(peer.command().0.enable, Some(false));
     assert_eq!(peer.command().0.enable, Some(false));
+}
+
+fn configure_rest_pose(driver: &mut SimArmDriver) {
+    let mut arm_joints = [0; armd::rt_core::mailbox::MAX_DOF];
+    arm_joints[..DOF].copy_from_slice(&[0, 1, 2]);
+    driver.set_stopped_disable_gate(armd::driver::StoppedDisableGate {
+        safety_stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        has_resting_pose: true,
+        arm_joints,
+        arm_joints_len: DOF,
+        rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
+        rest_pose_tolerance_rad: 0.05,
+    });
 }
 
 #[test]
