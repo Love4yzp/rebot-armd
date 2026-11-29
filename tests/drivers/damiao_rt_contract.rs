@@ -216,3 +216,45 @@ fn damiao_known_limit_accepts_pre_wire_status_after_empty_host_read() {
         assert_eq!(*rig.bus.motor_states.lock().unwrap(), [1, 1]);
     }
 }
+
+#[test]
+fn damiao_known_limit_is_shared_by_legacy_and_rt_evidence() {
+    for retry in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.enqueue_disable_only = true;
+        let driver = enable_two_joint_driver(&bus, &clock);
+        let mut rig = DamiaoRig { bus, clock, driver };
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        rig.driver
+            .begin_disable_torque_budgeted(
+                DisableKind::DisableProtective {
+                    reason: DisableProtectiveReason::ProcessExit,
+                },
+                0,
+            )
+            .unwrap();
+        if retry {
+            rig.driver.read_joint_states().unwrap();
+            rig.bus.clear_tx();
+            rig.clock.advance(Duration::from_millis(20));
+            let cutoff = rig.now() + Duration::from_millis(10);
+            rig.driver.poll_torque_budgeted(cutoff, 0).unwrap();
+        }
+        assert_eq!(rig.bus.take_tx().iter().filter(|f| f.data == CMD_DISABLE).count(), 2);
+        assert!(rig.bus.rx.lock().unwrap().is_empty());
+        rig.driver.read_joint_states().unwrap();
+        assert!(!rig.driver.legacy_disarm_sample_accepted(0));
+
+        rig.clock.advance(Duration::from_micros(100));
+        rig.sample(1, 0, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert!(rig.driver.legacy_disarm_sample_accepted(0));
+        assert!(!rig.driver.legacy_disarm_sample_accepted(1));
+        let mut samples = [TorqueEvidence::UNKNOWN; 2];
+        rig.adapter().torque_evidence_into(&mut samples);
+        assert_observed(samples[0], TorqueReg::Off, 1);
+        assert_eq!(samples[1].state, TorqueReg::Unknown);
+        assert_eq!(*rig.bus.motor_states.lock().unwrap(), [1, 1]);
+    }
+}

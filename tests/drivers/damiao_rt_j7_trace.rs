@@ -78,3 +78,33 @@ fn scripted_j7_frame_trace_matches_pre_t1() {
     // Captured from the same seven-motor script at dfdc85a8.
     assert_eq!(trace, include_str!("damiao_rt_j7_trace.pre-t1.txt"));
 }
+
+#[test]
+fn damiao_owner_j7_emitter_accounts_and_respects_tx_allowance() {
+    for (allowance, expired, expected) in [(1, false, 1), (0, false, 0), (1, true, 0)] {
+        let (mut driver, bus, clock) = rig(true);
+        driver.set_torque(true).unwrap();
+        bus.with(|s| s.push_all_feedback());
+        driver.read_joint_states().unwrap();
+        assert!(driver.pos_force_feedback_fresh());
+        bus.clear_log();
+
+        use armd::driver::PosForceIntent;
+        let stamp = driver.current_j7_intent_stamp();
+        let now = clock.now();
+        let cutoff = if expired { now } else { now + Duration::from_millis(10) };
+        driver.rt_ext_mut().unwrap().begin_release(ReleaseIo {
+            release_seq: 1,
+            tx_cutoff: cutoff,
+            rx_remaining: 64,
+            tx_remaining: allowance,
+        });
+        driver.emit_pos_force_j7(
+            PosForceIntent::target(-0.5, Some(0.30), None, stamp), stamp,
+        ).unwrap();
+        let used = driver.rt_ext_mut().unwrap().end_release();
+        assert_eq!(j7_commands(&bus.tx_log()).len(), expected);
+        assert_eq!(used.tx, expected as u16);
+        assert_eq!(used.exempt_tx, [0; 5]);
+    }
+}
