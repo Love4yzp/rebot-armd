@@ -1410,7 +1410,6 @@ pub struct GravityCompReply {
 /// Outcome of a successful [`ActivateConfig`].
 #[derive(Debug, Clone, Copy)]
 pub struct ConfigActivated {
-    pub(crate) workspace_caps: crate::chain::RtWorkspaceCaps,
     pub revision: u64,
     pub durability: Durability,
     pub workspace_revision: u64,
@@ -1431,7 +1430,12 @@ pub struct ConfigActivated {
 }
 
 impl ConfigActivated {
-    fn from_core(core: &SupervisorInner, revision: u64, durability: Durability, activated_at: Instant) -> Self {
+    fn from_core(
+        core: &SupervisorInner,
+        revision: u64,
+        durability: Durability,
+        activated_at: Instant,
+    ) -> Self {
         let mut limit_min = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
         let mut limit_max = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
         let mut limit_vel = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
@@ -1446,7 +1450,6 @@ impl ConfigActivated {
             limit_vel[i] = core.config.limits[i].max_velocity;
         }
         Self {
-            workspace_caps: core.rt_workspace_caps(),
             revision,
             durability,
             workspace_revision: core.workspace_revision,
@@ -5769,7 +5772,6 @@ where
             update_published(cfg, activated);
         });
         sync_prep_env_from_published(&self.sup, Some(activated.motion_config_revision));
-        activated.workspace_caps.warn_low_bisection_budget();
         drop(self.episode_pin_guard.take());
 
         Ok(ConfigCommitOutcome {
@@ -6278,7 +6280,6 @@ fn spawn_config_reconcile_retry<FAuth, FPub>(
                 .await
             {
                 Ok(ConfigReply::Activated(Ok(activated))) => {
-                    activated.workspace_caps.warn_low_bisection_budget();
                     let cleanup_guard = cleanup_marker_txn_id.map(|tid| {
                         sup.published_config_hub().update(|cfg| {
                             cfg.calibration_busy = true;

@@ -27,9 +27,6 @@ pub const MAX_CERT_INTRUDING_SLOTS: usize = 32;
 pub const MAX_RT_CERT_JOINTS: usize = MAX_CHAIN_JOINTS;
 /// Default single-segment / non-RT proof work cap: 8 cells × 256 slots × 8 joints.
 pub const MAX_RT_CERT_WORK: usize = MAX_CELLS_PER_SEGMENT * MAX_RT_CERT_SLOTS * MAX_RT_CERT_JOINTS;
-/// Maximum legacy sweep work per release: 1.6.1 parity at `<= 135` slots × 6 DOF
-/// (`64 × 135 × 6 = 51,840`), so larger workspaces never exceed the 135-slot 6-DOF work envelope.
-pub const MAX_RT_SWEEP_PARITY_WORK: usize = 64 * 135 * 6;
 /// FK-equivalent cost of one RT certificate cell (`1.54 ms / 0.25 ms ≈ 6`).
 pub const RT_CERT_CELL_FK_EQUIV: usize = 6;
 /// Off-thread whole-plan Cartesian cell cap (400 segments × 8 + 8 bridge cells).
@@ -359,7 +356,7 @@ pub struct RtWorkspaceCaps {
     /// Target 5 ms fallback FK-equivalent slice (`floor(900 / (0.161 * slots * dof))`), used to
     /// derive `fallback_cert_cells` (`f / 6`).
     pub fallback_cert_cells: usize,
-    /// Bisection FK cap: 64 or floor(51,840 / (slots * arm_dof)), whichever is smaller.
+    /// Bisection FK cap: 64 at every workspace size, preserving 1.6.1 admission.
     pub parity_sweep_fks: usize,
     /// The full parity budget available to servo or lead before braking.
     pub lead_sweep_fks: usize,
@@ -379,18 +376,6 @@ impl RtWorkspaceCaps {
         if total_slots <= 135 { 2 } else { 1 }
     }
 
-    /// Called by the configuration worker after the owner activates a revision.
-    pub(crate) fn warn_low_bisection_budget(self) {
-        if self.parity_sweep_fks < 8 {
-            tracing::warn!(
-                slots = self.total_slots,
-                arm_dof = self.arm_dof,
-                bisection_fks = self.parity_sweep_fks,
-                "Workspace configuration leaves fewer than 8 RT sweep bisections per release"
-            );
-        }
-    }
-
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
         let slots = if total_slots == 0 { 1 } else { total_slots };
@@ -403,10 +388,8 @@ impl RtWorkspaceCaps {
         let fallback_f_5ms = match 900_000usize.checked_div(denom) { Some(v) => v, None => 0 };
         let lead_cert_cells = lead_f_5ms / RT_CERT_CELL_FK_EQUIV;
         let fallback_cert_cells = fallback_f_5ms / RT_CERT_CELL_FK_EQUIV;
-        let scaled = MAX_RT_SWEEP_PARITY_WORK / work;
-        let parity_sweep_fks = if scaled > 64 { 64 } else { scaled };
-        let fb_raw = if total_slots <= 119 { 7 } else { 6 };
-        let fallback_sweep_fks = if fb_raw <= parity_sweep_fks { fb_raw } else { parity_sweep_fks };
+        let parity_sweep_fks = 64;
+        let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
         Self {
             total_slots,
             arm_dof: dof,

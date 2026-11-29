@@ -463,20 +463,10 @@ fn large_legal_workspace_servo_intake_step_refusal_and_publish_do_not_allocate()
         .as_ref()
         .expect("Step 6 observation must carry workspace_violation");
     assert_eq!(published_v.violation_phase.as_deref(), Some("servo_step"));
-    // V3 parity cap (64*135*6 = 51,840): at 576 slots each sweep FK budget is capped at 15, so
-    // the large >256-slot fixture refuses via `sweep_budget` (still naming `kb_mid_gate`) with
-    // zero allocations; 1.6.1 `keepout:kb_mid_gate` parity at <=135 slots is verified below.
     assert_eq!(
         published_v.constraint_id.as_deref(),
-        Some("sweep_budget"),
-        "expected V3 sweep_budget refusal on 576-slot workspace: {published_v:?}"
-    );
-    assert!(
-        published_v
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.contains("kb_mid_gate")),
-        "expected kb_mid_gate in sweep_budget reason: {published_v:?}"
+        Some("keepout:kb_mid_gate"),
+        "576-slot servo must preserve the 1.6.1 keep-out witness: {published_v:?}"
     );
 
     // 5. Stop + clear violation + follow-up servo target & step: zero alloc / zero free!

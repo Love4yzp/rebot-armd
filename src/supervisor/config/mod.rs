@@ -910,10 +910,7 @@ impl SupervisorInner {
             }
         };
         match ConfigAuthority::activate(self, r) {
-            Activated::Active { revision, .. } => {
-                self.rt_workspace_caps().warn_low_bisection_budget();
-                Ok((value, revision))
-            }
+            Activated::Active { revision, .. } => Ok((value, revision)),
             Activated::Refused { code, reservation } => {
                 let _ = ConfigAuthority::release(self, reservation);
                 Err(ArmError::Internal(format!("{domain:?} configuration not activated: {code}")))

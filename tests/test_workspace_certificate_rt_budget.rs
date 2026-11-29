@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use armd::chain::{
     ArmModel, ChainJointSpec, ChainSpec, EvalBufs, KinematicChain, RtCertBudget,
-    RtWorkspaceCaps, WorkspaceEvaluator, MAX_RT_SWEEP_PARITY_WORK,
+    RtWorkspaceCaps, WorkspaceEvaluator,
 };
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
 use armd::model::{ArmConfig, JointState, KeepoutBox, LinkCapsule};
@@ -654,13 +654,8 @@ fn t4_evaluator_calls_per_release_bounded_at_119_135_183_256_incl_endpoint_fks()
         cfg.joint_tracking = Some(jt);
 
         let caps = RtWorkspaceCaps::derive(expected_slots, expected_dof);
-        assert!(
-            caps.parity_sweep_fks * expected_slots * expected_dof <= MAX_RT_SWEEP_PARITY_WORK,
-            "T4({label}): parity work {} exceeded 64*135*6={MAX_RT_SWEEP_PARITY_WORK}",
-            caps.parity_sweep_fks * expected_slots * expected_dof
-        );
+        assert_eq!(caps.parity_sweep_fks, 64, "T4({label}): preserve the 1.6.1 bisection budget");
         if expected_slots <= 135 {
-            assert_eq!(caps.parity_sweep_fks, 64, "T4({label}): <=135 slots must keep 64 FK parity");
             assert_eq!(caps.bridge_cells, 2, "T4({label}): <=135 slots must allow 2 bridge cells");
         } else {
             assert_eq!(caps.bridge_cells, 1, "T4({label}): >135 slots must cap bridge at 1 cell");
