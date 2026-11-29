@@ -834,9 +834,10 @@ fn receiver_loop(
         if now_ms.saturating_sub(last_send_ms.load(Ordering::Relaxed)) >= KEEPALIVE.as_millis() as u64
             && writer.begin_rx_write()
         {
-            send_nonblocking(&socket, &keepalive);
+            if send_nonblocking(&socket, &keepalive) == MotorWriteOutcome::Sent {
+                rx_keepalives_sent.fetch_add(1, Ordering::Relaxed);
+            }
             last_send_ms.store(now_ms, Ordering::Relaxed);
-            rx_keepalives_sent.fetch_add(1, Ordering::Relaxed);
             writer.end_rx_write();
         }
         let n = match socket.recv(&mut buf) {

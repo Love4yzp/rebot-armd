@@ -94,7 +94,10 @@ impl SimArmDriver {
         let elapsed_ms = self.epoch.elapsed().as_millis() as u64;
         if elapsed_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed))
             >= KEEPALIVE.as_millis() as u64
-            && self.submit_owner_datagram(false, SendGate::Target).is_ok()
+            && matches!(
+                self.submit_owner_datagram(false, SendGate::Target),
+                Ok(MotorWriteOutcome::Sent)
+            )
         {
             self.owner_keepalives_sent += 1;
         }
