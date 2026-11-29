@@ -1,6 +1,3 @@
-// Keep each former target's helper modules and their libtest cases in scope.
-#![allow(clippy::duplicate_mod)]
-
 mod geometry_and_depth;
 mod setup_and_probes;
 mod yaw_and_gray;
@@ -48,13 +45,3 @@ fn grasp_submodules_never_resample_admission_stamp() {
         );
     }
 }
-mod grasp;
-mod grasp_gate;
-mod grasp_gate_r1;
-mod grasp_gate_r2;
-mod grasp_gate_r3;
-mod grasp_gate_unit;
-mod grasp_phase_b;
-mod grasp_redesign;
-mod grasp_select;
-mod grasp_unify;

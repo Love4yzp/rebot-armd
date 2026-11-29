@@ -160,11 +160,6 @@ path = "tests/drivers/main.rs"
 required-features = ["testing"]
 
 [[test]]
-name = "grasp"
-path = "tests/grasp/main.rs"
-required-features = ["testing"]
-
-[[test]]
 name = "model"
 path = "tests/model/main.rs"
 required-features = ["testing"]
@@ -227,6 +222,11 @@ required-features = ["testing"]
 [[test]]
 name = "test_g_real_follower"
 path = "tests/test_g_real_follower/main.rs"
+required-features = ["testing"]
+
+[[test]]
+name = "test_grasp_phase_b"
+path = "tests/test_grasp_phase_b/main.rs"
 required-features = ["testing"]
 
 [[test]]
