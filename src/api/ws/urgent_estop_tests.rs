@@ -66,8 +66,12 @@ impl EstopReader {
     }
 
     fn admit_stop(&self, id: u64) -> bool {
+        self.admit_stop_value(&json!({"type":"command", "request_id":id, "body":{}}))
+    }
+
+    fn admit_stop_value(&self, value: &Value) -> bool {
         urgent_stop::handle_urgent_stop_frame(&mut dispatch::UrgentStopCtx {
-            value: &json!({"type":"command", "request_id":id, "body":{}}),
+            value,
             reader_supervisor: &self.supervisor,
             reader_ws_auth: &WsAuth::new(crate::auth::OperatorAuth::disabled(), None, false),
             reader_conn_id: 1,
@@ -209,4 +213,74 @@ async fn safe_hold_ws_stop_with_full_queue_during_fatal_close_keeps_close_pendin
     assert_eq!(reader.stop_out.try_recv().unwrap()["request_id"], 20);
     assert_eq!(reader.fatal_out.try_recv().unwrap().code, "OUTBOUND_QUEUE_FULL");
     assert_eq!(reader.writer.in_flight_stops.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn safe_hold_ws_stop_saturation_flushes_reply_and_closes_connection() {
+    use axum::routing::get;
+    use tokio_tungstenite::tungstenite::Message as WireMessage;
+
+    let route = get(|upgrade: WebSocketUpgrade| async move {
+        upgrade.on_upgrade(|socket| async move {
+            let mut reader = EstopReader::new(true);
+            reader.writer.stop_tx.try_send(json!({"request_id": 20})).unwrap();
+            let (mut sender, mut receiver) = socket.split();
+            let request = receiver.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            if request["request_id"] == 22 {
+                reader.writer.trigger_fatal(FatalClose::outbound_queue_full());
+            }
+            assert!(!reader.admit_stop_value(&request));
+            let fatal = reader.fatal_out.try_recv().unwrap();
+            flush_urgent_then_fatal_and_close(
+                "stop-saturation-test",
+                &mut sender,
+                &fatal,
+                &reader.writer.fatal_triggered,
+                &reader.writer.fatal_notify,
+                &mut None,
+                &mut reader.estop_out,
+                &mut reader.stop_out,
+                &reader.writer.estop_admitted_count,
+                &mut 0,
+                &reader.writer.in_flight_estops,
+                &reader.writer.in_flight_stops,
+                &reader.writer.urgent_done_notify,
+                &mut refusal_log::RefusalLog::default(),
+            )
+            .await;
+        })
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().route("/ws", route))
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(TEST_BOUND, async {
+        for (request_id, expected) in [(21, "URGENT_QUEUE_FULL"), (22, "OUTBOUND_QUEUE_FULL")] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/ws"))
+                .await
+                .unwrap();
+            let stop = json!({"type":"command", "request_id":request_id, "body":{}});
+            ws.send(WireMessage::Text(stop.to_string().into())).await.unwrap();
+            let reply = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["request_id"], 20);
+            let error = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let error: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(error["type"], "error");
+            assert_eq!(error["status"], 503);
+            assert_eq!(error["code"], expected);
+            let WireMessage::Close(Some(close)) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected Close after the fatal error");
+            };
+            assert_eq!(u16::from(close.code), 1013);
+            assert_eq!(close.reason, expected);
+        }
+    })
+    .await
+    .expect("saturated Stop reply queue did not close the WebSocket");
+    server.abort();
 }
