@@ -72,8 +72,9 @@ impl EstopRegistry {
         None
     }
 
-    pub(crate) fn resolve_applied(&mut self, req: u64) -> Option<EstopResult> {
+    pub(crate) fn handoff_to_safe_hold(&mut self, req: u64) -> Option<EstopResult> {
         self.pop_acks_and_overflow();
+        self.waiters.retain(|(generation, _)| *generation != req);
         self.check_resolved(req)
     }
 

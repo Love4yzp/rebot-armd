@@ -1,4 +1,5 @@
 use super::*;
+use super::shutdown::CheckedEstopAck;
 use crate::model::{ArmObservation, EnableState, SafeHoldObservation, SafeHoldTorqueEvidence};
 use crate::rt_core::publish::{SampleMeta, Snapshot};
 use crate::rt_core::safe_hold::{SafeHoldControl, SafeHoldSample};
@@ -215,25 +216,29 @@ impl ArmSupervisor {
         &self,
         route: SafeHoldRoute,
         req: u64,
-    ) -> Result<(SafetyState, u64), ArmError> {
+    ) -> Result<CheckedEstopAck, ArmError> {
         // Executor acknowledgements already pinned before the handover retain
         // their original epoch. Pending requests follow the SAFE-HOLD writer.
         let prior = self
             .estop_reg
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .resolve_applied(req);
+            .handoff_to_safe_hold(req);
         if let Some(result) = prior {
-            return result;
+            return result.map(CheckedEstopAck::from_owner);
         }
         let bound = self.hold_ack_bound(&route);
         self.wait_hold_sample(&route, bound, |s| s.estop_applied >= req).await
-            .map(|_| (SafetyState::EStop, self.estop_epoch()))
+            .map(|_| CheckedEstopAck {
+                state: SafetyState::EStop,
+                epoch: self.estop_epoch(),
+                from_safe_hold_sample: true,
+            })
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "ESTOP_UNCONFIRMED".into(),
                 message: format!(
-                    "E-stop is latched. SAFE-HOLD writer did not acknowledge within {} ms. Support the arm and cut arm power.",
+                    "E-stop is latched. SAFE-HOLD did not confirm a hold within {} ms. The writer may have stalled or lost bus communication. Support the arm and cut arm power.",
                     millis(bound)
                 ),
             })

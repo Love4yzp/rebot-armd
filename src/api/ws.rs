@@ -1386,20 +1386,25 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
     let writer_c = ctx.reader_writer.clone();
     ctx.reader_tasks.spawn(async move {
         let _estop_guard = estop_guard;
-        let (mut reply, cancel_epoch) = match sup.finish_e_stop_checked(ticket).await {
-            Ok((state, epoch)) => (
-                json!({"type":"epoch_sync", "epoch_id":epoch, "safety_state":state}),
-                Some(epoch),
-            ),
+        let (reply, cancel_epoch) = match sup.finish_e_stop_checked_with_source(ticket).await {
+            Ok(ack) => {
+                let mut reply = json!({"type":"epoch_sync", "epoch_id":ack.epoch, "safety_state":ack.state});
+                if ack.from_safe_hold_sample {
+                    if let Some(id) = req_id {
+                        reply["request_id"] = id;
+                    }
+                }
+                (reply, Some(ack.epoch))
+            }
             Err(err) => {
                 let api: ApiError = err.into();
-                let r = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
-                (r, sup.hub().latest().map(|s| s.obs.epoch_id))
+                let mut reply = json!({"type":"estop_reject", "status":api.status.as_u16(), "code":api.code, "error":api.error, "message":api.message, "latched":true});
+                if let Some(id) = req_id {
+                    reply["request_id"] = id;
+                }
+                (reply, sup.hub().latest().map(|s| s.obs.epoch_id))
             }
         };
-        if let Some(id) = req_id {
-            reply["request_id"] = id;
-        }
         match reserved {
             Ok(permit) => {
                 permit.send(reply);
