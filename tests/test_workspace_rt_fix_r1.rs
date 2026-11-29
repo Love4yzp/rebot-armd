@@ -313,4 +313,3 @@ fn r1_quintic_widened_cert_covers_max_tolerance_and_rejects_outside_or_mutated()
         );
     }
 }
-
