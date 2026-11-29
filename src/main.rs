@@ -1258,7 +1258,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(target_os = "linux")]
             {
                 let port = resolved_hw_device.as_deref().unwrap_or("can0");
-                let can = armd::transport::SocketCanTransport::open(port)?;
+                let can = armd::rt_core::executor::StartupDeviceLock::can(port)?
+                    .open(|| armd::transport::SocketCanTransport::open(port))?;
                 if follower == "rebot-dm" {
                     // Strict constructor: enable verifies TIMEOUT on every motor (profile validated above).
                     let mut driver = armd::driver::DamiaoArmDriver::new(
@@ -1299,7 +1300,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(str::to_string)
                 .unwrap_or_else(|| resolve_serial_port(cli.follower_port.as_deref()));
             let baud = 1_000_000;
-            let transport = armd::transport::SerialTransport::open_default(&port, baud)?;
+            let open = || armd::transport::SerialTransport::open_default(&port, baud);
+            #[cfg(target_os = "linux")]
+            let transport = armd::rt_core::executor::StartupDeviceLock::serial(&port)?.open(open)?;
+            #[cfg(not(target_os = "linux"))]
+            let transport = open()?;
             let mut driver = armd::driver::FeetechArmDriver::new(transport, (1..=6).collect())
                 .with_port_name(&port)
                 .with_config(cfg)
@@ -1310,7 +1315,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "fashionstar" | "star-arm102" => {
             let port = resolved_hw_device.as_deref().unwrap_or("/dev/ttyUSB0");
-            let transport = armd::transport::SerialTransport::open_default(port, 115_200)?;
+            let open = || armd::transport::SerialTransport::open_default(port, 115_200);
+            #[cfg(target_os = "linux")]
+            let transport = armd::rt_core::executor::StartupDeviceLock::serial(port)?.open(open)?;
+            #[cfg(not(target_os = "linux"))]
+            let transport = open()?;
             supervisor
                 .set_driver(Box::new(armd::driver::FashionStarArmDriver::new(
                     transport,

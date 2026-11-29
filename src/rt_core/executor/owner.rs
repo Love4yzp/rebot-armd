@@ -1,6 +1,13 @@
 //! Startup control-loop owner selection and follower/profile eligibility
 //! (frozen move-only leaf for F-feetech).
 
+#[cfg(target_os = "linux")]
+#[path = "startup_device.rs"]
+mod startup_device;
+
+#[cfg(target_os = "linux")]
+pub use startup_device::StartupDeviceLock;
+
 /// Effective startup owner selection for `ArmCore` and the actuator bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtOwner {
