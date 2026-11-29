@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Callback {
+    Clock,
     Begin,
     Read,
     FeedbackAges,
@@ -24,6 +25,8 @@ struct ReleaseProbe {
     panic_at: Option<Callback>,
     record_post_output: bool,
     tail_allowance: Option<(u16, u16)>,
+    tail_cutoff: Option<Instant>,
+    clock_panics_after_begin: bool,
     stop_on_thermal_disable: Option<crate::rt_core::urgent::StopRequests>,
     events: std::cell::RefCell<Vec<Callback>>,
 }
@@ -52,7 +55,14 @@ impl ArmDriver for ReleaseProbe {
     }
 
     fn clock_now(&self) -> Instant {
+        if self.clock_panics_after_begin && self.active.is_some() {
+            std::panic::panic_any(Callback::Clock);
+        }
         self.now
+    }
+
+    fn set_tx_release_deadline(&mut self, cutoff: Option<Instant>) {
+        self.tail_cutoff = cutoff;
     }
 
     fn rt_ext(&self) -> Option<&dyn RtDriverExt> {
@@ -161,6 +171,8 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
         panic_at: None,
         record_post_output: false,
         tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
         stop_on_thermal_disable: None,
         events: std::cell::RefCell::new(Vec::new()),
     };
@@ -197,6 +209,68 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
 }
 
 #[test]
+fn safe_hold_unwind_services_begun_release_with_zero_io_before_end() {
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: Some(Read),
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+    };
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<Callback>(), Some(&Read));
+    assert_eq!(driver.events.get_mut().as_slice(), &[Begin, Read, PostOutput, End]);
+    assert_eq!(driver.tail_allowance, Some((0, 0)));
+    assert_eq!(driver.tail_cutoff, Some(now));
+    assert!(driver.active.is_none());
+}
+
+#[test]
+fn safe_hold_unwind_uses_the_release_clock_sample_if_the_driver_clock_panics() {
+    use Callback::*;
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let mut hold = SafeHoldBuffers::from_config(&ArmConfig::default(), period);
+    let control = SafeHoldControl::new();
+    let mut driver = ReleaseProbe {
+        now,
+        active: None,
+        panic_at: None,
+        record_post_output: true,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: true,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+    };
+
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    }))
+    .unwrap_err();
+    assert_eq!(panic.downcast_ref::<Callback>(), Some(&Clock));
+    assert_eq!(
+        driver.events.get_mut().as_slice(),
+        &[Begin, Read, FeedbackAges, PostOutput, End],
+    );
+    assert_eq!(driver.tail_allowance, Some((0, 0)));
+    assert_eq!(driver.tail_cutoff, Some(now));
+    assert!(driver.active.is_none());
+}
+
+#[test]
 fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
     use std::sync::atomic::Ordering;
     use Callback::*;
@@ -212,6 +286,8 @@ fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
         panic_at: None,
         record_post_output: true,
         tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
         stop_on_thermal_disable: Some(stops),
         events: std::cell::RefCell::new(Vec::new()),
     };

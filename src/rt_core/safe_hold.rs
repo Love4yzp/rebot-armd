@@ -20,7 +20,8 @@ use crate::driver::{
 };
 use crate::model::{ArmConfig, DamiaoGripperMode, JointState};
 use crate::rt_core::executor::driver_release::{
-    begin_driver_release, begin_legacy_release_if_needed, end_driver_release, service_post_output,
+    AdapterRelease, begin_driver_release, begin_legacy_release_if_needed, end_driver_release,
+    service_post_output, service_post_output_on_unwind,
 };
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
@@ -33,7 +34,7 @@ use crate::supervisor::{
 
 struct SafeHoldDriverRelease<'a> {
     driver: &'a mut dyn ArmDriver,
-    adapter_release: Option<ReleaseIo>,
+    adapter_release: Option<AdapterRelease>,
     legacy_deadline_staged: bool,
 }
 
@@ -42,6 +43,11 @@ impl Drop for SafeHoldDriverRelease<'_> {
         if self.adapter_release.is_some() || self.legacy_deadline_staged {
             if std::thread::panicking() {
                 // Preserve the original panic for the outer SAFE-HOLD boundary.
+                if let Some(release) = self.adapter_release.as_mut().filter(|r| r.post_output_pending) {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        service_post_output_on_unwind(self.driver, release)
+                    }));
+                }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     end_driver_release(self.driver);
                 }));
@@ -565,6 +571,7 @@ impl SafeHoldBuffers {
                 rx_remaining: ledger.rx_remaining(),
                 tx_remaining: ledger.tx_remaining(),
             },
+            drv_now,
             &mut release.adapter_release,
         );
         release.legacy_deadline_staged = !adapter_meters_io;

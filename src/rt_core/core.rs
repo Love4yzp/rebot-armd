@@ -82,7 +82,7 @@ pub struct ArmCore {
     transition: Option<Result<TorqueProgress, &'static str>>,
     /// The grant staged when the writer entered the adapter release callback.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) adapter_release: Option<crate::driver::rt_contract::ReleaseIo>,
+    pub(crate) adapter_release: Option<super::executor::driver_release::AdapterRelease>,
     /// The terminal record of the last macro action that ended.
     last_macro: Option<MacroTerminal>,
 }

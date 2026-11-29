@@ -27,19 +27,32 @@ fn has_metered_adapter(drv: &dyn ArmDriver) -> bool {
     })
 }
 
+pub(crate) struct AdapterRelease {
+    grant: ReleaseIo,
+    unwind_cutoff: Instant,
+    // Set after begin returns and consumed before invoking the hook.
+    pub(crate) post_output_pending: bool,
+}
+
 /// Start an adapter with the intersection of the owner ledger and driver bounds.
 /// Pending drivers and fixture probes retain the legacy deadline hook.
 pub(crate) fn begin_driver_release(
     drv: &mut dyn ArmDriver,
     mut io: ReleaseIo,
-    adapter_release: &mut Option<ReleaseIo>,
+    driver_now: Instant,
+    adapter_release: &mut Option<AdapterRelease>,
 ) -> bool {
     if let Some(rt) = drv.rt_ext_mut() {
         let bounds = rt.rt_io_bounds();
         io.rx_remaining = io.rx_remaining.min(bounds.max_rx_per_release);
         io.tx_remaining = io.tx_remaining.min(bounds.max_tx_per_release);
-        *adapter_release = Some(io);
+        let entered = adapter_release.insert(AdapterRelease {
+            grant: io,
+            unwind_cutoff: driver_now.min(io.tx_cutoff),
+            post_output_pending: false,
+        });
         rt.begin_release(io);
+        entered.post_output_pending = true;
         if !cfg!(any(test, feature = "testing")) || bounds.max_tx_per_release != 0 {
             return true;
         }
@@ -59,7 +72,7 @@ pub(crate) fn begin_step2_adapter_release(
     let release_seq = core.control_release_seq;
     let drv = core.driver.as_mut()?.as_exclusive_mut()?;
     drv.rt_ext()?;
-    let Some((_, _, tx_cutoff)) =
+    let Some((driver_now, _, tx_cutoff)) =
         owner_cap.and_then(|cap| translate_driver_cutoff_conservative(drv, cap, now_fn).ok())
     else {
         // Feedback still runs in the publication margin. Preserve the legacy
@@ -77,6 +90,7 @@ pub(crate) fn begin_step2_adapter_release(
             rx_remaining: budget.rx_remaining(),
             tx_remaining: budget.tx_remaining(),
         },
+        driver_now,
         &mut core.core.adapter_release,
     );
     Some(DriverTxCapOutcome::Installed)
@@ -94,10 +108,11 @@ pub(crate) fn end_driver_release(drv: &mut dyn ArmDriver) {
 
 pub(crate) fn service_post_output(
     drv: &mut dyn ArmDriver,
-    grant: ReleaseIo,
+    release: &mut AdapterRelease,
     remaining: (u16, u16),
     cutoff: Option<Instant>,
 ) -> Result<(), ArmDriverError> {
+    let grant = release.grant;
     // Zero-bound test adapters have no I/O grant. Preserve their legacy
     // deadline callback trace while still invoking their release hook.
     if has_metered_adapter(drv) || grant.rx_remaining != 0 {
@@ -113,9 +128,27 @@ pub(crate) fn service_post_output(
             remaining.1.min(grant.tx_remaining),
         );
     }
-    drv.rt_ext_mut()
-        .expect("adapter release started")
-        .service_post_output()
+    invoke_post_output(drv, release)
+}
+
+pub(crate) fn service_post_output_on_unwind(
+    drv: &mut dyn ArmDriver,
+    release: &mut AdapterRelease,
+) -> Result<(), ArmDriverError> {
+    // Reuse the driver-clock sample taken before begin. The clock callback itself
+    // may have panicked. If staging fails, leave the hook uncalled and end the release.
+    drv.set_tx_release_deadline(Some(release.unwind_cutoff));
+    drv.sync_release_budget_limits(0, 0);
+    invoke_post_output(drv, release)
+}
+
+fn invoke_post_output(
+    drv: &mut dyn ArmDriver,
+    release: &mut AdapterRelease,
+) -> Result<(), ArmDriverError> {
+    let rt = drv.rt_ext_mut().expect("adapter release started");
+    release.post_output_pending = false;
+    rt.service_post_output()
 }
 
 pub(super) fn end_executor_release(
@@ -125,13 +158,21 @@ pub(super) fn end_executor_release(
     control_stop: &AtomicBool,
     now_fn: &mut dyn FnMut() -> Instant,
 ) -> Result<Result<(), ArmDriverError>, Box<dyn Any + Send>> {
-    let grant = core
+    let mut release = core
         .core
         .adapter_release
         .take()
         .expect("adapter release entered");
-    let mut before = None;
+    let before = catch_unwind(AssertUnwindSafe(|| {
+        core.driver
+            .as_mut()
+            .and_then(|slot| slot.as_exclusive_mut())
+            .map(|drv| drv.release_budget_consumed())
+    }));
     let hook = catch_unwind(AssertUnwindSafe(|| {
+        if !release.post_output_pending {
+            return Ok(());
+        }
         let ledger = engine.last_release_budget();
         let owner_cap = ledger.and_then(|ledger| {
             ledger
@@ -145,9 +186,8 @@ pub(super) fn end_executor_release(
         else {
             return Ok(());
         };
-        before = Some(drv.release_budget_consumed());
-        if !clean {
-            return Ok(());
+        if !clean || before.is_err() {
+            return service_post_output_on_unwind(drv, &mut release);
         }
         let cutoff = owner_cap.and_then(|cap| {
             translate_driver_cutoff_conservative(drv, cap, now_fn)
@@ -167,7 +207,7 @@ pub(super) fn end_executor_release(
             return Ok(());
         };
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
-        service_post_output(drv, grant, remaining, cutoff.filter(|_| !blocked))
+        service_post_output(drv, &mut release, remaining, cutoff.filter(|_| !blocked))
     }));
 
     let Some(drv) = core
@@ -177,30 +217,33 @@ pub(super) fn end_executor_release(
     else {
         return hook;
     };
+    if clean && hook.is_err() && release.post_output_pending {
+        // A panic staging the normal grant still leaves the hook pending.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            service_post_output_on_unwind(drv, &mut release)
+        }));
+    }
     // Cleanup and metering must still run after a hook panic.
     let end = catch_unwind(AssertUnwindSafe(|| {
         drv.rt_ext_mut().map(|rt| rt.end_release())
     }));
-    let accounting = catch_unwind(AssertUnwindSafe(|| {
-        let Some(before) = before else {
-            return;
-        };
-        let after = drv.release_budget_consumed();
-        let (rx, tx) = end
-            .as_ref()
-            .ok()
-            .and_then(|used| *used)
-            .map_or((0, 0), |used| (used.rx, used.tx));
-        let totals = (after.0.max(rx), after.1.max(tx));
-        let tail = (
-            totals.0.saturating_sub(before.0),
-            totals.1.saturating_sub(before.1),
-        );
-        engine.charge_adapter_release_usage(totals, tail);
-    }));
+    // A broken meter must not discard totals from a successful end_release.
+    let after = catch_unwind(AssertUnwindSafe(|| drv.release_budget_consumed()));
+    let sampled = after.as_ref().copied().unwrap_or_default();
+    let ended = end.as_ref().ok().and_then(|used| *used);
+    let baseline = before.as_ref().ok().and_then(|sample| *sample);
+    let totals = ended.map_or(sampled, |used| {
+        (sampled.0.max(used.rx), sampled.1.max(used.tx))
+    });
+    let tail = baseline.map_or((0, 0), |(rx, tx)| {
+        (totals.0.saturating_sub(rx), totals.1.saturating_sub(tx))
+    });
+    let known = baseline.unwrap_or_default();
+    engine.charge_adapter_release_usage((totals.0.max(known.0), totals.1.max(known.1)), tail);
+    before?;
     let hook_result = hook?;
     end?;
-    accounting?;
+    after?;
     Ok(hook_result)
 }
 

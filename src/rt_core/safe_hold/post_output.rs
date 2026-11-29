@@ -10,7 +10,7 @@ impl SafeHoldBuffers {
         owner_cap: Instant,
         now_fn: &mut dyn FnMut() -> Instant,
     ) {
-        let Some(grant) = release.adapter_release else {
+        let Some(adapter) = &mut release.adapter_release else {
             return;
         };
         let drv = &mut *release.driver;
@@ -33,7 +33,7 @@ impl SafeHoldBuffers {
         let blocked = stop_pending || (ctrl.process_exit_requested() && !ctrl.is_exited());
         if let Err(err) = service_post_output(
             drv,
-            grant,
+            adapter,
             (ledger.rx_remaining(), ledger.tx_remaining()),
             cutoff.filter(|_| !blocked),
         ) {

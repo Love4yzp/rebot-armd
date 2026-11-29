@@ -14,6 +14,8 @@ use crate::{ArmConfig, ArmSupervisor};
 #[derive(Default)]
 struct Calls {
     fired: AtomicBool,
+    meter_armed: AtomicBool,
+    meter_panicked: AtomicBool,
     begin: AtomicUsize,
     end: AtomicUsize,
     post_output: AtomicUsize,
@@ -25,6 +27,8 @@ enum UnwindAt {
     Begin,
     WakeAdmission,
     PostOutput,
+    BeforeTailMeter,
+    AfterTailMeter,
     None,
 }
 
@@ -65,6 +69,7 @@ struct UnwindDriver {
     attempts: u16,
     cutoff: Option<Instant>,
     tail_tx_remaining: u16,
+    tail_rx_remaining: u16,
 }
 
 impl ArmDriver for UnwindDriver {
@@ -130,6 +135,11 @@ impl ArmDriver for UnwindDriver {
 
 impl BoundedTxExt for UnwindDriver {
     fn release_budget_consumed(&self) -> (u16, u16) {
+        if self.calls.meter_armed.swap(false, Relaxed) {
+            self.calls.meter_panicked.store(true, Relaxed);
+            self.calls.fired.store(true, Relaxed);
+            panic!("injected tail meter unwind");
+        }
         (0, self.attempts)
     }
 }
@@ -160,9 +170,20 @@ impl RtDriverExt for UnwindDriver {
         assert!(active.is_some());
         let tail_tx = u16::from(active == Some(true));
         self.attempts += tail_tx;
+        if active == Some(true) && self.unwind_at == UnwindAt::AfterTailMeter {
+            self.calls.meter_armed.store(true, Relaxed);
+        }
+        let reported_tx = if matches!(
+            self.unwind_at,
+            UnwindAt::BeforeTailMeter | UnwindAt::AfterTailMeter
+        ) {
+            self.attempts
+        } else {
+            tail_tx
+        };
         ReleaseIoUsed {
             rx: 0,
-            tx: tail_tx,
+            tx: reported_tx,
             rx_drained: true,
         }
     }
@@ -172,6 +193,10 @@ impl RtDriverExt for UnwindDriver {
             let previous = self.calls.post_output.fetch_add(1, Relaxed);
             assert_eq!(self.calls.begin.load(Relaxed), previous + 1);
             assert_eq!(self.calls.end.load(Relaxed), previous);
+            if matches!(self.unwind_at, UnwindAt::WakeAdmission | UnwindAt::BeforeTailMeter) {
+                assert_eq!((self.tail_rx_remaining, self.tail_tx_remaining), (0, 0));
+                assert!(self.cutoff.is_some_and(|cutoff| cutoff <= self.clock_now()));
+            }
             if self.unwind_at == UnwindAt::PostOutput {
                 assert!(self.tail_tx_remaining > 0);
                 assert!(self.cutoff.is_some_and(|cutoff| self.clock_now() < cutoff));
@@ -179,12 +204,15 @@ impl RtDriverExt for UnwindDriver {
                 self.calls.fired.store(true, Relaxed);
                 panic!("injected unwind after post-output TX");
             }
-            self.calls.fired.store(true, Relaxed);
+            if self.unwind_at != UnwindAt::AfterTailMeter {
+                self.calls.fired.store(true, Relaxed);
+            }
         }
         Ok(())
     }
 
-    fn tighten_release_allowance(&mut self, _: u16, tx_remaining: u16) -> bool {
+    fn tighten_release_allowance(&mut self, rx_remaining: u16, tx_remaining: u16) -> bool {
+        self.tail_rx_remaining = rx_remaining;
         self.tail_tx_remaining = tx_remaining;
         true
     }
@@ -213,6 +241,7 @@ async fn unwind_writer(
         attempts: 0,
         cutoff: None,
         tail_tx_remaining: 0,
+        tail_rx_remaining: 0,
     }));
     let mut hooks = PersistTestHooks {
         after_release_ledger: Some(Arc::new(move |_, ledger| {
@@ -229,6 +258,10 @@ async fn unwind_writer(
         });
         hooks.clock = Some(clock.clone());
         hooks.before_publish = Some(Arc::new(move || clock.armed.store(true, Relaxed)));
+    }
+    if unwind_at == UnwindAt::BeforeTailMeter {
+        let calls = calls.clone();
+        hooks.before_publish = Some(Arc::new(move || calls.meter_armed.store(true, Relaxed)));
     }
     let writer = sup
         .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(20)), hooks)
@@ -255,12 +288,14 @@ async fn writer_does_not_end_adapter_when_clock_panics_before_begin() {
 
 #[tokio::test]
 async fn writer_ends_adapter_once_when_begin_callback_unwinds() {
-    unwind_writer(UnwindAt::Begin, 1, 1).await;
+    let calls = unwind_writer(UnwindAt::Begin, 1, 1).await;
+    assert_eq!(calls.post_output.load(Relaxed), 0);
 }
 
 #[tokio::test]
 async fn writer_ends_adapter_and_meters_tail_when_wake_admission_unwinds() {
-    unwind_writer(UnwindAt::WakeAdmission, 1, 2).await;
+    let calls = unwind_writer(UnwindAt::WakeAdmission, 1, 2).await;
+    assert_eq!(calls.post_output.load(Relaxed), 1);
 }
 
 #[tokio::test]
@@ -285,6 +320,7 @@ async fn writer_services_post_output_once_per_idle_release() {
         attempts: 0,
         cutoff: None,
         tail_tx_remaining: 0,
+        tail_rx_remaining: 0,
     }));
     let writer = sup
         .start_executor_with_hooks(
@@ -304,4 +340,13 @@ async fn writer_services_post_output_once_per_idle_release() {
     assert!(hooks >= 2);
     assert_eq!(calls.begin.load(Relaxed), hooks);
     assert_eq!(calls.end.load(Relaxed), hooks);
+}
+
+#[tokio::test]
+async fn writer_accounts_for_end_release_when_a_tail_usage_sample_panics() {
+    for phase in [UnwindAt::BeforeTailMeter, UnwindAt::AfterTailMeter] {
+        let calls = unwind_writer(phase, 1, 2).await;
+        assert!(calls.meter_panicked.load(Relaxed));
+        assert_eq!(calls.post_output.load(Relaxed), 1);
+    }
 }
