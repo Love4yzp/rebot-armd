@@ -12,6 +12,9 @@ use crate::model::JointState;
 use crate::protocol::robstride::{self, RobStrideLimits};
 use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
 
+#[path = "rt.rs"]
+mod rt;
+
 pub struct RobStrideArmDriver<C: CanTransport> {
     can: C,
     motor_ids: Vec<u8>,
@@ -55,6 +58,7 @@ pub struct RobStrideArmDriver<C: CanTransport> {
     rest_envelope: Option<RestPoseEnvelope>,
     tx_release_deadline: Option<Instant>,
     disable_dispatched_mask: u64,
+    rt: rt::ReleaseState,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_staging: crate::torque::shadow::ShadowDriverStaging,
 }
@@ -93,6 +97,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             rest_envelope: None,
             tx_release_deadline: None,
             disable_dispatched_mask: 0,
+            rt: rt::ReleaseState::new(dof),
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
         }
@@ -258,6 +263,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             match self.can.receive_with_rx_time() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;
+                    if self.rt_active() && frame.id as u8 != self.master_id {
+                        continue;
+                    }
                     if let Ok(feedback) = robstride::unpack_feedback_frame(&frame, &self.limits) {
                         if let Some(idx) = self.motor_ids.iter().position(|&id| id == feedback.motor_id) {
                             let decode_now = self.now();
@@ -611,6 +619,51 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 }
 
 impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
+
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
+        self.rt_available().then_some(self)
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_motion(targets)
+        } else {
+            self.write_joint_targets(targets)?;
+            Ok(TxBatchOutcome::Complete)
+        }
+    }
+
+    fn poll_torque_budgeted(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_poll_torque(deadline, max_rx_frames)
+    }
+
+    fn begin_torque_budgeted(&mut self, enabled: bool, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_begin_torque(enabled, max_rx_frames)
+        } else {
+            self.begin_torque(enabled)
+        }
+    }
+
+    fn clear_fault_budgeted(&mut self, deadline: Instant) -> Result<(), ArmDriverError> {
+        self.rt_clear_fault(deadline)
+    }
+
+    fn begin_client_park_disable_with_kind(
+        &mut self, kind: DisableKind, max_rx_frames: Option<u16>, expected_stop_gen: Option<u64>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            self.rt_disable(kind, max_rx_frames.unwrap_or(0), Some(expected_stop_gen))
+        } else if let Some(limit) = max_rx_frames {
+            self.begin_disable_torque_budgeted(kind, limit)
+        } else {
+            self.begin_disable_torque(kind)
+        }
+    }
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("RobStride: src/protocol/robstride.rs has TYPE_SET_ZERO (communication type 6) but no \
             verified zero sequence: motorbridge, the SDK of the official reBotArm_control_py, lists RobStride zero calibration \
@@ -821,6 +874,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         deadline: Instant,
         max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_read_into(out, deadline, max_rx_frames);
+        }
         if !self.control_release_managed {
             self.control_release_id = self.control_release_id.wrapping_add(1).max(1);
         }
@@ -1014,6 +1070,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         kind: DisableKind,
         max_rx_frames: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_disable(kind, max_rx_frames, None);
+        }
         self.disable_torque_with_drain(kind, Some(max_rx_frames))
             .map(|()| TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
@@ -1035,6 +1094,9 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if self.rt_active() {
+            return self.rt_hold_pass(hold_mask, targets).map(|(_, report)| report);
+        }
         if targets.len() != self.motor_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
                 expected: self.motor_ids.len(),

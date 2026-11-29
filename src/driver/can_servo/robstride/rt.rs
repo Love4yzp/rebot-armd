@@ -1,0 +1,490 @@
+use super::*;
+use crate::driver::rt_contract::*;
+
+const MAX_TX: u16 = 16;
+const MAX_RX: u16 = 64;
+// Software cutoff for congestion reporting. Hardware timing is unqualified.
+const STALL_LIMIT: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+enum Output {
+    Motion((u64, u64)),
+    Hold((u64, u64)),
+    Disable {
+        kind: DisableKind,
+        stamp: (u64, u64),
+        park: bool,
+    },
+}
+
+pub(super) struct ReleaseState {
+    io: Option<ReleaseIo>,
+    used: ReleaseIoUsed,
+    protective_attempts: u16,
+    debt: Vec<Option<Instant>>,
+    // A protective disable owns its targets even if the first submission is congested.
+    protective_mask: u64,
+    enable: Option<((u64, u64), usize)>,
+}
+
+impl ReleaseState {
+    pub(super) fn new(dof: usize) -> Self {
+        Self {
+            io: None,
+            used: ReleaseIoUsed {
+                rx: 0,
+                tx: 0,
+                rx_drained: false,
+            },
+            protective_attempts: 0,
+            debt: vec![None; dof],
+            protective_mask: 0,
+            enable: None,
+        }
+    }
+}
+
+impl<C: CanTransport> RobStrideArmDriver<C> {
+    pub(super) fn rt_available(&self) -> bool {
+        (1..=crate::rt_core::mailbox::MAX_DOF).contains(&self.motor_ids.len())
+            && self.can.supports_nonblocking_rt()
+            && self.can.supports_bounded_flush()
+            && self.can.flush_is_noop()
+    }
+
+    pub(super) fn rt_active(&self) -> bool {
+        self.rt.io.is_some()
+    }
+
+    fn axis_mask(&self) -> u64 {
+        (1_u64 << self.motor_ids.len()) - 1
+    }
+
+    fn hold_debt(&self) -> u64 {
+        self.rt
+            .debt
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (axis, since)| {
+                mask | (u64::from(since.is_some()) << axis)
+            })
+    }
+
+    fn rt_authorize(&self, output: Output) -> Result<(), ArmDriverError> {
+        match output {
+            Output::Motion(stamp) => self.strict_stop_check(Some(stamp)),
+            Output::Hold(stamp) => crate::driver::common::stop::check_stop(
+                || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                Some(stamp),
+                || self.current_stop_stamp(),
+            ),
+            Output::Disable { kind, stamp, park } => {
+                if park {
+                    self.strict_stop_check(Some(stamp))?;
+                }
+
+                if let DisableKind::DisableRequested { started_at } = kind {
+                    self.check_disable_requested(started_at)?;
+                    crate::driver::common::stop::check_stop(
+                        || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                        Some(stamp),
+                        || self.current_stop_stamp(),
+                    )?;
+                    if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
+                        return Err(TransportError::Timeout.into());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rt_submit(&mut self, frame: &CanFrame, output: Output) -> Result<bool, ArmDriverError> {
+        self.rt_authorize(output)?;
+        let Some(io) = self.rt.io else {
+            return Err(ArmDriverError::ProtocolStatic("no active RT release"));
+        };
+        let protective = matches!(
+            output,
+            Output::Disable {
+                kind: DisableKind::DisableProtective { .. },
+                ..
+            }
+        );
+        if protective {
+            if self.rt.protective_attempts >= self.motor_ids.len() as u16 {
+                return Ok(false);
+            }
+        } else if self.rt.used.tx - self.rt.protective_attempts >= io.tx_remaining
+            || self.now() >= io.tx_cutoff
+        {
+            return Ok(false);
+        }
+
+        // Recheck after allowance and any backend recovery work.
+        self.rt_authorize(output)?;
+        if !protective && self.now() >= io.tx_cutoff {
+            return Ok(false);
+        }
+        self.rt.used.tx += 1;
+        self.rt.protective_attempts += u16::from(protective);
+        match self.can.transmit(frame) {
+            Ok(()) => Ok(true),
+            Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub(super) fn rt_motion(
+        &mut self,
+        targets: &[JointTarget],
+    ) -> Result<TxBatchOutcome, ArmDriverError> {
+        self.rt_check_targets(targets)?;
+        let stamp = self.current_stop_stamp();
+        self.strict_stop_check(Some(stamp))?;
+        if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
+            return Ok(TxBatchOutcome::Deferred {
+                pending: targets.len(),
+            });
+        }
+        for (axis, target) in targets.iter().enumerate() {
+            if self.disable_dispatched_mask & (1 << axis) != 0 {
+                return Err(ArmDriverError::ProtocolStatic(
+                    "motion targets a disabled axis",
+                ));
+            }
+            let frame = self.rt_target(axis, target, false);
+            let submitted = self.rt_submit(&frame, Output::Motion(stamp))?;
+            if !submitted {
+                return Ok(TxBatchOutcome::Deferred {
+                    pending: targets.len() - axis,
+                });
+            }
+            self.rt_record_motion(axis);
+        }
+        Ok(TxBatchOutcome::Complete)
+    }
+
+    fn rt_check_targets(&self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
+        if targets.len() != self.motor_ids.len() {
+            return Err(ArmDriverError::JointCountMismatch {
+                expected: self.motor_ids.len(),
+                actual: targets.len(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn rt_hold_pass(
+        &mut self,
+        mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<(StopOutput, HoldPassReport), ArmDriverError> {
+        self.rt_check_targets(targets)?;
+        self.rt.enable = None;
+        let mut report = HoldPassReport::empty(targets.len());
+        let stamp = self.current_stop_stamp();
+        self.rt_authorize(Output::Hold(stamp))?;
+        let mask =
+            mask & self.axis_mask() & !(self.disable_dispatched_mask | self.rt.protective_mask);
+        let now = self.now();
+        let debt = self.hold_debt();
+        for (axis, since) in self.rt.debt.iter_mut().enumerate() {
+            let bit = 1 << axis;
+            if mask & bit == 0 {
+                *since = None;
+            } else if debt & mask == 0 {
+                *since = Some(now);
+            }
+        }
+        let mut sent = 0;
+        while let Some((axis, since)) = self
+            .rt
+            .debt
+            .iter()
+            .enumerate()
+            .filter_map(|(axis, since)| since.map(|since| (axis, since)))
+            .min_by_key(|&(axis, since)| (since, axis))
+        {
+            if self.since(since) >= STALL_LIMIT {
+                report.outcome = TxBatchOutcome::Expired {
+                    dropped: 1,
+                    pending: self.hold_debt().count_ones() as usize - 1,
+                };
+                return Ok((StopOutput::Stalled { axis: axis as u8 }, report));
+            }
+            let fresh = self.fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+            let mut target = targets[axis].clone();
+            if !target.position.is_finite() {
+                let Some(position) = fresh else {
+                    report.joint_status[axis] = JointHoldStatus::UnheldNoFreshFeedback;
+                    break;
+                };
+                target.position = position;
+            }
+            let frame = self.rt_target(axis, &target, true);
+            if !self.rt_submit(&frame, Output::Hold(stamp))? {
+                break;
+            }
+            self.rt.debt[axis] = None;
+            self.rt_record_motion(axis);
+            sent |= 1 << axis;
+            report.sent_any = true;
+            report.joint_status[axis] = if fresh.is_some() {
+                JointHoldStatus::Held
+            } else {
+                JointHoldStatus::HeldStaleTarget
+            };
+        }
+        let unsent_mask = self.hold_debt();
+        if unsent_mask == 0 {
+            Ok((StopOutput::Sent { mask: sent }, report))
+        } else {
+            report.outcome = TxBatchOutcome::Deferred {
+                pending: unsent_mask.count_ones() as usize,
+            };
+            Ok((StopOutput::Deferred { unsent_mask }, report))
+        }
+    }
+
+    pub(super) fn rt_begin_torque(
+        &mut self,
+        enabled: bool,
+        rx: u16,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if !enabled {
+            return self.rt_disable(
+                DisableKind::DisableRequested {
+                    started_at: self.now(),
+                },
+                rx,
+                None,
+            );
+        }
+        let stamp = self.current_stop_stamp();
+        self.strict_stop_check(Some(stamp))?;
+        self.rt.enable = None;
+        if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
+            return Err(TransportError::WouldBlock.into());
+        }
+        self.rt.enable = Some((stamp, 0));
+        self.rt_service_enable(self.rt.io.expect("active release").tx_cutoff)
+    }
+
+    fn rt_service_enable(&mut self, deadline: Instant) -> Result<TorqueProgress, ArmDriverError> {
+        let Some((stamp, first)) = self.rt.enable.take() else {
+            return Err(ArmDriverError::ProtocolStatic(
+                "no torque transition pending",
+            ));
+        };
+        for axis in first..self.motor_ids.len() {
+            let frame = self.rt_torque_frame(axis, true);
+            self.strict_stop_check(Some(stamp))?;
+            if self.now() >= deadline || !self.rt_submit(&frame, Output::Motion(stamp))? {
+                self.rt.enable = Some((stamp, axis));
+                return Ok(TorqueProgress::Pending { wake: self.now() });
+            }
+            self.disable_dispatched_mask &= !(1 << axis);
+            self.rt_record_motion(axis);
+        }
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    pub(super) fn rt_disable(
+        &mut self,
+        kind: DisableKind,
+        rx: u16,
+        park: Option<Option<u64>>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt.enable = None;
+        let (estop, current) = self.current_stop_stamp();
+        let stamp = (estop, park.flatten().unwrap_or(current));
+        let park = park.is_some();
+        let protective = matches!(kind, DisableKind::DisableProtective { .. });
+        if protective {
+            self.rt.debt.fill(None);
+            self.rt.protective_mask = self.axis_mask();
+        } else if rx > 0 {
+            self.rt_intake(self.rt.io.expect("active release").tx_cutoff, rx)?;
+        }
+        for axis in 0..self.motor_ids.len() {
+            let bit = 1 << axis;
+            if self.disable_dispatched_mask & bit != 0 {
+                continue;
+            }
+            let frame = self.rt_torque_frame(axis, false);
+            if !self.rt_submit(&frame, Output::Disable { kind, stamp, park })? {
+                return Err(TransportError::WouldBlock.into());
+            }
+            self.disable_dispatched_mask |= bit;
+            self.rt.debt[axis] = None;
+        }
+        self.rt.protective_mask = 0;
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    pub(super) fn rt_poll_torque(
+        &mut self,
+        deadline: Instant,
+        _rx: u16,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if !self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic(
+                "no torque transition pending",
+            ));
+        }
+        self.rt_service_enable(deadline)
+    }
+
+    pub(super) fn rt_read_into(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        rx: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        let usage = self.rt_intake(deadline, rx)?;
+        out.clear();
+        out.extend_from_slice(&self.cached_states);
+        Ok(usage)
+    }
+}
+
+impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
+    fn rt_io_bounds(&self) -> RtIoBounds {
+        let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
+        exempt_tx[ExemptTxClass::ProtectiveDisable as usize] = ExemptTxBound {
+            max_attempts: self.motor_ids.len() as u16,
+            may_cross_cutoff: true,
+        };
+        RtIoBounds {
+            unit: IoUnit::CanFrame,
+            max_tx_per_release: MAX_TX,
+            max_rx_per_release: MAX_RX,
+            worst_unit_time: Duration::from_millis(1),
+            axis_watchdog: None,
+            stall_limit: STALL_LIMIT,
+            evidence_reads_required: 1,
+            exempt_tx,
+        }
+    }
+
+    fn begin_release(&mut self, mut io: ReleaseIo) {
+        if !self.rt_available() {
+            return;
+        }
+        io.tx_remaining = io.tx_remaining.min(MAX_TX);
+        io.rx_remaining = io.rx_remaining.min(MAX_RX);
+        self.begin_control_release(io.release_seq);
+        self.rt.io = Some(io);
+        self.rt.used = ReleaseIoUsed {
+            rx: 0,
+            tx: 0,
+            rx_drained: false,
+        };
+        self.rt.protective_attempts = 0;
+    }
+
+    fn end_release(&mut self) -> ReleaseIoUsed {
+        self.rt.io = None;
+        self.tx_release_deadline = None;
+        self.rt.used
+    }
+
+    fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
+        let count = out.len().min(self.motor_ids.len());
+        out[..count].fill(TorqueEvidence::UNKNOWN);
+        count
+    }
+
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        self.rt_hold_pass(self.axis_mask(), hold)
+            .map(|(output, _)| output)
+    }
+}
+
+impl<C: CanTransport> RobStrideArmDriver<C> {
+    fn rt_intake(&mut self, deadline: Instant, limit: u16) -> Result<(u16, bool), ArmDriverError> {
+        let io = self
+            .rt
+            .io
+            .ok_or(ArmDriverError::ProtocolStatic("no active RT release"))?;
+        let limit = limit.min(io.rx_remaining - self.rt.used.rx);
+        if limit == 0 {
+            return Ok((0, !self.rt.used.rx_drained));
+        }
+        let (count, drained, error) =
+            self.drain_rx_bounded(limit.into(), Some(deadline), Duration::from_millis(2));
+        self.rt.used.rx += count;
+        self.rt.used.rx_drained = drained;
+        Ok((count, !drained && !error))
+    }
+
+    fn rt_target(&self, axis: usize, target: &JointTarget, hold: bool) -> CanFrame {
+        robstride::build_mit_frame(
+            self.motor_ids[axis],
+            target.position,
+            if hold {
+                0.0
+            } else {
+                target.velocity.unwrap_or(0.0)
+            },
+            target.kp.unwrap_or(self.default_kp),
+            target.kd.unwrap_or(self.default_kd),
+            target.torque.unwrap_or(0.0),
+            &self.limits,
+        )
+    }
+
+    fn rt_torque_frame(&self, axis: usize, enabled: bool) -> CanFrame {
+        let id = self.motor_ids[axis];
+        if enabled {
+            robstride::build_enable_frame(id, self.master_id)
+        } else {
+            robstride::build_stop_frame(id, self.master_id)
+        }
+    }
+
+    fn rt_record_motion(&mut self, axis: usize) {
+        let write_done = self.now();
+        let (rx_clock, offset) = self.capture_rx_clock_sample(write_done);
+        self.rest_pose_window[axis].reset();
+        if self.rest_envelope.is_some_and(|e| e.is_arm_joint(axis)) {
+            self.whole_arm_rest_window.reset();
+        }
+        self.rest_pose_boundary[axis] = Some(RestPoseBoundary {
+            write_done,
+            write_done_rx_clock: Some(rx_clock),
+            write_done_offset_ns: offset,
+        });
+    }
+
+    pub(super) fn rt_clear_fault(&mut self, deadline: Instant) -> Result<(), ArmDriverError> {
+        if !self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic("no active RT release"));
+        }
+        let started_at = self.now();
+        self.rt_intake(deadline, MAX_RX)?;
+        let kind = DisableKind::DisableRequested { started_at };
+        let stamp = self.current_stop_stamp();
+        for axis in 0..self.motor_ids.len() {
+            if self.now() >= deadline {
+                return Err(TransportError::Timeout.into());
+            }
+            let frame = robstride::build_clear_fault_frame(self.motor_ids[axis], self.master_id);
+            if !self.rt_submit(
+                &frame,
+                Output::Disable {
+                    kind,
+                    stamp,
+                    park: false,
+                },
+            )? {
+                return Err(TransportError::WouldBlock.into());
+            }
+            // Fault clear uses the stop command and can disable torque.
+            self.disable_dispatched_mask |= 1 << axis;
+            self.rt.debt[axis] = None;
+        }
+        Ok(())
+    }
+}
