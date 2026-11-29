@@ -14,6 +14,7 @@ use crate::transport::{TransportError, MAX_REALTIME_MONOTONIC_OFFSET_DRIFT_NS};
 pub mod ext;
 pub mod zero_offset;
 pub mod handshake;
+pub mod rt_contract;
 pub(crate) mod common;
 pub(crate) mod bus_servo;
 pub use bus_servo::FashionStarArmDriver;
@@ -2780,6 +2781,8 @@ pub trait ArmDriver: Send {
     // Capability extensions (src/driver/ext.rs). Drivers override the pair for each
     // extension they implement; owners call the `dyn ArmDriver` getters (`drv.tx()`, ...).
     /// [`BoundedTxExt`] of this driver; `None` = the trait's default bodies ([`NoExt`]).
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { None }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { None }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { None }
     fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { None }
     /// [`ModeSwitchExt`] of this driver; `None` = the trait's default bodies ([`NoExt`]).
