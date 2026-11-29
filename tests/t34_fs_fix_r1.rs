@@ -50,6 +50,7 @@ impl DriverClock for ParseClock {
 struct Line {
     clock: ParseClock,
     tick_during_parse: bool,
+    advance_on_empty: Option<Duration>,
     input: Vec<u8>,
     next_release: Vec<u8>,
     delay_replies: bool,
@@ -92,6 +93,11 @@ impl Line {
         let n = out.len().min(self.input.len());
         out[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
+        if n == 0 {
+            if let Some(elapsed) = self.advance_on_empty.take() {
+                self.clock.clock.advance(elapsed);
+            }
+        }
         if n != 0 && self.tick_during_parse {
             self.tick_during_parse = false;
             self.clock.reads_until_tick.store(3, Ordering::SeqCst);
@@ -166,6 +172,7 @@ fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
                 reads_until_tick: Arc::new(AtomicUsize::new(0)),
             },
             tick_during_parse: false,
+            advance_on_empty: None,
             input: Vec::new(),
             next_release: Vec::new(),
             delay_replies: false,
@@ -216,7 +223,6 @@ fn six_axis_default_cadence_confirms_rest_with_local_echo() {
     let (mut driver, clock, stop) = rig(6);
     driver.transport_mut().angle = Some(0);
     driver.transport_mut().echo = true;
-    driver.transport_mut().delay_replies = true;
     driver.set_stopped_disable_gate(StoppedDisableGate {
         safety_stopped: Arc::new(AtomicBool::new(true)),
         has_resting_pose: true,
@@ -232,16 +238,14 @@ fn six_axis_default_cadence_confirms_rest_with_local_echo() {
         let (rx, _) = driver
             .read_joint_states_budgeted(&mut states, cutoff, 16)
             .unwrap();
+        driver.service_post_output().unwrap();
         let used = driver.end_release();
-        let expected_rx = if seq == 1 { 0 } else { 6 };
-        assert_eq!((used.tx, used.rx, rx), (3, expected_rx, expected_rx));
-        assert_ne!(
-            driver.rest_pose_gate_status(),
-            RestPoseGateStatus::Confirmed
+        assert_eq!((used.tx, used.rx, rx), (4, 8, 0));
+        assert_eq!(
+            driver.rest_pose_gate_status() == RestPoseGateStatus::Confirmed,
+            seq >= 5
         );
         clock.advance(Duration::from_millis(20));
-        let line = driver.transport_mut();
-        line.input.append(&mut line.next_release);
     }
     let cutoff = begin(&mut driver, &clock, 7, tx);
     driver
@@ -260,10 +264,10 @@ fn six_axis_default_cadence_confirms_rest_with_local_echo() {
             .unwrap(),
         TorqueProgress::Done(TorqueOutcome::Unconfirmed),
     );
-    assert_eq!(driver.end_release().tx, 9);
+    assert_eq!(driver.end_release().tx, 6);
     let frames = &driver.transport().delivered;
     assert_eq!(
-        &frames[21..],
+        &frames[24..],
         &(1..=6)
             .map(|id| wire::build_set_torque(id, false))
             .collect::<Vec<_>>()
@@ -299,8 +303,9 @@ fn feedback_budget_preserves_complete_six_axis_motion() {
         driver.write_joint_targets_bounded(&motion).unwrap(),
         TxBatchOutcome::Complete
     );
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 9);
-    for (axis, frame) in driver.transport().delivered[3..].iter().enumerate() {
+    for (axis, frame) in driver.transport().delivered[..6].iter().enumerate() {
         assert_eq!(
             *frame,
             wire::build_set_angle(axis as u8 + 1, wire::rad_to_tenth_deg(0.2), 20, 1000)
@@ -364,15 +369,16 @@ fn missing_hold_pose_can_be_polled_and_expired_replies_are_discarded() {
     let (mut driver, clock, _) = rig(2);
     let hold = [JointTarget::position(f32::NAN), JointTarget::position(0.0)];
     let cutoff = begin(&mut driver, &clock, 1, 2);
+    let mut states = Vec::with_capacity(2);
+    driver
+        .read_joint_states_budgeted(&mut states, cutoff, 16)
+        .unwrap();
     let report = driver.write_measured_hold_masked(1, &hold).unwrap();
     assert_eq!(
         &report.joint_status[..2],
         &[JointHoldStatus::UnheldNoFreshFeedback; 2]
     );
-    let mut states = Vec::with_capacity(2);
-    driver
-        .read_joint_states_budgeted(&mut states, cutoff, 16)
-        .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
     assert_eq!(driver.transport().delivered, [wire::build_query_angle(1)]);
 
@@ -404,10 +410,11 @@ fn missing_hold_pose_can_be_polled_and_expired_replies_are_discarded() {
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
-    assert_eq!(driver.transport().delivered[2], wire::build_query_angle(2));
+    assert_eq!(driver.transport().delivered[2], wire::build_query_angle(1));
     clock.advance(Duration::from_millis(100));
-    driver.transport_mut().input.extend(angle_reply(2, 700));
+    driver.transport_mut().input.extend(angle_reply(1, 700));
     let cutoff = begin(&mut driver, &clock, 4, 0);
     assert_eq!(
         driver
@@ -416,8 +423,8 @@ fn missing_hold_pose_can_be_polled_and_expired_replies_are_discarded() {
             .0,
         1
     );
-    assert_eq!(states[1].position, 0.0);
-    assert_eq!(driver.feedback_ages()[1], None);
+    assert_eq!(states[0].position, wire::tenth_deg_to_rad(200));
+    assert_eq!(driver.feedback_ages()[0], Some(Duration::from_millis(100)));
     assert_eq!(driver.end_release().rx, 1);
 }
 
@@ -425,15 +432,21 @@ fn missing_hold_pose_can_be_polled_and_expired_replies_are_discarded() {
 fn angle_expiry_and_feedback_use_the_same_parse_timestamp() {
     let (mut driver, clock, _) = rig(1);
     driver.transport_mut().angle = Some(500);
+    driver.transport_mut().delay_replies = true;
     let cutoff = begin(&mut driver, &clock, 1, 1);
     let mut states = Vec::with_capacity(1);
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
 
     clock.advance(Duration::from_millis(99));
     driver.transport_mut().tick_during_parse = true;
+    {
+        let line = driver.transport_mut();
+        line.input.append(&mut line.next_release);
+    }
     let cutoff = begin(&mut driver, &clock, 2, 0);
     assert_eq!(
         driver
@@ -452,11 +465,13 @@ fn angle_expiry_and_feedback_use_the_same_parse_timestamp() {
 #[test]
 fn expired_truncated_angle_reply_does_not_block_future_polling() {
     let (mut driver, clock, _) = rig(2);
+    driver.transport_mut().delay_replies = true;
     let cutoff = begin(&mut driver, &clock, 1, 1);
     let mut states = Vec::with_capacity(2);
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
 
     driver
@@ -473,9 +488,14 @@ fn expired_truncated_angle_reply_does_not_block_future_polling() {
             .0,
         0
     );
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
     assert_eq!(driver.transport().delivered[1], wire::build_query_angle(2));
 
+    {
+        let line = driver.transport_mut();
+        line.input.append(&mut line.next_release);
+    }
     let cutoff = begin(&mut driver, &clock, 3, 0);
     assert_eq!(
         driver
@@ -493,11 +513,13 @@ fn expired_truncated_angle_reply_does_not_block_future_polling() {
 #[test]
 fn expired_servo_id_is_not_reused_before_a_successful_fence() {
     let (mut driver, clock, _) = rig(1);
+    driver.transport_mut().delay_replies = true;
     let cutoff = begin(&mut driver, &clock, 1, 1);
     let mut states = Vec::with_capacity(1);
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
 
     clock.advance(Duration::from_millis(100));
@@ -506,6 +528,7 @@ fn expired_servo_id_is_not_reused_before_a_successful_fence() {
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.transport().recoveries, 1);
     assert_eq!(driver.end_release().tx, 0);
 
@@ -522,9 +545,14 @@ fn expired_servo_id_is_not_reused_before_a_successful_fence() {
         1
     );
     assert_eq!(driver.feedback_ages()[0], None);
+    driver.service_post_output().unwrap();
     assert_eq!(driver.transport().recoveries, 2);
     assert_eq!(driver.end_release().tx, 1);
 
+    {
+        let line = driver.transport_mut();
+        line.input.append(&mut line.next_release);
+    }
     let cutoff = begin(&mut driver, &clock, 4, 0);
     assert_eq!(
         driver
@@ -541,15 +569,21 @@ fn expired_servo_id_is_not_reused_before_a_successful_fence() {
 fn completed_servo_id_waits_for_fence_and_discards_delayed_duplicate() {
     let (mut driver, clock, _) = rig(1);
     driver.transport_mut().angle = Some(200);
+    driver.transport_mut().delay_replies = true;
     let cutoff = begin(&mut driver, &clock, 1, 1);
     let mut states = Vec::with_capacity(1);
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
 
     clock.advance(Duration::from_millis(20));
     driver.transport_mut().recovery_ready = false;
+    {
+        let line = driver.transport_mut();
+        line.input.append(&mut line.next_release);
+    }
     let cutoff = begin(&mut driver, &clock, 2, 1);
     assert_eq!(
         driver
@@ -559,6 +593,7 @@ fn completed_servo_id_waits_for_fence_and_discards_delayed_duplicate() {
         1
     );
     assert_eq!(states[0].position, wire::tenth_deg_to_rad(200));
+    driver.service_post_output().unwrap();
     assert_eq!(driver.transport().recoveries, 1);
     assert_eq!(driver.end_release().tx, 0);
 
@@ -579,10 +614,15 @@ fn completed_servo_id_waits_for_fence_and_discards_delayed_duplicate() {
     );
     assert_eq!(states[0].position, wire::tenth_deg_to_rad(200));
     assert_eq!(driver.feedback_ages()[0], Some(Duration::from_millis(20)));
-    assert!(driver.transport().next_release.is_empty());
+    driver.service_post_output().unwrap();
+    assert_eq!(driver.transport().next_release, angle_reply(1, 400));
     assert_eq!(driver.transport().recoveries, 2);
     assert_eq!(driver.end_release().tx, 1);
 
+    {
+        let line = driver.transport_mut();
+        line.input.append(&mut line.next_release);
+    }
     let cutoff = begin(&mut driver, &clock, 4, 0);
     assert_eq!(
         driver
@@ -604,6 +644,7 @@ fn unavailable_clean_line_fence_allows_hold_and_protective_disable() {
     driver
         .read_joint_states_budgeted(&mut states, cutoff, 16)
         .unwrap();
+    driver.service_post_output().unwrap();
     assert_eq!(driver.end_release().tx, 1);
 
     driver.transport_mut().recovery_ready = false;
@@ -613,9 +654,12 @@ fn unavailable_clean_line_fence_allows_hold_and_protective_disable() {
             .read_joint_states_budgeted(&mut states, cutoff, 16)
             .unwrap()
             .0,
-        1
+        0
     );
+    driver.service_post_output().unwrap();
     assert_eq!(driver.transport().recoveries, 1);
+    assert_eq!(driver.end_release().tx, 0);
+    begin(&mut driver, &clock, 3, 1);
     assert_eq!(
         driver
             .write_stop_hold(&[JointTarget::position(0.25)])
@@ -702,4 +746,20 @@ fn replaced_release_and_motion_short_write_use_only_whole_authorized_hold() {
             wire::build_set_angle(2, wire::rad_to_tenth_deg(-0.3), 20, 1000),
         ]
     );
+}
+
+#[test]
+fn startup_status_recovery_rechecks_cutoff_after_empty_read() {
+    let (mut driver, clock, _) = rig(1);
+    driver.transport_mut().status = true;
+    let budget = Duration::from_millis(10);
+    assert!(!driver.probe_hardware_disarmed_until(clock.now() + budget));
+    assert_eq!(driver.transport().delivered, [wire::build_query_status(1)]);
+
+    driver.transport_mut().advance_on_empty = Some(budget);
+    let cutoff = clock.now() + budget;
+    assert!(!driver.probe_hardware_disarmed_until(cutoff));
+    assert_eq!(clock.now(), cutoff);
+    assert_eq!(driver.transport().recoveries, 0);
+    assert_eq!(driver.transport().attempts, [wire::build_query_status(1)]);
 }

@@ -25,6 +25,7 @@ struct Line {
     recoveries: usize,
     read_calls: usize,
     abort_on_write: Option<Arc<AtomicBool>>,
+    status_reply: Option<u8>,
 }
 
 impl Transport for Line {
@@ -78,6 +79,16 @@ impl Line {
         }
         assert_eq!(&packet[..2], &wire::FASHIONSTAR_REQUEST_HEADER);
         self.delivered.push(packet.to_vec());
+        if packet[2] == wire::CMD_QUERY_STATUS {
+            if let Some(status) = self.status_reply {
+                self.reads.push_back(wire::build_packet_with_header(
+                    FASHIONSTAR_RESPONSE_HEADER,
+                    packet[4],
+                    wire::CMD_QUERY_STATUS,
+                    &[0, 0, 20, 0, 0, status],
+                ));
+            }
+        }
         Ok(packet.len())
     }
 
@@ -109,6 +120,7 @@ fn rig() -> (Driver, MockClock) {
             recoveries: 0,
             read_calls: 0,
             abort_on_write: None,
+            status_reply: None,
         },
         vec![1, 2],
     )
@@ -187,10 +199,10 @@ fn fashionstar_short_write_fences_whole_hold_and_cutoff() {
     );
     assert_eq!(
         driver.write_stop_hold(&new_hold).unwrap(),
-        StopOutput::Sent { mask: 2 }
+        StopOutput::Sent { mask: 3 }
     );
-    assert_eq!(driver.end_release().tx, 1);
-    assert_eq!(driver.transport().attempts.len(), 3);
+    assert_eq!(driver.end_release().tx, 2);
+    assert_eq!(driver.transport().attempts.len(), 4);
 }
 
 #[test]
@@ -205,6 +217,7 @@ fn fashionstar_fragmentation_echo_and_stale_status_do_not_confirm() {
             .unwrap(),
         (0, false)
     );
+    driver.service_post_output().unwrap();
     let used = driver.end_release();
     assert_eq!((used.tx, used.rx), (1, 0));
 
@@ -246,7 +259,10 @@ fn fashionstar_fragmentation_echo_and_stale_status_do_not_confirm() {
             wire::CMD_QUERY_STATUS,
             &[0, 0, 20, 0, 0, status],
         );
-        driver.transport_mut().reads.extend([reply.clone(), reply]);
+        let line = driver.transport_mut();
+        line.reads.push_back(reply);
+        line.status_reply = Some(status);
+        line.recovery_ready = true;
         assert!(!driver.probe_hardware_disarmed_until(cutoff));
         unknown(&driver, 2);
     }
