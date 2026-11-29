@@ -34,13 +34,30 @@ pub(super) fn stamp(val: &mut Value) -> bool {
     typed
 }
 
-/// Serializes a telemetry observation with `boot_id` as its first key.
+/// Serializes a telemetry observation with `boot_id` as its first key into one buffer: the prefix
+/// `{"boot_id":"…"` is written first, the observation object is serialized right after it, and its
+/// opening `{` is overwritten with `,` (removed for an empty object). No second frame-sized copy.
 pub(super) fn observation_text(obs: &ArmObservation) -> Option<String> {
-    let text = serde_json::to_string(obs).ok()?;
-    let body = text.strip_prefix('{')?;
-    let sep = if body.starts_with('}') { "" } else { "," };
-    Some(format!("{{\"boot_id\":\"{}\"{sep}{body}", boot_id_hex()))
+    let id = boot_id_hex();
+    let mut buf = Vec::with_capacity(OBS_CAPACITY_HINT);
+    buf.extend_from_slice(b"{\"boot_id\":\"");
+    buf.extend_from_slice(id.as_bytes());
+    buf.push(b'"');
+    let at = buf.len();
+    serde_json::to_writer(&mut buf, obs).ok()?;
+    if buf.get(at) != Some(&b'{') {
+        return None;
+    }
+    if buf.get(at + 1) == Some(&b'}') {
+        buf.remove(at);
+    } else {
+        buf[at] = b',';
+    }
+    String::from_utf8(buf).ok()
 }
+
+/// Initial buffer size for one telemetry frame (about 1.9 KB on the mock B601-DM, more with detections).
+const OBS_CAPACITY_HINT: usize = 4096;
 
 #[cfg(test)]
 mod tests {

@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio_tungstenite::connect_async;
 
-use armd::model::ArmConfig;
+use armd::model::{ArmConfig, ArmObservation};
 use armd::rt_core::broker::BootId;
 use armd::ArmSupervisor;
 use common::{TestSocket, INSPECT};
@@ -26,15 +26,19 @@ fn assert_boot_id(v: &Value) {
     assert_eq!(id, expected_boot_id());
 }
 
-async fn next_frame(ws: &mut TestSocket) -> Value {
-    let text = tokio::time::timeout(Duration::from_secs(3), ws.next())
+async fn next_text(ws: &mut TestSocket) -> String {
+    tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
         .expect("timed out waiting for a frame")
         .unwrap()
         .unwrap()
         .into_text()
-        .unwrap();
-    serde_json::from_str(&text).unwrap()
+        .unwrap()
+        .to_string()
+}
+
+async fn next_frame(ws: &mut TestSocket) -> Value {
+    serde_json::from_str(&next_text(ws).await).unwrap()
 }
 
 /// First untyped frame on a read-only socket (no lease requested).
@@ -64,6 +68,20 @@ async fn boot_id_on_observations_and_lease_replies_stable_across_reconnects() {
         let v = first_observation(&mut viewer).await;
         assert_boot_id(&v);
     }
+
+    // Telemetry wire bytes: `{"boot_id":"…",` followed by exactly the observation's own serialization
+    // minus its opening brace (the frame is the plain observation with one key prepended).
+    let prefix = format!("{{\"boot_id\":\"{}\",", expected_boot_id());
+    let text = loop {
+        let t = next_text(&mut viewer).await;
+        if serde_json::from_str::<Value>(&t).unwrap().get("type").is_none() {
+            break t;
+        }
+    };
+    let rest = text.strip_prefix(&prefix).unwrap_or_else(|| panic!("telemetry frame does not start with {prefix}: {text}"));
+    let plain = format!("{{{rest}");
+    let obs: ArmObservation = serde_json::from_str(&plain).unwrap();
+    assert_eq!(serde_json::to_string(&obs).unwrap(), plain, "telemetry frame differs from the observation's serialization");
 
     // A second client is refused the lease: the rejection carries the id.
     let rej = common::ws_reply(
