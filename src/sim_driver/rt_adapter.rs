@@ -1,0 +1,208 @@
+use super::{KEEPALIVE, SendGate, SimArmDriver, send_nonblocking};
+use crate::driver::rt_contract::{
+    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
+    StopOutput, TorqueEvidence, TorqueReg,
+};
+use crate::driver::{ArmDriverError, HoldPassReport, JointTarget};
+use crate::rt_core::mailbox::MAX_DOF;
+use crate::torque::MotorWriteOutcome;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const STALL_LIMIT: Duration = Duration::from_millis(45);
+const MAX_TX: u16 = 3;
+
+pub(super) struct Release {
+    io: ReleaseIo,
+    tx: u16,
+    requested_disable: bool,
+    protective_disable: bool,
+    stop_called: bool,
+}
+
+pub(super) fn axis_mask(dof: usize) -> u64 {
+    (1u64 << dof.min(MAX_DOF)) - 1
+}
+
+impl SimArmDriver {
+    /// Sole owner-side UDP send boundary. The RX thread has its own writer permit.
+    pub(super) fn submit_owner_datagram(
+        &mut self,
+        command: bool,
+        gate: SendGate,
+    ) -> Result<MotorWriteOutcome, ArmDriverError> {
+        if (self.writer.is_rt() || self.release.is_some()) && !self.writer.owner_ready() {
+            return Err(ArmDriverError::TxDeferred { pending: 1 });
+        }
+
+        let now = Instant::now();
+        if let Some(release) = &mut self.release {
+            match gate {
+                SendGate::DisableRequested { .. } if !release.requested_disable => {
+                    release.requested_disable = true;
+                }
+                SendGate::DisableProtective { .. } if !release.protective_disable => {
+                    release.protective_disable = true;
+                }
+                SendGate::DisableRequested { .. } | SendGate::DisableProtective { .. } => {
+                    return Err(ArmDriverError::TxDeferred { pending: 1 });
+                }
+                SendGate::Target | SendGate::Enable => {
+                    if release.tx >= release.io.tx_remaining.min(MAX_TX)
+                        || now >= release.io.tx_cutoff
+                        || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
+                    {
+                        return Err(ArmDriverError::TxDeferred { pending: 1 });
+                    }
+                    release.tx += 1;
+                }
+            }
+        } else if command
+            && matches!(gate, SendGate::Target | SendGate::Enable)
+            && self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)
+        {
+            return Err(ArmDriverError::Transport(
+                crate::transport::TransportError::Timeout,
+            ));
+        }
+
+        #[cfg(feature = "testing")]
+        {
+            self.test_owner_send_attempts += 1;
+        }
+        let bytes = if command {
+            &self.tx_buf
+        } else {
+            &self.keepalive_bytes
+        };
+        #[cfg(any(test, feature = "testing"))]
+        let outcome = if std::mem::take(&mut self.test_defer_next_datagram) {
+            MotorWriteOutcome::Deferred
+        } else {
+            send_nonblocking(&self.socket, bytes)
+        };
+        #[cfg(not(any(test, feature = "testing")))]
+        let outcome = send_nonblocking(&self.socket, bytes);
+        self.last_send_ms.store(
+            now.duration_since(self.epoch).as_millis() as u64,
+            Ordering::Relaxed,
+        );
+        Ok(outcome)
+    }
+
+    pub(super) fn maybe_send_keepalive(&mut self) {
+        if !self.writer.owner_ready() {
+            return;
+        }
+        let elapsed_ms = self.epoch.elapsed().as_millis() as u64;
+        if elapsed_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed))
+            >= KEEPALIVE.as_millis() as u64
+            && self.submit_owner_datagram(false, SendGate::Target).is_ok()
+        {
+            self.owner_keepalives_sent += 1;
+        }
+    }
+
+    fn stop_output(&mut self, requested: u64, sent: u64) -> StopOutput {
+        let unsent = requested & !sent;
+        let now = Instant::now();
+        let mut stalled_axis = None;
+        for (axis, since) in self.stop_unsent_since.iter_mut().enumerate() {
+            if unsent & (1 << axis) == 0 {
+                *since = None;
+            } else if now.duration_since(*since.get_or_insert(now)) >= STALL_LIMIT {
+                stalled_axis.get_or_insert(axis as u8);
+            }
+        }
+        match stalled_axis {
+            Some(axis) => StopOutput::Stalled { axis },
+            None if unsent != 0 => StopOutput::Deferred {
+                unsent_mask: unsent,
+            },
+            None => StopOutput::Sent { mask: sent },
+        }
+    }
+}
+
+impl RtDriverExt for SimArmDriver {
+    fn rt_io_bounds(&self) -> RtIoBounds {
+        let mut exempt_tx = [ExemptTxBound::default(); ExemptTxClass::COUNT];
+        for class in [
+            ExemptTxClass::RequestedDisable,
+            ExemptTxClass::ProtectiveDisable,
+        ] {
+            exempt_tx[class as usize] = ExemptTxBound {
+                max_attempts: 1,
+                may_cross_cutoff: true,
+            };
+        }
+        RtIoBounds {
+            unit: IoUnit::UdpPacket,
+            max_tx_per_release: MAX_TX,
+            max_rx_per_release: 0,
+            // Provisional owner sizing for one nonblocking local UDP submission.
+            worst_unit_time: Duration::from_millis(1),
+            axis_watchdog: None,
+            stall_limit: STALL_LIMIT,
+            evidence_reads_required: 1,
+            exempt_tx,
+        }
+    }
+
+    fn begin_release(&mut self, io: ReleaseIo) {
+        self.release = Some(Release {
+            io,
+            tx: 0,
+            requested_disable: false,
+            protective_disable: false,
+            stop_called: false,
+        });
+        self.refresh_from_rx();
+    }
+
+    fn end_release(&mut self) -> ReleaseIoUsed {
+        if self.release.as_ref().is_some_and(|release| {
+            release.tx == 0 && !release.requested_disable && !release.protective_disable
+        }) {
+            self.maybe_send_keepalive();
+        }
+        let release = self.release.take();
+        if release.as_ref().is_some_and(|release| !release.stop_called) {
+            self.stop_unsent_since.fill(None);
+        }
+        self.tx_release_deadline = None;
+        ReleaseIoUsed {
+            rx: 0,
+            tx: release.map_or(0, |release| release.tx),
+            rx_drained: true,
+        }
+    }
+
+    fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
+        let n = out.len().min(self.dof);
+        let evidence = self
+            .confirmed_torque()
+            .map_or(TorqueEvidence::UNKNOWN, |(state, at)| TorqueEvidence {
+                state: if state.enabled {
+                    TorqueReg::On
+                } else {
+                    TorqueReg::Off
+                },
+                request_seq: state.seq.max(state.enable_seq),
+                last_torque_tx_seq: state.enable_seq,
+                at: Some(at),
+                reads: 1,
+            });
+        out[..n].fill(evidence);
+        n
+    }
+
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        if let Some(release) = &mut self.release {
+            release.stop_called = true;
+        }
+        let mask = axis_mask(self.dof);
+        let (HoldPassReport { sent_any, .. }, packet_mask) = self.send_measured_hold(mask, hold)?;
+        Ok(self.stop_output(packet_mask, if sent_any { packet_mask } else { 0 }))
+    }
+}

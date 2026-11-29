@@ -26,3 +26,6 @@ mod stage2_feetech;
 mod stage3_so_arm101;
 
 mod rt_contract_conformance;
+
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+mod sim_rt_contract;

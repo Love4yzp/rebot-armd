@@ -1,0 +1,291 @@
+#![cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+
+use super::rt_contract_conformance::{Rig, assert_observed, zero_tx_allowance};
+
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use armd::driver::rt_contract::{
+    ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, StopOutput, TorqueEvidence, TorqueReg,
+};
+use armd::driver::{
+    ArmDriver, ArmDriverError, DisableKind, DisableProtectiveReason, JointTarget, TorqueOutcome,
+    TorqueProgress,
+};
+use armd::sim_driver::{SimArmDriver, SimCommand, SimMode, SimState};
+
+const DOF: usize = 3;
+
+struct Peer {
+    socket: UdpSocket,
+    driver_addr: SocketAddr,
+    state: SimState,
+}
+
+impl Peer {
+    fn connect() -> (Self, SimArmDriver) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let driver = SimArmDriver::connect(&socket.local_addr().unwrap().to_string(), DOF).unwrap();
+        let mut packet = [0u8; 4096];
+        let (_, driver_addr) = socket.recv_from(&mut packet).unwrap();
+        let peer = Self {
+            socket,
+            driver_addr,
+            state: SimState {
+                v: 2,
+                kind: "state".into(),
+                session: 8,
+                seq: 1,
+                applied_seq: 0,
+                enable_seq: 0,
+                modes: vec![SimMode::PosVel; DOF],
+                mode_seq: vec![0; DOF],
+                enabled: false,
+                q: vec![0.0; DOF],
+                dq: vec![0.0; DOF],
+                tau: vec![0.0; DOF],
+                temp: vec![30.0; DOF],
+                loads: None,
+                t: 0.0,
+            },
+        };
+        peer.publish();
+        wait_until(|| driver.is_feedback_valid());
+        (peer, driver)
+    }
+
+    fn publish(&self) {
+        self.socket
+            .send_to(&serde_json::to_vec(&self.state).unwrap(), self.driver_addr)
+            .unwrap();
+    }
+
+    fn command(&self) -> (SimCommand, serde_json::Value) {
+        let mut packet = [0u8; 4096];
+        loop {
+            let (n, _) = self.socket.recv_from(&mut packet).unwrap();
+            let cmd: SimCommand = serde_json::from_slice(&packet[..n]).unwrap();
+            if cmd.kind == "cmd" {
+                return (cmd, serde_json::from_slice(&packet[..n]).unwrap());
+            }
+        }
+    }
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !condition() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+impl Rig for SimArmDriver {
+    fn adapter(&mut self) -> &mut dyn armd::driver::rt_contract::RtDriverExt {
+        self.rt_ext_mut().unwrap()
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn attempted(&self) -> usize {
+        self.test_owner_send_attempts()
+    }
+}
+
+fn release(driver: &mut SimArmDriver, seq: u64, tx: u16, cutoff: Instant) {
+    driver.rt_ext_mut().unwrap().begin_release(ReleaseIo {
+        release_seq: seq,
+        tx_cutoff: cutoff,
+        rx_remaining: 0,
+        tx_remaining: tx,
+    });
+}
+
+fn end(driver: &mut SimArmDriver, tx: u16) {
+    assert_eq!(
+        driver.rt_ext_mut().unwrap().end_release(),
+        ReleaseIoUsed {
+            tx,
+            rx: 0,
+            rx_drained: true
+        }
+    );
+}
+
+fn hold() -> [JointTarget; DOF] {
+    std::array::from_fn(|i| JointTarget::position(0.1 * i as f32))
+}
+
+#[test]
+fn adapter_enforces_allowance_cutoff_backpressure_and_stop_priority() {
+    let (peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == armd::driver::RtWriterState::Confirmed);
+    let bounds = driver.rt_ext().unwrap().rt_io_bounds();
+    assert_eq!(
+        (
+            bounds.unit,
+            bounds.max_rx_per_release,
+            bounds.max_tx_per_release
+        ),
+        (IoUnit::UdpPacket, 0, 3)
+    );
+    for class in [
+        ExemptTxClass::RequestedDisable,
+        ExemptTxClass::ProtectiveDisable,
+    ] {
+        let bound = bounds.exempt_tx[class as usize];
+        assert!(bound.may_cross_cutoff);
+        assert_eq!(bound.max_attempts, 1);
+    }
+
+    let output = |driver: &mut SimArmDriver| {
+        driver
+            .rt_ext_mut()
+            .unwrap()
+            .write_stop_hold(&hold())
+            .unwrap()
+    };
+    zero_tx_allowance(&mut driver, &hold());
+    release(&mut driver, 2, 1, Instant::now());
+    assert_eq!(output(&mut driver), StopOutput::Deferred { unsent_mask: 7 });
+    end(&mut driver, 0);
+    release(&mut driver, 3, 1, Instant::now() + Duration::from_secs(1));
+    driver.test_defer_next_datagram();
+    assert_eq!(output(&mut driver), StopOutput::Deferred { unsent_mask: 7 });
+    end(&mut driver, 1);
+
+    std::thread::sleep(Duration::from_millis(25));
+    release(&mut driver, 4, 1, Instant::now() + Duration::from_secs(1));
+    let keepalives_before = driver.owner_keepalives_sent();
+    let mut received = Vec::with_capacity(DOF);
+    driver
+        .read_joint_states_budgeted(&mut received, Instant::now(), 0)
+        .unwrap();
+    assert_eq!(driver.owner_keepalives_sent(), keepalives_before);
+    assert_eq!(output(&mut driver), StopOutput::Sent { mask: 7 });
+    end(&mut driver, 1);
+    assert_eq!(driver.owner_keepalives_sent(), keepalives_before);
+    let (cmd, wire) = peer.command();
+    assert_eq!(cmd.seq, 2, "only one preceding socket attempt");
+    assert_eq!(cmd.enable, None);
+    assert_eq!(wire["hold_targets"].as_array().unwrap().len(), DOF);
+
+    release(&mut driver, 5, 1, Instant::now() + Duration::from_secs(1));
+    let report = driver.write_measured_hold_masked(0b101, &hold()).unwrap();
+    end(&mut driver, 1);
+    assert!(report.sent_any);
+    let (_, wire) = peer.command();
+    assert!(wire["hold_targets"][1].is_null());
+}
+
+#[test]
+fn adapter_disable_classes_each_get_one_attempt_past_cutoff() {
+    let (peer, mut driver) = Peer::connect();
+    driver.set_rt_mode(true);
+    wait_until(|| driver.rt_writer_state() == armd::driver::RtWriterState::Confirmed);
+    release(&mut driver, 1, 0, Instant::now());
+    let requested = DisableKind::DisableRequested {
+        started_at: Instant::now(),
+    };
+    let protective = DisableKind::DisableProtective {
+        reason: DisableProtectiveReason::Thermal,
+    };
+    driver.begin_disable_torque(requested).unwrap();
+    assert!(matches!(
+        driver.begin_disable_torque(requested),
+        Err(ArmDriverError::TxDeferred { .. })
+    ));
+    driver.begin_disable_torque(protective).unwrap();
+    assert!(matches!(
+        driver.begin_disable_torque(protective),
+        Err(ArmDriverError::TxDeferred { .. })
+    ));
+    end(&mut driver, 0);
+    assert_eq!(peer.command().0.enable, Some(false));
+    assert_eq!(peer.command().0.enable, Some(false));
+}
+
+#[test]
+fn torque_evidence_requires_the_specific_applied_command_and_session() {
+    let (mut peer, mut driver) = Peer::connect();
+    let evidence = |driver: &SimArmDriver| {
+        let mut out = [TorqueEvidence::UNKNOWN; DOF];
+        assert_eq!(driver.rt_ext().unwrap().torque_evidence_into(&mut out), DOF);
+        assert!(out.iter().all(|e| e.state == out[0].state));
+        out[0]
+    };
+    driver.begin_torque(true).unwrap();
+    let (lost, _) = peer.command();
+    assert_eq!(lost.session, Some(8));
+
+    // A later target was applied and the peer is already on. Neither fact confirms this enable.
+    peer.state.seq = 2;
+    peer.state.applied_seq = lost.seq + 1;
+    peer.state.enabled = true;
+    peer.state.q[0] = 0.2;
+    peer.publish();
+    wait_until(|| driver.fresh_measured_position_for(0, Duration::from_millis(200)) == Some(0.2));
+    assert_eq!(evidence(&driver).state, TorqueReg::Unknown);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    wait_until(|| {
+        assert!(Instant::now() < deadline);
+        matches!(
+            driver.poll_torque(deadline).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Unconfirmed)
+        )
+    });
+
+    driver.begin_torque(true).unwrap();
+    let (matched, _) = peer.command();
+    peer.state.seq = 3;
+    peer.state.applied_seq = matched.seq;
+    peer.state.enable_seq = matched.seq;
+    peer.publish();
+    wait_until(|| evidence(&driver).state == TorqueReg::On);
+    let matched_evidence = evidence(&driver);
+    assert_eq!(matched_evidence.last_torque_tx_seq, matched.seq);
+    assert_eq!(matched_evidence.request_seq, 3);
+    assert_observed(matched_evidence, TorqueReg::On, 1);
+
+    let retired = peer.state.clone();
+    peer.state.session = 9;
+    peer.state.seq = 1;
+    peer.state.applied_seq = 0;
+    peer.state.enable_seq = 0;
+    peer.state.enabled = false;
+    peer.publish();
+    wait_until(|| evidence(&driver).state == TorqueReg::Unknown);
+
+    let rejected = driver.rejected_datagrams();
+    peer.state = retired;
+    peer.state.seq += 1;
+    peer.publish();
+    wait_until(|| driver.rejected_datagrams() > rejected);
+    assert_eq!(evidence(&driver).state, TorqueReg::Unknown);
+}
+
+#[test]
+fn sim_mit_identity_readback_is_unsupported() {
+    let (_, mut driver) = Peer::connect();
+    let error = driver
+        .commissioning_mut()
+        .read_motor_identity(&[0])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("motor identity readback is not supported")
+    );
+}
+
+#[test]
+fn sim_mit_nonblocking_commissioning_is_unsupported() {
+    let (_, driver) = Peer::connect();
+    assert!(!driver.commissioning().supports_nonblocking_commissioning());
+}

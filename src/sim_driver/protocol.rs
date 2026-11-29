@@ -13,8 +13,17 @@ pub enum SimMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SimTarget {
-    PosVel { q: f32, vlim: f32 },
-    Mit { q: f32, dq: f32, kp: f32, kd: f32, tau: f32 },
+    PosVel {
+        q: f32,
+        vlim: f32,
+    },
+    Mit {
+        q: f32,
+        dq: f32,
+        kp: f32,
+        kd: f32,
+        tau: f32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,7 +82,10 @@ pub(super) fn decode_state(bytes: &[u8], dof: usize) -> Result<SimState, StateEr
                 kind: &'a str,
             }
             return Err(match serde_json::from_slice::<Header<'_>>(bytes) {
-                Ok(Header { v: 1, kind: "state" }) => StateError::V1,
+                Ok(Header {
+                    v: 1,
+                    kind: "state",
+                }) => StateError::V1,
                 _ => StateError::Invalid,
             });
         }
@@ -82,13 +94,16 @@ pub(super) fn decode_state(bytes: &[u8], dof: usize) -> Result<SimState, StateEr
         return Err(StateError::V1);
     }
     let arrays = [&state.q, &state.dq, &state.tau, &state.temp];
-    let basic_valid = state.v == PROTOCOL_VERSION && state.kind == "state"
+    let basic_valid = state.v == PROTOCOL_VERSION
+        && state.kind == "state"
         && state.session != 0
         && state.enable_seq <= state.applied_seq
         && state.modes.len() == dof
         && state.mode_seq.len() == dof
         && state.mode_seq.iter().all(|seq| *seq <= state.applied_seq)
-        && arrays.iter().all(|a| a.len() == dof && a.iter().all(|v| v.is_finite()));
+        && arrays
+            .iter()
+            .all(|a| a.len() == dof && a.iter().all(|v| v.is_finite()));
     if !basic_valid {
         return Err(StateError::Invalid);
     }

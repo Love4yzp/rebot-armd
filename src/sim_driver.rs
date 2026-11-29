@@ -39,7 +39,10 @@ const ENABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(80);
 const DISABLE_CONFIRM_TIMEOUT: Duration = Duration::from_millis(25);
 /// Velocity limit sent with POS_VEL targets, as the Damiao driver's default VLIM.
 const POS_VEL_VLIM: f32 = 2.0;
+mod rt_adapter;
 mod writer;
+use rt_adapter::Release;
+use crate::torque::MotorWriteOutcome;
 use writer::Writer;
 
 use crate::driver::RtWriterState;
@@ -191,6 +194,12 @@ pub struct SimArmDriver {
     stopped_disable_gate: Option<crate::driver::StoppedDisableGate>,
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
+    release: Option<Release>,
+    stop_unsent_since: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
+    #[cfg(any(test, feature = "testing"))]
+    test_defer_next_datagram: bool,
+    #[cfg(feature = "testing")]
+    test_owner_send_attempts: usize,
     /// Deterministic test hook invoked inside `send_ref` strictly after JSON serialization and
     /// immediately before the final E-stop send gate and socket transmit.
     before_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -276,6 +285,12 @@ impl SimArmDriver {
             estop_gate: None,
             stopped_disable_gate: None,
             tx_release_deadline: None,
+            release: None,
+            stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
+            #[cfg(any(test, feature = "testing"))]
+            test_defer_next_datagram: false,
+            #[cfg(feature = "testing")]
+            test_owner_send_attempts: 0,
             before_send_hook: None,
             last_shadow_sample: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -305,6 +320,14 @@ impl SimArmDriver {
 
     /// Count of keepalive polls transmitted by the RT owner thread.
     pub fn owner_keepalives_sent(&self) -> u64 { self.owner_keepalives_sent }
+
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn test_defer_next_datagram(&mut self) { self.test_defer_next_datagram = true; }
+
+    #[doc(hidden)]
+    #[cfg(feature = "testing")]
+    pub fn test_owner_send_attempts(&self) -> usize { self.test_owner_send_attempts }
 
     /// Test helper: cloneable handle to the internal RX shared mutex so another thread can hold
     /// it while RT releases execute (proving strictly non-blocking RT reads).
@@ -409,7 +432,7 @@ impl SimArmDriver {
         enable: Option<bool>,
         gate: SendGate,
         expected_stamp: Option<(u64, u64)>,
-    ) -> Result<u64, ArmDriverError> {
+    ) -> Result<(u64, MotorWriteOutcome), ArmDriverError> {
         let (stamp, _, incompatible) = self.rx_metadata();
         if incompatible {
             return Err(ArmDriverError::ProtocolStatic(UPDATE_PEER));
@@ -428,7 +451,8 @@ impl SimArmDriver {
             hold_targets: with_hold_targets.then_some(self.cmd_hold_targets.as_slice()),
         };
         self.tx_buf.clear();
-        let serialized = serde_json::to_writer(&mut self.tx_buf, &cmd).is_ok();
+        serde_json::to_writer(&mut self.tx_buf, &cmd)
+            .map_err(|_| ArmDriverError::ProtocolStatic("failed to encode simulator command"))?;
         if let Some(hook) = self.before_send_hook.as_ref() {
             hook();
         }
@@ -436,16 +460,10 @@ impl SimArmDriver {
         // the socket send.
         match gate {
             SendGate::Target => {
-                if self.tx_release_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    return Err(ArmDriverError::Transport(crate::transport::TransportError::Timeout));
-                }
                 self.estop_check()?;
                 stop::check_stop(|| false, expected_stamp, || self.current_stop_stamp())?;
             }
             SendGate::Enable => {
-                if self.tx_release_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                    return Err(ArmDriverError::Transport(crate::transport::TransportError::Timeout));
-                }
                 self.enable_estop_inhibited()?;
                 stop::check_stop(|| false, expected_stamp, || self.current_stop_stamp())?;
             }
@@ -454,79 +472,181 @@ impl SimArmDriver {
             }
             SendGate::DisableProtective { .. } => {}
         }
-        if self.writer.is_rt() && !self.writer.owner_ready() {
-            return Err(ArmDriverError::TxDeferred { pending: 1 });
-        }
+        let send_outcome = self.submit_owner_datagram(true, gate)?;
         self.seq = next_seq;
-        // Invalidate torque evidence BEFORE any torque-changing write that could reach the
-        // simulator (deferred/refused writes exited above and left `enable_seq` intact).
+        // Any UDP attempt invalidates the previous evidence. The owner publishes the new
+        // stamp before it can read evidence again, and RX only updates its separate snapshot.
         if enable.is_some() {
             self.enable_seq = next_seq;
             self.enable_session = session;
         }
-        if serialized {
-            // A lost datagram is equivalent to a lost CAN frame: the missing feedback,
-            // not the write error, is what the supervisor acts on (BUS_LOSS).
-            let send_outcome = send_nonblocking(&self.socket, &self.tx_buf);
-            self.last_send_ms.store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.shadow_staging.is_enabled() {
-                let now = Instant::now();
-                let write_kind = match (enable, with_hold_targets, with_targets, gate) {
-                    (Some(true), _, _, _) => Some(crate::torque::WriteKind::Enable),
-                    (Some(false), _, _, SendGate::DisableRequested { .. }) => {
-                        Some(crate::torque::WriteKind::DisableRequested)
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.shadow_staging.is_enabled() {
+            let now = Instant::now();
+            let write_kind = match (enable, with_hold_targets, with_targets, gate) {
+                (Some(true), _, _, _) => Some(crate::torque::WriteKind::Enable),
+                (Some(false), _, _, SendGate::DisableRequested { .. }) => {
+                    Some(crate::torque::WriteKind::DisableRequested)
+                }
+                (Some(false), _, _, SendGate::DisableProtective { .. }) => {
+                    Some(crate::torque::WriteKind::DisableProtective)
+                }
+                (None, true, _, _) => Some(crate::torque::WriteKind::Hold),
+                (None, false, true, _) => Some(crate::torque::WriteKind::Motion),
+                _ => None,
+            };
+            if let Some(kind) = write_kind {
+                let mut mask = crate::torque::ChannelMask::EMPTY;
+                let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
+                    crate::torque::MAX_CHANNELS];
+                let n = self.dof.min(crate::torque::MAX_CHANNELS);
+                for (i, slot) in outcomes.iter_mut().take(n).enumerate() {
+                    let include = !with_hold_targets
+                        || self.cmd_hold_targets.get(i).is_some_and(Option::is_some);
+                    if include {
+                        mask.insert(i as u8);
+                        *slot = send_outcome;
                     }
-                    (Some(false), _, _, SendGate::DisableProtective { .. }) => {
-                        Some(crate::torque::WriteKind::DisableProtective)
-                    }
-                    (None, true, _, _) => Some(crate::torque::WriteKind::Hold),
-                    (None, false, true, _) => Some(crate::torque::WriteKind::Motion),
-                    _ => None,
-                };
-                if let Some(kind) = write_kind {
-                    let mut mask = crate::torque::ChannelMask::EMPTY;
-                    let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                        crate::torque::MAX_CHANNELS];
-                    let n = self.dof.min(crate::torque::MAX_CHANNELS);
-                    for (i, slot) in outcomes.iter_mut().take(n).enumerate() {
-                        let include = !with_hold_targets
-                            || self.cmd_hold_targets.get(i).is_some_and(Option::is_some);
-                        if include {
-                            mask.insert(i as u8);
-                            *slot = send_outcome;
-                        }
-                    }
-                    if !mask.is_empty() {
-                        self.shadow_staging.push(
-                            crate::torque::shadow::ShadowDriverObs::WriteResult {
-                                device: 0,
-                                kind,
-                                write_done: now,
-                                now,
-                                target_mask: mask,
-                                outcomes,
-                                ambiguous_gap: false,
-                            },
-                        );
-                    }
+                }
+                if !mask.is_empty() {
+                    self.shadow_staging.push(
+                        crate::torque::shadow::ShadowDriverObs::WriteResult {
+                            device: 0,
+                            kind,
+                            write_done: now,
+                            now,
+                            target_mask: mask,
+                            outcomes,
+                            ambiguous_gap: false,
+                        },
+                    );
                 }
             }
         }
-        Ok(self.seq)
+        Ok((next_seq, send_outcome))
     }
 
-    /// In RT mode, the single RT owner transmits keepalive polls on idle periods instead of
-    /// `armd-sim-rx`, preserving the single transport-writer invariant.
-    fn maybe_send_owner_keepalive(&mut self) {
-        if !self.writer.owner_ready() {
-            return;
+    fn send_measured_hold(
+        &mut self,
+        hold_mask: u64,
+        targets: &[JointTarget],
+    ) -> Result<(crate::driver::HoldPassReport, u64), ArmDriverError> {
+        use crate::driver::{HoldPassReport, JointHoldStatus, TxBatchOutcome};
+        if self.torque_hs.is_some() {
+            return Err(ArmDriverError::Protocol("torque transition pending: no hold before its confirmation".into()));
         }
-        let now_ms = self.epoch.elapsed().as_millis() as u64;
-        if now_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed)) >= KEEPALIVE.as_millis() as u64 {
-            send_nonblocking(&self.socket, &self.keepalive_bytes);
-            self.last_send_ms.store(now_ms, Ordering::Relaxed);
-            self.owner_keepalives_sent += 1;
+        if targets.len() != self.dof {
+            return Err(ArmDriverError::JointCountMismatch { expected: self.dof, actual: targets.len() });
+        }
+        let dof = self.dof.min(crate::rt_core::mailbox::MAX_DOF);
+        let mut report = HoldPassReport::empty(dof);
+        let mut held_mask = 0u64;
+        let mut stale_mask = 0u64;
+        let mut hold_pos = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        for (i, target) in targets.iter().enumerate().take(dof) {
+            let fresh = self.fresh_measured_position_for(i, crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+            if (hold_mask & (1u64 << i)) == 0 {
+                report.joint_status[i] = if fresh.is_none() {
+                    JointHoldStatus::UnheldNoFreshFeedback
+                } else {
+                    JointHoldStatus::SkippedOff
+                };
+                continue;
+            }
+            if target.position.is_finite() {
+                hold_pos[i] = target.position;
+            } else if let Some(fresh_p) = fresh {
+                hold_pos[i] = fresh_p;
+            } else {
+                report.joint_status[i] = JointHoldStatus::UnheldNoFreshFeedback;
+                continue;
+            }
+            if fresh.is_none() {
+                stale_mask |= 1u64 << i;
+                report.joint_status[i] = JointHoldStatus::HeldStaleTarget;
+            } else {
+                report.joint_status[i] = JointHoldStatus::Queued;
+            }
+            held_mask |= 1u64 << i;
+        }
+        if held_mask == 0 {
+            return Ok((report, 0));
+        }
+        let start_stamp = self.current_stop_stamp();
+        self.estop_check()?;
+        let off = self.zero_offsets.as_deref();
+        self.cmd_hold_targets.clear();
+        self.cmd_hold_targets.extend(targets.iter().zip(&self.modes).enumerate().map(|(i, (t, mode))| {
+            if i >= dof || (held_mask & (1u64 << i)) == 0 {
+                return None;
+            }
+            let q_joint = hold_pos[i];
+            let q = off.map_or(q_joint, |o| q_joint + o[i]);
+            Some(match mode {
+                JointMode::Position => SimTarget::PosVel { q, vlim: POS_VEL_VLIM },
+                JointMode::Mit => SimTarget::Mit {
+                    q,
+                    dq: 0.0,
+                    kp: t.kp.unwrap_or(0.0),
+                    kd: t.kd.unwrap_or(0.0),
+                    tau: t.torque.filter(|v| v.is_finite()).unwrap_or(0.0),
+                },
+            })
+        }));
+        let outcome = match self.send_ref(false, true, None, SendGate::Target, Some(start_stamp)) {
+            Ok((_, outcome)) => outcome,
+            Err(ArmDriverError::TxDeferred { .. }) => MotorWriteOutcome::Deferred,
+            Err(err) => return Err(err),
+        };
+        report.sent_any = outcome == MotorWriteOutcome::Sent;
+        if !report.sent_any {
+            report.outcome = TxBatchOutcome::Deferred { pending: 1 };
+        }
+        for i in 0..dof {
+            if (held_mask & (1u64 << i)) != 0 {
+                report.joint_status[i] = if outcome == MotorWriteOutcome::Deferred {
+                    JointHoldStatus::Queued
+                } else if !report.sent_any {
+                    JointHoldStatus::UnheldTxFailed
+                } else if (stale_mask & (1u64 << i)) != 0 {
+                    JointHoldStatus::HeldStaleTarget
+                } else {
+                    JointHoldStatus::Held
+                };
+            }
+        }
+        Ok((report, held_mask))
+    }
+
+    fn send_joint_targets(&mut self, targets: &[JointTarget]) -> Result<MotorWriteOutcome, ArmDriverError> {
+        if self.torque_hs.is_some() {
+            return Err(ArmDriverError::Protocol("torque transition pending: no target before its confirmation".into()));
+        }
+        if targets.len() != self.dof {
+            return Err(ArmDriverError::JointCountMismatch { expected: self.dof, actual: targets.len() });
+        }
+        let start_stamp = self.current_stop_stamp();
+        self.estop_check()?;
+        let off = self.zero_offsets.as_deref();
+        self.cmd_targets.clear();
+        self.cmd_targets.extend(targets.iter().zip(&self.modes).enumerate().map(|(i, (t, mode))| match mode {
+            JointMode::Position => SimTarget::PosVel { q: off.map_or(t.position, |o| t.position + o[i]), vlim: POS_VEL_VLIM },
+            JointMode::Mit => SimTarget::Mit {
+                q: off.map_or(t.position, |o| t.position + o[i]),
+                dq: t.velocity.unwrap_or(0.0),
+                kp: t.kp.unwrap_or(0.0),
+                kd: t.kd.unwrap_or(0.0),
+                tau: t.torque.filter(|v| v.is_finite()).unwrap_or(0.0),
+            },
+        }));
+        // Target packets omit `enable` so they preserve the peer's torque state; torque changes
+        // go exclusively through explicit enable/disable commands (`begin_torque`).
+        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp)).map(|(_, outcome)| outcome)
+    }
+
+    fn maybe_send_owner_keepalive(&mut self) {
+        if self.release.is_none() {
+            self.maybe_send_keepalive();
         }
     }
 
@@ -619,14 +739,15 @@ impl SimArmDriver {
         (s.latest.as_ref().map(StateStamp::from), s.received_at, s.incompatible)
     }
 
-    fn confirmed_torque(&self) -> Option<StateStamp> {
+    fn confirmed_torque(&self) -> Option<(StateStamp, Instant)> {
         let (stamp, received_at, _) = self.rx_metadata();
+        let received_at = received_at?;
         stamp.filter(|state| {
             self.enable_seq != 0
                 && state.session == self.enable_session
                 && state.enable_seq == self.enable_seq
-                && received_at.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE)
-        })
+                && received_at.elapsed() <= SIM_FEEDBACK_STALE
+        }).map(|state| (state, received_at))
     }
 
     fn snapshot(&self) -> (Option<SimState>, Option<Duration>) {
@@ -637,7 +758,7 @@ impl SimArmDriver {
     /// no blocking lock in RT mode).
     fn acked(&self, seq: u64, enabled: bool) -> bool {
         self.confirmed_torque()
-            .is_some_and(|state| state.enable_seq == seq && state.enabled == enabled)
+            .is_some_and(|(state, _)| state.enable_seq == seq && state.enabled == enabled)
     }
 }
 
@@ -669,6 +790,7 @@ fn receiver_loop(
 ) {
     let mut buf = [0u8; 4096];
     let mut v1_rejected = 0u64;
+    let mut retired_sessions = std::collections::HashSet::new();
     while !stop.load(Ordering::SeqCst) {
         let now_ms = epoch.elapsed().as_millis() as u64;
         if now_ms.saturating_sub(last_send_ms.load(Ordering::Relaxed)) >= KEEPALIVE.as_millis() as u64
@@ -692,12 +814,14 @@ fn receiver_loop(
             }
             v1_rejected += 1;
         }
+        let decoded_session = parsed.as_ref().ok().map(|state| state.session);
         let displaced = {
             let Ok(mut s) = shared.lock() else { return };
             match parsed {
                 // Same session: drop duplicates and reordered datagrams. A new session
                 // (simulator restart) starts a new sequence.
-                Ok(state) if s.latest.as_ref().is_none_or(|l| l.session != state.session || state.seq > l.seq) => {
+                Ok(state) if !retired_sessions.contains(&state.session)
+                    && s.latest.as_ref().is_none_or(|l| l.session != state.session || state.seq > l.seq) => {
                     let now = Instant::now();
                     let gap_broken = s.latest.as_ref().is_some_and(|l| l.session != state.session)
                         || s.received_at.is_none_or(|prev| {
@@ -720,6 +844,9 @@ fn receiver_loop(
                 }
             }
         };
+        if let Some(last) = displaced.as_ref().filter(|last| Some(last.session) != decoded_session) {
+            retired_sessions.insert(last.session);
+        }
         drop(displaced);
     }
 }
@@ -755,7 +882,7 @@ impl ArmDriver for SimArmDriver {
             let (state, rx, _) = self.rx_metadata();
             state.filter(|_| rx.is_some_and(|rx| rx.elapsed() <= SIM_FEEDBACK_STALE))
         } else {
-            self.confirmed_torque()
+            self.confirmed_torque().map(|(state, _)| state)
         };
         match observed {
             Some(state) if state.enabled => EnableState::Enabled,
@@ -981,109 +1108,23 @@ impl ArmDriver for SimArmDriver {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<crate::driver::HoldPassReport, ArmDriverError> {
-        use crate::driver::{HoldPassReport, JointHoldStatus};
-        if self.torque_hs.is_some() {
-            return Err(ArmDriverError::Protocol("torque transition pending: no hold before its confirmation".into()));
-        }
-        if targets.len() != self.dof {
-            return Err(ArmDriverError::JointCountMismatch { expected: self.dof, actual: targets.len() });
-        }
-        let dof = self.dof.min(crate::rt_core::mailbox::MAX_DOF);
-        let mut report = HoldPassReport::empty(dof);
-        let mut held_mask = 0u64;
-        let mut stale_mask = 0u64;
-        let mut hold_pos = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
-        for (i, target) in targets.iter().enumerate().take(dof) {
-            let fresh = self.fresh_measured_position_for(i, crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if (hold_mask & (1u64 << i)) == 0 {
-                report.joint_status[i] = if fresh.is_none() {
-                    JointHoldStatus::UnheldNoFreshFeedback
-                } else {
-                    JointHoldStatus::SkippedOff
-                };
-                continue;
-            }
-            if target.position.is_finite() {
-                hold_pos[i] = target.position;
-            } else if let Some(fresh_p) = fresh {
-                hold_pos[i] = fresh_p;
-            } else {
-                report.joint_status[i] = JointHoldStatus::UnheldNoFreshFeedback;
-                continue;
-            }
-            if fresh.is_none() {
-                stale_mask |= 1u64 << i;
-                report.joint_status[i] = JointHoldStatus::HeldStaleTarget;
-            } else {
-                report.joint_status[i] = JointHoldStatus::Queued;
-            }
-            held_mask |= 1u64 << i;
-        }
-        if held_mask == 0 {
-            return Ok(report);
-        }
-        let start_stamp = self.current_stop_stamp();
-        self.estop_check()?;
-        let off = self.zero_offsets.as_deref();
-        self.cmd_hold_targets.clear();
-        self.cmd_hold_targets.extend(targets.iter().zip(&self.modes).enumerate().map(|(i, (t, mode))| {
-            if i >= dof || (held_mask & (1u64 << i)) == 0 {
-                return None;
-            }
-            let q_joint = hold_pos[i];
-            let q = off.map_or(q_joint, |o| q_joint + o[i]);
-            Some(match mode {
-                JointMode::Position => SimTarget::PosVel { q, vlim: POS_VEL_VLIM },
-                JointMode::Mit => SimTarget::Mit {
-                    q,
-                    dq: 0.0,
-                    kp: t.kp.unwrap_or(0.0),
-                    kd: t.kd.unwrap_or(0.0),
-                    tau: t.torque.filter(|v| v.is_finite()).unwrap_or(0.0),
-                },
-            })
-        }));
-        // Sparse `hold_targets` with `enable: None` leaves excluded actuators untouched and
-        // guarantees zero enable or mode-switch side effect.
-        self.send_ref(false, true, None, SendGate::Target, Some(start_stamp))?;
-        for i in 0..dof {
-            if (held_mask & (1u64 << i)) != 0 {
-                report.joint_status[i] = if (stale_mask & (1u64 << i)) != 0 {
-                    JointHoldStatus::HeldStaleTarget
-                } else {
-                    JointHoldStatus::Held
-                };
-            }
-        }
-        report.sent_any = true;
-        Ok(report)
+        self.send_measured_hold(hold_mask, targets).map(|(report, _)| report)
     }
 
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
-        if self.torque_hs.is_some() {
-            return Err(ArmDriverError::Protocol("torque transition pending: no target before its confirmation".into()));
+        self.send_joint_targets(targets).map(|_| ())
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<crate::driver::TxBatchOutcome, ArmDriverError> {
+        use crate::driver::TxBatchOutcome;
+        match self.send_joint_targets(targets) {
+            Ok(MotorWriteOutcome::Sent) => Ok(TxBatchOutcome::Complete),
+            Ok(MotorWriteOutcome::Deferred) | Err(ArmDriverError::TxDeferred { .. }) => {
+                Ok(TxBatchOutcome::Deferred { pending: 1 })
+            }
+            Ok(_) => Ok(TxBatchOutcome::Expired { dropped: 1, pending: 0 }),
+            Err(err) => Err(err),
         }
-        if targets.len() != self.dof {
-            return Err(ArmDriverError::JointCountMismatch { expected: self.dof, actual: targets.len() });
-        }
-        let start_stamp = self.current_stop_stamp();
-        self.estop_check()?;
-        let off = self.zero_offsets.as_deref();
-        self.cmd_targets.clear();
-        self.cmd_targets.extend(targets.iter().zip(&self.modes).enumerate().map(|(i, (t, mode))| match mode {
-            JointMode::Position => SimTarget::PosVel { q: off.map_or(t.position, |o| t.position + o[i]), vlim: POS_VEL_VLIM },
-            JointMode::Mit => SimTarget::Mit {
-                q: off.map_or(t.position, |o| t.position + o[i]),
-                dq: t.velocity.unwrap_or(0.0),
-                kp: t.kp.unwrap_or(0.0),
-                kd: t.kd.unwrap_or(0.0),
-                tau: t.torque.filter(|v| v.is_finite()).unwrap_or(0.0),
-            },
-        }));
-        // Target packets omit `enable` so they preserve the peer's torque state; torque changes
-        // go exclusively through explicit enable/disable commands (`begin_torque`).
-        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp))?;
-        Ok(())
     }
 
     /// Blocking: [`ArmDriver::begin_torque`], then served every 1 ms until it finishes. An
@@ -1093,6 +1134,11 @@ impl ArmDriver for SimArmDriver {
             let mut progress = self.begin_torque(true)?;
             loop {
                 match progress {
+                    TorqueProgress::Done(TorqueOutcome::Unconfirmed) => {
+                        return Err(ArmDriverError::HardwareFault(format!(
+                            "Simulator did not confirm enable within {} ms", ENABLE_CONFIRM_TIMEOUT.as_millis()
+                        )));
+                    }
                     TorqueProgress::Done(_) => return Ok(()),
                     TorqueProgress::Pending { .. } => {}
                 }
@@ -1130,7 +1176,7 @@ impl ArmDriver for SimArmDriver {
             }
             let start_stamp = self.current_stop_stamp();
             self.enable_estop_inhibited()?;
-            let seq = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
+            let (seq, _) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
             self.enable_requested = true;
             self.enable_seq = seq;
             let now = Instant::now();
@@ -1152,7 +1198,7 @@ impl ArmDriver for SimArmDriver {
                 SendGate::DisableProtective { reason }
             }
         };
-        let seq = self.send_ref(false, false, Some(false), gate, None)?;
+        let (seq, _) = self.send_ref(false, false, Some(false), gate, None)?;
         self.enable_requested = false;
         self.enable_seq = seq;
         let now = Instant::now();
@@ -1190,10 +1236,6 @@ impl ArmDriver for SimArmDriver {
             return Ok(TorqueProgress::Pending { wake: deadline.at });
         };
         self.torque_hs = None;
-        if enabled && outcome == TorqueOutcome::Unconfirmed {
-            return Err(ArmDriverError::HardwareFault(format!(
-                "Simulator did not confirm enable within {} ms", ENABLE_CONFIRM_TIMEOUT.as_millis())));
-        }
         if !enabled { self.modes.fill(JointMode::Position); }
         Ok(TorqueProgress::Done(outcome))
     }
@@ -1207,6 +1249,9 @@ impl ArmDriver for SimArmDriver {
             self.enable_requested = false;
         }
     }
+
+    fn rt_ext(&self) -> Option<&dyn crate::driver::rt_contract::RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn crate::driver::rt_contract::RtDriverExt> { Some(self) }
 
     fn supports_rt_executor(&self) -> Result<(), &'static str> {
         Ok(())
