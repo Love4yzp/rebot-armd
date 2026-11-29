@@ -465,9 +465,27 @@ impl ArmSupervisor {
         crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
-    fn startup_mutations_fenced(&self) -> bool {
-        // Deliberate process-exit disable is routed to the writer after handoff.
-        self.internal_fault_fenced() && !self.process_exit_requested.load(Ordering::Acquire)
+    /// Revokes startup activation when the daemon receives a shutdown signal.
+    /// The writer lock orders shutdown intent against the executor's final activation commit.
+    pub fn revoke_startup_activation(&self) {
+        let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
+        self.internal_fault_lane.latch_control_safe_hold_fence();
+    }
+
+    /// Detached SAFE-HOLD requires a second signal before final shutdown runs ProcessExit.
+    pub async fn request_daemon_shutdown_until(
+        &self,
+        deadline: Instant,
+        detached_signal_seen: &mut bool,
+    ) -> Result<bool, ArmError> {
+        if !self.has_detached_safe_hold() {
+            return self.request_shutdown_until(deadline).await;
+        }
+        if std::mem::replace(detached_signal_seen, true) {
+            tracing::warn!("Repeated shutdown signal while detached SAFE-HOLD holds driver: proceeding to deliberate ProcessExit protective disable");
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Run the legacy writer's startup commissioning before its first tick.
@@ -969,7 +987,7 @@ impl ArmSupervisor {
                 // published_config and sinks before releasing `armd-control`. Publish the executor
                 // endpoint at the activation commit, with both routing locks held.
                 startup_gate.check_commit_hook(false);
-                if startup_gate.expired() || self.startup_mutations_fenced() {
+                if startup_gate.expired() || self.internal_fault_fenced() {
                     startup_gate.mark_aborted();
                     let mut any_settled = false;
                     for slot in &handoff_slots {
@@ -1030,7 +1048,7 @@ impl ArmSupervisor {
                     let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
                     let mut writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
                     let activated = startup_gate.mark_activated(|| {
-                        if self.startup_mutations_fenced() {
+                        if self.internal_fault_fenced() {
                             return false;
                         }
                         if let Some(readiness) = staged_readiness {

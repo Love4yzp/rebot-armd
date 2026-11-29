@@ -869,7 +869,7 @@ async fn start_control_owner_with_hooks(
                     // B4: Keep daemon alive while a detached startup loser exclusively holds an
                     // energized/unknown driver in SAFE-HOLD until deliberate process-exit signal.
                     error!(
-                        "RT executor startup failed on follower '{follower}' while detached writer holds driver in SAFE-HOLD ({e}); keeping daemon alive until deliberate shutdown signal without torque-off"
+                        "RT executor startup failed on follower '{follower}' while detached writer holds driver in SAFE-HOLD ({e}); keeping daemon alive pending deliberate process shutdown"
                     );
                     supervisor
                         .set_owner_reason(armd::OwnerReason::StartupFailedDetachedSafeHold)
@@ -940,6 +940,15 @@ async fn start_control_owner_for_cli(
         fail_control_spawn: cli.test_fail_executor_startup,
         ..Default::default()
     };
+    #[cfg(feature = "testing")]
+    let hooks = if follower == "mock" {
+        match std::env::var_os("ARMD_MOCK_TEST_STARTUP_DIR") {
+            Some(dir) => mock_startup_gate(std::path::PathBuf::from(dir), hooks)?,
+            None => hooks,
+        }
+    } else {
+        hooks
+    };
     start_control_owner_with_hooks(
         supervisor,
         follower,
@@ -953,6 +962,38 @@ async fn start_control_owner_for_cli(
         hooks,
     )
     .await
+}
+
+#[cfg(feature = "testing")]
+fn mock_startup_gate(
+    dir: std::path::PathBuf,
+    mut hooks: armd::rt_core::executor::PersistTestHooks,
+) -> Result<armd::rt_core::executor::PersistTestHooks, String> {
+    use std::sync::{atomic::AtomicBool, Condvar, Mutex};
+    let gate = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
+    hooks.pause_in_startup_init = Some(gate.clone());
+    if dir.join("refuse").exists() {
+        hooks.fail_init = Some(true);
+        hooks.panic_disable_timeout = Some(Duration::from_millis(500));
+    }
+    std::thread::Builder::new()
+        .name("mock-startup-gate".into())
+        .spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < until {
+                if gate.0.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = std::fs::write(dir.join("entered"), b"");
+                    if dir.join("release").exists() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *gate.1.lock().unwrap() = true;
+            gate.2.notify_all();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(hooks)
 }
 
 #[tokio::main]
@@ -1322,59 +1363,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One owner selected at startup: legacy supervisor-lock loop or the synchronous
     // RT executor OS thread owning `ArmCore` and the bus with zero Tokio entry.
     let alloc_timing = std::env::var("ARMD_ALLOC_TIMING").is_ok_and(|v| v == "1");
-    let started_owner = match mock_owner_test_mode.as_deref() {
-        Some("failed") => {
-            supervisor
-                .force_owner_failed_for_mock_test()
-                .await
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            warn!("Mock test mode: forced OWNER_FAILED (startup_failed_detached_safe_hold)");
-            StartedControlOwner {
-                executor_handle: None,
-                legacy_control_stop: None,
-                fell_back_to_legacy: false,
-                #[cfg(test)]
-                fallback_error: None,
+    #[cfg(unix)]
+    let signals = {
+        let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        futures_util::stream::unfold((sigterm, sigint), |(mut term, mut interrupt)| async move {
+            tokio::select! {
+                _ = term.recv() => {},
+                _ = interrupt.recv() => {},
             }
-        }
-        Some("startup_fallback") => {
-            supervisor
-                .set_owner_reason(armd::OwnerReason::StartupFallbackToLegacy)
-                .await;
-            let stop = spawn_legacy_control_loop(
+            Some(((), (term, interrupt)))
+        })
+    };
+    #[cfg(not(unix))]
+    let signals = futures_util::stream::unfold((), |()| async {
+        let _ = tokio::signal::ctrl_c().await;
+        Some(((), ()))
+    });
+    tokio::pin!(signals);
+    use futures_util::StreamExt;
+
+    // Executor startup waits synchronously for its writer. Keep the signal receiver on the
+    // runtime while startup settles on a blocking worker, even with a single runtime worker.
+    let starter = supervisor.clone();
+    let startup_follower = follower.to_owned();
+    let runtime = tokio::runtime::Handle::current();
+    let mut starting_owner = tokio::task::spawn_blocking(move || runtime.block_on(async move {
+        let supervisor = starter;
+        let follower = startup_follower.as_str();
+        let started = match mock_owner_test_mode.as_deref() {
+            Some("failed") => {
+                supervisor
+                    .force_owner_failed_for_mock_test()
+                    .await?;
+                warn!("Mock test mode: forced OWNER_FAILED (startup_failed_detached_safe_hold)");
+                StartedControlOwner {
+                    executor_handle: None,
+                    legacy_control_stop: None,
+                    fell_back_to_legacy: false,
+                    #[cfg(test)]
+                    fallback_error: None,
+                }
+            }
+            Some("startup_fallback") => {
+                supervisor
+                    .set_owner_reason(armd::OwnerReason::StartupFallbackToLegacy)
+                    .await;
+                let stop = spawn_legacy_control_loop(
+                    &supervisor,
+                    period,
+                    rt_sched,
+                    memory_lock,
+                    alloc_timing,
+                    false,
+                )
+                .await?;
+                warn!("Mock test mode: forced legacy fallback (startup_fallback_to_legacy)");
+                StartedControlOwner {
+                    executor_handle: None,
+                    legacy_control_stop: Some(stop),
+                    fell_back_to_legacy: true,
+                    #[cfg(test)]
+                    fallback_error: None,
+                }
+            }
+            Some(_) => unreachable!("ARMD_MOCK_TEST_OWNER_MODE validated before hardware mount"),
+            None => start_control_owner_for_cli(
                 &supervisor,
+                follower,
+                rt_owner,
                 period,
                 rt_sched,
                 memory_lock,
                 alloc_timing,
-                false,
+                true,
+                armd::rt_core::executor::PanicPolicy::AbortProcess,
+                &cli,
             )
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            warn!("Mock test mode: forced legacy fallback (startup_fallback_to_legacy)");
-            StartedControlOwner {
-                executor_handle: None,
-                legacy_control_stop: Some(stop),
-                fell_back_to_legacy: true,
-                #[cfg(test)]
-                fallback_error: None,
-            }
+            .await?,
+        };
+        Ok::<_, String>(started)
+    }));
+    let mut shutdown_during_startup = false;
+    let started_owner = tokio::select! {
+        biased;
+        _ = signals.next() => {
+            supervisor.revoke_startup_activation();
+            info!("Shutdown signal received during owner startup; activation revoked");
+            shutdown_during_startup = true;
+            starting_owner.await??
         }
-        Some(_) => unreachable!("ARMD_MOCK_TEST_OWNER_MODE validated before hardware mount"),
-        None => start_control_owner_for_cli(
-            &supervisor,
-            follower,
-            rt_owner,
-            period,
-            rt_sched,
-            memory_lock,
-            alloc_timing,
-            true,
-            armd::rt_core::executor::PanicPolicy::AbortProcess,
-            &cli,
-        )
-        .await
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
+        started = &mut starting_owner => started??,
     };
     let legacy_control_stop = started_owner.legacy_control_stop;
     let executor_handle = started_owner.executor_handle;
@@ -1394,33 +1473,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await
     });
     let mut server_finished = false;
-    #[cfg(unix)]
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-
     let mut shutdown_deadline;
     let mut detached_safe_hold_sig_seen = false;
     let late_startup_close = supervisor.wait_for_late_startup_close();
     tokio::pin!(late_startup_close);
     loop {
-        tokio::select! {
-            _ = &mut late_startup_close => {
-                server_handle.abort();
-                info!("Startup writer closed the confirmed-disarmed transport; exiting");
-                return Ok(());
-            }
-            result = &mut server_handle, if !server_finished => {
-                server_finished = true;
-                warn!("HTTP server exited: {:?}", result);
-            }
-            _ = async {
-                #[cfg(unix)]
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {},
-                    _ = sigterm.recv() => {},
+        if shutdown_during_startup {
+            shutdown_during_startup = false;
+        } else {
+            tokio::select! {
+                _ = &mut late_startup_close => {
+                    server_handle.abort();
+                    info!("Startup writer closed the confirmed-disarmed transport; exiting");
+                    return Ok(());
                 }
-                #[cfg(not(unix))]
-                { let _ = tokio::signal::ctrl_c().await; }
-            } => {}
+                result = &mut server_handle, if !server_finished => {
+                    server_finished = true;
+                    warn!("HTTP server exited: {:?}", result);
+                    continue;
+                }
+                _ = signals.next() => {}
+            }
         }
 
         // B3: Start ONE absolute deadline at daemon shutdown request entry and carry it across
@@ -1428,17 +1501,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_deadline = std::time::Instant::now()
             + armd::supervisor::PANIC_DISABLE_TIMEOUT
             + Duration::from_millis(100);
-        if supervisor.has_detached_safe_hold() {
-            if detached_safe_hold_sig_seen {
-                warn!("Repeated shutdown signal while detached SAFE-HOLD holds driver: proceeding to deliberate ProcessExit protective disable");
-                break;
-            }
-            detached_safe_hold_sig_seen = true;
-            warn!("Shutdown signal received while detached SAFE-HOLD holds driver: arm stays held; send shutdown signal again for deliberate ProcessExit protective disable");
-            continue;
-        }
-        match supervisor.request_shutdown_until(shutdown_deadline).await {
+        match supervisor
+            .request_daemon_shutdown_until(shutdown_deadline, &mut detached_safe_hold_sig_seen)
+            .await
+        {
             Ok(true) => break,
+            Ok(false) if detached_safe_hold_sig_seen => {
+                warn!("Shutdown signal received while detached SAFE-HOLD holds driver: arm stays held; send shutdown signal again for deliberate ProcessExit protective disable");
+            }
             Ok(false) => {
                 warn!("Shutdown refused: hardware disable is not confirmed. Stop is latched; control loop and API remain available. Explicit fault recovery and rearming are required before further motion.");
             }
