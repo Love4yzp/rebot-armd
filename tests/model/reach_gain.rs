@@ -1,4 +1,4 @@
-use crate::chain::{ArmModel, FrameRef, MAX_CHAIN_JOINTS, pair_relative_reach};
+use crate::chain::{ArmModel, ChainFrames, FrameRef, MAX_CHAIN_JOINTS, pair_relative_reach};
 use crate::kinematics::{self as k, Correction, JointCorrection, Pose, Vec3};
 
 const EARLIER: FrameRef = FrameRef::SegRel(1, k::IDENTITY, [0.012, -0.015, 0.01]);
@@ -30,7 +30,7 @@ fn gain_scales_only_the_corresponding_reach_entry() {
         ..JointCorrection::default()
     }; 6];
     let baseline = corrected_model(&correction);
-    let scales = [0.05, -0.05, 0.02, 0.0, 0.04, -0.03];
+    let scales = [0.05, 0.05, 0.02, 0.0, 0.04, -0.03];
     for (c, scale) in correction.iter_mut().zip(scales) {
         c.scale = scale;
     }
@@ -185,4 +185,86 @@ fn corrected_reach_bounds_single_joint_fk_displacements() {
             }
         }
     }
+}
+
+const J2: usize = 1;
+const J5: usize = 4;
+const STEP: f32 = 0.01;
+const CAPSULE_FRAME: FrameRef = FrameRef::SegRel(J2, k::IDENTITY, [0.03, 0.0, 0.0]);
+const CAPSULE_TIP: Vec3 = [0.06, 0.0, 0.0];
+
+fn step_joint(model: &ArmModel, joint: usize) -> (ChainFrames, ChainFrames) {
+    let mut q = [0.0; 6];
+    let before = model.frames_f32(&q).unwrap();
+    q[joint] = STEP;
+    (before, model.frames_f32(&q).unwrap())
+}
+
+#[test]
+fn tcp_reach_bounds_tight_j5_fk_displacement() {
+    let mut correction = [JointCorrection::default(); 6];
+    correction[J5].scale = 0.05;
+    // J6's local x points nearly opposite J5's axis. This correction makes the
+    // wrist nearly radial about J5. End-frame +x extends that radial lever arm.
+    correction[5].origin_m = [0.03, 0.0, 0.0];
+    let tcp = [0.08, 0.0, 0.0];
+    let model = corrected_model(&correction);
+    let (before, after) = step_joint(&model, J5);
+    let reach = model.joint_reach_for_frame(FrameRef::End, k::norm(&tcp));
+    assert_displacement(
+        before.end.transform_point(&tcp),
+        after.end.transform_point(&tcp),
+        reach[J5] * f64::from(STEP),
+        J5,
+        "radial TCP",
+    );
+}
+
+#[test]
+fn capsule_reach_bounds_tight_j2_fk_displacement() {
+    let mut correction = [JointCorrection::default(); 6];
+    correction[J2].scale = 0.05;
+    let model = corrected_model(&correction);
+    let (before, after) = step_joint(&model, J2);
+    // The mount and tip offsets add along one line perpendicular to J2.
+    let reach = model.joint_reach_for_frame(CAPSULE_FRAME, k::norm(&CAPSULE_TIP));
+    assert_displacement(
+        CAPSULE_FRAME.pose(&before).transform_point(&CAPSULE_TIP),
+        CAPSULE_FRAME.pose(&after).transform_point(&CAPSULE_TIP),
+        reach[J2] * f64::from(STEP),
+        J2,
+        "radial capsule endpoint",
+    );
+}
+
+#[test]
+fn pair_reach_bounds_tight_j2_relative_fk_displacement() {
+    let mut correction = [JointCorrection::default(); 6];
+    correction[J2].scale = 0.05;
+    let model = corrected_model(&correction);
+    let (before, after) = step_joint(&model, J2);
+    // The proximal capsule is attached to J1, so J2 moves only the distal one.
+    let proximal = FrameRef::SegRel(0, k::IDENTITY, [0.0; 3]);
+    let proximal_reach = model.joint_reach_for_frame(proximal, k::norm(&CAPSULE_TIP));
+    let distal_reach = model.joint_reach_for_frame(CAPSULE_FRAME, k::norm(&CAPSULE_TIP));
+    let reach = pair_relative_reach(
+        6,
+        Some(proximal),
+        &proximal_reach,
+        Some(CAPSULE_FRAME),
+        &distal_reach,
+    );
+    let distal_in_proximal = |frames: &ChainFrames| {
+        relative_point(
+            proximal.pose(frames),
+            CAPSULE_FRAME.pose(frames).transform_point(&CAPSULE_TIP),
+        )
+    };
+    assert_displacement(
+        distal_in_proximal(&before),
+        distal_in_proximal(&after),
+        reach[J2] * f64::from(STEP),
+        J2,
+        "radial capsule endpoint in proximal frame",
+    );
 }
