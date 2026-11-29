@@ -271,3 +271,31 @@ async fn writer_charges_window_one_tx_and_the_torque_wake_keepalive() {
     assert_eq!(enable.enable, Some(true));
     assert!(polls.iter().all(|packet| packet.kind == "poll"));
 }
+
+#[test]
+fn expired_step2_feedback_checks_owner_tx_allowance_without_adapter_entry() {
+    use crate::driver::rt_contract::RtDriverExt;
+
+    let mut peer = Peer::new();
+    let mut drv = peer.connect(7);
+    let rx_writer = drv.test_hold_rx_keepalive();
+    drv.set_rt_mode(true);
+    drop(rx_writer);
+    drv.epoch = Instant::now() - KEEPALIVE;
+    drv.last_send_ms.store(0, Ordering::Relaxed);
+
+    let mut states = Vec::with_capacity(drv.dof);
+    for (seq, allowance, expected) in [(1, 0, 0), (2, 1, 1)] {
+        drv.begin_control_release(seq);
+        drv.tighten_release_allowance(0, allowance);
+        // RX intake repeats the legacy marker after the owner snapshots usage
+        // and supplies the allowance.
+        drv.begin_control_release(seq);
+        drv.read_joint_states_budgeted(&mut states, Instant::now() + KEEPALIVE, 1)
+            .unwrap();
+        assert_eq!(states.len(), drv.dof);
+        assert_eq!(drv.metered_release_usage(), Some((0, expected)));
+        assert_eq!(drv.owner_keepalives_sent(), u64::from(expected));
+    }
+    assert_eq!(peer.recv().kind, "poll");
+}

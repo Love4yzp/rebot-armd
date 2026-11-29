@@ -218,6 +218,7 @@ pub struct SimArmDriver {
     release: Option<Release>,
     control_release_seq: Option<u64>,
     release_tx_attempts: u16,
+    release_tx_limit: Option<u16>,
     stop_unsent_since: [Option<Instant>; crate::rt_core::mailbox::MAX_DOF],
     #[cfg(any(test, feature = "testing"))]
     test_next_datagram_outcome: Option<MotorWriteOutcome>,
@@ -344,6 +345,7 @@ impl SimArmDriver {
             release: None,
             control_release_seq: None,
             release_tx_attempts: 0,
+            release_tx_limit: None,
             stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
             #[cfg(any(test, feature = "testing"))]
             test_next_datagram_outcome: None,
@@ -1405,6 +1407,7 @@ impl ArmDriver for SimArmDriver {
         if self.control_release_seq != Some(release_seq) {
             self.control_release_seq = Some(release_seq);
             self.release_tx_attempts = 0;
+            self.release_tx_limit = None;
         }
     }
 

@@ -13,7 +13,7 @@ const STALL_LIMIT: Duration = Duration::from_millis(45);
 const MAX_TX: u16 = 3;
 
 pub(super) struct Release {
-    io: ReleaseIo,
+    tx_cutoff: Instant,
     requested_disable: bool,
     protective_disable: bool,
     stop_called: bool,
@@ -51,6 +51,7 @@ impl SimArmDriver {
         let now = self.test_clock.as_ref().map_or(sent_at, |clock| clock.now());
         #[cfg(not(test))]
         let now = sent_at;
+        let allowance_exhausted = self.release_tx_allowance_exhausted();
         if let Some(release) = &mut self.release {
             match gate {
                 SendGate::DisableRequested { .. } if !release.requested_disable => {
@@ -65,9 +66,9 @@ impl SimArmDriver {
                 SendGate::Target | SendGate::Enable => {
                     // Feedback polls consume a TX slot but retain their legacy eligibility
                     // after the command cutoff.
-                    if self.release_tx_attempts >= release.io.tx_remaining.min(MAX_TX)
+                    if allowance_exhausted
                         || (command
-                            && (now >= release.io.tx_cutoff
+                            && (now >= release.tx_cutoff
                                 || self.tx_release_deadline.is_some_and(|cutoff| now >= cutoff)))
                     {
                         return Err(ArmDriverError::TxDeferred { pending: 1 });
@@ -85,6 +86,9 @@ impl SimArmDriver {
         } else if !command && self.writer.is_rt() {
             // The expired Step 2 path keeps legacy feedback polling without
             // entering the adapter. Its poll still consumes an owner TX attempt.
+            if allowance_exhausted {
+                return Err(ArmDriverError::TxDeferred { pending: 1 });
+            }
             self.release_tx_attempts = self.release_tx_attempts.saturating_add(1);
         }
 
@@ -111,6 +115,11 @@ impl SimArmDriver {
             Ordering::Relaxed,
         );
         Ok(outcome)
+    }
+
+    fn release_tx_allowance_exhausted(&self) -> bool {
+        self.release_tx_limit
+            .is_some_and(|limit| self.release_tx_attempts >= limit)
     }
 
     pub(super) fn maybe_send_keepalive(&mut self) {
@@ -156,10 +165,8 @@ impl RtDriverExt for SimArmDriver {
     }
 
     fn tighten_release_allowance(&mut self, _rx_remaining: u16, tx_remaining: u16) -> bool {
-        if let Some(release) = &mut self.release {
-            let limit = self.release_tx_attempts.saturating_add(tx_remaining);
-            release.io.tx_remaining = release.io.tx_remaining.min(limit);
-        }
+        let limit = self.release_tx_attempts.saturating_add(tx_remaining).min(MAX_TX);
+        self.release_tx_limit = Some(self.release_tx_limit.map_or(limit, |old| old.min(limit)));
         true
     }
 
@@ -189,8 +196,9 @@ impl RtDriverExt for SimArmDriver {
 
     fn begin_release(&mut self, io: ReleaseIo) {
         self.begin_control_release(io.release_seq);
+        self.tighten_release_allowance(io.rx_remaining, io.tx_remaining);
         self.release = Some(Release {
-            io,
+            tx_cutoff: io.tx_cutoff,
             requested_disable: false,
             protective_disable: false,
             stop_called: false,
@@ -204,6 +212,7 @@ impl RtDriverExt for SimArmDriver {
             self.stop_unsent_since.fill(None);
         }
         self.tx_release_deadline = None;
+        self.release_tx_limit = None;
         ReleaseIoUsed {
             rx: 0,
             tx: release.map_or(0, |_| self.release_tx_attempts),
