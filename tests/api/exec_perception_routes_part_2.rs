@@ -467,7 +467,7 @@ async fn dual_owner_grasp_action_status_diagnostics_via_stream_patch() {
         let r0 = grasp::look_down(&cfg.arm_model.fk(&inspect6).r);
         let start_pose = kinematics::Pose::new(r0, [0.30, 0.0, 0.25]);
         // Calibrate grip_pixel_norm to the object top point directly under the TCP at approach
-        // height (matches tests/grasp/grasp.rs `calibrate_grip` and DualGraspSim's table z=0,
+        // height (matches tests/test_grasp/main.rs `calibrate_grip` and DualGraspSim's table z=0,
         // object_h=0.05; default [0.5, 0.5] + 50 mm lateral lens offset places the box off-TCP).
         if let Some(ref mut g) = cfg.grasp {
             g.table_z_m = 0.0;

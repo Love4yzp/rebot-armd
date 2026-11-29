@@ -29,9 +29,9 @@ junit = { path = "junit.xml" }
 [profile.quick]
 default-filter = """
 not (binary(=test_mview_gray_bundle) | binary(=test_ws_replay) | (binary(=motion) & test(/^move_path_joint::/))
-     | (binary(=motion) & test(/^place::/)) | (binary(=grasp) & test(/^grasp::/)) | (binary(=teach) & test(/^replay::/)) | (binary(=teach) & test(/^poses::/))
+     | (binary(=motion) & test(/^place::/)) | binary(=test_grasp) | (binary(=teach) & test(/^replay::/)) | (binary(=teach) & test(/^poses::/))
      | (binary(=motion) & test(/^yaw_outward::/)) | (binary(=teach) & test(/^teach_sequences::/)) | binary(=test_measure_multiview)
-     | (binary(=vision) & test(/^mview_stereo::/)) | (binary(=config) & test(/^calib_hover::/))
+     | (binary(=vision) & test(/^mview_stereo::/)) | binary(=test_calib_hover)
      | test(=stage3_so_arm101::test_5dof_place_execution_lateral_target))
 """
 retries = 0
@@ -45,9 +45,9 @@ final-status-level = "slow"
 # planning, and always before a merge.
 [profile.fast]
 default-filter = """
-not ((binary(=grasp) & test(/^grasp::/)) | binary(=test_measure_multiview) | (binary(=vision) & test(/^mview_stereo::/))
+not (binary(=test_grasp) | binary(=test_measure_multiview) | (binary(=vision) & test(/^mview_stereo::/))
      | binary(=test_mview_gray_bundle) | (binary(=motion) & test(/^move_path_joint::/)) | (binary(=motion) & test(/^place::/))
-     | (binary(=config) & test(/^calib_hover::/)) | (binary(=motion) & test(/^yaw_outward::/)) | (binary(=teach) & test(/^teach_sequences::/))
+     | binary(=test_calib_hover) | (binary(=motion) & test(/^yaw_outward::/)) | (binary(=teach) & test(/^teach_sequences::/))
      | (binary(=teach) & test(/^poses::/)))
 """
 retries = 0

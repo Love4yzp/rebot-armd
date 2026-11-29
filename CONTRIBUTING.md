@@ -43,12 +43,12 @@ cargo nextest run --workspace --features testing -j $(( $(nproc) * 2 ))    # mor
 
 - `quick` is the fast iteration lane: it excludes the slow motion, vision, replay and multi-view
   integration suites (`test_mview_gray_bundle`, `test_ws_replay`, `motion::move_path_joint`,
-  `motion::place`, `grasp::grasp`, `teach::replay`, `teach::poses`, `motion::yaw_outward`,
-  `teach::teach_sequences`, `test_measure_multiview`, `vision::mview_stereo`, `config::calib_hover`,
+  `motion::place`, `test_grasp`, `teach::replay`, `teach::poses`, `motion::yaw_outward`,
+  `teach::teach_sequences`, `test_measure_multiview`, `vision::mview_stereo`, `test_calib_hover`,
   and `stage3_so_arm101::test_5dof_place_execution_lateral_target`) and warns after 10 s.
 - `fast` leaves out the ten suites that drive simulated motions or the multi-view
-  measurement in real time (`grasp::grasp`, `test_measure_multiview`, `vision::mview_stereo`,
-  `test_mview_gray_bundle`, `motion::move_path_joint`, `motion::place`, `config::calib_hover`,
+  measurement in real time (`test_grasp`, `test_measure_multiview`, `vision::mview_stereo`,
+  `test_mview_gray_bundle`, `motion::move_path_joint`, `motion::place`, `test_calib_hover`,
   `motion::yaw_outward`, `teach::teach_sequences`, `teach::poses`). Run `ci` (or the default profile,
   which uses `test-threads = "num-cpus"`) when a change touches grasp, place, measurement,
   calibration hover, replay or motion planning, and before a merge.
@@ -58,6 +58,9 @@ cargo nextest run --workspace --features testing -j $(( $(nproc) * 2 ))    # mor
 - Most of the slow tests wait for 50 Hz simulated motion rather than use the CPU, so more test
   processes than CPUs shorten the run. Measured on spark (20 cores), full run: 117.8 s with
   `-j 20`, 76.6 s with `-j 40`.
+
+Keep suites that write process-global state in separate integration targets when other suites use
+the same state. This includes vision model switches that update `VISION_USE`.
 
 Build settings that keep the test cycle short (in `Cargo.toml` and `.cargo/config.toml`):
 

@@ -82,7 +82,7 @@
 - 抓取设置：`ArmConfig.grasp` 提供默认值，`GET /api/v1/grasp/setup` 读取，WS 指令 `/api/v1/grasp/setup` 修改，保存到 `ARMD_GRASP_SETUP`（默认 `/userdata/rebot-teleop/grasp_setup.json`）。相机俯角 `camera_tilt_deg` 即 `camera_mount.tilt_deg`，可在设置中修改。
 - 驾驶舱：开启识别后点框 → 确认条（类别、置信度、抓取 / 取消）→ 运行中显示阶段、进度与停止按钮；摇杆 / 按键 / 点动、停止按钮、急停都会中止；结果以提示条显示。「抓取设置」抽屉：桌面高度（用当前夹爪尖高度）、夹爪位置像素（点画面）、接近 / 抓取高度、相机俯角。
 - 夹爪交接：任何 gripper / grasp 动作之后，驾驶舱从 `commanded_positions[6]` 同步 `S.grip`，接管遥操作时夹爪不会被拉回原开度。
-- 测试：`tests/grasp/grasp.rs`（模拟相机：按当前 FK 位姿、相机安装与针孔内参投影桌面上固定位置的物体，内参与安装角故意与控制器假设不同），`scripts/grasp_shots.mjs`（驾驶舱截图与断言）。
+- 测试：`tests/test_grasp/main.rs`（模拟相机：按当前 FK 位姿、相机安装与针孔内参投影桌面上固定位置的物体，内参与安装角故意与控制器假设不同），`scripts/grasp_shots.mjs`（驾驶舱截图与断言）。
 
 与计划的差异：
 
