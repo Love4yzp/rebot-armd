@@ -276,8 +276,16 @@ for r in records:
         wl = r.get("wake_late") or {}
         ns_p99 = float(ns.get("p99_us", 0.0))
         tot_p99 = float(r["p99_us"])
+        release = r.get("production_release") or {}
+        release_p99 = float(release.get("p99_us", 0.0))
         status = "PASS"
-        if ns_p99 > 5000.0:
+        if not release:
+            status = "FAIL_MISSING_RELEASE"
+            failures.append(f"{r['case']}: missing production release measurements")
+        elif release_p99 > 5000.0:
+            status = "FAIL_RELEASE"
+            failures.append(f"{r['case']}: production release p99={release_p99:.1f}us > 5000.0us")
+        elif ns_p99 > 5000.0:
             status = "FAIL_NON_SWEEP"
             failures.append(f"{r['case']}: non_sweep p99={ns_p99:.1f}us > 5000.0us")
         elif tot_p99 > 5000.0:
@@ -292,10 +300,12 @@ for r in records:
         print(
             f"  COMP {r['case']:28s} [{status}] "
             f"tot p50={r['p50_us']:7.1f}us p99={tot_p99:7.1f}us | "
-            f"non_sweep p99={ns_p99:7.1f}us | wake_p99={wl.get('p99_us', 0.0):6.1f}us | "
+            f"release p99={release_p99:7.1f}us | non_sweep p99={ns_p99:7.1f}us | wake_p99={wl.get('p99_us', 0.0):6.1f}us | "
             f"p50(us): bridge={c50.get('bridge_us', 0):.1f} lead={c50.get('lead_cert_us', 0):.1f} "
             f"fb={c50.get('fallback_cert_us', 0):.1f} sweep={c50.get('parity_sweep_us', 0):.1f} "
-            f"meas4={c50.get('point_evals_us', 0):.1f} detail={c50.get('detail_write_us', 0):.1f}"
+            f"meas4={c50.get('point_evals_us', 0):.1f} detail={c50.get('detail_write_us', 0):.1f} | "
+            f"cells={r['cert_cells_used']}/{r['cert_cells_cap']} "
+            f"bisections={r['sweep_fks_used']}/{r['sweep_fks_cap']} + {r.get('fallback_reserve_fks', 0)} reserve"
         )
 
 if overruns:

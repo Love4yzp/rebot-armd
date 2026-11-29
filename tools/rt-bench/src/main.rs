@@ -124,10 +124,14 @@ struct BenchRecord {
     cert_cells_used: usize,
     sweep_fks_cap: usize,
     sweep_fks_used: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reserve_fks: Option<usize>,
     #[serde(flatten)]
     stats: StatsUs,
     #[serde(skip_serializing_if = "Option::is_none")]
     non_sweep: Option<StatsUs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    production_release: Option<StatsUs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wake_late: Option<StatsUs>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -736,8 +740,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: 0,
                 sweep_fks_cap: 1,
                 sweep_fks_used: 1,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -786,8 +792,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: 0,
                 sweep_fks_cap: 1,
                 sweep_fks_used: used,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -836,8 +844,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: cells_used,
                 sweep_fks_cap: 0,
                 sweep_fks_used: 0,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -873,8 +883,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: 0,
                 sweep_fks_cap: 0,
                 sweep_fks_used: 0,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -921,8 +933,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: cells_used,
                 sweep_fks_cap: 0,
                 sweep_fks_used: 0,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -968,8 +982,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 cert_cells_used: cells_used,
                 sweep_fks_cap: 0,
                 sweep_fks_used: 0,
+                fallback_reserve_fks: None,
                 stats: summarize(&mut times),
                 non_sweep: None,
+                production_release: None,
                 wake_late: None,
                 components_p50_us: None,
                 components_p99_us: None,
@@ -981,7 +997,6 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
     let comp_case = format!("composite_{}", fx.name);
     if should_run(cli, fx.name, &comp_case) {
         let mut production = production::ProductionProbe::new(fx, caps, &eval, &mut bufs, (&c0_init, &md_init), (&c_in_init, &md_in_init));
-        let (release_allocs, release_frees) = production.count_release();
         let mut component_bufs = EvalBufs::default();
         component_bufs.prepare_for(&fx.model, &fx.ws, &fx.cam, [0.0; 3]);
         let mut run_one = |bufs: &mut EvalBufs, min_d: &mut [f64], detail: &mut WorkspaceViolationDetail| {
@@ -997,9 +1012,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
         for _ in 0..cli.warmup.max(1) {
             run_one(&mut component_bufs, &mut min_d, &mut detail);
         }
-        let ((cells_used, sweep_used, _), allocs, frees) =
+        let ((cells_used, sweep_used, reserve_used, _), allocs, frees) =
             counted(|| run_one(&mut component_bufs, &mut min_d, &mut detail));
-        let (allocs, frees) = (allocs + release_allocs, frees + release_frees);
+        let (mut allocs, mut frees) = (allocs, frees);
+        let mut release_us = Vec::with_capacity(cli.iters);
         ok &= allocs == 0 && frees == 0;
 
         let mut total_us = Vec::with_capacity(cli.iters);
@@ -1009,12 +1025,17 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
         let period = Duration::from_millis(cli.period_ms);
         let mut next_release = Instant::now() + period;
 
+        // Each sample prepares and prewarms its own owner outside the measured release.
         for _ in 0..cli.iters {
+            let (elapsed, release_allocs, release_frees) = production::ProductionProbe::sample_release(fx, caps);
+            release_us.push(elapsed);
+            allocs += release_allocs;
+            frees += release_frees;
             if cli.period_ms > 0 {
                 wake_late_us.push(pace_next(&mut next_release, period));
             }
             let t0 = Instant::now();
-            let (_, _, comps) = run_one(&mut component_bufs, &mut min_d, &mut detail);
+            let (_, _, _, comps) = run_one(&mut component_bufs, &mut min_d, &mut detail);
             let elapsed = t0.elapsed().as_secs_f64() * 1e6;
             total_us.push(elapsed);
             non_sweep_us.push((elapsed - comps[3]).max(0.0));
@@ -1022,6 +1043,7 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
                 comp_samples[i].push(v);
             }
         }
+        ok &= allocs == 0 && frees == 0;
         let mut p50s = [0.0f64; 6];
         let mut p99s = [0.0f64; 6];
         for (i, s) in comp_samples.iter_mut().enumerate() {
@@ -1029,7 +1051,7 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
             p50s[i] = st.p50_us;
             p99s[i] = st.p99_us;
         }
-        let cert_cap = caps.bridge_cells + caps.lead_cert_cells + caps.fallback_cert_cells;
+        let cert_cap = caps.bridge_cells + caps.lead_cert_cells.min(2) + caps.fallback_cert_cells.min(1);
         emit(&BenchRecord {
             kind: "composite",
             fixture: fx.name.into(),
@@ -1044,8 +1066,10 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
             cert_cells_used: cells_used,
             sweep_fks_cap: caps.parity_sweep_fks,
             sweep_fks_used: sweep_used,
+            fallback_reserve_fks: Some(reserve_used),
             stats: summarize(&mut total_us),
             non_sweep: Some(summarize(&mut non_sweep_us)),
+            production_release: Some(summarize(&mut release_us)),
             wake_late: if cli.period_ms > 0 {
                 Some(summarize(&mut wake_late_us))
             } else {

@@ -1,6 +1,6 @@
 use super::{counted, Fixture};
 use armd::chain::{
-    CertCurveKind, EvalBufs, ReturnCertificate, RtCertBudget, RtWorkspaceCaps, WorkspaceEvaluator,
+    EvalBufs, RtCertBudget, RtWorkspaceCaps, WorkspaceEvaluator, WorkspaceFailureKindRt,
     WorkspaceFailureRt, MAX_RT_CERT_SLOTS,
 };
 use armd::kinematics::WorkspaceViolationDetail;
@@ -10,7 +10,6 @@ use armd::rt_core::ops::{CommitCtx, CoreOps, PlanSlot, ReleaseFixture};
 use armd::rt_core::requests::motion::{
     prepare_motion, stage_jog, MotionPlanSnapshot, MotionRequest,
 };
-use armd::trajectory::MultiJointQuinticTrajectory;
 use armd::SupervisorInner;
 use std::time::{Duration, Instant};
 
@@ -27,10 +26,7 @@ pub(super) struct StepInputs<'a> {
 
 pub(super) struct ProductionProbe<'a> {
     fixture: &'a Fixture,
-    owner: SupervisorInner,
     caps: RtWorkspaceCaps,
-    bridge_cert: ReturnCertificate,
-    bridge_measured: Vec<f32>,
     outside_target: Vec<f32>,
     grazing_target: Vec<f32>,
     grazing_bisections: usize,
@@ -112,22 +108,6 @@ impl<'a> ProductionProbe<'a> {
         outside: (&[f64], &[f64]),
         grazing: (&[f64], &[f64]),
     ) -> Self {
-        let mut owner = owner(fixture);
-        owner.measured_positions[0] += 1e-4;
-        let bridge_measured = owner.measured_positions.clone();
-        let start = &fixture.q_in_a;
-        let zeros = vec![0.0; start.len()];
-        let traj = MultiJointQuinticTrajectory::new(start, &zeros, start, &zeros, 0.4).unwrap();
-        let bridge_cert = eval
-            .certify_quintic_from_measured(
-                Some(&bridge_measured),
-                &traj,
-                owner.workspace_revision,
-                owner.safety.epoch_id(),
-                "bench",
-            )
-            .unwrap()
-            .with_identity(owner.current_stop_gen(), 0, 0);
         // Keep sweep subdivision out of the lead/fallback timing components.
         // The separate grazing fixture accounts for the permitted sweep overrun.
         let (outside_target, _) =
@@ -138,30 +118,27 @@ impl<'a> ProductionProbe<'a> {
             &fixture.q_in_a,
             &fixture.q_in_b,
             grazing,
-            1,
+            55,
             caps.parity_sweep_fks,
         );
         Self {
             fixture,
-            owner,
             caps,
-            bridge_cert,
-            bridge_measured,
             outside_target,
             grazing_target,
             grazing_bisections,
         }
     }
 
-    pub(super) fn count_release(&self) -> (usize, usize) {
+    pub(super) fn sample_release(fixture: &Fixture, caps: RtWorkspaceCaps) -> (f64, usize, usize) {
         let boot = BootId::fresh();
         let (mut release, mut broker, _, _) =
-            ReleaseFixture::new(owner(self.fixture), boot, Capacities::default());
+            ReleaseFixture::new(owner(fixture), boot, Capacities::default());
         for _ in 0..4 {
             release.step();
         }
         let snapshot = MotionPlanSnapshot::from_supervisor(&release.core);
-        let mut target = self.fixture.q_in_a.clone();
+        let mut target = fixture.q_in_a.clone();
         target[0] += 1e-4;
         let plan = prepare_motion(&snapshot, &MotionRequest::jog(target, Some(0.4), None))
             .expect("prewarm jog certification");
@@ -183,79 +160,83 @@ impl<'a> ProductionProbe<'a> {
             )
             .unwrap();
         release.core.measured_positions[0] += 1e-4;
-        let (report, allocs, frees) = counted(|| release.step());
+        let (report, allocs, frees) = counted(|| {
+            let start = Instant::now();
+            let report = release.step();
+            (report, start.elapsed().as_secs_f64() * 1e6)
+        });
+        let (report, elapsed_us) = report;
         assert!(
             matches!(report.command, Some((id, Ok(_))) if id == request),
             "{}: prewarmed release must install the jog ({report:?})",
-            self.fixture.name
+            fixture.name
         );
-        assert!((1..=self.caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
+        assert!((1..=caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
         assert!(release.core.release_fk_evals_used() >= 3);
-        (allocs, frees)
+        (elapsed_us, allocs, frees)
     }
 
-    pub(super) fn run(&mut self, input: &mut StepInputs<'_>) -> (usize, usize, [f64; 6]) {
+    pub(super) fn run(&mut self, input: &mut StepInputs<'_>) -> (usize, usize, usize, [f64; 6]) {
         let fx = self.fixture;
         let caps = self.caps;
         let mut timing = [0.0; 6];
-        self.owner.begin_release_cert_budget();
+        EvalBufs::reset_rt_eval_counts();
         let start = Instant::now();
-        self.owner
-            .check_measured_start_bridge_rt(
-                Some(&self.bridge_cert),
-                CertCurveKind::Quintic,
-                &self.bridge_measured,
-                &fx.q_in_a,
-                &fx.q_in_a,
-                None,
-                "bench",
-            )
-            .expect("production bridge must accept the measured start");
-        let mut cells = self.owner.release_cert_cells_used();
-        assert!((1..=caps.bridge_cells).contains(&cells));
-        assert!(self.owner.release_fk_evals_used() >= 3);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(
+            &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
+        );
+        let mut bridge = RtCertBudget::for_cells(caps.bridge_cells, caps.total_slots, caps.arm_dof);
+        // The adversarial bridge can exhaust its cap and refuse. Time all cells it traverses.
+        let _ = eval.verify_live_bridge_with_identity_rt(
+            &fx.cert, fx.cert_id, &fx.q_a, &fx.q_b, &fx.q_goal, &mut bridge, "bench", input.bufs,
+        );
+        eval.recycle(input.bufs);
+        assert_eq!(bridge.cells_used, caps.bridge_cells, "{} bridge cells", fx.name);
+        let mut cells = bridge.cells_used;
         timing[0] = start.elapsed().as_secs_f64() * 1e6;
 
-        for (i, cap) in [caps.lead_cert_cells, caps.fallback_cert_cells]
+        for (i, (cap, candidates)) in [(caps.lead_cert_cells, 2), (caps.fallback_cert_cells, 1)]
             .into_iter()
             .enumerate()
         {
             let start = Instant::now();
-            let eval = WorkspaceEvaluator::new_with_tcp_in(
-                &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
-            );
-            input.min_d.copy_from_slice(input.outside_depths);
-            let mut cert = RtCertBudget::for_cells(cap.min(1), caps.total_slots, caps.arm_dof);
+            let mut cert = RtCertBudget::for_cells(cap, caps.total_slots, caps.arm_dof);
             let mut remaining = caps.parity_sweep_fks;
             let before = EvalBufs::rt_fk_eval_count();
-            SupervisorInner::test_rt_step_cert_or_sweep(
-                &eval,
-                &fx.q_a,
-                &self.outside_target,
-                input.outside_clearance,
-                input.min_d,
-                &mut remaining,
-                caps.parity_sweep_fks,
-                &mut cert,
-                "bench",
-                input.bufs,
-            )
-            .expect("production lead/fallback check must admit the reference step");
-            assert_eq!(
-                remaining, caps.parity_sweep_fks,
-                "lead/fallback check must leave all bisections for the sweep probe"
-            );
-            let expected_cell = cap != 0
-                && caps.total_slots <= MAX_RT_CERT_SLOTS
-                && WorkspaceEvaluator::any_outside(input.outside_depths);
-            assert_eq!(cert.cells_used, usize::from(expected_cell));
+            for _ in 0..candidates {
+                let eval = WorkspaceEvaluator::new_with_tcp_in(
+                    &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
+                );
+                input.min_d.copy_from_slice(input.outside_depths);
+                SupervisorInner::test_rt_step_cert_or_sweep(
+                    &eval,
+                    &fx.q_a,
+                    &self.outside_target,
+                    input.outside_clearance,
+                    input.min_d,
+                    &mut remaining,
+                    caps.parity_sweep_fks,
+                    &mut cert,
+                    "bench",
+                    input.bufs,
+                )
+                .expect("production lead/fallback check must admit the reference step");
+                eval.recycle(input.bufs);
+            }
+            assert_eq!(remaining, caps.parity_sweep_fks);
+            let expected_cells = if caps.total_slots <= MAX_RT_CERT_SLOTS
+                && WorkspaceEvaluator::any_outside(input.outside_depths)
+            {
+                cap.min(candidates)
+            } else {
+                0
+            };
+            assert_eq!(cert.cells_used, expected_cells, "{} candidate cells", fx.name);
             cells += cert.cells_used;
-            // Evaluator work is published to the release counters when recycled.
-            eval.recycle(input.bufs);
             assert_eq!(
                 EvalBufs::rt_fk_eval_count() - before,
-                1 + caps.parity_sweep_fks - remaining,
-                "{}: candidate must evaluate its endpoint once plus its charged bisections",
+                candidates + caps.parity_sweep_fks - remaining,
+                "{}: each candidate must evaluate its endpoint once plus its charged bisections",
                 fx.name,
             );
             timing[i + 1] = start.elapsed().as_secs_f64() * 1e6;
@@ -282,6 +263,27 @@ impl<'a> ProductionProbe<'a> {
         eval.recycle(input.bufs);
         let sweep_used = caps.parity_sweep_fks - remaining;
         assert_eq!(sweep_used, self.grazing_bisections);
+        let eval = WorkspaceEvaluator::new_with_tcp_in(
+            &fx.model, &fx.ws, &fx.cam, [0.0; 3], input.bufs,
+        );
+        input.min_d.copy_from_slice(input.grazing_depths);
+        let mut reserve = caps.fallback_sweep_fks;
+        let failure = SupervisorInner::test_rt_step_cert_or_sweep(
+            &eval,
+            &fx.q_in_a,
+            &self.grazing_target,
+            input.grazing_clearance,
+            input.min_d,
+            &mut reserve,
+            caps.parity_sweep_fks,
+            &mut RtCertBudget::new(0),
+            "bench",
+            input.bufs,
+        )
+        .expect_err("braking reserve alone must exhaust on the grazing fixture");
+        assert!(matches!(failure.kind, WorkspaceFailureKindRt::BudgetExceeded { .. }));
+        assert_eq!(reserve, 0);
+        eval.recycle(input.bufs);
         timing[3] = start.elapsed().as_secs_f64() * 1e6;
 
         let start = Instant::now();
@@ -296,8 +298,7 @@ impl<'a> ProductionProbe<'a> {
         eval.write_failure_detail_rt(input.failure, input.detail);
         eval.recycle(input.bufs);
         timing[5] = start.elapsed().as_secs_f64() * 1e6;
-        self.owner.end_release_cert_budget();
-        (cells, sweep_used, timing)
+        (cells, sweep_used, caps.fallback_sweep_fks - reserve, timing)
     }
 }
 
