@@ -1486,6 +1486,9 @@ pub fn install_lease_acquire(
     req: &LeaseAcquire,
     ctx: &LeaseInstallCtx,
 ) -> Result<LeaseOutcome, &'static str> {
+    if crate::rt_core::safe_hold::mutations_fenced(&inner.internal_fault_lane) {
+        return Err("SAFE_HOLD");
+    }
     check_lease_install_authority(inner, req.connection, ctx)?;
     let conn = req.connection.as_str();
     let label = if req.has_label { req.label.as_str() } else { "" };
@@ -1551,6 +1554,9 @@ pub fn install_lease_preempt(
     req: &LeasePreempt,
     ctx: &LeaseInstallCtx,
 ) -> Result<LeaseOutcome, &'static str> {
+    if crate::rt_core::safe_hold::mutations_fenced(&inner.internal_fault_lane) {
+        return Err("SAFE_HOLD");
+    }
     check_lease_install_authority(inner, req.connection, ctx)?;
     if !req.operator.is_valid_at(ctx.now, inner.operator_auth_enforced) {
         return Ok(LeaseOutcome::OperatorRequired);
@@ -1807,6 +1813,9 @@ pub fn renew_lease_heartbeat_at(
 ) -> Result<(), &'static str> {
     if inner.detached {
         return Err("OWNER_TRANSFERRED");
+    }
+    if crate::rt_core::safe_hold::mutations_fenced(&inner.internal_fault_lane) {
+        return Err("SAFE_HOLD");
     }
     inner.check_client_connection_live(client_id)?;
     if generation == 0 {

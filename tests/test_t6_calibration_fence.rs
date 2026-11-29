@@ -141,3 +141,117 @@ async fn baseline_write_failure_retries_and_shutdown_keeps_last_successful_file(
     handle.stop_and_join();
     assert_eq!(std::fs::read(&path).unwrap(), contents);
 }
+
+#[test]
+fn fenced_owner_refuses_lease_mutations_without_blocking_release() {
+    use std::time::Instant;
+
+    use armd::auth::OperatorGrant;
+    use armd::model::HolderLabel;
+    use armd::rt_core::broker::{BootId, ClientId};
+    use armd::rt_core::ids::ArmId;
+    use armd::rt_core::requests::lease::{
+        apply_conn_lifecycle, install_lease_acquire, install_lease_preempt, install_lease_release,
+        renew_lease_heartbeat_at, ConnectionHandle, LeaseAcquire, LeaseInstallCtx, LeaseOutcome,
+        LeasePreempt, LeaseRelease, LifecycleCmd, LifecycleReply,
+    };
+    use armd::supervisor::SupervisorInner;
+
+    let mut owner = SupervisorInner::new(ArmConfig::rebot_dm());
+    let now = Instant::now();
+    let ctx = |id| LeaseInstallCtx {
+        expected_arm: ArmId(0),
+        expected_boot: BootId(1),
+        stamp_arm: ArmId(0),
+        stamp_boot: BootId(1),
+        now,
+        request_id: id,
+        client: ClientId(id),
+        deadline: now + Duration::from_secs(1),
+        enforce_single_use: false,
+    };
+    for id in [1, 2] {
+        assert!(matches!(
+            apply_conn_lifecycle(
+                &mut owner,
+                LifecycleCmd::Open {
+                    seq: id,
+                    conn_id: id
+                },
+                now
+            ),
+            LifecycleReply::Opened { result: Ok(()), .. }
+        ));
+    }
+    let holder = ConnectionHandle::from_ws_id(1).unwrap();
+    let rival = ConnectionHandle::from_ws_id(2).unwrap();
+    let acquire = LeaseAcquire {
+        connection: holder,
+        label: HolderLabel::new("holder"),
+        has_label: true,
+    };
+    let LeaseOutcome::Granted { generation, .. } =
+        install_lease_acquire(&mut owner, &acquire, &ctx(1)).unwrap()
+    else {
+        panic!("expected initial lease grant");
+    };
+    let acquired_at = owner.active_lease.as_ref().unwrap().acquired_at;
+    let last_heartbeat = owner.last_heartbeat;
+    owner.internal_fault_lane.latch_control_safe_hold_fence();
+
+    assert_eq!(
+        install_lease_acquire(
+            &mut owner,
+            &LeaseAcquire {
+                label: HolderLabel::new("renamed"),
+                ..acquire
+            },
+            &ctx(1),
+        )
+        .unwrap_err(),
+        "SAFE_HOLD"
+    );
+    assert_eq!(
+        install_lease_preempt(
+            &mut owner,
+            &LeasePreempt {
+                connection: rival,
+                label: HolderLabel::new("rival"),
+                operator: OperatorGrant::unenforced(),
+            },
+            &ctx(2),
+        )
+        .unwrap_err(),
+        "SAFE_HOLD"
+    );
+    assert_eq!(
+        renew_lease_heartbeat_at(
+            &mut owner,
+            1,
+            None,
+            generation,
+            now + Duration::from_millis(1)
+        ),
+        Err("SAFE_HOLD")
+    );
+    let active = owner.active_lease.as_ref().unwrap();
+    assert_eq!(active.generation, generation);
+    assert_eq!(active.label, "holder");
+    assert_eq!(active.acquired_at, acquired_at);
+    assert_eq!(owner.last_heartbeat, last_heartbeat);
+
+    install_lease_release(
+        &mut owner,
+        &LeaseRelease {
+            connection: holder,
+            generation,
+        },
+        &ctx(1),
+    )
+    .unwrap();
+    assert!(owner.active_lease.is_none());
+    assert_eq!(
+        install_lease_acquire(&mut owner, &acquire, &ctx(1)).unwrap_err(),
+        "SAFE_HOLD"
+    );
+}
