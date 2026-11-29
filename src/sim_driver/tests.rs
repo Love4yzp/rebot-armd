@@ -334,3 +334,79 @@ fn rt_sim_send_gate_reads_latest_receiver_packet_and_fails_closed_when_contended
     let cmd = peer.recv_kind("cmd");
     assert_eq!(cmd.enable, Some(false));
 }
+
+#[test]
+fn requested_disable_rejects_off_rest_feedback_injected_before_datagram() {
+    let mut peer = Peer::new();
+    let mut driver = peer.connect(1);
+    driver.set_stopped_disable_gate(crate::driver::StoppedDisableGate {
+        safety_stopped: Arc::new(AtomicBool::new(true)),
+        has_resting_pose: true,
+        arm_joints: [0; crate::rt_core::mailbox::MAX_DOF],
+        arm_joints_len: 1,
+        rest_positions: [0.0; crate::rt_core::mailbox::MAX_DOF],
+        rest_pose_tolerance_rad: 0.05,
+    });
+    driver.set_rt_mode(true);
+    assert_eq!(driver.cached_stamp.unwrap().seq, 0);
+    let ready_by = Instant::now() + Duration::from_millis(200);
+    while driver.rt_writer_state() != RtWriterState::Confirmed {
+        assert!(Instant::now() < ready_by);
+        std::thread::yield_now();
+    }
+    let rx = Arc::clone(&driver.shared);
+    driver.set_before_send_hook(Some(Arc::new(move || {
+        // The command already uses the original rest sample's metadata at this point.
+        let mut rx = rx.lock().unwrap();
+        let state = rx.latest.as_mut().unwrap();
+        assert_eq!(state.q[0], 0.0);
+        state.seq += 1;
+        state.q[0] = 0.5;
+        rx.received_at = Some(Instant::now());
+    })));
+    assert!(matches!(
+        driver.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
+            started_at: Instant::now(),
+        }),
+        Err(ArmDriverError::TorqueOffWouldDrop)
+    ));
+    peer.socket.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+    let mut buf = [0; 4096];
+    loop {
+        match peer.socket.recv(&mut buf) {
+            Ok(n) => {
+                let cmd: SimCommand = serde_json::from_slice(&buf[..n]).unwrap();
+                assert_ne!(cmd.enable, Some(false));
+            }
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+            Err(err) => panic!("reading peer: {err}"),
+        }
+    }
+
+    // Restore rest, then try publishing another off-rest sample after validation.
+    driver.set_before_send_hook(None);
+    let rx = Arc::clone(&driver.shared);
+    {
+        let mut rx = rx.lock().unwrap();
+        let state = rx.latest.as_mut().unwrap();
+        state.seq += 1;
+        state.q[0] = 0.0;
+        rx.received_at = Some(Instant::now());
+    }
+    driver.at_socket_send_hook = Some(Arc::new(move || {
+        match rx.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => {}
+            Ok(mut rx) => {
+                let state = rx.latest.as_mut().unwrap();
+                state.seq += 1;
+                state.q[0] = 0.5;
+                panic!("RX could publish an off-rest sample after validation");
+            }
+            Err(err) => panic!("unexpected RX lock error: {err}"),
+        }
+    }));
+    driver.begin_disable_torque(crate::driver::DisableKind::DisableRequested {
+        started_at: Instant::now(),
+    }).unwrap();
+    assert_eq!(peer.recv_kind("cmd").enable, Some(false));
+}

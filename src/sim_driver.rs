@@ -209,6 +209,8 @@ pub struct SimArmDriver {
     /// Deterministic test hook invoked inside `send_ref` strictly after JSON serialization and
     /// immediately before the final E-stop send gate and socket transmit.
     before_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    at_socket_send_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Last `(session, seq)` staged into shadow observations to avoid duplicate samples on re-reads.
     last_shadow_sample: Option<(u64, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -308,6 +310,8 @@ impl SimArmDriver {
             #[cfg(feature = "testing")]
             test_owner_send_attempts: 0,
             before_send_hook: None,
+            #[cfg(test)]
+            at_socket_send_hook: None,
             last_shadow_sample: None,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
@@ -418,7 +422,11 @@ impl SimArmDriver {
     /// Enforces the rest-pose gate and single 1 s request lifetime at send time for EVERY
     /// `DisableRequested` in every safety state (operational and stopped alike), reading
     /// timestamp & positions from the same coherent simulator feedback packet. Zero heap allocations.
-    fn check_stopped_disable_requested(&self, started_at: Instant) -> Result<(), ArmDriverError> {
+    fn check_stopped_disable_requested(
+        &self,
+        rx: &Shared,
+        started_at: Instant,
+    ) -> Result<(), ArmDriverError> {
         if Instant::now().saturating_duration_since(started_at)
             >= crate::driver::STOPPED_DISABLE_REQUEST_LIFETIME
         {
@@ -429,7 +437,10 @@ impl SimArmDriver {
         };
         let arm_joints = gate.arm_joint_indices();
         let mut arm_positions = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
-        if !self.fresh_joint_positions_into(
+        if rx.latest.as_ref().is_none_or(|state| {
+            state.session != self.writer_session || state.writer_id != self.writer_id
+        }) || !self.fresh_positions_from_rx(
+            rx,
             arm_joints,
             crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE,
             &mut arm_positions[..arm_joints.len()],
@@ -440,6 +451,56 @@ impl SimArmDriver {
             return Err(ArmDriverError::TorqueOffWouldDrop);
         }
         Ok(())
+    }
+
+    fn fresh_positions_from_rx(
+        &self,
+        s: &Shared,
+        joints: &[usize],
+        max_age: Duration,
+        out: &mut [f32],
+    ) -> bool {
+        if joints.is_empty() || out.len() < joints.len() || joints.iter().any(|&i| i >= self.dof) {
+            return false;
+        }
+        let caps = self.capabilities();
+        if !s.received_at.is_some_and(|t| t.elapsed() <= max_age) {
+            return false;
+        }
+        let Some(ref state) = s.latest else {
+            return false;
+        };
+        let off = self.zero_offsets.as_deref();
+        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
+            let (Some(&raw_q), Some(&dq), Some(&tau), Some(&temp)) = (
+                state.q.get(i),
+                state.dq.get(i),
+                state.tau.get(i),
+                state.temp.get(i),
+            ) else {
+                return false;
+            };
+            let js = JointState {
+                position: off.map_or(raw_q, |o| raw_q - o[i]),
+                velocity: dq,
+                torque: if self.load_only_feedback { 0.0 } else { tau },
+                temperature: temp,
+            };
+            if !crate::driver::joint_state_valid(&js, caps) {
+                return false;
+            }
+            if caps.load_feedback {
+                let load_ok = match state.loads.as_ref() {
+                    Some(loads) if loads.len() == self.dof => loads.get(i).is_some_and(|l| l.is_finite()),
+                    _ => tau.is_finite(),
+                };
+                if !load_ok {
+                    return false;
+                }
+            }
+            *slot = js.position;
+        }
+        true
     }
 
     #[inline]
@@ -486,8 +547,7 @@ impl SimArmDriver {
         if let Some(hook) = self.before_send_hook.as_ref() {
             hook();
         }
-        // Final send-time release cutoff, stop-generation stamp, and Rule A′ gate right before
-        // the socket send.
+        // Final stop-generation stamp. The socket boundary enforces release cutoffs and Rule A′.
         match gate {
             SendGate::Target => {
                 self.estop_check()?;
@@ -497,10 +557,7 @@ impl SimArmDriver {
                 self.enable_estop_inhibited()?;
                 stop::check_stop(|| false, expected_stamp, || self.current_stop_stamp())?;
             }
-            SendGate::DisableRequested { started_at } => {
-                self.check_stopped_disable_requested(started_at)?;
-            }
-            SendGate::DisableProtective { .. } => {}
+            SendGate::DisableRequested { .. } | SendGate::DisableProtective { .. } => {}
         }
         let send_outcome = self.submit_owner_datagram(true, gate)?;
         self.seq = next_seq;
@@ -965,10 +1022,6 @@ impl ArmDriver for SimArmDriver {
         max_age: Duration,
         out: &mut [f32],
     ) -> bool {
-        if joints.is_empty() || out.len() < joints.len() || joints.iter().any(|&i| i >= self.dof) {
-            return false;
-        }
-        let caps = self.capabilities();
         // Always read BOTH timestamp and joint states from the receiver's latest coherent packet
         // so the send gate never acts on a superseded owner-local pose when `armd-sim-rx` already
         // holds a newer (e.g. raised) pose. In RT mode use strictly non-blocking `try_lock()` and
@@ -984,43 +1037,7 @@ impl ArmDriver for SimArmDriver {
                 Err(_) => return false,
             }
         };
-        if !s.received_at.is_some_and(|t| t.elapsed() <= max_age) {
-            return false;
-        }
-        let Some(ref state) = s.latest else {
-            return false;
-        };
-        let off = self.zero_offsets.as_deref();
-        for (slot, &i) in out.iter_mut().zip(joints.iter()) {
-            let (Some(&raw_q), Some(&dq), Some(&tau), Some(&temp)) = (
-                state.q.get(i),
-                state.dq.get(i),
-                state.tau.get(i),
-                state.temp.get(i),
-            ) else {
-                return false;
-            };
-            let js = JointState {
-                position: off.map_or(raw_q, |o| raw_q - o[i]),
-                velocity: dq,
-                torque: if self.load_only_feedback { 0.0 } else { tau },
-                temperature: temp,
-            };
-            if !crate::driver::joint_state_valid(&js, caps) {
-                return false;
-            }
-            if caps.load_feedback {
-                let load_ok = match state.loads.as_ref() {
-                    Some(loads) if loads.len() == self.dof => loads.get(i).is_some_and(|l| l.is_finite()),
-                    _ => tau.is_finite(),
-                };
-                if !load_ok {
-                    return false;
-                }
-            }
-            *slot = js.position;
-        }
-        true
+        self.fresh_positions_from_rx(&s, joints, max_age, out)
     }
 
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {

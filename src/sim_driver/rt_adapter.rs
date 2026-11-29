@@ -35,6 +35,18 @@ impl SimArmDriver {
             return Err(ArmDriverError::TxDeferred { pending: 1 });
         }
 
+        // Keep the coherent RX sample current through the non-blocking UDP submission.
+        let _requested_rx = if let SendGate::DisableRequested { started_at } = gate {
+            let rx = if self.writer.is_rt() {
+                self.shared.try_lock()
+            } else {
+                self.shared.lock().map_err(std::sync::TryLockError::Poisoned)
+            }.map_err(|_| ArmDriverError::TorqueOffWouldDrop)?;
+            self.check_stopped_disable_requested(&rx, started_at)?;
+            Some(rx)
+        } else {
+            None
+        };
         let now = Instant::now();
         if let Some(release) = &mut self.release {
             match gate {
@@ -75,6 +87,10 @@ impl SimArmDriver {
         } else {
             &self.keepalive_bytes
         };
+        #[cfg(test)]
+        if let Some(hook) = self.at_socket_send_hook.as_ref() {
+            hook();
+        }
         #[cfg(any(test, feature = "testing"))]
         let outcome = self.test_next_datagram_outcome.take()
             .unwrap_or_else(|| send_nonblocking(&self.socket, bytes));
