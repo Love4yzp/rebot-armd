@@ -33,7 +33,8 @@ pub(crate) enum Phase {
 const HUNG: u64 = 1;
 const TRIPPED: u64 = 2;
 const TRIPPING: u64 = 4;
-const PHASE_SHIFT: u32 = 3;
+const HOLD_INVALID: u64 = 8;
+const PHASE_SHIFT: u32 = 4;
 const PHASE_MASK: u64 = 0xf;
 const TIME_SHIFT: u32 = PHASE_SHIFT + 4;
 
@@ -113,9 +114,11 @@ impl WriterProgress {
         self.release_bound_ns.store(ns(bound), Ordering::Release);
     }
 
-    pub(crate) fn enter(&self, phase: Phase) {
+    pub(crate) fn enter(&self, phase: Phase) -> u64 {
         if self.period_ns.load(Ordering::Relaxed) != 0 {
-            self.enter_at(phase, self.origin.elapsed());
+            self.enter_at(phase, self.origin.elapsed())
+        } else {
+            0
         }
     }
 
@@ -127,13 +130,18 @@ impl WriterProgress {
         self.enter(Phase::ActivationWait);
     }
 
-    fn enter_at(&self, phase: Phase, elapsed: Duration) {
+    fn enter_at(&self, phase: Phase, elapsed: Duration) -> u64 {
+        let mut entry = 0;
         let _ = self
             .state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 let entered = ns(elapsed).max((old >> TIME_SHIFT) + 1);
-                Some((entered << TIME_SHIFT) | ((phase as u64) << PHASE_SHIFT) | (old & TRIPPED))
+                entry = (entered << TIME_SHIFT)
+                    | ((phase as u64) << PHASE_SHIFT)
+                    | (old & (TRIPPED | HOLD_INVALID));
+                Some(entry)
             });
+        entry
     }
 
     /// Stop watching before a handback can transfer driver custody. A sample
@@ -152,6 +160,23 @@ impl WriterProgress {
 
     pub(crate) fn tripped(&self) -> bool {
         self.state.load(Ordering::Acquire) & TRIPPED != 0
+    }
+
+    pub(crate) fn hold_unconfirmed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & (HOLD_INVALID | HUNG) != 0
+    }
+
+    pub(crate) fn confirm_hold(&self, release_entry: u64) {
+        if release_entry & HOLD_INVALID != 0 {
+            // A hang in this release may have followed the evidence. Clear the
+            // invalidation only when the entire release ran without a new trip.
+            let _ = self.state.compare_exchange(
+                release_entry,
+                release_entry & !HOLD_INVALID,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     fn threshold(&self, phase: u64) -> Duration {
@@ -181,7 +206,7 @@ impl WriterProgress {
     }
 
     fn claim_hang(&self, sample: u64) -> Option<u64> {
-        let claimed = sample | TRIPPED | TRIPPING;
+        let claimed = sample | TRIPPED | TRIPPING | HOLD_INVALID;
         self.state
             .compare_exchange(sample, claimed, Ordering::AcqRel, Ordering::Acquire)
             .ok()
@@ -231,6 +256,14 @@ impl WriterProgress {
             estop,
             fence,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trip_current_phase_for_test(&self, estop: &EstopState, fence: &InternalFaultLane) -> bool {
+        let sample = self.state.load(Ordering::Acquire);
+        let phase = (sample >> PHASE_SHIFT) & PHASE_MASK;
+        let entered = Duration::from_nanos(sample >> TIME_SHIFT);
+        self.trip_sample(sample, entered + self.threshold(phase), estop, fence)
     }
 }
 
@@ -289,7 +322,9 @@ pub(crate) struct WriterExit<'a>(pub(crate) &'a WriterProgress);
 
 impl Drop for WriterExit<'_> {
     fn drop(&mut self) {
-        self.0.state.fetch_and(TRIPPED, Ordering::AcqRel);
+        self.0
+            .state
+            .fetch_and(TRIPPED | HOLD_INVALID, Ordering::AcqRel);
         self.0.finished.store(true, Ordering::Release);
     }
 }
@@ -348,6 +383,41 @@ mod tests {
         progress.enter_at(Phase::SafeHold, entered + Duration::from_millis(400));
         progress.publish_hang(claimed);
         assert!(!progress.hung());
+        assert!(progress.tripped());
+    }
+
+    #[test]
+    fn hold_evidence_requires_a_complete_release_after_the_last_trip() {
+        let control = crate::rt_core::safe_hold::SafeHoldControl::new();
+        let progress = &control.progress;
+        let estop = EstopState::new();
+        let fence = InternalFaultLane::default();
+        let work_bound = progress.threshold(Phase::SafeHold as u64);
+        let start = Duration::from_secs(1);
+
+        assert!(!control.holding_unconfirmed());
+        let first = progress.enter_at(Phase::SafeHold, start);
+        assert!(progress.trip_sample(first, start + work_bound, &estop, &fence));
+        assert!(control.holding_unconfirmed());
+
+        let next = start + work_bound;
+        let cutoff_only = progress.enter_at(Phase::SafeHold, next);
+        assert!(!control.writer_hung());
+        assert!(control.holding_unconfirmed());
+        progress.confirm_hold(first);
+        assert!(control.holding_unconfirmed());
+
+        // The next hang wins even if its alarm has yet to be published.
+        let claimed = progress.claim_hang(cutoff_only).unwrap();
+        progress.confirm_hold(cutoff_only);
+        assert!(control.holding_unconfirmed());
+        progress.publish_hang(claimed);
+        assert!(control.writer_hung());
+
+        let clean = progress.enter_at(Phase::SafeHold, next + work_bound);
+        assert!(control.holding_unconfirmed());
+        progress.confirm_hold(clean);
+        assert!(!control.holding_unconfirmed());
         assert!(progress.tripped());
     }
 

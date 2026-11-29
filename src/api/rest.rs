@@ -556,9 +556,11 @@ pub async fn get_owner_status(
     let source = startup.startup_owner_source.get();
     let restore = startup.startup_timeout_restore.get();
     use crate::rt_core::safe_hold::SafeHoldReason;
+    let starting_writer = (effective == crate::model::EffectiveOwner::Transferring)
+        .then(|| startup.starting_writer.load_full())
+        .flatten();
     let writer_hung = hold.writer_hung()
-        || (effective == crate::model::EffectiveOwner::Transferring
-            && startup.starting_writer.load().as_ref().is_some_and(|progress| progress.hung()));
+        || starting_writer.as_ref().is_some_and(|progress| progress.hung());
     let hold_reason = match hold.reason() {
         SafeHoldReason::None => None,
         SafeHoldReason::ControlPanic => Some("control_panic"),
@@ -591,7 +593,8 @@ pub async fn get_owner_status(
             "inactive"
         },
         safe_hold_reason: if writer_hung { Some("writer_hung") } else { hold_reason },
-        hold_unconfirmed: writer_hung || hold.holding_unconfirmed(),
+        hold_unconfirmed: writer_hung || hold.holding_unconfirmed()
+            || starting_writer.as_ref().is_some_and(|progress| progress.hold_unconfirmed()),
         bus_loss_latched: hold.bus_loss_latched(),
         thermal_state: if hold.thermal_disable_confirmed() {
             "disable_confirmed"

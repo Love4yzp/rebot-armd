@@ -230,7 +230,9 @@ impl SafeHoldControl {
     }
 
     pub fn holding_unconfirmed(&self) -> bool {
-        self.writer_hung() || self.startup_worker_hung() || self.holding_unconfirmed.load(Ordering::Acquire)
+        self.startup_worker_hung()
+            || self.holding_unconfirmed.load(Ordering::Acquire)
+            || self.progress.hold_unconfirmed()
     }
 
     #[inline]
@@ -525,7 +527,7 @@ impl SafeHoldBuffers {
         now_fn: &mut dyn FnMut() -> Instant,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
-        ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
+        let progress_entry = ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
         if let Some(estop) = &self.estop_state {
             estop.enter_safe_hold();
         }
@@ -906,7 +908,7 @@ impl SafeHoldBuffers {
         if estop_hold_sent && !hold_tx_failed {
             self.confirmed_estop = self.confirmed_estop.max(estop_request);
         }
-        if all_bus_fresh {
+        let has_hold_evidence = if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
             // - no required arm axis failed/deferred (`hold_tx_failed`),
@@ -919,7 +921,10 @@ impl SafeHoldBuffers {
                 || hold_outcome_incomplete
                 || zero_arm_frames;
             ctrl.holding_unconfirmed.store(unconfirmed, Ordering::Release);
-        }
+            !unconfirmed && sent_hold_mask != 0
+        } else {
+            false
+        };
         if let Some(ref mut sh) = shadow {
             // One checkpoint per tick; with no hold attempted both masks are empty.
             let checkpoint_now = drv.clock_now();
@@ -942,7 +947,10 @@ impl SafeHoldBuffers {
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
         self.hold_tail_max = self.hold_tail_max.max(now_fn().saturating_duration_since(hold_started_at));
-        self.publish_sample(ctrl, sample, stop_request);
+        let published = self.publish_sample(ctrl, sample, stop_request);
+        if published && has_hold_evidence && !ctrl.holding_unconfirmed.load(Ordering::Acquire) {
+            ctrl.progress.confirm_hold(progress_entry);
+        }
         ctrl.ticks.fetch_add(1, Ordering::Release);
     }
 
