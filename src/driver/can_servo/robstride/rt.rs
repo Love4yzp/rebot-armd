@@ -1,3 +1,5 @@
+//! RT adapter qualification: `doc_based_unqualified`.
+
 use super::*;
 use crate::driver::rt_contract::*;
 
@@ -19,18 +21,22 @@ enum Output {
 
 pub(super) struct ReleaseState {
     io: Option<ReleaseIo>,
+    release_stop_stamp: (u64, u64),
     used: ReleaseIoUsed,
     protective_attempts: u16,
     debt: Vec<Option<Instant>>,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
     enable: Option<((u64, u64), usize)>,
+    torque_tx_seq: u64,
+    evidence: Vec<TorqueEvidence>,
 }
 
 impl ReleaseState {
     pub(super) fn new(dof: usize) -> Self {
         Self {
             io: None,
+            release_stop_stamp: (0, 0),
             used: ReleaseIoUsed {
                 rx: 0,
                 tx: 0,
@@ -40,6 +46,8 @@ impl ReleaseState {
             debt: vec![None; dof],
             protective_mask: 0,
             enable: None,
+            torque_tx_seq: 0,
+            evidence: vec![TorqueEvidence::UNKNOWN; dof],
         }
     }
 }
@@ -50,6 +58,24 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             && self.can.supports_nonblocking_rt()
             && self.can.supports_bounded_flush()
             && self.can.flush_is_noop()
+    }
+
+    // Type 2 carries motor/master IDs, faults and telemetry. There is no
+    // decoded torque state, request ID, or application-order fence for type 2.
+    // Passive intake is the only supported read-only probe on this backend.
+    pub(super) fn rt_probe_disarmed(&mut self, deadline: Instant) -> bool {
+        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
+            return false;
+        }
+        self.begin_release(ReleaseIo {
+            release_seq: self.control_release_id.wrapping_add(1),
+            tx_cutoff: deadline,
+            rx_remaining: MAX_RX,
+            tx_remaining: 0,
+        });
+        let _ = self.rt_intake(deadline, MAX_RX);
+        self.end_release();
+        false
     }
 
     pub(super) fn rt_active(&self) -> bool {
@@ -99,7 +125,12 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         }
     }
 
-    fn rt_submit(&mut self, frame: &CanFrame, output: Output) -> Result<bool, ArmDriverError> {
+    fn rt_submit(
+        &mut self,
+        frame: &CanFrame,
+        axis: usize,
+        output: Output,
+    ) -> Result<bool, ArmDriverError> {
         self.rt_authorize(output)?;
         let Some(io) = self.rt.io else {
             return Err(ArmDriverError::ProtocolStatic("no active RT release"));
@@ -126,6 +157,13 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if !protective && self.now() >= io.tx_cutoff {
             return Ok(false);
         }
+        {
+            self.rt.torque_tx_seq = self.rt.torque_tx_seq.saturating_add(1);
+            self.rt.evidence[axis] = TorqueEvidence {
+                last_torque_tx_seq: self.rt.torque_tx_seq,
+                ..TorqueEvidence::UNKNOWN
+            };
+        }
         self.rt.used.tx += 1;
         self.rt.protective_attempts += u16::from(protective);
         match self.can.transmit(frame) {
@@ -140,7 +178,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         targets: &[JointTarget],
     ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.rt_check_targets(targets)?;
-        let stamp = self.current_stop_stamp();
+        let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
             return Ok(TxBatchOutcome::Deferred {
@@ -154,7 +192,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 ));
             }
             let frame = self.rt_target(axis, target, false);
-            let submitted = self.rt_submit(&frame, Output::Motion(stamp))?;
+            let submitted = self.rt_submit(&frame, axis, Output::Motion(stamp))?;
             if !submitted {
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
@@ -223,11 +261,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 target.position = position;
             }
             let frame = self.rt_target(axis, &target, true);
-            if !self.rt_submit(&frame, Output::Hold(stamp))? {
+            if !self.rt_submit(&frame, axis, Output::Hold(stamp))? {
                 break;
             }
             self.rt.debt[axis] = None;
-            self.rt_record_motion(axis);
             sent |= 1 << axis;
             report.sent_any = true;
             report.joint_status[axis] = if fresh.is_some() {
@@ -261,7 +298,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 None,
             );
         }
-        let stamp = self.current_stop_stamp();
+        let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         self.rt.enable = None;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
@@ -280,7 +317,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         for axis in first..self.motor_ids.len() {
             let frame = self.rt_torque_frame(axis, true);
             self.strict_stop_check(Some(stamp))?;
-            if self.now() >= deadline || !self.rt_submit(&frame, Output::Motion(stamp))? {
+            if self.now() >= deadline || !self.rt_submit(&frame, axis, Output::Motion(stamp))? {
                 self.rt.enable = Some((stamp, axis));
                 return Ok(TorqueProgress::Pending { wake: self.now() });
             }
@@ -313,7 +350,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 continue;
             }
             let frame = self.rt_torque_frame(axis, false);
-            if !self.rt_submit(&frame, Output::Disable { kind, stamp, park })? {
+            if !self.rt_submit(&frame, axis, Output::Disable { kind, stamp, park })? {
                 return Err(TransportError::WouldBlock.into());
             }
             self.disable_dispatched_mask |= bit;
@@ -376,6 +413,7 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
         io.rx_remaining = io.rx_remaining.min(MAX_RX);
         self.begin_control_release(io.release_seq);
         self.rt.io = Some(io);
+        self.rt.release_stop_stamp = self.current_stop_stamp();
         self.rt.used = ReleaseIoUsed {
             rx: 0,
             tx: 0,
@@ -392,7 +430,7 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
         let count = out.len().min(self.motor_ids.len());
-        out[..count].fill(TorqueEvidence::UNKNOWN);
+        out[..count].copy_from_slice(&self.rt.evidence[..count]);
         count
     }
 
@@ -473,6 +511,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             let frame = robstride::build_clear_fault_frame(self.motor_ids[axis], self.master_id);
             if !self.rt_submit(
                 &frame,
+                axis,
                 Output::Disable {
                     kind,
                     stamp,

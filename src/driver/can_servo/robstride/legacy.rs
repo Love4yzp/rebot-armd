@@ -620,6 +620,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
 
 impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
 
+    fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
+        self.rt_probe_disarmed(deadline)
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

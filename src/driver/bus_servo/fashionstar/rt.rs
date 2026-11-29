@@ -1,3 +1,5 @@
+//! RT adapter qualification: `doc_based_unqualified`.
+
 use super::*;
 use crate::driver::rt_contract::*;
 
@@ -20,12 +22,15 @@ enum Output {
 
 pub(super) struct ReleaseState {
     io: Option<ReleaseIo>,
+    release_stop_stamp: (u64, u64),
     used: ReleaseIoUsed,
     protective_attempts: u16,
     debt: Vec<Option<Instant>>,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
     enable: Option<((u64, u64), usize)>,
+    torque_tx_seq: u64,
+    evidence: Vec<TorqueEvidence>,
     partial_write: bool,
     recovery_attempted: bool,
     read_calls: u16,
@@ -34,12 +39,14 @@ pub(super) struct ReleaseState {
     input: [u8; 261],
     input_len: usize,
     poll: Option<(usize, Instant)>,
+    startup_cursor: usize,
 }
 
 impl ReleaseState {
     pub(super) fn new(dof: usize) -> Self {
         Self {
             io: None,
+            release_stop_stamp: (0, 0),
             used: ReleaseIoUsed {
                 rx: 0,
                 tx: 0,
@@ -49,6 +56,8 @@ impl ReleaseState {
             debt: vec![None; dof],
             protective_mask: 0,
             enable: None,
+            torque_tx_seq: 0,
+            evidence: vec![TorqueEvidence::UNKNOWN; dof],
             partial_write: false,
             recovery_attempted: false,
             read_calls: 0,
@@ -57,6 +66,7 @@ impl ReleaseState {
             input: [0; 261],
             input_len: 0,
             poll: None,
+            startup_cursor: 0,
         }
     }
 }
@@ -65,6 +75,36 @@ impl<T: Transport> FashionStarArmDriver<T> {
     pub(super) fn rt_available(&self) -> bool {
         (1..=crate::rt_core::mailbox::MAX_DOF).contains(&self.servo_ids.len())
             && self.bounded_io.is_some()
+    }
+
+    // The fixed 0x1E response has an uninterpreted status byte. No verified
+    // selector or reply-lifetime fence exists, so even two identical replies
+    // cannot establish torque state. Probe with read-only requests only.
+    pub(super) fn rt_probe_disarmed(&mut self, deadline: Instant) -> bool {
+        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
+            return false;
+        }
+        self.begin_release(ReleaseIo {
+            release_seq: self.control_release_id.wrapping_add(1),
+            tx_cutoff: deadline,
+            rx_remaining: MAX_RX,
+            tx_remaining: 1,
+        });
+        let axis = self.rt.startup_cursor;
+        let request = Request::new(self.servo_ids[axis], fashionstar::CMD_QUERY_STATUS, &[]);
+        // An empty host queue is only an I/O observation. It is not a
+        // wire attribution fence. Discard replies regardless of their status.
+        if let Ok((_, false)) = self.rt_intake(deadline, MAX_RX, false) {
+            if self
+                .rt_submit(request.as_slice(), axis, Output::Read)
+                .is_ok_and(|sent| sent)
+            {
+                self.rt.startup_cursor = (axis + 1) % self.servo_ids.len();
+                let _ = self.rt_intake(deadline, MAX_RX, false);
+            }
+        }
+        self.end_release();
+        false
     }
 
     pub(super) fn rt_active(&self) -> bool {
@@ -119,7 +159,12 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
     }
 
-    fn rt_submit(&mut self, frame: &[u8], output: Output) -> Result<bool, ArmDriverError> {
+    fn rt_submit(
+        &mut self,
+        frame: &[u8],
+        axis: usize,
+        output: Output,
+    ) -> Result<bool, ArmDriverError> {
         self.rt_authorize(output)?;
         let Some(io) = self.rt.io else {
             return Err(ArmDriverError::ProtocolStatic("no active RT release"));
@@ -148,6 +193,13 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if !protective && self.now() >= io.tx_cutoff {
             return Ok(false);
         }
+        if !matches!(output, Output::Read) {
+            self.rt.torque_tx_seq = self.rt.torque_tx_seq.saturating_add(1);
+            self.rt.evidence[axis] = TorqueEvidence {
+                last_torque_tx_seq: self.rt.torque_tx_seq,
+                ..TorqueEvidence::UNKNOWN
+            };
+        }
         self.rt.used.tx += 1;
         self.rt.protective_attempts += u16::from(protective);
         match self.rt_write_packet(frame) {
@@ -162,7 +214,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         targets: &[JointTarget],
     ) -> Result<TxBatchOutcome, ArmDriverError> {
         self.rt_check_targets(targets)?;
-        let stamp = self.current_stop_stamp();
+        let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 || self.rt.enable.is_some() {
             return Ok(TxBatchOutcome::Deferred {
@@ -176,7 +228,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 ));
             }
             let frame = self.rt_target(axis, target, false);
-            let submitted = self.rt_submit(frame.as_slice(), Output::Motion(stamp))?;
+            let submitted = self.rt_submit(frame.as_slice(), axis, Output::Motion(stamp))?;
             if !submitted {
                 return Ok(TxBatchOutcome::Deferred {
                     pending: targets.len() - axis,
@@ -245,7 +297,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 target.position = position;
             }
             let frame = self.rt_target(axis, &target, true);
-            if !self.rt_submit(frame.as_slice(), Output::Hold(stamp))? {
+            if !self.rt_submit(frame.as_slice(), axis, Output::Hold(stamp))? {
                 break;
             }
             self.rt.debt[axis] = None;
@@ -283,7 +335,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 None,
             );
         }
-        let stamp = self.current_stop_stamp();
+        let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
         self.rt.enable = None;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
@@ -302,7 +354,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
         for axis in first..self.servo_ids.len() {
             let frame = self.rt_torque_frame(axis, true);
             self.strict_stop_check(Some(stamp))?;
-            if self.now() >= deadline || !self.rt_submit(frame.as_slice(), Output::Motion(stamp))? {
+            if self.now() >= deadline
+                || !self.rt_submit(frame.as_slice(), axis, Output::Motion(stamp))?
+            {
                 self.rt.enable = Some((stamp, axis));
                 return Ok(TorqueProgress::Pending { wake: self.now() });
             }
@@ -335,7 +389,11 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 continue;
             }
             let frame = self.rt_torque_frame(axis, false);
-            if !self.rt_submit(frame.as_slice(), Output::Disable { kind, stamp, park })? {
+            if !self.rt_submit(
+                frame.as_slice(),
+                axis,
+                Output::Disable { kind, stamp, park },
+            )? {
                 return Err(TransportError::WouldBlock.into());
             }
             self.disable_dispatched_mask |= bit;
@@ -398,6 +456,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         io.rx_remaining = io.rx_remaining.min(MAX_RX);
         self.begin_control_release(io.release_seq);
         self.rt.io = Some(io);
+        self.rt.release_stop_stamp = self.current_stop_stamp();
         self.rt.used = ReleaseIoUsed {
             rx: 0,
             tx: 0,
@@ -418,7 +477,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
 
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
         let count = out.len().min(self.servo_ids.len());
-        out[..count].fill(TorqueEvidence::UNKNOWN);
+        out[..count].copy_from_slice(&self.rt.evidence[..count]);
         count
     }
 
@@ -476,6 +535,14 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if !self.rt.partial_write {
             return Ok(true);
         }
+        if !self.rt_serial_fence()? {
+            return Ok(false);
+        }
+        self.rt.partial_write = false;
+        Ok(true)
+    }
+
+    fn rt_serial_fence(&mut self) -> Result<bool, TransportError> {
         if self.rt.recovery_attempted {
             return Ok(false);
         }
@@ -484,8 +551,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
         if !recover(&mut self.transport)? {
             return Ok(false);
         }
-        self.rt.partial_write = false;
         self.rt.input_len = 0;
+        self.rt.poll = None;
         Ok(true)
     }
 
@@ -528,6 +595,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
     fn rt_record_motion(&mut self, axis: usize) {
         self.rest_pose_window[axis].reset();
         self.last_motion_write_at[axis] = Some(self.now());
+        self.rx_needs_post_motion_flush = true;
         // Outstanding replies may still update telemetry, but cannot enter the
         // post-motion rest window.
     }
@@ -601,13 +669,23 @@ impl<T: Transport> FashionStarArmDriver<T> {
             && self.rt.input_len == 0
             && self.now() < deadline
         {
+            if self.rx_needs_post_motion_flush
+                && self
+                    .last_motion_write_at
+                    .iter()
+                    .flatten()
+                    .all(|&at| self.since(at) > TORQUE_CAUSAL_SETTLE_WINDOW)
+                && self.rt_serial_fence()?
+            {
+                self.rx_needs_post_motion_flush = false;
+            }
             let axis = self.poll_cursor % self.servo_ids.len();
             let req = Request::new(
                 self.servo_ids[axis],
                 fashionstar::CMD_QUERY_SERVO_ANGLE,
                 &[],
             );
-            if self.rt_submit(req.as_slice(), Output::Read)? {
+            if self.rt_submit(req.as_slice(), axis, Output::Read)? {
                 self.rt.poll = Some((axis, self.now()));
                 self.poll_cursor = (axis + 1) % self.servo_ids.len();
             }
@@ -693,6 +771,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         });
         if quiet
             && settled
+            && !self.rx_needs_post_motion_flush
             && self
                 .stopped_disable_gate
                 .as_ref()
