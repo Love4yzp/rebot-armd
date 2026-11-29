@@ -95,6 +95,14 @@ pub(super) const WRITER_EXITED: &str =
     "The SAFE-HOLD writer exited. Support the arm before restarting armd.";
 
 impl ArmSupervisor {
+    pub(super) fn writer_marked_exited(&self) -> bool {
+        self.safe_hold_routing
+            .load()
+            .route
+            .as_ref()
+            .is_some_and(|route| route.control.is_exited())
+    }
+
     pub(super) fn detached_writer_exited(&self) -> bool {
         let routing = self.safe_hold_routing.load();
         routing.route.as_ref().is_some_and(|route| {

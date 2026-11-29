@@ -263,3 +263,59 @@ async fn cached_route_follows_legacy_detach_with_writer_mutex_contended() {
     assert_eq!(owner, crate::model::EffectiveOwner::Failed);
     assert!(Arc::ptr_eq(&control, &routed_control));
 }
+
+#[tokio::test]
+async fn both_stop_entries_report_exited_safe_hold_writer() {
+    let supervisor = ArmSupervisor::new(ArmConfig::default());
+    let control = supervisor.legacy_safe_hold_control();
+
+    let stop = UrgentStop {
+        connection: "test-stop".into(),
+        lease_generation: 0,
+        epoch: Some(supervisor.estop_epoch()),
+        request_id: 1,
+        request_id_valid: true,
+        body_error: None,
+    };
+    let assert_exited = |error| match error {
+        ArmError::Rejected { status, code, message } => {
+            assert_eq!(status, 503);
+            assert_eq!(code, "STOP_UNCONFIRMED");
+            assert_eq!(message, WRITER_EXITED);
+        }
+        other => panic!("unexpected Stop error: {other}"),
+    };
+
+    let mut guard = supervisor.inner.write().await;
+    let mut pending = std::pin::pin!(supervisor.urgent_stop(stop));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    guard.detached = true;
+    control.mark_active(SafeHoldReason::ControlPanic);
+    supervisor.owner_mode.store(OWNER_FAILED, Ordering::Release);
+    control.mark_exited();
+    drop(guard);
+
+    assert_exited(pending.await.unwrap_err());
+    assert_exited(supervisor.try_enqueue_executor_urgent_stop(stop).err().unwrap());
+    assert_exited(supervisor.urgent_stop(stop).await.unwrap_err());
+    assert_eq!(control.endpoint.stops.current(), 0);
+
+    // A watchdog-tripped writer with confirmed disarm can exit before entering
+    // SAFE-HOLD. The cached Executor route still carries its terminal status.
+    let supervisor = ArmSupervisor::new(ArmConfig::default());
+    let control = Arc::new(SafeHoldControl::new());
+    supervisor.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
+    supervisor.safe_hold_routing.store(Arc::new(SafeHoldRouting {
+        route: Some(SafeHoldRoute {
+            control: control.clone(),
+            owner: crate::model::EffectiveOwner::Executor,
+            owner_reason: crate::model::OwnerReason::Default,
+        }),
+        detached: false,
+    }));
+    control.mark_exited();
+    assert!(!supervisor.detached_writer_exited());
+    assert_exited(supervisor.try_enqueue_executor_urgent_stop(stop).err().unwrap());
+    assert_exited(supervisor.urgent_stop(stop).await.unwrap_err());
+    assert_eq!(control.endpoint.stops.current(), 0);
+}
