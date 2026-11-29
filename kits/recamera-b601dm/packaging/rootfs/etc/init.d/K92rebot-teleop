@@ -1015,6 +1015,7 @@ stop() {
 
     # armd may refuse shutdown while hardware disable is unconfirmed; stop companion
     # processes only after armd exits so a refused stop leaves vision/app intact.
+    echo "Stopping armd turns the motors off in any pose; support the arm first."
     kill -TERM "$PID" 2>/dev/null || return 1
     i=0
     while [ "$i" -lt 16 ]; do
