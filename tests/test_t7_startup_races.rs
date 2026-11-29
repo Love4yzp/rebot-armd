@@ -583,6 +583,7 @@ fn damiao_identity_exchange_returning_late_cannot_start_the_next_register_read()
     .with_tx_budget(armd::driver::TxBudget {
         max_frames: 32,
         max_duration: Duration::from_secs(2),
+        ..Default::default()
     });
     let supervisor = ArmSupervisor::new(config).with_driver(Box::new(driver));
     let status = supervisor.legacy_safe_hold_control();
