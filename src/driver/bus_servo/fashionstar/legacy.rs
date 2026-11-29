@@ -295,6 +295,9 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
     }
 
     fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        if !self.rt_available() {
+            return None;
+        }
         out.clear();
         out.extend_from_slice(&self.cached_states);
         Some(())

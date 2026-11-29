@@ -69,6 +69,11 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if self.rt_active() || !self.rt_available() || self.now() >= deadline {
             return false;
         }
+        let previous_release = (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        );
         self.begin_release(ReleaseIo {
             release_seq: self.control_release_id.wrapping_add(1),
             tx_cutoff: deadline,
@@ -77,6 +82,11 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         });
         let _ = self.rt_intake(deadline, MAX_RX);
         self.end_release();
+        (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        ) = previous_release;
         false
     }
 
@@ -442,6 +452,9 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
     }
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        if !self.rt_active() {
+            return Err(ArmDriverError::ProtocolStatic("no active RT release"));
+        }
         self.rt_hold_pass(self.axis_mask(), hold)
             .map(|(output, _)| output)
     }
