@@ -265,77 +265,10 @@ fn start_blackbox(supervisor: &ArmSupervisor, cli_dir: Option<&str>, system: &ar
     }
 }
 
-const DEFAULT_APP_CONFIG_PATH: &str = "/userdata/local/apps/rebot-teleop.config.json";
-
-/// Reads `arm.armd_owner` (falling back to top-level `armd_owner`) from the app config JSON
-/// (`ARMD_APP_CONFIG`, or `/userdata/local/apps/rebot-teleop.config.json` when present).
-/// Fails closed on unreadable/malformed files or invalid values so a typo (e.g. `"legcay"`)
-/// never silently falls through to `auto` and switches real hardware to `executor`.
+#[cfg(test)]
 fn read_app_config_armd_owner_from_path(path: &std::path::Path) -> Result<Option<String>, String> {
-    let raw = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(format!(
-                "Failed to read app config {} for arm.armd_owner: {e}",
-                path.display()
-            ));
-        }
-    };
-    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "Failed to parse app config {} for arm.armd_owner: {e}",
-            path.display()
-        )
-    })?;
-    let root = parsed.as_object().ok_or_else(|| {
-        format!(
-            "App config {} must be a JSON object when checking arm.armd_owner",
-            path.display()
-        )
-    })?;
-    let arm_owner_val = match root.get("arm") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(arm) => {
-            let arm_obj = arm.as_object().ok_or_else(|| {
-                format!(
-                    "App config {} field 'arm' must be a JSON object when checking arm.armd_owner",
-                    path.display()
-                )
-            })?;
-            arm_obj.get("armd_owner").filter(|v| !v.is_null())
-        }
-    };
-    let owner_val = arm_owner_val.or_else(|| root.get("armd_owner").filter(|v| !v.is_null()));
-    let Some(val) = owner_val else {
-        return Ok(None);
-    };
-    let Some(s) = val.as_str() else {
-        return Err(format!(
-            "arm.armd_owner in {} must be 'auto', 'legacy', or 'executor' (got non-string JSON value)",
-            path.display()
-        ));
-    };
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(trimmed.to_string()))
-}
-
-fn read_app_config_armd_owner() -> Result<Option<String>, String> {
-    if let Some(raw) = std::env::var_os("ARMD_APP_CONFIG") {
-        let s = raw.to_string_lossy();
-        let trimmed = s.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("off")
-            || trimmed.eq_ignore_ascii_case("none")
-        {
-            return Ok(None);
-        }
-        return read_app_config_armd_owner_from_path(std::path::Path::new(&raw));
-    }
-    read_app_config_armd_owner_from_path(std::path::Path::new(DEFAULT_APP_CONFIG_PATH))
+    armd::rt_core::executor::StartupOwnerSource::read_saved(path, false)
+        .map(|saved| saved.map(|(owner, _)| owner))
 }
 
 fn read_env_rt_owner_os(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>, String> {
@@ -1078,14 +1011,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let config_rt_owner = if cli.owner.is_none() && env_rt_owner.is_none() {
-        read_app_config_armd_owner()?
+        armd::rt_core::executor::StartupOwnerSource::read_environment_config()?
     } else {
         None
     };
     let (requested_owner, _) = armd::rt_core::executor::RequestedRtOwner::resolve(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
-        config_rt_owner.as_deref(),
+        config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     if requested_owner == armd::rt_core::executor::RequestedRtOwner::Executor {
         armd::rt_core::executor::validate_startup_owner(
@@ -1099,7 +1032,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resolved_owner = armd::rt_core::executor::resolve_startup_owner(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
-        config_rt_owner.as_deref(),
+        config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
         follower,
         &config,
     )?;
@@ -1194,6 +1127,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let expected_timeout_counts = config.expected_timeout_counts.clone();
     let supervisor = Arc::new(ArmSupervisor::new(config));
     supervisor.set_owner_reason(resolved_owner.reason).await;
+    let source = config_rt_owner.map(|(_, source)| source).unwrap_or_else(|| {
+        armd::rt_core::executor::StartupOwnerSource {
+            source: resolved_owner.source,
+            file: None,
+            key: Some(resolved_owner.source.as_str()),
+        }
+    });
+    let _ = supervisor.legacy_safe_hold_control().startup_owner_source.set(source);
     // Install the process-wide lock-free/zero-alloc tiered panic coordinator strictly BEFORE
     // mounting or enabling any hardware (FU-PANIC / DRV-F1).
     armd::panic_coord::install_process_panic_coordinator(Arc::clone(
