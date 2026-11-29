@@ -30,6 +30,7 @@ pub(super) struct ReleaseState {
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
     enable: Option<((u64, u64), usize)>,
+    requested_disable: Option<DisableRequest>,
     torque_tx_seq: u64,
     evidence: Vec<TorqueEvidence>,
     partial_write: bool,
@@ -41,6 +42,14 @@ pub(super) struct ReleaseState {
     input_len: usize,
     poll: Option<(usize, Instant)>,
     startup_cursor: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DisableRequest {
+    started_at: Instant,
+    park: Option<Option<u64>>,
+    stamp: (u64, u64),
+    dispatched: u64,
 }
 
 impl ReleaseState {
@@ -58,6 +67,7 @@ impl ReleaseState {
             hold_cycle_mask: 0,
             protective_mask: 0,
             enable: None,
+            requested_disable: None,
             torque_tx_seq: 0,
             evidence: vec![TorqueEvidence::UNKNOWN; dof],
             partial_write: false,
@@ -362,6 +372,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
         }
         let stamp = self.rt.release_stop_stamp;
         self.strict_stop_check(Some(stamp))?;
+        self.rt.requested_disable = None;
         self.rt.enable = None;
         if self.hold_debt() != 0 || self.rt.protective_mask != 0 {
             return Err(TransportError::WouldBlock.into());
@@ -400,29 +411,74 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt.enable = None;
         let (estop, current) = self.current_stop_stamp();
         let stamp = (estop, park.flatten().unwrap_or(current));
-        let park = park.is_some();
-        let protective = matches!(kind, DisableKind::DisableProtective { .. });
-        if protective {
-            self.rt.debt.fill(None);
-            self.rt.protective_mask = self.axis_mask();
-        } else if rx > 0 {
+        let DisableKind::DisableRequested { started_at } = kind else {
+            return self.rt_protective_disable(Output::Disable {
+                kind,
+                stamp,
+                park: park.is_some(),
+            });
+        };
+        let mut request = self
+            .rt
+            .requested_disable
+            .filter(|request| request.started_at == started_at && request.park == park)
+            .unwrap_or(DisableRequest {
+                started_at,
+                stamp,
+                park,
+                dispatched: 0,
+            });
+        self.rt.requested_disable = Some(request);
+        if rx > 0 {
             self.rt_intake(self.rt.io.expect("active release").tx_cutoff, rx, false)?;
         }
+        let output = Output::Disable {
+            kind,
+            stamp: request.stamp,
+            park: park.is_some(),
+        };
+        self.rt_authorize(output)?;
         for axis in 0..self.servo_ids.len() {
             let bit = 1 << axis;
-            if self.disable_dispatched_mask & bit != 0 {
+            if request.dispatched & bit != 0 {
                 continue;
             }
             let frame = self.rt_torque_frame(axis, false);
-            if !self.rt_submit(
-                frame.as_slice(),
-                axis,
-                Output::Disable { kind, stamp, park },
-            )? {
+            if !self.rt_submit(frame.as_slice(), axis, output)? {
                 return Err(TransportError::WouldBlock.into());
             }
+            request.dispatched |= bit;
+            self.rt.requested_disable = Some(request);
             self.disable_dispatched_mask |= bit;
             self.rt.debt[axis] = None;
+        }
+        self.rt_authorize(output)?;
+        self.rt.protective_mask = 0;
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    fn rt_protective_disable(&mut self, output: Output) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_authorize(output)?;
+        self.rt.requested_disable = None;
+        self.rt.debt.fill(None);
+        self.rt.protective_mask = self.axis_mask();
+        let mut failure = None;
+        for axis in 0..self.servo_ids.len() {
+            let frame = self.rt_torque_frame(axis, false);
+            match self.rt_submit(frame.as_slice(), axis, output) {
+                Ok(true) => {
+                    self.disable_dispatched_mask |= 1 << axis;
+                }
+                Ok(false) => {
+                    failure.get_or_insert_with(|| TransportError::WouldBlock.into());
+                }
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        if let Some(err) = failure {
+            return Err(err);
         }
         self.rt.protective_mask = 0;
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
