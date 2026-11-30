@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use armd::auth::OperatorGrant;
 use armd::driver::rt_contract::{
     AxisIsolationState, AxisPositionInhibit, ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo,
-    RecoveryPreseedAuthorization, ReleaseIoUsed, RtAdmissionMetrics, RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence,
-    TorqueReg,
+    RecoveryPreseedAuthorization, ReleaseIoUsed, ReleaseSchedule, RtAdmissionMetrics, RtDriverExt,
+    RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
 };
 use armd::driver::zero_offset::ZeroOffsetDriver;
 use armd::driver::{
@@ -248,6 +248,10 @@ impl ArmDriver for TestLatchProducer {
 }
 
 impl RtDriverExt for TestLatchProducer {
+    fn supports_position_inhibits(&self) -> bool { true }
+
+    fn supports_feetech_release_schedule(&self) -> bool { true }
+
     fn rt_io_bounds(&self) -> RtIoBounds {
         RtIoBounds {
             unit: IoUnit::SerialTransaction, max_tx_per_release: 3, max_rx_per_release: 64,
@@ -449,25 +453,30 @@ async fn recovery_refused_while_holding_preserves_hold_and_gripper_goal_zero_gap
     state.lock().unwrap().latch(1, PositionInhibitReason::TorqueOff, 0x00, 0x00, TorqueReg::Off, clock.now(), 9);
 
     state.lock().unwrap().positions[5] = 0.42;
-    let cfg = six_dof_config();
-    let mut hold = SafeHoldBuffers::from_config(&cfg, Duration::from_millis(20));
-    let ctrl = SafeHoldControl::new();
-    let sup = ArmSupervisor::new(cfg).with_driver(Box::new(drv));
-    let mut step_hold = |inner: &mut SupervisorInner| {
+    let sup = ArmSupervisor::new(six_dof_config()).with_driver(Box::new(drv));
+    let (conn, lease_gen, epoch) = setup_leased_ws(&sup).await;
+    let step_owner = |inner: &mut SupervisorInner, index| {
         let now = clock.now();
-        inner.driver.as_mut().unwrap().with_mut(|drv| {
-            hold.step_driver_with_shadow(drv, &ctrl, now + Duration::from_millis(20), &mut || now, None);
-        }).unwrap();
+        inner.testing_tick_feetech_release(
+            ReleaseSchedule { index, scheduled_at: now, cutoff: now + Duration::from_millis(18) },
+            &mut || now,
+        );
+        clock.advance(Duration::from_millis(20));
     };
     {
         let mut inner = sup.inner().write().await;
+        let driver = inner.driver.take().unwrap().into_driver_recover_for_safe_hold();
+        inner.driver = Some(armd::supervisor_lock::DriverSlot::exclusive(driver));
+        inner.rt_executor_owned = true;
+        inner.safety.set_torque(true).unwrap();
         inner.is_torqued = true;
         inner.torque_intent = TorqueIntent::On;
+        inner.measured_positions[5] = 0.42;
         inner.commanded_positions[5] = 0.42;
-        step_hold(&mut inner);
-        inner.publish_at(0.1, 1, false);
+        step_owner(&mut inner, 0);
+        inner.publish_at(0.0, 1, false);
     }
-    let (conn, lease_gen, epoch) = setup_leased_ws(&sup).await;
+    assert_eq!(state.lock().unwrap().hold_writes.as_slice(), &[(0b11_1101, 0.42)]);
     let details = parse_refusal(send_leased_enable(&sup, conn, lease_gen, epoch, 1).await);
 
     assert_eq!(details.refusal_kind, PositionInhibitRefusalKind::DisarmAndRestRequired);
@@ -478,10 +487,11 @@ async fn recovery_refused_while_holding_preserves_hold_and_gripper_goal_zero_gap
     let inner = sup.inner().read().await;
     assert!(inner.is_torqued && inner.torque_intent == TorqueIntent::On && (inner.commanded_positions[5] - 0.42).abs() < 1e-6);
     drop(inner);
-    clock.advance(Duration::from_millis(20));
     {
         let mut inner = sup.inner().write().await;
-        step_hold(&mut inner);
+        step_owner(&mut inner, 1);
+        assert_eq!(state.lock().unwrap().hold_writes.as_slice(), &[(0b11_1101, 0.42)]);
+        step_owner(&mut inner, 2);
     }
     let hold_writes = state.lock().unwrap().hold_writes.clone();
     assert_eq!(hold_writes.as_slice(), &[(0b11_1101, 0.42), (0b11_1101, 0.42)]);

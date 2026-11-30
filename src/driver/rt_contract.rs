@@ -326,6 +326,11 @@ pub trait RtDriverExt {
     /// transport authorization check.
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError>;
 
+    /// Static support for durable position inhibit latches, including when the mask is empty.
+    fn supports_position_inhibits(&self) -> bool {
+        false
+    }
+
     /// Copies active per-axis position inhibit latches into `out` (no I/O, zero heap alloc).
     fn position_inhibits_into(&self, out: &mut [Option<AxisPositionInhibit>]) -> usize {
         out.fill(None);

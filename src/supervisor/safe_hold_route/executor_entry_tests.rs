@@ -51,9 +51,14 @@ fn safe_hold_entry_finishes_pending_park_action_as_stopped() {
 struct HoldFixture {
     dof: usize,
     enabled: bool,
+    position_inhibit_mask: u64,
 }
 
 impl RtDriverExt for HoldFixture {
+    fn position_inhibit_mask(&self) -> u64 {
+        self.position_inhibit_mask
+    }
+
     fn startup_probe(
         &mut self,
         _: Instant,
@@ -186,6 +191,7 @@ async fn concurrent_estop_waiters_follow_real_executor_safe_hold_entry() {
     let driver = HoldFixture {
         dof: config.dof,
         enabled: false,
+        position_inhibit_mask: 0,
     };
     let supervisor = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(driver)));
     supervisor.set_lease_enabled(false).await;
@@ -286,4 +292,27 @@ async fn concurrent_estop_waiters_follow_real_executor_safe_hold_entry() {
         panic!("earlier owner acknowledgement was lost during SAFE-HOLD entry");
     };
     assert_eq!(prior.unwrap(), pinned);
+}
+
+#[test]
+fn park_rearm_caller_is_rejected_with_torque_off() {
+    use crate::supervisor::driver_transitions::EnableOrigin;
+
+    let config = ArmConfig::default();
+    let driver = HoldFixture {
+        dof: config.dof,
+        enabled: false,
+        position_inhibit_mask: 1,
+    };
+    assert!(driver.is_hardware_disarmed_confirmed());
+    let mut inner = SupervisorInner::new(config).with_driver(Box::new(driver));
+    inner.is_torqued = false;
+    inner.torque_intent = crate::supervisor::TorqueIntent::Off;
+    assert_eq!(
+        inner.check_position_inhibit_recovery_gate(EnableOrigin::ParkRearm {
+            action_id: 1,
+            stop_gen: inner.current_stop_gen(),
+        }),
+        Err(crate::supervisor::position_inhibit::CODE_CALLER_NOT_AUTHORIZED)
+    );
 }

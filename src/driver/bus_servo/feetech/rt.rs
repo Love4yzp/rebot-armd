@@ -281,8 +281,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if e.reads == 0 || e.request_seq <= e.last_torque_tx_seq {
                 continue;
             }
-            let Some(at) = e.at else { continue };
-            if e.state == TorqueReg::Off && e.reads >= 2 {
+            if let (TorqueReg::Off, 2.., Some(at)) = (e.state, e.reads, e.at) {
                 if self.last_enable_confirmed[axis] != Some(at) {
                     self.record_reported_enable(axis, 0, at);
                 }
@@ -291,6 +290,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if e.state != TorqueReg::On || self.rt.schedule.enabled() {
                 continue;
             }
+            let Some(at) = self.rt.sequence.latest_at(axis) else { continue };
             let authority = &mut self.rt.legacy_goal_proof[axis];
             let deadline = match *authority {
                 LegacyGoalProof::AwaitingReadback { deadline } => Some(deadline),
@@ -1361,7 +1361,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.line.tighten(rx_remaining, tx_remaining);
         true
     }
-
+    fn supports_position_inhibits(&self) -> bool { true }
     fn position_inhibit_mask(&self) -> u64 {
         let mask = self.rt.authority.inhibit_mask();
         #[cfg(test)]

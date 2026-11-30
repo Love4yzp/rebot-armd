@@ -265,8 +265,13 @@ impl SupervisorInner {
 
     /// Evaluates the Feetech RT position-inhibit recovery gate BEFORE reducer install or preseed.
     pub(crate) fn check_position_inhibit_recovery_gate(&self, origin: EnableOrigin) -> Result<u64, &'static str> {
-        if self.driver.is_none() { return Ok(0); }
-        let drv = self.read_driver_for_tick().ok_or("DRIVER_BUSY")?;
+        let Some(drv) = self.read_driver_for_tick() else {
+            return if self.driver.is_some() && self.capture_driver_cache.supports_position_inhibits {
+                Err("DRIVER_BUSY")
+            } else {
+                Ok(0)
+            };
+        };
         let mask = drv.rt_ext().map_or(0, |ext| ext.position_inhibit_mask());
         if mask == 0 { return Ok(0); }
         if !matches!(origin, EnableOrigin::BrokerTransition | EnableOrigin::LegacyWs { .. }) {
@@ -430,18 +435,55 @@ fn build_position_inhibit_api_error_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::{Transport, TransportError};
+
+    struct NoIoBoundedTransport;
+
+    impl Transport for NoIoBoundedTransport {
+        fn supports_bounded_io(&self) -> bool { true }
+        fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+            panic!("the inhibit gate must not read the wire")
+        }
+        fn write(&mut self, _: &[u8]) -> Result<usize, TransportError> {
+            panic!("the inhibit gate must not write the wire")
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            panic!("the inhibit gate must not flush the wire")
+        }
+    }
 
     #[test]
     fn recovery_gate_refuses_contended_driver_and_requires_fresh_attempt() {
         let config = crate::model::ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
-        let mut inner = SupervisorInner::new(config);
-        inner.driver = Some(crate::supervisor_lock::DriverSlot::legacy(Box::new(
-            crate::driver::FeetechArmDriver::new(crate::transport::MockTransport::new(), vec![1, 2, 3, 4, 5, 6]),
-        )));
+        let driver = Box::new(crate::driver::FeetechArmDriver::new(
+            NoIoBoundedTransport, vec![1, 2, 3, 4, 5, 6],
+        ));
+        let wrapped = crate::driver::zero_offset::ZeroOffsetDriver::new(driver, &[0.0; 6]);
+        let mut inner = SupervisorInner::new(config).with_driver(Box::new(wrapped));
         inner.nonblocking_driver_release = true;
         inner.with_contended_driver_for_test(|inner| {
             assert_eq!(inner.check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition), Err("DRIVER_BUSY"));
         });
         assert_eq!(inner.check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition), Ok(0));
+    }
+
+    #[test]
+    fn contended_legacy_damiao_passes_position_inhibit_enable_gate() {
+        let config = crate::model::ArmConfig::rebot_dm();
+        let driver = crate::driver::DamiaoArmDriver::new(
+            crate::transport::MockCanTransport::new(),
+            (1..=config.dof as u16).collect(),
+            config.expected_timeout_counts.clone().unwrap(),
+        ).unwrap();
+        let mut inner = SupervisorInner::new(config).with_driver(Box::new(driver));
+        assert!(inner.driver.as_ref().unwrap().is_legacy());
+        inner.nonblocking_driver_release = true;
+        inner.with_contended_driver_for_test(|inner| {
+            assert!(inner.read_driver_for_tick().is_none());
+            assert_eq!(
+                inner.check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition),
+                Ok(0)
+            );
+        });
     }
 }

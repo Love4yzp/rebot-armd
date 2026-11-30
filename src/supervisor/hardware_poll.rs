@@ -531,6 +531,7 @@ impl SupervisorInner {
                         let mut cap_cache = terminal_capture::CaptureDriverCache {
                             enable_state,
                             driver_caps: caps,
+                            supports_position_inhibits: driver.rt_ext().is_some_and(|ext| ext.supports_position_inhibits()),
                             feedback_valid: driver_valid && self.feedback_numeric_valid,
                             ..terminal_capture::CaptureDriverCache::default()
                         };

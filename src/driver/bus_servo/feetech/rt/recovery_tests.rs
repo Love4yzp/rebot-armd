@@ -155,3 +155,43 @@ fn deferred_feetech_preseed_rechecks_rest_and_native_telemetry_at_wire_egress() 
         driver.end_release();
     }
 }
+
+#[test]
+fn ordinary_hold_uses_latest_attributable_on_read() {
+    let wire = CountGoalTransport::default();
+    let clock = wire.clock.clone();
+    let mut driver = FeetechArmDriver::new(wire, vec![1]);
+    driver.set_estop_gate(crate::rt_core::urgent::EstopGate::new(
+        Arc::new(Default::default()),
+        Arc::new(Default::default()),
+    ));
+    driver.config.calibrated = true;
+    driver.tx_echo = Some(false);
+    driver.rt_set_mode(true);
+    driver.torque_enable_commanded = true;
+    clock.advance(Duration::from_millis(150));
+    let start = clock.now();
+    driver.rt.legacy_goal_proof[0] =
+        LegacyGoalProof::AwaitingReadback { deadline: start + TORQUE_FRESH };
+
+    for advance in [0, 80] {
+        clock.advance(Duration::from_millis(advance));
+        let now = clock.now();
+        let len = driver.rt.sequence.attempt(now, 1).unwrap();
+        driver.rt.sequence.record(0, &[1; 10][..usize::from(len)], now);
+        driver.rt.sequence.finish();
+        driver.rt_publish_torque();
+    }
+    assert_eq!(driver.rt.sequence.evidence(0).at, Some(start));
+    clock.advance(Duration::from_millis(21));
+    driver.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: clock.now() + Duration::from_millis(20),
+        rx_remaining: 64,
+        tx_remaining: 64,
+    });
+    assert!(driver.rt_pump(true).unwrap(), "fixture must drain RX before Hold");
+    let report = driver.rt_output(1, &[JointTarget::position(0.0)], true).unwrap();
+    assert!(report.sent_any, "Hold at 101 ms must use the On read from 80 ms: {report:?}");
+    assert_eq!(driver.transport().goals, 1);
+}

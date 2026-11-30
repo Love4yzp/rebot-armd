@@ -753,6 +753,10 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         })
     }
 
+    fn supports_position_inhibits(&self) -> bool {
+        self.inner.rt_ext().is_some_and(rt_contract::RtDriverExt::supports_position_inhibits)
+    }
+
     fn position_inhibits_into(&self, out: &mut [Option<rt_contract::AxisPositionInhibit>]) -> usize {
         self.inner.rt_ext().map_or(0, |ext| ext.position_inhibits_into(out))
     }
