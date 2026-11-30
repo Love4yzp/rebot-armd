@@ -42,14 +42,32 @@ impl RestEvidence {
         now: Instant,
     ) -> Result<Option<Instant>, RestEnvelopeViolation> {
         env.check_capabilities(caps)?;
-        let joints = env.arm_joint_indices();
-        for &axis in joints {
-            if let Some((_, violation)) = self.queued_veto[axis]
-                .filter(|(at, _)| *at <= now && now - *at <= env.feedback_max_age)
-            {
-                return Err(violation);
+        // Any non-velocity failure (queued or sampled, on any joint) wins over JointMoving: settling is reported
+        // only when velocity is the sole violation across all joints.
+        let mut moving = None;
+        for &axis in env.arm_joint_indices() {
+            match self.queued_veto[axis].filter(|(at, _)| *at <= now && now - *at <= env.feedback_max_age) {
+                Some((_, violation @ RestEnvelopeViolation::JointMoving { .. })) => {
+                    moving.get_or_insert(violation);
+                }
+                Some((_, violation)) => return Err(violation),
+                None => {}
             }
         }
+        match (moving, self.check_samples(env, caps, now)) {
+            (Some(_), Err(err)) if !matches!(err, RestEnvelopeViolation::JointMoving { .. }) => Err(err),
+            (Some(violation), _) => Err(violation),
+            (None, result) => result,
+        }
+    }
+
+    fn check_samples(
+        &self,
+        env: &RestPoseEnvelope,
+        caps: DriverCapabilities,
+        now: Instant,
+    ) -> Result<Option<Instant>, RestEnvelopeViolation> {
+        let joints = env.arm_joint_indices();
         let mut states = [JointState::default(); MAX_DOF];
         let mut loads = [0.0; MAX_DOF];
         let mut oldest = now;
