@@ -239,6 +239,12 @@ pub trait RtDriverExt {
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
 
+    /// Whether this adapter consumes Feetech grid slots and reports the
+    /// exact per-axis motion transmit mask for those slots.
+    fn supports_feetech_release_schedule(&self) -> bool {
+        false
+    }
+
     /// Supplies the fixed owner grid point after opening the release.
     fn set_release_schedule(&mut self, _schedule: Option<ReleaseSchedule>) {}
 

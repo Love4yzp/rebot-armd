@@ -85,9 +85,18 @@ impl SupervisorInner {
         let adapter_release = install_tx_cap
             && self.rt_executor_owned
             && crate::rt_core::executor::on_rt_control_thread();
-        self.pending_rx_poll.feetech_schedule = if adapter_release
-            && self.config.feetech.is_some() && self.driver.as_ref().is_some_and(|d| d.is_exclusive())
-        { budget.schedule } else { None };
+        // The owner and driver must consume the same admitted grid slot.
+        if budget.schedule.is_some()
+            && !(adapter_release
+                && self.config.feetech.is_some()
+                && self.driver.as_ref()
+                    .and_then(|slot| slot.as_exclusive_ref())
+                    .and_then(ArmDriver::rt_ext)
+                    .is_some_and(|rt| rt.supports_feetech_release_schedule()))
+        {
+            budget.schedule = None;
+        }
+        self.pending_rx_poll.feetech_schedule = budget.schedule;
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
             #[cfg(not(target_arch = "wasm32"))]

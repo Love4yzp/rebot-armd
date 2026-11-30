@@ -635,6 +635,52 @@ impl ArmDriver for JitterFeedbackDriver {
     }
 }
 
+#[test]
+fn so101_memory_adapter_advances_jog_on_executor_grid() {
+    use armd::driver::rt_contract::ReleaseSchedule;
+    use armd::motion::{ActiveTrajectory, Reference};
+    use armd::supervisor_lock::DriverSlot;
+    use armd::trajectory::MultiJointQuinticTrajectory;
+    use armd::{SupervisorInner, TorqueIntent};
+
+    let mut cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    cfg.collision = None;
+    cfg.power_budget = None;
+    let rest = cfg.resting_positions().to_vec();
+    let mut driver = JitterFeedbackDriver::new(&rest, cfg.arm_dof(), 0.0015);
+    driver.set_torque(true).unwrap();
+    let observed = driver.clone();
+    let mut core = SupervisorInner::new(cfg).with_driver(Box::new(driver));
+    let driver = core.driver.take().unwrap().into_driver_recover_for_safe_hold();
+    core.driver = Some(DriverSlot::exclusive(driver));
+    core.rt_executor_owned = true;
+    core.lease_enabled = false;
+    core.is_torqued = true;
+    core.torque_intent = TorqueIntent::On;
+    core.safety.set_torque(true).unwrap();
+    core.commanded_positions.copy_from_slice(&rest);
+    core.target_positions.copy_from_slice(&rest);
+    core.measured_positions.copy_from_slice(&rest);
+
+    let mut target = rest.clone();
+    target[0] += 0.10;
+    let zero = vec![0.0; rest.len()];
+    let plan = MultiJointQuinticTrajectory::new(&rest, &zero, &target, &zero, 0.25).unwrap();
+    core.active_trajectory = Some(ActiveTrajectory::new(None, Reference::Quintic(plan.clone())));
+    core.safety.mark_motion_started().unwrap();
+
+    let now = std::time::Instant::now();
+    core.testing_tick_feetech_release(
+        ReleaseSchedule { index: 1, scheduled_at: now, cutoff: now + Duration::from_millis(18) },
+        &mut || now,
+    );
+    let Reference::Quintic(reference) = &core.active_trajectory.as_ref().unwrap().reference else {
+        panic!("expected a quintic jog");
+    };
+    assert!((reference.elapsed - 0.02).abs() < 1e-12);
+    assert!((observed.q.lock().unwrap()[0] - plan.sample(0.02).positions[0]).abs() < 1e-6);
+}
+
 /// Shared R3 Item 1 harness: verifies ±1 encoder count and ±2 mrad live jitter are admitted on
 /// Jog, Home, optional linear `move_to`, and Park across both Legacy and RT Executor owners.
 async fn assert_encoder_jitter_admitted_both_owners(

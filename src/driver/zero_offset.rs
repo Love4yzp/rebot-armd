@@ -669,6 +669,10 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
     }
 
+    fn supports_feetech_release_schedule(&self) -> bool {
+        self.inner.rt_ext().is_some_and(|rt| rt.supports_feetech_release_schedule())
+    }
+
     fn set_release_schedule(&mut self, schedule: Option<rt_contract::ReleaseSchedule>) {
         self.inner.rt_ext_mut().expect("RT adapter").set_release_schedule(schedule);
     }

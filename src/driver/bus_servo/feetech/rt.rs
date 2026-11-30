@@ -1333,6 +1333,10 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         Some(self.rt_receive_until(out, deadline, MAX_RX))
     }
 
+    fn supports_feetech_release_schedule(&self) -> bool {
+        true
+    }
+
     fn set_release_schedule(&mut self, schedule: Option<ReleaseSchedule>) {
         if schedule.is_some() && !self.rt.schedule.enabled() {
             self.line.set_hold_owed(false);
