@@ -730,6 +730,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     self.rx_empty_seq
                 };
                 self.motor_status[idx] = feedback.state_or_error;
+                self.observe_startup_hold_reply(idx, seq, rx_at, decode_offset_ns, feedback.state_or_error);
                 if !self.awaiting_rx_boundary && idx < MAX_MODE_JOINTS {
                     if feedback.state_or_error == 1 {
                         self.motor_energized_mask |= 1u32 << idx;

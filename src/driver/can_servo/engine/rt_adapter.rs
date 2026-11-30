@@ -162,6 +162,17 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         self.run_startup_survey(deadline, out)
     }
 
+    fn startup_hold_on_mask(&self) -> u64 {
+        self.startup_hold_live_on_mask()
+    }
+
+    fn begin_startup_hold_tracking(&mut self) {
+        if !self.startup_hold_tracking {
+            self.startup_hold_tracking = true;
+            self.adopt_startup_hold_modes();
+        }
+    }
+
     fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
         self.step_startup_survey(out)
     }

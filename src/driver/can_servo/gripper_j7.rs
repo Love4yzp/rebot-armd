@@ -277,7 +277,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.pf_refresh_deferred_ticks = 0;
             return Ok(false);
         };
-        if !self.pf_refresh_pending
+        if self.startup_hold_tracking
+            || !self.pf_refresh_pending
             || !self.refresh_scheduler.slot_available()
             || !self.poll_tx_allowed()
         {

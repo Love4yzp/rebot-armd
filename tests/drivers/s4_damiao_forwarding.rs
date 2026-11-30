@@ -16,7 +16,7 @@ use armd::protocol::damiao::{
     self, DamiaoLimits, CMD_DISABLE, CMD_ENABLE, CTRL_MODE_POS_VEL, POS_VEL_BASE_ID, REG_READ,
     RID_CTRL_MODE,
 };
-use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, TransportError};
+use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, RxClockSample, TransportError};
 
 #[derive(Clone)]
 struct ForwardingTestBus {
@@ -29,6 +29,8 @@ struct ForwardingTestBus {
     status_reply_mask: u8,
     status_rx_delay: Duration,
     motor_pos: Arc<Mutex<[f32; 2]>>,
+    clock_origin: Instant,
+    kernel_rx_offset_ns: Arc<Mutex<Option<i128>>>,
 }
 
 impl ForwardingTestBus {
@@ -36,6 +38,8 @@ impl ForwardingTestBus {
         let clock = Arc::new(MockClock::new());
         let bus = Self {
             clock: Arc::clone(&clock),
+            clock_origin: clock.now(),
+            kernel_rx_offset_ns: Arc::new(Mutex::new(None)),
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
             motor_states: Arc::new(Mutex::new([0, 0])),
@@ -82,6 +86,12 @@ impl ForwardingTestBus {
         let [lo, hi] = motor_id.to_le_bytes();
         let [v0, v1, v2, v3] = value.to_le_bytes();
         CanFrame::new_standard(0x10 + motor_id, &[lo, hi, REG_READ, rid, v0, v1, v2, v3]).unwrap()
+    }
+
+    fn rx_stamp(&self, at: Instant, offset: Option<i128>) -> CanRxTime {
+        offset.map_or(CanRxTime::Monotonic(at), |offset_ns| {
+            CanRxTime::KernelRealtimeNs(offset_ns + at.duration_since(self.clock_origin).as_nanos() as i128)
+        })
     }
 }
 
@@ -148,7 +158,8 @@ impl CanTransport for ForwardingTestBus {
             if let Some(at) = ts.filter(|_| !self.status_rx_delay.is_zero()) {
                 self.clock.advance(at.saturating_duration_since(self.clock.now()));
             }
-            Ok((f, ts.map(CanRxTime::Monotonic)))
+            let offset = *self.kernel_rx_offset_ns.lock().unwrap();
+            Ok((f, ts.map(|at| self.rx_stamp(at, offset))))
         } else {
             Err(TransportError::Timeout)
         }
@@ -160,6 +171,14 @@ impl CanTransport for ForwardingTestBus {
 
     fn clock(&self) -> Option<Arc<dyn DriverClock>> {
         Some(Arc::clone(&self.clock) as Arc<dyn DriverClock>)
+    }
+
+    fn rx_clock_sample(&self) -> Option<RxClockSample> {
+        let offset = (*self.kernel_rx_offset_ns.lock().unwrap())?;
+        Some(RxClockSample {
+            rx_now: self.rx_stamp(self.clock.now(), Some(offset)),
+            realtime_minus_monotonic_ns: Some(offset),
+        })
     }
 
     fn flush_is_noop(&self) -> bool {

@@ -172,6 +172,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             rt_begin_rx_empty_seq: 0,
             rt_torque_tx_seq: vec![None; dof],
             startup_probe: startup_probe::StartupProbeState::default(),
+            startup_hold: [None; MAX_MODE_JOINTS],
+            startup_hold_tracking: false,
             rt_feedback_boundary_seq: vec![0; dof],
             rt_expired_hold_axis: None,
             enable_tx_deadline: None,
@@ -1237,6 +1239,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     rt_begin_rx_empty_seq: u64,
     pub(super) rt_torque_tx_seq: Vec<Option<u64>>,
     pub(super) startup_probe: startup_probe::StartupProbeState,
+    pub(super) startup_hold: [Option<startup_hold::HoldTx>; MAX_MODE_JOINTS],
+    pub(super) startup_hold_tracking: bool,
     pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,
     rt_expired_hold_axis: Option<usize>,
     /// Optional absolute driver-clock authority ceiling (`min(lease_expiry, request_deadline)`)

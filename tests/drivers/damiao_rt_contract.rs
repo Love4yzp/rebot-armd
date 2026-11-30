@@ -392,6 +392,99 @@ fn damiao_startup_survey_reports_every_axis_and_mints_separate_evidence() {
 }
 
 #[test]
+fn damiao_hold_reply_requires_its_own_marker_and_rejects_adverse_state() {
+    use armd::driver::BoundedTxExt;
+
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    let mut torque = [TorqueEvidence::UNKNOWN; 2];
+    rig.adapter().torque_evidence_into(&mut torque);
+    let torque_tx = torque.map(|ev| ev.last_torque_tx_seq);
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    let targets = std::array::from_fn::<_, 2, _>(|_| JointTarget::position(0.0));
+    let tx_at = rig.now();
+    let report = rig.driver.write_measured_hold_masked(0b11, &targets).unwrap();
+    assert_eq!((report.sent_any, report.outcome), (true, TxBatchOutcome::Complete));
+    rig.driver.read_joint_states().unwrap();
+    // The fake's immediate replies carry the same timestamp as TX.
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.clock.advance(Duration::from_millis(1));
+    rig.sample(1, 1, rig.now());
+    rig.sample(2, 0, rig.now());
+    rig.sample(2, 1, rig.now());
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    rig.adapter().torque_evidence_into(&mut torque);
+    assert_eq!(torque.map(|ev| ev.last_torque_tx_seq), torque_tx);
+
+    rig.bus.rx.lock().unwrap().push_back((ForwardingTestBus::feedback_frame(1, 0, 0.0), None));
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+
+    rig.clock.advance(Duration::from_millis(1));
+    rig.driver.reset_standalone_tx_pass();
+    assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+    rig.sample(1, 1, tx_at);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.clock.advance(Duration::from_millis(80));
+    rig.bus.clear_tx();
+    let mut states = Vec::with_capacity(2);
+    let cutoff = rig.now() + Duration::from_millis(5);
+    assert_eq!(rig.driver.read_joint_states_safe_hold(&mut states, cutoff, 2).unwrap(), (0, false));
+    assert!(rig.bus.take_tx().is_empty());
+}
+
+#[test]
+fn damiao_hold_rejects_realtime_clock_step_after_tx() {
+    const OFFSET_NS: i128 = 1_700_000_000_000_000_000;
+    for (clock_step_ns, accepted_mask) in [(0, 0b01), (500, 0b01), (100_000, 0), (2_000_000, 0)] {
+        let mut rig = DamiaoRig::enabled();
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().begin_startup_hold_tracking();
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS);
+        let targets = std::array::from_fn::<_, 2, _>(|_| JointTarget::position(0.0));
+        assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+        rig.clock.advance(Duration::from_millis(1));
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS + clock_step_ns);
+        rig.sample(1, 1, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), accepted_mask);
+    }
+}
+
+#[test]
+fn damiao_hold_ignores_clock_shifted_pre_tx_status_and_accepts_a_later_reply() {
+    const TX_OFFSET_NS: i128 = 1_700_000_000_000_000_000;
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(TX_OFFSET_NS);
+    let targets = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    let sent_at = rig.now();
+    assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+    rig.clock.advance(Duration::from_millis(1));
+
+    // The fake converts enqueued Instants using the dequeue offset. A 500 ns
+    // decrease there makes the original pre-TX kernel stamp map to TX + 400 ns.
+    *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(TX_OFFSET_NS - 500);
+    let pre_tx = sent_at - Duration::from_nanos(100);
+    let remapped = pre_tx + Duration::from_nanos(500);
+    rig.sample(1, 1, remapped);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.sample(1, 1, sent_at + Duration::from_micros(270));
+    rig.sample(1, 0, remapped);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+}
+
+#[test]
 fn damiao_startup_survey_rejects_prefence_and_post_deadline_frames() {
     use armd::driver::rt_contract::AxisProbe;
     for mask in [0, 0b01] {

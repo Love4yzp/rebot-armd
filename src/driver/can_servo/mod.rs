@@ -8,6 +8,7 @@ mod modes;
 mod registers;
 mod robstride;
 mod startup_probe;
+mod startup_hold;
 mod startup_timeout;
 mod torque;
 

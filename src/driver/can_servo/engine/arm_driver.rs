@@ -841,6 +841,22 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
             ));
         }
         self.note_release_poll();
+        if self.startup_hold_tracking {
+            self.last_read_drained = false;
+            let drain = || self.drain_rx_frames_only_counted(
+                Some(Deadline { at: deadline }), usize::from(self.clamp_release_rx_limit(max_rx_frames)),
+            );
+            #[cfg(target_os = "linux")]
+            let (frames, drained) = crate::transport::socketcan::with_bounded_receive(drain);
+            #[cfg(not(target_os = "linux"))]
+            let (frames, drained) = {
+                let mut drain = drain;
+                drain()
+            };
+            out.clear();
+            out.extend_from_slice(&self.cached_states);
+            return Ok((frames, !drained?));
+        }
         self.last_poll_rx = None;
         self.rx_deadline = Some(deadline);
         let effective_rx_limit = self.clamp_release_rx_limit(max_rx_frames);

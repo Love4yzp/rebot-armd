@@ -242,6 +242,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let expected_lease_gen = self.send_lease_gen;
             let has_pos_force_token = kind.pos_force_token().is_some();
             let kind = tx_kind;
+            let startup_hold_axis = if self.startup_hold_tracking {
+                match kind {
+                    TxKind::MeasuredHold(axis) => Some(axis),
+                    TxKind::RollbackHold(axis) if has_pos_force_token => Some(axis),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             // 1. Deadline check (inclusive: now >= deadline.at).
             if deadline.is_some_and(|d| d.passed(self.now())) {
                 break 'send_body Err(TxRefusal::DeadlinePassed);
@@ -490,6 +499,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let tx_seq_mark = self.rx_seq;
             let tx_started_mark = self.now();
             self.last_tx_mark = None;
+            if startup_hold_axis.is_some_and(|axis| {
+                self.fresh_measured_position_at(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE, tx_started_mark)
+                    .is_none()
+            }) {
+                break 'send_body Err(TxRefusal::BuildRefused);
+            }
             if deadline.is_some_and(|d| d.passed(tx_started_mark))
                 || (budgeted
                     && !effective_bypass.bypasses_release_deadline()
@@ -533,6 +548,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             }
             if res.is_ok() {
                 self.last_tx_mark = Some((tx_seq_mark, tx_started_mark));
+                if let Some(axis) = startup_hold_axis {
+                    self.mark_startup_hold_tx(axis, tx_seq_mark, tx_started_mark, tx_offset_ns_mark);
+                }
                 if let Some(idx) = enable_motor_idx {
                     self.enable_frames_sent_any = true;
                     self.motor_post_enable_feedback[idx] = false;
