@@ -77,7 +77,6 @@ impl WriterProgress {
             .map(|_| ActivationReservation {
                 progress: self,
                 sample,
-                next_phase: Phase::ActivationWait,
             })
     }
 
@@ -99,6 +98,17 @@ impl WriterProgress {
             estop,
             fence,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample_poll_for_test<'a>(
+        &'a self,
+        now: Instant,
+        estop: &'a EstopState,
+        fence: &'a InternalFaultLane,
+    ) -> impl FnOnce() -> bool + 'a {
+        let sample = self.state.load(Ordering::Acquire);
+        move || self.trip_sample(sample, now.saturating_duration_since(self.origin), estop, fence)
     }
 
     pub(crate) fn set_driver_bounds(&self, bounds: Option<RtIoBounds>) {
@@ -308,24 +318,53 @@ impl Drop for StartupWatch {
 pub(crate) struct ActivationReservation<'a> {
     progress: &'a WriterProgress,
     sample: u64,
-    next_phase: Phase,
 }
 
 impl ActivationReservation<'_> {
-    pub(crate) fn complete(mut self) {
-        self.next_phase = Phase::Staging;
+    pub(crate) fn try_commit(
+        &self,
+        now: impl Fn() -> Instant,
+        startup_valid: impl Fn(Instant) -> bool,
+    ) -> bool {
+        let entered = Duration::from_micros(self.sample >> TIME_SHIFT);
+        let in_time = || {
+            let now = now();
+            startup_valid(now)
+                && !self.progress.sample_expired(
+                    Phase::ActivationCommit as u64,
+                    entered,
+                    now.saturating_duration_since(self.progress.origin),
+                )
+        };
+        if !in_time() {
+            return false;
+        }
+        let staging = self.progress.activation_sample_after(self.sample, Phase::Staging);
+        if !self.replace(self.sample, staging) {
+            return false;
+        }
+        // A descheduled caller can cross a deadline between the first check and
+        // the CAS. Refuse before changing routing, without erasing any new claim.
+        if !in_time() || self.progress.state.load(Ordering::Acquire) != staging {
+            self.restore_wait(staging);
+            return false;
+        }
+        true
+    }
+
+    fn replace(&self, old: u64, new: u64) -> bool {
+        self.progress.state.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn restore_wait(&self, from: u64) {
+        let waiting = self.progress.activation_sample_after(from, Phase::ActivationWait);
+        self.replace(from, waiting);
     }
 }
 
 impl Drop for ActivationReservation<'_> {
     fn drop(&mut self) {
-        let next = self.progress.activation_sample_after(self.sample, self.next_phase);
-        let _ = self.progress.state.compare_exchange(
-            self.sample,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        self.restore_wait(self.sample);
     }
 }
 
@@ -354,7 +393,7 @@ mod tests {
             progress.enter(Phase::Release);
             let writer_sample = progress.state.load(Ordering::Acquire);
             if activated {
-                reservation.complete();
+                let _ = reservation.try_commit(Instant::now, |_| true);
             } else {
                 drop(reservation);
             }
@@ -395,7 +434,7 @@ mod tests {
             + POLL_INTERVAL;
         assert!(!progress.trip_sample(sample, cutoff - Duration::from_nanos(1), &estop, &fence));
         assert!(progress.trip_sample(sample, cutoff, &estop, &fence));
-        reservation.complete();
+        let _ = reservation.try_commit(Instant::now, |_| true);
         assert!(progress.hung());
         assert!(estop.is_latched());
         assert!(fence.is_fenced());

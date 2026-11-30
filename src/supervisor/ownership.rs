@@ -1083,20 +1083,28 @@ impl ArmSupervisor {
                         .as_ref()
                         .map(|_| crate::rt_core::sched::lock_readiness());
                     let mut displaced_readiness = None;
-                    let activated = startup_gate.mark_activated(|| {
-                        if self.startup_mutations_fenced() {
-                            return false;
-                        }
-                        if let (Some(guard), Some(staged)) =
-                            (readiness.as_mut(), staged_readiness.take())
+                    let activated = startup_gate.mark_activated(
+                        || {
+                            if let (Some(guard), Some(staged)) =
+                                (readiness.as_mut(), staged_readiness.take())
+                            {
+                                displaced_readiness = Some(guard.replace(staged));
+                            }
+                            // Both routing locks keep this route private until
+                            // the gate commits or the failure route replaces it.
+                            *slot = OwnerSlot::Executor(handle.clone());
+                            *writer = WriterEndpoint::Executor(handle.clone());
+                            !self.startup_mutations_fenced()
+                        },
+                        || self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release),
+                    );
+                    if !activated {
+                        if let (Some(guard), Some(prior)) =
+                            (readiness.as_mut(), displaced_readiness.as_mut())
                         {
-                            displaced_readiness = guard.replace(staged);
+                            std::mem::swap(&mut **guard, prior);
                         }
-                        *slot = OwnerSlot::Executor(handle.clone());
-                        *writer = WriterEndpoint::Executor(handle.clone());
-                        self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
-                        true
-                    });
+                    }
                     drop(readiness);
                     drop(displaced_readiness);
                     if !activated {
