@@ -24,6 +24,8 @@ function msNoteRefusal(reply) {
   };
   msFetchVersion();
 }
+// L3 "Enable did not run." shown for 6 s at the top of the banner, next to its reason (not a floating toast).
+function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('ms.enable_not_run')); }
 // ENABLE_FAILED with details.ctrl_mode_readback_mismatch {joint, expected, observed}: typed Gripper (J7) copy.
 function msNoteEnableFailed(reply) {
   const m = msFlat(reply).ctrl_mode_readback_mismatch;
@@ -240,11 +242,19 @@ function renderMotorSettings() {
   $('ms-safety').hidden = showReady;
   setText($('ms-safety'), msSafetyLine(ev));
   const gate = msGate();
+  const opRan = !!(op && op.phase === 'done'); // the result panel then owns the next step (Retry / Enable)
+  const next = !showReady && !opRan && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
+  $('ms-next').hidden = !next;
+  if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
+  const fl = $('ms-flash');
+  fl.hidden = showReady || !!op || !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
   $('ms-reqs').hidden = showReady;
-  msSetReq('ms-req-rest', ev.rest === 'in_envelope', t('ms.req.rest'));
-  msSetReq('ms-req-torque', ev.torque === 'off', t('ms.req.torque'));
-  msSetReq('ms-req-pin', !opLocked(), t(S.auth.enforced ? 'ms.req.pin' : 'ms.req.no_pin'));
-  msSetReq('ms-req-lease', S.leaseGeneration != null, t('ms.req.lease'));
+  // met: the state ("At rest"); not met: the requirement ("At rest pose only")
+  const rOk = ev.rest === 'in_envelope', tOk = ev.torque === 'off', lOk = S.leaseGeneration != null;
+  msSetReq('ms-req-rest', rOk, t(rOk ? 'ms.req.rest_ok' : 'ms.req.rest'));
+  msSetReq('ms-req-torque', tOk, t(tOk ? 'ms.req.torque_ok' : 'ms.req.torque'));
+  msSetReq('ms-req-pin', !opLocked(), t(!S.auth.enforced ? 'ms.req.no_pin' : opLocked() ? 'ms.req.pin' : 'ms.req.pin_ok'));
+  msSetReq('ms-req-lease', lOk, t(lOk ? 'ms.req.lease_ok' : 'ms.req.lease'));
   msSetReq('ms-req-fresh', obsFresh(), t('ms.req.fresh'));
   $('ms-req-fresh').hidden = obsFresh(); // "Waiting for motor feedback" is only a requirement while it is missing
   const pending = !!(op && op.phase === 'pending');
@@ -252,11 +262,12 @@ function renderMotorSettings() {
   const rb = $('ms-restore');
   setText(rb, t(a === 'pin' ? 'ms.act.unlock' : 'ms.act.restore'));
   rb.disabled = pending || MSR.confirm || !(a === 'ready' || a === 'pin');
+  rb.hidden = opRan; // one primary action: Retry in the result panel replaces Restore
   const gl = msGateActLabel(a), ga = $('ms-gate-act');
   ga.hidden = !gl; if (gl) setText(ga, gl);
   ga.disabled = a === 'lease' ? !!leaseModalOrPending() : a === 'torque_on' ? torqueOffInflight : false;
   const dr = $('ms-drawer-open');
-  dr.hidden = a === 'off_rest' || showReady;
+  dr.hidden = showReady || a === 'off_rest' || !(ev.torque === 'unknown' || msdSaved());
   setText(dr, t(msdSaved() ? 'ms.act.continue' : 'ms.act.start'));
   const why = $('ms-why');
   setText(why, showReady ? '' : pending ? t('ms.pending') : msWhy(a));

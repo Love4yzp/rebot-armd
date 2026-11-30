@@ -1,7 +1,11 @@
+/* Toast container moved off the safety controls by placeToasts() (core.js). */
+html body .toasts.at-bottom { top: auto; bottom: calc(max(16px, env(safe-area-inset-bottom)) + 8px); flex-direction: column-reverse; }
 /* Motor settings recovery: L1 banner in the safety card (#ms-banner) and the at-arm drawer (#msd). */
 .ms-banner { border-color: #f87171; border-left-color: var(--sc-status-danger-fg); background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); gap: 8px; }
 .ms-banner.is-ok { border-color: #86efac; border-left-color: var(--sc-status-success-fg, #15803d); background: var(--sc-status-success-bg, #f0fdf4); color: var(--sc-status-success-fg, #15803d); }
 .ms-banner .ms-safety { font-weight: 600; }
+.ms-banner .ms-next { color: var(--sc-color-text-primary, #1f2937); font-weight: 600; }
+.ms-banner .ms-flash { justify-self: start; padding: 2px 10px; border-radius: 999px; background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); border: 1px solid #f59e0b; font-weight: 600; }
 .ms-reqs { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
 .ms-reqs[hidden], .ms-acts[hidden] { display: none; }
 .ms-reqs li { padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; opacity: .95; }
