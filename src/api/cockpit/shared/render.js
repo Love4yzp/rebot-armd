@@ -277,6 +277,7 @@ function frame(ts) {
   const showFault = live && (isStopped() || carriedErrs);
   const piMsg = live && !showFault ? piShortText() : ''; // Feetech position latch: short form of the L1 banner
   fm.classList.toggle('show', showFault || !!msIssue || !!piMsg);
+  fm.dataset.incident = showFault ? lgLive((e) => e.owner === 'fault' && e.kind === 'stopped').map((e) => e.id).join(' ') : '';
   if (showFault) {
     let txt;
     if (isStopped()) {

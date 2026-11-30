@@ -6,7 +6,7 @@
 function clearFault(opts) {
   const mitLost = !!(S.obs && S.obs.fault && /MIT_LOST/.test(S.obs.fault.message || ''));
   const carriedMotorErr = !!(S.obs && !S.obs.fault && Array.isArray(S.obs.motor_errors) && S.obs.motor_errors.some(Boolean));
-  const apiOpts = opts && opts.directLease ? { quiet: true, directLease: true } : { quiet: true };
+  const apiOpts = { quiet: true, directLease: !!(opts && opts.directLease), ledger: 'clear' };
   return api('/api/v1/safety/clear_fault', mitLost ? { mit_recovery: 'torque_off_all' } : undefined, apiOpts)
     .then((d) => {
       showTorqueOffInline('');
@@ -14,10 +14,9 @@ function clearFault(opts) {
     })
     .catch((e) => {
       if (e && (e.cancelled || e.code === 'CONTROL_CANCELLED')) return;
-      if (e && e.code === 'TORQUE_OFF_WOULD_DROP') {
-        showTorqueOffInline(formatTorqueOffWouldDrop(e));
-        return;
-      }
+      // A dispatched clear-fault terminal has its ledger owner (inline TORQUE_OFF_WOULD_DROP text, motor-settings J7
+      // guidance or a toast); only a failure before dispatch is reported here.
+      if (e && e.lgSeen) return;
       toast(e && e.message ? e.message : String(e), 'err', e && e.code);
     });
 }
@@ -169,13 +168,13 @@ async function disableTorque({ fallback = true } = {}) {
         }
       } else {
         if (S.obs?.positions?.length > GRIP && S.grip == null) S.grip = gripFrac(S.obs.positions[GRIP]);
-        api('/api/v1/torque', { enable: true }, { quiet: true, directLease: true })
-          .then(() => { piEnableOk(); toast(t('toast.enabled'), 'ok'); })
+        api('/api/v1/torque', { enable: true }, { quiet: true, directLease: true, ledger: 'main' })
+          .then(() => toast(t('toast.enabled'), 'ok'))
           .catch((err) => {
-            if (isCancelledErr(err)) return;
-            // A banner that owns the refusal shows it (no toast): motor settings first, then the position latch.
-            if (err.code === 'MOTOR_TIMEOUT_UNSET') { msFlashNotRun(); return; } // motor-settings banner: "Enable did not run."
-            if (msTakeRefusal(err) || piNoteRefusal(err)) return;
+            // The ledger routes every dispatched terminal to one owner (MOTOR_TIMEOUT_UNSET and typed J7: motor-settings
+            // banner; position-latch codes: latch banner; others: toast or the fault line); a failure before dispatch
+            // (lease acquisition) is reported here.
+            if (isCancelledErr(err) || err.lgSeen) return;
             toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
           });
       }
@@ -221,6 +220,7 @@ async function disableTorque({ fallback = true } = {}) {
     if (torqueOffInflight || !isLive() || !isStopped()) return;
     torqueOffInflight = true;
     btn.disabled = true;
+    lgRetireAll((e) => e.owner === 'fault' && e.kind === 'inline', 'user'); // the operator acts on the inline text
     showTorqueOffInline('');
     disableTorque({ fallback: false }).finally(() => {
       torqueOffInflight = false;

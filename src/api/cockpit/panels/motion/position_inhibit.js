@@ -8,14 +8,14 @@
    status bit. Layout and components follow the motor-settings banner (feat/msr-cockpit motor_settings.js). */
 const PI_PATH = '/api/v1/torque';
 const PI_FRESH_MS = 250;
-const PI_CODES = new Set(['FEETECH_POSITION_INHIBITED', 'FEETECH_POSITION_INHIBITED_DISARM_REQUIRED', 'FEETECH_POSITION_INHIBITED_REST_REQUIRED',
-  'FEETECH_POSITION_INHIBITED_BLOCKING_STATUS', 'FEETECH_POSITION_INHIBITED_CALLER_NOT_AUTHORIZED', 'FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED']);
+// PI_CODES (the six refusal codes this banner owns from either Enable) lives with the ledger in shared/core.js.
 const PI_SUBKIND = { FEETECH_POSITION_INHIBITED_DISARM_REQUIRED: 'disarm_and_rest_required', FEETECH_POSITION_INHIBITED_REST_REQUIRED: 'rest_required',
   FEETECH_POSITION_INHIBITED_BLOCKING_STATUS: 'blocking_live_status', FEETECH_POSITION_INHIBITED_CALLER_NOT_AUTHORIZED: 'caller_not_authorized',
   FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED: 'recovery_unconfirmed' };
 // Feetech status byte (src/driver/bus_servo/feetech/codec.rs feetech_error_name_into).
 const PI_BITS = [[0x01, 'volt'], [0x02, 'sensor'], [0x04, 'heat'], [0x08, 'current'], [0x20, 'load']];
-const PIX = { refusal: null, pending: false, isoSeen: null, inhSeen: null, notice: null, copiedAt: 0, steps: [false, false, false, false, false],
+// The banner's refusal is the newest latch-owned ledger entry (shared/core.js); PIX keeps UI state and notices only.
+const PIX = { pending: false, isoSeen: null, inhSeen: null, notice: null, copiedAt: 0, steps: [false, false, false, false, false],
   open: false, version: null, lastP: null, lastIso: null, act: null };
 const piInhObs = () => { const p = S.obs && S.obs.position_inhibits; return p && Array.isArray(p.entries) && p.entries.length ? p : null; };
 const piIsoObs = () => { const a = S.obs && S.obs.isolated_axes; return Array.isArray(a) && a.length ? a : null; };
@@ -39,69 +39,38 @@ function piEvidenceAge() {
 }
 const piFresh = () => piEvidenceAge() <= PI_FRESH_MS;
 
-// Blocking live status: armd's mask on the observation, or a current blocking_live_status refusal (armd's egress re-read
-// can find a bit the published mask does not show; an empty joint list still blocks). A refusal stops applying only on
-// new owner evidence: the published mask changed after it, or a later Enable / the latch clearing.
+// Blocking live status: armd's mask on the observation, or a current blocking_live_status refusal of the latch on screen
+// (armd's egress re-read can find a bit the published mask does not show; an empty joint list still blocks). A refusal
+// stops blocking only on new evidence of that latch: the published mask changed after it, or the owner reported
+// not-ready and then recovery_ready again (power cycle). A refusal for another latch never blocks this one.
 const piMask = () => { const p = piInh(); return p ? Number(p.blocking_live_status_mask) || 0 : 0; };
-// An egress-re-read refusal never outranks newer owner evidence: once the owner reports not-ready and then
-// recovery_ready again after the refusal (power cycle), a retry is offered.
+const piRefEntry = () => lgLatest((e) => e.owner === 'latch');
+const piRef = () => { const e = piRefEntry(); return e ? e.evidence : null; };
 function piRefusalBlocks() {
-  const r = PIX.refusal;
-  if (!r || r.kind !== 'blocking_live_status') return false;
-  // Power loss or a telemetry gap (only invalid/stale feedback) counts as "not ready" after the refusal.
-  if (!piFresh()) r.sawNotReady = true;
-  const p = piFresh() ? piInhObs() : null;
-  if (p) {
-    if (piMask() !== r.maskAt) r.stale = true;
-    if (p.recovery_ready !== true) r.sawNotReady = true;
-    else if (r.sawNotReady) r.stale = true;
-  }
-  return !r.stale;
-}
-// A refusal belongs to one safety epoch and one latch: a new epoch or a different latch drops it.
-function piSyncRefusal() {
-  const r = PIX.refusal;
-  if (!r || !isLive() || !S.obs) return;
-  const p = piInhObs();
-  if ((r.epoch != null && S.obs.epoch_id !== r.epoch) || (r.latch && p && piKey(p) !== r.latch)) PIX.refusal = null;
-  else piRefusalBlocks(); // track owner evidence every frame, also while another gate is shown
+  const r = piRef(), p = piInhObs();
+  return !!(r && r.kind === 'blocking_live_status' && !r.stale && r.latch && p && piKey(p) === r.latch);
 }
 function piBlocked() {
   const p = piInh(), mask = piMask();
   const rows = p ? p.entries.filter((e) => piBit(mask, e.joint)) : [];
   if (rows.length) return { blocked: true, rows };
-  if (piRefusalBlocks()) return { blocked: true, rows: PIX.refusal.blocking };
+  if (piRefusalBlocks()) return { blocked: true, rows: piRef().blocking };
   return { blocked: false, rows: [] };
 }
-
-function piSetRefusal(r) {
-  PIX.refusal = Object.assign({ at: new Date().toISOString(), blocking: [], raw: {}, maskAt: piMask(), stale: false, sawNotReady: false,
-    latch: piKey(piInhObs()), epoch: S.obs ? S.obs.epoch_id : null }, r);
-  piFetchVersion();
+// Ledger evidence of a latch-owned terminal. The latch identity comes from the reply's inhibits, else the request's.
+function piEvidenceFor(e, d, err) {
+  const code = e.code, unknown = /^unknown_/.test(e.kind), off = e.kind === 'torque_off_refused';
+  const latch = !unknown && !off && Array.isArray(d.inhibits) && d.inhibits.length ? piKey({ entries: d.inhibits }) : e.latch_key;
+  e.latch_key = latch;
+  return {
+    id: e.id, at: new Date(e.received_at).toISOString(), code, latch, maskAt: piMask(), stale: false, sawNotReady: false,
+    kind: unknown || off ? e.kind : typeof d.refusal_kind === 'string' ? d.refusal_kind : PI_SUBKIND[code] || code.toLowerCase(),
+    message: String(d.message || (err && err.message) || ''),
+    blocking: Array.isArray(d.blocking_live_joints) ? d.blocking_live_joints : [],
+    inhibits: Array.isArray(d.inhibits) ? d.inhibits : [], joints: Array.isArray(d.joints) ? d.joints.map(String) : [],
+    raw: { refusal_kind: d.refusal_kind, joints: d.joints, inhibits: d.inhibits, blocking_live_joints: d.blocking_live_joints, prerequisites: d.prerequisites, recovery_action: d.recovery_action },
+  };
 }
-// No reply (timeout, connection loss): the outcome is unknown, never reported as refused or applied.
-const piUnknownOutcome = (err) => !!err && (err.code === 'COMMAND_TIMEOUT' || (!err.status && !err.reply));
-// A FEETECH_POSITION_INHIBITED* refusal (WS command_reject, details flattened into the reply), or a busy/fault refusal
-// while a latch or a refusal is on screen, but the busy/fault codes only for an Enable this banner issued (`own`):
-// refusals of the main Enable keep the main control's path. Returns true when the banner owns the message.
-function piNoteRefusal(err, own = false) {
-  const r = (err && err.reply) || {};
-  const code = String(r.code || (err && err.code) || '');
-  if (!PI_CODES.has(code) && !(own && (piInh() || PIX.refusal) && /^(DRIVER_BUSY|MOTION_BUSY|FAULT_ACTIVE|ESTOP_ACTIVE)$/.test(code))) return false;
-  piSetRefusal({
-    code, kind: typeof r.refusal_kind === 'string' ? r.refusal_kind : PI_SUBKIND[code] || code.toLowerCase(),
-    message: String(r.message || (err && err.message) || ''),
-    blocking: Array.isArray(r.blocking_live_joints) ? r.blocking_live_joints : [],
-    inhibits: Array.isArray(r.inhibits) ? r.inhibits : [], joints: Array.isArray(r.joints) ? r.joints.map(String) : [],
-    // Identity of the refused latch from the reply itself, so a refusal received before the first latch observation
-    // is still compared with the latch that observation shows.
-    latch: Array.isArray(r.inhibits) && r.inhibits.length ? piKey({ entries: r.inhibits }) : piKey(piInhObs()),
-    raw: { refusal_kind: r.refusal_kind, joints: r.joints, inhibits: r.inhibits, blocking_live_joints: r.blocking_live_joints, prerequisites: r.prerequisites, recovery_action: r.recovery_action },
-  });
-  return true;
-}
-// A successful Enable from any control ends the refusal it answered.
-function piEnableOk() { PIX.refusal = null; }
 async function piFetchVersion() {
   if (PIX.version) return;
   try { const d = await (await fetch('/api/v1/safety/describe', { cache: 'no-store' })).json(); PIX.version = (d && (d.armd_version || (d.software && d.software.armd_version))) || null; } catch (_) {}
@@ -123,7 +92,7 @@ function piRestHint() {
 // Order: pending, refusal without latch evidence, stale evidence, stopped, busy, lease, blocking, owner-ready (pin/ready),
 // torque on (hint at rest -> Turn torque off, else on-site), not confirmed by the owner (on-site).
 function piAction() {
-  const p = piInh(), key = piKey(p) + '#' + (PIX.refusal ? PIX.refusal.at : '');
+  const p = piInh(), r = piRef(), key = piKey(p) + '#' + (r ? r.id : '');
   const g = (gate) => ({ gate, key });
   if (PIX.pending) return g('pending');
   if (!piFresh()) return g('stale');
@@ -138,7 +107,7 @@ function piAction() {
   if (p.not_ready_reason === 'feedback_stale') return g('stale');
   if (p.not_ready_reason === 'busy') return g('busy');
   if (S.obs.is_torqued) {
-    const refusedOff = PIX.refusal && PIX.refusal.kind === 'torque_off_refused';
+    const refusedOff = r && r.kind === 'torque_off_refused';
     // After a refused Turn torque off armd has said the arm is not at rest: on-site recovery, no second torque-off offer.
     return g(refusedOff ? 'not_ready' : piRestHint().state === 'at_rest' ? 'torque_on' : 'off_rest');
   }
@@ -208,7 +177,7 @@ function piRefusalText(r) {
 }
 
 function piDetailsText() {
-  const p = piInh(), iso = piIso(), m = S.obs && S.obs.rt_admission_metrics, r = PIX.refusal;
+  const p = piInh(), iso = piIso(), m = S.obs && S.obs.rt_admission_metrics, r = piRef();
   const lines = ['code: FEETECH_POSITION_INHIBITED', `motor evidence: ${piFresh() ? 'fresh' : 'older than ' + PI_FRESH_MS + ' ms or missing'}`];
   for (const e of p ? p.entries : []) {
     lines.push(`${piJ(e)} ${e.joint_name} id ${e.motor_id}: ${e.reason}, latched ${piHex(e.latched_status_bits)}, live ${piHex(e.live_status_bits)}, torque ${e.last_attributable_torque}`
@@ -244,21 +213,16 @@ async function piEnable(key) {
     if (!stillReady()) return;
     PIX.pending = true;
     if (S.obs && S.obs.positions && S.obs.positions.length > GRIP && S.grip == null) S.grip = gripFrac(S.obs.positions[GRIP]);
-    await api(PI_PATH, { enable: true }, { quiet: true, directLease: true });
-    piEnableOk();
+    await api(PI_PATH, { enable: true }, { quiet: true, directLease: true, ledger: 'latch' });
   } catch (err) {
-    if (isCancelledErr(err)) return;
-    if (piUnknownOutcome(err)) piSetRefusal({ code: String(err.code || 'NO_REPLY'), kind: 'unknown_enable', message: String(err.message || '') });
-    // Only refusals this banner owns stay here; motor-settings refusals go to their banner, anything else is a toast.
-    else if (!piNoteRefusal(err, true) && !msTakeRefusal(err)) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
+    // A dispatched Enable's terminal has its ledger owner (this banner, motor settings or a toast); only a failure
+    // before dispatch (lease acquisition) is reported here.
+    if (!isCancelledErr(err) && !err.lgSeen) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
   } finally { PIX.pending = false; }
 }
 function piTorqueOff() {
   PIX.pending = true;
-  api(PI_PATH, { enable: false }, { quiet: true, directLease: true })
-    .then(() => { if (PIX.refusal && PIX.refusal.kind === 'torque_off_refused') PIX.refusal = null; })
-    .catch((err) => { if (!isCancelledErr(err)) piSetRefusal({ code: String(err.code || (piUnknownOutcome(err) ? 'NO_REPLY' : '')), kind: piUnknownOutcome(err) ? 'unknown_torque_off' : 'torque_off_refused', message: String(err.message || '') }); })
-    .finally(() => { PIX.pending = false; });
+  api(PI_PATH, { enable: false }, { quiet: true, directLease: true, ledger: 'latch_off' }).catch(() => {}).finally(() => { PIX.pending = false; });
 }
 
 /* ---- on-site drawer ---- */
@@ -278,8 +242,8 @@ function renderPiDrawer() {
   const stuck = PIX.steps[4] && fresh && bl.blocked;
   const fin = $('pid-final');
   fin.hidden = false;
-  fin.classList.toggle('ok', ready || (!p && !PIX.refusal));
-  setText(fin, !p && !PIX.refusal ? t('pid.d.cleared') : !fresh ? t('pid.d.stale') : ready ? t('pid.d.ready') : p && p.not_ready_reason === 'settling' ? piWaitText('settling') : p && p.not_ready_reason === 'evidence_pending' ? piWaitText('evidence')
+  fin.classList.toggle('ok', ready || (!p && !piRef()));
+  setText(fin, !p && !piRef() ? t('pid.d.cleared') : !fresh ? t('pid.d.stale') : ready ? t('pid.d.ready') : p && p.not_ready_reason === 'settling' ? piWaitText('settling') : p && p.not_ready_reason === 'evidence_pending' ? piWaitText('evidence')
     : stuck ? t('pid.d.stuck', { joints: bl.rows.length ? piList(bl.rows) : t('pi.the_arm') }) : t(PIX.steps[4] ? 'pid.d.wait' : 'pid.d.todo'));
   $('pid-support').hidden = !(stuck || (!fresh && PIX.steps[4]));
 }
@@ -290,25 +254,40 @@ function piSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classLis
 function piShortText() {
   const p = piInh(), iso = piIso();
   if (p) return t('pi.short', { joints: piList(p.entries) });
-  if (PIX.refusal && !PIX.notice) return t('pi.short_refused');
+  if (piRef() && !piNotice()) return t('pi.short_refused');
   return iso ? t('pi.iso.short', { joints: piList(iso) }) : '';
 }
-function piTrackNotices() {
-  if (!isLive() || !piFresh()) return;
-  const p = piInhObs(), iso = piIsoObs(), now = Date.now();
+const piNotice = () => (PIX.notice && Date.now() <= PIX.notice.until ? PIX.notice : null);
+// Accepted observation: owner evidence for the refusal of the matching latch, identity binding, notices, latch clearing.
+function piObserve() {
+  const e = piRefEntry(), r = e && e.evidence, fresh = piFresh(), p = fresh ? piInhObs() : null;
+  if (r && r.kind === 'blocking_live_status') {
+    if (!fresh) r.sawNotReady = true; // power loss or a telemetry gap counts as "not ready" after the refusal
+    else if (p && piKey(p) === r.latch) {
+      if (piMask() !== r.maskAt) r.stale = true;
+      if (p.recovery_ready !== true) r.sawNotReady = true;
+      else if (r.sawNotReady) r.stale = true;
+    }
+  }
+  if (!isLive() || !fresh) return;
+  // A refusal received before the first latch observation, without identity: bound to the first latch on the same socket.
+  if (r && !r.latch && p && e.ws_id === lgSockId()) r.latch = e.latch_key = piKey(p);
+  const iso = piIsoObs(), now = Date.now();
   PIX.lastP = p; PIX.lastIso = iso;
   if (iso) PIX.isoSeen = piList(iso);
   else if (PIX.isoSeen) { PIX.notice = { key: 'pi.iso.back', joints: PIX.isoSeen, until: now + 10000 }; PIX.isoSeen = null; }
-  if (p) PIX.inhSeen = piList(p.entries);
+  if (p) { PIX.inhSeen = piList(p.entries); PIX.inhKey = piKey(p); }
   else if (PIX.inhSeen) {
-    PIX.notice = { key: 'pi.restored', joints: PIX.inhSeen, until: now + 10000 }; PIX.inhSeen = null;
-    PIX.refusal = null; PIX.steps.fill(false); if (PIX.open) piClose();
+    // The latch cleared: its own refusals end (a refusal naming another latch stays).
+    lgRetireAll((x) => x.owner === 'latch' && (!x.evidence.latch || x.evidence.latch === PIX.inhKey), 'latch_cleared');
+    PIX.notice = { key: 'pi.restored', joints: PIX.inhSeen, until: now + 10000 }; PIX.inhSeen = null; PIX.inhKey = null;
+    PIX.steps.fill(false); if (PIX.open) piClose();
   }
-  if (PIX.notice && (now > PIX.notice.until || p || iso || PIX.refusal)) PIX.notice = null;
+  if (PIX.notice && (now > PIX.notice.until || p || iso || piRef())) PIX.notice = null;
 }
 function piTitle(p, iso, bl) {
   if (p) return t(bl.blocked ? 'pi.l1.blocking' : 'pi.l1', { joints: bl.blocked ? (bl.rows.length ? piList(bl.rows) : t('pi.the_arm')) : piList(p.entries) });
-  const r = PIX.refusal;
+  const r = piRef();
   if (r) {
     if (r.kind === 'blocking_live_status') return t('pi.l1.blocking', { joints: r.blocking.length ? piList(r.blocking) : t('pi.the_arm') });
     return r.inhibits && r.inhibits.length ? t('pi.l1', { joints: piList(r.inhibits) }) : t('pi.l1.refused');
@@ -318,10 +297,9 @@ function piTitle(p, iso, bl) {
 function renderPositionInhibit() {
   const box = $('pi-banner');
   if (!box) return;
-  piTrackNotices();
-  piSyncRefusal();
-  const p = piInh(), iso = piIso(), r = PIX.refusal;
-  const notice = !p && !iso && !r ? PIX.notice : null;
+  // Pure projection of the ledger's latch refusal and the latest observation.
+  const p = piInh(), iso = piIso(), r = piRef();
+  const notice = !p && !iso && !r ? piNotice() : null;
   if (PIX.open) renderPiDrawer();
   box.hidden = !p && !iso && !r && !notice;
   if (box.hidden) { PIX.act = null; return; }
@@ -337,7 +315,9 @@ function renderPositionInhibit() {
   setText($('pi-safety'), piSafetyLine(p, iso));
   if (iso) setText($('pi-iso'), (latchUi ? t('pi.also') + ' ' : '') + t('pi.iso.fix', { joints: piList(iso) }) + ' ' + t('pi.iso.ids', { ids: iso.map((x) => x.motor_id).join(', ') }));
   const rb = $('pi-refusal');
-  rb.hidden = !r || (r.kind === 'blocking_live_status' && !piRefusalBlocks() && !bl.blocked);
+  rb.hidden = !r;
+  rb.dataset.incident = r ? r.id : '';
+  if (r && !PIX.version) piFetchVersion();
   if (!rb.hidden) { setText($('pi-refusal-h'), t(/^unknown_/.test(r.kind) ? 'pi.unk.h' : 'pi.not_run')); setText($('pi-refusal-txt'), piRefusalText(r)); }
   const causes = $('pi-causes'), entries = p ? p.entries : [];
   while (causes.children.length < entries.length) causes.appendChild(document.createElement('li'));

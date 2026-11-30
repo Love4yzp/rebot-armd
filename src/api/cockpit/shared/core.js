@@ -278,16 +278,22 @@ function toast(msg, kind = '', code = '', opts = null) {
   const codeText = String(code || '');
   const ms = opts && opts.ms ? opts.ms : op || (opts && opts.act) ? 9000 : kind === 'err' || kind === 'warn' ? 4200 : 2600;
   const dup = [...box.children].find((x) => x._toastMsg === msgText);
+  const incident = opts && opts.incident;
   if (dup) {
     const keep = (!codeText || dup._toastCode === codeText) && !(opts && (opts.act || opts.retry));
     clearTimeout(dup._toastTimer);
-    if (keep) { dup._toastTimer = setTimeout(() => dup.remove(), ms); return dup; }
+    if (keep) {
+      // The newer incident takes over this toast: the one it presented before is replaced.
+      if (incident) { const was = dup._incident; dup._incident = incident; dup.dataset.incident = incident; if (was) lgPresentationEnd(was); }
+      dup._toastTimer = setTimeout(() => dup.remove(), ms); return dup;
+    }
     dup.remove();
   }
   const el = document.createElement('div');
   el.className = 'toast ' + kind;
   el._toastMsg = msgText;
   el._toastCode = codeText;
+  if (incident) { el._incident = incident; el.dataset.incident = incident; }
   const why = errWhy(code);
   if (why && !msgText.includes(why)) {
     const tx = document.createElement('span'); tx.className = 'toast-txt';
@@ -366,6 +372,9 @@ if (typeof MutationObserver !== 'undefined') {
     const e = $(id);
     if (e) toastGuardObserver.observe(e, { subtree: true, childList: true, attributes: true, characterData: true });
   }
+  // Any removal of a toast (expiry, eviction, action, dismissal) ends the presentation of the incident it carried.
+  const tb = $('toasts');
+  if (tb) new MutationObserver((ms) => { for (const m of ms) for (const n of m.removedNodes) if (n._incident && !n.isConnected) lgPresentationEnd(n._incident); }).observe(tb, { childList: true });
 }
 // Removes the toasts showing `msg` (a toast whose statement no longer holds).
 function dismissToast(msg) {
@@ -390,6 +399,7 @@ function rejectPendingCommands(message, epochChange = false) {
 function syncEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 0) return;
   if (S.epoch != null && epoch < S.epoch) return;
+  lgEpoch(epoch); // first: an unknown outcome created by the rejection below belongs to the new epoch
   if (S.epoch != null && S.epoch !== epoch) {
     rejectPendingCommands(t('err.epoch'), true);
     invalidateControlIntents();
@@ -523,6 +533,142 @@ function formatMotorTimeoutUnset(response) {
   }
   return text;
 }
+/* ---- Recovery incident ledger (1.6.3 cockpit-refusal-ledger-design) ----
+   One accepted command terminal creates at most one incident with exactly one owner: motor_settings (its banner),
+   latch (the Feetech banner), toast, or fault (the status line, the inline torque-off text, or the PIN dialog for
+   OPERATOR_REQUIRED). lgRoute assigns the owner when the reply arrives; entries retire only on events (terminal,
+   accepted observation, epoch / boot / driver generation, user action, end of a presentation). Renders only read. */
+const LEDGER = { seq: 0, run: 0, sock: 0, epoch: null, gen: null, invalidAt: 0, entries: [] };
+const PI_CODES = new Set(['FEETECH_POSITION_INHIBITED', 'FEETECH_POSITION_INHIBITED_DISARM_REQUIRED', 'FEETECH_POSITION_INHIBITED_REST_REQUIRED',
+  'FEETECH_POSITION_INHIBITED_BLOCKING_STATUS', 'FEETECH_POSITION_INHIBITED_CALLER_NOT_AUTHORIZED', 'FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED']);
+const LG_BUSY = new Set(['DRIVER_BUSY', 'MOTION_BUSY', 'FAULT_ACTIVE', 'ESTOP_ACTIVE']);
+const lgObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+const lgFlat = (r) => Object.assign({}, lgObj(r && r.details), lgObj(r));
+const lgLive = (pred) => LEDGER.entries.filter((e) => !e.retired && pred(e));
+const lgLatest = (pred) => { const a = lgLive(pred); return a.length ? a[a.length - 1] : null; };
+const lgEl = (id) => (typeof document !== 'undefined' && document.getElementById ? document.getElementById(id) : null);
+function lgRetire(e, why) {
+  if (!e || e.retired) return;
+  e.retired = why;
+  const box = e.presented === 'toast' ? lgEl('toasts') : null;
+  const el = box && [...box.children].find((x) => x._incident === e.id);
+  if (el) { clearTimeout(el._toastTimer); el.remove(); }
+}
+const lgRetireAll = (pred, why) => lgLive(pred).forEach((e) => lgRetire(e, why));
+const lgSockId = () => (S.ws ? S.ws.lgId || (S.ws.lgId = ++LEDGER.sock) : 0);
+// Dispatch: the source control and scope are captured when the request leaves; sent_seq shares the clock with entry ids.
+function lgDispatch(src, extra = null) {
+  const latch = typeof piKey === 'function' && typeof piInhObs === 'function' ? piKey(piInhObs()) || null : null;
+  return Object.assign({ src: src || null, sent_seq: ++LEDGER.seq, run: LEDGER.run, ws_id: lgSockId(), epoch: S.epoch, latch_key: latch, done: false }, extra);
+}
+const lgFlow = (src) => ({ main: 'enable', latch: 'enable', latch_off: 'torque_off', clear: 'clear', restore: 'restore' }[src] || 'other');
+const lgUnknown = (err) => !!err && (err.code === 'COMMAND_TIMEOUT' || (!err.status && !err.reply));
+// Typed J7 evidence only from distinct integer register values (null or strings are not coerced).
+function lgJ7(d) {
+  const m = d && d.ctrl_mode_readback_mismatch;
+  return m && m.joint === 7 && Number.isSafeInteger(m.expected) && Number.isSafeInteger(m.observed) && m.expected !== m.observed ? { joint: 7, expected: m.expected, observed: m.observed } : null;
+}
+// The matching fault presentation: the status line showing this stop.
+function lgFaultShown(code) {
+  const fm = lgEl('fault-msg');
+  return !!(fm && fm.classList.contains('show') && fm.getClientRects().length && isLive() && S.state === (code === 'ESTOP_ACTIVE' ? 'EStop' : 'Fault'));
+}
+// The routing function (state table): {owner, kind}, or null when no incident is created.
+function lgRoute(src, d, err) {
+  const code = String((err && err.code) || '');
+  if (src === 'restore') return { owner: 'motor_settings', kind: 'restore' };
+  if (code === 'MOTOR_TIMEOUT_UNSET') return { owner: 'motor_settings', kind: 'timeout' };
+  if ((code === 'ENABLE_FAILED' || code === 'CLEAR_FAULT_REJECTED') && Number.isSafeInteger(d.epoch_id) && lgJ7(d)) return { owner: 'motor_settings', kind: 'j7' };
+  if (!src || src === 'rest') return null;
+  if (src === 'clear' && code === 'CLEAR_FAULT_REJECTED' && /heartbeat/i.test(err.message || '')) return null; // commandRPC retries it
+  if (lgUnknown(err)) return src === 'latch' || src === 'latch_off' ? { owner: 'latch', kind: src === 'latch' ? 'unknown_enable' : 'unknown_torque_off' } : { owner: 'toast', kind: 'unknown' };
+  if (src === 'latch_off') return { owner: 'latch', kind: 'torque_off_refused' };
+  if (PI_CODES.has(code) || (src === 'latch' && LG_BUSY.has(code))) return { owner: 'latch', kind: 'refusal' };
+  if (src === 'main' && (code === 'FAULT_ACTIVE' || code === 'ESTOP_ACTIVE') && lgFaultShown(code)) return { owner: 'fault', kind: 'stopped' };
+  if (src === 'clear' && code === 'TORQUE_OFF_WOULD_DROP') return { owner: 'fault', kind: 'inline' };
+  return { owner: 'toast', kind: 'refusal' };
+}
+// The single completion path of a dispatched request (WS terminal, timeout, epoch rejection, REST reply). Returns the
+// error to reject with; `incident` names the entry whose owner presents it, so the caller presents nothing.
+function lgTerminal(req, reply, err) {
+  if (!req || req.done) return err;
+  req.done = true;
+  if (err) err.lgSeen = true;
+  if (req.run !== LEDGER.run) return err; // fenced: an older armd run or driver generation
+  const d = lgFlat(reply);
+  if (err && typeof isCancelledErr === 'function' && isCancelledErr(err)) return err;
+  const cur = LEDGER.epoch ?? S.epoch; // right after a run reset the ledger has not seen this run's epoch yet
+  if (Number.isSafeInteger(d.epoch_id) && cur != null && d.epoch_id < cur) return err; // demonstrably stale
+  if (req.src === 'restore') {
+    const ev = typeof msRestoreResult === 'function' ? msRestoreResult(req, reply, err) : null;
+    if (ev) lgAdd({ owner: 'motor_settings', kind: 'restore', req, d, err, evidence: ev });
+    return err;
+  }
+  if (!err) { lgSucceeded(req); return null; }
+  const r = lgRoute(req.src, d, err);
+  if (!r) return err;
+  const e = lgAdd({ owner: r.owner, kind: r.kind, req, d, err });
+  err.incident = e.id;
+  return err;
+}
+function lgAdd({ owner, kind, req, d, err, evidence = null }) {
+  const e = { id: ++LEDGER.seq, kind, owner, source_control: req.src, flow: lgFlow(req.src), request_id: req.request_id ?? null, sent_seq: req.sent_seq,
+    received_at: Date.now(), code: String((err && err.code) || (lgUnknown(err) ? 'NO_REPLY' : '')), epoch: Number.isSafeInteger(d.epoch_id) ? d.epoch_id : LEDGER.epoch,
+    run: LEDGER.run, ws_id: req.ws_id, latch_key: req.latch_key, evidence, retired: null, presented: null };
+  if (!evidence) {
+    const hook = owner === 'motor_settings' ? (typeof msEvidenceFor === 'function' ? msEvidenceFor : null) : owner === 'latch' ? (typeof piEvidenceFor === 'function' ? piEvidenceFor : null) : null;
+    const msg = String(d.message || d.error || (err && err.message) || '');
+    e.evidence = hook ? hook(e, d, err) : { message: msg, text: e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
+  }
+  const ready = kind === 'restore' && e.evidence.receiptReady;
+  if (owner === 'motor_settings' && kind !== 'restore') LEDGER.invalidAt = e.id; // an older Restore can no longer become Ready
+  // A newer incident replaces its owner's previous presentation; a partial Restore's axis rows stay until Retry.
+  const keepRows = (o) => o.kind === 'restore' && !o.evidence.receiptReady;
+  if (owner !== 'toast') lgRetireAll((o) => o.owner === owner && (kind === 'restore' && !ready ? o.kind === 'restore' : !(keepRows(o) && kind !== 'restore')), 'replaced');
+  LEDGER.entries.push(e);
+  if (LEDGER.entries.length > 80) LEDGER.entries = LEDGER.entries.filter((x, i, a) => !x.retired || i >= a.length - 40);
+  lgPresent(e);
+  return e;
+}
+function lgPresent(e) {
+  if (e.owner === 'fault' && e.kind === 'inline' && typeof showTorqueOffInline === 'function') { showTorqueOffInline(e.evidence.text); e.presented = 'inline'; }
+  if (e.owner !== 'toast') return;
+  // After the caller's own handlers: an OPERATOR_REQUIRED caller opens the PIN dialog, which is then the presentation.
+  setTimeout(() => {
+    if (e.retired || e.presented) return;
+    if (e.code === 'OPERATOR_REQUIRED' && typeof opIsOpen === 'function' && opIsOpen()) { e.presented = 'pin'; lgPinMark(); return; }
+    const el = toast(e.evidence.text, 'err', e.code, { incident: e.id });
+    if (el) e.presented = 'toast'; else lgRetire(e, 'unpresented');
+  }, 0);
+}
+function lgPinMark() { const m = lgEl('op-modal'); if (m) m.dataset.incident = lgLive((x) => x.presented === 'pin').map((x) => x.id).join(' '); }
+// A presentation ended (toast expiry, eviction, replacement, action, dismissal; PIN dialog closed): retire that exact id.
+function lgPresentationEnd(id) {
+  if (id === 'pin') { lgRetireAll((x) => x.presented === 'pin', 'pin_closed'); lgPinMark(); return; }
+  const e = LEDGER.entries.find((x) => x.id === id);
+  if (e && e.presented === 'toast') lgRetire(e, 'presentation_end');
+}
+// Success: Enable consumes prior Enable refusals and the ready receipt; torque-off and clear-fault retire only their flow.
+function lgSucceeded(req) {
+  const flow = lgFlow(req.src);
+  if (flow === 'enable') lgRetireAll((e) => e.flow === 'enable' || e.kind === 'timeout' || e.kind === 'j7' || (e.kind === 'restore' && e.evidence.receiptReady), 'enabled');
+  else if (flow === 'torque_off' || flow === 'clear') lgRetireAll((e) => e.flow === flow, 'succeeded');
+}
+// Epoch advance retires epoch-scoped timeout, typed J7 and latch evidence; Restore results are run-scoped.
+function lgEpoch(epoch) {
+  if (LEDGER.epoch != null && epoch > LEDGER.epoch) lgRetireAll((e) => (e.owner === 'latch' || e.kind === 'timeout' || e.kind === 'j7') && !(e.epoch >= epoch), 'epoch');
+  if (LEDGER.epoch == null || epoch > LEDGER.epoch) LEDGER.epoch = epoch;
+}
+// A confirmed boot or driver-generation change retires every old-run entry and fences its pending requests.
+function lgRunChange() { LEDGER.run++; LEDGER.epoch = null; LEDGER.gen = null; LEDGER.invalidAt = LEDGER.seq; lgRetireAll(() => true, 'run'); }
+// Accepted observation: the stop it presented is gone, then the panels' evidence events.
+function lgObserve() {
+  lgRetireAll((e) => e.owner === 'fault' && (!isStopped() || (e.kind === 'inline' && !(S.obs && S.obs.is_torqued))), 'fault_cleared');
+  if (typeof msObserve === 'function') msObserve();
+  if (typeof piObserve === 'function') piObserve();
+}
+// Test and older-armd injection: one terminal of `src` through the same reducer.
+function lgInject(src, reply) { return lgTerminal(lgDispatch(src), reply, rpcError(reply)); }
 function rpcError(response) {
   let message;
   if (response.code === 'HANDOVER_SETTLING') {
@@ -540,10 +686,6 @@ function rpcError(response) {
     message = formatGcExitOutsideError(response);
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
-    msNoteRefusal(response);
-  } else if (response.code === 'ENABLE_FAILED' || response.code === 'CLEAR_FAULT_REJECTED') {
-    msNoteEnableFailed(response);
-    message = response.message || response.error || t('err.rejected');
   } else {
     message = response.message || response.error || t('err.rejected');
   }
@@ -613,22 +755,26 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
   }
   const request_id = ++nextRequestId, ws = S.ws;
   if (path !== '/api/v1/motion/stop') S.lastIntentAt = Date.now();
-  return new Promise((resolve, reject) => {
+  // Every settlement goes through the ledger's completion path, which reduces it before the promise settles.
+  const lg = lgDispatch(opts && opts.ledger, { request_id, op: opts && opts.op });
+  return new Promise((resolve0, reject0) => {
+    const resolve = (v) => { lgTerminal(lg, v, null); resolve0(v); };
+    const reject = (e) => reject0(lgTerminal(lg, e && e.reply, e) || e);
     const timer = setTimeout(() => {
       pendingCommands.delete(request_id);
       reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' }));
     }, timeoutMs);
     pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
-    catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); reject(error); }
+    catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); lg.done = true; reject0(error); } // never dispatched
   });
 }
-async function api(path, body, { quiet = false, method = 'POST', directLease = false } = {}) {
+async function api(path, body, { quiet = false, method = 'POST', directLease = false, ledger = null } = {}) {
   if (method === 'POST' && actuatorPaths.has(path)) {
-    try { const data = await commandRPC(path, body, true, 2000, directLease ? { directLease: true } : null); syncEpoch(data.epoch_id); return data; }
-    catch (error) { if (!quiet && !isCancelledErr(error)) toast(error.message, 'err', error.code); throw error; }
+    try { const data = await commandRPC(path, body, true, 2000, directLease || ledger ? { directLease, ledger } : null); syncEpoch(data.epoch_id); return data; }
+    catch (error) { if (!quiet && !isCancelledErr(error) && !error.incident) toast(error.message, 'err', error.code); throw error; }
   }
-  const t0 = performance.now(), reqWs = S.ws;
+  const t0 = performance.now(), reqWs = S.ws, lg = lgDispatch(quiet ? null : 'rest');
   S.lastReqAt = Date.now();
   let res;
   const controller = new AbortController();
@@ -654,16 +800,12 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     err.status = res.status;
     // Same rule as WS terminals: a reply from a replaced socket or an older safety epoch is not current evidence.
     const current = S.ws === reqWs && !(data && Number.isSafeInteger(data.epoch_id) && S.epoch != null && data.epoch_id < S.epoch);
-    if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
-      err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
-      // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
-      if (current && Number.isSafeInteger(data.epoch_id)) msNoteRefusal(data);
-    }
-    if (err.code === 'ENABLE_FAILED' && data && current) msNoteEnableFailed(data);
+    if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
     err.reply = data;
+    // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
+    if (data && current && (err.code !== 'MOTOR_TIMEOUT_UNSET' || Number.isSafeInteger(data.epoch_id))) lgTerminal(lg, data, err);
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (err.code === 'MOTOR_TIMEOUT_UNSET') { if (!quiet) msFlashNotRun(); }
-    else if (!quiet) toast(err.message, 'err', err.code);
+    else if (!quiet && !err.incident && err.code !== 'MOTOR_TIMEOUT_UNSET') toast(err.message, 'err', err.code);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);
