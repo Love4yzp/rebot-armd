@@ -1,0 +1,294 @@
+//! Shared types for the Feetech half-duplex line.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use crate::rt_core::urgent::{EstopGate, EstopState};
+use crate::transport::BoundedIoError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TxClass {
+    /// Read / status / ping query (`SYNC_READ`, `READ`, `PING`).
+    Read = 1,
+    /// Normal trajectory motion target (`SYNC_WRITE` goal positions).
+    Motion = 2,
+    /// Safety measured-position hold (`SYNC_WRITE` goal positions).
+    Hold = 3,
+    /// Explicit torque enable or the goal write that implicitly enables torque.
+    TorqueOn = 4,
+    /// User / operational / fault-clear torque disable (`DisableRequested`).
+    TorqueOffRequested = 5,
+    /// Protective torque disable (`Thermal` / `ProcessExit` / panic).
+    TorqueOffProtective = 6,
+    /// Length-sequenced torque-register confirmation (SYNC_READ 0x28).
+    TorqueRead = 7,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxRefusal {
+    Quarantine,
+    NoBudget,
+    Fence,
+    HoldOwed,
+    WouldNotFit,
+    Io(BoundedIoError),
+}
+
+/// Result of a single gated transmission attempt through [`super::line::Line::tx_rt`].
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tx {
+    /// The complete packet was accepted by the host. No servo state is implied.
+    Proven { at: Instant },
+    /// A partial transfer or a protective write on a closed line. Servo state remains unconfirmed.
+    Unproven { at: Instant },
+    /// No bytes were accepted for this packet.
+    NotSent(TxRefusal),
+}
+
+/// Per-call safety/authority fence evaluated inside [`super::line::Line::tx_rt`] right before the write syscall.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TxFence {
+    pub expected_stop_stamp: Option<(u64, u64)>,
+    pub check_estop_pending: bool,
+    pub check_aborted: bool,
+    pub expected_lease_gen: Option<u64>,
+    pub authority_deadline: Option<Instant>,
+}
+
+impl TxFence {
+    pub const NONE: Self = Self {
+        expected_stop_stamp: None,
+        check_estop_pending: false,
+        check_aborted: false,
+        expected_lease_gen: None,
+        authority_deadline: None,
+    };
+
+    pub fn motion_or_enable(
+        stop_stamp: Option<(u64, u64)>,
+        expected_lease_gen: Option<u64>,
+        authority_deadline: Option<Instant>,
+    ) -> Self {
+        Self {
+            expected_stop_stamp: stop_stamp,
+            check_estop_pending: true,
+            check_aborted: true,
+            expected_lease_gen,
+            authority_deadline,
+        }
+    }
+}
+
+/// Live atomic fence sources sampled immediately before the write syscall (zero allocation).
+#[derive(Clone, Copy, Default)]
+pub struct FenceSources<'a> {
+    pub abort_flag: Option<&'a AtomicBool>,
+    pub estop_state: Option<&'a EstopState>,
+    pub estop_gate: Option<&'a EstopGate>,
+    /// Fallback live lease generation when `estop_gate` is not attached (unit tests).
+    pub current_lease_gen: Option<u64>,
+    /// Optional single-side generation pins used by `client_park` when only one of
+    /// `(initial_estop_gen, expected_stop_gen)` is present.
+    pub client_park_gens: Option<(Option<u64>, Option<u64>)>,
+}
+
+impl FenceSources<'_> {
+    #[inline]
+    pub fn is_aborted(&self) -> bool {
+        self.estop_state.is_some_and(|s| s.is_latched())
+            || self.abort_flag.is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
+    #[inline]
+    pub(super) fn check(
+        &self,
+        class: TxClass,
+        fence: &TxFence,
+        now: Instant,
+        enforce_class_motion_fence: bool,
+    ) -> bool {
+        if matches!(class, TxClass::TorqueOffProtective) {
+            return true;
+        }
+        let enforce_motion_fence =
+            enforce_class_motion_fence && matches!(class, TxClass::Motion | TxClass::TorqueOn);
+        if (enforce_motion_fence || fence.check_aborted) && self.is_aborted() {
+            return false;
+        }
+        if self.estop_gate.is_none()
+            && (fence.expected_stop_stamp.is_some() || self.client_park_gens.is_some())
+        {
+            return false;
+        }
+        if let Some(gate) = self.estop_gate {
+            if (enforce_motion_fence || fence.check_estop_pending) && gate.pending() {
+                return false;
+            }
+            let (eg, sg) = gate.generations();
+            if let Some((exp_eg, exp_sg)) = fence.expected_stop_stamp {
+                if eg != exp_eg || sg != exp_sg {
+                    return false;
+                }
+            }
+            if let Some((opt_eg, opt_sg)) = self.client_park_gens {
+                if opt_eg.is_some_and(|e| eg != e) || opt_sg.is_some_and(|s| sg != s) {
+                    return false;
+                }
+            }
+        }
+        if let Some(exp_lease) = fence.expected_lease_gen {
+            if self
+                .estop_gate
+                .is_some_and(|g| g.is_lease_fenced(exp_lease))
+            {
+                return false;
+            }
+            if self.current_lease_gen.is_some_and(|cur| cur != exp_lease) {
+                return false;
+            }
+            if self.estop_gate.is_none() && self.current_lease_gen.is_none() {
+                return false;
+            }
+        }
+        if fence.authority_deadline.is_some_and(|dl| now >= dl) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Zero-allocation parsed status frame emitted by [`super::line::Line::pump_rt`] to the driver’s RX sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxFrame {
+    pub id: u8,
+    pub error: u8,
+    pub params: [u8; 10],
+    pub params_len: u8,
+    pub rx_at: Instant,
+    /// Register targeted by the matching request, if any.
+    pub request_register: Option<u8>,
+    /// Open-exchange start instant when `attributed == true`.
+    pub req_started_at: Option<Instant>,
+    /// True iff this frame matched the open exchange's single expected reply.
+    pub attributed: bool,
+    /// True iff `Line` classified this frame as a `SurplusFrame` (closing the line & restarting L).
+    pub surplus: bool,
+}
+
+impl RxFrame {
+    #[inline]
+    pub const fn empty(now: Instant) -> Self {
+        Self {
+            id: 0,
+            error: 0,
+            params: [0u8; 10],
+            params_len: 0,
+            rx_at: now,
+            request_register: None,
+            req_started_at: None,
+            attributed: false,
+            surplus: false,
+        }
+    }
+}
+
+/// Fixed-capacity stack sink buffer carrying parsed frames from [`super::line::Line::pump_rt`]
+/// into the single driver frame sink without heap allocation or split-borrow conflicts (R6).
+#[derive(Debug, Clone, Copy)]
+pub struct RxSinkBuf {
+    frames: [RxFrame; 16],
+    len: usize,
+}
+
+impl RxSinkBuf {
+    #[inline]
+    pub fn new(now: Instant) -> Self {
+        Self {
+            frames: [RxFrame::empty(now); 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.len >= self.frames.len()
+    }
+
+    #[inline]
+    pub fn push(&mut self, frame: RxFrame) -> bool {
+        if self.len < self.frames.len() {
+            self.frames[self.len] = frame;
+            self.len += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[RxFrame] {
+        &self.frames[..self.len]
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PumpOutcome {
+    pub saw_empty: bool,
+    pub saw_surplus: bool,
+}
+
+pub(super) struct ExchangeSpec {
+    pub ids: [u8; 8],
+    pub targets: u8,
+    pub remaining: u8,
+    pub torque_read: bool,
+    pub register: Option<u8>,
+    pub params_len: u8,
+    pub started_at: Instant,
+    pub expires_at: Instant,
+}
+
+impl ExchangeSpec {
+    pub fn from_request(
+        packet: &[u8],
+        started_at: Instant,
+        expires_at: Instant,
+        torque_read: bool,
+    ) -> Option<Self> {
+        use super::table::{BROADCAST_ID, INST_PING, INST_READ, INST_SYNC_READ, INST_WRITE};
+
+        let id = packet[2];
+        let params = &packet[5..packet.len() - 1];
+        let single = [id];
+        let (ids, register, params_len) = match (packet[4], params) {
+            (INST_PING, []) if id < BROADCAST_ID => (&single[..], None, 0),
+            (INST_WRITE, [reg, _, ..]) if id < BROADCAST_ID => (&single[..], Some(*reg), 0),
+            (INST_READ, [reg, len]) if id < BROADCAST_ID => (&single[..], Some(*reg), *len),
+            (INST_SYNC_READ, [reg, len, ids @ ..]) if id == BROADCAST_ID => (ids, Some(*reg), *len),
+            _ => return None,
+        };
+        if params_len > 10 || ids.is_empty() || ids.len() > 8 {
+            return None;
+        }
+        let mut expected = [0; 8];
+        for (index, &servo) in ids.iter().enumerate() {
+            if servo >= BROADCAST_ID || ids[..index].contains(&servo) {
+                return None;
+            }
+            expected[index] = servo;
+        }
+        let targets = ((1u16 << ids.len()) - 1) as u8;
+        Some(Self {
+            ids: expected,
+            targets,
+            remaining: targets,
+            torque_read,
+            register,
+            params_len,
+            started_at,
+            expires_at,
+        })
+    }
+}
