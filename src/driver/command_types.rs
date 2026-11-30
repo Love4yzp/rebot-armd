@@ -195,9 +195,12 @@ impl std::fmt::Display for MitFenceTripReason {
     }
 }
 
-/// Repair guidance attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
+/// Machine-readable recovery action attached to all `MOTOR_TIMEOUT_UNSET` refusal shapes.
+pub const MOTOR_TIMEOUT_UNSET_RECOVERY_ACTION: &str = "restore_motor_settings";
+
+/// Compatibility repair label attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
 pub const MOTOR_TIMEOUT_UNSET_REPAIR_HINT: &str =
-    "At the rest pose, run the TIMEOUT write in the cockpit Calibration page (WS /api/v1/calibration/mit_timeout) or restart the service.";
+    "Restore motor settings from the cockpit banner with the arm at rest, or restart the service.";
 
 /// Fixed-size, `Copy` details for a zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal (0 allocs on RT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,6 +287,7 @@ impl std::fmt::Display for MotorTimeoutUnsetInfo {
 /// Owned, wire-formatted details for a zero-frame `MOTOR_TIMEOUT_UNSET` refusal (off-RT only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotorTimeoutUnsetDetails {
+    pub recovery_action: String,
     pub joints: Vec<String>,
     pub expected: std::collections::BTreeMap<String, u32>,
     pub observed: std::collections::BTreeMap<String, u32>,
@@ -345,44 +349,64 @@ impl std::fmt::Display for MotorTimeoutUnsetDetails {
     }
 }
 
-impl MotorTimeoutUnsetInfo {
-    pub fn into_details(self, joint_names: &[String]) -> MotorTimeoutUnsetDetails {
+impl MotorTimeoutUnsetDetails {
+    /// Single shared formatter for detailed and fallback `MOTOR_TIMEOUT_UNSET` refusals
+    /// across REST, legacy WS, executor WS rejections/terminals, and fallback code mapping.
+    pub fn format(info: Option<MotorTimeoutUnsetInfo>, joint_names: &[String]) -> Self {
         let mut joints = Vec::new();
         let mut expected = std::collections::BTreeMap::new();
         let mut observed = std::collections::BTreeMap::new();
-        let mut mask = self.joint_mask;
-        while mask != 0 {
-            let j = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if j >= crate::rt_core::mailbox::MAX_DOF {
-                break;
+        let message = match info {
+            Some(info) if !info.is_empty() => {
+                let mut mask = info.joint_mask;
+                while mask != 0 {
+                    let j = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if j >= crate::rt_core::mailbox::MAX_DOF {
+                        break;
+                    }
+                    let name = joint_names
+                        .get(j)
+                        .cloned()
+                        .unwrap_or_else(|| format!("J{}", j + 1));
+                    expected.insert(name.clone(), info.expected[j]);
+                    observed.insert(name.clone(), info.observed[j]);
+                    joints.push(name);
+                }
+                let summary = info.to_string();
+                let items: Vec<String> = joints
+                    .iter()
+                    .map(|name| format!("{name}={}", observed[name]))
+                    .collect();
+                format!("{summary} ({})", items.join(", "))
             }
-            let name = joint_names
-                .get(j)
-                .cloned()
-                .unwrap_or_else(|| format!("J{}", j + 1));
-            expected.insert(name.clone(), self.expected[j]);
-            observed.insert(name.clone(), self.observed[j]);
-            joints.push(name);
-        }
-        let summary = self.to_string();
-        let named = if joints.is_empty() {
-            String::new()
-        } else {
-            let items: Vec<String> = joints
-                .iter()
-                .map(|name| format!("{name}={}", observed[name]))
-                .collect();
-            format!(" ({})", items.join(", "))
+            _ => "Motor TIMEOUT readback mismatch; enable refused with zero enable frames.".to_string(),
         };
-        let message = format!("{summary}{named}. {MOTOR_TIMEOUT_UNSET_REPAIR_HINT}");
-        MotorTimeoutUnsetDetails {
+        Self {
+            recovery_action: MOTOR_TIMEOUT_UNSET_RECOVERY_ACTION.to_string(),
             joints,
             expected,
             observed,
             repair: MOTOR_TIMEOUT_UNSET_REPAIR_HINT.to_string(),
             message,
         }
+    }
+
+    /// Wire-level `details` JSON object flattened into REST and WS `MOTOR_TIMEOUT_UNSET` replies.
+    pub fn to_wire_details(&self) -> serde_json::Value {
+        serde_json::json!({
+            "recovery_action": self.recovery_action,
+            "joints": self.joints,
+            "expected": self.expected,
+            "observed": self.observed,
+            "repair": self.repair,
+        })
+    }
+}
+
+impl MotorTimeoutUnsetInfo {
+    pub fn into_details(self, joint_names: &[String]) -> MotorTimeoutUnsetDetails {
+        MotorTimeoutUnsetDetails::format(Some(self), joint_names)
     }
 }
 

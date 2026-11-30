@@ -1099,21 +1099,7 @@ impl ArmSupervisor {
                                 .map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = if code == "MOTOR_TIMEOUT_UNSET" {
-                                let witness = handle
-                                    .broker()
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
-                                    .map(|w| w.0);
-                                let joint_names = self
-                                    .hub
-                                    .prep_env()
-                                    .map(|e| e.config.joint_names.clone())
-                                    .unwrap_or_default();
-                                crate::api::rest::ApiError::motor_timeout_unset(
-                                    witness,
-                                    &joint_names,
-                                )
+                                self.format_executor_motor_timeout_unset(&handle, request)
                             } else if code == "MOTOR_FAULT" {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
@@ -1155,21 +1141,7 @@ impl ArmSupervisor {
                             }
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = if code == "MOTOR_TIMEOUT_UNSET" {
-                                let witness = handle
-                                    .broker()
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
-                                    .map(|w| w.0);
-                                let joint_names = self
-                                    .hub
-                                    .prep_env()
-                                    .map(|e| e.config.joint_names.clone())
-                                    .unwrap_or_default();
-                                crate::api::rest::ApiError::motor_timeout_unset(
-                                    witness,
-                                    &joint_names,
-                                )
+                                self.format_executor_motor_timeout_unset(&handle, request)
                             } else if code == "MOTOR_FAULT" {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
@@ -1193,5 +1165,24 @@ impl ArmSupervisor {
             }
             _ => Err(executor_unavailable()),
         }
+    }
+
+    fn format_executor_motor_timeout_unset(
+        &self,
+        handle: &crate::rt_core::executor::RtExecutorHandle,
+        request: crate::rt_core::broker::RequestId,
+    ) -> crate::api::rest::ApiError {
+        let witness = handle
+            .broker()
+            .lock()
+            .ok()
+            .and_then(|mut b| b.take_timeout_unset_witness(request))
+            .map(|w| w.0);
+        let joint_names = self
+            .hub
+            .prep_env()
+            .map(|e| e.config.joint_names.clone())
+            .unwrap_or_default();
+        crate::api::rest::ApiError::motor_timeout_unset(witness, &joint_names)
     }
 }
