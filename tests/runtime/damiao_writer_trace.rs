@@ -5,6 +5,23 @@ use armd::rt_core::broker::{ClientId, Submit, TransitionOp};
 
 use super::damiao_writer_expired::WriterRig;
 
+fn relative_frame_trace(trace: &str) -> Vec<(Option<i64>, &str)> {
+    let mut first_frame_time = None;
+    trace
+        .lines()
+        .map(|line| match line.split_once(' ') {
+            Some((timestamp, frame)) => {
+                let timestamp = timestamp
+                    .parse::<i64>()
+                    .expect("frame time in microseconds");
+                let origin = *first_frame_time.get_or_insert(timestamp);
+                (Some(timestamp - origin), frame)
+            }
+            None => (None, line),
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn damiao_writer_frames_match_baseline_in_release_and_subrelease_wake() {
     let mut rig = WriterRig::start(false).await;
@@ -34,5 +51,10 @@ async fn damiao_writer_frames_match_baseline_in_release_and_subrelease_wake() {
     }
     assert!(saw_wake, "script must run a real sub-release wake");
     // Captured at d4a76c11 through the same start_executor_with_hooks entry point.
-    assert_eq!(trace, include_str!("damiao_writer_trace.d4a76c11.txt"));
+    // The startup survey shifts the release grid. Compare frame timing from the
+    // first post-survey frame and preserve the frame bytes and order exactly.
+    assert_eq!(
+        relative_frame_trace(&trace),
+        relative_frame_trace(include_str!("damiao_writer_trace.d4a76c11.txt")),
+    );
 }
