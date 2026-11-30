@@ -286,8 +286,9 @@ pub struct MotorSettingsObservation {
     pub torque_evidence: MotorSettingsTorqueEvidence,
     pub rest_evidence: MotorSettingsRestEvidence,
     pub last_sample_at_ms: Option<u64>,
-    /// Age of the oldest fresh joint feedback behind the torque/rest evidence when published (ms).
-    pub sample_age_ms: Option<u64>,
+    /// Age of the oldest fresh joint feedback behind the torque/rest evidence when published
+    /// (ms, saturating; anything above 250 ms is stale).
+    pub sample_age_ms: Option<u16>,
     pub restore_target: Option<MotorSettingsRestoreTarget>,
     pub rest_placement: Option<MotorSettingsRestPlacement>,
     pub rows: MotorSettingsRows,
@@ -303,7 +304,7 @@ struct MotorSettingsObservationWire {
     #[serde(default)]
     last_sample_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sample_age_ms: Option<u64>,
+    sample_age_ms: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_target: Option<MotorSettingsRestoreTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

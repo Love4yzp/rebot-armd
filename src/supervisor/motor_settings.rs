@@ -285,7 +285,7 @@ impl super::ArmSupervisor {
         if obs.motor_settings.is_some() {
             let age = self.motor_settings_publish_age_ms(obs);
             if let Some(settings) = obs.motor_settings.as_mut() {
-                settings.sample_age_ms = Some(age);
+                settings.sample_age_ms = Some(u16::try_from(age).unwrap_or(u16::MAX));
             }
         }
     }
@@ -347,7 +347,7 @@ fn project_gate(
     use MotorSettingsRestoreGate as Gate;
     use MotorSettingsTorqueEvidence as Torque;
     let (placement, rest) = project_rest(sample);
-    result.sample_age_ms = Some(fresh_feedback_age_ms(obs));
+    result.sample_age_ms = Some(fresh_feedback_age_ms(obs) as u16); // <= 250
     result.rest_placement = Some(placement);
     result.rest_evidence = rest;
     let fresh = obs.feedback_valid;
