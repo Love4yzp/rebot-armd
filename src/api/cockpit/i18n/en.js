@@ -685,4 +685,10 @@ Object.assign(I18N.en, {
   'pid.v.hint_off': 'Browser estimate (not used for recovery): {list} away from rest pose.',
   'pid.d.todo': 'Do the steps above. The arm checks itself after power returns.',
   'pid.d.stale': 'No current motor readings. Keep the arm supported, or switch off its power and wait for readings.',
+  'pi.safe.settling': 'The arm is not powered and is still moving into its rest pose.',
+  'pi.wait.settling': 'Wait: {j} is still settling.', 'pi.wait.settling_arm': 'Wait: the arm is still settling.',
+  'pi.unk.h': 'Result unknown.',
+  'pi.unk.enable': 'No reply from the arm: it is not known whether Enable ran. Keep clear of the arm and watch the status line; the banner updates when readings return.',
+  'pi.unk.torque_off': 'No reply from the arm: it is not known whether torque is off. Support the arm; the banner updates when readings return.',
+  'pi.retry': 'The arm reports ready again. Hold “Enable” to try again.',
 });
