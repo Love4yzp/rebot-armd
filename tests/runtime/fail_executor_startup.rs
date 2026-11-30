@@ -18,6 +18,11 @@ fn run_armd_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
         cmd.env("LD_LIBRARY_PATH", ld);
     }
+    // C7 moved operator-PIN provisioning ahead of the transport open; keep it off /userdata so the
+    // CAN-open assertions still see the hardware step on hosts without that directory.
+    let pin_dir = std::env::temp_dir().join(format!("armd-fail-exec-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&pin_dir);
+    cmd.env("ARMD_OPERATOR_PIN_FILE", pin_dir.join("operator.pin"));
     cmd.env("RUST_LOG", "info").envs(env.iter().copied());
     let mut child = cmd
         .args(["--port", "0", "--log-dir", "off", "--blackbox-dir", "off", "--episodes-dir", "off"])
