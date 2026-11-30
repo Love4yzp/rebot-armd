@@ -5,3 +5,4 @@ include!("part_1.rs");
 include!("part_2.rs");
 include!("part_3.rs");
 include!("managed_park.rs");
+mod ws_drift_retry;

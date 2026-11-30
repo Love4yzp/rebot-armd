@@ -1080,7 +1080,7 @@ fn rt_r2_stale_j7_refusals_and_r1_epilogue_zero_alloc_and_zero_free() {
         let c_prep = inner
             .commit_prepared(&d2, &replay_slot.primitive, &replay_slot.path, &ctx)
             .unwrap_err();
-        let c_jog = inner.commit_install_slot(&d3, &jog_j7_slot, &ctx).unwrap_err();
+        let c_jog = inner.commit_install_slot(&d3, &jog_j7_slot, &ctx).unwrap_err().code;
         [c_slot, c_prep, c_jog]
     });
     assert_eq!(

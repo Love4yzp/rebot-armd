@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use super::broker::{
     ActionId, Authority, BootId, Broker, Capacities, CommandKind, Descriptor, ImmediateOp, Installed, Outcome, PlanSlotRef, RequestId, RtIntake,
-    TransitionOp,
+    CommandRefusalDetail, TransitionOp,
 };
 use super::budget::{ReleaseBudget, DEFAULT_TX_ATTEMPT_BUDGET};
 use super::config_iface::{Activated, ConfigAuthority, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
@@ -635,7 +635,7 @@ pub enum SubReleaseWakeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitRefusal {
     pub code: &'static str,
-    pub detail: Option<crate::motion::PlanningLimitViolationRt>,
+    pub detail: Option<CommandRefusalDetail>,
 }
 
 impl CommitRefusal {
@@ -646,7 +646,7 @@ impl CommitRefusal {
 
     #[inline]
     pub const fn planning_limit(v: crate::motion::PlanningLimitViolationRt) -> Self {
-        Self { code: "IK_UNREACHABLE", detail: Some(v) }
+        Self { code: "IK_UNREACHABLE", detail: Some(CommandRefusalDetail::PlanningLimit(v)) }
     }
 }
 
@@ -673,16 +673,16 @@ pub trait CoreOps {
     /// Installs `primitive` for `d` after rechecking its stamp; refusal leaves active motion unchanged.
     fn commit_primitive(&mut self, d: &Descriptor, primitive: &Primitive, ctx: &CommitCtx) -> Result<Committed, &'static str>;
     /// Installs an off-lock prepared jog (`PreparedMotionSlot`) for `d` with zero RT planning.
-    fn commit_install_slot(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_install_slot(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared `home` motion (`PreparedMotionSlot`) for `d`.
-    fn commit_home(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_home(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared `park` motion (or `holding_after_clear` rearm) for `d`.
-    fn commit_park(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_park(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared continuation trajectory onto an existing deferred `park` action.
     fn commit_park_continuation(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
@@ -1441,15 +1441,15 @@ impl CoreOps for SupervisorInner {
         }
     }
 
-    fn commit_install_slot(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_install_slot(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_install_slot(self, d, slot, ctx)
     }
 
-    fn commit_home(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_home(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_home(self, d, slot, ctx)
     }
 
-    fn commit_park(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_park(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_park(self, d, slot, ctx)
     }
 
@@ -2962,7 +2962,7 @@ impl ReleaseEngine {
                                     None => Err(CommitRefusal::code("PLAN_RETIRED")),
                                     Some(slot) if slot.motion.is_some() => {
                                         let m = slot.motion.expect("checked is_some");
-                                        core.commit_install_slot(&d, &m, &ctx).map_err(CommitRefusal::code)
+                                        core.commit_install_slot(&d, &m, &ctx)
                                     }
                                     Some(slot) if matches!(slot.primitive, Primitive::Prepared { .. }) => match t.plan_ref() {
                                         Some(slot_ref) => core.commit_prepared_slot_with_detail(&d, slot_ref, &ctx),
@@ -2973,9 +2973,9 @@ impl ReleaseEngine {
                             }
                         }
                         CommandKind::InstallHome { .. } => t.plan().and_then(|s| s.motion)
-                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_home(&d, &m, &ctx).map_err(CommitRefusal::code)),
+                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_home(&d, &m, &ctx)),
                         CommandKind::InstallPark { .. } => t.plan().and_then(|s| s.motion)
-                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park(&d, &m, &ctx).map_err(CommitRefusal::code)),
+                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park(&d, &m, &ctx)),
                         CommandKind::ContinuePark { .. } => t.plan().and_then(|s| s.motion)
                             .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park_continuation(&d, &m, &ctx).map_err(CommitRefusal::code)),
                         CommandKind::Immediate(op) => core.commit_immediate(&d, op, &ctx).map_err(CommitRefusal::code),

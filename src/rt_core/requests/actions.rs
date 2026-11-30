@@ -26,7 +26,7 @@ use crate::power::PowerBudget;
 use crate::recording::EpisodeStore;
 use crate::replay::{self, ReplayInput, ReplayPlan, ReplayRequest};
 use crate::rt_core::broker::{
-    ActionId, Authority, BootId, Broker, ClientId, DeliveryDecision, Descriptor, PlanHandle,
+    ActionId, Authority, BootId, Broker, ClientId, CommandRefusalDetail, DeliveryDecision, Descriptor, PlanHandle,
     PlanSlotRef, Reply, RequestId, Stamp,
 };
 use crate::rt_core::config_iface::{ConfigAuthority, ConfigDomain};
@@ -829,7 +829,12 @@ impl ActionRefusal {
 }
 
 fn commit_refusal_to_arm_error(inner: &SupervisorInner, r: CommitRefusal) -> ArmError {
-    ActionRefusal::new(r.code).into_arm_error_with_workspace(inner.safety.epoch_id(), r.detail, Some(&inner.config.limits), inner.workspace_violation.clone())
+    ActionRefusal::new(r.code).into_arm_error_with_workspace(
+        inner.safety.epoch_id(),
+        r.detail.and_then(CommandRefusalDetail::planning_limit),
+        Some(&inner.config.limits),
+        inner.workspace_violation.clone(),
+    )
 }
 
 pub(crate) fn check_cartesian_path_planning_rt(

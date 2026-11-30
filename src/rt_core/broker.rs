@@ -411,6 +411,23 @@ impl WorkspaceViolationRtWitness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutUnsetRtWitness(pub crate::driver::MotorTimeoutUnsetInfo);
 
+/// Fixed-size detail attached to a refused command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandRefusalDetail {
+    PlanningLimit(crate::motion::PlanningLimitViolationRt),
+    /// The commanded start moved while the motion was being prepared.
+    StartDrifted,
+}
+
+impl CommandRefusalDetail {
+    pub fn planning_limit(self) -> Option<crate::motion::PlanningLimitViolationRt> {
+        match self {
+            Self::PlanningLimit(violation) => Some(violation),
+            Self::StartDrifted => None,
+        }
+    }
+}
+
 /// RT -> broker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {
@@ -426,7 +443,7 @@ pub enum Reply {
     Refused {
         request: RequestId,
         code: &'static str,
-        detail: Option<crate::motion::PlanningLimitViolationRt>,
+        detail: Option<CommandRefusalDetail>,
     },
     /// The physical completion of an acknowledged action; `children`: the child primitives
     /// a macro action ran (0 for a plain primitive or a transition).
@@ -1515,7 +1532,7 @@ impl<P> Taken<'_, P> {
     pub fn refuse_deferred_with(
         self,
         code: &'static str,
-        detail: Option<crate::motion::PlanningLimitViolationRt>,
+        detail: Option<CommandRefusalDetail>,
     ) -> Reply {
         self.refuse_deferred_with_ws(code, detail, None)
     }
@@ -1525,7 +1542,7 @@ impl<P> Taken<'_, P> {
     pub fn refuse_deferred_with_ws(
         mut self,
         code: &'static str,
-        detail: Option<crate::motion::PlanningLimitViolationRt>,
+        detail: Option<CommandRefusalDetail>,
         ws_witness: Option<WorkspaceViolationRtWitness>,
     ) -> Reply {
         self.answered = true;
