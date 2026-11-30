@@ -216,7 +216,7 @@ fn superseded_install_delivers_terminal_and_ack_strictly_after_publish() {
             d: &armd::rt_core::broker::Descriptor,
             slot: &armd::rt_core::requests::motion::PreparedMotionSlot,
             ctx: &armd::rt_core::ops::CommitCtx,
-        ) -> Result<Committed, &'static str> {
+        ) -> Result<Committed, armd::rt_core::ops::CommitRefusal> {
             self.inner.commit_install_slot(d, slot, ctx)
         }
         fn set_boot_id(&mut self, boot: BootId) { self.inner.set_boot_id(boot); }

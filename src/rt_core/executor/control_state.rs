@@ -637,11 +637,11 @@ impl ControlState {
             MaintenanceOp::SetJointZeroOffsets { offsets } => {
                 returned_offsets = Some(offsets);
                 MaintenanceResult::JointZeroOffsetsSet(Err(
-                    "EXECUTOR_UNSUPPORTED: set_joint_zero_offsets is not available while the RT executor owns the arm; use the legacy owner",
+                    "EXECUTOR_UNSUPPORTED: set_joint_zero_offsets is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
                 ))
             }
             MaintenanceOp::SetMotorZero { .. } => MaintenanceResult::MotorZeroSet(Err(
-                "EXECUTOR_UNSUPPORTED: set_motor_zero is not available while the RT executor owns the arm; use the legacy owner",
+                "EXECUTOR_UNSUPPORTED: set_motor_zero is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
             )),
             MaintenanceOp::TakeBaselinePending { fresh_pending, fresh_samples, .. }
                 if crate::rt_core::safe_hold::mutations_fenced(&core.internal_fault_lane) =>

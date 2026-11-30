@@ -284,11 +284,25 @@ fn ws_status_reject(value: &Value, status: u16, code: &str, msg: &str, servo_rea
     }
 }
 
-fn owner_routing_reject(value: &Value, supervisor: &ArmSupervisor) -> Option<Value> {
+#[cfg(test)]
+mod routing_tests;
+
+fn owner_routing_reject(
+    value: &Value,
+    supervisor: &ArmSupervisor,
+    connection: &str,
+    generation: u64,
+) -> Option<Value> {
     if supervisor.startup_bus_silent() {
         return arm_silent_routing_reject(value);
     }
-    executor_routing_reject(value, supervisor.owner_mode())
+    let owner_mode = supervisor.owner_mode();
+    if owner_mode == crate::supervisor::OWNER_EXECUTOR {
+        if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
+            return Some(reply);
+        }
+    }
+    executor_routing_reject(value, owner_mode)
 }
 
 fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
@@ -1618,6 +1632,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         if obs.safe_hold.is_none() && writer_supervisor.safety_route().is_some() {
                             continue;
                         }
+                        if !writer_supervisor.motor_settings_telemetry_is_current(&obs) {
+                            continue;
+                        }
                         // Suppress any buffered or lag-resynced `running` snapshot whose action
                         // already terminated via a synthetic post-publish terminal frame.
                         if obs.action.as_ref().is_some_and(|a| {
@@ -1636,6 +1653,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             last_sent = Some(stamp);
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
+                        writer_supervisor.stamp_motor_settings_publish_age(&mut obs);
                         if let Some(text) = boot::observation_text(&obs) {
                             if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                                 if e == WriteErr::Timeout {
@@ -2448,7 +2466,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                     }
                 }
-                if let Some(reply) = owner_routing_reject(&value, &recv_supervisor) {
+                if let Some(reply) = owner_routing_reject(
+                    &value,
+                    &recv_supervisor,
+                    &recv_connection,
+                    recv_generation.load(Ordering::SeqCst),
+                ) {
                     if !worker_writer.send_ordinary_control(reply).await {
                         break;
                     }
@@ -2503,7 +2526,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 inner.set_command(command_label);
                 if inner.detached {
                     drop(inner);
-                    if let Some(reply) = owner_routing_reject(&value, &recv_supervisor) {
+                    if let Some(reply) = owner_routing_reject(
+                        &value,
+                        &recv_supervisor,
+                        &recv_connection,
+                        recv_generation.load(Ordering::SeqCst),
+                    ) {
                         if !worker_writer.send_ordinary_control(reply).await { break; }
                     }
                     continue;
@@ -2596,21 +2624,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 })
                             } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
                                 call_owner!(handler, path, epoch, local_generation)
-                            } else if path.starts_with("/api/v1/action/") {
-                                let err = if !value["body"].is_object() {
-                                    invalid_command("Command body must be an object")
-                                } else {
-                                    invalid_command("Unknown action")
-                                };
-                                Some(dispatch::OwnerReply::CommandReject {
-                                    epoch: inner.safety.epoch_id(),
-                                    error: err,
-                                })
                             } else {
-                                let error = match validate_command_body_common(&value["body"]) {
-                                    Ok(()) => invalid_command("Unknown actuator command"),
-                                    Err(msg) => invalid_command(msg),
-                                };
+                                let error = dispatch::unknown_command_error(value.get("path").and_then(Value::as_str), &value["body"]);
                                 Some(dispatch::OwnerReply::CommandReject {
                                     epoch: inner.safety.epoch_id(),
                                     error,

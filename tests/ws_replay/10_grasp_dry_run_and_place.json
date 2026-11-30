@@ -24,7 +24,7 @@
     {"ev":"client_frame","client":"c0","frame":{"body":{"dry_run":true,"position":[0.2,0.0,0.1]},"path":"/api/v1/action/grasp","request_id":1,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"code":"INVALID_COMMAND","control_mode":"position","epoch_id":1,"is_torqued":false,"message":"label must be a non-empty string of at most 64 bytes","reachable":false,"request_id":1,"safety_state":"Idle","status":"accepted","type":"command_ack"}},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ctrl","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"81747a5bb008b029","client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"enable":true},"epoch_id":1,"generation":1,"path":"/api/v1/torque","request_id":2,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"control_mode":"position","epoch_id":1,"is_torqued":true,"request_id":2,"safety_state":"Armed","status":"accepted","type":"command_ack"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"dry_run":true,"position":[0.2,0.0,0.1]},"epoch_id":1,"generation":1,"path":"/api/v1/action/grasp","request_id":3,"type":"command"}},

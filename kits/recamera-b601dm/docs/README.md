@@ -75,6 +75,8 @@ init 脚本把 `can0` 设为 1 Mbit/s，与机械臂一致。
 
 `armd` checks `--owner <auto|executor>` first, then `ARMD_RT_OWNER`, then the saved `arm.armd_owner` (with a top-level `armd_owner` fallback), and defaults to `auto`. `K92rebot-teleop` passes `/userdata/local/apps/rebot-teleop.config.json` through `ARMD_APP_CONFIG` and omits `--owner`. A saved `legacy` starts the executor and displays a deprecation notice in the cockpit. CLI and environment requests for `legacy` fail before any device open. Use `executor` in the console settings. Read `/api/v1/owner/status` for the active owner, alias, and SAFE-HOLD state.
 
+If the cockpit reports **SAFE-HOLD**, check its cause and startup state in the banner or read `safe_hold_reason` and `start_state` from `GET /api/v1/owner/status`. Motion and rearm are fenced. When **Release at verified rest** is available, unlock Operator with the PIN and select Release. Release checks fresh evidence from every axis, turns off the motors, and exits armd after the motor connection closes. Stopping armd turns the motors off in any pose; support the arm first. In detached SAFE-HOLD, the first shutdown signal keeps holding. A deliberate second signal requests torque-off and process exit. Keep the arm supported until the armd log confirms torque-off or arm power is cut. If the writer is unresponsive or holding cannot be confirmed, support the arm and cut arm power. Power cut is also the emergency exit when there is no physical E-stop.
+
 ### 组装
 
 1. 打印相机支架：v5（当前使用）或 v8（38° 下倾，未打印、未试装），主体与顶条分开打印；文件与未验证项见 [../hardware/](../hardware/README.md)。
@@ -86,6 +88,8 @@ init 脚本把 `can0` 设为 1 Mbit/s，与机械臂一致。
 ### 控制循环所有者（`armd_owner`）
 
 `armd` 依次检查命令行 `--owner <auto|executor>`、环境变量 `ARMD_RT_OWNER`、已保存的 `arm.armd_owner`（未设置时读取顶层 `armd_owner`），默认使用 `auto`。`K92rebot-teleop` 通过 `ARMD_APP_CONFIG` 传入 `/userdata/local/apps/rebot-teleop.config.json`，省略 `--owner`。已保存的 `legacy` 会启动实时执行器，驾驶舱会显示弃用提示。命令行或环境变量中的 `legacy` 会在设备打开前被拒绝。请在控制台设置中改为 `executor`。通过 `/api/v1/owner/status` 查看当前控制所有者、旧设置兼容标记和安全保持状态。
+
+如果驾驶舱显示 **SAFE-HOLD 安全保持**，请在横幅中查看原因和启动状态，或通过 `GET /api/v1/owner/status` 查看 `safe_hold_reason` 和 `start_state`。运动与重新使能均被锁定。**在经验证的静止位释放**可用时，先用 PIN 解锁操作员权限，再选择释放。释放会检查每个轴的最新反馈、关闭电机，并在电机连接关闭后退出 armd。停止 armd 会在任意姿态下关闭电机，请先支撑机械臂。在分离的 SAFE-HOLD 中，第一次关停信号会继续保持，主动发出第二次信号才请求关闭电机并退出。请继续支撑机械臂，直到 armd 日志确认扭矩已关闭，或已切断机械臂电源。如果写线程无响应，或无法确认保持状态，请支撑机械臂并切断机械臂电源。没有实体急停时，切断电源也是紧急退出方式。
 
 ## Verified capabilities
 

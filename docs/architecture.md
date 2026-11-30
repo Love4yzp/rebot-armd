@@ -243,6 +243,8 @@ A kit ships: the armd binary (unchanged core), its profile, optional sidecar pro
 - The attended-test flag `--test-fail-executor-startup` injects a control-thread spawn failure before any device lock or open. It is available only with `--follower rebot-dm`. Restart without the flag after testing. If startup fails after acquiring a driver and disarm cannot be confirmed, the writer retains custody in SAFE-HOLD.
 - `GET /api/v1/owner/status` reports the owner, alias, startup state, and SAFE-HOLD status. Observation and diagnostics include the effective owner and its reason. Legacy loop coverage uses in-process test rigs.
 
+If the cockpit reports **SAFE-HOLD**, check its cause and startup state in the banner or read `safe_hold_reason` and `start_state` from `GET /api/v1/owner/status`. Motion and rearm are fenced. When **Release at verified rest** is available, unlock Operator with the PIN and select Release. Release checks fresh evidence from every axis, turns off the motors, and exits armd after the motor connection closes. The API equivalent is operator-only `POST /api/v1/safety/safe_hold_release`. Stopping armd turns the motors off in any pose; support the arm first. In detached SAFE-HOLD, the first shutdown signal keeps holding. A deliberate second signal requests torque-off and process exit. Keep the arm supported until the armd log confirms torque-off or arm power is cut. If the writer is unresponsive or holding cannot be confirmed, support the arm and cut arm power. Power cut is also the emergency exit when there is no physical E-stop.
+
 The official kit's package (`kits/recamera-b601dm/packaging/`, deb `rebot-teleop` 1.3.4):
 
 | Installed path | Source in the repository |

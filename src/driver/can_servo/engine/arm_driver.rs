@@ -109,6 +109,15 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         Some((pos, epoch))
     }
 
+    fn rest_pose_sample(&self) -> Option<crate::driver::RestPoseSample> {
+        let env = self.rest_envelope?;
+        let evidence = crate::driver::common::rest::RestEvidence {
+            age_limit: env.feedback_max_age,
+            ..self.sample_rest_evidence()
+        };
+        Some(evidence.sample(env, &self.last_feedback_instant))
+    }
+
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.evaluate_rest_pose_gate()
     }

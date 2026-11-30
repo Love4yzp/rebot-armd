@@ -626,8 +626,8 @@ async fn executor_broker_jog_home_park_supersession_and_zero_alloc_b1_b2() {
     clock.run_steps(period_ns, home_ticks);
 
     let replies = drain_replies(&handle);
-    assert!(replies.iter().any(|r| matches!(r, Reply::Refused { request, code: "PLAN_STALE", .. } if *request == r_stale)), "{replies:?}");
-    assert!(replies.iter().any(|r| matches!(r, Reply::Refused { request, code: "PLAN_STALE", .. } if *request == r_rev)), "{replies:?}");
+    assert!(replies.iter().any(|r| matches!(r, Reply::Refused { request, code: "PLAN_STALE", detail: Some(armd::rt_core::broker::CommandRefusalDetail::StartDrifted) } if *request == r_stale)), "{replies:?}");
+    assert!(replies.iter().any(|r| matches!(r, Reply::Refused { request, code: "PLAN_STALE", detail: None } if *request == r_rev)), "{replies:?}");
     assert!(replies.iter().any(|r| matches!(r, Reply::Refused { request, code: "EPOCH_MISMATCH", .. } if *request == r_ep)), "{replies:?}");
     let sup_idx = replies.iter().position(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Superseded, .. } if *request == r_jog)).expect("jog superseded");
     let home_ack_idx = replies.iter().position(|r| matches!(r, Reply::Ack { request, .. } if *request == r_home)).expect("home ack");

@@ -83,6 +83,8 @@ function frame(ts) {
   setText($('lock-txt'), lockReason());
   renderGc();
   renderCollision(live, ts);
+  renderMotorSettings();
+  renderMsDrawer();
 
   const lb = $('link-badge');
   setText(lb, live ? `${S.hz} Hz · ${S.rtt == null ? '--' : Math.round(S.rtt)} ms` : t('no_telemetry'));
@@ -271,18 +273,20 @@ function frame(ts) {
   setText($('epoch-txt'), 'epoch ' + (S.epoch ?? '--'));
   for (const sp of $('fsm').querySelectorAll('span[data-s]')) sp.classList.toggle('on', live && sp.dataset.s === S.state);
   const fm = $('fault-msg');
+  const msIssue = !$('ms-banner').hidden && !$('ms-banner').classList.contains('is-ok') ? t('ms.l1') : '';
   const showFault = live && (isStopped() || carriedErrs);
   const piMsg = live && !showFault ? piShortText() : ''; // Feetech position latch: short form of the L1 banner
-  fm.classList.toggle('show', showFault || !!piMsg);
-  if (piMsg) setText(fm, piMsg);
+  fm.classList.toggle('show', showFault || !!msIssue || !!piMsg);
   if (showFault) {
+    let txt;
     if (isStopped()) {
       const ft = S.state === 'Fault' && faultText();
-      setText(fm, S.state === 'EStop' ? t('fm.estop') : ft ? t('fm.coded', ft) : t('fm.fault', { d: S.fault || t('unknown') }));
+      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t('fm.coded', ft) : t('fm.fault', { d: S.fault || t('unknown') });
     } else {
-      setText(fm, t(opLocked() ? 'fm.motor_err_op' : 'fm.motor_err', { d: motorErrorSummary() }));
+      txt = t(opLocked() ? 'fm.motor_err_op' : 'fm.motor_err', { d: motorErrorSummary() });
     }
-  }
+    setText(fm, msIssue ? txt + ' · ' + msIssue : txt);
+  } else if (piMsg || msIssue) setText(fm, [piMsg, msIssue && '⚠️ ' + msIssue].filter(Boolean).join(' · '));
 
   if (S.rec.active) {
     const el = Date.now() - S.rec.startedAt;

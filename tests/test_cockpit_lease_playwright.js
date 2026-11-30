@@ -836,6 +836,53 @@ async function runScenario9OwnerHonesty(browserInst) {
             const shot = path.join(SHOT_DIR, `owner_failed_banner_${lang.code}_${vp.tag}.png`);
             await page.screenshot({ path: shot });
             log(`Saved screenshot: ${shot}`);
+
+            const holdFixture = { safe_hold_release: 'off_rest' };
+            await page.route('**/api/v1/owner/status', async (route) => {
+              const response = await route.fetch();
+              const status = await response.json();
+              Object.assign(status, {
+                detached_safe_hold: true,
+                safe_hold_state: 'active',
+                safe_hold_reason: 'startup_energized',
+                start_state: 'contradictory',
+                ...holdFixture,
+              });
+              await route.fulfill({ response, json: status });
+            });
+            await waitFn(page, () => S.ownerDiag?.safe_hold_release === 'off_rest', null, 5000);
+            const copy = await page.evaluate(() => ({
+              detail: document.getElementById('owner-banner-sub').textContent,
+              release: document.getElementById('owner-release-status').textContent,
+              releaseHidden: document.getElementById('owner-release').hidden,
+              releaseLabel: document.getElementById('owner-release').textContent,
+            }));
+            assert(lang.code === 'zh'
+              ? /无法确认所有电机均已关闭.*电机反馈不完整或相互矛盾/.test(copy.detail)
+              : /could not confirm that all motors were off.*motor feedback incomplete or contradictory/.test(copy.detail),
+            `${tag}: expected localized SAFE-HOLD cause and startup state: ${copy.detail}`);
+            assert.equal(copy.releaseHidden, true, `${tag}: Release must be hidden off rest`);
+            assert(/PIN/.test(copy.releaseLabel), `${tag}: Release label must identify the PIN requirement`);
+            assert(lang.code === 'zh'
+              ? /静止位.*任意姿态.*支撑机械臂.*第一次停止请求.*再次主动请求.*切断机械臂电源/.test(copy.release)
+              : /resting pose.*any pose.*support the arm first.*first shutdown request keeps holding.*second request.*cut arm power/.test(copy.release),
+            `${tag}: expected localized Release refusal and exits: ${copy.release}`);
+
+            Object.assign(holdFixture, { safe_hold_release: 'busy', writer_hung: true });
+            await waitFn(page, () => S.ownerDiag?.writer_hung && S.ownerDiag.safe_hold_release === 'busy', null, 5000);
+            const hungCopy = await page.evaluate(() => document.getElementById('owner-release-status').textContent);
+            assert(lang.code === 'zh'
+              ? /无响应.*支撑机械臂.*切断机械臂电源/.test(hungCopy) && !/再次/.test(hungCopy)
+              : /not responding.*support the arm.*cut arm power/i.test(hungCopy) && !/second request/.test(hungCopy),
+            `${tag}: a hung writer must give the power-cut exit during Release: ${hungCopy}`);
+
+            Object.assign(holdFixture, { safe_hold_release: 'disable_unconfirmed', writer_hung: false, bus_loss_latched: true });
+            await waitFn(page, () => S.ownerDiag?.bus_loss_latched, null, 5000);
+            const busCopy = await page.evaluate(() => document.getElementById('owner-release-status').textContent);
+            assert(lang.code === 'zh'
+              ? /电机通信已中断.*支撑机械臂.*切断机械臂电源/.test(busCopy) && !/再次/.test(busCopy)
+              : /communication with the motors was lost.*support the arm.*cut arm power/i.test(busCopy) && !/second request/.test(busCopy),
+            `${tag}: bus loss must give the power-cut exit after unconfirmed Release: ${busCopy}`);
             guards.assertClean(`${tag}`);
           } finally {
             await ctx.close();

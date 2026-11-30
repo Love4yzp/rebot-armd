@@ -34,6 +34,7 @@ mod driver_shadow;
 mod legacy_loop;
 mod mode_switch;
 mod observation;
+mod motor_settings;
 mod ownership;
 mod handle;
 pub use handle::ArmSupervisor;
@@ -511,6 +512,9 @@ pub struct SupervisorInner {
     pub episodes: crate::recording::EpisodeStore,
     pub start_time: Instant,
     pub driver: Option<crate::supervisor_lock::DriverSlot>,
+    pub(crate) motor_settings_driver_generation: u64,
+    motor_settings_sample: crate::model::motor_settings::MotorSettingsSample,
+    motor_settings_projection: Option<motor_settings::MotorSettingsProjection>,
     /// Shared counter of forbidden `DriverLock` acquisitions attempted on `armd-control`.
     pub(crate) driver_lock_attempts: Arc<AtomicU64>,
     pub gravity_compensated: bool,

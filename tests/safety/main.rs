@@ -6,6 +6,7 @@ mod enable_freshen;
 mod estop_clear_park;
 mod fault_codes;
 mod j7_handoff;
+mod msr_refusal_recovery;
 mod park_gripper;
 mod power_budget;
 mod power_overload_pr1;

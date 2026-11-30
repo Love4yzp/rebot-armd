@@ -913,6 +913,8 @@ documentation: [kits/recamera-b601dm/docs/](kits/recamera-b601dm/docs/README.md#
 
 ## Safety
 
+If the cockpit reports **SAFE-HOLD**, check its cause and startup state in the banner or read `safe_hold_reason` and `start_state` from `GET /api/v1/owner/status`. Motion and rearm are fenced. When **Release at verified rest** is available, unlock Operator with the PIN and select Release. Release checks fresh evidence from every axis, turns off the motors, and exits armd after the motor connection closes. Stopping armd turns the motors off in any pose; support the arm first. In detached SAFE-HOLD, the first shutdown signal keeps holding. A deliberate second signal requests torque-off and process exit. Keep the arm supported until the armd log confirms torque-off or arm power is cut. If the writer is unresponsive or holding cannot be confirmed, support the arm and cut arm power. Power cut is also the emergency exit when there is no physical E-stop. See [Startup control-loop owner](docs/architecture.md#startup-control-loop-owner-for-agents-tests-and-packaging).
+
 armd moves a real arm with enough force to injure people and damage objects. Use it at your
 own risk; the MIT License comes without warranty.
 
@@ -927,7 +929,7 @@ own risk; the MIT License comes without warranty.
   park budget is max(10 s, deceleration + planned park duration + 0.8 s settle + 3 s), plus 5 s
   once when the arm is at the resting pose and only the stationary check is pending
   (`docs/control_safety_contract.md`, "Unload settle").
-- Torque is not cut away from the resting pose (`ARM_NOT_AT_RESTING_POSE`); use park.
+- Ordinary torque-off requests away from the resting pose return `ARM_NOT_AT_RESTING_POSE`. Use Park when motion is available. Follow the SAFE-HOLD exits above if motion is fenced.
 - Workspace box: on rebot-dm, servo targets and planned motion samples must keep the end_link
   origin, the 8 gripper-envelope corners and the camera point above the floor (`floor_z_m`),
   inside the box and within `max_reach_m`; violations are rejected with
@@ -946,7 +948,8 @@ own risk; the MIT License comes without warranty.
 - The default access point password (`12345678`) and the unauthenticated HTTP/WebSocket API
   let anyone on that network control the arm and start recordings. Change the password and
   run the arm on a network you trust.
-- Shutdown (SIGTERM or Ctrl+C, for example `/etc/init.d/K92rebot-teleop restart`): armd exits only
+- Ordinary shutdown outside detached SAFE-HOLD (SIGTERM or Ctrl+C, for example
+  `/etc/init.d/K92rebot-teleop restart`): armd exits only
   when torque is off and the motors confirm the disable. It then latches the E-stop so the control
   loop stops before the exit; the log shows an `Idle -> EStop` transition, preceded by a line saying
   that this E-stop is in memory only and not persisted, and the next start is Idle. With torque on

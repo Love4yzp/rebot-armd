@@ -2,6 +2,8 @@
 
 [中文](release_notes_1.6.0.zh-CN.md)
 
+> This page describes the version named above. armd 1.6.3 uses the RT executor. For current recovery steps, see [SAFE-HOLD causes and exits](architecture.md#startup-control-loop-owner-for-agents-tests-and-packaging).
+
 `rebot-armd` for the Seeed reCamera (SG2002) with the reBot B601-DM arm. Follows 1.4.0 (1,765 commits).
 
 1.6.0 is the `rel/1.6.0-rc7` line (HEAD `dcc2173a`). Real-arm results below were measured on rc7 (`aebc6ea3`) and on rc7.2 (rc7 plus the five later fixes: `fix/init-stop-companions`, `fix/cockpit-stopped-quiet`, `fix/workspace-messages`, `fix/stamp-namespaces`, `fix/workspace-recovery`). rc7.3 adds only the cockpit "Grasp approach" row; the final 1.6.0 build differs from rc7.3 only in its top-down default.
@@ -34,7 +36,7 @@ The OBB model (`yolo11n_obb_cv181x_int8_fuse_qout.cvimodel`) is not in the packa
 - Under `auto`, a qualified `rebot-dm` or `mock` follower starts on the executor (`effective_owner = "executor"`, `owner_reason = "auto_qualified"`). A profile with MIT joint tracking (`joint_tracking` with `strategy = "mit"`) and the unqualified followers (`so-arm101`, `so-arm100`, `rebot-rs`, `fashionstar`, `star-arm102`, `sim`) start on `legacy`; one startup log line gives the reason (`auto_fallback_mit_profile`, `auto_fallback_unqualified_follower`). `--owner executor` on such a profile is refused before the hardware is opened.
 - If the executor cannot start under `auto`, armd falls back to the legacy owner (forced startup failure not tested on the real arm, item D2). The fallback and the failed-owner state are shown in the cockpit (see "Cockpit").
 - `effective_owner` and `owner_reason` are in `GET /api/v1/observation`, `GET /api/v1/diagnostics` and `GET /api/v1/diagnostics/tick`. A never-gated owner status endpoint lists the routes that only the legacy owner serves; on the test device it lists `/api/v1/action/gripper_calibrate` and nothing else.
-- To run the legacy owner: set `arm.armd_owner` to `legacy` in `/userdata/local/apps/rebot-teleop.config.json` (or start armd with `--owner legacy`) and restart armd. Scripts and tests that depend on legacy-only behaviour must pin it.
+- In 1.6.0, legacy could be selected by setting `arm.armd_owner` to `legacy` in `/userdata/local/apps/rebot-teleop.config.json` and restarting armd, or by starting armd with `--owner legacy`. Scripts and tests that depended on 1.6.0 legacy-only behaviour pinned that setting. For 1.6.3, use `executor` in the console settings.
 - Executor-owned features in this release: recording and datasets (including sequence recording), the gripper zero check, gravity compensation, vision and camera routes, depth measure, calibration sessions and sandbox routes.
 
 ### Gravity compensation, drag teach and MIT mode
@@ -83,7 +85,7 @@ The OBB model (`yolo11n_obb_cv181x_int8_fuse_qout.cvimodel`) is not in the packa
 ### Cockpit
 
 - Owner display: the status area shows the effective owner; a banner appears when the owner failed or fell back to legacy. The page schema and capabilities reload on reconnect and after an owner recovery.
-- Controls that the current owner or state cannot run are marked unavailable before use, with the reason in the tooltip and the next step. Example: the full-stroke gripper calibration is disabled on the executor and the text says to set `arm.armd_owner` to `legacy` and restart armd; the drag-teach button reads "Enable the arm first" until the arm is enabled.
+- In 1.6.0, the cockpit marked controls unavailable before use, with a reason and next step. Full-stroke gripper calibration was disabled on the 1.6.0 executor. Drag teach showed “Enable first” before the arm was enabled.
 - Simple mode: recognition panel, detect/segment switch, object card with grasp and measure actions, grasp tasks. The cockpit takes the control lease only on Enable or Take control; controls show as unavailable without control, and the pill reads "Torque on · not in control".
 - Grasp approach: the object card has a "Grasp approach" row with two choices, top-down (default) and adaptive (angled approaches allowed). The choice is stored in the browser and sent as `strategy` with the grasp request.
 - Expert mode: one layout for desktop and tablet and a single-row layout for phone portrait. A Simple | Expert toggle in the header switches between the modes.
@@ -155,14 +157,14 @@ Release time = time of one 50 Hz control release; a skip is a release that misse
 - **Executor release budget.** A per-release hard cutoff and "hold frames first" budget ordering are not in this release (planned for 1.6.1). Hold continuity under load: the worst gap between control frames was 24.8 ms against the 40 ms motor watchdog requirement. To check a deployment, read `skipped_releases` in `GET /api/v1/diagnostics/tick` and look for `WATCHDOG_BUDGET_INSUFFICIENT` in the armd log; both were 0 in the stages listed under "Test results" except where stated.
 - **MIT / drag-teach timeout recovery.** After a Damiao communication timeout in MIT mode, the recovery confirmation is not yet verified on hardware. If a fault appears, park or stop and clear it in the cockpit with the arm at rest.
 - **Executor soak with 5 fps vision.** One release took 20.22 ms (1 skip in 33,949 releases, at 676.9 s). With vision off, the 15-minute soak had a max of 14.18 ms and 0 skips. With vision at 5 fps, the 15-minute soak had a max of 14.40 ms and 0 skips.
-- **Legacy owner (fallback).** Configuration read-lock contention gave one 28.97 ms release in a soak. Use the executor for time-critical work.
+- **Legacy owner (1.6.0 fallback).** Configuration read-lock contention gave one 28.97 ms release in a soak.
 - **Arm outside the workspace.** If drag mode ends through a safety exit while the arm is outside the workspace, the arm holds there. Example: `GRAVITY_COMP_JOINT_LIMIT` (0.05 rad inside a joint limit). From outside the workspace, Home and most moves are refused; press Park to return. A general return rule is planned for 1.6.1.
 - **Service stop while torqued.** Stopping the service (`K92rebot-teleop stop` or SIGTERM) while the arm is torqued, also at rest, latches an E-stop and keeps holding; armd stays running. Park (torque off) before stopping the service. Planned fix: 1.6.2.
 - **Refusal logging.** Command refusals are not yet written to the armd log (planned for 1.6.1).
 - **Adaptive grasp approach.** It can refuse wide objects that a top-down grasp (`OPENING`) accepts, for example a banana close to the maximum opening, because it adds a fixed position-error margin. If that happens, switch the "Grasp approach" row to top-down. Unification is planned for 1.6.1.
 - **Hand-guide entry sag.** On entering hand-guide (drag teach) the arm can sag briefly by about 1°. Measured on 2026-11-27: J2 22 mrad and J4 18 mrad during the position-to-gravity-compensation handover; J3 torque dipped from -6.6 to -2.3 N·m for one sample. It settles by itself. Fix planned for 1.6.1.
 - **Cockpit page stops sending** (for example the tablet screen locks or the browser goes to the background): the connection times out, armd releases control and the watchdog parks the arm. Keep the screen on while operating.
-- **Gripper full-stroke calibration** is legacy-only; on the executor the button is disabled and the cockpit shows why. To calibrate: set `arm.armd_owner` to `legacy`, restart armd, calibrate, then set it back to `auto`.
+- **Gripper full-stroke calibration** was disabled on the 1.6.0 executor. The 1.6.0 procedure used the legacy owner for calibration, then restored `auto`. In 1.6.3 it is available on the executor where supported.
 - **Static-load admission is off by default**, because the power estimate is not yet calibrated against a measured supply. The static overload alarm and the other power protections stay on.
 - **Single-view `measure`** on the test unit returns `table_contradicts_fk` (table/arm-geometry mismatch) until the table and hand-eye calibration are redone. Redo them in the cockpit calibration before relying on `measure`.
 - **Grasp on the test unit** can be refused as out of reach while the table and hand-eye calibration are off (single-view `measure` reports `table_contradicts_fk`). Redo the table and hand-eye calibration first.

@@ -176,6 +176,10 @@ impl ArmDriver for ZeroOffsetDriver {
         self.with_motor_targets(targets, |inner, m| inner.write_measured_hold_masked(hold_mask, m))
     }
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { self.inner.feedback_ages_into(out) }
+    fn rest_pose_sample(&self) -> Option<RestPoseSample> {
+        // The sample carries the inner driver's envelope in the same coordinate frame.
+        self.inner.rest_pose_sample()
+    }
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.rest_pose_gate_status()
     }

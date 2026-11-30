@@ -19,11 +19,11 @@
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"upgrade_status","client":"c1","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"closing_holder","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"closing_holder","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"66fd26f269a6c627","client_id":"closing_holder","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_close_frame","client":"c0","code":1000,"reason":"client_done"},
     {"ev":"server_close","client":"c0","close":{"outcome":"transport_error"}},
     {"ev":"client_frame","client":"c1","frame":{"client_id":"after_close","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c1","frame":{"client_id":"after_close","generation":2,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c1","frame":{"boot_id":"66fd26f269a6c627","client_id":"after_close","generation":2,"seq":1,"type":"lease_granted"}},
     {"ev":"client_closed","client":"c1"}
   ]
 }

@@ -1589,7 +1589,7 @@ pub enum ConfigReply {
     },
     EpisodeDeleteAllowed(bool),
     CalibrationTxnBegan(Result<CalibrationStateSample, ConfigError>),
-    CalibrationTxnEnded(bool),
+    CalibrationTxnEnded(Option<crate::model::MotorSettingsRestoreWatermark>),
     CalibrationStateSampled(Result<CalibrationStateSample, ConfigError>),
     SequenceRunPinsUpdated,
     CommissioningStarted(Result<u64, ConfigError>),
@@ -1810,9 +1810,7 @@ pub fn handle_config_exchange(
             txn_id,
             force_reconcile,
         } => ConfigReply::CalibrationTxnEnded(install_end_calibration_txn(
-            core,
-            txn_id,
-            force_reconcile,
+            core, ctx.now, txn_id, force_reconcile,
         )),
         ConfigRequest::SampleCalibrationState {
             auth,
@@ -2592,10 +2590,8 @@ fn install_begin_calibration_txn(
 }
 
 fn install_end_calibration_txn(
-    core: &mut SupervisorInner,
-    txn_id: u64,
-    force_reconcile: bool,
-) -> bool {
+    core: &mut SupervisorInner, now: std::time::Instant, txn_id: u64, force_reconcile: bool,
+) -> Option<crate::model::MotorSettingsRestoreWatermark> {
     if core.calibration_txn_id == Some(txn_id) {
         if force_reconcile {
             let active_rev = ConfigAuthority::revision(core, ConfigDomain::Calibration);
@@ -2606,9 +2602,13 @@ fn install_end_calibration_txn(
         core.calibration_busy = false;
         core.motor_zero_busy = false;
         core.calibration_txn_id = None;
-        true
+        Some(crate::model::MotorSettingsRestoreWatermark {
+            retired_uptime_ms: now.saturating_duration_since(core.start_time).as_millis() as u64,
+            epoch_id: core.safety.epoch_id(),
+            driver_generation: core.motor_settings_driver_generation,
+        })
     } else {
-        false
+        None
     }
 }
 
@@ -4094,7 +4094,7 @@ impl LegacyZeroReservationGuard {
             return Err(crate::calibration::CalibError::new(
                 409,
                 "EXECUTOR_UNSUPPORTED",
-                "operation is not available while the RT executor owns the arm; use the legacy owner",
+                "operation is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
             ));
         }
         // Fail closed immediately if any staged config commit currently holds `config_write_lock`
@@ -4115,7 +4115,7 @@ impl LegacyZeroReservationGuard {
             return Err(crate::calibration::CalibError::new(
                 409,
                 "EXECUTOR_UNSUPPORTED",
-                "operation is not available while the RT executor owns the arm; use the legacy owner",
+                "operation is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
             ));
         }
         if inner.core.config().held().is_some() {

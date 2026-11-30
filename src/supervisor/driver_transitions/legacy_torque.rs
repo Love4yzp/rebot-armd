@@ -248,7 +248,7 @@ impl SupervisorInner {
             } => {
                 slot.release_unstarted(token);
                 Ok(LegacyTorqueStart::ImmediateRejected {
-                    failure: Self::classify_legacy_enable_failure(
+                    failure: this.classify_legacy_enable_failure(
                         rt_code,
                         message,
                         feedback_unavailable,

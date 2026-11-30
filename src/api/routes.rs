@@ -723,10 +723,13 @@ async fn dispatch_rest_gate(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    match rest_gate_rejection(&supervisor, &request, false) {
-        Some(response) => response,
-        None => next.run(request).await,
-    }
+    let epoch = supervisor.estop_epoch();
+    rest::REST_REQUEST_EPOCH.scope(epoch, async {
+        match rest_gate_rejection(&supervisor, &request, false) {
+            Some(response) => response,
+            None => next.run(request).await,
+        }
+    }).await
 }
 
 fn matched_rest_spec(request: &Request<Body>) -> Option<&'static RouteSpec> {
@@ -790,7 +793,7 @@ fn rest_gate_rejection(
             });
             (!allowed).then(|| rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Route {method} {path} is disabled while RT executor owns ArmCore in stage 3 step 1"),
+                format!("Route {method} {path} is unavailable on the RT executor in this armd version. Check the API documentation for supported routes."),
                 "EXECUTOR_ROUTING_PENDING".into(),
             ).into_response())
         }
@@ -820,6 +823,45 @@ fn rest_gate_rejection(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn motor_settings_rest_refusals_keep_the_request_epoch() {
+        use tower::ServiceExt;
+
+        for code in ["MOTOR_TIMEOUT_UNSET", "ARM_NOT_AT_RESTING_POSE", "ENABLE_FAILED"] {
+            let supervisor = Arc::new(ArmSupervisor::new(crate::model::ArmConfig::rebot_dm()));
+            let ingress_epoch = supervisor.estop_epoch();
+            let router = gate_rest_router(
+                Router::new().route("/api/v1/observation", get({
+                    let supervisor = supervisor.clone();
+                    move || async move {
+                        tokio::task::yield_now().await;
+                        let ticket = supervisor.begin_e_stop_checked();
+                        supervisor.finish_e_stop_checked(ticket).await.unwrap();
+                        let err = rest::ApiError(StatusCode::CONFLICT, "test refusal".into(), code.into());
+                        if code == "ENABLE_FAILED" {
+                            err.with_ctrl_mode_readback_mismatch(
+                                crate::driver::CtrlModeReadbackMismatchInfo::new(6, 4, 2),
+                            )
+                        } else {
+                            err
+                        }
+                    }
+                })),
+                supervisor.clone(),
+            ).with_state(supervisor.clone());
+            let response = router.oneshot(
+                Request::get("/api/v1/observation").body(Body::empty()).unwrap(),
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_ne!(supervisor.estop_epoch(), ingress_epoch);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let refusal: rest::ApiErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(refusal.code.as_deref(), Some(code));
+            assert_eq!(refusal.epoch_id, Some(ingress_epoch));
+        }
+    }
+
 
     #[test]
     fn safe_hold_registry_fences_ordinary_mutations() {

@@ -47,6 +47,8 @@ pub mod triple;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod broker;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod enable_witness;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mailbox;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod config_iface;

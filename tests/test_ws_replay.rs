@@ -27,7 +27,7 @@ use ws_replay_harness::runner::{
     execute_binary_session, quantize_positions_mrad, run_steps_against,
 };
 
-const EXPECTED_BASELINE_COMMIT: &str = "0afeb1d";
+const EXPECTED_BASELINE_COMMIT: &str = "ee3e1041";
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ws_replay")
@@ -133,6 +133,82 @@ fn comparator_matches_policy_stop_ack_and_terminal_in_either_order() {
     let mut missing = baseline.clone();
     missing.events.remove(stop + 2);
     assert!(!raw_compare_transcripts(&baseline, &missing).is_empty());
+
+    let mut crossed_step = baseline.clone();
+    crossed_step.events.swap(stop, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &crossed_step).is_empty());
+}
+
+#[test]
+fn comparator_matches_motion_stop_ack_and_terminal_in_either_order() {
+    let baseline: SessionTranscript = serde_json::from_str(include_str!(
+        "ws_replay/25_stop_cancels_motion_and_errors.json"
+    ))
+    .unwrap();
+    let stop = baseline
+        .events
+        .iter()
+        .position(|event| matches!(event, RecordedEvent::ClientFrame { frame, .. }
+            if frame["path"] == "/api/v1/motion/stop" && frame["request_id"] == 4))
+        .unwrap();
+
+    let mut reversed = baseline.clone();
+    reversed.events.swap(stop + 1, stop + 2);
+    assert!(raw_compare_transcripts(&baseline, &reversed).is_empty());
+    assert!(raw_compare_transcripts(&reversed, &baseline).is_empty());
+
+    let mut two_terminals = baseline.clone();
+    let mut second_terminal = two_terminals.events[stop + 2].clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut second_terminal else {
+        unreachable!();
+    };
+    action["id"] = json!(2);
+    two_terminals.events.insert(stop + 3, second_terminal);
+    let mut ack_after_terminals = two_terminals.clone();
+    ack_after_terminals
+        .events
+        .get_mut(stop + 1..=stop + 3)
+        .unwrap()
+        .rotate_left(1);
+    assert!(raw_compare_transcripts(&two_terminals, &ack_after_terminals).is_empty());
+
+    let mut changed_payload = reversed.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut changed_payload.events[stop + 1] else {
+        unreachable!();
+    };
+    action["message"] = json!("changed terminal payload");
+    let diffs = raw_compare_transcripts(&baseline, &changed_payload);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "action.message");
+
+    let mut changed_ack = reversed.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut changed_ack.events[stop + 2] else {
+        unreachable!();
+    };
+    frame["is_torqued"] = json!(false);
+    assert!(!raw_compare_transcripts(&baseline, &changed_ack).is_empty());
+
+    let mut missing = baseline.clone();
+    missing.events.remove(stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &missing).is_empty());
+
+    let mut wrong_request = baseline.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut wrong_request.events[stop + 1] else {
+        unreachable!();
+    };
+    frame["request_id"] = json!(989);
+    let mut wrong_request_order = wrong_request.clone();
+    wrong_request_order.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&wrong_request, &wrong_request_order).is_empty());
+
+    let mut unrelated_terminal = baseline.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut unrelated_terminal.events[stop + 2] else {
+        unreachable!();
+    };
+    action["code"] = json!("OTHER");
+    let mut unrelated_terminal_order = unrelated_terminal.clone();
+    unrelated_terminal_order.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&unrelated_terminal, &unrelated_terminal_order).is_empty());
 
     let mut crossed_step = baseline.clone();
     crossed_step.events.swap(stop, stop + 2);

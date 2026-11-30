@@ -376,7 +376,7 @@ async fn assert_executor_refuses_op_cleanly(
     let obs_before = rig.sup.hub().latest().unwrap().obs.clone();
 
     let expected_msg =
-        format!("{path} is not available while the RT executor owns the arm; use the legacy owner");
+        format!("{path} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.");
 
     // 1. WS call without a lease on this connection routes through the C-F1 part 2 executor
     //    lease gate (`409 LEASE_LOST`) with zero disk/state mutations and zero RT allocs.

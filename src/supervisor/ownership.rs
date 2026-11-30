@@ -905,7 +905,7 @@ impl ArmSupervisor {
                 status: 503,
                 code: "UNSUPPORTED_RT_CONFIG".into(),
                 message: format!(
-                    "Profile DOF {} exceeds synchronous RT executor mailbox limit {}; run under legacy owner",
+                    "Profile DOF {} exceeds the RT executor mailbox limit of {} axes. Use a supported follower profile within this limit.",
                     guard.config.dof,
                     crate::rt_core::mailbox::MAX_DOF
                 ),

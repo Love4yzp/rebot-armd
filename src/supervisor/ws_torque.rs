@@ -497,26 +497,29 @@ impl ArmSupervisor {
                             detail,
                             feedback_unavailable,
                             estop_interrupted,
+                            ctrl_mode_mismatch,
                         } => {
                             // Preserve exact legacy WS wire mapping (`SafetyError::ClearFaultRejected`
                             // -> `CLEAR_FAULT_REJECTED` with `safety_state: "Fault"`), while Safety
                             // still latches `FaultCode::EnableFailed` internally.
-                            let err = if feedback_unavailable {
-                                ArmError::Safety(SafetyError::FeedbackUnavailable)
+                            let mut error: crate::api::rest::ApiError = if feedback_unavailable {
+                                ArmError::Safety(SafetyError::FeedbackUnavailable).into()
                             } else if estop_interrupted {
-                                ArmError::Safety(SafetyError::EStopActive)
+                                ArmError::Safety(SafetyError::EStopActive).into()
                             } else {
                                 let msg = if detail.as_str().is_empty() {
                                     "Hardware torque enable failed".to_string()
                                 } else {
                                     detail.as_str().to_string()
                                 };
-                                ArmError::Safety(SafetyError::ClearFaultRejected(msg))
+                                ArmError::Safety(SafetyError::ClearFaultRejected(msg)).into()
                             };
-                            TorqueWsOutcome::Rejected {
-                                error: err.into(),
-                                epoch_id,
+                            if !feedback_unavailable && !estop_interrupted {
+                                if let Some(info) = ctrl_mode_mismatch {
+                                    error = error.with_ctrl_mode_readback_mismatch(info);
+                                }
                             }
+                            TorqueWsOutcome::Rejected { error, epoch_id }
                         }
                         LegacyTorqueFailure::DisableFailed { detail } => {
                             // Preserve exact legacy WS wire mapping (`SafetyError::ClearFaultRejected`
@@ -1108,35 +1111,9 @@ impl ArmSupervisor {
                                 .as_ref()
                                 .map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
-                            let error = if code == "MOTOR_TIMEOUT_UNSET" {
-                                let witness = handle
-                                    .broker()
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
-                                    .map(|w| w.0);
-                                let joint_names = self
-                                    .hub
-                                    .prep_env()
-                                    .map(|e| e.config.joint_names.clone())
-                                    .unwrap_or_default();
-                                crate::api::rest::ApiError::motor_timeout_unset(
-                                    witness,
-                                    &joint_names,
-                                )
-                            } else if code == "MOTOR_FAULT" {
-                                self.startup_motor_fault_api_error()
-                                    .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
-                            } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
-                                crate::supervisor::position_inhibit::build_observed_position_inhibit_api_error(
-                                    code,
-                                    post.as_ref().or(Some(&snap)).map(|s| &s.obs),
-                                    self.hub.prep_env().as_ref().map(|e| &e.config),
-                                    st,
-                                )
-                            } else {
-                                map_torque_code_to_api_error(code, st)
-                            };
+                            let error = self.format_executor_torque_error(&handle, request, code, st, post.as_ref().map_or(&snap.obs, |s| &s.obs));
+                            // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
+                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         Reply::Terminal {
@@ -1171,35 +1148,9 @@ impl ArmSupervisor {
                                 return Ok(TorqueWsOutcome::EpochMismatch { epoch_id });
                             }
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
-                            let error = if code == "MOTOR_TIMEOUT_UNSET" {
-                                let witness = handle
-                                    .broker()
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut b| b.take_timeout_unset_witness(request))
-                                    .map(|w| w.0);
-                                let joint_names = self
-                                    .hub
-                                    .prep_env()
-                                    .map(|e| e.config.joint_names.clone())
-                                    .unwrap_or_default();
-                                crate::api::rest::ApiError::motor_timeout_unset(
-                                    witness,
-                                    &joint_names,
-                                )
-                            } else if code == "MOTOR_FAULT" {
-                                self.startup_motor_fault_api_error()
-                                    .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
-                            } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
-                                crate::supervisor::position_inhibit::build_observed_position_inhibit_api_error(
-                                    code,
-                                    post.as_ref().or(Some(&snap)).map(|s| &s.obs),
-                                    self.hub.prep_env().as_ref().map(|e| &e.config),
-                                    st,
-                                )
-                            } else {
-                                map_torque_code_to_api_error(code, st)
-                            };
+                            let error = self.format_executor_torque_error(&handle, request, code, st, post.as_ref().map_or(&snap.obs, |s| &s.obs));
+                            // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
+                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         _ => {
@@ -1217,5 +1168,60 @@ impl ArmSupervisor {
             }
             _ => Err(executor_unavailable()),
         }
+    }
+
+    fn format_executor_torque_error(
+        &self,
+        handle: &crate::rt_core::executor::RtExecutorHandle,
+        request: crate::rt_core::broker::RequestId,
+        code: &'static str,
+        safety_state_hint: Option<&SafetyState>,
+        obs: &crate::model::ArmObservation,
+    ) -> crate::api::rest::ApiError {
+        use crate::rt_core::requests::lease::map_torque_code_to_api_error;
+        use crate::supervisor::position_inhibit as pi;
+        match code {
+            c if pi::is_position_inhibit_code(c) => pi::build_observed_position_inhibit_api_error(
+                c, Some(obs), self.hub.prep_env().as_ref().map(|e| &e.config), safety_state_hint,
+            ),
+            "MOTOR_TIMEOUT_UNSET" => self.format_executor_motor_timeout_unset(handle, request),
+            "ENABLE_FAILED" => {
+                let mut err = map_torque_code_to_api_error(code, safety_state_hint);
+                if let Some(info) = handle
+                    .broker()
+                    .lock()
+                    .ok()
+                    .and_then(|mut b| b.take_enable_witness(request))
+                    .and_then(|w| w.into_ctrl_mode_mismatch())
+                {
+                    err = err.with_ctrl_mode_readback_mismatch(info);
+                }
+                err
+            }
+            "MOTOR_FAULT" => self
+                .startup_motor_fault_api_error()
+                .unwrap_or_else(|| map_torque_code_to_api_error(code, safety_state_hint)),
+            _ => map_torque_code_to_api_error(code, safety_state_hint),
+        }
+    }
+
+    fn format_executor_motor_timeout_unset(
+        &self,
+        handle: &crate::rt_core::executor::RtExecutorHandle,
+        request: crate::rt_core::broker::RequestId,
+    ) -> crate::api::rest::ApiError {
+        let witness = handle
+            .broker()
+            .lock()
+            .ok()
+            .and_then(|mut b| b.take_enable_witness(request))
+            .and_then(|w| w.into_timeout_unset())
+            .map(|w| w.0);
+        let joint_names = self
+            .hub
+            .prep_env()
+            .map(|e| e.config.joint_names.clone())
+            .unwrap_or_default();
+        crate::api::rest::ApiError::motor_timeout_unset(witness, &joint_names)
     }
 }

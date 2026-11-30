@@ -88,6 +88,8 @@ pub struct RecordActionResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_id: Option<u64>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_state: Option<String>,
@@ -206,42 +208,61 @@ impl ApiError {
         )
     }
 
-    /// Builds a consistent `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply (`safety_state: "Idle"`,
-    /// top-level/details `{joints, expected, observed, repair}`) for both REST and WS paths.
-    pub fn motor_timeout_unset(
-        info: Option<crate::driver::MotorTimeoutUnsetInfo>,
-        joint_names: &[String],
-    ) -> Self {
-        match info {
-            Some(info) => {
-                let err = crate::safety::SafetyError::motor_timeout_unset(info, joint_names);
-                ArmError::Safety(err).into()
-            }
-            None => ApiError {
-                status: StatusCode::CONFLICT,
-                error: "MOTOR_TIMEOUT_UNSET".to_string(),
-                message: format!(
-                    "Motor TIMEOUT readback mismatch; enable refused with zero enable frames. {}",
-                    crate::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT
-                ),
-                code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
-                safety_state: Some("Idle".to_string()),
-                details: Some(Box::new(serde_json::json!({
-                    "joints": [],
-                    "expected": {},
-                    "observed": {},
-                    "repair": crate::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
-                }))),
-                workspace_violation: None,
-                current_revision: None,
-                retry_after_s: None,
-            },
+    /// Builds a `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply (`safety_state: "Idle"`,
+    /// details `{recovery_action, joints, expected, observed, repair}`) from formatted details.
+    pub fn from_motor_timeout_unset_details(details: crate::driver::MotorTimeoutUnsetDetails) -> Self {
+        let wire_details = details.to_wire_details();
+        let mut err = ApiError(StatusCode::CONFLICT, details.message, "MOTOR_TIMEOUT_UNSET".to_string());
+        err.safety_state = Some("Idle".to_string());
+        err.details = Some(Box::new(wire_details));
+        err
+    }
+
+    /// Builds a `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply via [`crate::driver::MotorTimeoutUnsetDetails`].
+    pub fn motor_timeout_unset(info: Option<crate::driver::MotorTimeoutUnsetInfo>, joint_names: &[String]) -> Self {
+        Self::from_motor_timeout_unset_details(crate::driver::MotorTimeoutUnsetDetails::format(info, joint_names))
+    }
+
+    /// Attaches typed `details.ctrl_mode_readback_mismatch` without altering status/code/message.
+    pub fn with_ctrl_mode_readback_mismatch(mut self, info: crate::driver::CtrlModeReadbackMismatchInfo) -> Self {
+        let entry = info.to_wire_object();
+        match self.details.as_deref_mut() {
+            Some(serde_json::Value::Object(map)) => { map.insert("ctrl_mode_readback_mismatch".into(), entry); }
+            _ => { self.details = Some(Box::new(serde_json::json!({ "ctrl_mode_readback_mismatch": entry }))); }
+        }
+        self
+    }
+}
+
+impl ApiError {
+    /// `MOTOR_TIMEOUT_UNSET`, or `ENABLE_FAILED` with a typed J7 `ctrl_mode_readback_mismatch`:
+    /// stamped with the request's epoch on REST and WS.
+    pub fn is_typed_motor_settings_refusal(&self) -> bool {
+        match self.code.as_deref() {
+            Some("MOTOR_TIMEOUT_UNSET") => true,
+            Some("ENABLE_FAILED") => self
+                .details
+                .as_deref()
+                .is_some_and(|d| d.get("ctrl_mode_readback_mismatch").is_some()),
+            _ => false,
         }
     }
 }
 
+tokio::task_local! {
+    pub(super) static REST_REQUEST_EPOCH: u64;
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // Typed motor-settings refusals carry the request's epoch so clients drop stale ones.
+        let epoch_id = if self.code.as_deref() == Some("ARM_NOT_AT_RESTING_POSE")
+            || self.is_typed_motor_settings_refusal()
+        {
+            REST_REQUEST_EPOCH.try_with(|epoch| *epoch).ok()
+        } else {
+            None
+        };
         let (constraint_id, geometry_id, violation_phase, reason) = match self.workspace_violation {
             Some(d) => (d.constraint_id, d.geometry_id, d.violation_phase, d.reason),
             None => (None, None, None, None),
@@ -249,6 +270,7 @@ impl IntoResponse for ApiError {
         let retry_after_s = self.retry_after_s;
         let body = Json(ApiErrorResponse {
             error: self.error,
+            epoch_id,
             message: self.message,
             safety_state: self.safety_state,
             code: self.code,
@@ -408,22 +430,9 @@ impl From<ArmError> for ApiError {
                 crate::safety::SafetyError::StampAlreadyConsumed => {
                     ApiError(StatusCode::CONFLICT, safety_err.to_string(), "STAMP_REUSED".to_string())
                 }
-                crate::safety::SafetyError::MotorTimeoutUnset(details) => ApiError {
-                    status: StatusCode::CONFLICT,
-                    error: "MOTOR_TIMEOUT_UNSET".to_string(),
-                    message: details.message,
-                    code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
-                    safety_state: Some("Idle".to_string()),
-                    details: Some(Box::new(serde_json::json!({
-                        "joints": details.joints,
-                        "expected": details.expected,
-                        "observed": details.observed,
-                        "repair": details.repair,
-                    }))),
-                    workspace_violation: None,
-                    current_revision: None,
-                    retry_after_s: None,
-                },
+                crate::safety::SafetyError::MotorTimeoutUnset(details) => {
+                    ApiError::from_motor_timeout_unset_details(*details)
+                }
                 _ => ApiError(StatusCode::BAD_REQUEST, safety_err.to_string(), "SAFETY_ERROR".to_string()),
             },
             ArmError::Trajectory(traj_err) => {

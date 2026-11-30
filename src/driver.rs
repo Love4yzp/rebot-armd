@@ -530,6 +530,9 @@ pub trait ArmDriver: Send {
         self.fresh_measured_position_for(joint, max_age).map(|p| (p, 0))
     }
 
+    /// Snapshot the latest rest-pose evidence for off-thread advisory evaluation.
+    fn rest_pose_sample(&self) -> Option<RestPoseSample> { None }
+
     /// Status of the driver's K=3 causal rest-pose evidence window for `StoppedDisableGate` (S2/L1).
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         RestPoseGateStatus::Confirmed

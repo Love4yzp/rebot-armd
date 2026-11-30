@@ -11,6 +11,7 @@
 <!-- @include cockpit/styles/panels.css -->
 <!-- @include cockpit/styles/responsive.css -->
 <!-- @include cockpit/styles/position_inhibit.css -->
+<!-- @include cockpit/styles/motor_settings.css -->
 </style>
 </head>
 <body class="ui-simple offline locked controls-unavailable">
@@ -474,7 +475,7 @@
           <b id="owner-banner-title"></b>
           <small id="owner-banner-sub"></small>
           <small id="owner-release-status" hidden></small>
-          <button class="btn" id="owner-release" type="button" data-i18n="owner.release.button" hidden>释放安全保持</button>
+          <button class="btn" id="owner-release" type="button" data-i18n="owner.release.button" hidden>在经验证的静止位释放（需操作员 PIN）</button>
         </div>
         <div class="owner-banner" id="owner-alias-notice" role="status" hidden>
           <small data-i18n="owner.notice.saved_legacy">已保存的 legacy 设置已弃用，机械臂将使用实时执行器。请在控制台设置中改为 executor。</small>
@@ -509,6 +510,45 @@
             <summary data-i18n="pi.details">技术详情</summary>
             <pre class="mono" id="pi-details-pre"></pre>
             <button class="btn" id="pi-copy" type="button"></button>
+          </details>
+        </div>
+        <div class="owner-banner ms-banner" id="ms-banner" role="alert" aria-live="polite" hidden>
+          <small class="ms-flash" id="ms-flash" role="status" hidden></small>
+          <b class="ms-title" id="ms-title"></b>
+          <small class="ms-safety" id="ms-safety"></small>
+          <small class="ms-next" id="ms-next" hidden></small>
+          <ul class="ms-reqs" id="ms-reqs">
+            <li id="ms-req-rest"></li><li id="ms-req-torque"></li><li id="ms-req-pin"></li><li id="ms-req-lease"></li><li id="ms-req-fresh"></li>
+          </ul>
+          <div class="ms-acts" id="ms-acts">
+            <button class="btn btn-primary" id="ms-restore" type="button"></button>
+            <button class="btn" id="ms-gate-act" type="button" hidden></button>
+            <button class="btn" id="ms-drawer-open" type="button"></button>
+          </div>
+          <small class="ms-why" id="ms-why" aria-live="polite"></small>
+          <small class="ms-pin-help" id="ms-pin-help" data-i18n="ms.pin_help" hidden>不知道 PIN？在 reCamera 控制台 → rebot-teleop 设置 → 操作员权限中找到该设置，或重新设置 PIN。</small>
+          <div class="ms-confirm" id="ms-confirm" hidden>
+            <span data-i18n="ms.confirm">将写入此机械臂配置中的电机设置。此操作不会开启力矩。</span>
+            <div class="ms-acts">
+              <button class="btn btn-primary" id="ms-confirm-ok" type="button" data-i18n="ms.confirm_ok">恢复</button>
+              <button class="btn" id="ms-confirm-cancel" type="button" data-i18n="cancel">取消</button>
+            </div>
+          </div>
+          <div class="ms-result" id="ms-result" hidden>
+            <small class="ms-result-h" id="ms-result-h"></small>
+            <ul class="ms-axes" id="ms-axes"></ul>
+            <small id="ms-j7" hidden></small>
+            <small class="ms-result-sub" id="ms-result-sub" hidden></small>
+            <div class="ms-acts">
+              <button class="btn" id="ms-retry" type="button" data-i18n="ms.retry" hidden>重试</button>
+              <button class="btn" id="ms-copy-inline" type="button" data-i18n="ms.copy_details" hidden>复制技术详情</button>
+            </div>
+          </div>
+          <details class="ms-details" id="ms-details">
+            <summary data-i18n="ms.details">技术详情</summary>
+            <pre class="mono" id="ms-details-pre"></pre>
+            <button class="btn" id="ms-copy" type="button" data-i18n="ms.copy">复制</button>
+            <small id="ms-copy-fallback" data-i18n="ms.copy_fallback" hidden>请选择并复制技术详情。</small>
           </details>
         </div>
         <div class="tool-comm-banner" id="tool-comm-banner" role="status" aria-live="polite" hidden>
@@ -945,6 +985,27 @@
     </div>
   </aside>
 </div>
+<div class="calib-mask msd-mask" id="msd" hidden>
+  <aside class="calib-drawer msd-panel" role="dialog" aria-modal="false" aria-labelledby="msd-h">
+    <div class="calib-head">
+      <h3 id="msd-h" data-i18n="ms.l1">电机设置异常，机械臂无法使能</h3>
+      <div class="cwiz-head-acts">
+        <button class="btn calib-x" id="msd-min" type="button" data-i18n-aria="cw.min" aria-label="收起">–</button>
+        <button class="btn calib-x" id="msd-close" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+      </div>
+    </div>
+    <div class="msd-body">
+      <p class="msd-preface" id="msd-preface" data-i18n="msd.preface" hidden>先扶住机械臂。断电后电机不再出力，抬起的机械臂可能下落。</p>
+      <ol class="msd-steps" id="msd-steps"></ol>
+      <div class="msd-place" id="msd-place" hidden>
+        <ul class="msd-joints" id="msd-joints"></ul>
+        <small class="msd-combined" id="msd-combined" hidden></small>
+      </div>
+      <p class="msd-final" id="msd-final" role="status" aria-live="polite" hidden></p>
+      <button class="btn btn-primary" id="msd-finish" type="button" data-i18n="op.close" hidden>关闭</button>
+    </div>
+  </aside>
+</div>
 <div class="calib-mask cwiz-mask" id="mzero" hidden>
   <aside class="calib-drawer cwiz" id="mzero-panel" role="dialog" aria-modal="false" aria-labelledby="mzero-h">
     <div class="calib-head">
@@ -1058,7 +1119,7 @@
       <label class="field" id="op-pin-field"><span data-i18n="op.pin">操作员 PIN</span><input id="op-pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="32" autocomplete="off" enterkeyhint="done" aria-describedby="op-status"></label>
       <p class="op-err" id="op-status" role="alert"></p>
       <p class="op-ok" id="op-state"></p>
-      <p class="op-hint" id="op-hint" data-i18n="op.hint">PIN 在 reCamera 控制台本应用的设置里（「操作员权限」分组）设置。未设置时，armd 每次启动生成新的随机 PIN，存放在设备的 /userdata/rebot-teleop/operator.pin（root 登录后查看）。</p>
+      <p class="op-hint" id="op-hint" data-i18n="op.hint">不知道 PIN？在 reCamera 控制台 → rebot-teleop 设置 → 操作员权限中找到该设置，或重新设置 PIN。</p>
       <div class="op-actions">
         <button class="btn" id="op-lock" type="button" data-i18n="op.lock" hidden>锁定会话</button>
         <button class="btn" id="op-cancel" type="button" data-i18n="cancel">取消</button>
@@ -1082,6 +1143,8 @@
 <!-- @include cockpit/panels/motion/teleop.js -->
 <!-- @include cockpit/panels/motion/safety.js -->
 <!-- @include cockpit/panels/motion/position_inhibit.js -->
+<!-- @include cockpit/panels/motion/motor_settings.js -->
+<!-- @include cockpit/panels/motion/motor_settings_drawer.js -->
 <!-- @include cockpit/panels/motion/simple.js -->
 <!-- @include cockpit/panels/teaching/record.js -->
 <!-- @include cockpit/panels/vision/video.js -->

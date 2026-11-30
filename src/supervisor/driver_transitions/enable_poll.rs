@@ -453,9 +453,12 @@ impl SupervisorInner {
                         if live_estop {
                             rt_code = "ESTOP_ACTIVE";
                         }
-                        let message = self.enter_failed_hold(reducer.was_torqued, |buf| {
-                            e.write_bounded(buf);
-                        });
+                        let message = self.enter_enable_driver_error_failed_hold(
+                            reducer.was_torqued,
+                            &e,
+                            rt_code,
+                            estop_interrupted,
+                        );
                         (
                             EnableStepOutcome::Failed {
                                 rt_code,

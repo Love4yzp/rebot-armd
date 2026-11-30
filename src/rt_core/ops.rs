@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use super::broker::{
     ActionId, Authority, BootId, Broker, Capacities, CommandKind, Descriptor, ImmediateOp, Installed, Outcome, PlanSlotRef, RequestId, RtIntake,
-    TransitionOp,
+    CommandRefusalDetail, TransitionOp,
 };
 use super::budget::{ReleaseBudget, DEFAULT_TX_ATTEMPT_BUDGET};
 use super::config_iface::{Activated, ConfigAuthority, ConfigDomain, ConfigProposal, Durability, Released, Reservation, Reserved};
@@ -635,7 +635,7 @@ pub enum SubReleaseWakeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommitRefusal {
     pub code: &'static str,
-    pub detail: Option<crate::motion::PlanningLimitViolationRt>,
+    pub detail: Option<CommandRefusalDetail>,
 }
 
 impl CommitRefusal {
@@ -646,7 +646,7 @@ impl CommitRefusal {
 
     #[inline]
     pub const fn planning_limit(v: crate::motion::PlanningLimitViolationRt) -> Self {
-        Self { code: "IK_UNREACHABLE", detail: Some(v) }
+        Self { code: "IK_UNREACHABLE", detail: Some(CommandRefusalDetail::PlanningLimit(v)) }
     }
 }
 
@@ -673,16 +673,16 @@ pub trait CoreOps {
     /// Installs `primitive` for `d` after rechecking its stamp; refusal leaves active motion unchanged.
     fn commit_primitive(&mut self, d: &Descriptor, primitive: &Primitive, ctx: &CommitCtx) -> Result<Committed, &'static str>;
     /// Installs an off-lock prepared jog (`PreparedMotionSlot`) for `d` with zero RT planning.
-    fn commit_install_slot(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_install_slot(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared `home` motion (`PreparedMotionSlot`) for `d`.
-    fn commit_home(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_home(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared `park` motion (or `holding_after_clear` rearm) for `d`.
-    fn commit_park(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
-        Err("UNSUPPORTED")
+    fn commit_park(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+        Err(CommitRefusal::code("UNSUPPORTED"))
     }
     /// Installs an off-lock prepared continuation trajectory onto an existing deferred `park` action.
     fn commit_park_continuation(&mut self, _d: &Descriptor, _slot: &super::requests::motion::PreparedMotionSlot, _ctx: &CommitCtx) -> Result<Committed, &'static str> {
@@ -1020,9 +1020,8 @@ pub trait CoreOps {
         _prev: Option<super::broker::WorkspaceViolationRtWitness>,
         _code: Option<&'static str>,
     ) -> Option<super::broker::WorkspaceViolationRtWitness> { None }
-    /// Takes any zero-allocation `MOTOR_TIMEOUT_UNSET` witness recorded on the owner core during
-    /// a zero-frame enable refusal so `ReleaseEngine` can bind it to the failing `RequestId`.
-    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> { None }
+    /// Takes any zero-allocation enable witness (`MOTOR_TIMEOUT_UNSET` or `ENABLE_FAILED` mismatch).
+    fn take_enable_witness(&mut self) -> Option<super::enable_witness::EnableWitness> { None }
     /// Commits one policy lifecycle broker command (`ReserveLoad`, `BeginPolicy`, `EndPolicy`).
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
     fn commit_policy(
@@ -1441,15 +1440,15 @@ impl CoreOps for SupervisorInner {
         }
     }
 
-    fn commit_install_slot(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_install_slot(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_install_slot(self, d, slot, ctx)
     }
 
-    fn commit_home(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_home(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_home(self, d, slot, ctx)
     }
 
-    fn commit_park(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+    fn commit_park(&mut self, d: &Descriptor, slot: &super::requests::motion::PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
         super::requests::motion::commit_park(self, d, slot, ctx)
     }
 
@@ -2219,8 +2218,8 @@ impl CoreOps for SupervisorInner {
         }
         fresh
     }
-    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> {
-        self.safety.take_timeout_unset().map(super::broker::TimeoutUnsetRtWitness)
+    fn take_enable_witness(&mut self) -> Option<super::enable_witness::EnableWitness> {
+        self.take_pending_enable_witness()
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
@@ -2867,7 +2866,7 @@ impl ReleaseEngine {
         let ctx = self.checkpoint(core, Checkpoint::BeforeCommit, &mut now_fn, &mut report);
         let mut superseded_and_ack: Option<(Installed, Outcome, u32, super::broker::Reply)> = None;
         let mut deferred_step3_reply: Option<super::broker::Reply> = None;
-        let mut deferred_timeout_unset: Option<(RequestId, super::broker::TimeoutUnsetRtWitness)> = None;
+        let mut deferred_enable_witness: Option<(RequestId, super::enable_witness::EnableWitness)> = None;
         let mut deferred_eviction: Option<(super::requests::lease::ConnectionHandle, u64)> = None;
         let mut retire_after_take: Option<super::broker::PlanHandle> = None;
         let mut transition_installed_this_release = false;
@@ -2962,7 +2961,7 @@ impl ReleaseEngine {
                                     None => Err(CommitRefusal::code("PLAN_RETIRED")),
                                     Some(slot) if slot.motion.is_some() => {
                                         let m = slot.motion.expect("checked is_some");
-                                        core.commit_install_slot(&d, &m, &ctx).map_err(CommitRefusal::code)
+                                        core.commit_install_slot(&d, &m, &ctx)
                                     }
                                     Some(slot) if matches!(slot.primitive, Primitive::Prepared { .. }) => match t.plan_ref() {
                                         Some(slot_ref) => core.commit_prepared_slot_with_detail(&d, slot_ref, &ctx),
@@ -2973,9 +2972,9 @@ impl ReleaseEngine {
                             }
                         }
                         CommandKind::InstallHome { .. } => t.plan().and_then(|s| s.motion)
-                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_home(&d, &m, &ctx).map_err(CommitRefusal::code)),
+                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_home(&d, &m, &ctx)),
                         CommandKind::InstallPark { .. } => t.plan().and_then(|s| s.motion)
-                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park(&d, &m, &ctx).map_err(CommitRefusal::code)),
+                            .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park(&d, &m, &ctx)),
                         CommandKind::ContinuePark { .. } => t.plan().and_then(|s| s.motion)
                             .map_or(Err(CommitRefusal::code("PLAN_RETIRED")), |m| core.commit_park_continuation(&d, &m, &ctx).map_err(CommitRefusal::code)),
                         CommandKind::Immediate(op) => core.commit_immediate(&d, op, &ctx).map_err(CommitRefusal::code),
@@ -3052,10 +3051,8 @@ impl ReleaseEngine {
                             }
                         }
                         Err(refusal) => {
-                            if refusal.code == "MOTOR_TIMEOUT_UNSET" {
-                                if let Some(w) = core.take_timeout_unset_witness() {
-                                    deferred_timeout_unset = Some((d.stamp.request, w));
-                                }
+                            if let Some(w) = super::enable_witness::take_for_code(refusal.code, || core.take_enable_witness()) {
+                                deferred_enable_witness = Some((d.stamp.request, w));
                             }
                             deferred_step3_reply = Some(t.refuse_deferred_with_ws(refusal.code, refusal.detail, ws_witness));
                             Err(refusal.code)
@@ -3064,9 +3061,7 @@ impl ReleaseEngine {
                 }
             }
         }
-        if let Some((req, w)) = deferred_timeout_unset {
-            self.intake.push_timeout_unset_witness(req, w);
-        }
+        if let Some((req, w)) = deferred_enable_witness { self.intake.push_enable_witness(req, w); }
         if let Some(cp) = retire_after_take {
             self.intake.retire_plan(cp);
         }
@@ -3163,8 +3158,8 @@ impl ReleaseEngine {
     }
 
     fn emit_terminal_with_witness<O: CoreOps>(&mut self, core: &mut O, i: Installed, outcome: Outcome, children: Option<u32>) {
-        if outcome == Outcome::Failed("MOTOR_TIMEOUT_UNSET") {
-            if let Some(w) = core.take_timeout_unset_witness() { self.intake.push_timeout_unset_witness(i.request(), w); }
+        if let Outcome::Failed(code) = outcome {
+            if let Some(w) = super::enable_witness::take_for_code(code, || core.take_enable_witness()) { self.intake.push_enable_witness(i.request(), w); }
         }
         match children {
             Some(c) => self.intake.terminal_with_children(i, outcome, c),

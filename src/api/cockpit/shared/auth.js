@@ -22,6 +22,7 @@ function opReasonKey(path, body) {
   const p = String(path || '');
   if (p === 'lease.force') return 'op.why.take';
   if (p === 'calib.open') return 'op.why.calib_open';
+  if (p === '/api/v1/calibration/mit_timeout') return 'op.why.ms';
   if (p === 'op.renew') return 'op.why.renew';
   if (p === '/api/v1/vision/models' || p === '/api/v1/vision/detector') return 'op.why.models';
   if (p === '/api/v1/vision/mode' || p === '/api/v1/vision/subscribe') return 'op.why.vision';
