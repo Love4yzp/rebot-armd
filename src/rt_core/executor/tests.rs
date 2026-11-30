@@ -186,7 +186,7 @@ fn owner_env_and_startup_gate_fail_closed() {
 
     assert_eq!(RtOwner::from_var(None).unwrap(), RtOwner::Executor);
     assert_eq!(RtOwner::from_var(Some("auto")).unwrap(), RtOwner::Executor);
-    assert_eq!(RtOwner::from_var(Some("legacy")).unwrap(), RtOwner::Legacy);
+    assert!(RtOwner::from_var(Some("legacy")).is_err());
     assert_eq!(RtOwner::from_var(Some("executor")).unwrap(), RtOwner::Executor);
     assert!(RtOwner::from_var(Some("unknown")).is_err());
 
@@ -197,16 +197,15 @@ fn owner_env_and_startup_gate_fail_closed() {
     );
     assert_eq!(
         RequestedRtOwner::resolve(None, None, Some("legacy")).unwrap(),
-        (RequestedRtOwner::Legacy, OwnerSource::Config)
+        (RequestedRtOwner::Executor, OwnerSource::Config)
     );
     assert_eq!(
         RequestedRtOwner::resolve(None, Some("executor"), Some("legacy")).unwrap(),
         (RequestedRtOwner::Executor, OwnerSource::Env)
     );
-    assert_eq!(
-        RequestedRtOwner::resolve(Some("legacy"), Some("executor"), Some("executor")).unwrap(),
-        (RequestedRtOwner::Legacy, OwnerSource::Cli)
-    );
+    assert!(RequestedRtOwner::resolve(
+        Some("legacy"), Some("executor"), Some("executor")
+    ).unwrap_err().contains("Nothing was opened or sent to the arm."));
     assert_eq!(
         RequestedRtOwner::resolve(Some("auto"), Some("legacy"), Some("legacy")).unwrap(),
         (RequestedRtOwner::Auto, OwnerSource::Cli)
@@ -218,39 +217,30 @@ fn owner_env_and_startup_gate_fail_closed() {
     let bad_cfg = RequestedRtOwner::resolve(None, None, Some("bogus")).unwrap_err();
     assert!(bad_cfg.contains("arm.armd_owner"), "{bad_cfg}");
 
-    // Auto resolves to Executor for rebot-dm and mock; Legacy (with reason) for all other followers.
     let dm = ArmConfig::rebot_dm();
-    for qualified in ["rebot-dm", "mock"] {
-        let res = resolve_startup_owner(None, None, None, qualified, &dm).unwrap();
-        assert_eq!(res.effective, RtOwner::Executor, "{qualified}");
-        assert_eq!(res.reason, OwnerReason::AutoQualified, "{qualified}");
-        assert!(res.fallback_detail.is_none());
+    for follower in ["rebot-dm", "mock", "sim", "rebot-rs"] {
+        let res = resolve_startup_owner(None, None, None, follower, &dm).unwrap();
+        assert_eq!(res.effective, RtOwner::Executor, "{follower}");
+        assert_eq!(res.reason, OwnerReason::AutoQualified, "{follower}");
+        assert_eq!(res.alias_reason, None);
     }
-    for fallback in ["sim", "so-arm101", "so-arm100", "rebot-rs", "fashionstar", "star-arm102"] {
-        let res = resolve_startup_owner(None, None, None, fallback, &ArmConfig::default()).unwrap();
-        assert_eq!(res.effective, RtOwner::Legacy, "{fallback}");
-        assert_eq!(res.reason, OwnerReason::AutoFallbackUnqualifiedFollower, "{fallback}");
-        assert!(res.fallback_detail.as_deref().unwrap().contains(fallback));
-
-        let err = validate_startup_owner(RtOwner::Executor, fallback).unwrap_err();
-        assert!(err.contains(fallback), "error must name follower {fallback}: {err}");
-        assert!(err.contains("rebot-dm"), "error must state qualified followers: {err}");
+    for follower in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
+        let error = resolve_startup_owner(None, None, None, follower, &dm).unwrap_err();
+        assert!(error.contains("Nothing was opened or sent to the arm."), "{error}");
+        assert!(error.contains("Fix:"), "{error}");
+        assert_eq!(validate_startup_owner(RtOwner::Executor, follower).unwrap_err(), error);
     }
 
-    // MIT-configured profile: Auto falls back to Legacy; explicit Executor is refused.
     let mut mit_cfg = ArmConfig::rebot_dm();
-    if let Some(jt) = mit_cfg.joint_tracking.as_mut() {
-        jt.enabled = true;
-        jt.joints[0].strategy = crate::model::TrackingStrategy::Mit;
-    }
-    let auto_mit = resolve_startup_owner(None, None, None, "rebot-dm", &mit_cfg).unwrap();
-    assert_eq!(auto_mit.effective, RtOwner::Legacy);
-    assert_eq!(auto_mit.reason, OwnerReason::AutoFallbackMitProfile);
-    assert!(auto_mit.fallback_detail.as_deref().unwrap().contains("MIT"));
-
-    let explicit_mit_err =
-        resolve_startup_owner(Some("executor"), None, None, "rebot-dm", &mit_cfg).unwrap_err();
-    assert!(explicit_mit_err.contains("MIT"), "{explicit_mit_err}");
+    let jt = mit_cfg.joint_tracking.as_mut().unwrap();
+    jt.enabled = true;
+    jt.joints[0].strategy = crate::model::TrackingStrategy::Mit;
+    let auto = resolve_startup_owner(None, None, None, "rebot-dm", &mit_cfg).unwrap();
+    assert_eq!(auto.effective, RtOwner::Executor);
+    assert_eq!(auto.reason, OwnerReason::AutoQualified);
+    let explicit = resolve_startup_owner(Some("executor"), None, None, "rebot-dm", &mit_cfg).unwrap();
+    assert_eq!(explicit.effective, RtOwner::Executor);
+    assert_eq!(explicit.reason, OwnerReason::ExplicitCli);
 }
 
 #[test]

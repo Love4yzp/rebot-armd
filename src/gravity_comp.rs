@@ -235,7 +235,7 @@ impl SupervisorInner {
         if executor_blocks_hardware_gravity_comp(rt_executor_owned, self.driver.is_some()) {
             return Err(reason(
                 "EXECUTOR_CAPABILITY_UNSUPPORTED",
-                "Gravity compensation hardware MIT mode-switch is not supported on the RT executor; set arm.armd_owner to legacy and restart armd",
+                "This driver does not support the executor's hardware MIT mode switch. Use a supported driver and profile for gravity compensation.",
             ));
         }
         #[cfg(not(target_arch = "wasm32"))]

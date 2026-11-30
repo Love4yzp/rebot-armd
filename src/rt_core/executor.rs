@@ -83,7 +83,10 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
 
 mod owner;
 pub(crate) mod driver_release;
-pub use owner::{check_adapter_tx_grant, executor_admission, AdapterStatus, AdmissionRefusal, ADAPTER_STATUS};
+pub use owner::{
+    check_adapter_tx_grant, executor_admission, follower_admission, AdapterStatus, AdmissionRefusal,
+    FollowerRefusal, ADAPTER_STATUS,
+};
 #[cfg(unix)]
 pub use owner::StartupDeviceLock;
 pub use owner::{

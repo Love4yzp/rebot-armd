@@ -175,7 +175,7 @@ fn adapter_table_covers_the_cli_followers() {
         ("mock", Ready),
         ("so-arm100", Pending),
         ("so-arm101", Pending),
-        ("rebot-rs", Pending),
+        ("rebot-rs", Ready),
         ("fashionstar", Pending),
         ("star-arm102", Pending),
     ] {

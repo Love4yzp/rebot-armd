@@ -5,9 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use armd::rt_core::executor::{
-    resolve_startup_owner, OwnerSource, RequestedRtOwner, RtOwner,
-};
+use armd::rt_core::executor::{resolve_startup_owner, OwnerSource, RequestedRtOwner, RtOwner};
 use armd::{ArmConfig, EffectiveOwner, OwnerReason};
 use serde_json::Value;
 
@@ -47,7 +45,11 @@ fn spawn_armd_and_wait_port(
     args: &[&str],
     envs: &[(&str, &str)],
     remove_envs: &[&str],
-) -> (ChildGuard, u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (
+    ChildGuard,
+    u16,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_armd"));
     cmd.args(args)
         .args([
@@ -169,148 +171,91 @@ fn startup_owner_matrix_cli_env_config_auto_by_follower_and_profile() {
     let mut over_dof = ArmConfig::default();
     over_dof.dof = armd::rt_core::mailbox::MAX_DOF + 1;
 
-    let qualified_followers = ["rebot-dm", "mock"];
-    let unqualified_followers = [
-        "so-arm101",
-        "so-arm100",
-        "rebot-rs",
-        "fashionstar",
-        "star-arm102",
-        "sim",
-    ];
+    let admitted = ["rebot-dm", "mock", "sim", "rebot-rs"];
+    let pending = ["so-arm101", "so-arm100", "fashionstar", "star-arm102"];
 
-    // 1. Omitted (Default Auto) × follower kinds:
-    //    - rebot-dm and mock -> Executor (AutoQualified)
-    //    - all others -> Legacy (AutoFallbackUnqualifiedFollower) with fallback detail naming follower
-    for follower in qualified_followers {
-        let cfg = if follower == "rebot-dm" { &dm } else { &generic };
-        let res = resolve_startup_owner(None, None, None, follower, cfg).unwrap();
-        assert_eq!(res.requested, RequestedRtOwner::Auto);
-        assert_eq!(res.source, OwnerSource::Default);
-        assert_eq!(res.effective, RtOwner::Executor, "{follower}");
-        assert_eq!(res.reason, OwnerReason::AutoQualified, "{follower}");
-        assert!(res.fallback_detail.is_none());
-        assert!(!res.reason.is_fallback());
-    }
-    for follower in unqualified_followers {
-        let res = resolve_startup_owner(None, None, None, follower, &generic).unwrap();
-        assert_eq!(res.requested, RequestedRtOwner::Auto);
-        assert_eq!(res.source, OwnerSource::Default);
-        assert_eq!(res.effective, RtOwner::Legacy, "{follower}");
-        assert_eq!(
-            res.reason,
-            OwnerReason::AutoFallbackUnqualifiedFollower,
-            "{follower}"
-        );
-        assert!(res.reason.is_fallback());
-        let detail = res.fallback_detail.as_deref().expect("fallback detail");
-        assert!(detail.contains(follower), "detail should name {follower}: {detail}");
-    }
-
-    // 2. MIT-configured profile and over-MAX_DOF profile under Auto -> Legacy with specific fallback reason.
-    for follower in qualified_followers {
-        let res_mit = resolve_startup_owner(None, None, None, follower, &mit_dm).unwrap();
-        assert_eq!(res_mit.effective, RtOwner::Legacy);
-        assert_eq!(res_mit.reason, OwnerReason::AutoFallbackMitProfile);
-        assert!(res_mit.reason.is_fallback());
-        assert!(res_mit.fallback_detail.as_deref().unwrap().contains("MIT"));
-
-        let res_dof = resolve_startup_owner(None, None, None, follower, &over_dof).unwrap();
-        assert_eq!(res_dof.effective, RtOwner::Legacy);
-        assert_eq!(res_dof.reason, OwnerReason::AutoFallbackDofLimit);
-        assert!(res_dof.reason.is_fallback());
-        assert!(res_dof.fallback_detail.as_deref().unwrap().contains("DOF"));
-    }
-
-    // 3. Explicit precedence: CLI > env > config > Auto, across all follower kinds.
-    for follower in qualified_followers.iter().chain(unqualified_followers.iter()) {
-        let cfg = if *follower == "rebot-dm" { &dm } else { &generic };
-        let qualified = qualified_followers.contains(follower);
-
-        // Config legacy wins over default auto.
-        let r_cfg_leg = resolve_startup_owner(None, None, Some("legacy"), follower, cfg).unwrap();
-        assert_eq!(r_cfg_leg.effective, RtOwner::Legacy);
-        assert_eq!(r_cfg_leg.source, OwnerSource::Config);
-        assert_eq!(r_cfg_leg.reason, OwnerReason::ExplicitConfig);
-        assert!(!r_cfg_leg.reason.is_fallback());
-
-        // Env legacy wins over config executor.
-        let r_env_leg =
-            resolve_startup_owner(None, Some("legacy"), Some("executor"), follower, cfg).unwrap();
-        assert_eq!(r_env_leg.effective, RtOwner::Legacy);
-        assert_eq!(r_env_leg.source, OwnerSource::Env);
-        assert_eq!(r_env_leg.reason, OwnerReason::ExplicitEnv);
-
-        // CLI legacy wins over env executor and config executor.
-        let r_cli_leg = resolve_startup_owner(
-            Some("legacy"),
-            Some("executor"),
-            Some("executor"),
-            follower,
-            cfg,
-        )
-        .unwrap();
-        assert_eq!(r_cli_leg.effective, RtOwner::Legacy);
-        assert_eq!(r_cli_leg.source, OwnerSource::Cli);
-        assert_eq!(r_cli_leg.reason, OwnerReason::ExplicitCli);
-
-        // CLI auto wins over env legacy and config legacy.
-        let r_cli_auto =
-            resolve_startup_owner(Some("auto"), Some("legacy"), Some("legacy"), follower, cfg)
-                .unwrap();
-        assert_eq!(r_cli_auto.source, OwnerSource::Cli);
-        if qualified {
-            assert_eq!(r_cli_auto.effective, RtOwner::Executor);
-            assert_eq!(r_cli_auto.reason, OwnerReason::AutoQualified);
+    for follower in admitted {
+        let cfg = if follower == "rebot-dm" {
+            &dm
         } else {
-            assert_eq!(r_cli_auto.effective, RtOwner::Legacy);
-            assert_eq!(r_cli_auto.reason, OwnerReason::AutoFallbackUnqualifiedFollower);
-        }
+            &generic
+        };
+        let default = resolve_startup_owner(None, None, None, follower, cfg).unwrap();
+        assert_eq!(default.requested, RequestedRtOwner::Auto);
+        assert_eq!(default.source, OwnerSource::Default);
+        assert_eq!(default.effective, RtOwner::Executor);
+        assert_eq!(default.reason, OwnerReason::AutoQualified);
+        assert!(!default.reason.is_fallback());
 
-        // Env auto wins over config legacy.
-        let r_env_auto =
-            resolve_startup_owner(None, Some("auto"), Some("legacy"), follower, cfg).unwrap();
-        assert_eq!(r_env_auto.source, OwnerSource::Env);
-        if qualified {
-            assert_eq!(r_env_auto.effective, RtOwner::Executor);
-            assert_eq!(r_env_auto.reason, OwnerReason::AutoQualified);
-        } else {
-            assert_eq!(r_env_auto.effective, RtOwner::Legacy);
-            assert_eq!(r_env_auto.reason, OwnerReason::AutoFallbackUnqualifiedFollower);
-        }
+        let alias = resolve_startup_owner(None, None, Some("legacy"), follower, cfg).unwrap();
+        assert_eq!(alias.effective, RtOwner::Executor);
+        assert_eq!(alias.source, OwnerSource::Config);
+        assert_eq!(alias.reason, OwnerReason::ExplicitConfig);
+        assert_eq!(alias.alias_reason, Some("saved_legacy"));
+        assert!(!alias.reason.is_fallback());
 
-        // Explicit executor via CLI, env, or config:
-        // - succeeds on qualified followers with explicit reason;
-        // - REFUSED with clear error on every unqualified follower!
-        for (cli, env, conf, expect_reason) in [
-            (Some("executor"), Some("legacy"), Some("legacy"), OwnerReason::ExplicitCli),
-            (None, Some("executor"), Some("legacy"), OwnerReason::ExplicitEnv),
-            (None, None, Some("executor"), OwnerReason::ExplicitConfig),
+        for (cli, env, source) in [
+            (None, Some("legacy"), OwnerSource::Env),
+            (Some("legacy"), Some("executor"), OwnerSource::Cli),
         ] {
-            let res = resolve_startup_owner(cli, env, conf, follower, cfg);
-            if qualified {
-                let ok = res.unwrap();
-                assert_eq!(ok.effective, RtOwner::Executor);
-                assert_eq!(ok.reason, expect_reason);
-                assert!(ok.fallback_detail.is_none());
-            } else {
-                let err = res.unwrap_err();
-                assert!(err.contains(follower), "refusal must name {follower}: {err}");
-            }
+            let error =
+                resolve_startup_owner(cli, env, Some("executor"), follower, cfg).unwrap_err();
+            assert!(
+                error.contains("Nothing was opened or sent to the arm"),
+                "{source:?}: {error}"
+            );
         }
+
+        for (cli, env, source) in [
+            (Some("auto"), Some("legacy"), OwnerSource::Cli),
+            (None, Some("auto"), OwnerSource::Env),
+        ] {
+            let result = resolve_startup_owner(cli, env, Some("legacy"), follower, cfg).unwrap();
+            assert_eq!(result.source, source);
+            assert_eq!(result.effective, RtOwner::Executor);
+            assert_eq!(result.reason, OwnerReason::AutoQualified);
+            assert_eq!(result.alias_reason, None);
+        }
+
+        let mit = resolve_startup_owner(None, None, None, follower, &mit_dm).unwrap();
+        assert_eq!(mit.effective, RtOwner::Executor);
+        assert_eq!(mit.reason, OwnerReason::AutoQualified);
+        assert!(!mit.reason.is_fallback());
     }
 
-    // 4. Explicit executor on MIT profile or over-MAX_DOF profile is refused across CLI/env/config.
-    for (cli, env, conf, label) in [
-        (Some("executor"), None, None, "--owner"),
-        (None, Some("executor"), None, "ARMD_RT_OWNER"),
-        (None, None, Some("executor"), "arm.armd_owner"),
+    for (cli, env, saved, reason) in [
+        (
+            Some("executor"),
+            Some("legacy"),
+            Some("legacy"),
+            OwnerReason::ExplicitCli,
+        ),
+        (
+            None,
+            Some("executor"),
+            Some("legacy"),
+            OwnerReason::ExplicitEnv,
+        ),
+        (None, None, Some("executor"), OwnerReason::ExplicitConfig),
     ] {
-        let err_mit = resolve_startup_owner(cli, env, conf, "rebot-dm", &mit_dm).unwrap_err();
-        assert!(err_mit.contains("MIT") && err_mit.contains(label), "{err_mit}");
-        let err_dof = resolve_startup_owner(cli, env, conf, "mock", &over_dof).unwrap_err();
-        assert!(err_dof.contains("DOF") && err_dof.contains(label), "{err_dof}");
+        for follower in admitted {
+            let result = resolve_startup_owner(cli, env, saved, follower, &mit_dm).unwrap();
+            assert_eq!(result.effective, RtOwner::Executor);
+            assert_eq!(result.reason, reason);
+            assert_eq!(result.alias_reason, None);
+        }
+        for follower in pending {
+            let error = resolve_startup_owner(cli, env, saved, follower, &generic).unwrap_err();
+            assert!(
+                error.contains("Nothing was opened or sent to the arm"),
+                "{follower}: {error}"
+            );
+        }
+        let error = resolve_startup_owner(cli, env, saved, "mock", &over_dof).unwrap_err();
+        assert!(error.contains("DOF"), "{error}");
     }
+    let error = resolve_startup_owner(None, None, None, "mock", &over_dof).unwrap_err();
+    assert!(error.contains("DOF"), "{error}");
 }
 
 #[tokio::test]
@@ -359,7 +304,10 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
                         return (obs, diag, tick);
                     }
                 }
-                assert!(Instant::now() < deadline, "timed out waiting for HTTP on port {port}");
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for HTTP on port {port}"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
@@ -378,21 +326,43 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         assert_eq!(tick["owner_reason"], "auto_qualified");
     }
 
-    // (b) Config arm.armd_owner="legacy" wins over default Auto.
+    // (b) Saved legacy is aliased to executor and the file stays byte-for-byte intact.
     {
-        let (_child, port, _logs) = spawn_armd_and_wait_port(
+        let (_child, port, logs) = spawn_armd_and_wait_port(
             &["--follower", "mock"],
             &[("ARMD_APP_CONFIG", app_cfg_legacy.to_str().unwrap())],
             &[],
         );
         let (obs, diag, tick) = fetch_owner_fields(port).await;
-        assert_eq!(obs["effective_owner"], "legacy");
+        assert_eq!(obs["effective_owner"], "executor");
         assert_eq!(obs["owner_reason"], "explicit_config");
-        assert_eq!(diag["effective_owner"], "legacy");
+        assert_eq!(diag["effective_owner"], "executor");
         assert_eq!(diag["owner_reason"], "explicit_config");
-        assert_eq!(tick["owner_mode"], "legacy");
-        assert_eq!(tick["effective_owner"], "legacy");
+        assert_eq!(tick["owner_mode"], "executor");
+        assert_eq!(tick["effective_owner"], "executor");
         assert_eq!(tick["owner_reason"], "explicit_config");
+        let status: Value = client
+            .get(format!("http://127.0.0.1:{port}/api/v1/owner/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["alias_reason"], "saved_legacy");
+        assert_eq!(
+            std::fs::read_to_string(&app_cfg_legacy).unwrap(),
+            r#"{"arm":{"armd_owner":"legacy"}}"#
+        );
+        let joined = logs.lock().unwrap().join("\n");
+        assert!(
+            joined.lines().any(|line| {
+                line.contains("WARN")
+                    && line.contains(app_cfg_legacy.to_str().unwrap())
+                    && line.contains("arm.armd_owner")
+            }),
+            "{joined}"
+        );
     }
 
     // (c) Env ARMD_RT_OWNER="executor" beats config arm.armd_owner="legacy".
@@ -414,83 +384,72 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         assert_eq!(tick["owner_reason"], "explicit_env");
     }
 
-    // (d) CLI --owner legacy beats env ARMD_RT_OWNER=executor and config arm.armd_owner=executor.
-    {
-        let (_child, port, _logs) = spawn_armd_and_wait_port(
-            &["--follower", "mock", "--owner", "legacy"],
+    // (d) CLI and env legacy win by precedence and then refuse before opening.
+    let expected_legacy_refusal = "`--owner legacy` is not available: armd 1.6.3 runs every arm on the real-time executor. Remove `--owner legacy` / unset `ARMD_RT_OWNER`. Nothing was opened or sent to the arm.";
+    let missing_can = "no_such_can_legacy";
+    for (owner_args, env) in [(vec!["--owner", "legacy"], "executor"), (vec![], "legacy")] {
+        let mut args = vec!["--follower", "rebot-dm", "--follower-port", missing_can];
+        args.extend(owner_args);
+        let error = run_armd_expect_fail(
+            &args,
             &[
                 ("ARMD_APP_CONFIG", app_cfg_exec.to_str().unwrap()),
-                ("ARMD_RT_OWNER", "executor"),
+                ("ARMD_RT_OWNER", env),
+            ],
+        );
+        assert!(error.contains(expected_legacy_refusal), "{error}");
+        assert!(!error.contains(missing_can), "{error}");
+    }
+
+    // (e) Auto admits MIT profiles onto the executor.
+    {
+        let (_child, port, _logs) = spawn_armd_and_wait_port(
+            &[
+                "--follower",
+                "mock",
+                "--config",
+                mit_profile.to_str().unwrap(),
             ],
             &[],
-        );
-        let (obs, diag, tick) = fetch_owner_fields(port).await;
-        assert_eq!(obs["effective_owner"], "legacy");
-        assert_eq!(obs["owner_reason"], "explicit_cli");
-        assert_eq!(diag["effective_owner"], "legacy");
-        assert_eq!(diag["owner_reason"], "explicit_cli");
-        assert_eq!(tick["effective_owner"], "legacy");
-        assert_eq!(tick["owner_reason"], "explicit_cli");
-    }
-
-    // (e) Omitted owner on MIT-configured profile -> Auto falls back to legacy with one log line naming reason.
-    {
-        let (_child, port, logs) = spawn_armd_and_wait_port(
-            &["--follower", "mock", "--config", mit_profile.to_str().unwrap()],
-            &[],
             &[],
         );
         let (obs, diag, tick) = fetch_owner_fields(port).await;
-        assert_eq!(obs["effective_owner"], "legacy");
-        assert_eq!(obs["owner_reason"], "auto_fallback_mit_profile");
-        assert_eq!(diag["effective_owner"], "legacy");
-        assert_eq!(diag["owner_reason"], "auto_fallback_mit_profile");
-        assert_eq!(tick["effective_owner"], "legacy");
-        assert_eq!(tick["owner_reason"], "auto_fallback_mit_profile");
-        let joined = logs.lock().unwrap().join("\n");
-        let fallback_lines: Vec<&str> = joined
-            .lines()
-            .filter(|l| l.contains("Startup owner auto resolved to legacy"))
-            .collect();
-        assert_eq!(
-            fallback_lines.len(),
-            1,
-            "expected exactly one fallback log line, got:\n{joined}"
-        );
-        assert!(
-            fallback_lines[0].contains("auto_fallback_mit_profile")
-                && fallback_lines[0].contains("MIT"),
-            "fallback log line must name reason: {}",
-            fallback_lines[0]
-        );
+        assert_eq!(obs["effective_owner"], "executor");
+        assert_eq!(obs["owner_reason"], "auto_qualified");
+        assert_eq!(diag["effective_owner"], "executor");
+        assert_eq!(diag["owner_reason"], "auto_qualified");
+        assert_eq!(tick["effective_owner"], "executor");
+        assert_eq!(tick["owner_reason"], "auto_qualified");
     }
 
-    // (f) Explicit executor refused on ineligible followers & MIT profiles before opening hardware.
-    for follower in ["so-arm101", "so-arm100", "rebot-rs", "fashionstar", "star-arm102", "sim"] {
-        let err_cli = run_armd_expect_fail(&["--follower", follower, "--owner", "executor"], &[]);
-        assert!(err_cli.contains(follower), "CLI refusal must name {follower}: {err_cli}");
-
-        let err_env = run_armd_expect_fail(&["--follower", follower], &[("ARMD_RT_OWNER", "executor")]);
-        assert!(err_env.contains(follower), "env refusal must name {follower}: {err_env}");
-
-        let err_cfg = run_armd_expect_fail(
-            &["--follower", follower],
-            &[("ARMD_APP_CONFIG", app_cfg_exec.to_str().unwrap())],
-        );
-        assert!(err_cfg.contains(follower), "config refusal must name {follower}: {err_cfg}");
-    }
-    let err_mit_dm = run_armd_expect_fail(
-        &[
+    // (f) Pending adapters are refused before serial open under explicit selection too.
+    let absent_serial = tmp.path().join("missing-serial");
+    for follower in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
+        let args = [
             "--follower",
-            "rebot-dm",
-            "--config",
-            mit_profile.to_str().unwrap(),
-            "--owner",
-            "executor",
-        ],
-        &[],
-    );
-    assert!(err_mit_dm.contains("MIT"), "MIT explicit executor refusal: {err_mit_dm}");
+            follower,
+            "--follower-port",
+            absent_serial.to_str().unwrap(),
+        ];
+        for (args, envs) in [
+            ([args.as_slice(), &["--owner", "executor"]].concat(), vec![]),
+            (args.to_vec(), vec![("ARMD_RT_OWNER", "executor")]),
+            (
+                args.to_vec(),
+                vec![("ARMD_APP_CONFIG", app_cfg_exec.to_str().unwrap())],
+            ),
+        ] {
+            let error = run_armd_expect_fail(&args, &envs);
+            assert!(
+                error.contains("Nothing was opened or sent to the arm"),
+                "{follower}: {error}"
+            );
+            assert!(
+                !error.contains(absent_serial.to_str().unwrap()),
+                "{follower}: {error}"
+            );
+        }
+    }
 
     // (f2) Invalid saved arm.armd_owner (e.g. typo "legcay") fails closed before opening hardware
     // instead of silently falling through to Auto -> executor.
@@ -510,7 +469,12 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
     #[cfg(target_os = "linux")]
     {
         let out_dm = run_armd_expect_fail(
-            &["--follower", "rebot-dm", "--follower-port", "no_such_can_owner_auto"],
+            &[
+                "--follower",
+                "rebot-dm",
+                "--follower-port",
+                "no_such_can_owner_auto",
+            ],
             &[],
         );
         assert!(
@@ -522,7 +486,7 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
             "rebot-dm without MIT must not fall back to legacy under Auto:\n{out_dm}"
         );
 
-        // With MIT profile, omitted owner on rebot-dm logs the MIT fallback reason before CAN open.
+        // With MIT profile, omitted owner on rebot-dm also resolves to executor before CAN open.
         let out_dm_mit = run_armd_expect_fail(
             &[
                 "--follower",
@@ -535,13 +499,12 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
             &[],
         );
         assert!(
-            out_dm_mit.contains("Startup owner auto resolved to legacy (reason=auto_fallback_mit_profile)"),
-            "expected MIT fallback log line on rebot-dm:\n{out_dm_mit}"
+            out_dm_mit.contains("Startup owner resolved: effective=executor reason=auto_qualified follower=rebot-dm"),
+            "expected executor for the MIT profile on rebot-dm:\n{out_dm_mit}"
         );
     }
 
-    // (h) Omitted owner on unqualified hardware follower logs unqualified-follower fallback before serial open.
-    let absent_serial = tmp.path().join("missing-serial");
+    // (h) Omitted owner on a pending adapter is refused before serial open.
     let out_so101 = run_armd_expect_fail(
         &[
             "--follower",
@@ -552,8 +515,8 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         &[],
     );
     assert!(
-        out_so101.contains("Startup owner auto resolved to legacy (reason=auto_fallback_unqualified_follower)"),
-        "expected unqualified follower fallback log line on so-arm101:\n{out_so101}"
+        out_so101.contains("Nothing was opened or sent to the arm"),
+        "expected pre-open Feetech refusal on so-arm101:\n{out_so101}"
     );
 
     // (i) Forced OWNER_FAILED on mock: GET / and GET /api/v1/owner/status remain 200 OK while
@@ -573,15 +536,16 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         let owner_st: Value = status_resp.json().await.unwrap();
         assert_eq!(owner_st["effective_owner"], "failed");
         assert_eq!(owner_st["owner_state"], "failed");
-        assert_eq!(owner_st["owner_reason"], "startup_failed_detached_safe_hold");
-        assert_eq!(owner_st["is_fallback"], true);
-        assert!(
-            !owner_st["legacy_only_routes"]["ws"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v == "/api/v1/action/gripper_calibrate")
+        assert_eq!(
+            owner_st["owner_reason"],
+            "startup_failed_detached_safe_hold"
         );
+        assert_eq!(owner_st["is_fallback"], true);
+        assert!(!owner_st["legacy_only_routes"]["ws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "/api/v1/action/gripper_calibrate"));
 
         let index_resp = client
             .get(format!("http://127.0.0.1:{port}/"))
@@ -596,17 +560,21 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(r.status(), 503, "{gated} must return 503 under OWNER_FAILED");
+            assert_eq!(
+                r.status(),
+                503,
+                "{gated} must return 503 under OWNER_FAILED"
+            );
             let body = r.text().await.unwrap();
             assert!(body.contains("EXECUTOR_UNAVAILABLE"), "{gated}: {body}");
         }
     }
 
-    // (j) Forced startup_fallback on mock: GET /api/v1/owner/status reports legacy + startup_fallback_to_legacy.
+    // (j) The synthetic detached fixture reports the failed state without a retained writer.
     {
         let (_child, port, _logs) = spawn_armd_and_wait_port(
-            &["--follower", "mock"],
-            &[("ARMD_MOCK_TEST_OWNER_MODE", "startup_fallback")],
+            &["--follower", "mock", "--owner", "executor"],
+            &[("ARMD_MOCK_TEST_OWNER_MODE", "failed")],
             &[],
         );
         let owner_st: Value = client
@@ -617,15 +585,24 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
             .json()
             .await
             .unwrap();
-        assert_eq!(owner_st["effective_owner"], "legacy");
-        assert_eq!(owner_st["owner_state"], "legacy");
-        assert_eq!(owner_st["owner_reason"], "startup_fallback_to_legacy");
+        assert_eq!(owner_st["effective_owner"], "failed");
+        assert_eq!(owner_st["owner_state"], "failed");
+        assert_eq!(
+            owner_st["owner_reason"],
+            "startup_failed_detached_safe_hold"
+        );
         assert_eq!(owner_st["is_fallback"], true);
+        assert_eq!(owner_st["detached_safe_hold"], false);
     }
 
     // (k) ARMD_MOCK_TEST_OWNER_MODE is refused on any non-mock follower.
     let err_non_mock = run_armd_expect_fail(
-        &["--follower", "so-arm101", "--follower-port", absent_serial.to_str().unwrap()],
+        &[
+            "--follower",
+            "rebot-dm",
+            "--follower-port",
+            "no_such_can_owner_auto",
+        ],
         &[("ARMD_MOCK_TEST_OWNER_MODE", "failed")],
     );
     assert!(
@@ -638,7 +615,8 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
 fn cockpit_owner_badge_shows_in_expert_and_only_on_fallback_in_simple() {
     let html = include_str!(concat!(env!("OUT_DIR"), "/cockpit/index.html"));
     assert!(html.contains("<button type=\"button\" class=\"sc-status-badge plain\" id=\"owner-badge\" hidden></button>"));
-    assert!(html.contains("body.ui-simple #owner-badge:not(.is-fallback) { display: none !important; }"));
+    assert!(html
+        .contains("body.ui-simple #owner-badge:not(.is-fallback) { display: none !important; }"));
     assert!(html.contains("function renderOwnerStatus()"));
     for reason in [
         "default",
@@ -660,7 +638,11 @@ fn cockpit_owner_badge_shows_in_expert_and_only_on_fallback_in_simple() {
     }
 
     // Execute the exact JS helper extracted from index.html when Node is available.
-    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let start = html
             .find("function isValidEffectiveOwner(")
             .expect("isValidEffectiveOwner present");
@@ -683,23 +665,26 @@ badge.classList = {{ contains(c) {{ return badge.className.split(/\s+/).includes
 const banner = mkEl();
 const bannerTitle = mkEl();
 const bannerSub = mkEl();
+const aliasNotice = mkEl();
+const adapterNotice = mkEl();
 const S = {{ obs: null, ownerDiag: null }};
 let liveFlag = true;
 const isLive = () => liveFlag;
-const $ = (id) => ({{ 'owner-badge': badge, 'owner-banner': banner, 'owner-banner-title': bannerTitle, 'owner-banner-sub': bannerSub }}[id] || null);
+const $ = (id) => ({{ 'owner-badge': badge, 'owner-banner': banner, 'owner-banner-title': bannerTitle, 'owner-banner-sub': bannerSub, 'owner-alias-notice': aliasNotice, 'owner-adapter-notice': adapterNotice }}[id] || null);
 const setText = (el, v) => {{ if (el) el.textContent = v; }};
 const setCls = (el, v) => {{ if (el) el.className = v; }};
 const toast = (msg, kind) => {{ lastToast = {{ msg, kind }}; }};
 const apiCalls = [];
-const api = async (path) => {{
-  apiCalls.push(path);
-  return {{
+let statusFixture = {{
     effective_owner: 'failed',
     owner_state: 'failed',
     owner_reason: 'startup_failed_detached_safe_hold',
     detached_safe_hold: true,
     legacy_only_routes: {{ rest: ['/api/v1/diagnostics/power'], ws: ['/api/v1/action/gripper_calibrate'] }},
-  }};
+}};
+const api = async (path) => {{
+  apiCalls.push(path);
+  return statusFixture;
 }};
 const dict = {{
   'owner.badge.executor': 'RT',
@@ -719,12 +704,8 @@ const dict = {{
   'owner.reason.startup_fallback_to_legacy': 'startup fallback',
   'owner.reason.startup_failed_detached_safe_hold': 'detached safe hold',
   'owner.banner.failed.title': 'RT executor failed to start (SAFE-HOLD)',
-  'owner.banner.failed.sub': 'Cause: {{reason}}. Set arm.armd_owner=legacy and restart.',
+  'owner.banner.failed.sub': 'Cause: {{reason}}. Inspect armd logs and restart.',
   'owner.banner.failed.sub_generic': 'Cause: {{reason}}. Restart armd.',
-  'owner.banner.startup_fallback.title': 'RT executor failed to start; fell back to legacy holding: {{reason}}',
-  'owner.banner.startup_fallback.sub': 'Inspect armd logs or set arm.armd_owner=legacy.',
-  'owner.banner.auto_fallback.title': 'Auto fallback to legacy: {{reason}}',
-  'owner.banner.auto_fallback.sub': 'Use a qualified profile for RT executor.',
   'owner.legacy_only.generic': 'Requires legacy mode.',
 }};
 const t = (k, p) => {{
@@ -753,56 +734,48 @@ function assert(cond, msg) {{ if (!cond) {{ console.error(msg); process.exit(1);
     'non-LegacyOnly route must not be blocked on executor'
   );
 
-  // 2. Explicit legacy: shown in expert, NOT marked is-fallback, banner hidden, LegacyOnly allowed.
-  S.obs = {{ effective_owner: 'legacy', owner_reason: 'explicit_cli' }};
-  renderOwnerStatus();
-  assert(badge.hidden === false, 'explicit legacy badge must be unhidden');
-  assert(badge.textContent === 'Legacy', 'explicit legacy text: ' + badge.textContent);
-  assert(!badge.className.includes('is-fallback'), 'explicit legacy must not be is-fallback');
-  assert(banner.hidden === true, 'explicit legacy must hide owner banner');
+  // Saved legacy renders the executor badge and exposes the deprecation notice.
+  const detached = statusFixture;
+  statusFixture = {{ effective_owner: 'executor', owner_reason: 'explicit_config', alias_reason: 'saved_legacy' }};
+  S.obs = null;
+  await loadOwnerDiagnostics();
+  assert(badge.hidden === false && badge.textContent === 'RT', 'saved alias uses executor badge');
+  assert(!badge.className.includes('is-fallback'), 'saved alias is a normal executor');
+  assert(banner.hidden === true, 'saved alias has no failure banner');
+  assert(aliasNotice.hidden === false, 'saved alias notice must be visible');
+  assert(adapterNotice.hidden === true, 'adapter notice requires reported qualification warning');
   assert(
     legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only') === null,
-    'gripper_calibrate must be enabled on legacy'
+    'gripper_calibrate must be enabled with saved executor alias'
   );
-
-  // 3. Auto fallback to legacy (MIT): badge is-fallback + is-warn AND banner visible with cause + next step.
-  S.obs = {{ effective_owner: 'legacy', owner_reason: 'auto_fallback_mit_profile' }};
-  renderOwnerStatus();
-  assert(badge.hidden === false, 'fallback badge must be unhidden');
-  assert(badge.textContent === 'Legacy · fallback', 'fallback text: ' + badge.textContent);
-  assert(badge.className.includes('is-fallback') && badge.className.includes('is-warn'), 'fallback classes: ' + badge.className);
-  assert(badge.title.includes('mit fallback'), 'fallback title: ' + badge.title);
-  assert(banner.hidden === false && bannerTitle.textContent.includes('mit fallback'), 'auto fallback banner must show');
-  badge.on_click();
-  assert(lastToast && lastToast.kind === 'warn' && lastToast.msg.includes('mit fallback'), 'click must surface reason via toast');
-
-  // 4. Startup DRV-F1 fallback to legacy: badge + startup fallback banner visible.
-  S.obs = {{ effective_owner: 'legacy', owner_reason: 'startup_fallback_to_legacy' }};
-  renderOwnerStatus();
-  assert(badge.className.includes('is-fallback') && badge.className.includes('is-warn'), 'startup fallback classes: ' + badge.className);
-  assert(banner.hidden === false && bannerTitle.textContent.includes('startup fallback'), 'startup fallback banner title: ' + bannerTitle.textContent);
-  assert(bannerSub.textContent.includes('arm.armd_owner'), 'startup fallback banner must include next step');
 
   // 5. Detached SAFE-HOLD failed owner with NO observation (OWNER_FAILED rejects /observation & /diagnostics):
   //    loadOwnerDiagnostics() fetches /api/v1/owner/status and renders failed badge + danger banner.
   S.obs = null;
   S.ownerDiag = null;
+  statusFixture = detached;
+  statusFixture.startup_notice = 'Motor adapter not tested on hardware; torque state cannot be confirmed';
+  apiCalls.length = 0;
   await loadOwnerDiagnostics();
   assert(apiCalls[0] === '/api/v1/owner/status', 'must query /api/v1/owner/status first, got: ' + apiCalls[0]);
+  assert(aliasNotice.hidden === true, 'status refresh must clear saved alias notice');
+  assert(adapterNotice.hidden === false, 'qualification notice must stay visible during detached SAFE-HOLD');
   assert(badge.hidden === false, 'failed owner via owner/status must be unhidden');
   assert(badge.textContent === 'Owner · failed', 'failed text: ' + badge.textContent);
   assert(badge.className.includes('is-fallback') && badge.className.includes('is-warn'), 'failed classes: ' + badge.className);
   assert(badge.title.includes('detached safe hold'), 'failed title: ' + badge.title);
   assert(banner.hidden === false && banner.className.includes('is-danger'), 'failed banner must be visible danger');
   assert(banner.attrs.role === 'alert', 'failed banner must use role=alert');
-  assert(bannerSub.textContent.includes('detached safe hold') && bannerSub.textContent.includes('arm.armd_owner'), 'failed banner must explain cause + next step');
+  assert(bannerSub.textContent.includes('detached safe hold') && bannerSub.textContent.includes('logs'), 'failed banner must explain cause + next step');
+  badge.on_click();
+  assert(lastToast && lastToast.kind === 'warn' && lastToast.msg.includes('detached safe hold'), 'click must surface detached reason via toast');
 
   // 6. Dynamic capability-driven LegacyOnly gating: if armd migrates a route out of legacy_only_routes, gate lifts.
   S.obs = {{ effective_owner: 'executor', owner_reason: 'auto_qualified' }};
   S.ownerDiag = {{ effective_owner: 'executor', owner_reason: 'auto_qualified', legacy_only_routes: {{ rest: [], ws: [] }} }};
   assert(legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only') === null, 'gate must lift when route leaves legacy_only_routes');
 
-  // 7. Same-page recovery: cached failed S.ownerDiag must NOT override fresh live observations after restart into legacy or executor.
+  // 7. Same-page recovery: cached failed S.ownerDiag must NOT override fresh live observations after restart into executor.
   liveFlag = true;
   S.ownerDiag = {{
     effective_owner: 'failed',
@@ -810,16 +783,17 @@ function assert(cond, msg) {{ if (!cond) {{ console.error(msg); process.exit(1);
     detached_safe_hold: true,
     legacy_only_routes: {{ rest: ['/api/v1/diagnostics/power'], ws: ['/api/v1/action/gripper_calibrate'] }},
   }};
-  S.obs = {{ effective_owner: 'legacy', owner_reason: 'explicit_cli' }};
+  S.obs = {{ effective_owner: 'executor', owner_reason: 'auto_qualified' }};
   renderOwnerStatus();
-  assert(banner.hidden === true, 'recovery to live legacy must clear stale failed banner');
-  assert(badge.textContent === 'Legacy', 'recovery to live legacy badge: ' + badge.textContent);
-  assert(legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only') === null, 'recovery to live legacy must unblock stroke calibration');
+  assert(banner.hidden === true, 'recovery to live executor must clear stale failed banner');
+  assert(badge.textContent === 'RT', 'recovery to live executor badge: ' + badge.textContent);
+  S.ownerDiag = {{ effective_owner: 'executor', legacy_only_routes: {{ rest: [], ws: [] }} }};
+  assert(legacyOnlyRouteBlock('/api/v1/action/gripper_calibrate', 'gb.legacy_only') === null, 'recovered executor must use its refreshed route catalog');
 
   // 8. Same-page healthy -> OWNER_FAILED: once telemetry goes offline (liveFlag=false), refreshed failed ownerDiag wins over stale S.obs.
   liveFlag = false;
   S.obs = {{ effective_owner: 'executor', owner_reason: 'auto_qualified' }};
-  renderOwnerStatus();
+  await loadOwnerDiagnostics();
   assert(banner.hidden === false && banner.className.includes('is-danger'), 'offline stale obs must yield to failed ownerDiag');
   assert(badge.textContent === 'Owner · failed', 'offline failed badge: ' + badge.textContent);
   if (ownerDiagRetryTimer) clearTimeout(ownerDiagRetryTimer);

@@ -583,7 +583,7 @@ pub async fn get_owner_status(
         owner_reason: reason.as_str(),
         is_fallback: reason.is_fallback() || effective == crate::model::EffectiveOwner::Failed,
         detached_safe_hold: detached,
-        alias_reason: None,
+        alias_reason: source.and_then(|source| source.alias_reason),
         source_file: source.and_then(|source| source.file.clone()),
         source_key: source.and_then(|source| source.key),
         start_state: if start_state != StartState::Unclassified {

@@ -21,12 +21,9 @@ pub enum RtOwner {
 /// Requested startup owner before follower and profile eligibility resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RequestedRtOwner {
-    /// Automatic selection: `Executor` for qualified followers (`rebot-dm`, `mock`) and eligible
-    /// profiles, `Legacy` (logged with reason) otherwise.
+    /// Select the executor for admitted followers with eligible profiles.
     #[default]
     Auto,
-    /// Explicitly force the legacy supervisor-lock control loop.
-    Legacy,
     /// Explicitly require the synchronous RT executor (refused if follower or profile is ineligible).
     Executor,
 }
@@ -65,6 +62,7 @@ pub struct StartupOwnerSource {
     pub source: OwnerSource,
     pub file: Option<std::path::PathBuf>,
     pub key: Option<&'static str>,
+    pub alias_reason: Option<&'static str>,
 }
 
 impl StartupOwnerSource {
@@ -127,29 +125,31 @@ impl StartupOwnerSource {
             source: OwnerSource::Config,
             file: Some(path.to_owned()),
             key: Some(key),
+            alias_reason: None,
         })))
     }
 }
 
-/// Resolved startup owner decision, including effective owner, structured reason, and optional
-/// single-line fallback detail when `Auto` resolved to `Legacy`.
+/// Resolved startup owner and provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStartupOwner {
     pub requested: RequestedRtOwner,
     pub source: OwnerSource,
     pub effective: RtOwner,
     pub reason: crate::model::OwnerReason,
-    pub fallback_detail: Option<String>,
+    pub alias_reason: Option<&'static str>,
 }
+
+const LEGACY_OWNER_REFUSAL: &str = "`--owner legacy` is not available: armd 1.6.3 runs every arm on the real-time executor. Remove `--owner legacy` / unset `ARMD_RT_OWNER`. Nothing was opened or sent to the arm.";
 
 impl RequestedRtOwner {
     fn parse_with_label(raw: &str, label: &str) -> Result<Self, String> {
         match raw.trim() {
             "auto" => Ok(Self::Auto),
-            "legacy" => Ok(Self::Legacy),
+            "legacy" => Err(LEGACY_OWNER_REFUSAL.into()),
             "executor" => Ok(Self::Executor),
             other => Err(format!(
-                "{label} must be 'auto', 'legacy', or 'executor', got {other:?}"
+                "{label} must be 'auto' or 'executor', got {other:?}"
             )),
         }
     }
@@ -168,6 +168,9 @@ impl RequestedRtOwner {
             return Ok((Self::parse_with_label(raw, "ARMD_RT_OWNER")?, OwnerSource::Env));
         }
         if let Some(raw) = config_owner.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw == "legacy" {
+                return Ok((Self::Executor, OwnerSource::Config));
+            }
             return Ok((Self::parse_with_label(raw, "arm.armd_owner")?, OwnerSource::Config));
         }
         Ok((Self::Auto, OwnerSource::Default))
@@ -176,7 +179,6 @@ impl RequestedRtOwner {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Legacy => "legacy",
             Self::Executor => "executor",
         }
     }
@@ -189,7 +191,7 @@ impl RtOwner {
             Some(os) => match os.to_str() {
                 Some(s) => Self::from_var(Some(s)),
                 None => Err(
-                    "ARMD_RT_OWNER must be valid UTF-8 ('auto', 'legacy', or 'executor')".into(),
+                    "ARMD_RT_OWNER must be valid UTF-8 ('auto' or 'executor')".into(),
                 ),
             },
         }
@@ -199,9 +201,9 @@ impl RtOwner {
     pub fn from_var(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("auto") | Some("executor") => Ok(Self::Executor),
-            Some("legacy") => Ok(Self::Legacy),
+            Some("legacy") => Err(LEGACY_OWNER_REFUSAL.into()),
             Some(other) => Err(format!(
-                "ARMD_RT_OWNER must be 'auto', 'legacy', or 'executor', got {other:?}"
+                "ARMD_RT_OWNER must be 'auto' or 'executor', got {other:?}"
             )),
         }
     }
@@ -221,56 +223,32 @@ impl RtOwner {
     }
 }
 
-/// Whether `follower` is qualified to run under `RtOwner::Executor`.
+/// Whether this build admits the follower to the executor.
 pub fn is_executor_qualified_follower(follower: &str) -> bool {
-    matches!(follower, "mock" | "rebot-dm")
+    follower_admission(follower).is_ok()
 }
 
-/// Checks whether `config` is eligible for `RtOwner::Executor`.
-/// Returns `Err((reason, human_detail))` when the profile requires the legacy owner
-/// (MIT-configured profiles or DOF exceeding the RT mailbox limit).
-pub fn check_executor_profile_eligibility(
-    config: &crate::model::ArmConfig,
-) -> Result<(), (crate::model::OwnerReason, String)> {
-    if crate::mit::mit_joint_mask(config) != 0 {
-        return Err((
-            crate::model::OwnerReason::AutoFallbackMitProfile,
-            "MIT-configured profile (joint_tracking strategy 'mit') is not supported on the RT executor".into(),
-        ));
-    }
+/// Refuses profiles that exceed the executor mailbox capacity.
+pub fn check_executor_profile_eligibility(config: &crate::model::ArmConfig) -> Result<(), String> {
     if config.dof > crate::rt_core::mailbox::MAX_DOF {
-        return Err((
-            crate::model::OwnerReason::AutoFallbackDofLimit,
-            format!(
-                "profile DOF {} exceeds RT executor mailbox limit {}",
-                config.dof,
-                crate::rt_core::mailbox::MAX_DOF
-            ),
+        return Err(format!(
+            "Profile DOF {} exceeds the executor limit of {}. Select a supported profile. Nothing was opened or sent to the arm.",
+            config.dof, crate::rt_core::mailbox::MAX_DOF,
         ));
     }
     Ok(())
 }
 
-/// Startup owner admission gate for explicit `RtOwner::Executor` requests against a follower model:
-/// only qualified followers (`"rebot-dm"` and driverless `"mock"`) are permitted.
+/// Explicit owner admission for in-process fixtures that also exercise the legacy loop.
 pub fn validate_startup_owner(owner: RtOwner, follower: &str) -> Result<(), String> {
     match owner {
         RtOwner::Legacy => Ok(()),
-        RtOwner::Executor if is_executor_qualified_follower(follower) => Ok(()),
-        RtOwner::Executor => Err(format!(
-            "RT executor owner (--owner executor / ARMD_RT_OWNER=executor / arm.armd_owner=executor) is only qualified for '--follower rebot-dm' and '--follower mock' (got '--follower {follower}'); use '--owner legacy' or '--owner auto' until '{follower}' is qualified"
-        )),
+        RtOwner::Executor => follower_admission(follower).map_err(FollowerRefusal::into_message),
     }
 }
 
-/// Resolves the effective startup control-loop owner and reason with full precedence:
-/// CLI `--owner` > env `ARMD_RT_OWNER` > config `arm.armd_owner` > `Auto`.
-///
-/// - `Auto` selects `Executor` for qualified followers (`rebot-dm`, `mock`) with an eligible profile,
-///   and falls back to `Legacy` with a descriptive reason for unqualified followers (`so-arm101`,
-///   `so-arm100`, `rebot-rs`, `fashionstar`, `star-arm102`, `sim`, etc.), MIT-configured profiles,
-///   or profiles exceeding `MAX_DOF`.
-/// - An explicit `Executor` request on any ineligible follower or profile is refused with an error.
+/// Resolves an executor startup or refuses the selected follower or profile.
+/// CLI `--owner` > env `ARMD_RT_OWNER` > saved config > `Auto`.
 pub fn resolve_startup_owner(
     cli_owner: Option<&str>,
     env_owner: Option<&str>,
@@ -279,60 +257,19 @@ pub fn resolve_startup_owner(
     config: &crate::model::ArmConfig,
 ) -> Result<ResolvedStartupOwner, String> {
     let (requested, source) = RequestedRtOwner::resolve(cli_owner, env_owner, config_owner)?;
-    match requested {
-        RequestedRtOwner::Legacy => Ok(ResolvedStartupOwner {
-            requested,
-            source,
-            effective: RtOwner::Legacy,
-            reason: source.explicit_reason(),
-            fallback_detail: None,
-        }),
-        RequestedRtOwner::Executor => {
-            validate_startup_owner(RtOwner::Executor, follower)?;
-            if let Err((_, detail)) = check_executor_profile_eligibility(config) {
-                return Err(format!(
-                    "RT executor owner ({}=executor) refused: {detail}; use '--owner legacy' or '--owner auto'",
-                    source.as_str()
-                ));
-            }
-            Ok(ResolvedStartupOwner {
-                requested,
-                source,
-                effective: RtOwner::Executor,
-                reason: source.explicit_reason(),
-                fallback_detail: None,
-            })
-        }
-        RequestedRtOwner::Auto => {
-            if !is_executor_qualified_follower(follower) {
-                return Ok(ResolvedStartupOwner {
-                    requested,
-                    source,
-                    effective: RtOwner::Legacy,
-                    reason: crate::model::OwnerReason::AutoFallbackUnqualifiedFollower,
-                    fallback_detail: Some(format!(
-                        "follower '{follower}' is not qualified for the RT executor (qualified: rebot-dm, mock)"
-                    )),
-                });
-            }
-            if let Err((reason, detail)) = check_executor_profile_eligibility(config) {
-                return Ok(ResolvedStartupOwner {
-                    requested,
-                    source,
-                    effective: RtOwner::Legacy,
-                    reason,
-                    fallback_detail: Some(detail),
-                });
-            }
-            Ok(ResolvedStartupOwner {
-                requested,
-                source,
-                effective: RtOwner::Executor,
-                reason: crate::model::OwnerReason::AutoQualified,
-                fallback_detail: None,
-            })
-        }
-    }
+    follower_admission(follower).map_err(FollowerRefusal::into_message)?;
+    check_executor_profile_eligibility(config)?;
+    Ok(ResolvedStartupOwner {
+        requested,
+        source,
+        effective: RtOwner::Executor,
+        reason: match requested {
+            RequestedRtOwner::Auto => crate::model::OwnerReason::AutoQualified,
+            RequestedRtOwner::Executor => source.explicit_reason(),
+        },
+        alias_reason: (source == OwnerSource::Config && config_owner.map(str::trim) == Some("legacy"))
+            .then_some("saved_legacy"),
+    })
 }
 
 /// Adapter availability for the cutover preflight.
@@ -342,18 +279,47 @@ pub enum AdapterStatus {
     Pending,
 }
 
-/// Adapter availability by CLI follower name. Owner selection switches to this
-/// table in C8.
+/// Adapter availability by CLI follower name.
 pub const ADAPTER_STATUS: &[(&str, AdapterStatus)] = &[
     ("rebot-dm", AdapterStatus::Ready),
     ("sim", AdapterStatus::Ready),
     ("mock", AdapterStatus::Ready),
     ("so-arm100", AdapterStatus::Pending),
     ("so-arm101", AdapterStatus::Pending),
-    ("rebot-rs", AdapterStatus::Pending),
+    ("rebot-rs", AdapterStatus::Ready),
     ("fashionstar", AdapterStatus::Pending),
     ("star-arm102", AdapterStatus::Pending),
 ];
+
+#[derive(Debug)]
+pub enum FollowerRefusal {
+    Pending(String),
+    Unknown(String),
+}
+
+impl FollowerRefusal {
+    fn into_message(self) -> String {
+        match self {
+            Self::Pending(message) | Self::Unknown(message) => message,
+        }
+    }
+}
+
+/// Refuse pending and unknown followers before acquiring any startup transport.
+pub fn follower_admission(follower: &str) -> Result<(), FollowerRefusal> {
+    use AdapterStatus::{Pending, Ready};
+    match ADAPTER_STATUS.iter().find(|(name, _)| *name == follower) {
+        Some((_, Ready)) => Ok(()),
+        Some(("fashionstar" | "star-arm102", Pending)) => Err(FollowerRefusal::Pending(
+            "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device."
+                .into(),
+        )),
+        Some((_, Pending)) => Err(FollowerRefusal::Pending(format!(
+            "Follower `{follower}` cannot start: this armd build has no real-time adapter for its driver, and the legacy control loop is not available in 1.6.3. Nothing was opened or sent to the arm. Fix: install an armd build that supports `{follower}`, or keep rebot-armd 1.6.2 on this device."
+        ))),
+        None => Err(FollowerRefusal::Unknown(format!("Unknown follower model: {follower}"))),
+    }
+}
 
 /// Reasons a constructed driver cannot be admitted to the executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

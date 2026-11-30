@@ -1,6 +1,6 @@
 //! Persist-before-commit configuration writes of the WS command path (PR C / A8).
 //!
-//! Both `RtOwner::Legacy` and `RtOwner::Executor` share the same off-thread prepare +
+//! Both the legacy fixture and the executor share the same off-thread prepare +
 //! owner-side `ReserveConfig -> rename_only -> PersistedConfig -> ActivateConfig -> sync_parent_dir`
 //! pipeline in [`crate::rt_core::requests::config`]:
 //! - Preparation, JSON parsing, FK, `EvalBufs` construction, and file serialization run

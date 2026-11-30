@@ -1014,6 +1014,8 @@ async function loadOwnerDiagnostics() {
         effective_owner: d.effective_owner,
         owner_state: typeof d.owner_state === 'string' ? d.owner_state : d.effective_owner,
         owner_reason: typeof d.owner_reason === 'string' ? d.owner_reason : '',
+        alias_reason: d.alias_reason,
+        startup_notice: d.startup_notice,
         detached_safe_hold: !!d.detached_safe_hold,
         writer_hung: !!d.writer_hung,
         writer_exited: d.safe_hold_state === 'exited',
@@ -1046,6 +1048,10 @@ async function loadOwnerDiagnostics() {
 function renderOwnerStatus() {
   const badge = $('owner-badge');
   const banner = $('owner-banner');
+  const aliasNotice = $('owner-alias-notice');
+  const adapterNotice = $('owner-adapter-notice');
+  if (aliasNotice) aliasNotice.hidden = S.ownerDiag?.alias_reason !== 'saved_legacy';
+  if (adapterNotice) adapterNotice.hidden = !S.ownerDiag?.startup_notice;
   const { owner, reason, detachedSafeHold } = effectiveOwnerState();
   const writerFault = S.ownerDiag?.writer_hung ? "hung" : S.ownerDiag?.writer_exited ? "exited" : null;
   if (!owner) {
@@ -1093,13 +1099,6 @@ function renderOwnerStatus() {
       banner.setAttribute('role', 'status');
       setText($('owner-banner-title'), t('owner.banner.transferring.title'));
       setText($('owner-banner-sub'), t('owner.banner.transferring.sub', { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
-    } else if (owner === 'legacy' && isOwnerFallbackReason(reason)) {
-      banner.hidden = false;
-      setCls(banner, 'owner-banner');
-      banner.setAttribute('role', 'status');
-      const isStartup = reason === 'startup_fallback_to_legacy';
-      setText($('owner-banner-title'), t(isStartup ? 'owner.banner.startup_fallback.title' : 'owner.banner.auto_fallback.title', { reason: reasonTxt }));
-      setText($('owner-banner-sub'), t(isStartup ? 'owner.banner.startup_fallback.sub' : 'owner.banner.auto_fallback.sub') + (isStartup ? '' : ' ' + t('owner.shutdown.warning')));
     } else {
       banner.hidden = true;
     }
