@@ -520,7 +520,7 @@ async fn submit_prepared_executor_ws(
     original_submit_deadline: Option<Instant>,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
-    use crate::rt_core::broker::{AdmitError, ClientId, Reply};
+    use crate::rt_core::broker::{AdmitError, ClientId, CommandRefusalDetail, Reply};
     use crate::rt_core::ops::PlanSlot;
     use crate::rt_core::reply_router::{ExternalDestinationPolicy, ExternalSubmitError};
     use crate::rt_core::requests::actions::{
@@ -778,7 +778,9 @@ async fn submit_prepared_executor_ws(
                     .flatten();
                 let lims = sup.hub().prep_env().map(|e| e.config.limits.clone());
                 return Err(ActionRefusal::new(code)
-                    .into_arm_error_with_workspace(cur_epoch, detail, lims.as_deref(), ws_detail));
+                    .into_arm_error_with_workspace(cur_epoch, detail.and_then(CommandRefusalDetail::planning_limit),
+                        lims.as_deref(), ws_detail,
+                    ));
             }
             Ok(Ok(Ok(Reply::Terminal { .. } | Reply::Lease { .. }))) => {
                 drop(ack_guard);

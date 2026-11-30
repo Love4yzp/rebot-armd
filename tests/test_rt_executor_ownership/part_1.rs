@@ -873,7 +873,7 @@ impl CoreOps for OrderRecordingCore {
         d: &armd::rt_core::broker::Descriptor,
         slot: &armd::rt_core::requests::motion::PreparedMotionSlot,
         ctx: &armd::rt_core::ops::CommitCtx,
-    ) -> Result<Committed, &'static str> {
+    ) -> Result<Committed, armd::rt_core::ops::CommitRefusal> {
         self.log.lock().unwrap().push("commit_primitive");
         self.inner.commit_install_slot(d, slot, ctx)
     }

@@ -904,10 +904,10 @@ fn commit_boundaries_for_path_replay_jog_and_config_do_not_allocate_or_free() {
         let d_bad_path = desc(boot, 0, CommandKind::Install { plan: h_bad_path });
         let d_bad_tool = desc(boot, 0, CommandKind::Install { plan: h_bad_tool });
 
-        let c1 = fx.core.commit_install_slot(&d_stale_boot, &jog_slot, &ctx_ok).unwrap_err();
-        let c2 = fx.core.commit_install_slot(&d_zero_boot, &jog_slot, &ctx_ok).unwrap_err();
-        let c3 = fx.core.commit_install_slot(&d_ok, &jog_slot, &ctx_stopped).unwrap_err();
-        let c4 = fx.core.commit_install_slot(&d_ok, &stale_jog_slot, &ctx_ok).unwrap_err();
+        let c1 = fx.core.commit_install_slot(&d_stale_boot, &jog_slot, &ctx_ok).unwrap_err().code;
+        let c2 = fx.core.commit_install_slot(&d_zero_boot, &jog_slot, &ctx_ok).unwrap_err().code;
+        let c3 = fx.core.commit_install_slot(&d_ok, &jog_slot, &ctx_stopped).unwrap_err().code;
+        let c4 = fx.core.commit_install_slot(&d_ok, &stale_jog_slot, &ctx_ok).unwrap_err().code;
 
         let p1 = fx.core.commit_prepared_slot(&d_stale_boot, pr.pin(h_cart).unwrap(), &ctx_ok).unwrap_err();
         let p2 = fx.core.commit_prepared_slot(&d_ok, pr.pin(h_cart).unwrap(), &ctx_stopped).unwrap_err();

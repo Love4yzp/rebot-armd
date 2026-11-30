@@ -14,9 +14,9 @@ use crate::kinematics::WORKSPACE_EPS;
 use crate::model::{ArmConfig, JointLimit, WorkspacePolicy, MAX_MOTION_DOF};
 use crate::motion::{ActiveTrajectory, MotionError};
 use crate::power::{PowerBudget, PowerHold};
-use crate::rt_core::broker::{ActionId, BootId, Descriptor};
+use crate::rt_core::broker::{ActionId, BootId, CommandRefusalDetail, Descriptor};
 use crate::rt_core::mailbox::MAX_DOF;
-use crate::rt_core::ops::{CommitCtx, Committed, PlanSlot, Primitive};
+use crate::rt_core::ops::{CommitCtx, CommitRefusal, Committed, PlanSlot, Primitive};
 use crate::rt_core::publish::Snapshot;
 use crate::rt_core::scratch::copy_into;
 use crate::safety::{SafetyError, SafetyState};
@@ -860,8 +860,7 @@ pub(crate) fn verify_staged_hold_target(
     dof: usize,
     requested: &[f32; MAX_DOF],
     staged: &[f32; MAX_DOF],
-) -> Result<([f32; MAX_DOF], Option<usize>, Option<usize>), crate::rt_core::ops::CommitRefusal> {
-    use crate::rt_core::ops::CommitRefusal;
+) -> Result<([f32; MAX_DOF], Option<usize>, Option<usize>), CommitRefusal> {
     inner.safety.validate_motion_command(Some(stamp.admission.estop_epoch), &requested[..dof], &inner.config.limits)
         .map_err(|err| CommitRefusal::code(crate::rt_core::ops::static_code(err.into())))?;
     let mut effective = *requested;
@@ -921,7 +920,7 @@ pub fn verify_motion_freshness(inner: &SupervisorInner, slot: &PreparedMotionSlo
         }
     };
     let clamp = slot.kind == MotionKind::Park;
-    if inner.commanded_positions.len() != dof || inner.commanded_velocities.len() != dof { return Err(MotionInstallError::StartDrifted); }
+    if inner.commanded_positions.len() != dof || inner.commanded_velocities.len() != dof { return Err(MotionInstallError::PlanStale); }
     let mut eff_pos = [0.0f32; MAX_DOF];
     let (eff_dof, quiesce_macro_gripper) = if !clamp && dof <= MAX_DOF {
         inner.post_quiesce_commanded_positions(&mut eff_pos)
@@ -1306,7 +1305,15 @@ pub fn stage_home(slot: &mut PlanSlot, prepared: &PreparedMotionSlot) { stage_sl
 pub fn stage_park(slot: &mut PlanSlot, prepared: &PreparedMotionSlot) { stage_slot(slot, prepared, MotionKind::Park, None); }
 pub fn stage_park_continuation(slot: &mut PlanSlot, action_id: u64, prepared: &PreparedMotionSlot) { stage_slot(slot, prepared, MotionKind::Park, Some(action_id)); }
 
-fn commit_broker(inner: &mut SupervisorInner, d: &Descriptor, ctx: &CommitCtx, f: impl FnOnce(&mut SupervisorInner, AdmissionStamp, u64) -> Result<MotionInstalled, MotionInstallError>) -> Result<Committed, &'static str> {
+fn motion_commit_refusal(error: MotionInstallError) -> CommitRefusal {
+    let mut refusal = CommitRefusal::code(error.code());
+    if error == MotionInstallError::StartDrifted {
+        refusal.detail = Some(CommandRefusalDetail::StartDrifted);
+    }
+    refusal
+}
+
+fn commit_broker(inner: &mut SupervisorInner, d: &Descriptor, ctx: &CommitCtx, f: impl FnOnce(&mut SupervisorInner, AdmissionStamp, u64) -> Result<MotionInstalled, CommitRefusal>) -> Result<Committed, CommitRefusal> {
     inner.check_commit_for_motion(d, ctx)?;
     inner.sync_stop_generation(ctx.stop_generation);
     let stamp = AdmissionStamp::from_broker_conn(
@@ -1316,17 +1323,17 @@ fn commit_broker(inner: &mut SupervisorInner, d: &Descriptor, ctx: &CommitCtx, f
         d.stamp.client.0,
         d.stamp.request.0,
     );
-    let installed = f(inner, stamp, d.stamp.authority.epoch).map_err(MotionInstallError::code)?;
+    let installed = f(inner, stamp, d.stamp.authority.epoch)?;
     Ok(Committed::authorized(d, Some(ActionId(installed.action_id()))))
 }
 
-pub(crate) fn commit_install_slot(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
-    commit_broker(inner, d, ctx, |i, stamp, ep| install_jog_at(i, stamp, slot, None, Some(ep), true, ctx.boot, ctx.now))
+pub(crate) fn commit_install_slot(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+    commit_broker(inner, d, ctx, |i, stamp, ep| install_jog_at(i, stamp, slot, None, Some(ep), true, ctx.boot, ctx.now).map_err(motion_commit_refusal))
 }
-pub(crate) fn commit_home(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
-    commit_broker(inner, d, ctx, |i, stamp, ep| install_home_at(i, stamp, slot, None, Some(ep), true, ctx.boot, ctx.now))
+pub(crate) fn commit_home(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
+    commit_broker(inner, d, ctx, |i, stamp, ep| install_home_at(i, stamp, slot, None, Some(ep), true, ctx.boot, ctx.now).map_err(motion_commit_refusal))
 }
-pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
+pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
     let mut bounded = *slot;
     bounded.authority.deadline = bounded.authority.deadline.min(d.stamp.deadline);
     inner.check_commit_for_motion(d, ctx)?;
@@ -1345,7 +1352,14 @@ pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &Pr
     );
     let estop_generation = inner.estop_state.requested_count();
     let installed = install_park_at(inner, stamp, &bounded, None, Some(d.stamp.authority.epoch), true, ctx.boot, ctx.now)
-        .map_err(MotionInstallError::code)?;
+        .map_err(|error| {
+            // A deferred MIT park has no prepared trajectory start to compare.
+            if bounded.for_mit_deferral {
+                CommitRefusal::code(error.code())
+            } else {
+                motion_commit_refusal(error)
+            }
+        })?;
     if matches!(d.kind, crate::rt_core::broker::CommandKind::InstallPark { managed: true, .. }) {
         if let Some(cont) = inner.park_continuation.as_mut().filter(|c| c.action_id == installed.action_id()) {
             cont.broker = Some(crate::supervisor::ParkContinuationBinding {
@@ -1366,5 +1380,8 @@ pub(crate) fn commit_park_continuation(inner: &mut SupervisorInner, d: &Descript
     if inner.park_continuation.is_some_and(|c| c.action_id == action_id && c.broker.is_some()) {
         return Err("CONTINUATION_MISMATCH");
     }
-    commit_broker(inner, d, ctx, |i, _, ep| install_park_continuation_at(i, action_id, slot, None, Some(ep), true, ctx.boot, ctx.now))
+    commit_broker(inner, d, ctx, |i, _, ep| {
+        install_park_continuation_at(i, action_id, slot, None, Some(ep), true, ctx.boot, ctx.now)
+            .map_err(|error| CommitRefusal::code(error.code()))
+    }).map_err(|refusal| refusal.code)
 }

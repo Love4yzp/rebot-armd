@@ -1026,7 +1026,7 @@ fn driver_narrowing_empty_planning_range_never_faults_hard_limits() {
 /// `PlanningLimitViolationRt` diagnostics in each `Reply::Refused` without clobbering.
 #[test]
 fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
-    use armd::rt_core::broker::{Capacities, ClientId, Reply, Submit};
+    use armd::rt_core::broker::{Capacities, ClientId, CommandRefusalDetail, Reply, Submit};
     use armd::rt_core::ids::ArmId;
     use armd::rt_core::mailbox::MAX_DOF;
     use armd::rt_core::ops::{CoreOps, PlanSlot, Primitive, ReleaseEngine};
@@ -1147,10 +1147,10 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
         true
     });
     assert_eq!(replies.len(), 2, "expected 2 replies: {replies:?}");
-    let Reply::Refused { request: req1, code: c1, detail: Some(d1) } = replies[0] else {
+    let Reply::Refused { request: req1, code: c1, detail: Some(CommandRefusalDetail::PlanningLimit(d1)) } = replies[0] else {
         panic!("expected Refused with detail for r_j2, got {:?}", replies[0]);
     };
-    let Reply::Refused { request: req2, code: c2, detail: Some(d2) } = replies[1] else {
+    let Reply::Refused { request: req2, code: c2, detail: Some(CommandRefusalDetail::PlanningLimit(d2)) } = replies[1] else {
         panic!("expected Refused with detail for r_j3, got {:?}", replies[1]);
     };
     assert_eq!((req1, c1), (r_j2, "IK_UNREACHABLE"));
@@ -1190,7 +1190,7 @@ fn rt_broker_interleaved_refusals_preserve_per_request_diagnostics() {
         true
     });
     assert_eq!(cart_replies.len(), 1, "{cart_replies:?}");
-    let Reply::Refused { request: req_c, code: cc, detail: Some(dc) } = cart_replies[0] else {
+    let Reply::Refused { request: req_c, code: cc, detail: Some(CommandRefusalDetail::PlanningLimit(dc)) } = cart_replies[0] else {
         panic!("expected Refused with detail for Primitive::Prepared Cartesian, got {:?}", cart_replies[0]);
     };
     assert_eq!((req_c, cc), (r_cart, "IK_UNREACHABLE"));

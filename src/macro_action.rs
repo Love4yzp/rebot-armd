@@ -568,7 +568,7 @@ impl MacroCtx {
                                 Err(fail(self.timeout_code, self.timeout_message.clone()))
                             }
                             "IK_UNREACHABLE" => {
-                                let msg = if let Some(v) = detail {
+                                let msg = if let Some(crate::rt_core::broker::CommandRefusalDetail::PlanningLimit(v)) = detail {
                                     let lims = self.sup.hub().prep_env().map(|e| e.config.limits.clone());
                                     v.into_motion_error(lims.as_deref().unwrap_or(&[]), None).to_string()
                                 } else {
@@ -601,7 +601,7 @@ impl MacroCtx {
                                 Err(fail(self.timeout_code, self.timeout_message.clone()))
                             }
                             "IK_UNREACHABLE" => {
-                                let msg = if let Some(v) = detail {
+                                let msg = if let Some(crate::rt_core::broker::CommandRefusalDetail::PlanningLimit(v)) = detail {
                                     let lims = self.sup.hub().prep_env().map(|e| e.config.limits.clone());
                                     v.into_motion_error(lims.as_deref().unwrap_or(&[]), None).to_string()
                                 } else {

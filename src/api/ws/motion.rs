@@ -796,7 +796,7 @@ async fn submit_prepared_motion_executor_ws(
     retrying_bridge: bool,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
 ) -> ExecutorMotionSubmitOutcome {
-    use crate::rt_core::broker::{AdmitError, ClientId, Reply, Submit};
+    use crate::rt_core::broker::{AdmitError, ClientId, CommandRefusalDetail, Reply, Submit};
     use crate::rt_core::ops::PlanSlot;
     use crate::rt_core::reply_router::{ExternalDestinationPolicy, ExternalSubmitError};
     use crate::rt_core::requests::actions::ActionRefusal;
@@ -950,7 +950,7 @@ async fn submit_prepared_motion_executor_ws(
                 drop(ack_guard);
                 return ExecutorMotionSubmitOutcome::LiveBridgeStale;
             }
-            Ok(Ok(Ok(Reply::Refused { code: "START_DRIFTED", .. }))) => {
+            Ok(Ok(Ok(Reply::Refused { detail: Some(CommandRefusalDetail::StartDrifted), .. }))) => {
                 drop(ack_guard);
                 return ExecutorMotionSubmitOutcome::StartDrifted;
             }
@@ -1137,9 +1137,9 @@ pub(super) async fn handle_executor_ws_motion(
 
     let deadline = Instant::now() + req::DEFAULT_MOTION_PLAN_DEADLINE;
     let mut bridge_attempts = 0;
-    let mut bridge_authority = None;
+    let mut original_plan_identity = None;
     for attempt in 0..MAX_START_DRIFT_RETRIES {
-        if bridge_authority.is_some() {
+        if bridge_attempts > 0 {
             // A refusal is delivered after its release publishes. Wait for the next
             // feedback publication so a retry does not recertify the same stopped state.
             let seq = recv_supervisor.hub().published_seq();
@@ -1197,8 +1197,15 @@ pub(super) async fn handle_executor_ws_motion(
         plan_snap.authority.deadline = deadline;
 
         let identity = (plan_snap.authority.boot, plan_snap.workspace_revision, plan_snap.motion_config_revision);
-        if bridge_authority.is_some_and(|original| original != identity) {
-            break;
+        if *original_plan_identity.get_or_insert(identity) != identity {
+            return immediate(format_motion_reject_at(
+                latest.obs.epoch_id,
+                &reply_kind,
+                ArmError::Motion(crate::motion::MotionError::PlanStale(
+                    "executor boot or motion configuration changed while planning".into(),
+                ))
+                .into(),
+            ));
         }
         let config_revision = plan_snap.workspace_revision;
         let req_for_plan = request.clone();
@@ -1390,10 +1397,9 @@ pub(super) async fn handle_executor_ws_motion(
                 if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS || Instant::now() >= deadline {
                     break;
                 }
-                bridge_authority = Some(identity);
             }
             ExecutorMotionSubmitOutcome::StartDrifted
-                if bridge_authority.is_none()
+                if bridge_attempts == 0
                     && attempt + 1 < MAX_START_DRIFT_RETRIES
                     && Instant::now() <= deadline =>
             {

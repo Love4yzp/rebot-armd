@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use armd::rt_core::broker::{
-    AdmitError, Authority, BootId, Broker, Capacities, ClientId, ImmediateOp, Outcome, Reply, RequestId, Submit,
+    AdmitError, Authority, BootId, Broker, Capacities, ClientId, CommandRefusalDetail, ImmediateOp, Outcome, Reply, RequestId, Submit,
 };
 use armd::rt_core::ids::ArmId;
 use armd::rt_core::mailbox::{StreamId, Submitted, TargetAuthority, TargetFrame, TargetWriter, MAX_DOF};
@@ -779,7 +779,7 @@ fn a_motion_between_prepare_and_install_refuses_the_install_and_keeps_the_runnin
     let r3 = submit_install(&mut b, 3, auth(&fx), later(), quintic(&fx, -0.05, 1.0)).unwrap();
     assert!(matches!(fx.step().command, Some((r, Ok(2))) if r == r3));
     let got = replies(&mut b);
-    assert!(got.contains(&Reply::Refused { request: r2, code: "PLAN_STALE", detail: None }));
+    assert!(got.contains(&Reply::Refused { request: r2, code: "PLAN_STALE", detail: Some(CommandRefusalDetail::StartDrifted) }));
     assert!(got.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Superseded, .. } if *request == r1)), "{got:?}");
 }
 

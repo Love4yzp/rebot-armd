@@ -938,7 +938,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
             kind: CommandKind::Immediate(armd::rt_core::broker::ImmediateOp::Heartbeat),
         };
         assert_eq!(
-            inner.commit_install_slot(&sup_desc, &jog_slot, &ctx(now)).unwrap_err(),
+            inner.commit_install_slot(&sup_desc, &jog_slot, &ctx(now)).unwrap_err().code,
             "MOTION_BUSY"
         );
         assert!(inner.policy_run.is_some());
