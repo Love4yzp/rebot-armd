@@ -4,13 +4,16 @@
    /api/v1/calibration/mit_timeout with the backend's six TIMEOUT targets; armd's transaction stays authoritative.
    The banner only advises; the existing lease, PIN, Clear fault, Torque off and held Enable handlers act. */
 const MS_PATH = '/api/v1/calibration/mit_timeout';
-const MS_VERIFY_MS = 10000; // two sweep periods after a Restore terminal
 const MSR = { refusal: null, j7: null, op: null, confirm: false, fails: 0, seq: 0, scope: null, version: null, copiedAt: 0, copyFallback: false };
 const msField = () => (S.obs && S.obs.motor_settings && typeof S.obs.motor_settings === 'object' ? S.obs.motor_settings : null);
 const msObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 const msFlat = (r) => Object.assign({}, msObj(r && r.details), msObj(r));
-const msSweepAt = (f) => (f && f.watermark && Number.isFinite(f.watermark.sweep_start_uptime_ms) ? f.watermark.sweep_start_uptime_ms : null);
-const msHealthy = (f) => !!(f && (f.state === 'ok' || f.state === 'ready_to_enable'));
+// armd has no idle scan: evidence comes from Enable refusals (mismatch rows) and Restore readbacks. All stamps are
+// armd uptime in ms; `ready_to_enable` carries the oldest of the six matching readbacks.
+const msUp = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
+const msWm = (f) => msObj(f && f.watermark);
+const msHealthyAt = (f) => (f && f.state === 'ready_to_enable' ? msUp(msWm(f).oldest_sample_uptime_ms) : null);
+const msMismatchAt = (f) => (f && f.state === 'mismatch' ? msUp(msWm(f).last_mismatch_uptime_ms) : null);
 const msDriverGeneration = () => {
   const w = msField() && msField().watermark;
   return w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0 ? w.driver_generation : null;
@@ -21,7 +24,7 @@ const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.ep
 // a partial Restore latches a fault and advances the epoch, and the operator must still see its per-axis result.
 const msSameRun = (a, b) => !!(a && b && a.boot === b.boot && a.driverGeneration === b.driverGeneration);
 function msResetScope(scope = msScope()) {
-  MSR.refusal = null; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null;
+  MSR.refusal = null; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
   MSR.scope = scope;
 }
 // A new epoch discards live evidence (refusal, J7 refusal, confirmation); a new boot or driver generation also
@@ -29,7 +32,7 @@ function msResetScope(scope = msScope()) {
 function msSyncScope(scope = msScope()) {
   if (msSameScope(MSR.scope, scope)) return;
   if (!msSameRun(MSR.scope, scope)) { msResetScope(scope); return; }
-  MSR.refusal = null; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null;
+  MSR.refusal = null; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null; // armd resets evidence per epoch
   MSR.scope = scope;
 }
 
@@ -43,7 +46,8 @@ function msNoteRefusal(reply) {
     message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
     action: typeof d.recovery_action === 'string' ? d.recovery_action : '',
     joints: Array.isArray(d.joints) ? d.joints.map(String) : [], expected: msObj(d.expected), observed: msObj(d.observed),
-    sweepAt: msSweepAt(msField()), evidenceAt: null,
+    // Telemetry at or below this stamp predates the refusal (queued frames, an earlier Restore) and cannot retire it.
+    floor: Math.max(MSR.healthyAt ?? -1, MSR.op?.retiredAt ?? -1), evidenceAt: null,
   };
   msFetchVersion();
 }
@@ -53,16 +57,18 @@ function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('m
 function msNoteEnableFailed(reply) {
   const scope = msScope();
   msSyncScope(scope);
-  const m = msFlat(reply).ctrl_mode_readback_mismatch;
-  const joint = Number(m && m.joint), expected = Number(m && m.expected), observed = Number(m && m.observed);
-  MSR.j7 = joint === 7 && Number.isFinite(expected) && Number.isFinite(observed) && expected !== observed
-    ? { joint, expected, observed, scope } : null;
+  const m = msJ7(msFlat(reply).ctrl_mode_readback_mismatch);
+  MSR.j7 = m ? Object.assign(m, { scope }) : null;
+}
+// Typed J7 evidence only from integer register values (null or strings are not coerced to 0).
+function msJ7(m) {
+  if (!m || m.joint !== 7 || !Number.isSafeInteger(m.expected) || !Number.isSafeInteger(m.observed) || m.expected === m.observed) return null;
+  return { joint: 7, expected: m.expected, observed: m.observed };
 }
 function msJ7Fault() {
   const f = S.obs && S.obs.fault;
-  const m = f && msObj(f.details).ctrl_mode_readback_mismatch;
-  const joint = Number(m && m.joint), expected = Number(m && m.expected), observed = Number(m && m.observed);
-  if (joint === 7 && Number.isFinite(expected) && Number.isFinite(observed) && expected !== observed) return { joint, expected, observed };
+  const m = msJ7(f && msObj(f.details).ctrl_mode_readback_mismatch);
+  if (m) return m;
   return MSR.j7 && msSameScope(MSR.j7.scope, msScope()) ? MSR.j7 : null;
 }
 async function msFetchVersion() {
@@ -74,28 +80,11 @@ async function msFetchVersion() {
   } catch (_) {}
 }
 
-function msNormalizeTarget(names, countFor, requireFull) {
-  if (!Array.isArray(names) || (requireFull && names.length !== 6) || !names.length) return null;
-  const joints = [], counts = [];
-  for (const name of names) {
-    const m = /^(?:joint_|J)?([1-6])$/i.exec(String(name));
-    if (!m) return null;
-    const joint = Number(m[1]), count = countFor(name);
-    if (joints.includes(joint) || !Number.isSafeInteger(count) || count <= 0) return null;
-    joints.push(joint); counts.push(count);
-  }
-  if (!counts.every((v) => v === counts[0])) return null;
-  joints.sort((a, b) => a - b);
-  if (requireFull && joints.some((j, i) => j !== i + 1)) return null;
-  return { joints, counts: counts[0] };
-}
-// One normalizer owns both the complete observation descriptor and the explicit refusal subset.
+// armd publishes restore_target only for a complete, uniform J1..J6 profile; anything else fails closed.
 function msTarget() {
   const tg = msField() && msField().restore_target;
-  if (tg != null) return msNormalizeTarget(tg.joints, () => tg.timeout_counts, true);
-  const r = MSR.refusal;
-  if (GRIP !== 6 || !r || !r.joints.length) return null;
-  return msNormalizeTarget(r.joints, (name) => r.expected[name], false);
+  if (!tg || !Array.isArray(tg.joints) || tg.joints.length !== 6 || !tg.joints.every((j, i) => j === i + 1)) return null;
+  return Number.isSafeInteger(tg.timeout_counts) && tg.timeout_counts > 0 ? { joints: tg.joints.slice(), counts: tg.timeout_counts } : null;
 }
 
 // Advisory rest/torque evidence: server projection when present, else the schema's resting_pose tolerances.
@@ -126,16 +115,16 @@ function msEvidence() {
   return { torque, rest, joints, combined };
 }
 
-// Gate priority (first applicable): unsupported, stopped, busy, feedback_stale, off_rest, torque_on, ready.
+// Gate priority (first applicable): no_field (older armd), unsupported, stopped, busy, feedback_stale, off_rest,
+// torque_on, ready. Without the field armd gives no target or driver generation, so Restore cannot be verified.
 function msGate() {
   const f = msField();
-  if ((f && f.restore_gate === 'unsupported') || !msTarget()) return 'unsupported';
+  if (!f) return 'no_field';
+  if (f.restore_gate === 'unsupported' || !msTarget()) return 'unsupported';
   if (isStopped()) return 'stopped';
   if ((MSR.op && MSR.op.phase === 'pending') || S.state === 'Moving' || (S.obs && (S.obs.disable_pending || (S.obs.action && S.obs.action.state === 'running')))) return 'busy';
   if (!obsFresh()) return 'feedback_stale';
-  if (f) return f.restore_gate;
-  const ev = msEvidence();
-  return ev.rest === 'unknown' || ev.torque === 'unknown' ? 'feedback_stale' : ev.rest === 'off_rest' ? 'off_rest' : ev.torque === 'on' ? 'torque_on' : 'ready';
+  return f.restore_gate;
 }
 // Then the access order: control lease, operator PIN, confirmation.
 function msAccess() {
@@ -145,33 +134,30 @@ function msAccess() {
   return opLocked() ? 'pin' : 'ready';
 }
 
-// Precedence 1: a confirmed mismatch or a current refusal not yet retired by a newer all-match sweep or Restore.
+// Precedence 1: a mismatch or a current refusal not yet retired by newer matching readbacks or a Restore receipt.
 function msIncident() {
   const f = msField(), scope = msScope();
   if (isLive() && scope.epoch != null) msSyncScope(scope);
-  const op = MSR.op, at = msSweepAt(f);
-  if (op && op.phase === 'done' && op.terminalVerified && op.terminalFailure && !op.receiptReady
-    && msSameRun(op.scope, scope) && msHealthy(f) && at != null && at > op.retiredAt) {
-    op.retiredBySweep = true; op.receiptReady = true; op.displayPersistent = false;
-    if (MSR.refusal) MSR.refusal.resolved = true;
+  const op = MSR.op, r = MSR.refusal, healthyAt = msHealthyAt(f);
+  if (healthyAt != null) MSR.healthyAt = Math.max(MSR.healthyAt ?? -1, healthyAt);
+  const newerRefusal = !!(r && !r.resolved && op && r.id > op.id);
+  // A failed terminal whose rows all verified becomes a receipt only after readbacks taken after it retired.
+  if (op && op.phase === 'done' && op.terminalVerified && op.terminalFailure && !op.receiptReady && !newerRefusal
+    && msSameRun(op.scope, scope) && healthyAt != null && healthyAt > op.retiredAt) {
+    op.receiptReady = true; op.displayPersistent = false;
+    if (r && r.id < op.id) r.resolved = true;
   }
-  const r = MSR.refusal, watermark = f?.watermark;
   if (f && f.state === 'mismatch') {
-    const mismatchAt = msMismatchAt(f);
-    if (at == null && op?.receiptReady && op.retiredAt != null && msSameScope(op.scope, scope)
-      && mismatchAt != null && mismatchAt <= op.retiredAt) return false;
-    if (r && at == null && msSameScope(r.scope, scope) && Number.isSafeInteger(mismatchAt)) {
-      if (r.resolved && r.evidenceAt != null && mismatchAt <= r.evidenceAt) return false;
-      if (!r.resolved) r.evidenceAt = Math.max(r.evidenceAt ?? 0, mismatchAt);
-    }
+    const at = msMismatchAt(f);
+    // Queued telemetry from before this tab's Restore receipt; a newer refusal keeps the incident open.
+    if (!newerRefusal && op?.receiptReady && op.retiredAt != null && msSameScope(op.scope, scope) && at != null && at <= op.retiredAt) return false;
+    if (r && !r.resolved && msSameScope(r.scope, scope) && at != null && at > r.floor) r.evidenceAt = Math.max(r.evidenceAt ?? -1, at);
+    if (r && r.resolved && r.evidenceAt != null && at != null && at <= r.evidenceAt) return false;
     return true;
   }
   if (!r || r.resolved) return false;
-  const newerSweep = at != null && (r.sweepAt == null || at > r.sweepAt);
-  // A scan-free all-match proof must follow the same-scope, observed incident on all axes.
-  const newerReadbacks = at == null && r.evidenceAt != null && msSameScope(r.scope, scope)
-    && Number.isSafeInteger(watermark?.oldest_sample_uptime_ms) && watermark.oldest_sample_uptime_ms > r.evidenceAt;
-  if (msHealthy(f) && (newerSweep || newerReadbacks)) { r.resolved = true; return false; }
+  // Six matching readbacks newer than the refusal's own mismatch rows (from any client's Restore) retire it.
+  if (healthyAt != null && r.evidenceAt != null && msSameScope(r.scope, scope) && healthyAt > r.evidenceAt) { r.resolved = true; return false; }
   return true;
 }
 
@@ -181,7 +167,7 @@ function msSafetyLine(ev) {
   if (ev.torque === 'off') return t(ev.rest === 'in_envelope' ? 'ms.safe.off_rest' : 'ms.safe.off');
   return t('ms.safe.unconfirmed');
 }
-const MS_WHY = { unsupported: 'ms.why.unsupported', busy: 'ms.why.busy', feedback_stale: 'ms.why.stale', off_rest: 'ms.why.off_rest', torque_on: 'ms.why.torque_on', lease: 'ms.why.lease' };
+const MS_WHY = { no_field: 'ms.why.no_field', unsupported: 'ms.why.unsupported', busy: 'ms.why.busy', feedback_stale: 'ms.why.stale', off_rest: 'ms.why.off_rest', torque_on: 'ms.why.torque_on', lease: 'ms.why.lease' };
 function msWhy(a) {
   if (a === 'stopped') return msJ7Fault() && leaseOther() == null ? t('ms.j7.fault') : t(leaseOther() == null ? 'ms.why.stopped' : 'ms.why.stopped_na');
   if (a === 'pin') return t('ms.locked_hint');
@@ -197,13 +183,13 @@ function msDetailsText() {
     for (const j of r.joints) lines.push(`${j}: observed ${r.observed[j] ?? '?'}, expected ${r.expected[j] ?? '?'}`);
   }
   const f = msField();
-  if (f) lines.push('motor_settings: ' + JSON.stringify(f));
+  lines.push('motor_settings: ' + (f ? JSON.stringify(f) : 'absent (this armd does not publish it)'));
   if (op) lines.push(`restore #${op.id}: ${op.phase}, timeout_counts ${op.counts}, ` + op.joints.map((j) => `J${j}=${op.res[j] || 'pending'}`).join(' ') + (op.code ? `, ${op.code}: ${op.message}` : ''));
   if (j7) lines.push(`ENABLE_FAILED ctrl_mode_readback_mismatch: J${j7.joint} expected ${j7.expected}, observed ${j7.observed}`);
   lines.push('armd: ' + (MSR.version || 'unknown') + ', boot ' + (S.bootId || '-') + ', epoch ' + (S.obs ? S.obs.epoch_id : '-') + ', profile ' + (S.profileId || '-'));
   return lines.join('\n');
 }
-function msCopy() {
+function msrCopy() {
   const txt = msDetailsText(), pre = $('ms-details-pre');
   setText(pre, txt);
   const done = () => { MSR.copiedAt = Date.now(); MSR.copyFallback = false; renderMotorSettings(); };
@@ -216,8 +202,9 @@ function msCopy() {
 }
 
 /* ---- Restore ---- */
-function msOnRestore() {
+function msOnRestore(e) {
   const a = msAccess();
+  if (e && e.currentTarget && e.currentTarget.id === 'ms-restore' && (a === 'no_field' || a === 'unsupported')) { msrCopy(); return; }
   if (a === 'pin') { opRequire(MS_PATH, null, { retry: false }).then((ok) => { if (ok) { MSR.confirm = true; renderMotorSettings(); $('ms-confirm-ok').focus(); } }); return; }
   if (a !== 'ready') return;
   MSR.confirm = true;
@@ -227,7 +214,7 @@ function msOnRestore() {
 async function msRun() {
   MSR.confirm = false;
   const tg = msTarget();
-  const requestUptime = msSweepAt(msField()) ?? Math.floor(S.obs?.timestamp * 1000);
+  const requestUptime = Math.floor(S.obs?.timestamp * 1000); // armd uptime of the newest observation before the request
   if (msAccess() !== 'ready' || !tg || !Number.isSafeInteger(requestUptime) || requestUptime < 0) { renderMotorSettings(); return; }
   const op = {
     id: ++MSR.seq, scope: msScope(), phase: 'pending', joints: tg.joints, counts: tg.counts, res: {}, code: '', message: '', refused: '', nextGate: '', doneAt: 0,
@@ -274,13 +261,15 @@ async function msRun() {
     if (perAxis) { for (const j of reply.not_attempted || []) if (op.res[j] !== 'verified') op.res[j] = 'not_attempted'; }
     else if (reply && !/TIMEOUT|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
       for (const j of op.joints) op.res[j] = 'not_attempted';
-      op.nextGate = /REST/.test(op.code) && msEvidence().rest === 'off_rest' ? 'off_rest' : '';
+      // armd's rest check is authoritative: the drawer (or fresh evidence that the arm went back to rest) clears it.
+      op.nextGate = /REST/.test(op.code) ? 'off_rest' : '';
       op.refused = msRefusalText(op.code, op.message);
     }
   }
   op.receiptReady = !op.terminalFailure && op.rowsVerified;
   op.displayPersistent = !op.receiptReady;
-  if (op.receiptReady) { if (MSR.refusal) MSR.refusal.resolved = true; MSR.fails = 0; } else if (!op.refused) MSR.fails++;
+  // A refusal noted while this Restore was pending (a newer Enable) stays open.
+  if (op.receiptReady) { if (MSR.refusal && MSR.refusal.id < op.id) MSR.refusal.resolved = true; MSR.fails = 0; } else if (!op.refused) MSR.fails++;
   renderMotorSettings();
 }
 // Restore transaction refusal -> the next action; other refusals keep armd's own diagnostic.
@@ -298,7 +287,7 @@ function msRefusalText(code, message) {
 }
 function msOnGateAct() {
   const a = MSR.op && MSR.op.phase === 'done' && MSR.op.nextGate ? MSR.op.nextGate : (isStopped() ? 'stopped' : msAccess());
-  if (a === 'lease') promptTakeControl();
+  if (a === 'lease' || (a === 'stopped' && leaseOther() != null)) promptTakeControl();
   else if (a === 'torque_on') disableTorque({ fallback: false });
   else if (a === 'off_rest') msdOpen();
   else if (a === 'stopped' && leaseOther() == null) {
@@ -307,23 +296,26 @@ function msOnGateAct() {
   }
 }
 function msGateActLabel(a) {
-  if (a === 'lease') return t('ms.act.lease');
+  if (a === 'lease' || (a === 'stopped' && leaseOther() != null)) return t('ms.act.lease');
   if (a === 'torque_on') return t('ms.act.torque_off');
   if (a === 'off_rest') return t(msdSaved() ? 'ms.act.continue' : 'ms.act.start');
   if (a === 'stopped' && leaseOther() == null) return t(opLocked() && clearNeedsOperator() ? 'ms.act.clear_locked' : 'ms.act.clear');
   return '';
 }
 
-// Scan evidence is ordered by sweep start. Refusal-driven evidence uses the mismatch witness.
-const msMismatchAt = (f) => {
-  const stamp = msSweepAt(f) ?? f?.watermark?.last_mismatch_uptime_ms;
-  return Number.isSafeInteger(stamp) ? stamp : null;
-};
 const msFreshDisagreement = (op, f) => {
   const at = msMismatchAt(f);
   return f?.state === 'mismatch' && op.retiredAt != null && at != null && at > op.retiredAt
     && msSameScope(op.scope, msScope());
 };
+
+// After a rest refusal: finishing the drawer, or fresh evidence that the arm left and came back to rest, offers Retry.
+function msRestCleared(op, ev) {
+  if (!op || op.phase !== 'done' || op.nextGate !== 'off_rest') return;
+  if (ev.rest === 'off_rest') op.restSeenOff = true;
+  if (op.restFinished || (op.restSeenOff && ev.rest === 'in_envelope' && msGate() !== 'off_rest')) { op.nextGate = ''; op.refused = ''; }
+}
+function msDrawerFinished() { if (MSR.op && MSR.op.nextGate === 'off_rest') MSR.op.restFinished = true; renderMotorSettings(); }
 
 /* ---- render (render.js frame, ~16 Hz; text and state only, so focus is kept) ---- */
 function msSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classList.toggle('ok', ok); }
@@ -331,7 +323,7 @@ function renderMotorSettings() {
   const box = $('ms-banner');
   if (!box) return;
   const live = isLive(), incident = live || S.connLost ? msIncident() : false, f = msField();
-  // Enable consumes a successful receipt; a later refusal or a mismatch sweep started after the terminal makes it obsolete.
+  // Enable consumes a successful receipt; a later refusal or mismatch rows recorded after the terminal make it obsolete.
   const ro = MSR.op && MSR.op.phase === 'done' && MSR.op.receiptReady ? MSR.op : null;
   if (ro && (isOperational() || (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > ro.id) || msFreshDisagreement(ro, f))) MSR.op = null;
   const op = MSR.op;
@@ -340,10 +332,14 @@ function renderMotorSettings() {
   if (box.hidden) { MSR.confirm = false; return; }
   const ev = msEvidence();
   if (obsFresh() && ev.rest !== 'unknown') MSR.lastRest = ev.rest;
+  msRestCleared(op, ev);
   const a = msAccess();
-  const actionGate = op && op.phase === 'done' && op.nextGate ? op.nextGate : (showReady && isStopped() ? 'stopped' : a);
-  box.classList.toggle('is-ok', showReady);
-  setText($('ms-title'), t(showReady ? 'ms.ready' : 'ms.l1'));
+  // A receipt is "ready to enable" only without an active fault and with control held by this tab.
+  const readyBlock = !showReady ? '' : isStopped() ? 'stopped' : leaseOther() != null || S.leaseGeneration == null ? 'lease' : '';
+  const actionGate = op && op.phase === 'done' && op.nextGate ? op.nextGate : showReady ? readyBlock : a;
+  const noRestore = a === 'no_field' || a === 'unsupported';
+  box.classList.toggle('is-ok', showReady && !readyBlock);
+  setText($('ms-title'), t(showReady ? (readyBlock ? 'ms.restored' : 'ms.ready') : 'ms.l1'));
   $('ms-safety').hidden = showReady;
   setText($('ms-safety'), msSafetyLine(ev));
   const gate = msGate();
@@ -353,7 +349,7 @@ function renderMotorSettings() {
   if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
   const fl = $('ms-flash');
   fl.hidden = showReady || !!op || !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
-  $('ms-reqs').hidden = showReady;
+  $('ms-reqs').hidden = showReady || noRestore;
   // met: the state ("At rest"); not met: the requirement ("At rest pose only")
   const rOk = ev.rest === 'in_envelope', tOk = ev.torque === 'off', lOk = S.leaseGeneration != null;
   msSetReq('ms-req-rest', rOk, t(rOk ? 'ms.req.rest_ok' : 'ms.req.rest'));
@@ -363,44 +359,44 @@ function renderMotorSettings() {
   msSetReq('ms-req-fresh', obsFresh(), t('ms.req.fresh'));
   $('ms-req-fresh').hidden = obsFresh(); // "Waiting for motor feedback" is only a requirement while it is missing
   const pending = !!(op && op.phase === 'pending');
-  $('ms-acts').hidden = showReady && actionGate !== 'stopped';
+  $('ms-acts').hidden = showReady && !actionGate;
   const rb = $('ms-restore');
-  setText(rb, t(a === 'pin' ? 'ms.act.unlock' : 'ms.act.restore'));
-  rb.disabled = pending || MSR.confirm || !(a === 'ready' || a === 'pin');
-  rb.hidden = opRan; // one primary action: Retry in the result panel replaces Restore
+  // Without a restore target the primary action copies the technical details instead of staying disabled.
+  setText(rb, t(noRestore ? 'ms.copy_details' : a === 'pin' ? 'ms.act.unlock' : 'ms.act.restore'));
+  rb.disabled = !noRestore && (pending || MSR.confirm || !(a === 'ready' || a === 'pin'));
+  rb.hidden = opRan; // one primary action: Retry replaces Restore
   const gl = msGateActLabel(actionGate), ga = $('ms-gate-act');
   ga.hidden = !gl; if (gl) setText(ga, gl);
   ga.disabled = actionGate === 'lease' ? !!leaseModalOrPending() : actionGate === 'torque_on' ? torqueOffInflight : false;
   const dr = $('ms-drawer-open');
-  dr.hidden = showReady || a === 'off_rest' || !(ev.torque === 'unknown' || msdSaved());
+  dr.hidden = showReady || noRestore || a === 'off_rest' || !(ev.torque === 'unknown' || msdSaved());
   setText(dr, t(msdSaved() ? 'ms.act.continue' : 'ms.act.start'));
   const why = $('ms-why');
-  setText(why, showReady && actionGate !== 'stopped' ? '' : pending ? t('ms.pending') : msWhy(actionGate));
+  setText(why, showReady && !actionGate ? '' : pending ? t('ms.pending') : msWhy(actionGate));
   why.classList.toggle('is-pending', pending);
   $('ms-pin-help').hidden = showReady || !(a === 'pin' || (gate !== 'unsupported' && opLocked()));
   $('ms-confirm').hidden = !MSR.confirm;
   if (MSR.confirm && a !== 'ready') MSR.confirm = false;
-  renderMsResult(op, showReady, a, f);
+  renderMsResult(op, showReady, a, f, readyBlock);
   const det = $('ms-details');
   setText($('ms-copy'), t(Date.now() - MSR.copiedAt < 2500 ? 'ms.copied' : 'ms.copy'));
   $('ms-copy-fallback').hidden = !MSR.copyFallback;
   if (det.open) setText($('ms-details-pre'), msDetailsText());
+  $('ms-copy-inline').hidden = !(MSR.fails >= 2) || showReady;
 }
-function renderMsResult(op, showReady, a, f) {
+function renderMsResult(op, showReady, a, f, readyBlock) {
   const res = $('ms-result');
   res.hidden = !op || op.phase !== 'done';
   if (res.hidden) return;
   const unresolved = op.joints.filter((j) => op.res[j] !== 'verified');
-  const detectorOn = !!(f && f.last_sample_at_ms != null);
-  const verifying = !showReady && !op.refused && unresolved.length && detectorOn && !msFreshDisagreement(op, f) && Date.now() - op.doneAt < MS_VERIFY_MS;
-  setText($('ms-result-h'), showReady ? '' : verifying ? t('ms.verifying') : op.refused ? op.refused : t('ms.unconfirmed'));
+  setText($('ms-result-h'), showReady ? '' : op.refused ? op.refused : t('ms.unconfirmed'));
   $('ms-result-h').hidden = showReady;
   for (const li of $('ms-axes').children) li.hidden = true;
   op.joints.forEach((j, i) => {
     const li = $('ms-axes').children[i];
     if (!li) return;
     const st = op.res[j];
-    li.hidden = verifying && st !== 'verified';
+    li.hidden = false;
     li.className = 'ms-axis is-' + st;
     setText(li, t(st === 'verified' ? 'ms.ax.ok' : st === 'not_attempted' ? 'ms.ax.na' : 'ms.ax.unk', { j }));
   });
@@ -409,13 +405,13 @@ function renderMsResult(op, showReady, a, f) {
   $('ms-j7').hidden = !showReady;
   setText($('ms-j7'), t(j7ok ? 'ms.j7.ok' : 'ms.j7.pending'));
   const sub = $('ms-result-sub');
-  const retryable = !showReady && !verifying && !op.refused && unresolved.length > 0;
-  setText(sub, showReady ? t(isStopped() ? 'ms.why.stopped' : 'ms.enable_follow') : retryable ? t(MSR.fails >= 2 ? 'ms.repeat' : 'ms.retry_txt', { axes: msAxes(unresolved) }) : '');
+  const retryable = !showReady && !op.refused && unresolved.length > 0;
+  const restRetry = unresolved.every((j) => op.res[j] === 'not_attempted') && op.code === 'ARM_NOT_AT_RESTING_POSE';
+  setText(sub, showReady ? (readyBlock ? msWhy(readyBlock) : t('ms.enable_follow')) : retryable ? (restRetry ? t('ms.retry_rest') : t(MSR.fails >= 2 ? 'ms.repeat' : 'ms.retry_txt', { axes: msAxes(unresolved) })) : '');
   sub.hidden = !sub.textContent;
   const rt = $('ms-retry');
-  rt.hidden = showReady || !!op.nextGate || verifying || !(unresolved.length || op.refused);
+  rt.hidden = showReady || !!op.nextGate || !(unresolved.length || op.refused);
   rt.disabled = !(a === 'ready' || a === 'pin') || MSR.confirm;
-  $('ms-copy-inline').hidden = !(MSR.fails >= 2) || showReady;
 }
 
 (() => {
@@ -428,7 +424,7 @@ function renderMsResult(op, showReady, a, f) {
   $('ms-drawer-open').addEventListener('click', () => msdOpen());
   $('ms-confirm-ok').addEventListener('click', msRun);
   $('ms-confirm-cancel').addEventListener('click', () => { MSR.confirm = false; renderMotorSettings(); $('ms-restore').focus(); });
-  $('ms-copy').addEventListener('click', msCopy);
-  $('ms-copy-inline').addEventListener('click', msCopy);
+  $('ms-copy').addEventListener('click', msrCopy);
+  $('ms-copy-inline').addEventListener('click', msrCopy);
   $('ms-details').addEventListener('toggle', () => renderMotorSettings());
 })();

@@ -27,7 +27,7 @@ function msdOpen() {
 function msdClose(finish = false) {
   MSD.open = false;
   $('msd').hidden = true;
-  if (finish) { MSD.saved = null; msdSave(); }
+  if (finish) { MSD.saved = null; msdSave(); msDrawerFinished(); }
   const back = $('ms-banner') && !$('ms-banner').hidden ? $('ms-drawer-open') : $('btn-enable');
   if (back && !back.hidden) back.focus({ preventScroll: true });
 }

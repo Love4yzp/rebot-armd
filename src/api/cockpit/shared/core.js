@@ -652,11 +652,13 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     const err = new Error((data && (data.message || data.error)) || ('HTTP ' + res.status));
     err.code = (data && data.code) || String(res.status);
     err.status = res.status;
+    // Same rule as WS terminals: a reply from a replaced socket or an older safety epoch is not current evidence.
+    const current = S.ws === reqWs && !(data && Number.isSafeInteger(data.epoch_id) && S.epoch != null && data.epoch_id < S.epoch);
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
       err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
-      msNoteRefusal(data);
+      if (current) msNoteRefusal(data);
     }
-    if (err.code === 'ENABLE_FAILED' && data) msNoteEnableFailed(data);
+    if (err.code === 'ENABLE_FAILED' && data && current) msNoteEnableFailed(data);
     err.reply = data;
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
     else if (err.code === 'MOTOR_TIMEOUT_UNSET') { if (!quiet) msFlashNotRun(); }

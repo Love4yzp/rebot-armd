@@ -640,6 +640,8 @@ Object.assign(I18N.en, {
   'task.env.col.hold': 'holding after a hit (J{j})', 'task.env.col.ok': 'normal', 'task.env.count': '{n}',
   'task.env.na': 'not supported', 'task.env.none': 'none', 'task.env.loading': 'Loading…', 'task.env.updated': 'Updated {t}', 'task.env.err': 'Failed: {list}',
   // motor settings recovery (MOTOR_TIMEOUT_UNSET), p0-spec-r3 copy
+  'ms.restored': 'Motor settings restored.', 'ms.retry_rest': 'The arm is at rest now. Tap “Retry”.',
+  'ms.why.no_field': 'This armd does not report motor settings, so they cannot be restored here. Restart the rebot-armd service or update it. Copy the technical details for support.',
   'ms.l1': 'Motor settings prevent enabling', 'ms.ready': 'Motor settings restored. Ready to enable.',
   'ms.safe.off_rest': 'Torque is off. The arm will not move.', 'ms.safe.off': 'Torque is off.', 'ms.safe.holding': 'The motors are holding the arm where it is.',
   'ms.safe.unconfirmed': 'Cannot confirm the arm is held. Support the arm and switch off its power.', 'ms.safe.stale': 'Waiting for fresh motor feedback. Torque state is unconfirmed.',
@@ -654,7 +656,7 @@ Object.assign(I18N.en, {
   'ms.why.stale': 'Unavailable: Wait for fresh motor feedback.', 'ms.why.busy': 'Unavailable: Wait for the current operation to finish.', 'ms.why.unsupported': 'This arm cannot be restored here. Copy the technical details for support.',
   'ms.why.moving': 'Let the arm settle at folded rest, then retry.',
   'ms.confirm': 'This writes the motor settings configured for this arm. Torque stays off.', 'ms.confirm_ok': 'Restore',
-  'ms.unconfirmed': 'Motor settings are unconfirmed. Wait for fresh feedback, or retry when Restore is available.', 'ms.pending': 'Restoring motor settings…', 'ms.verifying': 'Verifying motor settings…',
+  'ms.unconfirmed': 'Motor settings are unconfirmed. Wait for fresh feedback, or retry when Restore is available.', 'ms.pending': 'Restoring motor settings…',
   'ms.ax.ok': 'J{j} verified', 'ms.ax.unk': 'J{j} unconfirmed', 'ms.ax.na': 'J{j} not attempted',
   'ms.j7.pending': 'Gripper (J7) will be verified on Enable.', 'ms.j7.ok': 'Gripper (J7) is verified.', 'ms.j7.fault': 'Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.',
   'ms.retry_txt': '{axes} unconfirmed. Make sure the arm power is on, then retry.', 'ms.retry': 'Retry', 'ms.repeat': 'Keep the arm at rest. Copy the technical details for support.',

@@ -647,6 +647,8 @@ Object.assign(I18N.zh, {
   'task.env.col.hold': '触发保持（J{j}）', 'task.env.col.ok': '正常', 'task.env.count': '{n} 个',
   'task.env.na': '不支持', 'task.env.none': '无', 'task.env.loading': '读取中…', 'task.env.updated': '更新于 {t}', 'task.env.err': '读取失败：{list}',
   // motor settings recovery (MOTOR_TIMEOUT_UNSET), p0-spec-r3 copy
+  'ms.restored': '电机设置已恢复', 'ms.retry_rest': '机械臂已回到收纳位。点「重试」。',
+  'ms.why.no_field': '此 armd 不上报电机设置，无法在此恢复。请重启 rebot-armd 服务或更新版本。复制技术详情发给支持。',
   'ms.l1': '电机设置异常，机械臂无法使能', 'ms.ready': '电机设置已恢复，可以使能',
   'ms.safe.off_rest': '机械臂未上力，不会运动。', 'ms.safe.off': '机械臂未上力。', 'ms.safe.holding': '电机正把机械臂保持在当前位置。',
   'ms.safe.unconfirmed': '无法确认机械臂是否被保持：扶住机械臂并切断机械臂电源。', 'ms.safe.stale': '正在等待新的电机反馈，力矩状态尚未确认。',
@@ -661,7 +663,7 @@ Object.assign(I18N.zh, {
   'ms.why.stale': '不可用：等待新的电机反馈。', 'ms.why.busy': '不可用：等待当前操作完成。', 'ms.why.unsupported': '无法在此恢复这台机械臂。复制技术详情发给支持。',
   'ms.why.moving': '请让机械臂在收纳位停稳，然后重试。',
   'ms.confirm': '将写入此机械臂配置中的电机设置。此操作不会开启力矩。', 'ms.confirm_ok': '恢复',
-  'ms.unconfirmed': '尚未确认电机设置。请等待新的反馈，或在恢复可用时重试。', 'ms.pending': '正在恢复电机设置…', 'ms.verifying': '正在验证电机设置…',
+  'ms.unconfirmed': '尚未确认电机设置。请等待新的反馈，或在恢复可用时重试。', 'ms.pending': '正在恢复电机设置…',
   'ms.ax.ok': 'J{j} 已验证', 'ms.ax.unk': 'J{j} 未确认', 'ms.ax.na': 'J{j} 未尝试',
   'ms.j7.pending': '夹爪（J7）将在使能时验证。', 'ms.j7.ok': '夹爪（J7）已验证。', 'ms.j7.fault': '清除故障后，长按「使能」以验证夹爪（J7）的设置。',
   'ms.retry_txt': '{axes} 未确认。确认机械臂电源已接通后重试。', 'ms.retry': '重试', 'ms.repeat': '保持机械臂在收纳位。复制技术详情发给支持。',
