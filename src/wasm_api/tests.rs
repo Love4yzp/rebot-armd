@@ -296,6 +296,49 @@ fn collision_uses_gravity_residual_resume_and_escalation() {
 }
 
 #[test]
+fn collision_rest_exemption_tracks_proximal_chain_in_wasm() {
+    let mut config = ArmConfig::rebot_dm();
+    config.collision = Some(CollisionPolicy {
+        enabled: true,
+        thresholds_nm: [1.0; 6],
+        persist_ticks: 3,
+        ..Default::default()
+    });
+    config.torque_guard = None;
+    init_config(config.clone());
+
+    // A J1-only move leaves J2/J3 on their stops. Injecting a large J3
+    // residual at the changed pose must remain exempt.
+    let mut q = [0.0f32; 7];
+    q[0] = 0.158;
+    let step = |q: [f32; 7]| {
+        let gravity = config.arm_model.gravity_torques(&q).unwrap();
+        let mut torques: [f32; 7] = std::array::from_fn(|j| gravity[j]);
+        torques[2] += 7.0;
+        json!({"op":"step_guards","dt_s":0.01,"torqued":true,
+            "q_cmd":q,"q_meas":q,"torques_nm":torques,"collision_enabled":true})
+    };
+    for _ in 0..8 {
+        let result = ok(step(q));
+        assert_eq!(result["collision_fault"], false);
+        assert_eq!(result["collision_hold"], false);
+    }
+
+    // Lift J2 while J3 remains at home. Recompute gravity at the changed
+    // pose, then verify the configured persistence count exactly.
+    q[1] = -0.2;
+    for _ in 1..config.collision.unwrap().persist_ticks {
+        let result = ok(step(q));
+        assert_eq!(result["collision_fault"], false);
+        assert_eq!(result["collision_hold"], false);
+    }
+    let tripped = ok(step(q));
+    assert_eq!(tripped["collision_fault"], false, "{tripped}");
+    assert_eq!(tripped["collision_hold"], true, "{tripped}");
+    assert_eq!(tripped["collision"], true, "{tripped}");
+}
+
+#[test]
 fn compose_pcb_scene_and_suction_without_io() {
     let result = ok(
         json!({"op":"compose_mjcf", "base_xml":crate::mjcf_compose::FALLBACK_BASE_XML,
