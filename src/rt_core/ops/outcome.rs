@@ -3,7 +3,7 @@ use super::Outcome;
 /// Codes an action can end with ([`Outcome`] carries them as `&'static str`).
 pub const TERMINAL_CODES: &[&str] = &[
     // stop / ownership / epoch
-    "STOPPED", "CANCELLED", "SUPERSEDED", "LEASE_LOST", "DISCONNECTED", "EPOCH_MISMATCH", "PLAN_STALE", "CALIBRATION_CHANGED", "CONFIG_BUSY",
+    "STOPPED", "CANCELLED", "SUPERSEDED", "LEASE_LOST", "DISCONNECTED", "EPOCH_MISMATCH", "PLAN_STALE", "PLAN_RETIRED", "CONTINUATION_MISMATCH", "CALIBRATION_CHANGED", "CONFIG_BUSY",
     "DEPLOYMENT_CHANGED", "TOOL_MISMATCH", "DATA_STALE", "NOT_ARMED", "MOTION_BUSY", "TRANSITION_BUSY", "HANDOVER_SETTLING", "DISABLE_PENDING",
     "INTERNAL", "UNSUPPORTED", "OPERATOR_REQUIRED", "DEADLINE_EXPIRED", "WRONG_TARGET", "INTERNAL_FAULT", "SAFE_HOLD",
     // faults and holds (FaultCode, SCREAMING_SNAKE_CASE)
@@ -38,4 +38,16 @@ pub fn outcome_of(state: &str, code: Option<&str>) -> Option<Outcome> {
         ("cancelled", Some(c)) => Outcome::Cancelled(c),
         (_, c) => Outcome::Failed(c.unwrap_or("FAILED")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn park_continuation_failure_codes_survive_terminal_translation() {
+        for code in ["PLAN_RETIRED", "CONTINUATION_MISMATCH"] {
+            assert_eq!(outcome_of("failed", Some(code)), Some(Outcome::Failed(code)));
+        }
+    }
 }
