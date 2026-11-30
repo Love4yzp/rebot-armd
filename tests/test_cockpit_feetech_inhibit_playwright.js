@@ -493,6 +493,42 @@ async function runBothBannersCase(browser, port, width, lang) {
   } finally { await ctx.close(); }
 }
 
+// Refusal routing from the real Enable controls (main Enable and the latch banner's Enable): MOTOR_TIMEOUT_UNSET and a
+// typed J7 ENABLE_FAILED belong to the motor-settings banner only (no latch refusal, no toast).
+const TIMEOUT_REPLY = (req) => reject(req, {
+  recovery_action: 'restore_motor_settings', joints: ['shoulder_pan', 'shoulder_lift'],
+  expected: { shoulder_pan: 2000, shoulder_lift: 2000 }, observed: { shoulder_pan: 0, shoulder_lift: 0 },
+}, 'MOTOR_TIMEOUT_UNSET', 'joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts');
+const J7_REPLY = (req) => reject(req, { details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } },
+  'ENABLE_FAILED', 'joint 7 CTRL_MODE readback 2, expected 4');
+async function runRoutingCase(browser, port, control, replyName) {
+  const tag = `en-1024-route-${control}-${replyName}`;
+  const { ctx, page, link, pageErrors } = await openCockpit(browser, port, { width: 1024, lang: 'en' });
+  try {
+    const latch = control === 'latch';
+    link.obs = latch ? READY : (o) => { o.positions = REST.slice(); o.is_torqued = false; };
+    const btn = latch ? '#pi-enable' : '#btn-enable';
+    await waitFor(() => page.evaluate(([b, latch]) => { const e = document.querySelector(b); return !!e && !e.disabled && e.getClientRects().length > 0 && (!latch || !document.getElementById('pi-banner').hidden); }, [btn, latch]), { label: `${tag} control ready` });
+    link.onEnable = replyName === 'timeout' ? TIMEOUT_REPLY : J7_REPLY;
+    await sleep(400);
+    await page.locator(btn).scrollIntoViewIfNeeded();
+    await hold(page, btn);
+    await waitFor(() => page.evaluate(() => !document.getElementById('ms-banner').hidden), { label: `${tag} motor-settings banner` });
+    await sleep(600);
+    const st = await page.evaluate(() => ({
+      piRefusal: !document.getElementById('pi-refusal').hidden && document.getElementById('pi-refusal').getClientRects().length > 0,
+      next: document.getElementById('ms-next').hidden ? '' : document.getElementById('ms-next').textContent,
+      toasts: [...document.querySelectorAll('#toasts .toast')].map((x) => x.textContent),
+    }));
+    assert.equal(link.enables.length, 1, `${tag}: one enable command`);
+    assert.equal(st.piRefusal, false, `${tag}: the latch banner does not keep a motor-settings refusal`);
+    assert(!st.toasts.some((x) => /TIMEOUT|CTRL_MODE|Gripper|Enable failed|enable/i.test(x)), `${tag}: no toast for a banner-owned refusal: ${st.toasts}`);
+    if (replyName === 'j7') assert(st.next.includes('Gripper (J7)'), `${tag}: J7 guidance in the banner: ${st.next}`);
+    assert.deepEqual(pageErrors, []);
+    log(`PASS ${tag}`);
+  } finally { await ctx.close(); }
+}
+
 (async () => {
   const port = await freePort(), pinPort = await freePort();
   const armd = await startArmd(port), armdPin = await startArmd(pinPort, ['--operator-pin', '123456']);
@@ -504,6 +540,9 @@ async function runBothBannersCase(browser, port, width, lang) {
     }
     for (const [width, lang] of [[390, 'zh'], [1024, 'en']]) {
       try { await runBothBannersCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}-both: ${e.stack || e}`); }
+    }
+    for (const control of ['main', 'latch']) for (const reply of ['timeout', 'j7']) {
+      try { await runRoutingCase(browser, port, control, reply); } catch (e) { failed = true; log(`FAIL en-1024-route-${control}-${reply}: ${e.stack || e}`); }
     }
     try { await runLeaseRaceCase(browser, port); } catch (e) { failed = true; log(`FAIL zh-390-lease-race: ${e.stack || e}`); }
     try { await runPinCase(browser, pinPort); } catch (e) { failed = true; log(`FAIL zh-390-pin: ${e.stack || e}`); }

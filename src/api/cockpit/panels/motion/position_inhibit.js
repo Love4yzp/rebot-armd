@@ -248,7 +248,8 @@ async function piEnable(key) {
   } catch (err) {
     if (isCancelledErr(err)) return;
     if (piUnknownOutcome(err)) piSetRefusal({ code: String(err.code || 'NO_REPLY'), kind: 'unknown_enable', message: String(err.message || '') });
-    else if (!piNoteRefusal(err)) piSetRefusal({ code: String(err.code || ''), kind: '', message: String(err.message || '') });
+    // Only refusals this banner owns stay here; motor-settings refusals go to their banner, anything else is a toast.
+    else if (!piNoteRefusal(err) && !msTakeRefusal(err)) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
   } finally { PIX.pending = false; }
 }
 function piTorqueOff() {
