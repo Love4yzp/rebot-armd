@@ -967,3 +967,38 @@ fn so_arm101_scheduled_disable_and_disarmed_recovery_complete_at_20_ms() {
     assert!(saw_off_and_full_reads, "idle must share one slot across Off and full reads");
     assert!(recovered, "canonical rest and fresh disarm evidence must overlap for recovery");
 }
+
+/// A queued drain sample (no request timestamp) that is both moving and over its support load must veto
+/// rest with the load violation, not with `JointMoving` (which the supervisor publishes as "settling").
+#[test]
+fn queued_drain_veto_prefers_support_load_over_joint_moving() {
+    use crate::driver::{FeetechArmDriver, RestEnvelopeViolation, RestPoseEnvelope};
+    use crate::protocol::feetech::FeetechJointCalib;
+    let mut env = RestPoseEnvelope::from_config(&crate::model::ArmConfig::default());
+    env.has_resting_pose = true;
+    env.policy_valid = true;
+    env.arm_joints[..6].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
+    env.arm_joints_len = 6;
+    env.position_tolerances.fill(0.01);
+    env.max_total_deviation = 0.06;
+    env.max_velocities.fill(0.1);
+    env.support_load_limits.fill(0.1);
+    env.has_support_load_limits = true;
+    env.feedback_max_age = MS(100);
+    for (axis, &id) in IDS.iter().enumerate() {
+        env.rest_positions[axis] = FeetechJointCalib::default().steps_to_rad(i32::from(id));
+    }
+    let mut driver = FeetechArmDriver::new(Wire::default(), IDS.to_vec());
+    driver.scheduled_rest_envelope = Some(env);
+    let axis = 1;
+    driver.cached_states[axis].position = env.rest_positions[axis];
+    driver.cached_states[axis].velocity = 1.0;
+    driver.cached_loads[axis] = 0.5;
+    let now = driver.clock_now();
+    driver.record_full_rest_reply(axis, now, None, env.rest_positions[axis], 0, true);
+    let (_, violation, _) = driver.rest_gate_result();
+    assert!(
+        matches!(violation, Some(RestEnvelopeViolation::SupportLoadExceeded { joint: 1, .. })),
+        "queued veto must carry the load violation: {violation:?}"
+    );
+}

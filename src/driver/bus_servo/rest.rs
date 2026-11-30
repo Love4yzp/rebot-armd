@@ -169,7 +169,14 @@ impl<T: Transport> FeetechArmDriver<T> {
         let mut state = self.cached_states[axis];
         state.position = position;
         let load = self.cached_loads[axis];
-        let joint = env.check_joint(axis, &state, caps, Some(load));
+        // A moving sample is re-checked at zero velocity so a position, torque or load failure wins over
+        // JointMoving (which the supervisor reports as settling), as in the whole-arm check.
+        let joint = env.check_joint(axis, &state, caps, Some(load)).or_else(|err| match err {
+            RestEnvelopeViolation::JointMoving { .. } => {
+                env.check_joint(axis, &JointState { velocity: 0.0, ..state }, caps, Some(load)).and(Err(err))
+            }
+            other => Err(other),
+        });
         let valid = joint_state_valid(&state, caps) && joint.is_ok();
         if request.is_none() && usable && at <= now && now - at <= env.feedback_max_age {
             if let Err(violation) = joint {
