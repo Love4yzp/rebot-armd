@@ -1142,7 +1142,7 @@ async fn stalled_handback_retains_exclusive_driver_in_safe_hold_never_publishes_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_startup_activation_and_commit_shutdown_expiry_and_release_unwind_config() {
-    // (a) Failed startup timeout never leaks prewarm_template into StateHub.
+    // (a) Recoverable startup failure never hands back the driver or leaks prewarm_template into StateHub.
     {
         let raised = [0.0; 7];
         let (sup, _bus) = make_dm_supervisor(raised, None, false);
@@ -1155,7 +1155,8 @@ async fn atomic_startup_activation_and_commit_shutdown_expiry_and_release_unwind
             .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
             .await
             .is_err());
-        assert_eq!(sup.owner_mode(), OWNER_LEGACY);
+        assert_eq!(sup.owner_mode(), OWNER_FAILED);
+        assert!(sup.inner().read().await.driver.is_none());
         assert!(
             !sup.hub().has_prewarm_template(),
             "failed startup must NOT leak staged prewarm template onto StateHub"

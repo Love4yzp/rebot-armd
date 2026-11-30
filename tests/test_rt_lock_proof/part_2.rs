@@ -1363,6 +1363,12 @@ fn legacy_vs_executor_bus_trace_parity_mid_batch_stop_and_partial_tx_carryover()
     );
 }
 
+#[derive(Default)]
+struct StartupThreads {
+    disarm_probe: OnceLock<ThreadId>,
+    safe_hold_read: OnceLock<ThreadId>,
+}
+
 struct OwnershipAuditDriver {
     dof: usize,
     panic_on_rt_mode: bool,
@@ -1378,6 +1384,7 @@ struct OwnershipAuditDriver {
     block_disable_gate: Option<(Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
     block_drop_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
     release_reads: Arc<AtomicUsize>,
+    startup_threads: Option<Arc<StartupThreads>>,
     enabled: Arc<AtomicBool>,
     disable_calls: Arc<AtomicUsize>,
     drop_thread: Arc<Mutex<Option<(ThreadId, bool)>>>,
