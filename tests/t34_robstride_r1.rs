@@ -4,7 +4,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use armd::driver::rt_contract::{ReleaseIo, RtDriverExt, TorqueEvidence, TorqueReg};
+use armd::driver::rt_contract::{
+    AxisProbe, ProbeFailure, ReleaseIo, RtDriverExt, TorqueEvidence, TorqueReg,
+};
 use armd::driver::{
     ArmDriver, ArmDriverError, DisableKind, DisableProtectiveReason, JointHoldStatus, JointTarget,
     RestPoseGateStatus, RobStrideArmDriver, StoppedDisableGate, TorqueOutcome, TorqueProgress,
@@ -23,6 +25,7 @@ struct Bus {
     attempts: Vec<CanFrame>,
     rejected_axis: Option<u8>,
     error_frame_next: bool,
+    advance_on_receive: Option<(MockClock, Duration)>,
 }
 
 impl CanTransport for Bus {
@@ -41,6 +44,9 @@ impl CanTransport for Bus {
     fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
         if std::mem::take(&mut self.error_frame_next) {
             return Err(TransportError::CanBusErrorFrame { id: 1 });
+        }
+        if let Some((clock, elapsed)) = self.advance_on_receive.take() {
+            clock.advance(elapsed);
         }
         self.inner.receive_with_rx_time()
     }
@@ -75,6 +81,7 @@ fn fixture() -> (Driver, MockClock) {
         attempts: Vec::new(),
         rejected_axis: None,
         error_frame_next: false,
+        advance_on_receive: None,
     };
     (RobStrideArmDriver::new(bus, vec![1, 2]), clock)
 }
@@ -278,7 +285,25 @@ fn robstride_legacy_disarm_probe_is_cached_and_rt_startup_probe_is_passive() {
 
     assert!(!drv.rt_startup_probe(now));
     assert_eq!(drv.can_mut().inner.rx_len(), 1);
-    assert!(!drv.rt_startup_probe(now + PERIOD));
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = drv.startup_probe(now + PERIOD, &mut axes);
+    assert_eq!(
+        (report.queried, report.complete, report.tx, report.rx),
+        (false, true, 0, 1)
+    );
+    assert_eq!(
+        axes,
+        [
+            AxisProbe::Answered {
+                torque: TorqueReg::Unknown,
+                fault: None,
+                mode: None,
+                position_fresh: true,
+                at: now,
+            },
+            AxisProbe::Silent
+        ]
+    );
     assert_eq!(drv.can_mut().inner.rx_len(), 0);
     assert_eq!(drv.feedback_instants(), [Some(now), None]);
     assert!(drv.can_mut().attempts.is_empty());
@@ -296,6 +321,62 @@ fn robstride_legacy_disarm_probe_is_cached_and_rt_startup_probe_is_passive() {
             (0, 0, None, 0)
         );
     }
+}
+
+#[test]
+fn robstride_passive_survey_rejects_prefence_and_late_frames() {
+    let (mut drv, clock) = fixture();
+    let old = clock.now();
+    clock.advance(Duration::from_millis(1));
+    let now = clock.now();
+    drv.can_mut()
+        .inner
+        .provide_rx_frame_at(feedback(1, 0x80), old);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = drv.startup_probe(now + PERIOD, &mut axes);
+    assert_eq!((report.complete, report.tx, report.rx), (true, 0, 1));
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+
+    drv.can_mut().inner.provide_rx_frame(feedback(2, 0x80));
+    drv.can_mut().advance_on_receive = Some((clock.clone(), PERIOD));
+    let report = drv.startup_probe(now + PERIOD, &mut axes);
+    assert_eq!(
+        (report.complete, report.failure, report.tx, report.rx),
+        (false, Some(ProbeFailure::Deadline), 0, 1)
+    );
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+    assert!(drv.can_mut().attempts.is_empty());
+}
+
+#[test]
+fn robstride_release_survey_reports_passive_fault_without_torque_claim() {
+    let (mut drv, clock) = fixture();
+    let now = clock.now();
+    let mut fault = feedback(2, 0x80);
+    fault.id = robstride::build_feedback_extended_id(4, 2, 0xFD);
+    drv.can_mut().inner.provide_rx_frame(fault);
+    begin(&mut drv, &clock, 1, 2, 0);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = drv.startup_reprobe_step(&mut axes).unwrap();
+    assert_eq!(
+        (report.queried, report.complete, report.tx, report.rx),
+        (false, true, 0, 1)
+    );
+    assert_eq!(
+        axes,
+        [
+            AxisProbe::Silent,
+            AxisProbe::Answered {
+                torque: TorqueReg::Unknown,
+                fault: Some(4),
+                mode: None,
+                position_fresh: true,
+                at: now,
+            }
+        ]
+    );
+    assert!(drv.can_mut().attempts.is_empty());
+    assert_eq!(drv.end_release().tx, 0);
 }
 
 #[test]

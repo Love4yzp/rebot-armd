@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::*;
 use crate::driver::can_servo::*;
+use crate::driver::rt_contract::{AxisProbe, TorqueReg};
 use crate::model::JointState;
 use crate::protocol::robstride::{self, RobStrideLimits};
 use crate::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
@@ -249,6 +250,16 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     /// Updates `last_read_drained` and clears `awaiting_rx_boundary` ONLY when the queue actually
     /// drains to `Timeout | WouldBlock`.
     fn drain_rx_bounded(&mut self, max_frames: usize, deadline: Option<Instant>, max_span: Duration) -> (u16, bool, bool) {
+        self.drain_rx_with_probe(max_frames, deadline, max_span, None)
+    }
+
+    fn drain_rx_with_probe(
+        &mut self,
+        max_frames: usize,
+        deadline: Option<Instant>,
+        max_span: Duration,
+        mut survey: Option<(Instant, &mut [AxisProbe])>,
+    ) -> (u16, bool, bool) {
         self.last_read_drained = false;
         let release_id = self.control_release_id;
         let t0 = self.now();
@@ -338,6 +349,18 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                                     continue;
                                 }
                             };
+                            if let Some((entered, out)) = &mut survey {
+                                if deadline.is_some_and(|dl| decode_now < dl) && rx_at >= *entered {
+                                    out[idx] = AxisProbe::Answered {
+                                        torque: TorqueReg::Unknown,
+                                        fault: (feedback.fault_flags != 0)
+                                            .then_some(feedback.fault_flags),
+                                        mode: None,
+                                        position_fresh: feedback.position.is_finite(),
+                                        at: rx_at,
+                                    };
+                                }
+                            }
                             let boundary_check = match self.rest_pose_boundary[idx] {
                                 None => RestBoundaryCheck::Satisfied,
                                 Some(boundary) => check_rest_pose_boundary(

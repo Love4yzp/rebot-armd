@@ -75,8 +75,28 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     /// Bounded passive startup intake. Type 2 provides IDs, faults and telemetry,
     /// so the probe always returns false for physical disarm confirmation.
     pub fn rt_startup_probe(&mut self, deadline: Instant) -> bool {
-        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
-            return false;
+        let _ = self.rt_startup_intake(deadline, None);
+        false
+    }
+
+    fn rt_startup_intake(
+        &mut self,
+        deadline: Instant,
+        survey: Option<(Instant, &mut [AxisProbe])>,
+    ) -> ProbeReport {
+        let failure = if self.now() >= deadline {
+            Some(ProbeFailure::Deadline)
+        } else if self.rt_active() || !self.rt_available() {
+            Some(ProbeFailure::Incomplete)
+        } else {
+            None
+        };
+        if failure.is_some() {
+            return ProbeReport {
+                complete: false,
+                failure,
+                ..ProbeReport::PASSIVE
+            };
         }
         let previous_release = (
             self.control_release_id,
@@ -89,14 +109,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             rx_remaining: MAX_RX,
             tx_remaining: 0,
         });
-        let _ = self.rt_intake(deadline, MAX_RX);
+        let report = self.rt_passive_survey(deadline, survey);
         self.end_release();
         (
             self.control_release_id,
             self.control_release_managed,
             self.tx_release_deadline,
         ) = previous_release;
-        false
+        report
     }
 
     pub(super) fn rt_active(&self) -> bool {
@@ -521,6 +541,32 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
         count
     }
 
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        out.fill(AxisProbe::Silent);
+        if out.len() < self.motor_ids.len() {
+            return ProbeReport {
+                complete: false,
+                failure: Some(ProbeFailure::Incomplete),
+                ..ProbeReport::PASSIVE
+            };
+        }
+        // This passive fence rejects frames that were already queued before
+        // entry. Type 2 establishes presence only, even past the fence.
+        self.rt_startup_intake(deadline, Some((self.now(), out)))
+    }
+
+    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
+        out.fill(AxisProbe::Silent);
+        let Some(io) = self.rt.io.filter(|_| out.len() >= self.motor_ids.len()) else {
+            return Some(ProbeReport {
+                complete: false,
+                failure: Some(ProbeFailure::Incomplete),
+                ..ProbeReport::PASSIVE
+            });
+        };
+        Some(self.rt_passive_survey(io.tx_cutoff, Some((self.now(), out))))
+    }
+
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         if !self.rt_active() {
             return Err(ArmDriverError::ProtocolStatic("no active RT release"));
@@ -531,6 +577,38 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
 }
 
 impl<C: CanTransport> RobStrideArmDriver<C> {
+    fn rt_passive_survey(
+        &mut self,
+        deadline: Instant,
+        survey: Option<(Instant, &mut [AxisProbe])>,
+    ) -> ProbeReport {
+        let io = self.rt.io.expect("active release");
+        let limit = io.rx_remaining - self.rt.used.rx;
+        if limit == 0 {
+            return ProbeReport {
+                complete: false,
+                failure: Some(ProbeFailure::Incomplete),
+                ..ProbeReport::PASSIVE
+            };
+        }
+        let (rx, drained, error) = self.rt_receive(deadline, limit, survey);
+        let failure = if error {
+            Some(ProbeFailure::Transport)
+        } else if self.now() >= deadline {
+            Some(ProbeFailure::Deadline)
+        } else if !drained {
+            Some(ProbeFailure::Incomplete)
+        } else {
+            None
+        };
+        ProbeReport {
+            rx,
+            complete: failure.is_none(),
+            failure,
+            ..ProbeReport::PASSIVE
+        }
+    }
+
     fn rt_intake(&mut self, deadline: Instant, limit: u16) -> Result<(u16, bool), ArmDriverError> {
         let io = self
             .rt
@@ -540,17 +618,31 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if limit == 0 {
             return Ok((0, !self.rt.used.rx_drained));
         }
-        let drain = |driver: &mut Self| {
-            driver.drain_rx_bounded(limit.into(), Some(deadline), Duration::from_millis(2))
+        let (count, drained, error) = self.rt_receive(deadline, limit, None);
+        Ok((count, !drained && !error))
+    }
+
+    fn rt_receive(
+        &mut self,
+        deadline: Instant,
+        limit: u16,
+        survey: Option<(Instant, &mut [AxisProbe])>,
+    ) -> (u16, bool, bool) {
+        let drain = || {
+            self.drain_rx_with_probe(
+                limit.into(),
+                Some(deadline),
+                Duration::from_millis(2),
+                survey,
+            )
         };
         #[cfg(target_os = "linux")]
-        let (count, drained, error) =
-            crate::transport::socketcan::with_bounded_receive(|| drain(self));
+        let (count, drained, error) = crate::transport::socketcan::with_bounded_receive(drain);
         #[cfg(not(target_os = "linux"))]
-        let (count, drained, error) = drain(self);
+        let (count, drained, error) = drain();
         self.rt.used.rx += count;
         self.rt.used.rx_drained = drained;
-        Ok((count, !drained && !error))
+        (count, drained, error)
     }
 
     fn rt_target(&self, axis: usize, target: &JointTarget, hold: bool) -> CanFrame {
