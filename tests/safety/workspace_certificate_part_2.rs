@@ -413,7 +413,7 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
         let c0 = vec![0.1f64; eval.total_slots];
         let mut md = vec![0.0f64; eval.total_slots];
         let mut zero_sweep = 0usize;
-        let sw_res = eval.sweep_linear_step_bufs_rt(&q0, &q_nan, &c0, &mut md, &mut zero_sweep, 64, "g4", &mut bufs);
+        let sw_res = eval.sweep_linear_step_bufs_rt(&q0, &q_nan, &c0, &mut md, &mut zero_sweep, armd::chain::RtWorkspaceCaps::default().parity_sweep_fks, "g4", &mut bufs);
         assert!(
             matches!(sw_res, Err(ref f) if matches!(f.kind, WorkspaceFailureKindRt::BudgetExceeded { .. })),
             "V3/G4: sweep_linear_step_rt with 0 budget must fail closed BudgetExceeded BEFORE endpoint FK, got {sw_res:?}"
@@ -423,7 +423,7 @@ fn g4_fk_after_charge_and_ramp_out_not_faulted_by_legacy_sweep() {
     }
 }
 
-/// G4(b): Ramp-out uses the legacy 64-bisection sweep with the certificate shortcut disabled.
+/// G4(b): Ramp-out uses the shared RT sweep with the certificate shortcut disabled.
 #[test]
 fn g4b_ramp_out_uses_legacy_sweep_with_certificate_shortcut_disabled() {
     let q0 = INSPECT;

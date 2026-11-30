@@ -1,6 +1,6 @@
 
 /// V3: Measure `last_tick_sweep_evals` histogram over simulated near-boundary replays at K=0 (119),
-/// K=1 (135), and K=4 (183) with PositionLead + fresh lagging feedback (for 1.6.3 cap decision).
+/// K=1 (135), and K=4 (183) with PositionLead + fresh lagging feedback, including any braking reserve used.
 #[test]
 fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
     for (label, k_boxes) in [("K=0_119", 0usize), ("K=1_135", 1), ("K=4_183", 4)] {
@@ -88,7 +88,7 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
             let obs = inner.tick(0.02);
             inner.end_release_cert_budget();
             samples_inside.push(inner.tracking.last_tick_sweep_evals);
-            assert!(inner.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks);
+            assert!(inner.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks + caps.fallback_sweep_fks);
             if matches!(obs.safety_state, SafetyState::Fault(_)) {
                 eprintln!("V3({label}) inside fault at tick {}: {:?}", samples_inside.len(), obs.fault);
                 break;
@@ -116,13 +116,20 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         let _ = inner2.safety.mark_motion_started();
         inner2.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj2, None));
         inner2.tracking.record_issued(q0.to_vec(), vec![0.0; 7]);
+        let mut outside_budget_fault = false;
         for _ in 0..40 {
             inner2.begin_release_cert_budget();
             let obs = inner2.tick(0.02);
             inner2.end_release_cert_budget();
             samples_outside.push(inner2.tracking.last_tick_sweep_evals);
-            assert!(inner2.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks);
-            if matches!(obs.safety_state, SafetyState::Fault(_)) { break; }
+            assert!(inner2.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks + caps.fallback_sweep_fks);
+            if matches!(obs.safety_state, SafetyState::Fault(_)) {
+                let fault = obs.fault.expect("outside replay fault detail");
+                assert!(fault.message.contains("sweep_budget"), "V3({label}): {fault:?}");
+                assert!(inner2.tracking.last_tick_sweep_evals >= caps.parity_sweep_fks);
+                outside_budget_fault = true;
+                break;
+            }
         }
         let mut samples = samples_inside.clone();
         samples.extend_from_slice(&samples_outside);
@@ -138,11 +145,11 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         let b0 = samples.iter().filter(|&&v| v == 0).count();
         let b1_4 = samples.iter().filter(|&&v| (1..=4).contains(&v)).count();
         let b5_10 = samples.iter().filter(|&&v| (5..=10).contains(&v)).count();
-        let b11_20 = samples.iter().filter(|&&v| (11..=20).contains(&v)).count();
-        let b21_40 = samples.iter().filter(|&&v| (21..=40).contains(&v)).count();
-        let b41_plus = samples.iter().filter(|&&v| v > 40).count();
+        let b11_16 = samples.iter().filter(|&&v| (11..=16).contains(&v)).count();
+        let b17_23 = samples.iter().filter(|&&v| (17..=23).contains(&v)).count();
+        let b24_plus = samples.iter().filter(|&&v| v > 23).count();
         println!(
-            "V3_SWEEP_HIST ({label}, cap={}): ticks={n} (in={}, out={}) min={min_v} p50={p50} p95={p95} p99={p99} max={max_v} (max_in={max_in}, max_out={max_out}) | buckets [0]={b0} [1..4]={b1_4} [5..10]={b5_10} [11..20]={b11_20} [21..40]={b21_40} [41+]={b41_plus}",
+            "V3_SWEEP_HIST ({label}, cap={}): ticks={n} (in={}, out={}) min={min_v} p50={p50} p95={p95} p99={p99} max={max_v} (max_in={max_in}, max_out={max_out}) | buckets [0]={b0} [1..4]={b1_4} [5..10]={b5_10} [11..16]={b11_16} [17..23]={b17_23} [24+]={b24_plus}",
             caps.parity_sweep_fks,
             samples_inside.len(),
             samples_outside.len(),
@@ -153,11 +160,11 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
             samples_inside.len()
         );
         assert!(
-            samples_outside.len() >= 10,
-            "V3({label}): outside replay must run >= 10 ticks without tick-1 collision (got {})",
+            samples_outside.len() >= 10 || outside_budget_fault,
+            "V3({label}): outside replay must run >= 10 ticks or exhaust the shared budget (got {})",
             samples_outside.len()
         );
-        assert_eq!(b0 + b1_4 + b5_10 + b11_20 + b21_40 + b41_plus, n,
+        assert_eq!(b0 + b1_4 + b5_10 + b11_16 + b17_23 + b24_plus, n,
             "V3({label}): every release must appear in the histogram");
         if k_boxes == 0 {
             assert_eq!(max_in, 0, "V3({label}): inside replay needs only endpoint and point evaluations");
@@ -166,9 +173,9 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         }
         assert!(max_out > 0, "V3({label}): outside recovery exercises legacy bisection");
         assert!(
-            p99 <= caps.parity_sweep_fks,
-            "V3({label}): p99={p99} exceeded bisection cap {}",
-            caps.parity_sweep_fks
+            p99 <= caps.parity_sweep_fks + caps.fallback_sweep_fks,
+            "V3({label}): p99={p99} exceeded combined bisection cap {}",
+            caps.parity_sweep_fks + caps.fallback_sweep_fks
         );
     }
 }
@@ -181,3 +188,6 @@ mod ws_retry;
 
 #[path = "../workspace_budget_support/candidate_caps.rs"]
 mod candidate_caps;
+
+#[path = "../workspace_budget_support/s4_clear_motion.rs"]
+mod s4_clear_motion;

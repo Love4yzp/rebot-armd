@@ -355,7 +355,7 @@ pub struct RtWorkspaceCaps {
     pub lead_cert_cells: usize,
     /// Zero certificate cells for braking fallback, which uses the legacy sweep.
     pub fallback_cert_cells: usize,
-    /// Bisection FK cap: 64 at every workspace size, preserving 1.6.1 admission.
+    /// Shared bisection FK cap: 16 at every workspace size.
     pub parity_sweep_fks: usize,
     /// The full parity budget available to servo or lead before braking.
     pub lead_sweep_fks: usize,
@@ -378,7 +378,7 @@ impl RtWorkspaceCaps {
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
         let dof = if arm_dof == 0 { 1 } else { arm_dof };
-        let parity_sweep_fks = 64;
+        let parity_sweep_fks = 16;
         let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
         Self {
             total_slots,

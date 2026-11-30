@@ -207,8 +207,9 @@ mod tests {
         for (slots, reserve) in [(119, 7), (135, 6), (183, 6)] {
             let caps = RtWorkspaceCaps::derive(slots, 6);
             assert_eq!(Overrides::default().apply(caps), Ok(caps));
+            assert_eq!(caps.parity_sweep_fks, 16);
             let trial = Overrides {
-                shared: Some(16),
+                shared: Some(12),
                 reserve: None,
             }
             .apply(caps)
@@ -219,10 +220,10 @@ mod tests {
                     trial.lead_sweep_fks,
                     trial.fallback_sweep_fks
                 ),
-                (16, 16, reserve)
+                (12, 12, reserve)
             );
             assert!(Overrides {
-                shared: Some(65),
+                shared: Some(17),
                 reserve: None
             }
             .apply(caps)

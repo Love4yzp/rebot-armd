@@ -157,7 +157,7 @@ impl<'a> ProductionProbe<'a> {
             &fixture.q_in_a,
             &fixture.q_in_b,
             grazing,
-            55,
+            caps.parity_sweep_fks * 55 / 64,
             caps.parity_sweep_fks,
             None,
         );

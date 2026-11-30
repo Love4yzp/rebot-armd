@@ -10,8 +10,8 @@
 //! - `production_release` on the three shipped sizes drives one supervisor install and
 //!   tracking/braking release with in-process feedback. Component timings use release checkpoints.
 //! - `sweep_cap_trial` is opt-in and measures the production sweep kernel with lower, bench-only
-//!   caps. For 16 shared bisections with shipped 7/6/6 reserves, use
-//!   `--case sweep_cap_trial --shared-sweep-cap 16`.
+//!   caps. For 12 shared bisections with shipped 7/6/6 reserves, use
+//!   `--case sweep_cap_trial --shared-sweep-cap 12`.
 //!
 //! Verifies `(0, 0)` RT heap allocations/frees per case via a global counting allocator.
 
