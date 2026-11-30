@@ -558,15 +558,15 @@ impl ArmSupervisor {
 
 fn release_refusal(code: &'static str) -> ArmError {
     let (status, message) = match code {
-        "fashionstar_hold_cadence" => (409, "Release from SAFE-HOLD is not available for FashionStar arms in this armd version: rest cannot be confirmed while the arm is held. Support the arm and stop armd (motors turn off in any pose), or cut arm power."),
-        "off_rest" => (409, "The arm is outside verified rest. Support the arm and stop armd — motors turn off in any pose — or cut power."),
+        "fashionstar_hold_cadence" => (409, "Release from SAFE-HOLD is not available for FashionStar arms in this armd version: rest cannot be confirmed while the arm is held. Support the arm first. If the writer is unresponsive or holding cannot be confirmed, cut arm power. With a responsive writer in detached SAFE-HOLD, a deliberate second shutdown signal requests torque-off in any pose. Keep the arm supported until the armd log confirms torque-off or arm power is cut."),
+        "off_rest" => (409, "SAFE-HOLD Release requires verified rest. Support the arm first. If the writer is unresponsive or holding cannot be confirmed, cut arm power. With a responsive writer in detached SAFE-HOLD, a deliberate second shutdown signal requests torque-off in any pose. Keep the arm supported until the armd log confirms torque-off or arm power is cut."),
         "stale_feedback" => (409, "Fresh feedback from every axis is required. Check the motor bus and wait for fresh feedback before retrying."),
-        "bus_loss" => (503, "SAFE-HOLD detected bus loss. Support the arm and check motor power and communications."),
+        "bus_loss" => (503, "SAFE-HOLD detected bus loss and could not confirm holding. Support the arm and cut arm power."),
         "writer_hung" => (503, "The SAFE-HOLD writer stopped making progress. Support the arm and cut power."),
-        "estop_latched" => (409, "An E-stop cause is latched. Support the arm and stop armd or cut power."),
+        "estop_latched" => (409, "SAFE-HOLD Release is blocked by a latched E-stop cause. Support the arm first. If the writer is unresponsive or holding cannot be confirmed, cut arm power. With a responsive writer in detached SAFE-HOLD, a deliberate second shutdown signal requests torque-off in any pose. Keep the arm supported until the armd log confirms torque-off or arm power is cut."),
         "auth_required" => (403, "Release requires an active operator PIN session. Sign in and retry."),
         "close_unconfirmed" => (503, "Torque-off completed but the transport did not close in time. Support the arm and check the armd status."),
-        "disable_unconfirmed" => (503, "Release could not confirm torque-off on every axis. Support the arm and stop armd or cut power."),
+        "disable_unconfirmed" => (503, "SAFE-HOLD Release could not confirm torque-off on every axis. Keep the arm supported and cut arm power if torque-off cannot be confirmed."),
         "busy" => (409, "A SAFE-HOLD release is in progress. Wait for its result."),
         _ => (409, "Release is unavailable. Check SAFE-HOLD status before retrying."),
     };

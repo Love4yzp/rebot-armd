@@ -680,6 +680,8 @@ let statusFixture = {{
     owner_state: 'failed',
     owner_reason: 'startup_failed_detached_safe_hold',
     detached_safe_hold: true,
+    safe_hold_reason: 'startup_energized',
+    start_state: 'contradictory',
     legacy_only_routes: {{ rest: ['/api/v1/diagnostics/power'], ws: ['/api/v1/action/gripper_calibrate'] }},
 }};
 const api = async (path) => {{
@@ -689,7 +691,7 @@ const api = async (path) => {{
 const dict = {{
   'owner.badge.executor': 'RT',
   'owner.badge.legacy': 'Legacy',
-  'owner.badge.fallback': 'Legacy · fallback',
+  'owner.badge.fallback': 'Older armd · fallback',
   'owner.badge.failed': 'Owner · failed',
   'owner.badge.transferring': 'Switching',
   'owner.name.executor': 'RT executor',
@@ -700,13 +702,16 @@ const dict = {{
   'owner.reason.default': 'default',
   'owner.reason.auto_qualified': 'auto qualified',
   'owner.reason.explicit_cli': 'explicit cli',
-  'owner.reason.auto_fallback_mit_profile': 'mit fallback',
-  'owner.reason.startup_fallback_to_legacy': 'startup fallback',
+  'owner.reason.auto_fallback_mit_profile': 'older armd: MIT-configured profile used the previous control loop',
+  'owner.reason.startup_fallback_to_legacy': 'older armd: RT executor startup failed',
   'owner.reason.startup_failed_detached_safe_hold': 'detached safe hold',
   'owner.banner.failed.title': 'RT executor failed to start (SAFE-HOLD)',
-  'owner.banner.failed.sub': 'Cause: {{reason}}. Inspect armd logs and restart.',
+  'owner.hold.detail': 'Cause: {{reason}}. Startup state: {{state}}. SAFE-HOLD fences control commands.',
+  'owner.hold.logs': 'Keep the workspace clear and check the armd logs.',
+  'owner.hold.startup_energized': 'startup could not confirm that all motors were off',
+  'owner.start.contradictory': 'motor feedback incomplete or contradictory',
   'owner.banner.failed.sub_generic': 'Cause: {{reason}}. Restart armd.',
-  'owner.legacy_only.generic': 'Requires legacy mode.',
+  'owner.legacy_only.generic': 'This feature is unavailable with the current control owner.',
 }};
 const t = (k, p) => {{
   let s = dict[k] ?? k;
@@ -766,7 +771,7 @@ function assert(cond, msg) {{ if (!cond) {{ console.error(msg); process.exit(1);
   assert(badge.title.includes('detached safe hold'), 'failed title: ' + badge.title);
   assert(banner.hidden === false && banner.className.includes('is-danger'), 'failed banner must be visible danger');
   assert(banner.attrs.role === 'alert', 'failed banner must use role=alert');
-  assert(bannerSub.textContent.includes('detached safe hold') && bannerSub.textContent.includes('logs'), 'failed banner must explain cause + next step');
+  assert(bannerSub.textContent.includes('startup could not confirm that all motors were off') && bannerSub.textContent.includes('motor feedback incomplete or contradictory') && bannerSub.textContent.includes('logs'), 'failed banner must explain cause + next step');
   badge.on_click();
   assert(lastToast && lastToast.kind === 'warn' && lastToast.msg.includes('detached safe hold'), 'click must surface detached reason via toast');
 

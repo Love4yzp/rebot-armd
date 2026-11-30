@@ -947,6 +947,14 @@ function safeHoldReleaseState() {
   return diag?.safe_hold_release || null;
 }
 
+function ownerHoldWarning() {
+  const diag = S.ownerDiag;
+  if (diag?.effective_owner !== effectiveOwnerState().owner) return null;
+  if (diag.writer_hung) return 'writer_hung';
+  if (diag.bus_loss_latched) return 'bus_loss';
+  return diag.hold_unconfirmed ? 'hold_unconfirmed' : null;
+}
+
 function safeHoldReleaseMessage(status) {
   const key = 'owner.release.' + status;
   const message = t(key);
@@ -965,8 +973,12 @@ function renderSafeHoldRelease() {
   }
   button.hidden = status !== 'available';
   hint.hidden = status === null;
-  const otherExits = status === 'fashionstar_hold_cadence' ? '' : ' ' + t('owner.release.other_exits');
-  setText(hint, status ? safeHoldReleaseMessage(status) + otherExits : '');
+  const copyStatus = ownerHoldWarning() || status;
+  const otherExits = [
+    'available', 'auth_required', 'auth_unconfigured', 'off_rest',
+    'stale_feedback', 'estop_latched', 'fashionstar_hold_cadence',
+  ].includes(copyStatus) ? ' ' + t('owner.release.other_exits') : '';
+  setText(hint, status ? safeHoldReleaseMessage(copyStatus) + otherExits : '');
 }
 
 async function requestSafeHoldRelease() {
@@ -1016,8 +1028,12 @@ async function loadOwnerDiagnostics() {
         owner_reason: typeof d.owner_reason === 'string' ? d.owner_reason : '',
         alias_reason: d.alias_reason,
         startup_notice: d.startup_notice,
+        start_state: d.start_state,
+        safe_hold_reason: d.safe_hold_reason,
         detached_safe_hold: !!d.detached_safe_hold,
         writer_hung: !!d.writer_hung,
+        bus_loss_latched: !!d.bus_loss_latched,
+        hold_unconfirmed: !!d.hold_unconfirmed,
         writer_exited: d.safe_hold_state === 'exited',
         safe_hold_release: typeof d.safe_hold_release === 'string' ? d.safe_hold_release : null,
         legacy_only_routes: nextRoutes,
@@ -1053,7 +1069,13 @@ function renderOwnerStatus() {
   if (aliasNotice) aliasNotice.hidden = S.ownerDiag?.alias_reason !== 'saved_legacy';
   if (adapterNotice) adapterNotice.hidden = !S.ownerDiag?.startup_notice;
   const { owner, reason, detachedSafeHold } = effectiveOwnerState();
-  const writerFault = S.ownerDiag?.writer_hung ? "hung" : S.ownerDiag?.writer_exited ? "exited" : null;
+  const holdReason = S.ownerDiag?.effective_owner === owner ? S.ownerDiag.safe_hold_reason : null;
+  const holdDetail = holdReason ? t('owner.hold.detail', {
+    reason: t('owner.hold.' + holdReason),
+    state: t('owner.start.' + (S.ownerDiag.start_state || 'unclassified')),
+  }) : '';
+  const holdWarning = ownerHoldWarning();
+  const writerFault = holdWarning === 'writer_hung' ? 'hung' : S.ownerDiag?.writer_exited ? 'exited' : null;
   if (!owner) {
     if (badge) badge.hidden = true;
     if (banner) banner.hidden = true;
@@ -1079,6 +1101,12 @@ function renderOwnerStatus() {
       banner.setAttribute('role', 'alert');
       setText($('owner-banner-title'), t('owner.banner.writer_' + writerFault + '.title'));
       setText($('owner-banner-sub'), t('owner.banner.writer_' + writerFault + '.sub'));
+    } else if (holdWarning && !safeHoldReleaseState()) {
+      banner.hidden = false;
+      setCls(banner, 'owner-banner is-danger');
+      banner.setAttribute('role', 'alert');
+      setText($('owner-banner-title'), t('owner.hold.unconfirmed.title'));
+      setText($('owner-banner-sub'), t('owner.hold.unconfirmed.sub'));
     } else if (failed) {
       banner.hidden = false;
       setCls(banner, 'owner-banner is-danger');
@@ -1086,13 +1114,13 @@ function renderOwnerStatus() {
       setText($('owner-banner-title'), t('owner.banner.failed.title'));
       const subKey = (detachedSafeHold || reason === 'startup_failed_detached_safe_hold') ? 'owner.banner.failed.sub' : 'owner.banner.failed.sub_generic';
       const shutdown = safeHoldReleaseState() ? '' : ' ' + t('owner.shutdown.warning');
-      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }) + shutdown);
+      setText($('owner-banner-sub'), (holdDetail ? holdDetail + ' ' + t('owner.hold.logs') : t(subKey, { reason: reasonTxt })) + shutdown);
     } else if (safeHoldReleaseState()) {
       banner.hidden = false;
       setCls(banner, 'owner-banner is-danger');
       banner.setAttribute('role', 'alert');
       setText($('owner-banner-title'), t('owner.release.title'));
-      setText($('owner-banner-sub'), '');
+      setText($('owner-banner-sub'), holdDetail);
     } else if (transferring) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');

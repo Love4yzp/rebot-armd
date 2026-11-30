@@ -790,7 +790,7 @@ fn rest_gate_rejection(
             });
             (!allowed).then(|| rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Route {method} {path} is disabled while RT executor owns ArmCore in stage 3 step 1"),
+                format!("Route {method} {path} is unavailable on the RT executor in this armd version. Check the API documentation for supported routes."),
                 "EXECUTOR_ROUTING_PENDING".into(),
             ).into_response())
         }

@@ -4094,7 +4094,7 @@ impl LegacyZeroReservationGuard {
             return Err(crate::calibration::CalibError::new(
                 409,
                 "EXECUTOR_UNSUPPORTED",
-                "operation is not available while the RT executor owns the arm; use the legacy owner",
+                "operation is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
             ));
         }
         // Fail closed immediately if any staged config commit currently holds `config_write_lock`
@@ -4115,7 +4115,7 @@ impl LegacyZeroReservationGuard {
             return Err(crate::calibration::CalibError::new(
                 409,
                 "EXECUTOR_UNSUPPORTED",
-                "operation is not available while the RT executor owns the arm; use the legacy owner",
+                "operation is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
             ));
         }
         if inner.core.config().held().is_some() {

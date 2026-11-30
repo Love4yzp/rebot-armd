@@ -556,7 +556,7 @@ pub(super) fn dispatch_executor_calibration_command(path: &str, value: &Value, e
         "status": 409,
         "code": "EXECUTOR_UNSUPPORTED",
         "error": "EXECUTOR_UNSUPPORTED",
-        "message": format!("{path} is not available while the RT executor owns the arm; use the legacy owner"),
+        "message": format!("{path} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations."),
         "epoch_id": epoch,
     })
 }

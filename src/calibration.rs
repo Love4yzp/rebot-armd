@@ -3433,7 +3433,7 @@ pub async fn apply(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps, req: ApplyR
         return Err(CalibError::new(
             409,
             "EXECUTOR_UNSUPPORTED",
-            "/api/v1/calibration/apply is not available while the RT executor owns the arm; use the legacy owner",
+            "/api/v1/calibration/apply is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
         ));
     }
     let (before, after) = {
@@ -3466,7 +3466,7 @@ pub async fn restore(sup: &Arc<ArmSupervisor>, deps: &CalibrationDeps, body: &Va
         return Err(CalibError::new(
             409,
             "EXECUTOR_UNSUPPORTED",
-            "/api/v1/calibration/restore is not available while the RT executor owns the arm; use the legacy owner",
+            "/api/v1/calibration/restore is unavailable on the RT executor in this armd version. Check the API documentation for supported operations.",
         ));
     }
     let zero_guard = crate::rt_core::requests::config::LegacyZeroReservationGuard::try_acquire(sup).await?;
