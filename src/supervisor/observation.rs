@@ -488,7 +488,8 @@ impl SupervisorInner {
         let mut obs = self.core.take_observation_buffer();
         {
             let (obs_ref, spares) = obs.split_mut();
-            self.fill_observation_with_spare(timestamp, obs_ref, Some(spares));
+            let hardware_disarmed = self.fill_observation_with_spare(timestamp, obs_ref, Some(spares));
+            self.fill_published_motor_settings(obs_ref, hardware_disarmed);
         }
         self.tick_phase(4);
         let body_end = self.tick_phase_mark.take();
@@ -717,7 +718,8 @@ impl SupervisorInner {
     /// control tick fills its published sample this way, without allocating while no value
     /// changes its shape (armd 1.6 RT core). Every field is overwritten.
     pub fn fill_observation(&self, timestamp: f64, out: &mut ArmObservation) {
-        self.fill_observation_with_spare(timestamp, out, None);
+        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None);
+        self.fill_motor_settings(out, hardware_disarmed);
     }
 
     pub(super) fn fill_observation_with_spare(
@@ -725,7 +727,7 @@ impl SupervisorInner {
         timestamp: f64,
         out: &mut ArmObservation,
         mut spares: Option<&mut crate::rt_core::publish::ObservationSpares>,
-    ) {
+    ) -> bool {
         use crate::rt_core::scratch::{fill_n, set_opt, set_opt_eq};
         let tcp = if self.config.kinematics.is_some() {
             self.config.tcp_pose_f32(&self.measured_positions).map(|pose| {
@@ -854,7 +856,7 @@ impl SupervisorInner {
             crate::model::EffectiveOwner::Legacy
         };
         out.owner_reason = self.owner_reason;
-        self.fill_motor_settings(out, hardware_disarmed);
+        hardware_disarmed
     }
 }
 

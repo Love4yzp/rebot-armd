@@ -9,8 +9,20 @@ use crate::model::{
 const RESTORE_MATCH_MAX_AGE_MS: u64 = 6_000;
 const JOINTS: [u8; 6] = [1, 2, 3, 4, 5, 6];
 
+// Executor-owned cache of profile and TIMEOUT evidence only. Live feedback and interlock
+// state are projected from the same observation as the rest of the published payload.
+pub(super) struct MotorSettingsProjection {
+    revision: u64,
+    epoch: u64,
+    generation: u64,
+    computed_at_ms: u64,
+    expires_at_ms: u64,
+    configured: Option<(MotorSettingsObservation, crate::driver::RestPoseEnvelope)>,
+}
+
 impl SupervisorInner {
     fn motor_settings_evidence(&mut self) -> &mut MotorSettingsSample {
+        self.motor_settings_projection = None;
         if self.motor_settings_sample.epoch != self.safety.epoch_id()
             || self.motor_settings_sample.generation != self.motor_settings_driver_generation
         {
@@ -72,23 +84,73 @@ impl SupervisorInner {
         }
     }
 
-    /// Fill the same fixed-size projection for locked reads and the control owner's publication.
     pub(super) fn fill_motor_settings(&self, obs: &mut ArmObservation, hardware_disarmed: bool) {
-        let config = &self.config;
-        let targets = timeout_targets(config);
-        if obs.safe_hold.is_some()
-            || obs.positions.is_empty()
-            || !targets.iter().any(Option::is_some)
+        obs.motor_settings = None;
+        if self.config.expected_timeout_counts.is_some()
+            && obs.safe_hold.is_none()
+            && !obs.positions.is_empty()
         {
-            obs.motor_settings = None;
+            let projection =
+                self.motor_settings_projection_at(obs.epoch_id, (obs.timestamp * 1000.0) as u64);
+            self.apply_motor_settings_projection(obs, hardware_disarmed, &projection);
+        }
+    }
+
+    pub(super) fn fill_published_motor_settings(
+        &mut self,
+        obs: &mut ArmObservation,
+        hardware_disarmed: bool,
+    ) {
+        if !self.rt_executor_owned {
+            self.fill_motor_settings(obs, hardware_disarmed);
             return;
         }
-        let generation = self.motor_settings_driver_generation;
-        let mut sample = self.motor_settings_sample;
-        if sample.epoch != obs.epoch_id || sample.generation != generation {
-            sample = MotorSettingsSample::default();
+        obs.motor_settings = None;
+        if self.config.expected_timeout_counts.is_none()
+            || obs.safe_hold.is_some()
+            || obs.positions.is_empty()
+        {
+            return;
         }
         let now_ms = (obs.timestamp * 1000.0) as u64;
+        // Evidence writes clear the cache. A matching readback also ages out without a write.
+        if !self
+            .motor_settings_projection
+            .as_ref()
+            .is_some_and(|cached| {
+                cached.revision == self.motion_config_revision
+                    && cached.epoch == obs.epoch_id
+                    && cached.generation == self.motor_settings_driver_generation
+                    && (cached.computed_at_ms..cached.expires_at_ms).contains(&now_ms)
+            })
+        {
+            self.motor_settings_projection =
+                Some(self.motor_settings_projection_at(obs.epoch_id, now_ms));
+        }
+        if let Some(cached) = &self.motor_settings_projection {
+            self.apply_motor_settings_projection(obs, hardware_disarmed, cached);
+        }
+    }
+
+    fn motor_settings_projection_at(&self, epoch: u64, now_ms: u64) -> MotorSettingsProjection {
+        let config = &self.config;
+        let generation = self.motor_settings_driver_generation;
+        let mut projection = MotorSettingsProjection {
+            revision: self.motion_config_revision,
+            epoch,
+            generation,
+            computed_at_ms: now_ms,
+            expires_at_ms: u64::MAX,
+            configured: None,
+        };
+        let targets = timeout_targets(config);
+        if !targets.iter().any(Option::is_some) {
+            return projection;
+        }
+        let mut sample = self.motor_settings_sample;
+        if sample.epoch != epoch || sample.generation != generation {
+            sample = MotorSettingsSample::default();
+        }
         let envelope = crate::driver::RestPoseEnvelope::from_config(config);
         let count = targets.first().copied().flatten().filter(|count| {
             (1..=crate::mit::MAX_TIMEOUT_COUNTS).contains(count)
@@ -125,6 +187,9 @@ impl SupervisorInner {
                     row.observed = Some(observed);
                     row.status = if observed == expected {
                         matches += 1;
+                        projection.expires_at_ms = projection
+                            .expires_at_ms
+                            .min(at.saturating_add(RESTORE_MATCH_MAX_AGE_MS + 1));
                         MotorSettingsRowStatus::Match
                     } else {
                         latest_mismatch = Some(latest_mismatch.map_or(at, |old: u64| old.max(at)));
@@ -150,6 +215,20 @@ impl SupervisorInner {
             watermark.last_sample_uptime_ms = latest;
             watermark.clock_synchronised = latest.map(|_| false);
         }
+        projection.configured = Some((result, envelope));
+        projection
+    }
+
+    fn apply_motor_settings_projection(
+        &self,
+        obs: &mut ArmObservation,
+        hardware_disarmed: bool,
+        projection: &MotorSettingsProjection,
+    ) {
+        let Some((base, envelope)) = &projection.configured else {
+            return;
+        };
+        let mut result = *base;
         let busy = self.calibration_busy
             || self.motor_zero_busy
             || self.commissioning.is_occupied()
@@ -161,10 +240,14 @@ impl SupervisorInner {
             || self.servo_target.is_some()
             || self.gravity_comp.is_some()
             || self.macro_run.is_some();
-        project_gate(obs, &mut result, &envelope, hardware_disarmed, busy);
+        project_gate(obs, &mut result, envelope, hardware_disarmed, busy);
         obs.motor_settings = Some(result);
     }
 }
+
+#[cfg(test)]
+#[path = "motor_settings_tests.rs"]
+mod tests;
 
 impl super::ArmSupervisor {
     #[cfg(not(target_arch = "wasm32"))]
