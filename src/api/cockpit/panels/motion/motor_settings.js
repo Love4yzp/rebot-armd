@@ -14,9 +14,13 @@ const msUp = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 const msWm = (f) => msObj(f && f.watermark);
 const msHealthyAt = (f) => (f && f.state === 'ready_to_enable' ? msUp(msWm(f).oldest_sample_uptime_ms) : null);
 const msMismatchAt = (f) => (f && f.state === 'mismatch' ? msUp(msWm(f).last_mismatch_uptime_ms) : null);
+// A frame without `motor_settings` (an older armd, or a frame armd published without it) says nothing about the driver
+// generation: keep the last one seen in this armd boot, or the scope flips 0 -> null and wipes a refusal noted just before.
+let msLastGen = { boot: null, gen: null };
 const msDriverGeneration = () => {
   const w = msField() && msField().watermark;
-  return w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0 ? w.driver_generation : null;
+  if (w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0) { msLastGen = { boot: S.bootId || null, gen: w.driver_generation }; return w.driver_generation; }
+  return msLastGen.boot === (S.bootId || null) ? msLastGen.gen : null;
 };
 const msScope = () => ({ boot: S.bootId || null, epoch: S.obs ? S.obs.epoch_id : S.epoch, driverGeneration: msDriverGeneration() });
 const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.epoch && a.driverGeneration === b.driverGeneration);
