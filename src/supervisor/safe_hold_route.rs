@@ -372,11 +372,7 @@ impl ArmSupervisor {
         }
         let bound = self.hold_ack_bound(&route);
         self.wait_hold_sample(&route, bound, |s| s.estop_applied >= req).await
-            .map(|_| CheckedEstopAck {
-                state: SafetyState::EStop,
-                epoch: self.estop_epoch(),
-                from_safe_hold_sample: true,
-            })
+            .map(|_| CheckedEstopAck::from_safe_hold_sample(self.estop_epoch()))
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "ESTOP_UNCONFIRMED".into(),
@@ -488,3 +484,91 @@ mod tests;
 
 #[cfg(test)]
 mod executor_entry_tests;
+
+impl ArmSupervisor {
+    pub(crate) fn safe_hold_release_unavailable(&self) -> Option<&'static str> {
+        let Some(route) = self.safety_route() else {
+            return Some("unavailable");
+        };
+        route.control.operator_release_refusal(&self.estop_state, Instant::now())
+            .map(|status| status.refusal())
+    }
+
+    pub(crate) async fn safe_hold_release(
+        &self,
+        grant: crate::auth::OperatorGrant,
+    ) -> Result<(), ArmError> {
+        use crate::rt_core::safe_hold::OperatorReleaseStatus;
+        let now = Instant::now();
+        if !grant.is_valid_at(now, true) {
+            return Err(release_refusal("auth_required"));
+        }
+        let route = self.safety_route().ok_or_else(|| release_refusal("unavailable"))?;
+        let ctrl = &route.control;
+        let submitter = ctrl.try_lock_operator_release().ok_or_else(|| release_refusal("busy"))?;
+        if let Some(status) = ctrl.operator_release_refusal(&self.estop_state, now) {
+            return Err(release_refusal(status.refusal()));
+        }
+        ctrl.submit_operator_release(grant, &submitter);
+        let deadline = now + crate::driver::STOPPED_DISABLE_REQUEST_LIFETIME * 2
+            + crate::supervisor::PANIC_DISABLE_TIMEOUT;
+        loop {
+            let status = ctrl.operator_release_status();
+            if status == OperatorReleaseStatus::Pending {
+                let interruption = if ctrl.progress.hung() {
+                    Some("writer_hung")
+                } else if ctrl.bus_loss_latched() {
+                    Some("bus_loss")
+                } else if ctrl.is_exited() {
+                    Some("unavailable")
+                } else {
+                    None
+                };
+                // Once disable could have reached the bus, await the owner's result
+                // up to the existing deadline. A refusal here would imply no dispatch.
+                if let Some(code) = interruption.filter(|_| !self.estop_state.release_dispatching()) {
+                    return Err(release_refusal(code));
+                }
+            }
+            match status {
+                OperatorReleaseStatus::Closed => return Ok(()),
+                OperatorReleaseStatus::Confirmed if Instant::now() >= deadline => {
+                    return Err(release_refusal("close_unconfirmed"));
+                }
+                OperatorReleaseStatus::Pending if Instant::now() >= deadline => {
+                    return Err(release_refusal("disable_unconfirmed"));
+                }
+                OperatorReleaseStatus::Pending | OperatorReleaseStatus::Confirmed => {}
+                status => return Err(release_refusal(status.refusal())),
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_for_safe_hold_release_close(&self) {
+        loop {
+            if self.active_safe_hold_control().operator_release_closed() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn release_refusal(code: &'static str) -> ArmError {
+    let (status, message) = match code {
+        "fashionstar_hold_cadence" => (409, "Release from SAFE-HOLD is not available for FashionStar arms in this armd version: rest cannot be confirmed while the arm is held. Support the arm and stop armd (motors turn off in any pose), or cut arm power."),
+        "off_rest" => (409, "The arm is outside verified rest. Support the arm and stop armd — motors turn off in any pose — or cut power."),
+        "stale_feedback" => (409, "Fresh feedback from every axis is required. Check the motor bus and wait for fresh feedback before retrying."),
+        "bus_loss" => (503, "SAFE-HOLD detected bus loss. Support the arm and check motor power and communications."),
+        "writer_hung" => (503, "The SAFE-HOLD writer stopped making progress. Support the arm and cut power."),
+        "estop_latched" => (409, "An E-stop cause is latched. Support the arm and stop armd or cut power."),
+        "auth_required" => (403, "Release requires an active operator PIN session. Sign in and retry."),
+        "close_unconfirmed" => (503, "Torque-off completed but the transport did not close in time. Support the arm and check the armd status."),
+        "disable_unconfirmed" => (503, "Release could not confirm torque-off on every axis. Support the arm and stop armd or cut power."),
+        "busy" => (409, "A SAFE-HOLD release is in progress. Wait for its result."),
+        _ => (409, "Release is unavailable. Check SAFE-HOLD status before retrying."),
+    };
+    ArmError::Rejected { status, code: code.into(), message: message.into() }
+}

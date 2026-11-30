@@ -16,6 +16,12 @@ pub(crate) struct StartupReadyPayload {
     pub(crate) staged_readiness: Option<sched::RtReadiness>,
 }
 
+/// Allocated by the spawner before transferring ownership to the control thread.
+pub(super) struct StartupBuffers {
+    pub(super) ready: Box<std::mem::MaybeUninit<StartupReadyPayload>>,
+    pub(super) notices: [String; 3],
+}
+
 /// Typed startup error preserving `503 UNSUPPORTED_RT_DRIVER` and untouched Legacy core rollback
 /// vs fatal `OWNER_FAILED` / detached SAFE-HOLD transitions.
 pub(crate) enum SpawnExecutorError {
@@ -214,7 +220,7 @@ pub(crate) fn spawn_executor(
     } else {
         Duration::ZERO
     };
-    let startup_deadline = Instant::now() + startup_bound + restore_bound;
+    let startup_deadline = Instant::now() + startup_bound + restore_bound + super::start_state::SURVEY_BUDGET;
 
     // Spawn dedicated persistence worker first so its thread handle can be woken on job push.
     let persist_terminal_capture = core.terminal_capture_channel();
@@ -281,6 +287,14 @@ pub(crate) fn spawn_executor(
         let spawn_res = if hooks.fail_control_spawn {
             Err(std::io::Error::other("simulated armd-control spawn failure"))
         } else {
+            let startup_buffers = StartupBuffers {
+                ready: Box::new_uninit(),
+                notices: [
+                    String::with_capacity(64),
+                    String::with_capacity(160),
+                    String::with_capacity(160),
+                ],
+            };
             thread::Builder::new().name("armd-control".into()).spawn(move || {
                 let _control_thread_guard = ControlThreadGuard::enter();
                 let _lock_counter_guard =
@@ -303,6 +317,7 @@ pub(crate) fn spawn_executor(
                     stop_requests_ctrl,
                     closed_bitset_ctrl,
                     startup_gate_ctrl,
+                    startup_buffers,
                     control_stop,
                     exited,
                     control_exited_cv,
@@ -366,9 +381,15 @@ pub(crate) fn spawn_executor(
         let hold = safe_hold_ctrl.clone();
         let estop = estop_state_caller.clone();
         let fence = internal_fault_lane.clone();
+        // Startup can detach before installing the dispatcher, and the dispatcher can
+        // close before the writer exits. Keep the entire off-thread endpoint bundle alive
+        // through WriterExit so the writer cannot drop the last side of any of these rings.
+        // A detached SAFE-HOLD retains the bounded ring contents until writer exit.
+        let mut writer_endpoints = Some(Arc::clone(&sinks));
         let mut hung_since = None;
         stats.spawn_monitor_with(move || {
             if hold.progress.finished.load(Ordering::Acquire) {
+                drop(writer_endpoints.take());
                 return true;
             }
             if hold.progress.poll(&estop, &fence) {
@@ -420,7 +441,9 @@ pub(crate) fn spawn_executor(
         });
     }
 
-    let ready_payload = match startup_gate.wait_until() {
+    let outcome = startup_gate.wait_until();
+    let startup_deadline = startup_gate.deadline();
+    let ready_payload = match outcome {
         StartupWaitOutcome::Ready(payload) => payload,
         StartupWaitOutcome::Failed(err) => {
             stop_and_join_persist_bounded(
@@ -430,9 +453,13 @@ pub(crate) fn spawn_executor(
                 persist_thread,
                 startup_deadline,
             );
+            if matches!(err, SpawnExecutorError::FatalDetachedSafeHold { ref safe_hold, .. }
+                if safe_hold.reason() == super::safe_hold::SafeHoldReason::StartupEnergized) {
+                return Err(err);
+            }
             let joined = join_or_detach_until(control_thread, startup_deadline, "armd-control");
             if !joined {
-                estop_state_caller.request_and_latch();
+                estop_state_caller.request_safe_hold_entry();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 if let SpawnExecutorError::Fatal(msg) = err {
                     return Err(SpawnExecutorError::FatalDetachedSafeHold {
@@ -451,7 +478,7 @@ pub(crate) fn spawn_executor(
             // SAME `startup_deadline` (no fresh +50ms cushion). Return `FatalDetachedSafeHold`
             // so `ArmSupervisor` keeps an authoritative process-exit endpoint for the detached
             // writer.
-            estop_state_caller.request_and_latch();
+            estop_state_caller.request_watchdog_estop();
             internal_fault_lane.latch_control_safe_hold_fence();
             exited.store(true, Ordering::Release);
             stop_and_join_persist_bounded(
@@ -550,7 +577,7 @@ pub(super) const ACT_ACTIVATED: u8 = 1;
 pub(super) const ACT_ABORTED: u8 = 2;
 
 pub(super) struct StartupGateInner {
-    pub(super) deadline: Instant,
+    deadline: Mutex<Instant>,
     startup_status: Arc<super::safe_hold::SafeHoldControl>,
     progress: Arc<WriterProgress>,
     pub(super) slot: Mutex<StartupSlot>,
@@ -572,7 +599,7 @@ impl StartupGate {
         progress: Arc<WriterProgress>,
     ) -> Self {
         Self(Arc::new(StartupGateInner {
-            deadline,
+            deadline: Mutex::new(deadline),
             startup_status,
             progress,
             slot: Mutex::new(StartupSlot::Pending),
@@ -583,7 +610,49 @@ impl StartupGate {
     }
 
     pub(super) fn restore_timeout(&self, core: &mut SupervisorInner, progress: &crate::rt_core::writer_monitor::WriterProgress) {
-        super::startup_restore::run_monitored(core, &self.0.startup_status, self.0.deadline, &|| self.expired() || progress.tripped(), Some(progress));
+        super::startup_restore::run_monitored(core, &self.0.startup_status, self.deadline(), &|| self.expired() || progress.tripped(), Some(progress));
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.0.deadline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update_pending_deadline(&self, new_deadline: Instant) -> bool {
+        let mut slot = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
+        self.expire_if_past_deadline(&mut slot);
+        if !matches!(*slot, StartupSlot::Pending) {
+            return false;
+        }
+        *self.0.deadline.lock().unwrap_or_else(|e| e.into_inner()) = new_deadline;
+        self.0.cv.notify_all();
+        true
+    }
+
+    pub(super) fn extend_silent_deadline(&self, next: Instant) -> bool {
+        self.update_pending_deadline(next + super::start_state::SURVEY_BUDGET
+            + crate::supervisor::PANIC_DISABLE_TIMEOUT)
+    }
+
+    pub(super) fn resume_startup(&self) -> bool {
+        let restore = if super::startup_restore::pending(&self.0.startup_status) {
+            super::startup_restore::STARTUP_RESTORE_BUDGET
+        } else {
+            Duration::ZERO
+        };
+        self.update_pending_deadline(Instant::now() + restore + crate::supervisor::PANIC_DISABLE_TIMEOUT)
+    }
+
+    pub(super) fn publish_start_state(&self, state: super::start_state::StartState, fault: Option<(usize, u8)>) {
+        let fault = fault.filter(|_| state == super::start_state::StartState::Faulted);
+        self.0.startup_status.publish_start_state(state, fault);
+    }
+
+    pub(super) fn startup_status(&self) -> Arc<super::safe_hold::SafeHoldControl> {
+        Arc::clone(&self.0.startup_status)
+    }
+
+    pub(super) fn startup_cancelled(&self) -> bool {
+        self.0.startup_status.startup_cancelled()
     }
 
     fn remaining(&self) -> Duration {
@@ -591,10 +660,11 @@ impl StartupGate {
     }
 
     fn remaining_at(&self, now: Instant) -> Duration {
-        let wall = self.0.deadline.saturating_duration_since(now);
+        let deadline = self.deadline();
+        let wall = deadline.saturating_duration_since(now);
         #[cfg(feature = "testing")]
         if let Some(hooks) = self.0.startup_status.startup_race_hooks.get() {
-            let simulated = self.0.deadline.saturating_duration_since(hooks.clock.now());
+            let simulated = deadline.saturating_duration_since(hooks.clock.now());
             return wall.min(simulated);
         }
         wall
@@ -635,7 +705,7 @@ impl StartupGate {
             return Err(payload);
         }
         *self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
-        self.0.progress.enter_activation_wait(self.0.deadline);
+        self.0.progress.enter_activation_wait(self.deadline());
         *g = StartupSlot::Ready(payload);
         self.0.cv.notify_all();
         Ok(())

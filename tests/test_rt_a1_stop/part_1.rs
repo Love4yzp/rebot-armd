@@ -360,27 +360,20 @@ async fn no_stale_dynamic_frames_after_applied_stop_and_post_stop_frame_transmit
     dm.read_joint_states().unwrap();
     dm.check_mapping_ranges();
     let sup = Arc::new(ArmSupervisor::new(ArmConfig { lease_timeout_ms: 5_000, ..ArmConfig::rebot_dm() }).with_driver(Box::new(dm)));
-    let addr = serve(sup.clone()).await;
-    let (mut ws, gen) = controller(addr).await;
-    let owner_conn_id: u64 = sup
-        .inner()
-        .read()
-        .await
-        .active_lease
-        .as_ref()
-        .and_then(|l| l.client_id.strip_prefix("connection:"))
-        .and_then(|s| s.parse().ok())
-        .expect("active WS lease connection id");
-    let ep0 = sup.get_observation().await.epoch_id;
-    assert_eq!(rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    let ep1 = sup.get_observation().await.epoch_id;
-    assert_eq!(rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.5, 0.3, -0.2, 0.25, -0.2, 0.15, 0.0], "duration_secs": 0.8})).await["type"], "command_ack");
-
     let delay = Arc::new(Mutex::new(None));
     let handle = sup.start_executor_with_hooks(
         ExecutorConfig::for_tests(Duration::from_millis(5)),
         PersistTestHooks { release_delay_once: Some(delay.clone()), ..Default::default() },
     ).await.unwrap();
+    sup.fresh_snapshot(None).await.unwrap();
+    let addr = serve(sup.clone()).await;
+    let (mut ws, gen) = controller(addr).await;
+    let snapshot = sup.fresh_snapshot(None).await.unwrap();
+    let owner_conn_id = snapshot.owner.lease_owner_conn_id;
+    let ep0 = snapshot.obs.epoch_id;
+    drop(snapshot);
+    let arm = rpc(&mut ws, gen, ep0, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(arm["type"], "command_ack", "{arm}");
     // Record exact 0-based `tx_log` index on every transmit under `FakeBus`'s mutex so
     // `tx_log` and the first post-apply boundary are snapshotted atomically with zero skipped frames.
     let stops_obs = handle.stop_requests().clone();
@@ -398,6 +391,9 @@ async fn no_stale_dynamic_frames_after_applied_stop_and_post_stop_frame_transmit
             }
         }));
     });
+    let ep1 = sup.get_observation().await.epoch_id;
+    let jog = rpc(&mut ws, gen, ep1, "/api/v1/motion/jog", json!({"target_positions": [0.5, 0.3, -0.2, 0.25, -0.2, 0.15, 0.0], "duration_secs": 0.8})).await;
+    assert_eq!(jog["type"], "command_ack", "{jog}");
     wait_until(Duration::from_secs(2), || bus.with(|s| s.motors[0].q > 0.02)).await;
     // Pause one release so queued broker command, target frame, and urgent Stop meet on the same release.
     *delay.lock().unwrap() = Some(Duration::from_millis(80));

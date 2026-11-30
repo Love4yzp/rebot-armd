@@ -630,7 +630,7 @@ async fn executor_enabled_at_rest_then_disabled_sigterm_clean() {
 async fn executor_enabled_status_polls_retain_driver_and_refuse_shutdown() {
     let _ = log_buf();
 
-    // (a) Cold boot, never enabled by armd, BUT motor J2 replies state=1 (physically enabled):
+    // After a disarmed startup, motor J2 starts replying state=1 without an armd enable:
     // - `request_shutdown_until` refuses (returns false), latches EStop, logs J2 enabled,
     //   and sends ZERO CMD_ENABLE and ZERO CMD_DISABLE.
     // - Repeated `request_shutdown_until` STILL refuses (never drops a known-enabled motor).
@@ -638,7 +638,6 @@ async fn executor_enabled_status_polls_retain_driver_and_refuse_shutdown() {
     let bus = FakeBus::new(&dm_limits());
     bus.with(|s| {
         s.immediate_replies = true;
-        s.motors[1].enabled = true; // J2 physically enabled before armd boot
         s.tx_log.clear();
     });
     let (sup, dropped) = build_watched_damiao(bus.clone(), false);
@@ -650,6 +649,9 @@ async fn executor_enabled_status_polls_retain_driver_and_refuse_shutdown() {
         handle.stats().completed_releases.load(Ordering::Acquire) >= 1
     })
     .await;
+
+    bus.with(|s| s.motors[1].enabled = true);
+    bus.clear_log();
 
     let _log_guard = LOG_TEST_LOCK.lock().await;
     let _ = take_logs();
@@ -705,13 +707,12 @@ async fn executor_enabled_status_polls_retain_driver_and_refuse_shutdown() {
 async fn executor_silent_axis_retained_with_axis_named() {
     let _ = log_buf();
 
-    // Cold boot, never enabled, motor J4 is silent (never answers 0xCC):
+    // After a disarmed startup, motor J4 stops answering 0xCC:
     // - `request_shutdown_until` refuses within bounded window, latches EStop, and names J4.
     // - `stop_and_join` retains the driver in SAFE-HOLD (`!dropped`) and names J4.
     let bus = FakeBus::new(&dm_limits());
     bus.with(|s| {
         s.immediate_replies = true;
-        s.motors[3].silent = true; // J4 silent
         s.tx_log.clear();
     });
     let (sup, dropped) = build_watched_damiao(bus.clone(), false);
@@ -723,6 +724,9 @@ async fn executor_silent_axis_retained_with_axis_named() {
         handle.stats().completed_releases.load(Ordering::Acquire) >= 1
     })
     .await;
+
+    bus.with(|s| s.motors[3].silent = true);
+    bus.clear_log();
 
     let _log_guard = LOG_TEST_LOCK.lock().await;
     let _ = take_logs();

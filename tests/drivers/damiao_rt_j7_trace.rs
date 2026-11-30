@@ -144,3 +144,32 @@ fn damiao_stop_marks_supervisor_owned_j7_external() {
         assert_eq!(frames.len(), sent_mask.count_ones() as usize);
     }
 }
+
+#[test]
+fn damiao_j7_measured_hold_tracks_only_j7_post_tx_status() {
+    use armd::driver::BoundedTxExt;
+
+    let (mut driver, bus, clock) = rig(true);
+    driver.set_torque(true).unwrap();
+    bus.with(|state| state.push_all_feedback());
+    driver.read_joint_states().unwrap();
+    bus.clear_log();
+    driver.rt_ext_mut().unwrap().begin_startup_hold_tracking();
+
+    let mask = 1 << J7;
+    let report = driver.write_measured_hold_masked(mask, &targets(-1.0)).unwrap();
+    assert!(report.sent_any);
+    assert_eq!(j7_commands(&bus.tx_log()).len(), 1);
+    assert_eq!(driver.rt_ext().unwrap().startup_hold_on_mask(), 0);
+
+    clock.advance(Duration::from_millis(1));
+    bus.with(|state| state.push_all_feedback());
+    driver.read_joint_states().unwrap();
+    assert_eq!(driver.rt_ext().unwrap().startup_hold_on_mask(), mask);
+
+    bus.clear_log();
+    driver.reset_standalone_tx_pass();
+    let report = driver.write_measured_hold_masked(1, &targets(-1.0)).unwrap();
+    assert!(report.sent_any);
+    assert!(j7_commands(&bus.tx_log()).is_empty());
+}

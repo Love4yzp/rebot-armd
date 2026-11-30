@@ -142,12 +142,16 @@ impl ArmDriver for RigDriver {
         Ok(out)
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
+        self.read_cached_joint_states_into(out);
+        Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
         let r = self.0.lock().unwrap();
         out.clear();
         for i in 0..7 {
             out.push(JointState { position: r.q[i], velocity: r.v[i], torque: r.tau[i], temperature: 30.0 });
         }
-        Ok(())
+        Some(())
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
         let mut r = self.0.lock().unwrap();

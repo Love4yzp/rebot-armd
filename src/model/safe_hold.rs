@@ -12,6 +12,7 @@ pub enum SafeHoldReason {
     StartupTimeoutLoser = 3,
     HandbackStalled = 4,
     SessionUncertainState = 5,
+    StartupEnergized = 6,
 }
 
 impl SafeHoldReason {
@@ -22,6 +23,7 @@ impl SafeHoldReason {
             3 => Self::StartupTimeoutLoser,
             4 => Self::HandbackStalled,
             5 => Self::SessionUncertainState,
+            6 => Self::StartupEnergized,
             _ => Self::None,
         }
     }

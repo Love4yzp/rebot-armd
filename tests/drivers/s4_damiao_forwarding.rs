@@ -16,7 +16,7 @@ use armd::protocol::damiao::{
     self, DamiaoLimits, CMD_DISABLE, CMD_ENABLE, CTRL_MODE_POS_VEL, POS_VEL_BASE_ID, REG_READ,
     RID_CTRL_MODE,
 };
-use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, TransportError};
+use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, RxClockSample, TransportError};
 
 #[derive(Clone)]
 struct ForwardingTestBus {
@@ -26,7 +26,16 @@ struct ForwardingTestBus {
     motor_states: Arc<Mutex<[u8; 2]>>,
     disable_tx_delay: Duration,
     enqueue_disable_only: bool,
+    status_reply_mask: u8,
+    fail_status_tx: bool,
+    status_rx_delay: Duration,
+    following_status: [Option<u8>; 2],
+    buffer_status: bool,
+    fail_flush: bool,
+    buffered_status_tx: VecDeque<CanFrame>,
     motor_pos: Arc<Mutex<[f32; 2]>>,
+    clock_origin: Instant,
+    kernel_rx_offset_ns: Arc<Mutex<Option<i128>>>,
 }
 
 impl ForwardingTestBus {
@@ -34,11 +43,20 @@ impl ForwardingTestBus {
         let clock = Arc::new(MockClock::new());
         let bus = Self {
             clock: Arc::clone(&clock),
+            clock_origin: clock.now(),
+            kernel_rx_offset_ns: Arc::new(Mutex::new(None)),
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
             motor_states: Arc::new(Mutex::new([0, 0])),
             disable_tx_delay: Duration::ZERO,
             enqueue_disable_only: false,
+            status_reply_mask: 0b11,
+            fail_status_tx: false,
+            status_rx_delay: Duration::ZERO,
+            following_status: [None; 2],
+            buffer_status: false,
+            fail_flush: false,
+            buffered_status_tx: VecDeque::new(),
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -79,10 +97,13 @@ impl ForwardingTestBus {
         let [v0, v1, v2, v3] = value.to_le_bytes();
         CanFrame::new_standard(0x10 + motor_id, &[lo, hi, REG_READ, rid, v0, v1, v2, v3]).unwrap()
     }
-}
 
-impl CanTransport for ForwardingTestBus {
-    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+    fn rx_stamp(&self, at: Instant, offset: Option<i128>) -> CanRxTime {
+        offset.map_or(CanRxTime::Monotonic(at), |offset_ns| {
+            CanRxTime::KernelRealtimeNs(offset_ns + at.duration_since(self.clock_origin).as_nanos() as i128)
+        })
+    }
+    fn deliver_frame(&self, frame: &CanFrame) -> Result<(), TransportError> {
         self.tx.lock().unwrap().push(*frame);
         let now = self.clock.now();
         let mut rx = self.rx.lock().unwrap();
@@ -90,10 +111,24 @@ impl CanTransport for ForwardingTestBus {
             let mid = u16::from_le_bytes([frame.data[0], frame.data[1]]);
             let op = frame.data[2];
             if op == 0xCC && (mid == 1 || mid == 2) {
+                if self.fail_status_tx {
+                    return Err(TransportError::WouldBlock);
+                }
                 let idx = (mid - 1) as usize;
-                let st = self.motor_states.lock().unwrap()[idx];
-                let pos = self.motor_pos.lock().unwrap()[idx];
-                rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(now)));
+                if self.status_reply_mask & (1 << idx) != 0 {
+                    let st = self.motor_states.lock().unwrap()[idx];
+                    let pos = self.motor_pos.lock().unwrap()[idx];
+                    let at = now + self.status_rx_delay;
+                    rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(at)));
+                    for (i, status) in self.following_status.iter().enumerate() {
+                        if let Some(status) = status {
+                            rx.push_back((
+                                Self::feedback_frame(mid as u8, *status, pos),
+                                Some(at + Duration::from_nanos(i as u64 + 1)),
+                            ));
+                        }
+                    }
+                }
             } else if op == REG_READ && frame.data[3] == RID_CTRL_MODE && (mid == 1 || mid == 2) {
                 rx.push_back((Self::reg_read_reply(mid, RID_CTRL_MODE, CTRL_MODE_POS_VEL), Some(now)));
             }
@@ -129,6 +164,17 @@ impl CanTransport for ForwardingTestBus {
         Ok(())
     }
 
+}
+
+impl CanTransport for ForwardingTestBus {
+    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+        if self.buffer_status && frame.id == 0x7ff && frame.dlc == 8 && frame.data[2] == 0xcc {
+            self.buffered_status_tx.push_back(*frame);
+            return Ok(());
+        }
+        self.deliver_frame(frame)
+    }
+
     fn receive(&mut self) -> Result<CanFrame, TransportError> {
         if let Some((f, _)) = self.rx.lock().unwrap().pop_front() {
             Ok(f)
@@ -139,13 +185,23 @@ impl CanTransport for ForwardingTestBus {
 
     fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
         if let Some((f, ts)) = self.rx.lock().unwrap().pop_front() {
-            Ok((f, ts.map(CanRxTime::Monotonic)))
+            if let Some(at) = ts.filter(|_| !self.status_rx_delay.is_zero()) {
+                self.clock.advance(at.saturating_duration_since(self.clock.now()));
+            }
+            let offset = *self.kernel_rx_offset_ns.lock().unwrap();
+            Ok((f, ts.map(|at| self.rx_stamp(at, offset))))
         } else {
             Err(TransportError::Timeout)
         }
     }
 
     fn flush(&mut self) -> Result<(), TransportError> {
+        if self.fail_flush {
+            return Err(TransportError::Timeout);
+        }
+        while let Some(frame) = self.buffered_status_tx.pop_front() {
+            self.deliver_frame(&frame)?;
+        }
         Ok(())
     }
 
@@ -153,8 +209,20 @@ impl CanTransport for ForwardingTestBus {
         Some(Arc::clone(&self.clock) as Arc<dyn DriverClock>)
     }
 
-    fn flush_is_noop(&self) -> bool {
+    fn rx_clock_sample(&self) -> Option<RxClockSample> {
+        let offset = (*self.kernel_rx_offset_ns.lock().unwrap())?;
+        Some(RxClockSample {
+            rx_now: self.rx_stamp(self.clock.now(), Some(offset)),
+            realtime_minus_monotonic_ns: Some(offset),
+        })
+    }
+
+    fn supports_bounded_flush(&self) -> bool {
         true
+    }
+
+    fn flush_is_noop(&self) -> bool {
+        !self.buffer_status
     }
 
     fn supports_nonblocking_rt(&self) -> bool {

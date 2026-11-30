@@ -856,6 +856,7 @@ fn fakebus_causal_rejections_ranges_rollback_flush_fail_duplicates_and_confirm_o
 async fn session_stream_saturation_stale_cancel_clear_and_inflight_revocation() {
     let cfg = ArmConfig::rebot_dm();
     let bus = configure_damiao_bus(None, Duration::ZERO, true, 0);
+    bus.with(|state| state.immediate_replies = true);
     let drv = build_damiao_driver(bus.clone(), &cfg, 8);
     let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
@@ -1065,6 +1066,9 @@ impl OwnerHarness {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.control_frequency_hz = 50;
         let bus = configure_damiao_bus(None, Duration::ZERO, j7_pos_force, arm_timeout_counts);
+        if kind == OwnerKind::Executor {
+            bus.with(|state| state.immediate_replies = true);
+        }
         let mut drv = build_damiao_driver(bus.clone(), &cfg, 8);
         if arm_enabled {
             bus.with(|s| {
@@ -1076,10 +1080,10 @@ impl OwnerHarness {
         }
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(lease_enabled).await;
-        if lease_enabled {
-            let _ = sup.acquire_lease("mode-switch-test-client").await.unwrap();
+        if lease_enabled && (kind == OwnerKind::Legacy || !arm_enabled) {
+            sup.acquire_lease("mode-switch-test-client").await.unwrap();
         }
-        if arm_enabled {
+        if arm_enabled && kind == OwnerKind::Legacy {
             sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
             bus.with(|s| {
                 s.immediate_replies = false;
@@ -1092,6 +1096,23 @@ impl OwnerHarness {
                 ecfg.alloc_timing = true;
                 ecfg.panic_policy = PanicPolicy::StopExecutor;
                 let exec = sup.start_executor(ecfg).await.unwrap();
+                if arm_enabled {
+                    if lease_enabled {
+                        let conn = armd::rt_core::requests::lease::ConnectionHandle::try_new(
+                            1, "mode-switch-test-client",
+                        ).unwrap();
+                        sup.register_ws_connection(conn.id()).await.unwrap();
+                        let outcome = sup.acquire_lease_ws(conn, conn.as_str(), 1).await.unwrap();
+                        assert!(matches!(outcome, armd::rt_core::requests::lease::LeaseOutcome::Granted { .. }));
+                        armd::driver::rt_contract::testing::arm_executor_as(&exec, conn.id()).await;
+                    } else {
+                        armd::driver::rt_contract::testing::arm_executor(&exec).await;
+                    }
+                    bus.with(|s| {
+                        s.immediate_replies = false;
+                        s.push_all_feedback();
+                    });
+                }
                 let dl = Instant::now() + Duration::from_secs(2);
                 while sup.hub().latest().is_none() {
                     assert!(Instant::now() < dl);

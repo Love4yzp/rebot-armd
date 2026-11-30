@@ -523,8 +523,13 @@ pub struct OwnerStatusResponse {
     pub source_file: Option<std::path::PathBuf>,
     pub source_key: Option<&'static str>,
     pub start_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_notice: Option<&'static str>,
     pub safe_hold_state: &'static str,
     pub safe_hold_reason: Option<&'static str>,
+    /// "available" or the current refusal code while SAFE-HOLD owns the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safe_hold_release: Option<&'static str>,
     pub hold_unconfirmed: bool,
     pub bus_loss_latched: bool,
     pub thermal_state: &'static str,
@@ -555,7 +560,9 @@ pub async fn get_owner_status(
     let detached = !exited && (detached_endpoint || active);
     let source = startup.startup_owner_source.get();
     let restore = startup.startup_timeout_restore.get();
+    use crate::rt_core::executor::start_state::StartState;
     use crate::rt_core::safe_hold::SafeHoldReason;
+    let start_state = startup.start_state();
     let starting_writer = (effective == crate::model::EffectiveOwner::Transferring)
         .then(|| startup.starting_writer.load_full())
         .flatten();
@@ -568,6 +575,7 @@ pub async fn get_owner_status(
         SafeHoldReason::StartupTimeoutLoser => Some("startup_timeout"),
         SafeHoldReason::HandbackStalled => Some("handback_stalled"),
         SafeHoldReason::SessionUncertainState => Some("session_uncertain_state"),
+        SafeHoldReason::StartupEnergized => Some("startup_energized"),
     };
     Json(OwnerStatusResponse {
         effective_owner: owner_str,
@@ -578,11 +586,15 @@ pub async fn get_owner_status(
         alias_reason: None,
         source_file: source.and_then(|source| source.file.clone()),
         source_key: source.and_then(|source| source.key),
-        start_state: if restore.is_some_and(|report| report.disarmed_confirmed) {
+        start_state: if start_state != StartState::Unclassified {
+            start_state.as_str()
+        } else if restore.is_some_and(|report| report.disarmed_confirmed) {
             "disarmed_confirmed"
         } else {
             "unclassified"
         },
+        startup_notice: (start_state == StartState::UncertainQualified)
+            .then_some(crate::rt_core::executor::start_state::UNQUALIFIED_NOTICE),
         safe_hold_state: if exited {
             "exited"
         } else if active {
@@ -593,6 +605,9 @@ pub async fn get_owner_status(
             "inactive"
         },
         safe_hold_reason: if writer_hung { Some("writer_hung") } else { hold_reason },
+        safe_hold_release: detached.then(|| {
+            supervisor.safe_hold_release_unavailable().unwrap_or("available")
+        }),
         hold_unconfirmed: writer_hung || hold.holding_unconfirmed()
             || starting_writer.as_ref().is_some_and(|progress| progress.hold_unconfirmed()),
         bus_loss_latched: hold.bus_loss_latched(),
@@ -795,12 +810,38 @@ pub async fn action_requires_lease(
 /// POST /api/v1/safety/e_stop
 pub async fn safety_e_stop(
     State(supervisor): State<Arc<ArmSupervisor>>,
-) -> Result<Json<SafetyResponse>, ApiError> {
-    let (safety_state, epoch_id) = supervisor.trigger_e_stop_checked().await?;
+) -> Result<Response, ApiError> {
+    let ticket = supervisor.begin_e_stop_checked();
+    let ack = supervisor.finish_e_stop_checked_with_source(ticket).await?;
+    if ack.is_software_only() {
+        let receipt = Json(serde_json::json!({
+            "safety_state": ack.state,
+            "epoch_id": ack.epoch,
+            "latched": true,
+            "hardware_confirmed": false,
+        }));
+        return Ok((StatusCode::ACCEPTED, receipt).into_response());
+    }
     Ok(Json(SafetyResponse {
-        safety_state,
-        epoch_id,
-    }))
+        safety_state: ack.state,
+        epoch_id: ack.epoch,
+    })
+    .into_response())
+}
+
+/// POST /api/v1/safety/safe_hold_release
+pub async fn safety_safe_hold_release(
+    State(supervisor): State<Arc<ArmSupervisor>>,
+    axum::Extension(auth): axum::Extension<crate::auth::OperatorAuth>,
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let token = crate::auth::OperatorAuth::extract_token(&headers);
+    let grant = auth.operator_grant(token.as_deref());
+    if !grant.is_valid_at(std::time::Instant::now(), true) {
+        return Err(ApiError::operator_required("/api/v1/safety/safe_hold_release"));
+    }
+    supervisor.safe_hold_release(grant).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /api/v1/safety/clear_fault

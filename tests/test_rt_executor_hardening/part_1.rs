@@ -12,6 +12,7 @@ use armd::driver::{BusRecoveryExt, JointModeExt, MitExt,
     is_estop_inhibited, ArmDriver, ArmDriverError, DamiaoArmDriver, DriverCapabilities, EnableState,
     GripperPosForce, JointMode, JointTarget, TorqueOutcome, TorqueProgress,
 };
+use armd::driver::rt_contract::testing::arm_executor;
 use armd::model::{ArmConfig, JointState};
 use armd::protocol::damiao::DamiaoLimits;
 use armd::rt_core::broker::{ClientId, Outcome, Reply, RequestId, Submit, TransitionOp};
@@ -45,6 +46,18 @@ async fn wait_until_async(timeout: Duration, mut pred: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "condition timed out after {timeout:?}");
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+}
+
+fn inject_panic_after_enable() -> (Arc<AtomicBool>, Arc<dyn Fn() + Send + Sync>) {
+    let trigger = Arc::new(AtomicBool::new(false));
+    let publish_trigger = trigger.clone();
+    let panic_hook = Arc::new(move || {
+        assert!(
+            !publish_trigger.swap(false, Ordering::AcqRel),
+            "simulated RT executor panic before publishing"
+        );
+    });
+    (trigger, panic_hook)
 }
 
 fn submit_broker_transition(handle: &RtExecutorHandle, seq: u64, op: TransitionOp) -> RequestId {
@@ -613,20 +626,29 @@ impl PollCountingSim {
             let mut enable_seq = 0u64;
             let mut hello_nonce = None;
             let mut enabled = false;
+            let mut peer = None;
             while !stop_c.load(Ordering::Acquire) {
-                let Ok((n, peer)) = sock.recv_from(&mut buf) else { continue };
-                let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) else { continue };
-                if cmd.kind == "hello" {
-                    hello_nonce = Some(cmd.seq);
-                } else if cmd.kind == "poll" {
-                    polls_c.fetch_add(1, Ordering::SeqCst);
-                } else if cmd.kind == "cmd" && cmd.seq > ack && cmd.session == Some(1) && cmd.writer_id == Some(1) {
-                    ack = cmd.seq;
-                    if cmd.enable.is_some() { enable_seq = cmd.seq; }
-                    if let Some(en) = cmd.enable {
-                        enabled = en;
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    let Ok(cmd) = serde_json::from_slice::<SimCommand>(&buf[..n]) else { continue };
+                    if cmd.kind == "hello" {
+                        hello_nonce = Some(cmd.seq);
+                        peer = Some(from);
+                    } else if cmd.kind == "poll" {
+                        polls_c.fetch_add(1, Ordering::SeqCst);
+                    } else if cmd.kind == "cmd"
+                        && cmd.seq > ack
+                        && cmd.session == Some(1)
+                        && cmd.writer_id == Some(1)
+                    {
+                        ack = cmd.seq;
+                        if let Some(en) = cmd.enable {
+                            enable_seq = cmd.seq;
+                            enabled = en;
+                        }
                     }
                 }
+                // Real simulator telemetry continues during the read-only startup survey.
+                let Some(peer) = peer else { continue };
                 seq += 1;
                 let state = SimState {
                     v: 2,
@@ -928,11 +950,21 @@ async fn damiao_fresh_unknown_shutdown_gate_and_panic_disable_paths() {
         !sup_gate.request_shutdown().await.unwrap(),
         "request_shutdown must refuse Unknown state before any feedback arrives"
     );
+
+    // Keep the executor fixture's commissioning survey independent of the
+    // unanswered read-only polls in the legacy fixture above.
+    let bus_gate = FakeBus::new(&dm_limits());
+    let drv_gate = DamiaoArmDriver::new_without_timeout_check(bus_gate.clone(), vec![1, 2, 3, 4, 5, 6, 7])
+        .with_joint_limits(dm_limits())
+        .unwrap();
+    let sup_gate = ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_gate));
+    sup_gate.set_lease_enabled(false).await;
     let h_gate = sup_gate
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
         .await
         .unwrap();
     wait_until_async(Duration::from_secs(1), || h_gate.stats().steps.load(Ordering::Relaxed) >= 3).await;
+    bus_gate.with(|s| s.motors.iter_mut().for_each(|motor| motor.silent = true));
     assert!(
         !sup_gate.shutdown_ready().await,
         "executor shutdown_ready must continue refusing Unknown with silent motors"
@@ -948,6 +980,8 @@ async fn damiao_fresh_unknown_shutdown_gate_and_panic_disable_paths() {
         }
         s.push_all_feedback();
     });
+    // A second shutdown signal starts ProcessExit disable after the refusal.
+    let _ = sup_gate.request_shutdown().await.unwrap();
     wait_until_async(Duration::from_secs(1), || {
         h_gate.shutdown_ready().unwrap_or(false)
     })
@@ -968,15 +1002,17 @@ async fn damiao_fresh_unknown_shutdown_gate_and_panic_disable_paths() {
     drv_panic.check_mapping_ranges();
     let sup_panic = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_panic)));
     sup_panic.set_lease_enabled(false).await;
-    // Enable torque before transfer so the arm is physically energized when the executor panics.
-    sup_panic.enable_torque(sup_panic.capture_admission_stamp()).await.unwrap();
-    assert!(bus_panic.with(|s| s.motors.iter().all(|m| m.enabled)));
-    bus_panic.with(|s| s.tx_log.clear());
+    sup_panic.register_ws_connection(1).await.unwrap();
 
     let mut cfg_panic = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg_panic.panic_policy = PanicPolicy::StopExecutor;
-    let hooks_panic = PersistTestHooks { panic_on_release: Some(2), ..Default::default() };
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
+    let hooks_panic = PersistTestHooks { before_publish: Some(before_publish), ..Default::default() };
     let h_panic = sup_panic.start_executor_with_hooks(cfg_panic, hooks_panic).await.unwrap();
+    arm_executor(&h_panic).await;
+    assert!(bus_panic.with(|s| s.motors.iter().all(|m| m.enabled)));
+    bus_panic.clear_log();
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || h_panic.is_in_safe_hold()).await;
     assert!(sup_panic.e_stop_latched.load(Ordering::SeqCst));
     assert!(
@@ -1023,19 +1059,22 @@ async fn damiao_fresh_unknown_shutdown_gate_and_panic_disable_paths() {
     drv_silent.check_mapping_ranges();
     let sup_silent = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_silent)));
     sup_silent.set_lease_enabled(false).await;
-    sup_silent.enable_torque(sup_silent.capture_admission_stamp()).await.unwrap();
-    bus_silent.with(|s| {
-        for m in &mut s.motors {
-            m.silent = true;
-        }
-        s.tx_log.clear();
-    });
+    sup_silent.register_ws_connection(1).await.unwrap();
     let mut cfg_silent = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg_silent.panic_policy = PanicPolicy::StopExecutor;
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
     let h_silent = sup_silent
-        .start_executor_with_hooks(cfg_silent, PersistTestHooks { panic_on_release: Some(2), ..Default::default() })
+        .start_executor_with_hooks(cfg_silent, PersistTestHooks { before_publish: Some(before_publish), ..Default::default() })
         .await
         .unwrap();
+    arm_executor(&h_silent).await;
+    bus_silent.with(|s| {
+        for motor in &mut s.motors {
+            motor.silent = true;
+        }
+    });
+    bus_silent.clear_log();
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || h_silent.is_in_safe_hold()).await;
     assert!(
         bus_silent.with(|s| !s.tx_log.iter().any(|f| f.data == armd::protocol::damiao::CMD_DISABLE)),

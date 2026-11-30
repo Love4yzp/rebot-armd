@@ -113,6 +113,18 @@ struct PhaseBDriver {
     sim: Arc<Mutex<DriverSim>>,
 }
 
+fn fill_feedback(sim: &DriverSim, out: &mut Vec<JointState>) {
+    out.clear();
+    for i in 0..7 {
+        out.push(JointState {
+            position: sim.pos[i],
+            velocity: sim.vel[i],
+            torque: sim.tau[i],
+            temperature: if i == 0 { sim.fault_temperature.unwrap_or(30.0) } else { 30.0 },
+        });
+    }
+}
+
 impl PhaseBDriver {
     fn new(
         cfg: &ArmConfig,
@@ -279,16 +291,16 @@ impl ArmDriver for PhaseBDriver {
         s.fb_seq = s.fb_seq.saturating_add(1);
         s.fb_instant = Instant::now();
         s.last_feedback_pose = s.pos;
-        out.clear();
-        for i in 0..7 {
-            out.push(JointState {
-                position: s.pos[i],
-                velocity: s.vel[i],
-                torque: s.tau[i],
-                temperature: if i == 0 { s.fault_temperature.unwrap_or(30.0) } else { 30.0 },
-            });
-        }
+        fill_feedback(&s, out);
         Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        let s = self.sim.lock().unwrap();
+        if s.inject_fault {
+            return None;
+        }
+        fill_feedback(&s, out);
+        Some(())
     }
     fn read_joint_states_budgeted(
         &mut self,
@@ -969,16 +981,11 @@ impl Rig {
                     .unwrap();
                 }
             }
-            // Temporarily enable torque before optional executor handover (with lease bypassed
-            // on executor until LeaseRequest::Acquire runs post-handover).
-            let saved_lease = inner.lease_enabled;
-            if owner == Owner::Executor {
-                inner.lease_enabled = false;
+            if owner == Owner::Legacy {
+                let stamp = inner.current_admission_stamp();
+                let adm = inner.check_admission(stamp).unwrap();
+                SupervisorInner::enable_torque(adm).unwrap();
             }
-            let stamp = inner.current_admission_stamp();
-            let adm = inner.check_admission(stamp).unwrap();
-            SupervisorInner::enable_torque(adm).unwrap();
-            inner.lease_enabled = saved_lease;
             for _ in 0..3 {
                 inner.tick(0.02);
             }
@@ -1052,6 +1059,7 @@ impl Rig {
                         "executor lease must be acquired"
                     );
                 }
+                armd::driver::rt_contract::testing::arm_executor_as(&h, 41).await;
                 Some(h)
             }
         };

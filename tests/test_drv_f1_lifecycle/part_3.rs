@@ -65,7 +65,6 @@ async fn drv_f1_blocker3_executor_outer_unwind_startup_setup_and_release_tail_re
         let (sup, bus, dropped) =
             make_watched_energized_sup([0.25, -0.35, 0.30, 0.15, -0.05, 0.20, 0.0]);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         let tail_panic = Arc::new(AtomicBool::new(false));
 
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
@@ -80,6 +79,7 @@ async fn drv_f1_blocker3_executor_outer_unwind_startup_setup_and_release_tail_re
             )
             .await
             .unwrap();
+        arm_executor(&handle).await;
         wait_until_async(Duration::from_secs(2), "executor running before tail panic", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 3
         })
@@ -169,7 +169,6 @@ async fn drv_f1_blocker3_executor_outer_unwind_startup_setup_and_release_tail_re
         let (sup, bus, dropped) =
             make_watched_energized_sup([0.15, -0.20, 0.35, 0.10, -0.10, 0.05, 0.0]);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         let panic_now = Arc::new(AtomicBool::new(false));
         let panic_sleep = Arc::new(AtomicBool::new(false));
         let now_panics = Arc::new(AtomicUsize::new(0));
@@ -196,6 +195,7 @@ async fn drv_f1_blocker3_executor_outer_unwind_startup_setup_and_release_tail_re
             )
             .await
             .unwrap();
+        arm_executor(&handle).await;
         wait_until_async(Duration::from_secs(2), "executor running before SAFE-HOLD clock panic", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 3
         })
@@ -247,12 +247,17 @@ async fn drv_f1_blocker3_executor_outer_unwind_startup_setup_and_release_tail_re
 /// 2. Direct `attempt_legacy_panic_disable()` against the detached shell NEVER returns `NoDriver`.
 /// 3. Concurrent `emergency_process_exit_disable_until()` waits across `Transferring` and routes
 ///    to the authoritative writer to confirm physical disable across all 7 motors.
+/// The physical arm is already energized at startup, so the final writer is SAFE-HOLD.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drv_f1_blocker3_process_exit_writer_transition_never_selects_legacy_or_returns_no_driver() {
     let (sup, bus, _dropped) =
         make_watched_energized_sup([0.40, -0.20, 0.30, 0.10, -0.10, 0.15, 0.0]);
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+    bus.with(|state| {
+        for motor in &mut state.motors {
+            motor.enabled = true;
+        }
+    });
 
     let pause_gate = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
     let sup_start = Arc::clone(&sup);
@@ -298,16 +303,18 @@ async fn drv_f1_blocker3_process_exit_writer_transition_never_selects_legacy_or_
         "ProcessExit must wait across Transferring rather than returning NoDriver from the detached shell"
     );
 
-    // Release startup init pause -> executor activates -> ProcessExit routes to Executor & confirms!
+    // The startup survey retains the energized writer in SAFE-HOLD; ProcessExit routes there.
     {
         let mut open = pause_gate.1.lock().unwrap();
         *open = true;
         pause_gate.2.notify_all();
     }
     let start_res = start_task.await.unwrap();
-    if let Err(e) = &start_res {
-        panic!("start_executor should settle cleanly: {e}");
-    }
+    assert!(start_res.is_err(), "an energized startup transfer must refuse readiness");
+    assert_eq!(
+        sup.active_safe_hold_control().reason(),
+        SafeHoldReason::StartupEnergized
+    );
 
     let outcome = pe_task.await.unwrap();
     assert_eq!(

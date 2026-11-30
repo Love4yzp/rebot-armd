@@ -387,20 +387,22 @@ async fn executor_energized_handback_and_safe_hold_zero_rt_allocs() {
         drv.check_mapping_ranges();
         let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
 
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
         cfg.alloc_timing = true;
         let handle = sup.start_executor(cfg).await.unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
+        let allocs_before = handle.stats().total_allocs();
+        let steps_before = handle.stats().steps.load(Ordering::Relaxed);
         let dl = Instant::now() + Duration::from_secs(2);
-        while handle.stats().steps.load(Ordering::Relaxed) < 4 {
+        while handle.stats().steps.load(Ordering::Relaxed) < steps_before + 4 {
             assert!(Instant::now() < dl);
             clock.advance(Duration::from_millis(5));
             bus.with(|s| s.push_all_feedback());
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert_eq!(
-            handle.stats().total_allocs(),
+            handle.stats().total_allocs().delta_since(allocs_before),
             armd::diagnostics::alloc::AllocCounts::ZERO,
             "RT releases before handback must perform 0 heap ops"
         );
@@ -432,8 +434,7 @@ async fn executor_energized_handback_and_safe_hold_zero_rt_allocs() {
         drv.check_mapping_ranges();
         let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-
+        let panic_tail = Arc::new(AtomicBool::new(false));
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
         cfg.alloc_timing = true;
         cfg.panic_policy = PanicPolicy::StopExecutor;
@@ -441,12 +442,14 @@ async fn executor_energized_handback_and_safe_hold_zero_rt_allocs() {
             .start_executor_with_hooks(
                 cfg,
                 PersistTestHooks {
-                    panic_on_release: Some(2),
+                    panic_in_release_tail_once: Some(Arc::clone(&panic_tail)),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
+        panic_tail.store(true, Ordering::Release);
         let sh = handle.safe_hold_control();
         let dl = Instant::now() + Duration::from_secs(2);
         while !(sh.is_active() && sh.ticks() >= 3) {

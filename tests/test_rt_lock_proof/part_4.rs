@@ -212,6 +212,7 @@ fn rt_executor_torque_shadow_on_zero_locks_and_diagnostics_readable() {
         cfg.torque_shadow_enabled = true;
         let limits = dm_limits();
         let bus = FakeBus::new(&limits);
+        bus.with(|bus| bus.immediate_replies = true);
         let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
             .with_joint_limits(limits)
             .unwrap();

@@ -371,18 +371,17 @@ async fn panic_disable_rt_persistent_j3_unconfirmed_and_damiao_stale_refresh_and
     drv_rt.check_mapping_ranges();
     let sup_rt = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv_rt)));
     sup_rt.set_lease_enabled(false).await;
-    sup_rt.enable_torque(sup_rt.capture_admission_stamp()).await.unwrap();
-    inner_rt.with(|s| s.tx_log.clear());
 
     let timeout_fired = Arc::new(AtomicBool::new(false));
     let timeout_fired_cb = Arc::clone(&timeout_fired);
     let mut cfg_rt = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg_rt.panic_policy = PanicPolicy::StopExecutor;
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
     let handle = sup_rt
         .start_executor_with_hooks(
             cfg_rt,
             PersistTestHooks {
-                panic_on_release: Some(2),
+                before_publish: Some(before_publish),
                 panic_disable_timeout: Some(Duration::from_millis(80)),
                 on_panic_disable_timeout: Some(Arc::new(move || {
                     timeout_fired_cb.store(true, Ordering::SeqCst);
@@ -392,6 +391,9 @@ async fn panic_disable_rt_persistent_j3_unconfirmed_and_damiao_stale_refresh_and
         )
         .await
         .unwrap();
+    arm_executor(&handle).await;
+    inner_rt.clear_log();
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || handle.is_in_safe_hold()).await;
     assert_eq!(bus_rt.j3_failures.load(Ordering::SeqCst), 0, "panic alone must hold without disabling");
     let h_em = handle.clone();

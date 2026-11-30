@@ -14,6 +14,9 @@
 #[path = "../mit_support/mod.rs"]
 mod mit_support;
 
+#[path = "../mit_support/scripted_clock.rs"]
+mod scripted_clock;
+
 #[global_allocator]
 static ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::TimedAlloc;
 
@@ -33,7 +36,7 @@ use armd::rt_core::broker::{
     ActionId, AdmitError, Authority, BootId, ClientId, DeliveryDecision, ImmediateOp, Outcome,
     Reply, Submit,
 };
-use armd::rt_core::executor::{ExecutorConfig, PanicPolicy};
+use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks};
 use armd::rt_core::ids::ArmId;
 use armd::rt_core::mailbox::{StreamId, TargetFrame};
 use armd::rt_core::reply_router::{
@@ -621,6 +624,9 @@ async fn pf1_router_terminal_credit_saturation_rollback_and_duplicate_suppressio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn energized_uncertain_session_triggers_same_release_safe_hold_with_zero_alloc_and_zero_disable() {
+    use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor_stepped};
+    use scripted_clock::ScriptedClock;
+
     let raised = [0.40, -0.30, 0.50, 0.20, -0.20, 0.10, -1.20];
     let limits = b601_limits();
     let bus = FakeBus::new(&limits);
@@ -641,71 +647,71 @@ async fn energized_uncertain_session_triggers_same_release_safe_hold_with_zero_a
 
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-
-    // Admit an energized ExclusiveOutput session with hw_state_uncertain = true + short deadline,
-    // plus an independent Recorder session.
-    let (epoch, stop_gen) = {
-        let mut inner = sup.inner().write().await;
-        let now = Instant::now();
+    let session_stamp = Arc::new(std::sync::OnceLock::new());
+    let writer_stamp = Arc::clone(&session_stamp);
+    let setup = PostReadySetup::new(move |inner, now| {
+        // Session service observes the expired uncertain state on the next release.
+        let admitted_at = now - Duration::from_millis(35);
         let ep = inner.safety.epoch_id();
         let sg = inner.current_stop_gen();
         let mut prep = PreparedSession::exclusive(SessionKind::Custom(42), ClientId(33));
-        prep.deadline = Some(now + Duration::from_millis(35));
+        prep.deadline = Some(now);
         prep.escalate_safe_hold_on_uncertain = true;
         let adm = inner.check_admission(make_admit_stamp(0, 0, ep, sg, 1001)).unwrap();
-        let sid = admit_internal(adm, prep, now).unwrap();
+        let sid = admit_internal(adm, prep, admitted_at).unwrap();
         assert!(inner.sessions_mut().set_hw_state_uncertain(SessionSlot::ExclusiveOutput, sid, true));
-
         let adm_rec = inner.check_admission(make_admit_stamp(0, 0, ep, sg, 1002)).unwrap();
-        let _rec_id = admit_internal(adm_rec, PreparedSession::recorder(ClientId(33)), now).unwrap();
-        (ep, sg)
-    };
-    bus.clear_log();
+        admit_internal(adm_rec, PreparedSession::recorder(ClientId(33)), admitted_at).unwrap();
 
-    let mut ecfg = ExecutorConfig::for_tests(Duration::from_millis(8));
+        writer_stamp.set((now, ep, sg)).unwrap();
+    });
+    let period = Duration::from_millis(8);
+    let period_ns = period.as_nanos() as u64;
+    let clock = ScriptedClock::new();
+    let mut ecfg = ExecutorConfig::for_tests(period);
     ecfg.alloc_timing = true;
     ecfg.panic_policy = PanicPolicy::StopExecutor;
-    let exec = sup.start_executor(ecfg).await.unwrap();
+    let hooks = PersistTestHooks {
+        clock: Some(clock.clone()),
+        after_release_fixture_setup: Some(setup.hook()),
+        ..Default::default()
+    };
+    let exec = sup.start_executor_with_hooks(ecfg, hooks).await.unwrap();
+    arm_executor_stepped(&exec, || clock.run_steps(period_ns, 1)).await;
+    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
+    setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+    bus.clear_log();
 
-    // Queue an ordinary command AND stage a servo target while the uncertain session is live;
-    // neither may reach bus TX across the same-release SAFE-HOLD fence!
-    let now_submit = Instant::now();
-    let _ = exec.broker().lock().unwrap().submit(
-        ClientId(33),
-        1,
-        Authority {
-            lease_generation: 0,
-            epoch,
-            stop_generation: stop_gen,
-            config_revision: 0,
-            parent_generation: 0,
-        },
-        now_submit + Duration::from_secs(2),
-        Submit::Immediate(ImmediateOp::TorqueOff),
-    );
-    let _ = exec.target_writer().lock().unwrap().submit(TargetFrame {
+    // Stage ordinary work off-writer while the next release is parked.
+    let &(now, ep, sg) = session_stamp.get().unwrap();
+    let deadline = now + Duration::from_secs(2);
+    let authority = Authority {
+        lease_generation: 0,
+        epoch: ep,
+        stop_generation: sg,
+        config_revision: 0,
+        parent_generation: 0,
+    };
+    exec.broker().lock().unwrap().submit(
+        ClientId(33), 1, authority, deadline, Submit::Immediate(ImmediateOp::TorqueOff),
+    ).unwrap();
+    let submitted = exec.target_writer().lock().unwrap().submit(TargetFrame {
         arm: ArmId::LOCAL,
         boot: exec.boot(),
         stream: StreamId(1),
         seq: 1,
-        authority: Authority {
-            lease_generation: 0,
-            epoch,
-            stop_generation: stop_gen,
-            config_revision: 0,
-            parent_generation: 0,
-        },
+        authority,
         policy_generation: 0,
-        input_at: now_submit,
+        input_at: now,
         vision_at: None,
         vision_frame_id: None,
-        deadline: now_submit + Duration::from_secs(2),
+        deadline,
         dof: 7,
         q: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, -1.2, 0.0],
         replaceable: true,
     });
+    assert_eq!(submitted, armd::rt_core::mailbox::Submitted::Accepted);
+    clock.advance(period_ns);
 
     let dl = Instant::now() + Duration::from_secs(2);
     while (!exec.is_in_safe_hold() || exec.safe_hold_control().ticks() < 2) && Instant::now() < dl {

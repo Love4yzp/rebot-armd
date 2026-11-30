@@ -31,6 +31,7 @@ struct CollisionDriver {
     reports_torque: bool,
     contact: Arc<AtomicBool>,
     positions: [f32; 7],
+    cached: [JointState; 7],
     enabled: bool,
     sampled_at: Instant,
     sample_seq: u64,
@@ -42,6 +43,7 @@ impl CollisionDriver {
             reports_torque,
             contact,
             positions: common::INSPECT,
+            cached: [JointState::default(); 7],
             enabled: false,
             sampled_at: Instant::now(),
             sample_seq: 0,
@@ -107,7 +109,6 @@ impl ArmDriver for CollisionDriver {
         let q = std::array::from_fn(|i| self.positions[i]);
         let gravity = armd::compute_gravity_torques(&q).unwrap();
         let contact = self.contact.load(Ordering::Acquire);
-        states.clear();
         for (i, position) in self.positions.iter().copied().enumerate() {
             let torque = if self.reports_torque {
                 gravity.get(i).copied().unwrap_or_default()
@@ -115,14 +116,23 @@ impl ArmDriver for CollisionDriver {
             } else {
                 0.0
             };
-            states.push(JointState {
+            self.cached[i] = JointState {
                 position,
                 velocity: 0.0,
                 torque,
                 temperature: 30.0,
-            });
+            };
         }
+        states.clear();
+        states.extend_from_slice(&self.cached);
         Ok(())
+    }
+
+    fn read_cached_joint_states_into(&self, states: &mut Vec<JointState>) -> Option<()> {
+        (self.sample_seq > 0).then(|| {
+            states.clear();
+            states.extend_from_slice(&self.cached);
+        })
     }
 
     fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
@@ -285,8 +295,7 @@ impl ReleaseClock {
 
     async fn run_releases(&self, count: u64, stats: &armd::rt_core::executor::ExecutorStats) {
         let expected = stats.completed_releases.load(Ordering::Acquire) + count;
-        self.state.lock().unwrap().1 += count * PERIOD.as_nanos() as u64;
-        self.advanced.notify_all();
+        self.allow_releases(count);
         tokio::time::timeout(Duration::from_secs(3), async {
             while stats.completed_releases.load(Ordering::Acquire) < expected {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -294,6 +303,11 @@ impl ReleaseClock {
         })
         .await
         .expect("executor did not complete the requested releases");
+    }
+
+    fn allow_releases(&self, count: u64) {
+        self.state.lock().unwrap().1 += count * PERIOD.as_nanos() as u64;
+        self.advanced.notify_all();
     }
 }
 
@@ -330,6 +344,9 @@ impl ExecutorClock for ReleaseClock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
+    use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor_stepped};
+    use std::sync::atomic::AtomicU64;
+
     let contact = Arc::new(AtomicBool::new(false));
     let driver = CollisionDriver::new(true, contact.clone());
     let config = ArmConfig {
@@ -341,15 +358,18 @@ async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
         ..ArmConfig::rebot_dm()
     };
     let sup = ArmSupervisor::new(config).with_driver(Box::new(driver));
-    let action_id = {
+    {
         let mut inner = sup.inner().write().await;
         inner.lease_enabled = false;
         inner.commanded_positions.copy_from_slice(&common::INSPECT);
         inner.measured_positions.copy_from_slice(&common::INSPECT);
-        let stamp = inner.current_admission_stamp();
-        armd::SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
-        inner.test_start_zero_heap_jog_rt(0.1, ACTION_DURATION_S)
-    };
+    }
+    let action_id = Arc::new(AtomicU64::new(0));
+    let writer_action_id = Arc::clone(&action_id);
+    let setup = PostReadySetup::new(move |inner, _| {
+        let id = inner.test_start_zero_heap_jog_rt(0.1, ACTION_DURATION_S);
+        writer_action_id.store(id, Ordering::Release);
+    });
 
     let clock = Arc::new(ReleaseClock::new());
     let mut config = ExecutorConfig::for_tests(PERIOD);
@@ -359,13 +379,18 @@ async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
             config,
             PersistTestHooks {
                 clock: Some(clock.clone()),
+                after_release_fixture_setup: Some(setup.hook()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
+    arm_executor_stepped(&handle, || clock.allow_releases(1)).await;
+    setup.request();
 
     clock.run_releases(4, handle.stats()).await;
+    assert!(setup.applied());
+    let action_id = action_id.load(Ordering::Acquire);
     let running = sup.hub().latest().unwrap();
     assert!(running
         .obs

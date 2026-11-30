@@ -361,6 +361,20 @@ pub enum AdmissionRefusal {
     MissingAdapter,
     Unqualified(&'static str),
     InvalidBounds,
+    InsufficientTxGrant { granted: u16, required: u32 },
+}
+
+/// Validate the ordinary allowance the adapter will actually receive.
+pub fn check_adapter_tx_grant(
+    adapter: &dyn crate::driver::rt_contract::RtDriverExt,
+    owner_grant: u16,
+) -> Result<(), AdmissionRefusal> {
+    let granted = owner_grant.min(adapter.rt_io_bounds().max_tx_per_release);
+    let required = adapter.min_tx_per_release();
+    if u32::from(granted) < required {
+        return Err(AdmissionRefusal::InsufficientTxGrant { granted, required });
+    }
+    Ok(())
 }
 
 /// Validate the constructed driver's adapter and transport qualification.
@@ -376,5 +390,5 @@ pub fn executor_admission(drv: &dyn crate::driver::ArmDriver) -> Result<(), Admi
     {
         return Err(AdmissionRefusal::InvalidBounds);
     }
-    Ok(())
+    check_adapter_tx_grant(adapter, bounds.max_tx_per_release)
 }

@@ -7,8 +7,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
+#[path = "safe_hold_release_tests.rs"]
+mod safe_hold_release_tests;
+
 #[derive(Clone)]
 struct TestBus {
+    immediate_tx: bool,
     clock: Arc<MockClock>,
     tx: Arc<Mutex<Vec<CanFrame>>>,
     rx: Arc<Mutex<VecDeque<(CanFrame, Option<Instant>)>>>,
@@ -19,6 +23,7 @@ impl TestBus {
     fn new() -> (Self, Arc<MockClock>) {
         let clock = Arc::new(MockClock::new());
         let bus = Self {
+            immediate_tx: false,
             clock: clock.clone(),
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
@@ -71,6 +76,7 @@ impl CanTransport for TestBus {
     }
     fn supports_nonblocking_rt(&self) -> bool { true }
     fn supports_bounded_flush(&self) -> bool { true }
+    fn flush_is_noop(&self) -> bool { self.immediate_tx }
     fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
         if let Some(cb) = self.on_tx.lock().unwrap().as_mut() {
             cb(frame)?;

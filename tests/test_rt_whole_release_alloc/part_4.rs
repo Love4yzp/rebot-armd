@@ -5,7 +5,7 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
     use armd::power::{predict_static_holding_current_a, STATIC_LOAD_EPS_A};
     use armd::rt_core::rt_gate::RtReleaseGate;
     use armd::tracking::{
-        FallbackRamp, JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
+        JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
         TrackingStrategy,
     };
 
@@ -47,16 +47,11 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_low);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             inner.measured_positions = q_low.to_vec();
             inner.commanded_positions = q_nom_worse.to_vec();
             inner.target_positions = q_nom_worse.to_vec();
@@ -65,18 +60,23 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
             inner.tracking.history_state = TrackingHistoryState::Issued;
             inner.servo_stream_active = true;
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((saw_power_limit, cmd_q, obs_dbg), delta) =
@@ -384,16 +384,11 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_start);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             // Seed `commanded_positions` DISTINCT from `last_issued_positions` (`q_start`) so
             // asserting restoration to `q_start` proves `fallback_prev_confirmed` restore ran.
             inner.commanded_positions = q_cmd_distinct.to_vec();
@@ -402,24 +397,25 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
             inner.commanded_velocities = v_start.to_vec();
             inner.tracking.record_issued_in_place(&q_start, &v_start, None, None);
             inner.tracking.history_state = TrackingHistoryState::Issued;
-            inner.tracking.fallback_ramp = Some(FallbackRamp {
-                hold: q_hold.to_vec(),
-                keepout_only: false,
-                limits: cfg.limits.clone(),
-            });
+            inner.tracking.fallback_ramp = Some(inner.tracking.build_fallback_ramp(&q_hold, false, &cfg.limits));
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((saw_power_limit, cmd_q, safety_state), delta) =
@@ -525,17 +521,12 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_prev_issued);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
         let act_id = 42u64;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             inner.measured_positions = q_prev_issued.to_vec();
             inner.commanded_positions = q_low.to_vec();
             inner.target_positions = q_low.to_vec();
@@ -572,18 +563,23 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
                 armd::motion::Reference::Path(armd::motion::PathTrajectory::new(path)),
             ));
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((action_state, action_code, saw_power_limit), delta) =
@@ -693,16 +689,11 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_start);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             inner.measured_positions = q_start.to_vec();
             inner.commanded_positions = q_start.to_vec();
             inner.target_positions = q_start.to_vec();
@@ -723,18 +714,23 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
                 armd::motion::Reference::Path(armd::motion::PathTrajectory::new(path)),
             ));
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((tick1_cmd, tick1_wire, reached_end), delta) =
@@ -883,16 +879,11 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_measured);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             inner.measured_positions = q_measured.to_vec();
             inner.commanded_positions = q_cmd_wall.to_vec();
             inner.target_positions = q_cmd_wall.to_vec();
@@ -902,18 +893,23 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
             inner.tracking.history_state = TrackingHistoryState::Issued;
             inner.servo_stream_active = true;
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((saw_power_limit, cmd_q), delta) =
@@ -1012,17 +1008,12 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
         let clock = ScriptedClock::new();
         let wire_log = WireWriteLog::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         drv.q[..7].copy_from_slice(&q_prev_issued);
         let drv = drv.with_wire_log(Arc::clone(&wire_log));
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
         let act_id = 43u64;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.safety.set_torque(true).unwrap();
+        let setup = PostReadySetup::new(move |inner, _| {
             inner.measured_positions = q_prev_issued.to_vec();
             inner.commanded_positions = q_low.to_vec();
             inner.target_positions = q_low.to_vec();
@@ -1050,18 +1041,23 @@ async fn rt_gate_power_static_load_tracking_paths_zero_alloc_zero_lock() {
             .unwrap();
             inner.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj, Some(act_id)));
             inner.prewarm_rt_buffers();
-        }
+        });
         let period_ns = 20_000_000u64;
         let handle = sup
             .start_executor_with_hooks(
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        wire_log.reset();
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((action_state, action_code, saw_power_limit), delta) =

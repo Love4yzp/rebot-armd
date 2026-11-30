@@ -21,7 +21,7 @@ use armd::rt_core::broker::{ActionId, ClientId, DeliveryDecision, Outcome, Reply
 use armd::rt_core::config_iface::{ConfigDomain, Durability};
 use armd::rt_core::executor::{ExecutorConfig, ExecutorStats, PanicPolicy, RtExecutorHandle};
 use armd::rt_core::reply_router::{ExternalDestinationPolicy, SessionTerminalEmit};
-use armd::rt_core::requests::lease::ConnectionHandle;
+use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome};
 use armd::rt_core::requests::config::{
     build_config_proposal, capture_config_admission, gravity_comp_command, ActivateConfig,
     ConfigAuthContext, ConfigCandidate, ConfigError, ConfigReply, ConfigRequest,
@@ -135,7 +135,7 @@ impl DualOwnerRig {
         kind: OwnerKind,
         lease_enabled: bool,
         operator_enforced: bool,
-        arm_enabled: bool,
+        arm_connection: Option<u64>,
     ) -> Self {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.control_frequency_hz = 50;
@@ -143,26 +143,41 @@ impl DualOwnerRig {
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         sup.set_lease_enabled(lease_enabled).await;
         sup.set_operator_auth_enforced(operator_enforced).await;
-        let lease_gen = if lease_enabled {
+        let lease_gen = if lease_enabled && (kind == OwnerKind::Legacy || arm_connection.is_none()) {
             sup.acquire_lease("cons-pr1-client").await.unwrap()
         } else {
             0
         };
-        if arm_enabled {
-            sup.enable_torque(sup.capture_admission_stamp())
-                .await
-                .unwrap();
-            bus.with(|s| {
-                s.immediate_replies = false;
-                s.push_all_feedback();
-            });
-        } else {
+        if kind == OwnerKind::Legacy && arm_connection.is_some() {
+            sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+        }
+        if kind == OwnerKind::Legacy || arm_connection.is_none() {
             bus.with(|s| {
                 s.immediate_replies = false;
                 s.push_all_feedback();
             });
         }
-        Self::finish_start(kind, sup, Some(bus), lease_gen).await
+        let mut rig = Self::finish_start(kind, sup, Some(bus.clone()), lease_gen).await;
+        if let (Some(exec), Some(connection_id)) = (rig.exec.as_ref(), arm_connection) {
+            if lease_enabled {
+                let conn = ConnectionHandle::try_new(connection_id, "cons-pr1-client").unwrap();
+                rig.sup.register_ws_connection(conn.id()).await.unwrap();
+                let LeaseOutcome::Granted { generation, .. } =
+                    rig.sup.acquire_lease_ws(conn, conn.as_str(), 1).await.unwrap()
+                else {
+                    panic!("fixture lease not granted");
+                };
+                rig.lease_gen = generation;
+                armd::driver::rt_contract::testing::arm_executor_as(exec, conn.id()).await;
+            } else {
+                armd::driver::rt_contract::testing::arm_executor(exec).await;
+            }
+            bus.with(|s| {
+                s.immediate_replies = false;
+                s.push_all_feedback();
+            });
+        }
+        rig
     }
 
     async fn finish_start(
@@ -462,7 +477,8 @@ async fn dual_owner_parity_applied_stop_vs_lease_loss_mid_mode_switch() {
     let mut results = Vec::new();
     for owner in [OwnerKind::Legacy, OwnerKind::Executor] {
         // Case A: Applied ordinary STOP mid-switch -> StoppedRecovered on BOTH owners.
-        let h_stop = DualOwnerRig::start_damiao(owner, true, false, true).await;
+        let h_stop = DualOwnerRig::start_damiao(owner, true, false, Some(401)).await;
+        let allocs_before = h_stop.exec.as_ref().map(|exec| exec.stats().total_allocs());
         let _sink_a = h_stop.register_routed_client(401, 4);
         h_stop
             .bus
@@ -528,8 +544,11 @@ async fn dual_owner_parity_applied_stop_vs_lease_loss_mid_mode_switch() {
             },
             "{owner:?}: applied STOP after admission must recover cleanly"
         );
-        if owner == OwnerKind::Executor {
-            assert_eq!(h_stop.exec.as_ref().unwrap().stats().total_allocs(), AllocCounts::ZERO);
+        if let (Some(exec), Some(allocs_before)) = (&h_stop.exec, allocs_before) {
+            assert_eq!(
+                exec.stats().total_allocs().delta_since(allocs_before),
+                AllocCounts::ZERO,
+            );
             assert_eq!(h_stop.sup.inner().control_thread_attempts(), 0);
         }
         h_stop
@@ -544,7 +563,7 @@ async fn dual_owner_parity_applied_stop_vs_lease_loss_mid_mode_switch() {
         h_stop.shutdown(true).await;
 
         // Case B: Lease loss mid-switch (NO applied stop) -> Ambiguous (SAFE-HOLD) on BOTH owners.
-        let h_lease = DualOwnerRig::start_damiao(owner, true, false, true).await;
+        let h_lease = DualOwnerRig::start_damiao(owner, true, false, Some(402)).await;
         let _sink_b = h_lease.register_routed_client(402, 4);
         h_lease
             .bus
@@ -709,7 +728,7 @@ async fn dual_owner_gravity_comp_grant_revocation_and_fail_closed_not_required()
 async fn dual_owner_mode_switch_grant_revocation_before_admission_and_mid_session() {
     for owner in [OwnerKind::Legacy, OwnerKind::Executor] {
         let auth = OperatorAuth::enforced("5678", 300);
-        let h = DualOwnerRig::start_damiao(owner, true, true, false).await;
+        let h = DualOwnerRig::start_damiao(owner, true, true, None).await;
         let _sink = h.register_routed_client(501, 4);
         let plan = ModeSwitchPlan::confirm_gripper(6, ControlMode::PositionForce).unwrap();
 
@@ -800,7 +819,7 @@ async fn dual_owner_mode_switch_grant_revocation_before_admission_and_mid_sessio
 async fn dual_owner_grant_revocation_between_staging_and_activation_blocks_commit() {
     for owner in [OwnerKind::Legacy, OwnerKind::Executor] {
         let auth = OperatorAuth::enforced("9999", 300);
-        let h = DualOwnerRig::start_damiao(owner, true, true, false).await;
+        let h = DualOwnerRig::start_damiao(owner, true, true, None).await;
 
         let (tok, _) = auth.unlock("9999").unwrap();
         let grant = auth.operator_grant(Some(&tok));
@@ -999,7 +1018,7 @@ async fn dual_owner_grant_revocation_between_staging_and_activation_blocks_commi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routed_session_admission_terminal_credit_invariants_and_slot_reuse() {
-    let h = DualOwnerRig::start_damiao(OwnerKind::Executor, true, false, false).await;
+    let h = DualOwnerRig::start_damiao(OwnerKind::Executor, true, false, None).await;
     let exec = h.exec.as_ref().unwrap();
     let plan = ModeSwitchPlan::confirm_gripper(6, ControlMode::PositionForce).unwrap();
 

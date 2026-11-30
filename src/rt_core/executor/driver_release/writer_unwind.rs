@@ -149,6 +149,14 @@ impl BoundedTxExt for UnwindDriver {
 }
 
 impl RtDriverExt for UnwindDriver {
+    fn startup_probe(
+        &mut self,
+        _: Instant,
+        out: &mut [crate::driver::rt_contract::AxisProbe],
+    ) -> crate::driver::rt_contract::ProbeReport {
+        crate::driver::rt_contract::testing::disarmed_probe(out)
+    }
+
     fn rt_io_bounds(&self) -> RtIoBounds {
         let mut bounds = Probe::ready().rt_io_bounds();
         if self.tail_probe.is_some() {

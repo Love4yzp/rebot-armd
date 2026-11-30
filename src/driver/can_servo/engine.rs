@@ -171,6 +171,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             rt_ordinary_tx_attempts: 0,
             rt_begin_rx_empty_seq: 0,
             rt_torque_tx_seq: vec![None; dof],
+            startup_probe: startup_probe::StartupProbeState::default(),
+            startup_hold: [None; MAX_MODE_JOINTS],
+            safe_hold_release_axes: [None; MAX_MODE_JOINTS],
+            startup_hold_tracking: false,
             rt_feedback_boundary_seq: vec![0; dof],
             rt_expired_hold_axis: None,
             enable_tx_deadline: None,
@@ -798,6 +802,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.control_mode = mode;
         self.joint_modes.fill(Some(mode));
         self.verified_modes.fill(None);
+        self.startup_probe.readback_modes.fill(None);
         self.base_modes.fill(mode);
         if let Some(j) = self.pos_force.as_ref().map(|p| p.joint) { self.base_modes[j] = DamiaoControlMode::PosForce; }
         self
@@ -1233,7 +1238,11 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) tx_release_deadline: Option<Instant>,
     rt_ordinary_tx_attempts: u16,
     rt_begin_rx_empty_seq: u64,
-    rt_torque_tx_seq: Vec<Option<u64>>,
+    pub(super) rt_torque_tx_seq: Vec<Option<u64>>,
+    pub(super) startup_probe: startup_probe::StartupProbeState,
+    pub(super) startup_hold: [Option<startup_hold::HoldTx>; MAX_MODE_JOINTS],
+    pub(super) startup_hold_tracking: bool,
+    pub(super) safe_hold_release_axes: [Option<MitExpiryAxisState>; MAX_MODE_JOINTS],
     pub(in crate::driver::can_servo) rt_feedback_boundary_seq: Vec<u64>,
     rt_expired_hold_axis: Option<usize>,
     /// Optional absolute driver-clock authority ceiling (`min(lease_expiry, request_deadline)`)

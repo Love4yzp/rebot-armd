@@ -319,7 +319,7 @@ pub(super) fn run_executor_safe_hold(
     control_stop: &Arc<AtomicBool>,
     reason: super::safe_hold::SafeHoldReason,
 ) {
-    estop_state.latch();
+    estop_state.latch_safe_hold_entry();
     internal_fault_lane.latch_control_safe_hold_fence();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(core) = core_slot.as_deref_mut() {
@@ -389,6 +389,16 @@ pub(super) fn run_executor_safe_hold(
                 sleep_dur,
                 Some(&mut core_ref.torque_shadow),
             )
+        };
+        let Some(hard_deadline) = hard_deadline else {
+            lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
+            if let Some(mut core) = core_slot.take() {
+                core.shutdown_committed = true;
+                drop(core);
+            }
+            lifecycle.safe_hold.mark_operator_release_closed();
+            mark_control_exited(exited, control_exited_cv, hub);
+            return;
         };
         lifecycle.safe_hold.progress.enter(crate::rt_core::writer_monitor::Phase::ProtectiveDisable);
         let outcome = run_bounded_teardown_disable(

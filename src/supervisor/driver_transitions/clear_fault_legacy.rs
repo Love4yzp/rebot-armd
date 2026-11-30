@@ -238,7 +238,7 @@ impl SupervisorInner {
             return Err(ClearFaultLegacyInnerError::Safety(refusal.into_safety_error()));
         }
         if !self.safety.state().is_stopped() && !self.safety.has_latched_fault() {
-            let has_motor_errors = self.has_reported_motor_errors()
+            let has_motor_errors = self.has_startup_motor_fault() || self.has_reported_motor_errors()
                 || self
                     .driver
                     .as_ref()

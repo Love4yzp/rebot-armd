@@ -6,7 +6,7 @@ pub struct ArmSupervisor {
     pub(super) telemetry_tx: broadcast::Sender<ArmObservation>,
     pub(super) terminals: Arc<TerminalBroadcaster>,
     pub(super) terminal_capture_channel: Arc<terminal_capture::TerminalCaptureChannel>,
-    /// Single authoritative atomic state packing `(generation << 1) | latched` for E-stop.
+    /// Single authoritative atomic state for E-stop and SAFE-HOLD Release authorization.
     pub estop_state: Arc<crate::rt_core::urgent::EstopState>,
     pub e_stop_latched: crate::rt_core::urgent::EstopLatchView,
     pub requested_estop_count: crate::rt_core::urgent::EstopCounterView,

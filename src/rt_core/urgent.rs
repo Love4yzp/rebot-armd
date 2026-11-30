@@ -18,18 +18,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 /// ordinary `Broker` command/plan/reply admission and `MaintClient` capacity.
 pub const URGENT_STOP_CAPACITY: usize = 64;
 
-/// Single lock-free atomic state packing the monotonic E-stop request generation (upper 63
-/// bits) and the E-stop latch flag (bit 0) into ONE `AtomicU64`.
-///
-/// Layout: `(generation << 1) | (latched as u64)`
-///
-/// Because generation and latch live in the same 64-bit word:
-/// - Triggering an E-stop ([`Self::request_and_latch`]) atomically increments `generation`
-///   and sets bit 0 in one CAS loop (zero gap between counter bump and latch).
-/// - Clearing a prior E-stop ([`Self::try_clear_if_generation`]) clears bit 0 via a single
-///   `compare_exchange` only when `generation == expected_gen`. If any concurrent E-stop
-///   has already incremented `generation`, the CAS fails and bit 0 is NEVER cleared (zero
-///   transient-false window).
+/// The request generation, latch, causes, and Release authorization share one atomic word.
 #[derive(Debug, Default)]
 pub struct EstopState {
     word: AtomicU64,
@@ -38,6 +27,15 @@ pub struct EstopState {
 
 impl EstopState {
     const LATCH_BIT: u64 = 1;
+    const SAFE_HOLD_ENTRY: u64 = 1 << 1;
+    const OPERATOR: u64 = 1 << 2;
+    const WATCHDOG: u64 = 1 << 3;
+    const OTHER: u64 = 1 << 4;
+    const RELEASE_DISPATCHING: u64 = 1 << 5;
+    const GENERATION_SHIFT: u32 = 6;
+    const VETO: u64 = Self::OPERATOR | Self::WATCHDOG | Self::OTHER;
+    const LATCH_MASK: u64 = Self::VETO | Self::SAFE_HOLD_ENTRY | Self::LATCH_BIT;
+    const STATE_MASK: u64 = Self::LATCH_MASK | Self::RELEASE_DISPATCHING;
 
     #[inline]
     pub const fn new() -> Self {
@@ -46,12 +44,12 @@ impl EstopState {
 
     #[inline]
     pub const fn pack(generation: u64, latched: bool) -> u64 {
-        (generation << 1) | (latched as u64)
+        (generation << Self::GENERATION_SHIFT) | (latched as u64)
     }
 
     #[inline]
     pub const fn unpack_gen(word: u64) -> u64 {
-        word >> 1
+        word >> Self::GENERATION_SHIFT
     }
 
     #[inline]
@@ -63,21 +61,59 @@ impl EstopState {
     /// Returns the new generation (`>= 1`). Lock-free and allocation-free.
     #[inline]
     pub fn request_and_latch(&self) -> u64 {
-        let prev = self
-            .word
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |w| {
-                let next_gen = (w >> 1).checked_add(1)?;
-                Some((next_gen << 1) | Self::LATCH_BIT)
-            })
-            .expect("E-stop generation overflow (2^63)");
-        (prev >> 1) + 1
+        self.request_with_cause(Self::OTHER)
+    }
+
+    pub(crate) fn request_operator_estop(&self) -> u64 {
+        self.request_with_cause(Self::OPERATOR)
+    }
+
+    pub(crate) fn request_safe_hold_entry(&self) -> u64 {
+        self.request_with_cause(Self::SAFE_HOLD_ENTRY)
+    }
+
+    pub(crate) fn request_watchdog_estop(&self) -> u64 {
+        self.request_with_cause(Self::WATCHDOG)
+    }
+
+    fn request_with_cause(&self, cause: u64) -> u64 {
+        let prev = self.word.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+            let next = Self::unpack_gen(word) + 1;
+            (next <= Self::unpack_gen(u64::MAX))
+                .then(|| Self::pack(next, true) | (word & Self::STATE_MASK) | cause)
+        }).expect("E-stop generation overflow");
+        Self::unpack_gen(prev) + 1
+    }
+
+    pub(crate) fn latch_safe_hold_entry(&self) {
+        self.word.fetch_or(Self::LATCH_BIT | Self::SAFE_HOLD_ENTRY, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release_vetoed(&self) -> bool {
+        self.word.load(Ordering::SeqCst) & Self::VETO != 0
+    }
+
+    pub(crate) fn release_dispatching(&self) -> bool {
+        self.word.load(Ordering::SeqCst) & Self::RELEASE_DISPATCHING != 0
+    }
+
+    pub(crate) fn authorize_release_dispatch(&self) -> bool {
+        let word = self.word.load(Ordering::SeqCst);
+        word & (Self::VETO | Self::RELEASE_DISPATCHING) == 0
+            && self.word.compare_exchange(
+                word, word | Self::RELEASE_DISPATCHING, Ordering::SeqCst, Ordering::SeqCst,
+            ).is_ok()
+    }
+
+    pub(crate) fn reset_unsubmitted_release_dispatch(&self) {
+        self.word.fetch_and(!Self::RELEASE_DISPATCHING, Ordering::SeqCst);
     }
 
     /// Atomically sets the latch bit without advancing the request generation (for owner-side
     /// internal latches such as shutdown, panic, or `StopPolicy::EStopLatch`).
     #[inline]
     pub fn latch(&self) {
-        self.word.fetch_or(Self::LATCH_BIT, Ordering::SeqCst);
+        self.word.fetch_or(Self::LATCH_BIT | Self::OTHER, Ordering::SeqCst);
     }
 
     /// Called by the sole writer before its first detached hold release.
@@ -85,7 +121,7 @@ impl EstopState {
     /// because every subsequent output is already subject to the detached loop.
     pub(crate) fn enter_safe_hold(&self) {
         if self.safe_hold_gate.load(Ordering::Relaxed) == 0 {
-            self.latch();
+            self.latch_safe_hold_entry();
             self.safe_hold_gate.store(self.requested_count() + 1, Ordering::Release);
         }
     }
@@ -124,33 +160,33 @@ impl EstopState {
     /// the latch bit untouched (never transiently `false`).
     #[inline]
     pub fn try_clear_if_generation(&self, expected_gen: u64) -> Result<(), u64> {
-        let latched_word = Self::pack(expected_gen, true);
-        let cleared_word = Self::pack(expected_gen, false);
+        let word = self.word.load(Ordering::SeqCst);
+        if Self::unpack_gen(word) != expected_gen {
+            return Err(Self::unpack_gen(word));
+        }
         match self.word.compare_exchange(
-            latched_word,
-            cleared_word,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
+            word, word & !Self::LATCH_MASK, Ordering::SeqCst, Ordering::SeqCst,
         ) {
             Ok(_) => Ok(()),
-            Err(obs) if obs == cleared_word => Ok(()),
-            Err(obs) => Err(Self::unpack_gen(obs)),
+            Err(observed) if Self::unpack_gen(observed) == expected_gen
+                && !Self::unpack_latched(observed) => Ok(()),
+            Err(observed) => Err(Self::unpack_gen(observed)),
         }
     }
 
-    /// Advances the upper 63-bit generation by `delta` while preserving the latch bit.
+    /// Advances the upper 58-bit generation by `delta` while preserving the latch bit.
     /// Returns the previous generation.
     #[inline]
     pub fn fetch_add_generation(&self, delta: u64, order: Ordering) -> u64 {
-        let prev = self.word.fetch_add(delta << 1, order);
+        let prev = self.word.fetch_add(delta << Self::GENERATION_SHIFT, order);
         Self::unpack_gen(prev)
     }
 
-    /// Replaces the upper 63-bit generation while preserving the latch bit (test helper).
+    /// Replaces the upper 58-bit generation while preserving the latch bit (test helper).
     #[inline]
     pub fn store_generation_preserving_latch(&self, gen: u64, order: Ordering) {
         let _ = self.word.fetch_update(order, Ordering::SeqCst, |w| {
-            Some((gen << 1) | (w & Self::LATCH_BIT))
+            Some((gen << Self::GENERATION_SHIFT) | (w & Self::STATE_MASK))
         });
     }
 
@@ -159,10 +195,54 @@ impl EstopState {
     #[inline]
     pub fn store_latched_raw(&self, val: bool, order: Ordering) {
         if val {
-            self.word.fetch_or(Self::LATCH_BIT, order);
+            self.word.fetch_or(Self::LATCH_BIT | Self::OTHER, order);
         } else {
-            self.word.fetch_and(!Self::LATCH_BIT, order);
+            self.word.fetch_and(!Self::LATCH_MASK, order);
         }
+    }
+}
+
+/// Live operator authorization carried to the first raw Release submission.
+pub struct SafeHoldReleasePermit<'a> {
+    estop: &'a EstopState,
+    grant: crate::auth::OperatorGrant,
+    feedback_deadline: Option<std::time::Instant>,
+}
+
+impl<'a> SafeHoldReleasePermit<'a> {
+    pub(crate) fn new(estop: &'a EstopState, grant: crate::auth::OperatorGrant) -> Self {
+        Self { estop, grant, feedback_deadline: None }
+    }
+
+    pub(crate) fn with_feedback_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.feedback_deadline = Some(deadline);
+        self
+    }
+
+    pub(crate) fn feedback_still_fresh(&self) -> bool {
+        self.feedback_deadline.is_none_or(|deadline| std::time::Instant::now() < deadline)
+    }
+
+    pub(crate) fn authorize_release_dispatch(&self) -> bool {
+        if !self.grant.is_valid_at(std::time::Instant::now(), true)
+            || !self.estop.authorize_release_dispatch()
+        {
+            return false;
+        }
+        // A revocation racing the CAS wins while there is still no submission.
+        if !self.grant.is_valid_at(std::time::Instant::now(), true) {
+            self.estop.reset_unsubmitted_release_dispatch();
+            return false;
+        }
+        true
+    }
+}
+
+impl std::ops::Deref for SafeHoldReleasePermit<'_> {
+    type Target = EstopState;
+
+    fn deref(&self) -> &Self::Target {
+        self.estop
     }
 }
 
@@ -209,7 +289,7 @@ impl EstopCounterView {
 
 #[derive(Debug, Clone)]
 enum EstopRequestedSource {
-    /// Production packed `(generation << 1) | latched` atomic word.
+    /// Production packed `(generation << Self::GENERATION_SHIFT) | latched` atomic word.
     Packed(Arc<EstopState>),
     /// Standalone counter for isolated driver/gate unit tests.
     Raw(Arc<AtomicU64>),

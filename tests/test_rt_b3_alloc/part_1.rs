@@ -168,6 +168,20 @@ struct RestingSupportDriver {
     clock: MockClock,
 }
 
+impl RestingSupportDriver {
+    fn fill_states(&self, out: &mut Vec<JointState>) {
+        out.clear();
+        let temperature = *self.temperature.lock().unwrap();
+        for joint in 0..self.dof {
+            out.push(JointState {
+                position: self.positions.get(joint).copied().unwrap_or(0.0),
+                temperature,
+                ..JointState::default()
+            });
+        }
+    }
+}
+
 armd::memory_rt_ext!(RestingSupportDriver);
 
 impl ArmDriver for RestingSupportDriver {
@@ -210,15 +224,11 @@ impl ArmDriver for RestingSupportDriver {
         let mut out = Vec::with_capacity(self.dof); self.read_joint_states_into(&mut out)?; Ok(out)
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
-        out.clear();
-        let temp = *self.temperature.lock().unwrap();
-        for i in 0..self.dof {
-            let mut st = JointState::default();
-            st.position = self.positions.get(i).copied().unwrap_or(0.0);
-            st.temperature = temp;
-            out.push(st);
-        }
+        self.fill_states(out);
         Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.feedback_valid.then(|| self.fill_states(out))
     }
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _: Instant, _: u16) -> Result<(u16, bool), ArmDriverError> {
         self.read_joint_states_into(out)?; Ok((self.dof as u16, false))
@@ -388,7 +398,7 @@ async fn safety_logging_estop_fault_clear_zero_alloc_with_subscriber_enabled_and
     let temp_ctl = Arc::new(Mutex::new(30.0f32));
     let rt_drv = RestingSupportDriver {
         dof: rt_arm_cfg.dof,
-        enable: EnableState::Enabled,
+        enable: EnableState::Disabled,
         feedback_valid: true,
         age: Some(Duration::from_millis(10)),
         disables_arm: false,
@@ -402,14 +412,12 @@ async fn safety_logging_estop_fault_clear_zero_alloc_with_subscriber_enabled_and
     {
         let mut g = sup.inner().write().await;
         g.lease_enabled = false;
-        g.is_torqued = true;
         g.feedback_numeric_valid = true;
         g.measured_positions = rt_arm_cfg.resting_positions().to_vec();
         g.commanded_positions = rt_arm_cfg.resting_positions().to_vec();
         g.target_positions = rt_arm_cfg.resting_positions().to_vec();
         g.measured_velocities = vec![0.0; g.config.dof];
         g.temperatures = vec![30.0; g.config.dof];
-        let _ = g.safety.set_torque(true).unwrap();
     }
     let inject_once = Arc::new((AtomicBool::new(false), AtomicPtr::new(std::ptr::null_mut())));
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(4));
@@ -419,6 +427,7 @@ async fn safety_logging_estop_fault_clear_zero_alloc_with_subscriber_enabled_and
         ..Default::default()
     };
     let handle = sup.start_executor_with_hooks(cfg, hooks).await.unwrap();
+    armd::driver::rt_contract::testing::arm_executor(&handle).await;
     wait_until_async(Duration::from_secs(2), || handle.stats().steps.load(Ordering::Relaxed) >= 8).await;
     let _ = take_global_logs(log);
 
@@ -630,10 +639,12 @@ async fn clear_fault_refusals_zero_alloc_unchanged_outcome_and_identical_api_tex
 
     // 3. Production RtExecutor end-to-end: ClearFault refusal runs on `armd-control` with
     //    `lock_alloc_calls == 0` and renders exact API error text off-thread.
+    use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor};
+
     let mut off_home = cfg.resting_positions().to_vec();
     off_home[1] += 0.5;
     let rt_drv = RestingSupportDriver {
-        dof: cfg.dof, enable: EnableState::Enabled, feedback_valid: true,
+        dof: cfg.dof, enable: EnableState::Disabled, feedback_valid: true,
         age: Some(Duration::from_millis(10)), disables_arm: true, hw_fault: false,
         timeout_on_reset: false, positions: off_home.clone(), temperature: Arc::new(Mutex::new(30.0)), clock: MockClock::new(),
     };
@@ -641,17 +652,23 @@ async fn clear_fault_refusals_zero_alloc_unchanged_outcome_and_identical_api_tex
     {
         let mut g = sup.inner().write().await;
         g.lease_enabled = false;
-        g.is_torqued = true;
         g.feedback_numeric_valid = true;
-        g.safety.trigger_fault(FaultReason::BusLoss);
         g.measured_positions = off_home;
         g.measured_velocities = vec![0.0; g.config.dof];
         g.torques = vec![0.0; g.config.dof];
     }
     let mut exec_cfg = ExecutorConfig::for_tests(Duration::from_millis(4));
     exec_cfg.alloc_timing = true;
-    let handle = sup.start_executor(exec_cfg).await.unwrap();
-    wait_until_async(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 8).await;
+    let setup = PostReadySetup::new(|inner, _| {
+        inner.safety.trigger_fault(FaultReason::BusLoss);
+    });
+    let handle = sup.start_executor_with_hooks(exec_cfg, PersistTestHooks {
+        after_release_fixture_setup: Some(setup.hook()),
+        ..Default::default()
+    }).await.unwrap();
+    arm_executor(&handle).await;
+    setup.request();
+    wait_until_async(Duration::from_secs(1), || setup.applied()).await;
     let res = sup.clear_fault().await;
     let refuse_seq = handle.stats().last_clear_release_seq.load(Ordering::Acquire);
     let api = ApiError::from(res.unwrap_err());

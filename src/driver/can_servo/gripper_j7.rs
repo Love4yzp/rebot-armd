@@ -277,7 +277,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.pf_refresh_deferred_ticks = 0;
             return Ok(false);
         };
-        if !self.pf_refresh_pending
+        if self.startup_hold_tracking
+            || !self.pf_refresh_pending
             || !self.refresh_scheduler.slot_available()
             || !self.poll_tx_allowed()
         {
@@ -549,6 +550,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 pub(in crate::driver) trait DamiaoTxKind {
     fn tx_kind(&self) -> TxKind;
     fn pos_force_token(&self) -> Option<&pos_force_emitter::PosForceSendToken> {
+        None
+    }
+    fn safe_hold_release_permit(
+        &self,
+    ) -> Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>> {
         None
     }
 }
@@ -1110,6 +1116,11 @@ pub(in crate::driver) mod pos_force_emitter {
                 driver.pf_deferred_intent = Some(intent);
             }
             let pf_status = driver.take_last_pos_force_tx_status();
+            if driver.startup_hold_tracking
+                && driver.fresh_measured_position(pf_j, crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE).is_none()
+            {
+                return Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint: pf_j, pf_status });
+            }
             return Ok(PosForceEmitOutcome::Deferred { joint: pf_j, pf_status });
         };
 

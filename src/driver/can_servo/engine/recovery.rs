@@ -190,6 +190,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Pure RX-only drain (no autonomous recovery/refresh TX, no `begin_tx_tick`, zero heap
     /// allocation). Returns `true` when the transport explicitly reported an empty RX queue.
     pub(in crate::driver::can_servo) fn drain_rx_frames_only(&mut self, deadline: Option<Deadline>, max_frames: usize) -> bool {
+        self.drain_rx_frames_only_counted(deadline, max_frames).1.unwrap_or(false)
+    }
+
+    pub(in crate::driver::can_servo) fn drain_rx_frames_only_counted(
+        &mut self,
+        deadline: Option<Deadline>,
+        max_frames: usize,
+    ) -> (u16, Result<bool, TransportError>) {
         let limit = if self.in_active_control_release() {
             max_frames.min(usize::from(self.driver_remaining_release_rx()))
         } else {
@@ -202,8 +210,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if let Some(rx_dl) = self.rx_deadline {
             effective_deadline = Some(effective_deadline.map_or(rx_dl, |d| d.min(rx_dl)));
         }
+        let record_register_replies = self.safe_hold_release_active();
         let mut frames = 0usize;
-        let mut drained = false;
+        let mut drained = Ok(false);
         while frames < limit {
             let attempt = self.now();
             if effective_deadline.is_some_and(|d| attempt >= d) {
@@ -212,23 +221,24 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             match self.receive_with_rx_time_timed() {
                 Ok((frame, rx_time)) => {
                     frames += 1;
-                    self.process_rx_frame(&frame, false, rx_time);
+                    self.process_rx_frame(&frame, record_register_replies, rx_time);
                 }
                 Err(TransportError::Timeout) | Err(TransportError::WouldBlock) => {
                     self.mark_rx_empty(attempt);
-                    drained = true;
+                    drained = Ok(true);
                     break;
                 }
-                Err(_) => break,
+                Err(error) => {
+                    drained = Err(error);
+                    break;
+                }
             }
         }
-        if frames > 0 {
-            let f_u16 = u16::try_from(frames).unwrap_or(u16::MAX);
-            if let Some(rem) = self.rx_frame_limit.as_mut() {
-                *rem = rem.saturating_sub(f_u16);
-            }
+        let frames = u16::try_from(frames).unwrap_or(u16::MAX);
+        if let Some(rem) = self.rx_frame_limit.as_mut() {
+            *rem = rem.saturating_sub(frames);
         }
-        drained
+        (frames, drained)
     }
 
     /// Transmit a read-only `0xCC` status refresh probe on an empty software queue through the

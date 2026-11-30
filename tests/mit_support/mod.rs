@@ -41,6 +41,8 @@ pub struct FakeMotor {
     pub reply_id: u16,
     /// No reply of any kind (RX loss for this motor).
     pub silent: bool,
+    /// Drop the TIMEOUT read reply and all subsequent replies when this read is sent.
+    pub silent_on_timeout_read: bool,
     /// Register writes are acknowledged but not stored.
     pub ignore_reg_writes: bool,
     /// Value the write acknowledgement carries instead of the written one.
@@ -73,6 +75,7 @@ pub struct FakeMotor {
     /// The feedback answering an enable / disable frame reaches the receive queue this long
     /// after the frame (fake clock): a late confirmation.
     pub torque_reply_delay: Duration,
+    pub additional_status_delay: Duration,
     /// Earliest instant at which the motor's current delayed torque transition produces its
     /// first reply (set on the initial delayed command so retries don't blackhole 0xCC probes).
     pub torque_ready_at: Option<Instant>,
@@ -104,9 +107,9 @@ impl FakeMotor {
         regs.insert(damiao::RID_TMAX, limits.t_max.to_le_bytes());
         regs.insert(damiao::RID_TIMEOUT, 0u32.to_le_bytes());
         Self { id, q: 0.0, v: 0.0, tau: 0.0, enabled: false, state_override: None, limits, regs, reply_id: 0x10 + id,
-            silent: false, ignore_reg_writes: false, ack_value_override: None, no_write_ack: false, ack_value_override_once: None, silent_after_mode_ack: false,
+            silent: false, silent_on_timeout_read: false, ignore_reg_writes: false, ack_value_override: None, no_write_ack: false, ack_value_override_once: None, silent_after_mode_ack: false,
             mute_feedback_after_mode_ack: false, mute_feedback: false, no_feedback: false, last_cmd: None, last_cmd_at: None, watchdog_expired_at: None, watchdog_expiry_count: 0, commands: 0,
-            drop_torque_frames: 0, torque_reply_delay: Duration::ZERO, torque_ready_at: None,
+            drop_torque_frames: 0, torque_reply_delay: Duration::ZERO, additional_status_delay: Duration::ZERO, torque_ready_at: None,
             stop_at: None, nm_per_raw: 0.0007, stop_stiffness: 250.0, last_pos_force: None, temperature_c: 30,
             ignore_set_zero: false, set_zero_count: 0 }
     }
@@ -226,7 +229,10 @@ pub struct FakeBusState {
     pub poll_feeds_watchdog: bool,
     /// The motor plant follows the commanded position at once.
     pub follow_commands: bool,
-    /// Frames entering the receive queue at a later fake time (`torque_reply_delay`).
+    /// Delay immediate replies to position commands until the frame could finish on CAN.
+    pub position_reply_delay: Duration,
+    pub status_reply_delay: Duration,
+    /// Frames entering the receive queue at a later time.
     pub delayed: Vec<(Instant, CanFrame)>,
     /// Called on every transmit attempt, after it was logged (inject events between attempts).
     pub on_tx: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -322,6 +328,11 @@ impl FakeBusState {
                 0xCC => {
                     if poll_feeds && m.enabled { m.last_cmd_at = now; }
                     (!has_delayed && !m.mute_feedback && !m.no_feedback).then(|| m.feedback_frame())
+                }
+                damiao::REG_READ if rid == damiao::RID_TIMEOUT && m.silent_on_timeout_read => {
+                    m.silent_on_timeout_read = false;
+                    m.silent = true;
+                    None
                 }
                 damiao::REG_READ => m.regs.get(&rid).map(|v| m.reg_reply(damiao::REG_READ, rid, *v)),
                 damiao::REG_WRITE => {
@@ -484,6 +495,8 @@ impl FakeBus {
             real_flush: false,
             poll_feeds_watchdog: false,
             follow_commands: true,
+            position_reply_delay: Duration::ZERO,
+            status_reply_delay: Duration::ZERO,
             delayed: Vec::with_capacity(64),
             on_tx: None,
             delay_next_reg_write_ack: None,
@@ -572,7 +585,21 @@ impl CanTransport for FakeBus {
         if !s.tx_lost {
             let before = s.rx.len();
             s.handle(frame);
-            if !s.immediate_replies && s.rx.len() > before {
+            let position_output = matches!(frame.id, 0x100..=0x1ff | 0x300..=0x3ff);
+            let delay = if position_output {
+                s.position_reply_delay
+            } else if frame.id == 0x7ff && frame.data[2] == 0xcc {
+                let motor = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+                s.status_reply_delay + s.motors.iter().find(|m| m.id == motor)
+                    .map_or(Duration::ZERO, |m| m.additional_status_delay)
+            } else {
+                Duration::ZERO
+            };
+            if s.immediate_replies && !delay.is_zero() {
+                let deliver_at = tx_ts + delay;
+                let state = &mut *s;
+                state.delayed.extend(state.rx.drain(before..).map(|reply| (deliver_at, reply)));
+            } else if !s.immediate_replies && s.rx.len() > before {
                 let mut tmp = std::mem::take(&mut s.scratch_frames);
                 tmp.clear();
                 tmp.extend(s.rx.drain(before..));
@@ -612,22 +639,20 @@ impl CanTransport for FakeBus {
         if s.rx_timestamps.len() > rx_len {
             s.rx_timestamps.truncate(rx_len);
         }
-        if let Some(now) = now_opt {
-            if !s.delayed.is_empty() {
-                let mut later = std::mem::take(&mut s.scratch_delayed);
-                later.clear();
-                let mut delayed = std::mem::take(&mut s.delayed);
-                for (t, f) in delayed.drain(..) {
-                    if t <= now {
-                        s.rx.push_back(f);
-                        s.rx_timestamps.push_back(Some(t));
-                    } else {
-                        later.push((t, f));
-                    }
+        if !s.delayed.is_empty() {
+            let mut later = std::mem::take(&mut s.scratch_delayed);
+            later.clear();
+            let mut delayed = std::mem::take(&mut s.delayed);
+            for (t, f) in delayed.drain(..) {
+                if t <= now {
+                    s.rx.push_back(f);
+                    s.rx_timestamps.push_back(Some(t));
+                } else {
+                    later.push((t, f));
                 }
-                s.delayed = later;
-                s.scratch_delayed = delayed;
             }
+            s.delayed = later;
+            s.scratch_delayed = delayed;
         }
         match s.rx.pop_front() {
             Some(f) => {

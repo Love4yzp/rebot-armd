@@ -16,6 +16,7 @@ enum Callback {
     FeedbackAges,
     ThermalDisable,
     Hold,
+    StartupPoll { unheld: u64, eligible: u64 },
     PostOutput,
     End,
 }
@@ -32,6 +33,7 @@ struct ReleaseProbe {
     clock_panics_after_begin: bool,
     stop_on_thermal_disable: Option<crate::rt_core::urgent::StopRequests>,
     events: std::cell::RefCell<Vec<Callback>>,
+    startup_on_after_reads: Option<usize>,
     before_hold_flush: Option<Box<dyn FnMut() -> crate::driver::HoldPassReport + Send>>,
 }
 
@@ -151,6 +153,16 @@ impl RtDriverExt for ReleaseProbe {
         }
     }
 
+    fn startup_hold_on_mask(&self) -> u64 {
+        let reads = self.events.borrow().iter().filter(|&&call| call == Callback::Read).count();
+        u64::from(self.startup_on_after_reads.is_some_and(|required| reads >= required))
+    }
+
+    fn poll_startup_hold(&mut self, unheld: u64, eligible: u64, _: Instant) -> u64 {
+        self.callback(Callback::StartupPoll { unheld, eligible });
+        eligible & unheld
+    }
+
     fn begin_release(&mut self, io: ReleaseIo) {
         assert!(self.active.replace(io).is_none());
         self.callback(Callback::Begin);
@@ -209,6 +221,7 @@ fn adapter_release_closes_once_on_unwind_and_next_safe_hold_tick() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: std::cell::RefCell::new(Vec::new()),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
 
@@ -262,6 +275,7 @@ fn safe_hold_unwind_services_begun_release_with_zero_io_before_end() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
     let panic = catch_unwind(AssertUnwindSafe(|| {
@@ -294,6 +308,7 @@ fn safe_hold_unwind_uses_the_release_clock_sample_if_the_driver_clock_panics() {
         clock_panics_after_begin: true,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
 
@@ -344,6 +359,7 @@ fn hang_invalidates_hold_evidence_until_a_successful_release_publication() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: Some(Box::new(|| {
             let mut report = HoldPassReport::empty(1);
             report.sent_any = true;
@@ -387,6 +403,146 @@ fn hang_invalidates_hold_evidence_until_a_successful_release_publication() {
 }
 
 #[test]
+fn startup_hold_reports_only_fresh_output_and_invalidates_skipped_release() {
+    use crate::driver::{HoldPassReport, JointHoldStatus};
+
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let config = ArmConfig { dof: 1, ..ArmConfig::default() };
+    for (status, expected_held) in [
+        (JointHoldStatus::Held, 1),
+        (JointHoldStatus::HeldStaleTarget, 0),
+    ] {
+        let mut hold = SafeHoldBuffers::from_config(&config, period);
+        let control = SafeHoldControl::new();
+        hold.restrict_startup_hold(&control, 1);
+        assert_eq!(control.unheld_axis_mask(), 1);
+        assert!(control.holding_unconfirmed());
+        let mut driver = ReleaseProbe {
+            now,
+            fresh_feedback: true,
+            active: None,
+            panic_at: None,
+            record_post_output: false,
+            tail_allowance: None,
+            tail_cutoff: None,
+            clock_panics_after_begin: false,
+            stop_on_feedback: None,
+            stop_on_thermal_disable: None,
+            events: Default::default(),
+            startup_on_after_reads: None,
+            before_hold_flush: Some(Box::new(move || {
+                let mut report = HoldPassReport::empty(1);
+                report.sent_any = true;
+                report.joint_status[0] = status;
+                report
+            })),
+        };
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+        assert_eq!(control.unheld_axis_mask(), 1 ^ expected_held);
+        assert_eq!(control.holding_unconfirmed(), expected_held == 0);
+        assert_eq!(control.hold_tx_count(), 1);
+
+        driver.events.get_mut().clear();
+        hold.step_driver(&mut driver, &control, now, &mut || now);
+        assert!(driver.events.get_mut().is_empty());
+        assert_eq!(control.unheld_axis_mask(), 1);
+        assert!(control.holding_unconfirmed());
+    }
+}
+
+#[test]
+fn startup_hold_retains_final_rx_witness_without_polling() {
+    use crate::driver::{HoldPassReport, JointHoldStatus};
+
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let config = ArmConfig { dof: 1, ..ArmConfig::default() };
+    let mut hold = SafeHoldBuffers::from_config(&config, period);
+    let control = SafeHoldControl::new();
+    hold.restrict_startup_hold(&control, 1);
+    let mut hold_passes = 0;
+    let mut driver = ReleaseProbe {
+        now,
+        fresh_feedback: true,
+        active: None,
+        panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        tail_cutoff: None,
+        stop_on_feedback: None,
+        clock_panics_after_begin: false,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+        startup_on_after_reads: Some(3),
+        before_hold_flush: Some(Box::new(move || {
+            let mut report = HoldPassReport::empty(1);
+            hold_passes += 1;
+            if hold_passes == 2 {
+                report.outcome = crate::driver::TxBatchOutcome::Deferred { pending: 1 };
+                report.joint_status[0] = JointHoldStatus::Queued;
+            } else {
+                report.sent_any = true;
+                report.joint_status[0] = JointHoldStatus::Held;
+            }
+            report
+        })),
+    };
+
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(control.hold_tx_count(), 1);
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(control.hold_tx_count(), 1);
+    assert_eq!(control.unheld_axis_mask(), 1);
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(control.hold_tx_count(), 1);
+    assert_eq!(control.unheld_axis_mask(), 1);
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(control.hold_tx_count(), 2);
+    assert_eq!(control.unheld_axis_mask(), 0);
+    assert!(!driver.events.borrow().iter().any(|call| matches!(call, Callback::StartupPoll { .. })));
+}
+
+#[test]
+fn startup_hold_polls_when_position_expires_at_the_tx_gate() {
+    use crate::driver::{HoldPassReport, JointHoldStatus};
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let config = ArmConfig { dof: 1, ..ArmConfig::default() };
+    let mut hold = SafeHoldBuffers::from_config(&config, period);
+    let control = SafeHoldControl::new();
+    hold.restrict_startup_hold(&control, 1);
+    let mut driver = ReleaseProbe {
+        now,
+        fresh_feedback: true,
+        active: None,
+        panic_at: None,
+        record_post_output: false,
+        tail_allowance: None,
+        tail_cutoff: None,
+        clock_panics_after_begin: false,
+        stop_on_feedback: None,
+        stop_on_thermal_disable: None,
+        events: Default::default(),
+        startup_on_after_reads: None,
+        before_hold_flush: Some(Box::new(|| {
+            let mut report = HoldPassReport::empty(1);
+            report.joint_status[0] = JointHoldStatus::UnheldNoFreshFeedback;
+            report
+        })),
+    };
+
+    hold.step_driver(&mut driver, &control, now + period, &mut || now);
+    assert_eq!(control.hold_tx_count(), 0);
+    assert_eq!(control.unheld_axis_mask(), 1);
+    assert_eq!(hold.startup_hold_mask, Some(1));
+    let events = driver.events.borrow();
+    assert!(events.windows(2).any(|pair| pair == [
+        Callback::Hold, Callback::StartupPoll { unheld: 1, eligible: 1 },
+    ]));
+}
+
+#[test]
 fn safe_hold_hook_has_no_io_after_acknowledging_a_stop_during_feedback() {
     use Callback::*;
     let now = Instant::now();
@@ -408,6 +564,7 @@ fn safe_hold_hook_has_no_io_after_acknowledging_a_stop_during_feedback() {
         stop_on_feedback: Some(stops.clone()),
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
 
@@ -448,6 +605,7 @@ fn safe_hold_services_post_output_once_on_idle_and_thermal_ticks() {
         stop_on_feedback: None,
         stop_on_thermal_disable: Some(stops),
         events: std::cell::RefCell::new(Vec::new()),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
 
@@ -537,6 +695,7 @@ fn looping_safe_hold_stops_preserve_every_flush_and_the_watchdog() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: Some(Box::new(flush)),
     };
 
@@ -577,6 +736,7 @@ fn safe_hold_estop_ack_requires_hold_progress_and_excludes_late_requests() {
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: None,
     };
 
@@ -668,6 +828,7 @@ fn estop_flood_after_hold_is_stamped_preserves_every_tick_and_acknowledges_each_
         stop_on_feedback: None,
         stop_on_thermal_disable: None,
         events: Default::default(),
+        startup_on_after_reads: None,
         before_hold_flush: Some(Box::new(move || {
             let stamp = gate.generations();
             for _ in 0..8 {

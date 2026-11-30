@@ -254,6 +254,32 @@ impl ArmDriver for ZeroOffsetDriver {
     fn begin_disable_torque_budgeted(&mut self, kind: DisableKind, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
         self.inner.begin_disable_torque_budgeted(kind, max_rx_frames)
     }
+    fn hold_cadence_blocks_release(&self) -> bool {
+        self.inner.hold_cadence_blocks_release()
+    }
+
+    fn safe_hold_release_affected_mask(&self) -> u64 {
+        self.inner.safe_hold_release_affected_mask()
+    }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.inner.begin_safe_hold_release(estop, started_at, deadline)
+    }
+
+    fn poll_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.inner.poll_safe_hold_release(estop, started_at, deadline)
+    }
+
     fn begin_client_park_disable(
         &mut self,
         max_rx_frames: Option<u16>,
@@ -670,6 +696,35 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
 
     fn torque_evidence_into(&self, out: &mut [rt_contract::TorqueEvidence]) -> usize {
         self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
+    }
+
+    fn startup_survey_hold_mask(&self) -> u64 {
+        self.inner.rt_ext().expect("RT adapter").startup_survey_hold_mask()
+    }
+
+    fn poll_startup_hold(&mut self, unheld: u64, eligible: u64, cutoff: Instant) -> u64 {
+        self.inner.rt_ext_mut().expect("RT adapter").poll_startup_hold(unheld, eligible, cutoff)
+    }
+
+    fn startup_hold_on_mask(&self) -> u64 {
+        self.inner.rt_ext().expect("RT adapter").startup_hold_on_mask()
+    }
+
+    fn begin_startup_hold_tracking(&mut self) {
+        self.inner.rt_ext_mut().expect("RT adapter").begin_startup_hold_tracking();
+    }
+
+    fn doc_based_unqualified(&self) -> bool { self.inner.rt_ext().is_some_and(|ext| ext.doc_based_unqualified()) }
+
+    fn startup_probe(
+        &mut self,
+        deadline: Instant,
+        out: &mut [rt_contract::AxisProbe],
+    ) -> rt_contract::ProbeReport {
+        self.inner
+            .rt_ext_mut()
+            .expect("RT adapter")
+            .startup_probe(deadline, out)
     }
 
     fn write_stop_hold(

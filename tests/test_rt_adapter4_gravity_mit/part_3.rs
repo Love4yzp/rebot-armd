@@ -919,7 +919,6 @@ async fn executor_gravity_comp_no_destination_fails_closed_without_admitting_ses
     let drv = build_damiao_driver(bus.clone(), &cfg);
     let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
 
     // Start Executor WITHOUT attaching a global sink and WITHOUT registering ClientId(777)
     // in ActionReplyRouter, so both ClientId(0) and ClientId(777) hit `ExternalSubmitError::NoDestination`.
@@ -927,6 +926,8 @@ async fn executor_gravity_comp_no_destination_fails_closed_without_admitting_ses
     ecfg.alloc_timing = true;
     ecfg.panic_policy = PanicPolicy::StopExecutor;
     let exec = sup.start_executor(ecfg).await.unwrap();
+    armd::driver::rt_contract::testing::arm_executor(&exec).await;
+    let allocs_at_ready = exec.stats().total_allocs();
     let dl = Instant::now() + Duration::from_secs(2);
     while sup.hub().latest().is_none() {
         assert!(Instant::now() < dl);
@@ -970,7 +971,7 @@ async fn executor_gravity_comp_no_destination_fails_closed_without_admitting_ses
         );
     }
 
-    assert_eq!(exec.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(exec.stats().total_allocs().delta_since(allocs_at_ready), AllocCounts::ZERO);
     tokio::task::spawn_blocking(move || exec.stop_and_join()).await.unwrap();
 }
 

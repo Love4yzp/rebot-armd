@@ -284,6 +284,7 @@ fn maint_client_drains_final_commit_reply_after_observing_exited() {
                 returned_pending: None,
                 returned_samples: None,
                 returned_baseline: None,
+                returned_planning: None,
             })
             .unwrap();
         exited.store(true, Ordering::Release);
@@ -957,6 +958,7 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
                 returned_pending: None,
                 returned_samples: None,
                 returned_baseline: None,
+                returned_planning: None,
             })
             .unwrap();
     }
@@ -978,10 +980,13 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
     struct FlagDrop(Arc<AtomicBool>);
     impl Drop for FlagDrop { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
 
-    maint_req_tx.push(MaintRequest {
-        id: 99,
-        op: MaintenanceOp::ProbeOwnedPayload { payload: Box::new(FlagDrop(maint_probe_dropped.clone())) },
-    }).unwrap();
+    maint_req_tx.push(MaintRequest::new(
+        99,
+        MaintenanceOp::ProbeOwnedPayload { payload: Box::new(FlagDrop(maint_probe_dropped.clone())) },
+    )).unwrap();
+    let queued_snapshot = MaintRequest::new(100, MaintenanceOp::PlanningSnapshot);
+    let queued_storage = queued_snapshot.planning_storage.as_ref().unwrap().measured.as_ptr();
+    maint_req_tx.push(queued_snapshot).unwrap();
     persist_cmd_tx.push(PersistCmd::Reserve {
         action_id: 1,
         base_revision: 0,
@@ -1104,6 +1109,20 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
         _returned_msg: None, _returned_warning: None, _returned_probe: None,
     }).unwrap();
     assert!(state.persist_rep_tx.is_full());
+    let ctx = ops::CommitCtx { arm: core.core.id(), boot: BootId(0), now: Instant::now(), stop_generation: 0 };
+    let pending_snapshot = core.planning_snapshot(&ctx);
+    let pending_storage = pending_snapshot.measured.as_ptr();
+    state.pending_maint_reply = Some(MaintReply {
+        id: 98,
+        result: MaintenanceResult::PlanningSnapshot(pending_snapshot),
+        returned_offsets: None,
+        returned_probe: None,
+        returned_driver_config_error: None,
+        returned_pending: None,
+        returned_samples: None,
+        returned_baseline: None,
+        returned_planning: None,
+    });
     state.drain_maintenance_stopped();
     state.drain_persistence_stopped(&core);
     assert!(!maint_probe_dropped.load(Ordering::SeqCst), "maint payload must stay alive in offload_reclaim_tx");
@@ -1112,7 +1131,16 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
     // Off-thread drain drops everything cleanly.
     while let Ok(r) = maint_rep_rx.pop() { drop(r); }
     while let Ok(r) = persist_rep_rx.pop() { drop(r); }
-    while let Ok(item) = full_offload_rx.pop() { drop(item); }
+    let mut retired_snapshots = Vec::new();
+    while let Ok(item) = full_offload_rx.pop() {
+        if let OffloadReclaim::MaintReply(reply) = item {
+            assert!(matches!(reply.result, MaintenanceResult::Stopped));
+            if let Some(snapshot) = reply.returned_planning {
+                retired_snapshots.push((reply.id, snapshot.measured.as_ptr(), snapshot.measured.len()));
+            }
+        }
+    }
+    assert_eq!(retired_snapshots, [(98, pending_storage, core.config.dof), (100, queued_storage, 0)]);
     assert!(maint_probe_dropped.load(Ordering::SeqCst));
     assert!(persist_probe_dropped.load(Ordering::SeqCst));
 }

@@ -12,6 +12,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let n = self.motor_ids.len();
         if n == 0
             || n > MAX_MODE_JOINTS
+            || self.startup_probe.is_active()
             || self.is_enabled
             || self.is_enabling
             || self.torque_transition_pending()
@@ -72,10 +73,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let log_unconfirmed_axes = |drv: &Self, boundaries: &[Option<(u64, Instant)>; MAX_MODE_JOINTS]| {
             for (i, boundary) in boundaries.iter().enumerate().take(n) {
                 let fresh_reply = boundary.is_some_and(|(p_seq, p_at)| {
-                    drv.last_feedback_seq[i] > p_seq
-                        && drv.last_feedback_instant[i].is_some_and(|t| {
-                            t >= p_at && drv.since(t) <= DAMIAO_FEEDBACK_VALID_WINDOW
-                        })
+                    drv.last_feedback_instant[i].is_some_and(|t| {
+                        startup_probe::fresh_reply(
+                            (p_seq, p_at), drv.last_feedback_seq[i], t,
+                            drv.now(), DAMIAO_FEEDBACK_VALID_WINDOW,
+                        )
+                    })
                 });
                 let id = drv.motor_ids[i];
                 if !fresh_reply {
@@ -270,10 +273,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let mut all_post_probe_disarmed = drained && guard.drv.last_read_drained;
             for (i, boundary) in probe_tx_boundary.iter().enumerate().take(n) {
                 let fresh_reply = boundary.is_some_and(|(p_seq, p_at)| {
-                    guard.drv.last_feedback_seq[i] > p_seq
-                        && guard.drv.last_feedback_instant[i].is_some_and(|t| {
-                            t >= p_at && guard.drv.since(t) <= DAMIAO_FEEDBACK_VALID_WINDOW
-                        })
+                    guard.drv.last_feedback_instant[i].is_some_and(|t| {
+                        startup_probe::fresh_reply(
+                            (p_seq, p_at), guard.drv.last_feedback_seq[i], t,
+                            guard.drv.now(), DAMIAO_FEEDBACK_VALID_WINDOW,
+                        )
+                    })
                 });
                 if !fresh_reply {
                     all_post_probe_disarmed = false;
@@ -633,6 +638,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if self.now().saturating_duration_since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
             return Err(TxRefusal::DisableRequestExpired);
         }
+        self.check_stopped_disable_rest()
+    }
+
+    pub(in crate::driver::can_servo) fn check_stopped_disable_rest(&self) -> Result<(), TxRefusal> {
         if self.motor_zero_scalar_disable {
             return match self.evaluate_scalar_rest_pose_gate() {
                 RestPoseGateStatus::Confirmed => Ok(()),

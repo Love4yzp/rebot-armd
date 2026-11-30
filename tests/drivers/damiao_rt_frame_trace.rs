@@ -3,11 +3,20 @@ use armd::driver::rt_contract::ReleaseIo;
 
 use std::fmt::Write;
 
-fn trace() -> String {
+fn trace_with_startup_probe(startup: bool) -> String {
     let (bus, clock) = ForwardingTestBus::new();
     let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
-    assert!(driver.probe_hardware_disarmed_until(clock.now() + Duration::from_millis(200)));
     let mut frames = String::new();
+    if startup {
+        let mut out = [armd::driver::rt_contract::AxisProbe::Unknown; 2];
+        let report = driver.rt_ext_mut().unwrap().startup_probe(
+            Instant::now() + Duration::from_millis(50), &mut out,
+        );
+        assert!(report.complete);
+        assert!(driver.is_hardware_disarmed_confirmed());
+        append_frames(&mut frames, "startup", bus.take_tx());
+    }
+    assert!(driver.probe_hardware_disarmed_until(clock.now() + Duration::from_millis(200)));
     append_frames(&mut frames, "probe", bus.take_tx());
 
     let mut progress = driver.begin_torque_budgeted(true, 64).unwrap();
@@ -69,6 +78,10 @@ fn trace() -> String {
     frames
 }
 
+fn trace() -> String {
+    trace_with_startup_probe(false)
+}
+
 fn append_frames(trace: &mut String, phase: &str, frames: Vec<CanFrame>) {
     writeln!(trace, "{phase}").unwrap();
     for frame in frames {
@@ -92,4 +105,16 @@ fn append_frames(trace: &mut String, phase: &str, frames: Vec<CanFrame>) {
 fn scripted_frame_trace_matches_pre_t1() {
     // Captured by running this script through the pre-T1 driver at dfdc85a8.
     assert_eq!(trace(), include_str!("damiao_rt_frame_trace.pre-t1.txt"));
+}
+
+
+#[test]
+fn startup_survey_prepends_one_status_query_per_axis_to_the_reference_trace() {
+    let expected = concat!(
+        "startup\n",
+        "000007ff 0 0 08 0100cc0000000000\n",
+        "000007ff 0 0 08 0200cc0000000000\n",
+        include_str!("damiao_rt_frame_trace.pre-t1.txt"),
+    );
+    assert_eq!(trace_with_startup_probe(true), expected);
 }

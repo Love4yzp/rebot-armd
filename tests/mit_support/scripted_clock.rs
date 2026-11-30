@@ -1,0 +1,103 @@
+//! Lets a fixture advance the actual executor one release at a time.
+
+use armd::rt_core::executor::ExecutorClock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct ScriptedClock {
+    base: Instant,
+    state: Mutex<ClockState>,
+    cv: Condvar,
+}
+
+struct ClockState {
+    now_ns: u64,
+    limit_ns: u64,
+    waiting_for_ns: Option<u64>,
+}
+
+impl ScriptedClock {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            state: Mutex::new(ClockState {
+                now_ns: 0,
+                limit_ns: 0,
+                waiting_for_ns: None,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Releases the next tick when the test expects the writer to leave the periodic loop.
+    #[allow(dead_code)]
+    pub fn advance(&self, period_ns: u64) {
+        self.state.lock().unwrap().limit_ns += period_ns;
+        self.cv.notify_all();
+    }
+
+    pub fn run_steps(&self, period_ns: u64, steps: u64) {
+        let mut s = self.state.lock().unwrap();
+        let target = s.limit_ns + period_ns * steps;
+        s.limit_ns = target;
+        let expect_park = target + period_ns;
+        self.cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.waiting_for_ns != Some(expect_park) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for scripted clock park at {expect_park} ns (now={}, limit={}, wait={:?})",
+                s.now_ns,
+                s.limit_ns,
+                s.waiting_for_ns
+            );
+            let (next, _) = self.cv.wait_timeout(s, rem).unwrap();
+            s = next;
+        }
+    }
+}
+
+impl ExecutorClock for ScriptedClock {
+    fn now(&self) -> Instant {
+        self.base + Duration::from_nanos(self.state.lock().unwrap().now_ns)
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.state.lock().unwrap().now_ns
+    }
+
+    fn sleep_until_ns(&self, target_ns: u64, stop: &AtomicBool) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.now_ns >= target_ns {
+            self.cv.notify_all();
+            return false;
+        }
+        while !stop.load(Ordering::Acquire) && s.now_ns < target_ns && s.limit_ns < target_ns {
+            s.waiting_for_ns = Some(target_ns);
+            self.cv.notify_all();
+            s = self.cv.wait(s).unwrap();
+        }
+        s.waiting_for_ns = None;
+        if !stop.load(Ordering::Acquire) && s.now_ns < target_ns {
+            s.now_ns = target_ns;
+        }
+        self.cv.notify_all();
+        true
+    }
+
+    fn sleep(&self, dur: Duration, stop: &AtomicBool) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.now_ns = s.now_ns.saturating_add(dur.as_nanos().min(u128::from(u64::MAX)) as u64);
+        self.cv.notify_all();
+    }
+
+    fn wake(&self) {
+        let _g = self.state.lock().unwrap();
+        self.cv.notify_all();
+    }
+}

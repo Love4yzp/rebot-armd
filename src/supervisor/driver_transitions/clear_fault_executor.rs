@@ -6,6 +6,18 @@ use super::*;
 use super::super::*;
 
 impl SupervisorInner {
+    pub(in crate::supervisor) fn has_startup_motor_fault(&self) -> bool {
+        self.startup_fault_status
+            .as_ref()
+            .is_some_and(|status| status.startup_fault().is_some())
+    }
+
+    pub(in crate::supervisor) fn clear_startup_motor_fault(&self) {
+        if let Some(status) = &self.startup_fault_status {
+            status.clear_startup_fault();
+        }
+    }
+
     #[allow(clippy::result_large_err)] // inline refusal keeps RT clear_fault zero-alloc
     pub(in crate::supervisor) fn clear_fault_executor_inner(
         &mut self,
@@ -532,7 +544,7 @@ impl SupervisorInner {
                 }
                 return Err(ClearFaultWithAuthError::Clear(E::from(refusal)));
             }
-            let has_motor_errors = self.has_reported_motor_errors()
+            let has_motor_errors = self.has_startup_motor_fault() || self.has_reported_motor_errors()
                 || self
                     .driver
                     .as_ref()
@@ -929,6 +941,8 @@ impl SupervisorInner {
             }
             commit.thermal_cooldown = Some(next_cd);
         }
-        self.clear_fault_finish_bounded_with_authority(&ctx, commit, authority, Some(now_fn()), |_| {})
+        let state = self.clear_fault_finish_bounded_with_authority(&ctx, commit, authority, Some(now_fn()), |_| {})?;
+        self.clear_startup_motor_fault();
+        Ok(state)
     }
 }

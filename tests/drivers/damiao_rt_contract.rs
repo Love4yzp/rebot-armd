@@ -358,3 +358,348 @@ fn damiao_rt_begin_reopens_a_matching_release_pass() {
         }
     }
 }
+
+#[test]
+fn damiao_startup_survey_reports_every_axis_and_mints_separate_evidence() {
+    use armd::driver::rt_contract::{AxisProbe, ProbeReport};
+    for (states, expected) in [
+        ([1, 0], [(TorqueReg::On, None), (TorqueReg::Off, None)]),
+        ([0xD, 2], [(TorqueReg::Unknown, Some(0xD)), (TorqueReg::Unknown, None)]),
+    ] {
+        let (bus, clock) = ForwardingTestBus::new();
+        bus.set_states(states[0], states[1]);
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut evidence = [TorqueEvidence::UNKNOWN; 2];
+        adapter.torque_evidence_into(&mut evidence);
+        assert!(evidence.iter().all(|sample| sample.state == TorqueReg::Unknown));
+
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes);
+        assert_eq!(report, ProbeReport { queried: true, tx: 2, rx: 2, complete: true, failure: None });
+        for (axis, (torque, fault)) in expected.into_iter().enumerate() {
+            assert_eq!(axes[axis], AxisProbe::Answered {
+                torque, fault, mode: None, position_fresh: true, at: clock.now(),
+            });
+        }
+        adapter.torque_evidence_into(&mut evidence);
+        for (sample, (torque, _)) in evidence.into_iter().zip(expected) {
+            assert_eq!(sample.state, torque);
+            assert_eq!(sample.last_torque_tx_seq, 0);
+        }
+        assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+    }
+}
+
+#[test]
+fn damiao_hold_reply_requires_its_own_marker_and_rejects_adverse_state() {
+    use armd::driver::BoundedTxExt;
+
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    let mut torque = [TorqueEvidence::UNKNOWN; 2];
+    rig.adapter().torque_evidence_into(&mut torque);
+    let torque_tx = torque.map(|ev| ev.last_torque_tx_seq);
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    let targets = std::array::from_fn::<_, 2, _>(|_| JointTarget::position(0.0));
+    let tx_at = rig.now();
+    let report = rig.driver.write_measured_hold_masked(0b11, &targets).unwrap();
+    assert_eq!((report.sent_any, report.outcome), (true, TxBatchOutcome::Complete));
+    rig.driver.read_joint_states().unwrap();
+    // The fake's immediate replies carry the same timestamp as TX.
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.clock.advance(Duration::from_millis(1));
+    rig.sample(1, 1, rig.now());
+    rig.sample(2, 0, rig.now());
+    rig.sample(2, 1, rig.now());
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    rig.adapter().torque_evidence_into(&mut torque);
+    assert_eq!(torque.map(|ev| ev.last_torque_tx_seq), torque_tx);
+
+    rig.bus.rx.lock().unwrap().push_back((ForwardingTestBus::feedback_frame(1, 0, 0.0), None));
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+
+    rig.clock.advance(Duration::from_millis(1));
+    rig.driver.reset_standalone_tx_pass();
+    assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+    rig.sample(1, 1, tx_at);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.clock.advance(Duration::from_millis(80));
+    rig.bus.clear_tx();
+    let mut states = Vec::with_capacity(2);
+    let cutoff = rig.now() + Duration::from_millis(5);
+    assert_eq!(rig.driver.read_joint_states_safe_hold(&mut states, cutoff, 2).unwrap(), (0, false));
+    assert!(rig.bus.take_tx().is_empty());
+}
+
+#[test]
+fn damiao_hold_rejects_realtime_clock_step_after_tx() {
+    const OFFSET_NS: i128 = 1_700_000_000_000_000_000;
+    for (clock_step_ns, accepted_mask) in [(0, 0b01), (500, 0b01), (100_000, 0), (2_000_000, 0)] {
+        let mut rig = DamiaoRig::enabled();
+        rig.driver.read_joint_states().unwrap();
+        rig.adapter().begin_startup_hold_tracking();
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS);
+        let targets = std::array::from_fn::<_, 2, _>(|_| JointTarget::position(0.0));
+        assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+        rig.clock.advance(Duration::from_millis(1));
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS + clock_step_ns);
+        rig.sample(1, 1, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), accepted_mask);
+
+        // A correctly witnessed reply to the same TX still qualifies.
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS);
+        rig.clock.advance(Duration::from_millis(1));
+        rig.sample(1, 1, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    }
+}
+
+#[test]
+fn damiao_hold_ignores_clock_shifted_pre_tx_status_and_accepts_a_later_reply() {
+    const TX_OFFSET_NS: i128 = 1_700_000_000_000_000_000;
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(TX_OFFSET_NS);
+    let targets = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    let sent_at = rig.now();
+    assert!(rig.driver.write_measured_hold_masked(0b01, &targets).unwrap().sent_any);
+    rig.clock.advance(Duration::from_millis(1));
+
+    // The fake converts enqueued Instants using the dequeue offset. A 500 ns
+    // decrease there makes the original pre-TX kernel stamp map to TX + 400 ns.
+    *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(TX_OFFSET_NS - 500);
+    let pre_tx = sent_at - Duration::from_nanos(100);
+    let remapped = pre_tx + Duration::from_nanos(500);
+    rig.sample(1, 1, remapped);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+
+    rig.sample(1, 1, sent_at + Duration::from_micros(270));
+    rig.sample(1, 0, remapped);
+    rig.driver.read_joint_states().unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+}
+
+#[test]
+fn damiao_startup_survey_rejects_prefence_and_post_deadline_frames() {
+    use armd::driver::rt_contract::AxisProbe;
+    for mask in [0, 0b01] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.status_reply_mask = mask;
+        bus.rx.lock().unwrap().push_back((
+            ForwardingTestBus::feedback_frame(2, 1, 0.0),
+            Some(clock.now()),
+        ));
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = driver.rt_ext_mut().unwrap().startup_probe(
+            Instant::now() + Duration::from_millis(10), &mut axes,
+        );
+        assert!(report.complete && report.queried);
+        assert_eq!((report.tx, report.rx), (2, 1 + u16::from(mask != 0)));
+        assert_eq!(axes[1], AxisProbe::Silent);
+        assert_eq!(axes[0] == AxisProbe::Silent, mask == 0);
+        assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+    }
+
+    let (mut bus, _) = ForwardingTestBus::new();
+    bus.status_reply_mask = 0b10;
+    bus.status_rx_delay = Duration::from_millis(25);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.rt_ext_mut().unwrap().startup_probe(
+        Instant::now() + Duration::from_millis(10), &mut axes,
+    );
+    assert_eq!(report.tx, 2);
+    assert_eq!(report.rx, 1);
+    assert!(!report.complete);
+    assert_eq!(report.failure, Some(armd::driver::rt_contract::ProbeFailure::Deadline));
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+    assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+}
+
+#[test]
+fn damiao_startup_survey_hold_witness_requires_fifty_microseconds() {
+    use armd::driver::rt_contract::AxisProbe;
+
+    for (delay_ns, expected_mask) in [(49_999, 0), (50_000, 0b01)] {
+        let (mut bus, _) = ForwardingTestBus::new();
+        bus.set_states(1, 0);
+        bus.status_rx_delay = Duration::from_nanos(delay_ns);
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut axes = [AxisProbe::Unknown; 2];
+        assert!(adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes).complete);
+        assert!(matches!(axes[0], AxisProbe::Answered { torque: TorqueReg::On, .. }));
+        assert_eq!(adapter.startup_survey_hold_mask(), expected_mask);
+    }
+}
+
+#[test]
+fn damiao_survey_keeps_unsafe_classification_but_revokes_adverse_hold_witness() {
+    use armd::driver::rt_contract::AxisProbe;
+
+    for adverse in [0, 2, 0xD] {
+        let (mut bus, _) = ForwardingTestBus::new();
+        bus.set_states(1, 1);
+        bus.status_rx_delay = Duration::from_micros(270);
+        bus.following_status = [Some(adverse), Some(1)];
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut axes = [AxisProbe::Unknown; 2];
+        assert!(adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes).complete);
+        assert!(axes.iter().all(|axis| matches!(axis, AxisProbe::Answered { torque: TorqueReg::On, .. })));
+        assert_eq!(adapter.startup_survey_hold_mask(), 0);
+    }
+}
+
+#[test]
+fn damiao_startup_hold_poll_flushes_buffered_telemetry_without_authorizing_holds() {
+    for fail in [false, true] {
+        let mut rig = DamiaoRig::enabled();
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        rig.adapter().begin_startup_hold_tracking();
+        let bus = rig.driver.can_mut();
+        bus.buffer_status = true;
+        bus.fail_flush = fail;
+        bus.status_rx_delay = Duration::from_micros(270);
+        let cutoff = rig.now() + Duration::from_millis(10);
+        assert_eq!(rig.adapter().poll_startup_hold(1, 1, cutoff), 0);
+        if fail {
+            assert!(rig.bus.take_tx().is_empty());
+            assert_eq!(rig.driver.can_mut().buffered_status_tx.len(), 1);
+            // A later flush may produce feedback but cannot revive eligibility.
+            rig.driver.can_mut().fail_flush = false;
+            rig.driver.can_mut().flush().unwrap();
+        }
+        assert_eq!(rig.bus.take_tx(), vec![damiao::build_refresh_frame(1)]);
+        rig.driver.read_joint_states_budgeted(&mut Vec::new(), cutoff, 64).unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+        let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+        assert!(!rig.driver.write_measured_hold_masked(1, &hold).unwrap().sent_any);
+        assert!(rig.bus.take_tx().is_empty());
+    }
+}
+
+#[test]
+fn damiao_startup_hold_cannot_send_over_an_outstanding_status_poll() {
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.can_mut().status_reply_mask = 0;
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    let cutoff = rig.now() + Duration::from_millis(10);
+    assert_eq!(rig.adapter().poll_startup_hold(0b01, 0b01, cutoff), 0b01);
+    assert_eq!(rig.bus.take_tx().last(), Some(&damiao::build_refresh_frame(1)));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    assert!(!rig.driver.write_measured_hold_masked(0b01, &hold).unwrap().sent_any);
+    assert!(rig.bus.take_tx().is_empty());
+
+    rig.clock.advance(Duration::from_micros(270));
+    rig.sample(1, 1, rig.now());
+    rig.driver.read_joint_states_budgeted(&mut Vec::new(), cutoff, 64).unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    // A cutoff-refused poll never reached CAN and cannot replace the On witness.
+    let expired = rig.now();
+    assert_eq!(rig.adapter().poll_startup_hold(0b01, 0b01, expired), 0);
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    assert!(rig.driver.write_measured_hold_masked(0b01, &hold).unwrap().sent_any);
+}
+
+#[test]
+fn damiao_startup_status_tx_error_is_silent_only_without_axis_rx() {
+    use armd::driver::rt_contract::{AxisProbe, ProbeFailure};
+
+    for with_rx in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.fail_status_tx = true;
+        if with_rx {
+            bus.rx.lock().unwrap().push_back((
+                ForwardingTestBus::feedback_frame(2, 1, 0.0),
+                Some(clock.now()),
+            ));
+        }
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = driver.rt_ext_mut().unwrap().startup_probe(
+            Instant::now() + Duration::from_millis(10), &mut axes,
+        );
+
+        assert!(report.queried);
+        assert_eq!((report.tx, report.rx), (2, u16::from(with_rx)));
+        assert_eq!(report.complete, !with_rx);
+        assert_eq!(report.failure, with_rx.then_some(ProbeFailure::Transport));
+        assert_eq!(axes, [if with_rx { AxisProbe::Unknown } else { AxisProbe::Silent }; 2]);
+    }
+}
+
+#[test]
+fn damiao_startup_survey_preserves_prefence_feedback_freshness() {
+    use armd::driver::rt_contract::AxisProbe;
+
+    let (mut bus, clock) = ForwardingTestBus::new();
+    bus.status_reply_mask = 0;
+    let at = clock.now();
+    bus.rx.lock().unwrap().push_back((
+        ForwardingTestBus::feedback_frame(2, 0, 0.0),
+        Some(at),
+    ));
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.rt_ext_mut().unwrap().startup_probe(
+        Instant::now() + Duration::from_millis(10), &mut axes,
+    );
+
+    assert!(report.complete);
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+    assert_eq!(driver.feedback_instants(), [None, Some(at)]);
+}
+
+#[test]
+fn damiao_startup_survey_mode_comes_from_readback_and_expires_after_silence() {
+    use armd::driver::rt_contract::{AxisProbe, VerifiedMode};
+
+    let (bus, clock) = ForwardingTestBus::new();
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let deadline = || Instant::now() + Duration::from_millis(10);
+    let readback_started = clock.now();
+    driver.check_mapping_ranges();
+    let readback_completed = clock.now();
+    assert!(readback_completed > readback_started);
+    bus.set_states(1, 1);
+    let report = driver.rt_ext_mut().unwrap().startup_probe(deadline(), &mut axes);
+    assert!(report.complete);
+    for axis in axes {
+        assert!(matches!(axis, AxisProbe::Answered {
+            torque: TorqueReg::On,
+            mode: Some(VerifiedMode { value, verified_at: at }),
+            at: feedback_at,
+            ..
+        } if value == CTRL_MODE_POS_VEL as u8
+            && at >= readback_started && at < readback_completed && at < feedback_at));
+    }
+
+    driver.can_mut().status_reply_mask = 0b01;
+    let report = driver.rt_ext_mut().unwrap().startup_probe(deadline(), &mut axes);
+    assert!(report.complete);
+    assert_eq!(axes[1], AxisProbe::Silent);
+    clock.advance(Duration::from_secs(1));
+
+    driver.can_mut().status_reply_mask = 0b11;
+    let report = driver.rt_ext_mut().unwrap().startup_probe(deadline(), &mut axes);
+    assert!(report.complete);
+    assert!(matches!(axes[0], AxisProbe::Answered { torque: TorqueReg::On, mode: Some(_), .. }));
+    assert!(matches!(axes[1], AxisProbe::Answered { torque: TorqueReg::On, mode: None, .. }));
+}

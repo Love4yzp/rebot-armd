@@ -58,6 +58,7 @@ pub(super) struct ReleaseState {
     angle_expired_this_release: u64,
     status_issued: u64,
     startup_cursor: usize,
+    status_survey: Option<StatusSurvey>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +66,25 @@ struct PendingQuery {
     axis: usize,
     command: u8,
     issued: Instant,
+    survey_expiry: Option<Instant>,
+}
+
+struct StatusSurvey {
+    axes: [AxisProbe; MAX_DOF],
+    next_axis: usize,
+    tx: u16,
+    rx: u16,
+}
+
+impl StatusSurvey {
+    fn new() -> Self {
+        Self {
+            axes: [AxisProbe::Silent; MAX_DOF],
+            next_axis: 0,
+            tx: 0,
+            rx: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +131,7 @@ impl ReleaseState {
             angle_expired_this_release: 0,
             status_issued: 0,
             startup_cursor: 0,
+            status_survey: None,
         }
     }
 }
@@ -130,7 +151,11 @@ impl<T: Transport> FashionStarArmDriver<T> {
     // selector or reply-lifetime fence exists, so even two identical replies
     // cannot establish torque state. Probe with read-only requests only.
     pub(super) fn rt_probe_disarmed(&mut self, deadline: Instant) -> bool {
-        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
+        if self.rt_active()
+            || self.rt.status_survey.is_some()
+            || !self.rt_available()
+            || self.now() >= deadline
+        {
             return false;
         }
         let previous_release = (
@@ -152,37 +177,6 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.tx_release_deadline,
         ) = previous_release;
         false
-    }
-
-    /// Probe configured servos in sequence within the startup budget and deadline.
-    /// Status replies have no qualified torque-state interpretation.
-    pub fn rt_probe_startup(&mut self, deadline: Instant) -> TorqueOutcome {
-        if self.rt_active() || !self.rt_available() || self.now() >= deadline {
-            return TorqueOutcome::Unconfirmed;
-        }
-        let previous_release = (
-            self.control_release_id,
-            self.control_release_managed,
-            self.tx_release_deadline,
-        );
-        self.begin_release(ReleaseIo {
-            release_seq: self.control_release_id.wrapping_add(1),
-            tx_cutoff: deadline,
-            rx_remaining: MAX_RX,
-            tx_remaining: MAX_TX,
-        });
-        for _ in 0..self.servo_ids.len() {
-            if !self.rt_startup_query().is_ok_and(|sent| sent) {
-                break;
-            }
-        }
-        self.end_release();
-        (
-            self.control_release_id,
-            self.control_release_managed,
-            self.tx_release_deadline,
-        ) = previous_release;
-        TorqueOutcome::Unconfirmed
     }
 
     fn rt_startup_query(&mut self) -> Result<bool, ArmDriverError> {
@@ -651,6 +645,69 @@ impl<T: Transport> FashionStarArmDriver<T> {
 }
 
 impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
+    fn doc_based_unqualified(&self) -> bool { true }
+
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        out.fill(AxisProbe::Silent);
+        if self.rt_active()
+            || self.rt.status_survey.is_some()
+            || !self.rt_available()
+            || out.len() < self.servo_ids.len()
+        {
+            return Self::survey_failure(ProbeFailure::Incomplete);
+        }
+        if self.now() >= deadline {
+            return Self::survey_failure(ProbeFailure::Deadline);
+        }
+        let previous_release = (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        );
+        self.begin_release(ReleaseIo {
+            release_seq: self.control_release_id.wrapping_add(1),
+            tx_cutoff: deadline,
+            rx_remaining: MAX_RX,
+            tx_remaining: MAX_TX,
+        });
+        self.rt.status_survey = Some(StatusSurvey::new());
+        let query_budget = (deadline.saturating_duration_since(self.now())
+            / self.servo_ids.len() as u32)
+            .min(STALL_LIMIT);
+        let report = loop {
+            let before = self.rt.used.tx;
+            if let Some(report) = self.rt_survey_step(out, query_budget) {
+                break report;
+            }
+            if self.rt.pending_query.is_some() || self.rt.used.tx == before {
+                let wake = self
+                    .rt
+                    .pending_query
+                    .and_then(|query| query.survey_expiry)
+                    .map_or(deadline, |expiry| deadline.min(expiry));
+                let wait = wake
+                    .saturating_duration_since(self.now())
+                    .min(Duration::from_millis(1));
+                if let Some(clock) = &self.clock {
+                    clock.sleep(wait);
+                } else {
+                    std::thread::sleep(wait);
+                }
+                // Startup polls may read again after sleeping. The byte/frame
+                // caps and deadline still bound the total pass.
+                self.rt.read_calls = 0;
+                self.rt.parse_steps = 0;
+            }
+        };
+        self.end_release();
+        (
+            self.control_release_id,
+            self.control_release_managed,
+            self.tx_release_deadline,
+        ) = previous_release;
+        report
+    }
+
     fn min_tx_per_release(&self) -> u32 {
         self.servo_ids.len() as u32 + 1
     }
@@ -1022,6 +1079,15 @@ impl<T: Transport> FashionStarArmDriver<T> {
     }
 
     fn rt_send_query(&mut self, axis: usize, command: u8) -> Result<bool, ArmDriverError> {
+        self.rt_send_query_expiring(axis, command, None)
+    }
+
+    fn rt_send_query_expiring(
+        &mut self,
+        axis: usize,
+        command: u8,
+        survey_expiry: Option<Instant>,
+    ) -> Result<bool, ArmDriverError> {
         let req = Request::new(self.servo_ids[axis], command, &[]);
         if !self.rt_submit(req.as_slice(), axis, Output::Read)? {
             return Ok(false);
@@ -1030,6 +1096,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             axis,
             command,
             issued: self.now(),
+            survey_expiry,
         });
         if command == fashionstar::CMD_QUERY_SERVO_ANGLE {
             self.rt.angle_issued |= 1 << axis;
@@ -1039,12 +1106,120 @@ impl<T: Transport> FashionStarArmDriver<T> {
         Ok(true)
     }
 
-    fn rt_expire_query(&mut self, now: Instant) {
-        if let Some(query) = self
+    fn survey_failure(failure: ProbeFailure) -> ProbeReport {
+        ProbeReport {
+            complete: false,
+            failure: Some(failure),
+            ..ProbeReport::PASSIVE
+        }
+    }
+
+    fn rt_survey_step(
+        &mut self,
+        out: &mut [AxisProbe],
+        query_budget: Duration,
+    ) -> Option<ProbeReport> {
+        let before = self.rt.used;
+        let progress = self.rt_service_survey(query_budget);
+        let survey = self
+            .rt
+            .status_survey
+            .as_mut()
+            .expect("active status survey");
+        survey.tx += self.rt.used.tx - before.tx;
+        survey.rx = survey.rx.saturating_add(self.rt.used.rx - before.rx);
+        let result = match progress {
+            Ok(false) => return None,
+            Ok(true) => None,
+            Err(failure) => Some(failure),
+        };
+        let survey = self.rt.status_survey.take().expect("active status survey");
+        if self
             .rt
             .pending_query
-            .filter(|query| now.saturating_duration_since(query.issued) >= STALL_LIMIT)
+            .is_some_and(|query| query.survey_expiry.is_some())
         {
+            self.rt.pending_query = None;
+            self.poison_line(self.now());
+        }
+        out.fill(AxisProbe::Silent);
+        out[..self.servo_ids.len()].copy_from_slice(&survey.axes[..self.servo_ids.len()]);
+        Some(ProbeReport {
+            queried: survey.tx > 0,
+            tx: survey.tx,
+            rx: survey.rx,
+            complete: result.is_none(),
+            failure: result,
+        })
+    }
+
+    fn rt_service_survey(
+        &mut self,
+        query_budget: Duration,
+    ) -> Result<bool, ProbeFailure> {
+        let io = self.rt.io.expect("active release");
+        let cutoff = self.rt_output_cutoff(io, Output::Read);
+        self.rt_expire_query(self.now());
+        self.rt_drain_input(cutoff, io.rx_remaining, MAX_READ_CALLS, true)
+            .map_err(|_| ProbeFailure::Transport)?;
+        let survey = self
+            .rt
+            .status_survey
+            .as_ref()
+            .expect("active status survey");
+        let axis = survey.next_axis;
+        if axis == self.servo_ids.len() && self.rt.pending_query.is_none() {
+            return Ok(true);
+        }
+        if self.now() >= cutoff {
+            return Err(ProbeFailure::Deadline);
+        }
+        if self.rt.used.rx >= io.rx_remaining
+            || self.rt.read_bytes == 256
+            || self.rt.parse_steps == 256
+        {
+            return Err(ProbeFailure::Incomplete);
+        }
+        // The exclusive line must be observed empty with no pending request
+        // before arming a query. A later empty read never arms it retroactively.
+        if !self.rt_query_line_ready()
+            || self.rt.used.tx - self.rt.protective_attempts >= io.tx_remaining
+        {
+            return Ok(false);
+        }
+        if self.rt.status_issued & (1 << axis) != 0
+            && !self
+                .rt_query_fence(cutoff)
+                .map_err(|_| ProbeFailure::Transport)?
+        {
+            return Err(ProbeFailure::Incomplete);
+        }
+        let expiry = (self.now() + query_budget).min(cutoff);
+        if !self
+            .rt_send_query_expiring(axis, fashionstar::CMD_QUERY_STATUS, Some(expiry))
+            .map_err(|_| ProbeFailure::Transport)?
+        {
+            return Err(ProbeFailure::Incomplete);
+        }
+        let survey = self
+            .rt
+            .status_survey
+            .as_mut()
+            .expect("active status survey");
+        survey.next_axis += 1;
+        let last_axis = survey.next_axis == self.servo_ids.len();
+        self.rt_drain_input(cutoff, io.rx_remaining, MAX_READ_CALLS, true)
+            .map_err(|_| ProbeFailure::Transport)?;
+        Ok(last_axis && self.rt.pending_query.is_none())
+    }
+
+    fn rt_expire_query(&mut self, now: Instant) {
+        if let Some(query) = self.rt.pending_query.filter(|query| {
+            query.survey_expiry.map_or_else(
+                || now.saturating_duration_since(query.issued) >= STALL_LIMIT,
+                |expiry| now >= expiry,
+            )
+        }) {
             if query.command == fashionstar::CMD_QUERY_SERVO_ANGLE {
                 // Let other missing axes make progress in the release that
                 // discovers this timeout. Retry the expired prerequisite later.
@@ -1164,6 +1339,20 @@ impl<T: Transport> FashionStarArmDriver<T> {
         self.rt_consume(size);
         if let Some(query) = matched {
             self.rt.pending_query = None;
+            if let Some(expiry) = query.survey_expiry {
+                let at = self.now();
+                if query.issued <= at && at < expiry {
+                    if let Some(survey) = &mut self.rt.status_survey {
+                        survey.axes[query.axis] = AxisProbe::Answered {
+                            torque: TorqueReg::Unknown,
+                            fault: None,
+                            mode: None,
+                            position_fresh: false,
+                            at,
+                        };
+                    }
+                }
+            }
             if let Some(angle) = angle {
                 self.rt_accept_angle(query.axis, query.issued, angle, now);
             }

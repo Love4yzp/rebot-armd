@@ -74,6 +74,68 @@ pub enum TorqueReg {
     Unknown,
 }
 
+/// A per-axis result from the pre-ready startup survey.
+///
+/// `Silent` is deliberately distinct from an answered query whose torque state
+/// is unknown: the former has no attributable reply, while the latter has a
+/// matched reply or identified passive observation with unknown torque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisProbe {
+    /// This adapter cannot survey the axis.
+    Unknown,
+    Silent,
+    Answered {
+        torque: TorqueReg,
+        fault: Option<u8>,
+        /// Driver-verified control mode, when the adapter has one.
+        mode: Option<VerifiedMode>,
+        position_fresh: bool,
+        at: Instant,
+    },
+}
+
+/// The mode value is adapter-defined, but must only be populated after a
+/// verified mode readback. Keeping the wire value opaque avoids duplicating
+/// mode tables across adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedMode {
+    pub value: u8,
+    /// Time of the readback that verified the value.
+    pub verified_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    Deadline,
+    Transport,
+    Incomplete,
+}
+
+/// Bounded accounting for one startup survey. `complete == false` and
+/// `failure.is_some()` describe probe failure/incomplete coverage; they are not
+/// represented as per-axis silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// True if the survey attempted active status queries or observed the
+    /// simulator state stream through the deadline to establish silence.
+    pub queried: bool,
+    /// Status transmission attempts, including failed submissions.
+    pub tx: u16,
+    pub rx: u16,
+    pub complete: bool,
+    pub failure: Option<ProbeFailure>,
+}
+
+impl ProbeReport {
+    pub const PASSIVE: Self = Self {
+        queried: false,
+        tx: 0,
+        rx: 0,
+        complete: true,
+        failure: None,
+    };
+}
+
 /// Attributable post-TX torque-state observation. Sequence numbers share a
 /// driver-local ordering. For requestless feedback, `request_seq` identifies
 /// the causal observation or the acknowledged state transition. Equality with
@@ -166,6 +228,40 @@ pub trait RtDriverExt {
     /// Copies evidence for the axes that fit in the caller's buffer.
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
+
+    /// Axes that meet any adapter-specific survey witness requirements for hold.
+    fn startup_survey_hold_mask(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Enters detached startup SAFE-HOLD after the read-only survey.
+    fn begin_startup_hold_tracking(&mut self) {}
+
+    /// Polls axes without hold output or a protected live witness this release.
+    /// Only the eligible stale-survey subset may seed new hold evidence.
+    /// Returns the mask of successfully dispatched polls in that subset.
+    fn poll_startup_hold(&mut self, _unheld: u64, _eligible: u64, _cutoff: Instant) -> u64 {
+        0
+    }
+
+    /// Axes with fresh On evidence after measured hold or an initial status poll.
+    /// Never uses the startup survey or the normal torque request evidence.
+    fn startup_hold_on_mask(&self) -> u64 {
+        0
+    }
+
+    /// Whether this adapter relies on vendor documentation without hardware qualification.
+    fn doc_based_unqualified(&self) -> bool { false }
+
+    /// Performs a bounded, pre-ready startup survey into caller-owned storage.
+    ///
+    /// Call on the writer before readiness, outside an owner release and
+    /// without a concurrent survey. Supply one output slot per configured axis.
+    /// The default has no fresh startup evidence and performs no I/O.
+    fn startup_probe(&mut self, _deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        out.fill(AxisProbe::Unknown);
+        ProbeReport::PASSIVE
+    }
 
     /// Services stop output subject to the release allowance and the final
     /// transport authorization check.

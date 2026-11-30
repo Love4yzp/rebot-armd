@@ -582,6 +582,8 @@ impl<T: Transport> ArmDriver for FashionStarArmDriver<T> {
             .map(|()| TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
+    fn hold_cadence_blocks_release(&self) -> bool { true }
+
     fn begin_disable_torque_budgeted(
         &mut self,
         kind: DisableKind,

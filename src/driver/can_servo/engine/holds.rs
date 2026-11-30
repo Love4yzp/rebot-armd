@@ -243,7 +243,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                     };
                             }
                             Err(TxRefusal::Deferred | TxRefusal::DeadlinePassed)
-                                if self.in_active_control_release() && sent_mask != 0 =>
+                                if !self.startup_hold_tracking
+                                    && self.in_active_control_release()
+                                    && sent_mask != 0 =>
                             {
                                 if self.pending_stop_check(Some(start_stamp)).is_err() {
                                     self.trip_fence(MitFenceTripReason::EstopDuringBatch {
@@ -318,7 +320,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                                 return Err(ArmDriverError::EstopInhibited);
                             }
                             Err(TxRefusal::Transport(e)) => {
-                                if self.in_active_control_release() && sent_mask != 0 {
+                                if !self.startup_hold_tracking && self.in_active_control_release() && sent_mask != 0 {
                                     if self.pending_stop_check(Some(start_stamp)).is_err() {
                                         self.trip_fence(MitFenceTripReason::EstopBetweenAttempts {
                                             joint: (i + 1) as u8,

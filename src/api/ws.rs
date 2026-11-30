@@ -284,6 +284,23 @@ fn ws_status_reject(value: &Value, status: u16, code: &str, msg: &str, servo_rea
     }
 }
 
+fn owner_routing_reject(value: &Value, supervisor: &ArmSupervisor) -> Option<Value> {
+    if supervisor.startup_bus_silent() {
+        return arm_silent_routing_reject(value);
+    }
+    executor_routing_reject(value, supervisor.owner_mode())
+}
+
+fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
+    ws_status_reject(
+        value,
+        503,
+        "ARM_SILENT",
+        crate::rt_core::executor::start_state::ARM_SILENT,
+        "arm_silent",
+    )
+}
+
 fn executor_routing_reject(value: &Value, owner_mode: u8) -> Option<Value> {
     let (code, msg) = if owner_mode == crate::supervisor::OWNER_EXECUTOR {
         ("EXECUTOR_ROUTING_PENDING", "WebSocket message is not yet routed through the RT executor")
@@ -945,10 +962,13 @@ fn handle_urgent_estop_frame(ctx: &mut UrgentEStopCtx<'_>) -> bool {
         let (reply, cancel_epoch) = match sup.finish_e_stop_checked_with_source(ticket).await {
             Ok(ack) => {
                 let mut reply = json!({"type":"epoch_sync", "epoch_id":ack.epoch, "safety_state":ack.state});
-                if ack.from_safe_hold_sample {
-                    if let Some(id) = req_id {
-                        reply["request_id"] = id;
-                    }
+                let software_only = ack.is_software_only();
+                if software_only {
+                    reply["latched"] = json!(true);
+                    reply["hardware_confirmed"] = json!(false);
+                }
+                if let Some(id) = req_id.filter(|_| software_only || ack.is_from_safe_hold_sample()) {
+                    reply["request_id"] = id;
                 }
                 (reply, Some(ack.epoch))
             }
@@ -1264,7 +1284,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     // traffic until owner registration settles (`Some(true)` registered, `Some(false)` stopped/degraded).
     let (reg_tx, reg_rx) = tokio::sync::watch::channel::<Option<bool>>(None);
     let reg_supervisor = supervisor.clone();
+    let startup_silent = supervisor.startup_bus_silent();
     let mut reg_task = tokio::spawn(async move {
+        // A socket opened during SilentWait can serve E-stop immediately.
+        // Keep its owner registration pending until commissioning resolves.
+        while startup_silent && reg_supervisor.owner_mode() == crate::supervisor::OWNER_TRANSFERRING {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let ok = reg_supervisor
             .register_ws_connection_for_slot(conn_id)
             .await
@@ -1811,6 +1837,23 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 };
                 if handler(&mut ctx) {
                     break;
+                }
+                continue;
+            }
+
+            // Reject ordinary frames during SilentWait and the rest of
+            // commissioning before they can wait for owner registration.
+            let arm_silent = reader_supervisor.startup_bus_silent();
+            let waiting_for_owner =
+                startup_silent && reader_supervisor.owner_mode() == crate::supervisor::OWNER_TRANSFERRING;
+            if arm_silent || waiting_for_owner {
+                let reply = if arm_silent {
+                    arm_silent_routing_reject(&value)
+                } else {
+                    executor_routing_reject(&value, crate::supervisor::OWNER_TRANSFERRING)
+                };
+                if let Some(reply) = reply {
+                    reader_writer.try_send_ordinary_control(reply);
                 }
                 continue;
             }
@@ -2405,7 +2448,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                     }
                 }
-                if let Some(reply) = executor_routing_reject(&value, owner_mode) {
+                if let Some(reply) = owner_routing_reject(&value, &recv_supervisor) {
                     if !worker_writer.send_ordinary_control(reply).await {
                         break;
                     }
@@ -2460,7 +2503,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 inner.set_command(command_label);
                 if inner.detached {
                     drop(inner);
-                    if let Some(reply) = executor_routing_reject(&value, recv_supervisor.owner_mode()) {
+                    if let Some(reply) = owner_routing_reject(&value, &recv_supervisor) {
                         if !worker_writer.send_ordinary_control(reply).await { break; }
                     }
                     continue;

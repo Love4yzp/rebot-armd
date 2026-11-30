@@ -54,6 +54,14 @@ struct HoldFixture {
 }
 
 impl RtDriverExt for HoldFixture {
+    fn startup_probe(
+        &mut self,
+        _: Instant,
+        out: &mut [crate::driver::rt_contract::AxisProbe],
+    ) -> crate::driver::rt_contract::ProbeReport {
+        crate::driver::rt_contract::testing::disarmed_probe(out)
+    }
+
     fn rt_io_bounds(&self) -> RtIoBounds {
         RtIoBounds {
             unit: IoUnit::CanFrame,
@@ -122,9 +130,19 @@ impl ArmDriver for HoldFixture {
         Ok(vec![JointState::default(); self.dof])
     }
 
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.resize(self.dof, JointState::default());
+        Some(())
+    }
+
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.resize(self.dof, Some(Duration::ZERO));
         out.fill(Some(Duration::ZERO));
+    }
+
+    fn feedback_all_within(&self, dof: usize, _: Duration) -> bool {
+        dof == self.dof
     }
 
     fn read_joint_states_safe_hold(
@@ -167,9 +185,10 @@ async fn concurrent_estop_waiters_follow_real_executor_safe_hold_entry() {
     let config = ArmConfig::default();
     let driver = HoldFixture {
         dof: config.dof,
-        enabled: true,
+        enabled: false,
     };
     let supervisor = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(driver)));
+    supervisor.set_lease_enabled(false).await;
     let pause_next = Arc::new(AtomicBool::new(false));
     let tail_panic = Arc::new(AtomicBool::new(false));
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -201,6 +220,7 @@ async fn concurrent_estop_waiters_follow_real_executor_safe_hold_entry() {
         )
         .await
         .unwrap();
+    crate::driver::rt_contract::testing::arm_executor(&handle).await;
     let first = supervisor.begin_e_stop_checked();
     let pinned = supervisor.finish_e_stop_checked(first).await.unwrap();
     assert_eq!(pinned.0, SafetyState::EStop);
@@ -248,7 +268,7 @@ async fn concurrent_estop_waiters_follow_real_executor_safe_hold_entry() {
         fourth.unwrap(),
         fifth.unwrap(),
     ] {
-        assert!(ack.from_safe_hold_sample);
+        assert!(ack.is_from_safe_hold_sample());
         assert_eq!((ack.state, ack.epoch), (SafetyState::EStop, obs.epoch_id));
     }
     assert_eq!(

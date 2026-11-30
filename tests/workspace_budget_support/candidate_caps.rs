@@ -225,12 +225,20 @@ fn t4_owner_release_installs_bridge_then_rejects_lead_and_brakes() {
     let driver = OffsetFollowDriver::stationary(&start, &[0.0; 7]);
     let feedback = driver.positions.clone();
     let written = driver.written.clone();
-    let mut owner = sim_at(cfg, &start).with_driver(Box::new(driver));
+    let mut owner = armd::SupervisorInner::new(cfg).with_driver(Box::new(driver));
+    owner.lease_enabled = false;
+    owner.commanded_positions.copy_from_slice(&start);
+    owner.measured_positions.copy_from_slice(&start);
+    owner.target_positions.copy_from_slice(&start);
     owner.rt_executor_owned = true;
     owner.safety.set_off_thread_reclaim(true);
     owner.prewarm_rt_buffers();
     owner.tracking.seed(&start);
     let (mut fx, mut broker, _, _) = ReleaseFixture::new_fresh(owner, Capacities::default());
+    fx.step();
+    let stamp = fx.core.current_admission_stamp();
+    let admitted = fx.core.check_admission(stamp).unwrap();
+    armd::SupervisorInner::enable_torque(admitted).unwrap();
     // Fill the reusable observation slots before counting the full owner release.
     for _ in 0..4 {
         fx.step();

@@ -1287,9 +1287,6 @@ async fn pf1_fakebus_stop_case_delivers_ack_before_terminal_and_reclaims_credits
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.tick(0.02);
     }
     sup.start_dispatcher().unwrap();
@@ -1307,7 +1304,9 @@ async fn pf1_fakebus_stop_case_delivers_ack_before_terminal_and_reclaims_credits
     });
 
     let (mut ws, gen) = controller(addr).await;
-    let ep = sup.hub().latest().unwrap().obs.epoch_id;
+    let owner_conn_id = sup.fresh_snapshot(None).await.unwrap().owner.lease_owner_conn_id;
+    armd::driver::rt_contract::testing::arm_executor_as(&handle, owner_conn_id).await;
+    let ep = sup.get_observation().await.epoch_id;
     let snap = ActionSnapshot::capture(
         &sup,
         sup.capture_admission_stamp(),

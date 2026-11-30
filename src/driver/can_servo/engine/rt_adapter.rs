@@ -9,7 +9,7 @@ use crate::driver::{
 use crate::protocol::damiao;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
 use crate::transport::CanTransport;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::DamiaoArmDriver;
 
@@ -55,7 +55,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         // empty read cannot retroactively qualify a status queued during TX.
         let mut evidence = TorqueEvidence::UNKNOWN;
         let Some(tx_seq) = self.rt_torque_tx_seq[axis] else {
-            return evidence;
+            return self.startup_torque_observation(axis);
         };
         evidence.last_torque_tx_seq = tx_seq;
         let Some(at) = self.last_feedback_instant[axis] else {
@@ -156,6 +156,29 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
             *slot = self.torque_observation(axis);
         }
         count
+    }
+
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        self.run_startup_survey(deadline, out)
+    }
+
+    fn startup_survey_hold_mask(&self) -> u64 {
+        self.startup_probe.hold_on_mask
+    }
+
+    fn poll_startup_hold(&mut self, unheld: u64, eligible: u64, cutoff: Instant) -> u64 {
+        self.poll_startup_hold_axes(unheld, eligible, cutoff)
+    }
+
+    fn startup_hold_on_mask(&self) -> u64 {
+        self.startup_hold_live_on_mask()
+    }
+
+    fn begin_startup_hold_tracking(&mut self) {
+        if !self.startup_hold_tracking {
+            self.startup_hold_tracking = true;
+            self.adopt_startup_hold_modes();
+        }
     }
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {

@@ -357,9 +357,6 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(1).unwrap();
         inner.tick(0.02);
     }
@@ -377,9 +374,13 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle, || {
+        clock.run_steps(period_ns, 1);
+    }).await;
+    let handle_alloc_baseline = handle.stats().total_allocs();
     let boot = handle.boot();
     clock.run_steps(period_ns, 3);
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let rev_ws = snap.env.workspace_revision;
@@ -426,7 +427,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         .expect("fenced BeginMacro ACK");
     assert_eq!(pf_targets.load(Ordering::Relaxed), 0, "BeginMacro(j7_intent_only) must emit 0 PosForce Target");
     assert!(pf_holds.load(Ordering::Relaxed) >= 4, "BeginMacro(j7_intent_only) must emit PosForce Hold");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "fenced BeginMacro must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "fenced BeginMacro must be 0-alloc");
 
     // 2) Swept-joint verbatim JointPath child with `lock_j7_hold: true` + all 5 revisions
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -498,7 +499,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Ack { request, .. } if *request == r_c1)), "{reps:?}");
     assert_eq!(pf_targets.load(Ordering::Relaxed), 0, "arm-only child & inter-child gap must emit 0 PosForce Target");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "lock_j7_hold swept-joint child must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "lock_j7_hold swept-joint child must be 0-alloc");
 
     // 3) Fenced J7 gripper child with all 5 revisions (ONLY here may PosForce Target fire!)
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -549,7 +550,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Ack { request, .. } if *request == r_c2)), "{reps:?}");
     assert!(pf_targets.load(Ordering::Relaxed) >= 1, "GripperMotion child must emit PosForce Target");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "fenced gripper child must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "fenced gripper child must be 0-alloc");
 
     // 4a) FinishMacro(Done, HeldUpdate::Set) with STALE grasp_setup_revision -> refused PLAN_STALE,
     //     held NOT set, and strictly 0 allocs!
@@ -587,7 +588,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         "stale FinishMacro(Done) must refuse PLAN_STALE: {reps:?}"
     );
     assert!(sup.hub().latest().unwrap().rt.owner.held.is_none(), "refused FinishMacro must NOT set held");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "stale FinishMacro refusal must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "stale FinishMacro refusal must be 0-alloc");
 
     // 4b) Matching 5-revision FinishMacro(Done, HeldUpdate::Set) -> commits held, 0 allocs!
     let mut ok_fin = stale_fin;
@@ -611,7 +612,7 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
         sup.hub().latest().unwrap().rt.owner.held.map(|h| h.label.as_str().to_string()),
         Some("banana".to_string())
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "fenced FinishMacro commit must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "fenced FinishMacro commit must be 0-alloc");
 
     handle.stop_and_join();
 }

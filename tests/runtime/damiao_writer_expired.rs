@@ -7,11 +7,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use armd::driver::{ArmDriver, DamiaoArmDriver};
-use armd::rt_core::broker::Authority;
+use armd::rt_core::broker::{Authority, ClientId, Outcome, Reply, Submit, TransitionOp};
 use armd::rt_core::executor::{ExecutorClock, ExecutorConfig, PersistTestHooks, RtExecutorHandle};
 use armd::supervisor::ArmSupervisor;
 use armd::transport::MockClock;
-use armd::{ArmConfig, SupervisorInner};
+use armd::ArmConfig;
 use mit_support::FakeBus;
 
 pub(super) const PERIOD: Duration = Duration::from_millis(20);
@@ -116,17 +116,6 @@ impl WriterRig {
         let supervisor = ArmSupervisor::new(cfg).with_driver(Box::new(driver));
         supervisor.set_lease_enabled(false).await;
         supervisor.register_ws_connection(1).await.unwrap();
-        if armed {
-            let mut inner = supervisor.inner().write().await;
-            inner.tick(PERIOD.as_secs_f64());
-            let stamp = inner.current_admission_stamp();
-            SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
-            assert!(inner.is_torqued);
-            // Advance past the 45 ms recovery threshold while all cached samples stay
-            // inside Damiao's valid feedback window.
-            time.advance(Duration::from_millis(50));
-        }
-
         let clock = Arc::new(WriterClock::new(time));
         let release_delay = Arc::new(Mutex::new(None));
         let handle = supervisor
@@ -141,14 +130,58 @@ impl WriterRig {
             .await
             .unwrap();
         bus.clear_log();
-        Self {
+        let mut rig = Self {
             handle,
             bus,
             clock,
             release_delay,
             completed: 0,
             supervisor,
+        };
+        if armed {
+            // The expiry script checks an absolute offset from the writer's
+            // first release, whose grid starts after commissioning.
+            *rig.clock.allowed_until.lock().unwrap() = rig.clock.time.elapsed();
+            rig.arm().await;
         }
+        rig
+    }
+
+    async fn arm(&mut self) {
+        let mut setup_trace = String::new();
+        self.release("idle", &mut setup_trace).await;
+        let authority = self.authority().await;
+        let request = self
+            .handle
+            .broker()
+            .lock()
+            .unwrap()
+            .submit(
+                ClientId(1),
+                1,
+                authority,
+                Instant::now() + Duration::from_secs(3),
+                Submit::Transition(TransitionOp::TorqueOn),
+            )
+            .unwrap();
+        for _ in 0..8 {
+            self.release("enable", &mut setup_trace).await;
+            let mut terminal = None;
+            self.handle.broker().lock().unwrap().poll(|_, reply| {
+                if let Reply::Terminal { request: id, outcome, .. } = reply {
+                    if id == request {
+                        terminal = Some(outcome);
+                    }
+                }
+                true
+            });
+            if let Some(outcome) = terminal {
+                assert_eq!(outcome, Outcome::Completed);
+                assert!(self.supervisor.get_observation().await.is_torqued);
+                return;
+            }
+        }
+        panic!("scripted executor did not finish enabling torque: {setup_trace}");
     }
 
     pub(super) async fn authority(&self) -> Authority {
@@ -217,10 +250,25 @@ impl Drop for WriterRig {
 #[tokio::test]
 async fn expired_step2_cutoff_preserves_damiao_recovery_frames() {
     let mut rig = WriterRig::start(true).await;
+    let mut setup_trace = String::new();
+    rig.release("fresh hold", &mut setup_trace).await;
+    rig.bus.with(|s| {
+        for motor in &mut s.motors {
+            motor.mute_feedback = true;
+        }
+    });
+    // Let the last feedback age past 45 ms before the measured release while
+    // keeping cached positions within Damiao's freshness window.
+    *rig.release_delay.lock().unwrap() = Some(PERIOD - Duration::from_millis(1));
+    rig.release("aging feedback", &mut setup_trace).await;
     // The 2 ms publish margin has started, but 1 ms of the real release remains for RX.
     *rig.release_delay.lock().unwrap() = Some(PERIOD - Duration::from_millis(1));
     let mut trace = String::new();
     rig.release("expired Step 2", &mut trace).await;
     // Captured at d4a76c11 through the same start_executor_with_hooks entry point.
-    assert_eq!(trace, include_str!("damiao_writer_expired.d4a76c11.txt"));
+    assert_eq!(
+        trace,
+        include_str!("damiao_writer_expired.d4a76c11.txt"),
+        "setup releases:\n{setup_trace}"
+    );
 }

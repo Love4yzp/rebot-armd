@@ -161,6 +161,22 @@ impl MotionTestDriver {
     }
 
     fn now(&self) -> Instant { self.clock.as_ref().map_or_else(Instant::now, |c| c.now()) }
+
+    fn refresh_feedback(&mut self) {
+        let now = self.now();
+        let vel0 = f32::from_bits(self.knobs.reported_vel_j0_bits.load(Ordering::Relaxed));
+        let ov_q0 = f32::from_bits(self.knobs.override_q0_bits.load(Ordering::Relaxed));
+        let cached = self.knobs.cached_feedback_mask.load(Ordering::Relaxed);
+        for i in 0..self.dof {
+            if cached & (1 << i) == 0 {
+                let position = if i == 0 && ov_q0.is_finite() { ov_q0 } else { self.q[i] };
+                let velocity = if i == 0 { vel0 } else { 0.0 };
+                self.cached_feedback[i] = JointState { position, velocity, torque: 0.0, temperature: 30.0 };
+                self.rx_at[i] = Some(now);
+                self.seqs[i] += 1;
+            }
+        }
+    }
 }
 
 armd::memory_rt_ext!(MotionTestDriver);
@@ -218,22 +234,16 @@ impl ArmDriver for MotionTestDriver {
         Ok(out)
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
-        let now = self.now();
-        let vel0 = f32::from_bits(self.knobs.reported_vel_j0_bits.load(Ordering::Relaxed));
-        let ov_q0 = f32::from_bits(self.knobs.override_q0_bits.load(Ordering::Relaxed));
-        let cached = self.knobs.cached_feedback_mask.load(Ordering::Relaxed);
+        self.refresh_feedback();
         out.clear();
-        for i in 0..self.dof {
-            if cached & (1 << i) == 0 {
-                let position = if i == 0 && ov_q0.is_finite() { ov_q0 } else { self.q[i] };
-                let velocity = if i == 0 { vel0 } else { 0.0 };
-                self.cached_feedback[i] = JointState { position, velocity, torque: 0.0, temperature: 30.0 };
-                self.rx_at[i] = Some(now);
-                self.seqs[i] += 1;
-            }
-            out.push(self.cached_feedback[i]);
-        }
+        out.extend_from_slice(&self.cached_feedback);
         Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        self.seqs.iter().all(|&seq| seq > 1).then(|| {
+            out.clear();
+            out.extend_from_slice(&self.cached_feedback);
+        })
     }
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _: Instant, _: u16) -> Result<(u16, bool), ArmDriverError> {
         self.read_joint_states_into(out)?;
@@ -265,8 +275,10 @@ impl ArmDriver for MotionTestDriver {
             if self.knobs.fail_next_enable.swap(false, Ordering::AcqRel) {
                 return Err(ArmDriverError::Timeout(1));
             }
-            if let Some(q0) = self.knobs.nudge_q0_on_enable.lock().unwrap().take() {
+            let nudge_q0 = self.knobs.nudge_q0_on_enable.lock().unwrap().take();
+            if let Some(q0) = nudge_q0 {
                 self.q[0] = q0;
+                self.refresh_feedback();
             }
             self.enabled = true;
             return Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));

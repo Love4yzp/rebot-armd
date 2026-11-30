@@ -626,6 +626,7 @@ pub struct SupervisorInner {
     pub mock_gripper_object: Option<(f32, bool)>,
     /// Active driver limit configuration error; prevents clearing faults and enabling torque until resolved.
     pub driver_config_error: Option<String>,
+    pub(crate) startup_fault_status: Option<Arc<crate::rt_core::safe_hold::SafeHoldControl>>,
     /// Previous `driver_config_error` string retired on the RT thread for off-thread deallocation.
     pub(crate) retired_driver_config_error: Option<String>,
     /// Non-recoverable configuration persistence fault latched after bounded reconciliation fails.

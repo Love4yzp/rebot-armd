@@ -79,13 +79,18 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             self.register_replies.clear();
             self.register_reply_log.clear();
             let start_stamp = self.current_stop_stamp();
+            let mut ctrl_mode_mark = None;
             let sent = RIDS.iter().all(|&rid| {
-                self.send_with_retry(TxKind::Refresh, Some(start_stamp), None, false, |_| {
+                let sent = self.send_with_retry(TxKind::Refresh, Some(start_stamp), None, false, |_| {
                     Some(damiao::build_read_register_frame(id, rid))
                 })
-                .is_ok()
+                .is_ok();
+                if sent && rid == damiao::RID_CTRL_MODE {
+                    ctrl_mode_mark = self.last_tx_mark;
+                }
+                sent
             });
-            let _ = self.flush_can_and_commit();
+            let flushed = self.flush_can_and_commit().is_ok();
             let expected: Vec<(usize, bool, u8)> = RIDS.iter().map(|&rid| (i, false, rid)).collect();
             let replies = if sent { self.await_register_replies_for(&expected, RANGE_CHECK_REPLY_TIMEOUT) } else { vec![None; RIDS.len()] };
             let l = self.limits[i];
@@ -115,6 +120,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     .map(|(r, ..)| r.as_u32())
             });
             let verified_mode = verified_ctrl.and_then(Self::mode_from_u32);
+            let startup_mode = ctrl_mode_mark.filter(|_| sent && flushed && pre_seq.is_some())
+                .and_then(|(tx_seq, tx_at)| {
+                    self.register_reply_log.iter().rev().find(|(reply, fid, rx_at, seq, _)| {
+                        reply.motor_id == id && !reply.write && reply.rid == damiao::RID_CTRL_MODE
+                            && *seq > tx_seq && *rx_at >= tx_at
+                            && (base_mode != DamiaoControlMode::PosForce || *fid == expected_id)
+                    })
+                })
+                .and_then(|(reply, _, verified_at, ..)| {
+                    Self::mode_from_u32(reply.as_u32()).map(|mode| (mode, *verified_at))
+                });
+            if let Some(mode) = self.startup_probe.readback_modes.get_mut(i) {
+                *mode = startup_mode;
+            }
             if verified_ctrl == Some(base) && verified_mode == Some(base_mode) {
                 if base_mode == DamiaoControlMode::PosForce {
                     self.joint_modes[i] = Some(DamiaoControlMode::PosForce);

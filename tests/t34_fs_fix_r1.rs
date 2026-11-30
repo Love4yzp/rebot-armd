@@ -4,7 +4,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use armd::driver::rt_contract::{ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg};
+use armd::driver::rt_contract::{
+    AxisProbe, ProbeFailure, ProbeReport, ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence,
+    TorqueReg,
+};
 use armd::driver::{
     ArmDriver, ArmDriverError, DisableKind, DisableProtectiveReason, FashionStarArmDriver,
     JointHoldStatus, JointTarget, RestPoseGateStatus, StoppedDisableGate, TorqueOutcome,
@@ -54,8 +57,10 @@ struct Line {
     input: Vec<u8>,
     next_release: Vec<u8>,
     delay_replies: bool,
+    release_replies_at: Option<Instant>,
     angle: Option<i16>,
     status: bool,
+    silent_status_axis: Option<u8>,
     echo: bool,
     fail: Option<u8>,
     short: bool,
@@ -90,6 +95,14 @@ impl Transport for Line {
 
 impl Line {
     fn read_once(&mut self, out: &mut [u8]) -> Result<usize, TransportError> {
+        if self
+            .release_replies_at
+            .is_some_and(|at| self.clock.clock.now() >= at)
+        {
+            self.release_replies_at = None;
+            self.delay_replies = false;
+            self.input.append(&mut self.next_release);
+        }
         let n = out.len().min(self.input.len());
         out[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
@@ -136,13 +149,8 @@ impl Line {
                     input.extend(angle_reply(axis, angle));
                 }
             }
-            wire::CMD_QUERY_STATUS if self.status => {
-                input.extend(wire::build_packet_with_header(
-                    wire::FASHIONSTAR_RESPONSE_HEADER,
-                    axis,
-                    wire::CMD_QUERY_STATUS,
-                    &[0, 0, 0, 0, 0, 0xff],
-                ));
+            wire::CMD_QUERY_STATUS if self.status && self.silent_status_axis != Some(axis) => {
+                input.extend(status_reply(axis));
             }
             _ => {}
         }
@@ -163,6 +171,23 @@ impl Line {
 
 type Driver = FashionStarArmDriver<Line>;
 
+#[test]
+fn fashionstar_owner_grant_below_declared_minimum_is_refused() {
+    let (driver, _clock, _) = rig(6);
+    let adapter = driver.rt_ext().expect("FashionStar RT adapter");
+    assert_eq!(
+        armd::rt_core::executor::check_adapter_tx_grant(adapter, 6),
+        Err(armd::rt_core::executor::AdmissionRefusal::InsufficientTxGrant {
+            granted: 6,
+            required: 7,
+        })
+    );
+    assert_eq!(
+        armd::rt_core::executor::check_adapter_tx_grant(adapter, 7),
+        Ok(())
+    );
+}
+
 fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
     let clock = MockClock::new();
     let mut driver = FashionStarArmDriver::new(
@@ -176,8 +201,10 @@ fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
             input: Vec::new(),
             next_release: Vec::new(),
             delay_replies: false,
+            release_replies_at: None,
             angle: None,
             status: false,
+            silent_status_axis: None,
             echo: false,
             fail: None,
             short: false,
@@ -207,6 +234,15 @@ fn begin(driver: &mut Driver, clock: &MockClock, seq: u64, tx: u16) -> Instant {
         tx_remaining: tx,
     });
     cutoff
+}
+
+fn status_reply(id: u8) -> Vec<u8> {
+    wire::build_packet_with_header(
+        wire::FASHIONSTAR_RESPONSE_HEADER,
+        id,
+        wire::CMD_QUERY_STATUS,
+        &[0, 0, 0, 0, 0, 0xff],
+    )
 }
 
 fn angle_reply(id: u8, angle: i16) -> Vec<u8> {
@@ -692,9 +728,21 @@ fn unavailable_clean_line_fence_allows_hold_and_protective_disable() {
 fn startup_queries_all_axes_and_retains_unknown_torque() {
     let (mut driver, clock, _) = rig(6);
     driver.transport_mut().status = true;
+    let mut axes = [AxisProbe::Silent; 6];
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(10), &mut axes);
     assert_eq!(
-        driver.rt_probe_startup(clock.now() + Duration::from_millis(10)),
-        TorqueOutcome::Unconfirmed
+        (report.queried, report.complete, report.failure, report.tx),
+        (true, true, None, 6)
+    );
+    assert_eq!(
+        axes,
+        [AxisProbe::Answered {
+            torque: TorqueReg::Unknown,
+            fault: None,
+            mode: None,
+            position_fresh: false,
+            at: clock.now(),
+        }; 6]
     );
     assert_eq!(
         driver.transport().delivered,
@@ -705,6 +753,112 @@ fn startup_queries_all_axes_and_retains_unknown_torque() {
     assert!(evidence
         .iter()
         .all(|source| source.state == TorqueReg::Unknown && source.at.is_none()));
+}
+
+#[test]
+fn startup_status_rejects_prefence_packet_and_probes_past_silent_axis() {
+    let (mut driver, clock, _) = rig(2);
+    let line = driver.transport_mut();
+    line.status = true;
+    line.silent_status_axis = Some(1);
+    line.input.extend(status_reply(1));
+
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(10), &mut axes);
+    assert_eq!(
+        (report.queried, report.complete, report.failure, report.tx),
+        (true, true, None, 2)
+    );
+    assert_eq!(axes[0], AxisProbe::Silent);
+    assert!(matches!(
+        axes[1],
+        AxisProbe::Answered {
+            torque: TorqueReg::Unknown,
+            ..
+        }
+    ));
+    assert_eq!(
+        driver.transport().attempts,
+        [wire::build_query_status(1), wire::build_query_status(2)]
+    );
+}
+
+#[test]
+fn startup_status_silence_is_complete_after_all_queries_expire() {
+    let (mut driver, clock, _) = rig(3);
+    let mut axes = [AxisProbe::Unknown; 3];
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(12), &mut axes);
+    assert_eq!(
+        (report.queried, report.complete, report.failure, report.tx),
+        (true, true, None, 3)
+    );
+    assert_eq!(axes, [AxisProbe::Silent; 3]);
+    assert_eq!(
+        driver.transport().attempts,
+        [1, 2, 3].map(wire::build_query_status)
+    );
+}
+
+#[test]
+fn startup_status_failed_tx_counts_once_and_reports_incomplete_coverage() {
+    let (mut driver, clock, _) = rig(2);
+    driver.transport_mut().fail = Some(1);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(10), &mut axes);
+    assert_eq!(
+        (report.queried, report.complete, report.failure, report.tx),
+        (true, false, Some(ProbeFailure::Incomplete), 1)
+    );
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+    assert_eq!(driver.transport().attempts, [wire::build_query_status(1)]);
+    assert!(driver.transport().delivered.is_empty());
+}
+
+#[test]
+fn startup_status_six_silent_axes_complete_at_300ms() {
+    let (mut driver, clock, _) = rig(6);
+    let mut axes = [AxisProbe::Unknown; 6];
+    let deadline = clock.now() + Duration::from_millis(300);
+    let report = driver.startup_probe(deadline, &mut axes);
+
+    assert_eq!(report, ProbeReport {
+        queried: true,
+        tx: 6,
+        rx: 0,
+        complete: true,
+        failure: None,
+    });
+    assert_eq!(axes, [AxisProbe::Silent; 6]);
+    assert_eq!(clock.now(), deadline);
+    assert_eq!(
+        driver.transport().attempts,
+        [1, 2, 3, 4, 5, 6].map(wire::build_query_status)
+    );
+}
+
+#[test]
+fn startup_status_rejects_late_reply_after_axis_timeout() {
+    let (mut driver, clock, _) = rig(2);
+    let line = driver.transport_mut();
+    line.status = true;
+    line.delay_replies = true;
+    line.release_replies_at = Some(clock.now() + Duration::from_millis(6));
+
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(12), &mut axes);
+    assert_eq!((report.complete, report.tx), (true, 2));
+    assert_eq!(axes[0], AxisProbe::Silent);
+    assert!(matches!(
+        axes[1],
+        AxisProbe::Answered {
+            torque: TorqueReg::Unknown,
+            ..
+        }
+    ));
+    assert_eq!(
+        driver.transport().attempts,
+        [wire::build_query_status(1), wire::build_query_status(2)]
+    );
 }
 
 #[test]

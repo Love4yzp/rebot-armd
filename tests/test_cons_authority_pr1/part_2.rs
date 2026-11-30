@@ -5,7 +5,7 @@
 /// live session's route & credit until terminal delivery, blocking premature capacity reuse).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_reservation_cancellation_before_and_after_owner_admission() {
-    let h = DualOwnerRig::start_damiao(OwnerKind::Executor, true, false, false).await;
+    let h = DualOwnerRig::start_damiao(OwnerKind::Executor, true, false, None).await;
     let exec = h.exec.as_ref().unwrap();
     let delivered = h.register_routed_client(910, 1).unwrap();
     let plan = ModeSwitchPlan::confirm_gripper(6, ControlMode::PositionForce).unwrap();
@@ -216,7 +216,7 @@ async fn terminal_reservation_cancellation_before_and_after_owner_admission() {
 async fn dual_owner_enabling_operator_auth_mid_not_required_mode_switch_revokes() {
     let mut outcomes = Vec::new();
     for owner in [OwnerKind::Legacy, OwnerKind::Executor] {
-        let h = DualOwnerRig::start_damiao(owner, true, false, false).await;
+        let h = DualOwnerRig::start_damiao(owner, true, false, None).await;
         let _sink = h.register_routed_client(520, 4);
         // Keep J7 silent so the ModeSwitch session stays live after admission.
         h.bus.as_ref().unwrap().with(|s| s.motors[6].silent = true);

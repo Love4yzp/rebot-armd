@@ -25,6 +25,8 @@ pub(crate) enum Phase {
     SafeHold,
     ProtectiveDisable,
     ActivationCommit,
+    SilentDelay,
+    SilentWait,
 }
 
 // The phase and timestamp are one CAS operand. A sampled phase cannot trip a
@@ -202,6 +204,8 @@ impl WriterProgress {
             }
             // Routing commit holds the activation gate and performs no driver I/O.
             x if x == Phase::ActivationCommit as u64 => Duration::ZERO,
+            x if x == Phase::SilentDelay as u64 => super::executor::start_state::SURVEY_INTERVAL,
+            x if x == Phase::SilentWait as u64 => super::executor::start_state::SURVEY_BUDGET,
             x if x == Phase::Restore as u64 => super::executor::STARTUP_RESTORE_BUDGET,
             x if x == Phase::DisarmProof as u64 => crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW,
             x if x == Phase::ProtectiveDisable as u64 => crate::supervisor::PANIC_DISABLE_TIMEOUT,
@@ -258,7 +262,7 @@ impl WriterProgress {
         let Some(claimed) = self.claim_hang(sample) else {
             return false;
         };
-        estop.request_and_latch();
+        estop.request_watchdog_estop();
         fence.latch_control_safe_hold_fence();
         self.publish_hang(claimed);
         tracing::error!(phase, "armd control writer stopped making progress");

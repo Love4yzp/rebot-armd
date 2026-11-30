@@ -6,7 +6,7 @@ async fn review_blockers_b3_b7_b8_b10_enforced() {
     // B3: Replacing an energized Legacy driver must fail BEFORE any incoming-driver I/O.
     // B7: Unauthorized `attempt_legacy_panic_disable` must be rejected with zero CMD_DISABLE frames.
     {
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
         sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         bus.with(|s| s.tx_log.clear());
@@ -400,12 +400,11 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
     {
         let (sup, bus, dropped) = make_watched_sup();
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-        assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(10));
         cfg.panic_policy = PanicPolicy::StopExecutor;
-        let _handle = sup.start_executor(cfg).await.expect("start_executor");
+        let handle = sup.start_executor(cfg).await.expect("start_executor");
+        arm_executor(&handle).await;
+        assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
 
         // Accept CMD_DISABLE on the wire, but withhold disabled feedback replies.
         bus.with(|s| {
@@ -512,12 +511,11 @@ async fn drv_f1_blocker1_process_exit_requires_causal_disarm_proof_and_retains_d
     {
         let (sup, bus, dropped) = make_watched_sup();
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-        assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(10));
         cfg.panic_policy = PanicPolicy::StopExecutor;
-        let _handle = sup.start_executor(cfg).await.expect("start_executor");
+        let handle = sup.start_executor(cfg).await.expect("start_executor");
+        arm_executor(&handle).await;
+        assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
 
         let outcome = sup
             .emergency_process_exit_disable_until(Instant::now() + Duration::from_millis(500))
@@ -544,14 +542,14 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
     // Part A: Stale feedback on J3 after a previously valid J1–J6 capture.
     {
         let raised = [0.35, -0.25, 0.45, 0.15, -0.15, 0.05, -0.90];
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        arm_executor(&handle).await;
+
         wait_until_async(Duration::from_secs(2), "executor running ticks", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 4
         })
@@ -767,12 +765,12 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
             },
         )));
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        arm_executor(&handle).await;
+
         sup.trigger_e_stop().await;
         wait_until_async(Duration::from_secs(2), "executor captured valid hold", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 6
@@ -974,12 +972,12 @@ async fn drv_f1_blocker2_energized_handback_rejects_stale_or_unverified_hold_cov
             },
         )));
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        arm_executor(&handle).await;
+
         wait_until_async(Duration::from_secs(2), "executor running before slow mode-exit handback", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 4
         })
