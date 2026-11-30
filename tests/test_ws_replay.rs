@@ -82,6 +82,64 @@ fn sample_terminal(
 }
 
 #[test]
+fn comparator_matches_policy_stop_ack_and_terminal_in_either_order() {
+    let baseline: SessionTranscript = serde_json::from_str(include_str!(
+        "ws_replay/16_policy_shadow_start_stop.json"
+    ))
+    .unwrap();
+    let stop = baseline
+        .events
+        .iter()
+        .position(|event| matches!(event, RecordedEvent::ClientFrame { frame, .. }
+            if frame["path"] == "/api/v1/action/policy/stop"))
+        .unwrap();
+    let mut reversed = baseline.clone();
+    reversed.events.swap(stop + 1, stop + 2);
+    assert!(raw_compare_transcripts(&baseline, &reversed).is_empty());
+    assert!(raw_compare_transcripts(&reversed, &baseline).is_empty());
+
+    let RecordedEvent::ActionTerminal { action, .. } = &mut reversed.events[stop + 1] else {
+        unreachable!();
+    };
+    action["id"] = json!(989);
+    assert!(!raw_compare_transcripts(&baseline, &reversed).is_empty());
+
+    let mut wrong_request = baseline.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut wrong_request.events[stop + 1] else {
+        unreachable!();
+    };
+    frame["request_id"] = json!(989);
+    wrong_request.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &wrong_request).is_empty());
+
+    let mut wrong_client = baseline.clone();
+    let RecordedEvent::ActionTerminal { client, .. } = &mut wrong_client.events[stop + 2] else {
+        unreachable!();
+    };
+    *client = "c1".into();
+    wrong_client.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &wrong_client).is_empty());
+
+    let mut altered = baseline.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut altered.events[stop + 2] else {
+        unreachable!();
+    };
+    action["message"] = json!("different policy terminal");
+    altered.events.swap(stop + 1, stop + 2);
+    let diffs = raw_compare_transcripts(&baseline, &altered);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "action.message");
+
+    let mut missing = baseline.clone();
+    missing.events.remove(stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &missing).is_empty());
+
+    let mut crossed_step = baseline.clone();
+    crossed_step.events.swap(stop, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &crossed_step).is_empty());
+}
+
+#[test]
 fn comparator_accepts_bijective_nondeterministic_renumbering_and_rejects_every_semantic_diff() {
     let base = sample_transcript(vec![
         RecordedEvent::ServerFrame {
