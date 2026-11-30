@@ -83,7 +83,7 @@ const OFFLOAD_RECLAIM_CAPACITY: usize = MAINT_QUEUE_CAPACITY
 
 mod owner;
 pub(crate) mod driver_release;
-pub use owner::{executor_admission, AdapterStatus, AdmissionRefusal, ADAPTER_STATUS};
+pub use owner::{check_adapter_tx_grant, executor_admission, AdapterStatus, AdmissionRefusal, ADAPTER_STATUS};
 #[cfg(unix)]
 pub use owner::StartupDeviceLock;
 pub use owner::{
@@ -645,14 +645,20 @@ fn control_thread_main_inner(
         let mut cached_pos = [None; crate::rt_core::mailbox::MAX_DOF];
         if let Some(ref d) = core.driver {
             let dof = core.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
-            let (cap_res, bounds) = d
+            let owner_grant = core.release_tx_budget_limit();
+            let (cap_res, bounds, grant_check) = d
                 .with_ref(|drv| {
                     for (i, slot) in cached_pos.iter_mut().take(dof).enumerate() {
                         *slot = drv.position_limits(i);
                     }
-                    (drv.supports_rt_executor(), drv.rt_ext().map(|ext| ext.rt_io_bounds()))
+                    let adapter = drv.rt_ext();
+                    (
+                        drv.supports_rt_executor(),
+                        adapter.map(|ext| ext.rt_io_bounds()),
+                        adapter.map(|ext| owner::check_adapter_tx_grant(ext, owner_grant)),
+                    )
                 })
-                .unwrap_or((Err("driver unavailable"), None));
+                .unwrap_or((Err("driver unavailable"), None, None));
             progress.set_driver_bounds(bounds);
             if progress.tripped() {
                 return StartupStepOutcome::TimedOut;
@@ -661,6 +667,13 @@ fn control_thread_main_inner(
                 return StartupStepOutcome::Recoverable {
                     unsupported_reason: Some(reason),
                     msg: format!("Cannot transfer ownership: {reason}"),
+                };
+            }
+            if let Some(Err(owner::AdmissionRefusal::InsufficientTxGrant { granted, required })) = grant_check {
+                return StartupStepOutcome::NonRecoverable {
+                    msg: format!(
+                        "RT executor configuration grants {granted} TX attempts per release, but the driver requires {required}. Set the per-release TX frame limit to at least {required}."
+                    ),
                 };
             }
         }

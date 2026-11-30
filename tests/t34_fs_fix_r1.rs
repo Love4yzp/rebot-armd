@@ -163,6 +163,23 @@ impl Line {
 
 type Driver = FashionStarArmDriver<Line>;
 
+#[test]
+fn fashionstar_owner_grant_below_declared_minimum_is_refused() {
+    let (driver, _clock, _) = rig(6);
+    let adapter = driver.rt_ext().expect("FashionStar RT adapter");
+    assert_eq!(
+        armd::rt_core::executor::check_adapter_tx_grant(adapter, 6),
+        Err(armd::rt_core::executor::AdmissionRefusal::InsufficientTxGrant {
+            granted: 6,
+            required: 7,
+        })
+    );
+    assert_eq!(
+        armd::rt_core::executor::check_adapter_tx_grant(adapter, 7),
+        Ok(())
+    );
+}
+
 fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
     let clock = MockClock::new();
     let mut driver = FashionStarArmDriver::new(
