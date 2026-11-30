@@ -967,7 +967,7 @@ pub(super) fn run(
         if let Err(err) = step_res {
             panicked = true;
             let _ = state.offload_reclaim_tx.push(OffloadReclaim::Probe(err));
-            estop_state.request_and_latch();
+            estop_state.request_safe_hold_entry();
             internal_fault_lane.latch_control_safe_hold_fence();
             tracing::error!("RT executor thread panicked during release; transitioning to SAFE-HOLD / teardown");
             break;
@@ -975,7 +975,7 @@ pub(super) fn run(
             safe_hold_bufs.mirror_from_core(core);
             session_uncertain_safe_hold = core.sessions.take_safe_hold_requested();
             if post_output_failed || session_uncertain_safe_hold || progress.tripped() {
-                estop_state.request_and_latch();
+                estop_state.request_safe_hold_entry();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 break;
             }
@@ -1045,7 +1045,7 @@ pub(super) fn run(
     if let Err(err) = drain_res {
         panicked = true;
         let _ = state.offload_reclaim_tx.push(OffloadReclaim::Probe(err));
-        estop_state.request_and_latch();
+        estop_state.request_safe_hold_entry();
         internal_fault_lane.latch_control_safe_hold_fence();
     }
     }

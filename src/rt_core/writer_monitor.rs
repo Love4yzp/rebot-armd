@@ -262,7 +262,7 @@ impl WriterProgress {
         let Some(claimed) = self.claim_hang(sample) else {
             return false;
         };
-        estop.request_and_latch();
+        estop.request_watchdog_estop();
         fence.latch_control_safe_hold_fence();
         self.publish_hang(claimed);
         tracing::error!(phase, "armd control writer stopped making progress");

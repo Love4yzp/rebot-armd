@@ -319,7 +319,7 @@ pub(super) fn run_executor_safe_hold(
     control_stop: &Arc<AtomicBool>,
     reason: super::safe_hold::SafeHoldReason,
 ) {
-    estop_state.latch();
+    estop_state.latch_safe_hold_entry();
     internal_fault_lane.latch_control_safe_hold_fence();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(core) = core_slot.as_deref_mut() {

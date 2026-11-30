@@ -668,6 +668,9 @@ fn mid_wake_urgent_arrival_suppresses_can_poll_and_shadow_requires_headroom() {
     );
 }
 
+#[path = "../mit_support/scripted_clock.rs"]
+mod scripted_clock;
+
 /// Production-path `RtExecutor` test:
 /// Exercises Stop, E-Stop, and Disconnect on the real `RtExecutor` with `sub_release_margin = 20 ms`
 /// (100% CAN transition poll deferral):
@@ -677,7 +680,12 @@ fn mid_wake_urgent_arrival_suppresses_can_poll_and_shadow_requires_headroom() {
 ///   0 heap allocations, and 0 `SupervisorLock` attempts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
+    use armd::driver::rt_contract::testing::arm_executor_stepped;
+    use armd::rt_core::executor::ExecutorClock;
+    use scripted_clock::ScriptedClock;
+
     struct CountingPollDriver {
+        clock: Arc<ScriptedClock>,
         q: Vec<f32>,
         enabled: bool,
         pending: bool,
@@ -724,7 +732,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             true
         }
         fn feedback_ages(&self) -> Vec<Option<Duration>> {
-            let now = Instant::now();
+            let now = self.clock.now();
             self.rx_at
                 .iter()
                 .map(|t| t.map(|t| now.saturating_duration_since(t)))
@@ -740,7 +748,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             self.rx_at.clone()
         }
         fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
-            let now = Instant::now();
+            let now = self.clock.now();
             out.clear();
             out.extend(
                 self.rx_at
@@ -749,7 +757,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             );
         }
         fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
-            let now = Instant::now();
+            let now = self.clock.now();
             self.rx_at.len() == dof
                 && self
                     .rx_at
@@ -757,7 +765,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
                     .all(|t| t.is_some_and(|t| now.saturating_duration_since(t) <= max_age))
         }
         fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
-            let now = Instant::now();
+            let now = self.clock.now();
             out.clear();
             out.extend(
                 self.rx_at
@@ -784,7 +792,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         }
         fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
             self.rx_count.fetch_add(1, Ordering::AcqRel);
-            let now = Instant::now();
+            let now = self.clock.now();
             out.clear();
             for i in 0..7 {
                 out.push(JointState {
@@ -880,7 +888,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             }
             self.pending = true;
             Ok(TorqueProgress::Pending {
-                wake: Instant::now() + Duration::from_millis(2),
+                wake: self.clock.now() + Duration::from_millis(2),
             })
         }
         fn poll_torque_budgeted(
@@ -890,7 +898,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         ) -> Result<TorqueProgress, ArmDriverError> {
             self.poll_count.fetch_add(1, Ordering::AcqRel);
             Ok(TorqueProgress::Pending {
-                wake: Instant::now() + Duration::from_millis(2),
+                wake: self.clock.now() + Duration::from_millis(2),
             })
         }
         fn abort_enable(&mut self) {
@@ -901,6 +909,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         }
     }
 
+    let period_ns = RELEASE_PERIOD.as_nanos() as u64;
     for (mode, label) in [(1usize, "stop"), (2usize, "estop"), (3usize, "disconnect")] {
         let rx_count = Arc::new(AtomicUsize::new(0));
         let tx_count = Arc::new(AtomicUsize::new(0));
@@ -916,8 +925,10 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         let disconnect_done = Arc::new(AtomicBool::new(false));
         let disconnect_stop = Arc::new(AtomicBool::new(false));
         let disconnect_thread: Arc<Mutex<Option<std::thread::Thread>>> = Arc::new(Mutex::new(None));
-        let now = Instant::now();
+        let clock = ScriptedClock::new();
+        let now = clock.now();
         let drv = CountingPollDriver {
+            clock: clock.clone(),
             q: vec![0.0; 7],
             enabled: false,
             pending: false,
@@ -972,13 +983,14 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             .start_executor_with_hooks(
                 ecfg,
                 PersistTestHooks {
+                    clock: Some(clock.clone()),
                     release_delay_once: Some(release_delay_once.clone()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        armd::driver::rt_contract::testing::arm_executor_as(&handle, 1).await;
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
         *stats_handle.lock().unwrap() = Some(handle.stats().clone());
         *stop_handle.lock().unwrap() = Some(handle.stop_requests().clone());
         *sup_handle.lock().unwrap() = Some(sup.clone());
@@ -986,10 +998,9 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         // Hold the detached legacy `SupervisorLock` write guard to prove 0 RT lock touches.
         let _legacy_write_guard = sup.inner().write().await;
 
-        let dl = Instant::now() + Duration::from_secs(2);
-        while handle.stats().completed_releases.load(Ordering::Acquire) < 2 && Instant::now() < dl {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        clock.run_steps(period_ns, 2);
+        handle.drain_conn_lifecycle_replies();
+        assert_eq!(handle.live_connection_slots(), 1);
         let wakes_before = handle.stats().wakes.load(Ordering::Acquire);
         let allocs_before = handle.stats().total_allocs();
         let locks_before = sup.inner().control_thread_attempts();
@@ -1017,21 +1028,13 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
                 Submit::Transition(TransitionOp::TorqueOff),
             )
             .unwrap();
-        // 11.5 ms Window-1 delay: strictly past `transition_start_cutoff` (11 ms) and `wake_deadline`
-        // (0 ms under margin = 20 ms), with 4 ms Linux CFS jitter margin below `urgent_stop_cutoff` (15.5 ms).
+        // Stage both inputs while the writer is parked. Advance Window 1 past the
+        // 11 ms transition cutoff without charging host scheduling to the 15.5 ms urgent cutoff.
         *release_delay_once.lock().unwrap() = Some(Duration::from_micros(11_500));
         inject_mode.store(mode, Ordering::Release);
 
-        // Wait until the EXACT injected release finishes (including its Window-2 wake and post-wake
-        // seal), so counter sampling never races an in-flight wake.
-        let dl2 = Instant::now() + Duration::from_secs(2);
-        while (injected_release.load(Ordering::Acquire) == 0
-            || handle.stats().completed_releases.load(Ordering::Acquire)
-                < injected_release.load(Ordering::Acquire))
-            && Instant::now() < dl2
-        {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // Sample after exactly the injected release, including the Window-2 wake and seal.
+        clock.run_steps(period_ns, 1);
         let target_rel = injected_release.load(Ordering::Acquire);
         let completed_after = handle.stats().completed_releases.load(Ordering::Acquire);
         let wakes_after = handle.stats().wakes.load(Ordering::Acquire);
@@ -1063,10 +1066,27 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
                 "estop must be applied and published in Window 2"
             );
         } else if mode == 3 {
-            // Re-opening connection 1 returns `Ok(Err("DISCONNECTED"))` ONLY after Window 2
-            // closed and tombstoned connection 1 (if still live it would fail `AlreadyClosed`).
+            // The Closing slot survives until the owner sends its Disconnected reply.
+            // Drain that reply with the clock still parked at the end of the injected release.
+            handle.drain_conn_lifecycle_replies();
             assert_eq!(
-                handle.open_connection_async(1).await,
+                handle.live_connection_slots(),
+                0,
+                "disconnect must have an owner reply before the next release"
+            );
+            // Re-open separately to verify the closed connection stays fenced.
+            let reopen = handle.open_connection_async(1);
+            tokio::pin!(reopen);
+            let reopened = tokio::select! {
+                biased;
+                result = &mut reopen => result,
+                () = tokio::time::sleep(Duration::from_millis(2)) => {
+                    clock.run_steps(period_ns, 1);
+                    tokio::time::timeout(Duration::from_secs(2), reopen).await.unwrap()
+                }
+            };
+            assert_eq!(
+                reopened,
                 Ok(Err("DISCONNECTED")),
                 "disconnect must close and tombstone connection 1 inside the targeted release's Window 2 wake"
             );

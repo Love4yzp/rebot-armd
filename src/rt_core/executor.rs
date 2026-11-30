@@ -438,7 +438,7 @@ fn control_thread_main(
     }));
 
     if outer_res.is_err() {
-        outer_estop_state.request_and_latch();
+        outer_estop_state.request_safe_hold_entry();
         outer_internal_fault_lane.latch_control_safe_hold_fence();
         tracing::error!("RT executor thread hit outer unwind boundary; retaining driver ownership");
         if let Some(core) = core_slot.take() {
@@ -863,7 +863,7 @@ fn control_thread_main_inner(
             let reason = super::safe_hold::SafeHoldReason::StartupEnergized;
             let buffers = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
             buffers.restrict_startup_hold(&lifecycle.safe_hold, mask);
-            estop_state.latch();
+            estop_state.latch_safe_hold_entry();
             internal_fault_lane.latch_control_safe_hold_fence();
             lifecycle.safe_hold.mark_active(reason);
             let _ = startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
@@ -934,7 +934,7 @@ fn control_thread_main_inner(
         }
         Err(err) => {
             push_offload_no_rt_free(&mut offload_reclaim_tx, OffloadReclaim::Probe(err));
-            estop_state.latch();
+            estop_state.latch_safe_hold_entry();
             internal_fault_lane.latch_control_safe_hold_fence();
             tracing::error!("RT executor thread panicked during startup initialization");
             if core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {

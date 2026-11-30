@@ -482,7 +482,7 @@ impl SafeHoldBuffers {
         let mut stopped = false;
         if let (Some(es), Some(applied)) = (self.estop_state.as_ref(), self.estop_applied.as_ref())
         {
-            es.latch();
+            es.latch_safe_hold_entry();
             let requested = es.requested_count();
             applied.fetch_max(requested, Ordering::SeqCst);
         }

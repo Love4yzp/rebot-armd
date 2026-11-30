@@ -531,7 +531,7 @@ impl ArmSupervisor {
     /// obtain the applied `(SafetyState, epoch_id)`.
     pub(crate) fn begin_e_stop_checked(&self) -> CheckedEstopTicket {
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::begin_e_stop_checked");
-        let req = self.estop_state.request_and_latch();
+        let req = self.estop_state.request_operator_estop();
         let mode = self.owner_mode.load(Ordering::Acquire);
         let startup_silent = mode == OWNER_TRANSFERRING && self.startup_bus_silent();
         CheckedEstopTicket { req, mode, startup_silent }

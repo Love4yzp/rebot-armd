@@ -93,7 +93,7 @@ impl ArmSupervisor {
                         crate::rt_core::executor::account_periodic_overrun_on_panic_exit(
                             &loop_stats,
                         );
-                        self.estop_state.latch();
+                        self.estop_state.latch_safe_hold_entry();
                         self.internal_fault_lane.latch_control_safe_hold_fence();
                         tracing::error!(
                             "Legacy control thread panicked during tick {step_counter}; transitioning to SAFE-HOLD"
@@ -172,7 +172,7 @@ impl ArmSupervisor {
                             }
                         }));
                         if !crate::rt_core::executor::core_is_confirmed_disarmed(&guard) {
-                            self.estop_state.latch();
+                            self.estop_state.latch_safe_hold_entry();
                             self.internal_fault_lane.latch_control_safe_hold_fence();
                             safe_hold_ctrl.mark_active(reason);
                             #[cfg(not(target_arch = "wasm32"))]
@@ -672,7 +672,7 @@ impl ArmSupervisor {
                             crate::rt_core::safe_hold::SafeHoldReason::SessionUncertainState;
                         inner.on_safe_hold_enter("SAFE_HOLD");
                         bufs.seed_on_entry(&inner);
-                        self.estop_state.latch();
+                        self.estop_state.latch_safe_hold_entry();
                         self.internal_fault_lane.latch_control_safe_hold_fence();
                         self.legacy_safe_hold.mark_active(reason);
                         let live_intent = inner.shadow_live_intent();

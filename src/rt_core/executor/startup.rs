@@ -438,7 +438,7 @@ pub(crate) fn spawn_executor(
             }
             let joined = join_or_detach_until(control_thread, startup_deadline, "armd-control");
             if !joined {
-                estop_state_caller.request_and_latch();
+                estop_state_caller.request_safe_hold_entry();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 if let SpawnExecutorError::Fatal(msg) = err {
                     return Err(SpawnExecutorError::FatalDetachedSafeHold {
@@ -457,7 +457,7 @@ pub(crate) fn spawn_executor(
             // SAME `startup_deadline` (no fresh +50ms cushion). Return `FatalDetachedSafeHold`
             // so `ArmSupervisor` keeps an authoritative process-exit endpoint for the detached
             // writer.
-            estop_state_caller.request_and_latch();
+            estop_state_caller.request_watchdog_estop();
             internal_fault_lane.latch_control_safe_hold_fence();
             exited.store(true, Ordering::Release);
             stop_and_join_persist_bounded(
