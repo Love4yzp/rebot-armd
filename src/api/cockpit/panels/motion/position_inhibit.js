@@ -82,11 +82,12 @@ function piSetRefusal(r) {
 // No reply (timeout, connection loss): the outcome is unknown, never reported as refused or applied.
 const piUnknownOutcome = (err) => !!err && (err.code === 'COMMAND_TIMEOUT' || (!err.status && !err.reply));
 // A FEETECH_POSITION_INHIBITED* refusal (WS command_reject, details flattened into the reply), or a busy/fault refusal
-// while a latch or a refusal is on screen. Returns true when the banner owns the message (callers skip their toast).
-function piNoteRefusal(err) {
+// while a latch or a refusal is on screen, but the busy/fault codes only for an Enable this banner issued (`own`):
+// refusals of the main Enable keep the main control's path. Returns true when the banner owns the message.
+function piNoteRefusal(err, own = false) {
   const r = (err && err.reply) || {};
   const code = String(r.code || (err && err.code) || '');
-  if (!PI_CODES.has(code) && !((piInh() || PIX.refusal) && /^(DRIVER_BUSY|MOTION_BUSY|FAULT_ACTIVE|ESTOP_ACTIVE)$/.test(code))) return false;
+  if (!PI_CODES.has(code) && !(own && (piInh() || PIX.refusal) && /^(DRIVER_BUSY|MOTION_BUSY|FAULT_ACTIVE|ESTOP_ACTIVE)$/.test(code))) return false;
   piSetRefusal({
     code, kind: typeof r.refusal_kind === 'string' ? r.refusal_kind : PI_SUBKIND[code] || code.toLowerCase(),
     message: String(r.message || (err && err.message) || ''),
@@ -249,7 +250,7 @@ async function piEnable(key) {
     if (isCancelledErr(err)) return;
     if (piUnknownOutcome(err)) piSetRefusal({ code: String(err.code || 'NO_REPLY'), kind: 'unknown_enable', message: String(err.message || '') });
     // Only refusals this banner owns stay here; motor-settings refusals go to their banner, anything else is a toast.
-    else if (!piNoteRefusal(err) && !msTakeRefusal(err)) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
+    else if (!piNoteRefusal(err, true) && !msTakeRefusal(err)) toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
   } finally { PIX.pending = false; }
 }
 function piTorqueOff() {

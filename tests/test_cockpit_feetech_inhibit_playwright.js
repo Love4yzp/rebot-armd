@@ -501,29 +501,41 @@ const TIMEOUT_REPLY = (req) => reject(req, {
 }, 'MOTOR_TIMEOUT_UNSET', 'joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts');
 const J7_REPLY = (req) => reject(req, { details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } },
   'ENABLE_FAILED', 'joint 7 CTRL_MODE readback 2, expected 4');
+const GENERIC_REPLY = (req) => reject(req, {}, 'ENABLE_FAILED', 'motor 3 did not confirm enable');
+const ROUTE = {
+  timeout: { reply: TIMEOUT_REPLY, owner: { main: 'ms', latch: 'ms' } },
+  j7: { reply: J7_REPLY, owner: { main: 'ms', latch: 'ms' } },
+  inhibited: { reply: BLOCKING_REFUSAL, owner: { main: 'pi', latch: 'pi' } },
+  busy: { reply: BUSY_REFUSAL, owner: { main: 'toast', latch: 'pi' } }, // the latch banner owns busy only for its own Enable
+  generic: { reply: GENERIC_REPLY, owner: { main: 'toast', latch: 'toast' } },
+};
+// Invariant: each refusal of each Enable control has exactly one visible owner (motor-settings banner, latch refusal or toast).
 async function runRoutingCase(browser, port, control, replyName) {
-  const tag = `en-1024-route-${control}-${replyName}`;
+  const tag = `en-1024-route-${control}-${replyName}`, want = ROUTE[replyName].owner[control];
   const { ctx, page, link, pageErrors } = await openCockpit(browser, port, { width: 1024, lang: 'en' });
   try {
     const latch = control === 'latch';
-    link.obs = latch ? READY : (o) => { o.positions = REST.slice(); o.is_torqued = false; };
+    link.obs = READY; // a latch is on screen for both controls, so ownership conflicts are exercised
     const btn = latch ? '#pi-enable' : '#btn-enable';
-    await waitFor(() => page.evaluate(([b, latch]) => { const e = document.querySelector(b); return !!e && !e.disabled && e.getClientRects().length > 0 && (!latch || !document.getElementById('pi-banner').hidden); }, [btn, latch]), { label: `${tag} control ready` });
-    link.onEnable = replyName === 'timeout' ? TIMEOUT_REPLY : J7_REPLY;
+    await waitFor(() => page.evaluate((b) => { const e = document.querySelector(b); return !!e && !e.disabled && e.getClientRects().length > 0 && !document.getElementById('pi-banner').hidden; }, btn), { label: `${tag} control ready` });
+    link.onEnable = ROUTE[replyName].reply;
     await sleep(400);
     await page.locator(btn).scrollIntoViewIfNeeded();
     await hold(page, btn);
-    await waitFor(() => page.evaluate(() => !document.getElementById('ms-banner').hidden), { label: `${tag} motor-settings banner` });
+    const owners = () => page.evaluate(() => {
+      const vis = (id) => { const e = document.getElementById(id); return !!e && !e.hidden && e.getClientRects().length > 0; };
+      const o = [];
+      if (vis('ms-banner')) o.push('ms');
+      if (vis('pi-refusal')) o.push('pi');
+      if ([...document.querySelectorAll('#toasts .toast')].some((x) => /enable|Enable|使能/.test(x.textContent))) o.push('toast');
+      return o;
+    });
+    const got = await waitFor(async () => { const o = await owners(); return o.length ? o : null; }, { label: `${tag} an owner` });
     await sleep(600);
-    const st = await page.evaluate(() => ({
-      piRefusal: !document.getElementById('pi-refusal').hidden && document.getElementById('pi-refusal').getClientRects().length > 0,
-      next: document.getElementById('ms-next').hidden ? '' : document.getElementById('ms-next').textContent,
-      toasts: [...document.querySelectorAll('#toasts .toast')].map((x) => x.textContent),
-    }));
+    const final = await owners();
     assert.equal(link.enables.length, 1, `${tag}: one enable command`);
-    assert.equal(st.piRefusal, false, `${tag}: the latch banner does not keep a motor-settings refusal`);
-    assert(!st.toasts.some((x) => /TIMEOUT|CTRL_MODE|Gripper|Enable failed|enable/i.test(x)), `${tag}: no toast for a banner-owned refusal: ${st.toasts}`);
-    if (replyName === 'j7') assert(st.next.includes('Gripper (J7)'), `${tag}: J7 guidance in the banner: ${st.next}`);
+    assert.deepEqual(final, [want], `${tag}: exactly one owner (${want}); first ${JSON.stringify(got)}, then ${JSON.stringify(final)}`);
+    if (replyName === 'j7') assert((await page.locator('#ms-next').innerText()).includes('Gripper (J7)'), `${tag}: J7 guidance`);
     assert.deepEqual(pageErrors, []);
     log(`PASS ${tag}`);
   } finally { await ctx.close(); }
@@ -541,7 +553,7 @@ async function runRoutingCase(browser, port, control, replyName) {
     for (const [width, lang] of [[390, 'zh'], [1024, 'en']]) {
       try { await runBothBannersCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}-both: ${e.stack || e}`); }
     }
-    for (const control of ['main', 'latch']) for (const reply of ['timeout', 'j7']) {
+    for (const control of ['main', 'latch']) for (const reply of Object.keys(ROUTE)) {
       try { await runRoutingCase(browser, port, control, reply); } catch (e) { failed = true; log(`FAIL en-1024-route-${control}-${reply}: ${e.stack || e}`); }
     }
     try { await runLeaseRaceCase(browser, port); } catch (e) { failed = true; log(`FAIL zh-390-lease-race: ${e.stack || e}`); }
