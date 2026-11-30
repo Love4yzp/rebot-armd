@@ -2,6 +2,8 @@
 
 [English](release_notes_1.6.0.md)
 
+> 本页记录当时的版本。1.6.3 使用实时执行器。当前操作步骤见[安全保持原因及退出方式](architecture.zh-CN.md#启动控制循环所有者供-agent测试与打包参考)。
+
 `rebot-armd`，用于 Seeed reCamera（SG2002）与 reBot B601-DM 机械臂。接续 1.4.0（1,765 个提交）。
 
 1.6.0 是 `rel/1.6.0-rc7` 这条线（HEAD `dcc2173a`）。下文真机结果测自 rc7（`aebc6ea3`）和 rc7.2（rc7 加上之后的五个修复：`fix/init-stop-companions`、`fix/cockpit-stopped-quiet`、`fix/workspace-messages`、`fix/stamp-namespaces`、`fix/workspace-recovery`）。rc7.3 只增加驾驶舱“抓取方式”一行；最终 1.6.0 构建与 rc7.3 的唯一区别是默认值为 top-down。
@@ -33,7 +35,7 @@ OBB 模型（`yolo11n_obb_cv181x_int8_fuse_qout.cvimodel`）不在包内：用 `
 - 在 `auto` 下，已认证的 `rebot-dm` 或 `mock` follower 启动为 executor（`effective_owner = "executor"`，`owner_reason = "auto_qualified"`）。带 MIT 关节跟踪的配置（`joint_tracking` 中 `strategy = "mit"`）和未认证的 follower（`so-arm101`、`so-arm100`、`rebot-rs`、`fashionstar`、`star-arm102`、`sim`）启动为 `legacy`，启动日志有一行说明原因（`auto_fallback_mit_profile`、`auto_fallback_unqualified_follower`）。在这类配置上指定 `--owner executor` 会在打开硬件前被拒绝。
 - 在 `auto` 下 executor 无法启动时，armd 回退到 legacy owner（真机上未测试强制启动失败，项目 D2）。回退和 owner 失败状态会显示在驾驶舱（见“驾驶舱”）。
 - `effective_owner` 和 `owner_reason` 在 `GET /api/v1/observation`、`GET /api/v1/diagnostics` 和 `GET /api/v1/diagnostics/tick` 中。一个不受门控的 owner 状态接口列出只有 legacy owner 提供的路由；测试设备上只列出 `/api/v1/action/gripper_calibrate`。
-- 使用 legacy owner：在 `/userdata/local/apps/rebot-teleop.config.json` 中把 `arm.armd_owner` 设为 `legacy`（或用 `--owner legacy` 启动 armd），然后重启 armd。依赖 legacy 专有行为的脚本和测试必须固定该设置。
+- 1.6.0 可在 `/userdata/local/apps/rebot-teleop.config.json` 中将 `arm.armd_owner` 设为 `legacy` 后重启 armd，或通过 `--owner legacy` 启动。依赖 1.6.0 legacy 专有行为的脚本和测试会固定此设置。1.6.3 请在控制台设置中使用 `executor`。
 - 本版本在 executor 上可用的功能：录制与数据集（含序列录制）、夹爪零位检查、重力补偿、视觉和相机路由、深度测量、标定会话以及 sandbox 路由。
 
 ### 重力补偿、拖动示教与 MIT 模式
@@ -82,7 +84,7 @@ OBB 模型（`yolo11n_obb_cv181x_int8_fuse_qout.cvimodel`）不在包内：用 `
 ### 驾驶舱
 
 - Owner 显示：状态区显示当前生效的 owner；owner 失败或回退到 legacy 时出现横幅。页面 schema 和能力在重连和 owner 恢复后重新加载。
-- 当前 owner 或状态无法执行的控件在使用前就标为不可用，提示中给出原因和下一步。例如：完整夹爪行程标定在 executor 上禁用，文字说明把 `arm.armd_owner` 设为 `legacy` 并重启 armd；拖动示教按钮在使能前显示“先使能机械臂”。
+- 1.6.0 驾驶舱会提前标明不可用的控件，并提示原因和下一步。1.6.0 的 executor 禁用了完整夹爪行程标定，拖动示教在使能前提示先使能。
 - 简易模式：识别面板、检测/分割切换、带抓取和测量操作的物体卡片、抓取任务。驾驶舱只在 Enable 或 Take control 时获取控制租约；没有控制权时控件显示为不可用，状态标签显示 “Torque on · not in control”。
 - 抓取方式：物体卡片有“抓取方式”一行，两个选项：top-down（默认）和 adaptive（允许倾斜趋近）。选择保存在浏览器中，并作为 `strategy` 随抓取请求发送。
 - 专家模式：桌面和平板一种布局，手机竖屏单行布局。顶栏中的“简易 | 专家”开关切换两种模式。
@@ -153,14 +155,14 @@ release 时间 = 一次 50 Hz 控制 release 的耗时；跳过 = 错过截止�
 - **Executor release 预算。** 每个 release 的硬截止和“保持帧优先”的预算排序不在本版本内（计划在 1.6.1）。负载下的保持连续性：控制帧之间最大间隔 24.8 ms，电机看门狗要求 40 ms。检查部署时，读取 `GET /api/v1/diagnostics/tick` 中的 `skipped_releases`，并在 armd 日志中查找 `WATCHDOG_BUDGET_INSUFFICIENT`；“测试结果”所列步骤中两者均为 0，注明的情况除外。
 - **MIT / 拖动示教超时恢复。** MIT 模式下达妙通信超时后，恢复确认尚未在真机上验证。如果出现故障，在机械臂处于休息位时执行 park 或停止，并在驾驶舱中清除故障。
 - **Executor 5 fps 视觉下的浸泡。** 有一次 release 耗时 20.22 ms（33,949 次 release 中 1 次跳过，发生在 676.9 s）。视觉关闭时，15 分钟浸泡最大 14.18 ms，0 次跳过。视觉 5 fps 时，15 分钟浸泡最大 14.40 ms，0 次跳过。
-- **Legacy owner（回退）。** 配置读锁竞争在一次浸泡中造成一次 28.97 ms 的 release。对时间敏感的工作使用 executor。
+- **Legacy owner（1.6.0 回退）。** 配置读锁竞争在一次浸泡中造成一次 28.97 ms 的 release。
 - **机械臂在工作空间外。** 拖动模式因安全退出而在工作空间外结束时，机械臂停在原处。例如 `GRAVITY_COMP_JOINT_LIMIT`（距关节限位 0.05 rad）。在工作空间外，Home 和大多数运动被拒绝；按 Park 返回。通用的返回规则计划在 1.6.1。
 - **带力矩时停止服务。** 机械臂带力矩时（包括在休息位）停止服务（`K92rebot-teleop stop` 或 SIGTERM）会锁存急停并保持力矩；armd 继续运行。停止服务前先 Park（下电）。计划修复：1.6.2。
 - **拒绝日志。** 命令拒绝尚未写入 armd 日志（计划在 1.6.1）。
 - **Adaptive 抓取方式。** 它可能拒绝 top-down 抓取（`OPENING`）能接受的宽物体，例如接近最大开口的香蕉，原因是它加了固定的位置误差余量。出现这种情况时，把“抓取方式”切换为 top-down。计划在 1.6.1 统一。
 - **进入手动引导时下沉。** 进入手动引导（拖动示教）时，机械臂可能短暂下沉约 1°。2026-11-27 实测：位置到重力补偿切换期间 J2 22 mrad、J4 18 mrad；J3 力矩有一个采样从 -6.6 降到 -2.3 N·m。会自行稳定。计划在 1.6.1 修复。
 - **驾驶舱页面停止发送**（例如平板锁屏或浏览器转入后台）：连接超时，armd 释放控制权，看门狗让机械臂 park。操作期间保持屏幕常亮。
-- **夹爪完整行程标定**仅 legacy 可用；在 executor 上按钮禁用，驾驶舱说明原因。标定方法：把 `arm.armd_owner` 设为 `legacy`，重启 armd，标定，然后改回 `auto`。
+- **夹爪完整行程标定**在 1.6.0 的 executor 上禁用。当时的标定流程使用 legacy 所有者，完成后恢复 `auto`。1.6.3 的 executor 已为支持该功能的设备提供标定。
 - **静态负载准入默认关闭**，因为电源估算尚未对照实测电源标定。静态过载告警和其他电源保护保持开启。
 - **单视角 `measure`** 在测试机上返回 `table_contradicts_fk`（桌面与机械臂几何不一致），需重做桌面和手眼标定。使用 `measure` 之前，在驾驶舱的标定中重做。
 - **测试机上的抓取**在桌面和手眼标定不准时可能被拒绝为不可达（单视角 `measure` 报告 `table_contradicts_fk`）。先重做桌面和手眼标定。

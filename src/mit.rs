@@ -710,7 +710,7 @@ pub async fn store_qualification(sup: &crate::supervisor::ArmSupervisor, deps: &
         return Err(CalibError::new(
             409,
             "EXECUTOR_UNSUPPORTED",
-            format!("{QUALIFICATION_PATH} is not available while the RT executor owns the arm; use the legacy owner"),
+            format!("{QUALIFICATION_PATH} is unavailable on the RT executor in this armd version. Check the API documentation for supported operations."),
         ));
     }
     {

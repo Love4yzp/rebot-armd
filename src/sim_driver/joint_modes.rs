@@ -34,7 +34,7 @@ impl JointModeExt for SimArmDriver {
         self.estop_check()?;
         if self.writer.is_rt() || self.release.is_some() {
             return Err(ArmDriverError::ProtocolStatic(
-                "Simulator mode confirmation requires the legacy owner",
+                "Simulator mode confirmation is unavailable on this control path. Check simulator protocol compatibility.",
             ));
         }
         let previous = self.modes.clone();

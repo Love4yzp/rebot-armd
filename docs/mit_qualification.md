@@ -11,9 +11,9 @@ the gates have not been run.
 MIT tracking is off by default and is not enabled on the real arm.
 
 **Startup control-loop owner (`auto` default) / 启动控制循环所有者（默认 `auto`）：**
-`armd` resolves its startup owner with precedence `--owner <auto|legacy|executor>` > `ARMD_RT_OWNER` > config `arm.armd_owner` > `auto`. Under `auto`, qualified `rebot-dm` and `mock` profiles default to the synchronous RT executor (`effective_owner = "executor"`, `owner_reason = "auto_qualified"`), while MIT-configured profiles (`joint_tracking` with `strategy = "mit"`) and unqualified followers (`so-arm101`, `so-arm100`, `rebot-rs`, `fashionstar`, `star-arm102`, `sim`) resolve to `legacy` with one startup log line naming the reason (`auto_fallback_mit_profile` / `auto_fallback_unqualified_follower`). Requesting `executor` explicitly on an MIT-configured profile or unqualified follower is refused at startup before opening hardware. Inspect `effective_owner` and `owner_reason` via `GET /api/v1/observation`, `GET /api/v1/diagnostics`, or `GET /api/v1/diagnostics/tick`.
+In 1.6.3 both `auto` and `executor` use the RT executor for admitted followers. MIT tracking profiles follow the same startup classification as position profiles. MIT qualification is checked at enable. If startup cannot confirm disarm after obtaining custody, check `start_state` and `safe_hold_reason` in `GET /api/v1/owner/status`. See [SAFE-HOLD causes and exits](architecture.md#startup-control-loop-owner-for-agents-tests-and-packaging).
 
-`armd` 按 `--owner <auto|legacy|executor>` > `ARMD_RT_OWNER` > 配置 `arm.armd_owner` > `auto` 的优先级解析启动所有者。在默认 `auto` 模式下，已认证的 `rebot-dm` 与 `mock` 默认运行同步实时执行器（`effective_owner = "executor"`、`owner_reason = "auto_qualified"`）；启用 MIT 的配置（`joint_tracking` 中含 `strategy = "mit"`）及未认证从手自动回退到 `legacy` 并输出一条带原因的启动日志（`auto_fallback_mit_profile` / `auto_fallback_unqualified_follower`）。在 MIT 配置或未认证从手上显式指定 `executor` 会在打开硬件前直接拒绝。可通过 `GET /api/v1/observation`、`GET /api/v1/diagnostics` 或 `GET /api/v1/diagnostics/tick` 查看 `effective_owner` 与 `owner_reason`。
+在 1.6.3 中，`auto` 和 `executor` 均为获准的从手使用实时执行器。MIT 跟踪与位置模式使用同一套启动状态判定。MIT 资格在使能时检查。如果启动阶段接管驱动后无法确认电机已关闭，请通过 `GET /api/v1/owner/status` 查看 `start_state` 和 `safe_hold_reason`。参见[安全保持原因及退出方式](architecture.zh-CN.md#启动控制循环所有者供-agent测试与打包参考)。
 
 Measured on J4 of a B601-DM (motor ID 4, sw_ver 942747703, 2026-11-22):
 

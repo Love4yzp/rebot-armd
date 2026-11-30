@@ -1322,7 +1322,7 @@ impl std::fmt::Display for ClearRefusal {
             Self::ConfigPersistenceFailed(err) => write!(f, "Configuration persistence reconciliation failed: {err}"),
             Self::GravityCompUnconfirmed => f.write_str("Gravity compensation: the switch back to POS_VEL is not confirmed yet"),
             Self::DisablePending => f.write_str("Torque disable is still unconfirmed"),
-            Self::MitLostUnsupported => f.write_str("UNSUPPORTED: MIT lost recovery requires legacy path"),
+            Self::MitLostUnsupported => f.write_str("UNSUPPORTED: MIT watchdog recovery is unavailable on this control path. Check motor power and bus connections. If recovery is still unavailable, support the arm and cut arm power."),
             Self::MitRecoveryConfirmRequired => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {

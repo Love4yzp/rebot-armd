@@ -2,6 +2,8 @@
 
 [中文](release_notes_1.6.1.zh-CN.md)
 
+> This page describes the version named above. armd 1.6.3 uses the RT executor. For current recovery steps, see [SAFE-HOLD causes and exits](architecture.md#startup-control-loop-owner-for-agents-tests-and-packaging).
+
 `rebot-armd` for the Seeed reCamera (SG2002) with the reBot B601-DM arm. Follows 1.6.0.
 
 1.6.1 is the `v1.6.1` tag, built from `arch/1.6.1`. Unless a line says "measured on the real arm", results below are host or simulation results. Real-arm checks for this release are listed under "Not yet verified on the real arm".
@@ -59,7 +61,7 @@ Applies on both owners.
 
 ### Attended test flag
 
-- `armd --test-fail-executor-startup` forces the recoverable executor-to-legacy fallback, to test D2 from the 1.6.0 checklist. It is off by default, accepted only for a `rebot-dm` follower with the executor owner, validated before the hardware is opened, and logs an ERROR line while armed. The init script cannot arm it from a saved configuration value. Use it only with the user at the arm, and restart without the flag afterwards. Host tests check that ownership returns to legacy, ticks keep advancing and no torque-off command is sent. Real-arm hold without drop and the cockpit fallback banner: pending (G5).
+- The 1.6.1 attended-test flag `armd --test-fail-executor-startup` injected recoverable startup failure for `rebot-dm` on the executor. It was off by default, was validated before opening hardware and logged an ERROR while active. Saved configuration could not arm it. Host tests observed the historical ownership fallback, continuing ticks and zero torque-off commands. Real-arm hold and cockpit fallback evidence were pending (G5). The 1.6.3 flag instead injects a control-thread spawn failure before any lock or open.
 
 ## Behaviour changes that may surprise you
 
