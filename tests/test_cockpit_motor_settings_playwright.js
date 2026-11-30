@@ -675,6 +675,19 @@ async function main() {
       await waitTxt(page, '#ms-gate-act', 'Start recovery');
       assert.equal((await txt(page, '#ms-result-h')).includes('could not be tied'), false, 'a no-write rest refusal is not an unverified write');
       pass('rest refusal without a watermark is a no-write refusal with the Start recovery action');
+      // the pending rest refusal (op.nextGate off_rest) yields to live settling samples: wait, no action, no drawer
+      link.fail = { check: 'velocity', joint: 1 }; link.patch = link.atRest();
+      await waitTxt(page, '#ms-why', 'Wait: J1 is still settling.');
+      assert.equal(await page.evaluate(() => MSR.op && MSR.op.nextGate), 'off_rest', 'the rest refusal is still pending');
+      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, $('ms-drawer-open').hidden].join()), 'true,true');
+      assert.equal(await txt(page, '#ms-result-h'), 'Wait: J1 is still settling.');
+      await page.evaluate(() => msdOpen());
+      assert.equal(await page.evaluate(() => $('msd').hidden), true, 'no manual placement drawer while settling');
+      await showBanner(page); await shot(page, 'en-390-settling-after-rest-refusal');
+      link.fail = null; // settled at rest: armd's fresh in-envelope evidence retires the rest refusal
+      await waitTxt(page, '#ms-retry', 'Retry');
+      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, MSR.op.nextGate].join()), 'true,');
+      pass('pending rest refusal + live settling: wait text, no Start recovery, no drawer; settling at rest offers Retry');
       await page.evaluate(() => { MSD.saved = null; MSD.open = false; $('msd').hidden = true; msResetScope(); });
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
       await holdEnable(page);

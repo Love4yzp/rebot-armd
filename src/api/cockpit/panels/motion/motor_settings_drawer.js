@@ -13,6 +13,7 @@ function msdLoad() {
 function msdSave() { try { if (MSD.saved) sessionStorage.setItem(MSD_KEY, JSON.stringify(MSD.saved)); else sessionStorage.removeItem(MSD_KEY); } catch (_) {} }
 const msdSaved = () => !!MSD.saved;
 function msdOpen() {
+  if (msGate() === 'settling') return; // a joint is still settling at rest: no manual placement
   if (!MSD.saved) {
     const ev = msEvidence();
     MSD.saved = { arm: msdArm(), variant: ev.torque === 'off' ? 'manual' : 'power', checks: {} };
@@ -46,6 +47,8 @@ function renderMsDrawer() {
   const s = MSD.saved;
   if (s && S.profileId && s.arm !== msdArm()) { MSD.saved = null; msdSave(); if (MSD.open) msdClose(); return; }
   if (!MSD.open || !s) return;
+  // A joint still settling at rest is not a placement case: keep the saved progress, hide the drawer.
+  if (msGate() === 'settling') { MSD.open = false; $('msd').hidden = true; return; }
   // Hand placement is permitted only while current, positive torque-off evidence exists. A saved
   // acknowledgement is not physical evidence; fail over to the support/power-off sequence immediately.
   // Evidence older than armd's 250 ms positive-evidence limit counts as lost, also while the socket stays open.

@@ -318,7 +318,7 @@ function msRefusalText(code, message) {
   if (/BUSY/.test(code)) return t('ms.why.busy');
   if (/MOVING|SETTL/.test(code)) return t('ms.why.moving');
   if (/ARMED|TORQUE/.test(code)) return t('ms.why.torque_on');
-  if (code === 'ARM_NOT_AT_RESTING_POSE') return msEvidence().rest === 'off_rest' ? msWhy('off_rest') : t('ms.why.stale');
+  if (code === 'ARM_NOT_AT_RESTING_POSE') return msGate() === 'settling' ? msWhy('settling') : msEvidence().rest === 'off_rest' ? msWhy('off_rest') : t('ms.why.stale');
   if (/REST/.test(code)) return t('ms.why.off_rest');
   if (/STALE|FEEDBACK|PROBE/.test(code)) return t('ms.why.stale');
   if (/FAULT|ESTOP|STOPPED/.test(code)) return t('ms.why.stopped');
@@ -378,7 +378,8 @@ function renderMotorSettings() {
   const a = msAccess();
   // A receipt is "ready to enable" only without an active fault and with control held by this tab.
   const readyBlock = !showReady ? '' : isStopped() ? 'stopped' : leaseOther() != null || S.leaseGeneration == null ? 'lease' : '';
-  const actionGate = op && op.phase === 'done' && op.nextGate ? op.nextGate : showReady ? readyBlock : a;
+  // Live settling outranks a saved rest refusal (op.nextGate): wait, no "Start recovery" and no drawer.
+  const actionGate = a === 'settling' ? a : op && op.phase === 'done' && op.nextGate ? op.nextGate : showReady ? readyBlock : a;
   const noRestore = a === 'no_field' || a === 'unsupported';
   box.classList.toggle('is-ok', showReady && !readyBlock);
   setText($('ms-title'), t(showReady ? (readyBlock ? 'ms.restored' : 'ms.ready') : 'ms.l1'));
@@ -432,7 +433,9 @@ function renderMsResult(op, showReady, a, f, readyBlock) {
   res.hidden = !op || op.phase !== 'done';
   if (res.hidden) return;
   const unresolved = op.joints.filter((j) => op.res[j] !== 'verified');
-  setText($('ms-result-h'), showReady ? '' : op.refused ? op.refused : t('ms.unconfirmed'));
+  // A rest refusal's saved "Start recovery" instruction yields to live settling evidence.
+  const refused = op.refused && op.nextGate && a === 'settling' ? msWhy('settling') : op.refused;
+  setText($('ms-result-h'), showReady ? '' : refused ? refused : t('ms.unconfirmed'));
   $('ms-result-h').hidden = showReady;
   for (const li of $('ms-axes').children) li.hidden = true;
   op.joints.forEach((j, i) => {
