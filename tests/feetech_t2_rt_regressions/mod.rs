@@ -387,6 +387,7 @@ fn repeat_requested_disable_keeps_its_verify_job() {
     let mut states = Vec::with_capacity(1);
     let mut set_gate = false;
     let mut evidence = [TorqueEvidence::UNKNOWN];
+    let mut req_ctx: Option<armd::driver::ext::RequestedDisableContext> = None;
     for seq in start..start + 25 {
         let io = bus.release(seq, 3, 64);
         driver.rt_ext_mut().unwrap().begin_release(io);
@@ -412,23 +413,45 @@ fn repeat_requested_disable_keeps_its_verify_job() {
         if driver.torque_transition_pending()
             || driver.rest_pose_gate_status() == RestPoseGateStatus::Confirmed
         {
+            let ctx = *req_ctx.get_or_insert_with(|| {
+                let started_at = bus.clock.now();
+                armd::driver::ext::RequestedDisableContext {
+                    key: armd::driver::ext::RequestedDisableOpKey {
+                        owner_generation: 1,
+                        op_seq: 1,
+                    },
+                    attempt_id: 1,
+                    logical_started_at: started_at,
+                    attempt_started_at: started_at,
+                    owner_epoch: 1,
+                    lease_gen: None,
+                    stop_gen: Some(0),
+                    park: None,
+                }
+            });
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
             let progress = driver.begin_torque_budgeted(false, 64).unwrap();
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
             if matches!(progress, TorqueProgress::Done(TorqueOutcome::Confirmed)) {
                 assert_eq!(bus.wire.lock().unwrap().disables, 1);
                 assert_eq!(bus.wire.lock().unwrap().regs[0][TORQUE], 0);
                 return;
             }
         }
+        driver.tx_ext_mut().unwrap().set_requested_disable_context(req_ctx);
         driver.rt_ext_mut().unwrap().service_post_output().unwrap();
+        driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
         driver.rt_ext().unwrap().torque_evidence_into(&mut evidence);
         if evidence[0].state == TorqueReg::Off && evidence[0].reads == 2 {
             // service_post_output finalized the original job in this release.
-            // The preceding begin calls occurred during Verify with a later
-            // started_at. The original job still confirmed after one write.
+            // The preceding same-key begin calls occurred during Verify.
+            // The original job still confirmed after one write.
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(req_ctx);
             assert!(matches!(
                 driver.poll_torque_budgeted(io.tx_cutoff, 64).unwrap(),
                 TorqueProgress::Done(TorqueOutcome::Confirmed)
             ));
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
             assert_eq!(bus.wire.lock().unwrap().disables, 1);
             driver.rt_ext_mut().unwrap().end_release();
             return;
@@ -609,3 +632,5 @@ fn contradicting_on_revokes_disarm_before_its_exchange_drains() {
     }
     panic!("fixture never delivered a contradictory torque reply");
 }
+
+mod operation_key;

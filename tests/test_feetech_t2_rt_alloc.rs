@@ -982,14 +982,28 @@ fn changed_stop_hold_invalidates_rest_window_for_same_release_requested_off() {
         }
 
         if enabled && driver.rest_pose_gate_status() == RestPoseGateStatus::Confirmed {
-            let kind = DisableKind::DisableRequested {
-                started_at: bus.clock.now(),
+            let started_at = bus.clock.now();
+            let kind = DisableKind::DisableRequested { started_at };
+            let ctx = armd::driver::ext::RequestedDisableContext {
+                key: armd::driver::ext::RequestedDisableOpKey {
+                    owner_generation: 1,
+                    op_seq: 1,
+                },
+                attempt_id: 1,
+                logical_started_at: started_at,
+                attempt_started_at: started_at,
+                owner_epoch: 1,
+                lease_gen: None,
+                stop_gen: Some(0),
+                park: None,
             };
             let hold = [JointTarget::position(states[0].position + 0.2)];
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
             assert!(matches!(
                 driver.begin_disable_torque_budgeted(kind, 64).unwrap(),
                 TorqueProgress::Pending { .. }
             ));
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
             assert_eq!(
                 driver.rt_ext_mut().unwrap().write_stop_hold(&hold).unwrap(),
                 StopOutput::Sent { mask: 1 }
@@ -998,7 +1012,9 @@ fn changed_stop_hold_invalidates_rest_window_for_same_release_requested_off() {
                 driver.rest_pose_gate_status(),
                 RestPoseGateStatus::Confirmed
             );
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
             driver.rt_ext_mut().unwrap().service_post_output().unwrap();
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
             let wire = bus.wire.lock().unwrap();
             assert_eq!(wire.goals, 2);
             assert_ne!(&wire.regs[0][goal..goal + 2], &2048u16.to_le_bytes());

@@ -59,7 +59,7 @@ pub use driver_transitions::{
 };
 pub(crate) use driver_transitions::{
     ClearFaultCommit, ClearFaultLegacyInnerError, ClearFaultLegacyWithAuthError,
-    ClearFaultWithAuthError, ParkRearmStart,
+    ClearFaultWithAuthError, ParkRearmStart, RequestedDisableContextGuard,
 };
 pub(crate) use driver_transitions::{
     bounded_panic_disable_driver_until, panic_disable_deadlines,
@@ -199,10 +199,10 @@ pub struct SupervisorInner {
     pub last_disable_attempt: Option<Instant>,
     /// Active background/transition disable intent carried into driver sends and periodic retries.
     pub(crate) active_disable_kind: Option<crate::driver::DisableKind>,
-    /// When the active disable originated from a client-initiated park (`!watchdog`), carries its
-    /// captured `expected_stop_gen` so every retry preserves the Stop fence and never sends a
-    /// motor its first disable write after Stop.
+    /// Client-park `expected_stop_gen` when active disable came from `!watchdog` park.
     pub(crate) active_disable_client_park: Option<Option<u64>>,
+    /// Owner-minted requested-disable key and attempt authorization state (T2 A3).
+    pub(crate) requested_disable: driver_transitions::RequestedDisableOwnerState,
     pub(crate) last_stopped_torque_off_refusal: Option<StoppedTorqueOffRefusal>,
     /// Rate-limit timestamp for non-motion telemetry warnings when hardware reports `enable_state != Enabled`.
     pub(crate) last_reported_torque_loss_warn: Option<Instant>,

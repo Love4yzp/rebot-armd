@@ -24,6 +24,68 @@ use super::{
     PosForceIntent, PosForceIntentStamp, PosForceTxStatus, TxBudget, DAMIAO_TX_FRAME_MAX_AGE,
 };
 
+/// Fixed-size owner-minted identity for one logical requested-disable operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestedDisableOpKey {
+    pub owner_generation: u64,
+    pub op_seq: u64,
+}
+
+impl RequestedDisableOpKey {
+    #[inline]
+    pub const fn is_valid(self) -> bool { self.owner_generation != 0 && self.op_seq != 0 }
+}
+
+/// Park-origin authorization carried inside [`RequestedDisableContext`] when applicable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedDisablePark {
+    pub watchdog: bool,
+    pub action_id: Option<u64>,
+    pub expected_stop_gen: Option<u64>,
+}
+
+/// Fixed-size, `Copy` owner-minted requested-disable key and attempt authorization (zero alloc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestedDisableContext {
+    pub key: RequestedDisableOpKey,
+    pub attempt_id: u64,
+    pub logical_started_at: Instant,
+    pub attempt_started_at: Instant,
+    pub owner_epoch: u64,
+    pub lease_gen: Option<u64>,
+    pub stop_gen: Option<u64>,
+    pub park: Option<RequestedDisablePark>,
+}
+
+impl RequestedDisableContext {
+    #[inline]
+    pub fn is_well_formed(self) -> bool {
+        self.key.is_valid()
+            && self.attempt_id != 0
+            && self.attempt_started_at >= self.logical_started_at
+            && !matches!(self.park, Some(RequestedDisablePark { watchdog: true, expected_stop_gen: Some(_), .. }))
+    }
+
+    #[inline]
+    pub fn same_operation(self, other: Self) -> bool {
+        self.key == other.key
+            && self.logical_started_at == other.logical_started_at
+            && self.owner_epoch == other.owner_epoch
+            && self.lease_gen == other.lease_gen
+            && self.stop_gen == other.stop_gen
+            && self.park == other.park
+    }
+
+    #[inline]
+    pub fn next_retry(self, attempt_started_at: Instant) -> Self {
+        Self {
+            attempt_id: self.attempt_id.saturating_add(1).max(2),
+            attempt_started_at: attempt_started_at.max(self.attempt_started_at),
+            ..self
+        }
+    }
+}
+
 /// Bounded TX / release budget accounting (Damiao). Carries no joint angles.
 pub trait BoundedTxExt {
     /// Installs or clears the enable authority fence (`min(lease_expiry, request_deadline)` plus
@@ -42,6 +104,10 @@ pub trait BoundedTxExt {
         _deadline: Option<Instant>,
         _expected_lease_gen: Option<u64>,
     ) {}
+
+    /// Installs or clears the owner-minted requested-disable operation context around an admitted
+    /// begin, poll, or post-output completion scope. Default no-op.
+    fn set_requested_disable_context(&mut self, _ctx: Option<RequestedDisableContext>) {}
 
     /// Open a fresh TX pass for a Window 2 sub-release wake while preserving the active release's
     /// coalescing ledger (`release_ctrl_tx_mask`, `refresh_scheduler`, `release_recovery_tx_count`),

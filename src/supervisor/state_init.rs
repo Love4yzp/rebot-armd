@@ -125,6 +125,7 @@ impl SupervisorInner {
             last_disable_attempt: None,
             active_disable_kind: None,
             active_disable_client_park: None,
+            requested_disable: driver_transitions::RequestedDisableOwnerState::new(),
             last_stopped_torque_off_refusal: None,
             last_reported_torque_loss_warn: None,
             reported_torque_loss_count: 0,

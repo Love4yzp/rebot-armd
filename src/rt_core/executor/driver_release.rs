@@ -151,7 +151,7 @@ fn invoke_post_output(
     rt.service_post_output()
 }
 
-pub(super) fn end_executor_release(
+pub(crate) fn end_executor_release(
     core: &mut SupervisorInner,
     engine: &mut ReleaseEngine,
     clean: bool,
@@ -188,6 +188,7 @@ pub(super) fn end_executor_release(
             return Ok(());
         };
         if !clean || before.is_err() {
+            drv.tx_mut().set_requested_disable_context(None);
             return service_post_output_on_unwind(drv, &mut release);
         }
         let cutoff = owner_cap.and_then(|cap| {
@@ -201,6 +202,7 @@ pub(super) fn end_executor_release(
             || core.estop_state.is_latched()
             || core.sessions.is_safe_hold_requested()
             || core.internal_fault_lane.is_fenced();
+        let req_disable_ctx = core.active_requested_disable_context();
         let Some(drv) = core
             .driver
             .as_mut()
@@ -209,7 +211,14 @@ pub(super) fn end_executor_release(
             return Ok(());
         };
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
-        service_post_output(drv, &mut release, remaining, cutoff.filter(|_| !blocked))
+        let mut ctx_guard =
+            crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
+        service_post_output(
+            ctx_guard.driver_mut(),
+            &mut release,
+            remaining,
+            cutoff.filter(|_| !blocked),
+        )
     }));
 
     let Some(drv) = core
@@ -222,6 +231,7 @@ pub(super) fn end_executor_release(
     if clean && hook.is_err() && release.post_output_pending {
         // A panic staging the normal grant still leaves the hook pending.
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            drv.tx_mut().set_requested_disable_context(None);
             service_post_output_on_unwind(drv, &mut release)
         }));
     }
