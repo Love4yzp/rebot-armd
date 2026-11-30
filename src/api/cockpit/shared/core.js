@@ -319,24 +319,54 @@ function toast(msg, kind = '', code = '', opts = null) {
 }
 // Toasts never cover Stop, E-stop, Enable or the lease/status line: when the default (top) placement would,
 // the container moves to the bottom centre (.at-bottom). Re-checked on each toast, resize and scroll.
-const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status'];
+const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg'];
 let toastPlaceRaf = 0;
 function placeToasts() {
   const box = $('toasts');
   if (!box || !box.children.length) return;
+  box.style.top = ''; box.style.bottom = ''; box.style.maxHeight = ''; box.style.overflowY = '';
   box.classList.remove('at-bottom');
-  const tr = box.getBoundingClientRect();
-  const hit = TOAST_KEEP_CLEAR.some((id) => {
-    const e = $(id);
-    if (!e || e.hidden || !e.getClientRects().length) return false;
-    const r = e.getBoundingClientRect();
-    return tr.left < r.right && r.left < tr.right && tr.top < r.bottom && r.top < tr.bottom;
-  });
+  const protectedRects = TOAST_KEEP_CLEAR.map((id) => $(id)).filter((e) => e && !e.hidden && e.getClientRects().length).map((e) => e.getBoundingClientRect());
+  const overlaps = (tr) => protectedRects.some((r) => tr.left < r.right && r.left < tr.right && tr.top < r.bottom && r.top < tr.bottom);
+  const hit = overlaps(box.getBoundingClientRect());
   box.classList.toggle('at-bottom', hit);
+  if (hit && overlaps(box.getBoundingClientRect())) {
+    const horizontal = box.getBoundingClientRect();
+    const spans = protectedRects
+      .filter((r) => horizontal.left < r.right && r.left < horizontal.right)
+      .map((r) => ({ start: Math.max(8, r.top - 4), end: Math.min(window.innerHeight - 8, r.bottom + 4) }))
+      .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const span of spans) {
+      const last = merged[merged.length - 1];
+      if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+      else merged.push({ ...span });
+    }
+    let cursor = 8, best = { start: 8, end: 8 };
+    for (const span of merged) {
+      if (span.start - cursor > best.end - best.start) best = { start: cursor, end: span.start };
+      cursor = Math.max(cursor, span.end);
+    }
+    if (window.innerHeight - 8 - cursor > best.end - best.start) best = { start: cursor, end: window.innerHeight - 8 };
+    box.classList.remove('at-bottom');
+    box.style.top = best.start + 'px'; box.style.bottom = 'auto';
+    box.style.maxHeight = Math.max(1, best.end - best.start) + 'px'; box.style.overflowY = 'auto';
+    // The constrained rectangle is the final authority; retain an explicit marker for browser regression checks.
+    box.dataset.keepClear = overlaps(box.getBoundingClientRect()) ? 'failed' : 'ok';
+  } else {
+    box.dataset.keepClear = 'ok';
+  }
 }
 const queuePlaceToasts = () => { if (!toastPlaceRaf) toastPlaceRaf = requestAnimationFrame(() => { toastPlaceRaf = 0; placeToasts(); }); };
 window.addEventListener('resize', queuePlaceToasts);
 window.addEventListener('scroll', queuePlaceToasts, { capture: true, passive: true });
+if (typeof MutationObserver !== 'undefined') {
+  const toastGuardObserver = new MutationObserver(queuePlaceToasts);
+  for (const id of TOAST_KEEP_CLEAR) {
+    const e = $(id);
+    if (e) toastGuardObserver.observe(e, { subtree: true, childList: true, attributes: true, characterData: true });
+  }
+}
 // Removes the toasts showing `msg` (a toast whose statement no longer holds).
 function dismissToast(msg) {
   const box = $('toasts');
@@ -507,7 +537,7 @@ function rpcError(response) {
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
     msNoteRefusal(response);
-  } else if (response.code === 'ENABLE_FAILED') {
+  } else if (response.code === 'ENABLE_FAILED' || response.code === 'CLEAR_FAULT_REJECTED') {
     msNoteEnableFailed(response);
     message = response.message || response.error || t('err.rejected');
   } else {
@@ -551,7 +581,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     const request_id = ++nextRequestId, ws = S.ws;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { pendingCommands.delete(request_id); reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' })); }, timeoutMs);
-      pendingCommands.set(request_id, { resolve, reject, timer, ws });
+      pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch });
       const payload = { type: 'command', request_id, path, body: body || {}, client_id: CLIENT_ID };
       if (S.leaseGeneration != null) payload.generation = S.leaseGeneration;
       if (S.epoch != null) payload.epoch_id = S.epoch;
@@ -584,7 +614,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
       pendingCommands.delete(request_id);
       reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' }));
     }, timeoutMs);
-    pendingCommands.set(request_id, { resolve, reject, timer, ws });
+    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
     catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); reject(error); }
   });

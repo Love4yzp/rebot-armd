@@ -121,6 +121,7 @@ function noteBootId(id) {
   if (S.bootId == null) { S.bootId = id; return 'first'; }
   if (id === S.bootId) return 'same';
   S.bootId = id; S.leaseReleased = { reason: 'restart' };
+  if (typeof msResetScope === 'function') msResetScope();
   dismissToast(t('toast.lease_expired'));
   return 'restart';
 }
@@ -162,6 +163,10 @@ function connectWS() {
       const pending = pendingCommands.get(o.request_id);
       if (!pending || pending.ws !== ws) return;
       clearTimeout(pending.timer); pendingCommands.delete(o.request_id);
+      if (Number.isSafeInteger(o.epoch_id) && pending.epoch != null && o.epoch_id < pending.epoch) {
+        pending.reject(cancelledError());
+        return;
+      }
       if (o.type === 'command_ack') { if (o.action_id != null) tkOwnAction(o.action_id); pending.resolve(o); }
       else pending.reject(rpcError(o));
       syncEpoch(o.epoch_id);

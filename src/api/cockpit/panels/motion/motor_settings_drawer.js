@@ -46,8 +46,17 @@ function renderMsDrawer() {
   const s = MSD.saved;
   if (s && S.profileId && s.arm !== msdArm()) { MSD.saved = null; msdSave(); if (MSD.open) msdClose(); return; }
   if (!MSD.open || !s) return;
+  // Hand placement is permitted only while current, positive torque-off evidence exists. A saved
+  // acknowledgement is not physical evidence; fail over to the support/power-off sequence immediately.
+  if (s.variant === 'manual' && msEvidence().torque !== 'off') {
+    s.variant = 'power';
+    delete s.checks.place;
+    s.evidenceLost = true;
+    msdSave();
+  }
   const steps = MSD_STEPS[s.variant];
   $('msd-preface').hidden = s.variant !== 'power';
+  if (s.variant === 'power') setText($('msd-preface'), t(s.evidenceLost ? 'msd.evidence_lost' : 'msd.preface'));
   const list = $('msd-steps');
   if (list.dataset.variant !== s.variant) {
     list.dataset.variant = s.variant;

@@ -821,11 +821,14 @@ const ctx = {{
   t: (k) => k,
   LANG: 'en',
   S: {{}},
+  msRefusals: [],
+  msNoteRefusal: (reply) => ctx.msRefusals.push(reply),
   opRefused: () => {{}},
   formatWorkspaceViolation: () => '',
   wsEdgeAndDir: () => ({{ edge: '' }}),
   formatWsDist: () => '',
   performance: {{ now: () => 0 }},
+  window: {{ addEventListener() {{}} }},
   setTimeout, clearTimeout,
 }};
 vm.runInNewContext(coreSrc, ctx);
@@ -840,6 +843,9 @@ if (dupCount !== 1) {{
 const r2 = ctx.rpcError({sep});
 if (!r2.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
   throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
+}}
+if (ctx.msRefusals.length !== 2 || ctx.msRefusals[0].code !== 'MOTOR_TIMEOUT_UNSET' || ctx.msRefusals[1].joints[0] !== 'joint_2') {{
+  throw new Error('rpcError did not forward both refusal inputs to msNoteRefusal: ' + JSON.stringify(ctx.msRefusals));
 }}
 if (!safetySrc.includes('MOTOR_TIMEOUT_UNSET')) {{
   throw new Error('safety.js must explicitly handle MOTOR_TIMEOUT_UNSET enable failure toast');
