@@ -7,6 +7,7 @@ use crate::transport::{DriverClock, MockClock, TransportError};
 use super::super::codec::{build_sync_write_positions, calculate_checksum};
 use super::super::line_shapes::EchoMode;
 use super::super::table::INST_SYNC_READ;
+use super::super::line_shapes::QuarantineReason;
 use super::*;
 
 const IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];

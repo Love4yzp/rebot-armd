@@ -212,7 +212,7 @@ fn pty_line_enforces_goal_echo_interlock_and_62b_pose_ceiling() {
     use armd::driver::rt_contract::ReleaseIo;
     use armd::protocol::feetech::testing_line::{
         ClosureOutcome, EchoMode, FenceSources, Line, PumpBudget, RxSinkBuf, Tx, TxClass, TxFence,
-        TxRefusal, TxRequest, DEFAULT_BYTE_CEILING,
+        TxRefusal, TxRequest, WriteClosure, DEFAULT_BYTE_CEILING,
     };
     use armd::protocol::feetech::{
         build_sync_read, build_sync_write_positions, calculate_checksum, REG_PRESENT_POSITION,
@@ -263,6 +263,7 @@ fn pty_line_enforces_goal_echo_interlock_and_62b_pose_ceiling() {
     master.write_all(&sent).unwrap();
     let drained = line.pump_bounded(PumpBudget { max_probes: 8, deadline: Instant::now() + Duration::from_millis(200), allow_bounded_wait: true }, &mut sink, &mut || true).unwrap();
     assert!(drained.echo_complete && drained.saw_empty);
+    assert!(matches!(line.close_write(None), WriteClosure::Clean { .. }));
     let opened = line.tx_exchange(mk_req(TxClass::PoseRead, true), &pose, &TxFence::NONE, &srcs);
     assert!(matches!(opened.tx, Tx::Proven { .. }) && opened.total_wire_bytes == 62);
     let mut req_rx = [0u8; 14];
@@ -278,6 +279,6 @@ fn pty_line_enforces_goal_echo_interlock_and_62b_pose_ceiling() {
     master.write_all(&wire).unwrap();
     let mut psink = RxSinkBuf::new(Instant::now());
     let pumped = line.pump_bounded(PumpBudget { max_probes: 17, deadline: Instant::now() + Duration::from_millis(300), allow_bounded_wait: true }, &mut psink, &mut || true).unwrap();
-    assert!(pumped.saw_empty && pumped.exchange_complete && psink.as_slice().len() == 6);
+    assert!(pumped.saw_empty && pumped.exchange_complete && psink.as_slice().len() == 6, "{pumped:?}");
     assert_eq!(line.close_exchange(Some(Instant::now() + Duration::from_millis(50))).outcome, ClosureOutcome::CleanComplete);
 }

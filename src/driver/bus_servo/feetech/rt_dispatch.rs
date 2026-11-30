@@ -52,10 +52,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
             }
             (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
-                let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
-                self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
-                self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
-                self.cached_states[axis].temperature = feetech::raw_to_temperature(frame.params[7]);
+                self.rt_apply_ancillary_telemetry(axis, frame);
                 ancillary_at[axis] = (frame.error == 0).then_some(at);
             }
             _ => {}
@@ -84,6 +81,10 @@ impl<T: Transport> FeetechArmDriver<T> {
                 else { self.rt_apply_pose2_reply(axis, frame.error, [frame.params[0], frame.params[1]], frame.rx_at, frame.req_started_at); }
             }
             (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
+                self.motor_status[axis] |= frame.error;
+                if !frame.late { self.rt_apply_ancillary_telemetry(axis, frame); }
+            }
+            (Some(TxClass::AncillaryRead), Some(ExchangeKind::BaselinePositionRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
                 if frame.late { self.motor_status[axis] |= frame.error; } else {
                     let mut params = [0; 8];
                     params.copy_from_slice(&frame.params[..8]);
@@ -97,6 +98,13 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             _ => {}
         }
+    }
+
+    fn rt_apply_ancillary_telemetry(&mut self, axis: usize, frame: &RxFrame) {
+        let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
+        self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
+        self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
+        self.cached_states[axis].temperature = feetech::raw_to_temperature(frame.params[7]);
     }
 
     fn rt_apply_torque_withdrawal(&mut self, axis: usize, raw: u8) {

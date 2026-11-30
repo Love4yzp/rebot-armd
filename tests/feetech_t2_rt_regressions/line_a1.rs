@@ -14,14 +14,14 @@ const IDS6: [u8; 6] = [1, 2, 3, 4, 5, 6];
 struct Chunk { at: Instant, buf: [u8; 64], len: usize }
 struct WireFakeState {
     torque_on: [bool; 6], tx_calls: usize, tx_accepted: usize, chunks: [Option<Chunk>; 24],
-    tx_outq: Option<usize>, write_delay: Duration, short_write: Option<usize>, trip_fence: bool,
+    tx_outq: Option<usize>, write_delay: Duration, short_write: Option<usize>, trip_fence: bool, rx_fault: bool, queue_probe_delay: Duration,
 }
 #[derive(Clone)]
 struct WireFake { clock: Arc<Clock>, state: Arc<Mutex<WireFakeState>>, abort: Arc<AtomicBool> }
 
 impl WireFake {
     fn new(torque_on: [bool; 6]) -> Self {
-        Self { clock: Arc::new(Clock::default()), abort: Arc::new(AtomicBool::new(false)), state: Arc::new(Mutex::new(WireFakeState { torque_on, tx_calls: 0, tx_accepted: 0, chunks: [None; 24], tx_outq: Some(0), write_delay: Duration::ZERO, short_write: None, trip_fence: false })) }
+        Self { clock: Arc::new(Clock::default()), abort: Arc::new(AtomicBool::new(false)), state: Arc::new(Mutex::new(WireFakeState { torque_on, tx_calls: 0, tx_accepted: 0, chunks: [None; 24], tx_outq: Some(0), write_delay: Duration::ZERO, short_write: None, trip_fence: false, rx_fault: false, queue_probe_delay: Duration::ZERO })) }
     }
     fn now(&self) -> Instant { self.clock.now() }
     fn advance(&self, d: Duration) { self.clock.inner.advance(d); }
@@ -44,7 +44,11 @@ impl Transport for WireFake {
     fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone()) }
     fn supports_bounded_io(&self) -> bool { true }
     fn tx_wire_budget(&self, len: usize) -> Duration { Duration::from_micros(700 + (len as u64) * 10) }
-    fn tx_outq_bytes(&self) -> Option<usize> { self.state.lock().unwrap().tx_outq }
+    fn tx_outq_bytes(&self) -> Option<usize> {
+        let mut state = self.state.lock().unwrap();
+        self.advance(std::mem::take(&mut state.queue_probe_delay));
+        state.tx_outq
+    }
     fn write_bounded_fenced(&mut self, buf: &[u8], deadline: Instant, check: &mut dyn FnMut() -> bool) -> Result<(), BoundedIoError> {
         let mut st = self.state.lock().unwrap();
         st.tx_calls += 1;
@@ -62,6 +66,7 @@ impl Transport for WireFake {
     }
     fn try_read_nonblocking(&mut self, out: &mut [u8]) -> Result<usize, BoundedIoError> {
         let (now, mut st) = (self.now(), self.state.lock().unwrap());
+        if std::mem::take(&mut st.rx_fault) { return Err(BoundedIoError::TransportFault("injected RX fault")); }
         let Some(mut ch) = st.chunks[0] else { return Ok(0); };
         if ch.at > now { return Ok(0); }
         let n = ch.len.min(out.len());
@@ -152,9 +157,13 @@ fn a1_pre_tx_byte_ceiling_and_banned_shapes_reject_with_zero_writes() {
 
 #[test]
 fn a1_goal_echo_and_queue_interlock_blocks_rx_tx_across_releases_until_exact_drain() {
-    let (fake, mut line) = setup([true; 6], EchoMode::Required, 18);
+    let (fake, mut line) = setup([true; 6], EchoMode::Required, 50);
     let (goal, pose, auth) = (goal_pkt(&IDS6, 2048), sr(&IDS6, REG_PRESENT_POSITION, 2), sr(&IDS6, REG_TORQUE_ENABLE, 1));
-    assert_eq!((tx_ok(&mut line, &fake, TxClass::Hold, false, &goal), line.pending_echo_remaining()), (26, 26));
+    let mut request = req(&fake, TxClass::Hold, false, 4);
+    request.close_deadline = Some(fake.now() + Duration::from_millis(50));
+    let tx = line.tx_exchange(request, &goal, &TxFence::NONE, &fake.sources());
+    assert!(matches!(tx.tx, Tx::Proven { .. }));
+    assert_eq!((tx.total_wire_bytes, line.pending_echo_remaining()), (26, 26));
     tx_ref(&mut line, &fake, TxClass::PoseRead, true, &pose, TxRefusal::EchoPending);
     line.end_release(); fake.advance(Duration::from_millis(20)); line.begin_release(fake.release(2, 3, 64, 18));
     let mut sink = RxSinkBuf::new(fake.now());
@@ -171,6 +180,8 @@ fn a1_goal_echo_and_queue_interlock_blocks_rx_tx_across_releases_until_exact_dra
     assert_eq!(fake.state.lock().unwrap().tx_calls, 1);
     fake.state.lock().unwrap().tx_outq = Some(0);
     assert!(pump(&mut line, 2, fake.now() + Duration::from_millis(5), false, &mut sink).saw_empty);
+    tx_ref(&mut line, &fake, TxClass::PoseRead, true, &pose, TxRefusal::ExchangeOpen);
+    assert!(matches!(line.close_write(None), WriteClosure::Clean { .. }));
     assert_eq!(tx_ok(&mut line, &fake, TxClass::PoseRead, true, &pose), 62);
     tx_ref(&mut line, &fake, TxClass::AuthorityRead, true, &auth, TxRefusal::ExchangeOpen);
     let mut wire = pose.clone();
@@ -389,4 +400,245 @@ fn a1_adapter_exact_class_dispatch_isolates_pose2_authority_and_lock_sinks() {
     let mut seq_after = [TorqueEvidence::UNKNOWN; 2];
     drv.rt_ext().unwrap().torque_evidence_into(&mut seq_after);
     assert_eq!((seq_after[0].reads, seq_after[0].state), (seq_before[0].reads, seq_before[0].state));
+}
+
+#[test]
+fn a1_cached_empty_cannot_credit_a_missing_reply() {
+    let (fake, mut line) = setup([false; 6], EchoMode::Absent, 20);
+    let q = fake.now();
+    let packet = sr(&[1], REG_TORQUE_ENABLE, 1);
+    tx_ok(&mut line, &fake, TxClass::AuthorityRead, true, &packet);
+    fake.advance(Duration::from_millis(2));
+    let end = q + Duration::from_millis(15);
+    let mut sink = RxSinkBuf::new(q);
+    assert!(pump(&mut line, 4, end, false, &mut sink).saw_empty);
+    fake.enqueue(q + Duration::from_millis(12), &sframe(1, 0x04, &[0]));
+    fake.advance(Duration::from_millis(13));
+    assert_eq!(
+        line.close_exchange(None).outcome,
+        ClosureOutcome::Quarantined(QuarantineReason::TruncatedWindow)
+    );
+}
+
+#[test]
+fn a1_io_stop_does_not_shorten_the_missing_reply_window() {
+    let (fake, mut line) = setup([false; 6], EchoMode::Absent, 20);
+    let q = fake.now();
+    let cutoff = q + Duration::from_millis(10);
+    let mut request = req(&fake, TxClass::AuthorityRead, true, 4);
+    request.close_deadline = Some(cutoff);
+    let packet = sr(&[1, 2], REG_TORQUE_ENABLE, 1);
+    assert!(matches!(
+        line.tx_exchange(request, &packet, &TxFence::NONE, &fake.sources()).tx,
+        Tx::Proven { .. }
+    ));
+    fake.enqueue(q + Duration::from_millis(2), &sframe(1, 0x04, &[0]));
+    let mut sink = RxSinkBuf::new(q);
+    pump(&mut line, 8, q + Duration::from_millis(15), true, &mut sink);
+    let closure = line.close_exchange(None);
+    assert_eq!(
+        (closure.outcome, closure.missing_mask, fake.now()),
+        (ClosureOutcome::Quarantined(QuarantineReason::TruncatedWindow), 2, cutoff)
+    );
+    assert!(sink.as_slice()[0].attributed);
+    assert_eq!(sink.as_slice()[0].error, 0x04);
+}
+
+#[test]
+fn a1_on_time_goal_with_late_echo_blocks_all_further_pose_writes() {
+    for (via_adapter, roll_release) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (fake, mut line) = setup([true; 6], EchoMode::Required, if roll_release { 6 } else { 30 });
+        let q = fake.now();
+        let mut request = req(&fake, TxClass::Hold, false, 4);
+        request.close_deadline = Some(q + Duration::from_millis(if roll_release { 18 } else { 6 }));
+        let goal = goal_pkt(&IDS6, 2048);
+        let tx = if via_adapter {
+            line.tx_rt(TxClass::Hold, &goal, &TxFence::NONE, &fake.sources(), request.close_deadline, false)
+        } else {
+            line.tx_exchange(request, &goal, &TxFence::NONE, &fake.sources()).tx
+        };
+        assert!(matches!(tx, Tx::Proven { at } if at <= request.tx_deadline));
+        fake.enqueue(q + Duration::from_millis(7), &goal);
+        if roll_release {
+            line.end_release();
+            fake.advance(Duration::from_millis(7));
+            line.begin_release(fake.release(2, 3, 64, 30));
+        }
+        pump(&mut line, 8, q + Duration::from_millis(8), true, &mut RxSinkBuf::new(q));
+        fake.advance(Duration::from_millis(2));
+        let closure = line.close_write(None);
+        fake.state.lock().unwrap().torque_on = [false; 6];
+        for class in [TxClass::Hold, TxClass::Motion, TxClass::TorqueOn] {
+            tx_ref(&mut line, &fake, class, false, &goal, TxRefusal::Quarantine);
+        }
+        let state = fake.state.lock().unwrap();
+        assert_eq!((state.tx_calls, state.torque_on), (1, [false; 6]));
+        assert_eq!(closure, WriteClosure::Quarantined(QuarantineReason::ClosureDeadlineExceeded));
+    }
+}
+
+#[test]
+fn a1_rx_fault_retires_candidate_and_keeps_attributed_off() {
+    let (fake, mut line) = setup([false; 6], EchoMode::Absent, 20);
+    let q = fake.now();
+    tx_ok(&mut line, &fake, TxClass::AuthorityRead, true, &sr(&[1, 2], REG_TORQUE_ENABLE, 1));
+    fake.advance(Duration::from_millis(2));
+    fake.enqueue(fake.now(), &sframe(1, 0x04, &[0]));
+    let mut sink = RxSinkBuf::new(q);
+    pump(&mut line, 1, q + Duration::from_millis(15), false, &mut sink);
+    fake.state.lock().unwrap().rx_fault = true;
+    let result = line.pump_bounded(
+        PumpBudget { max_probes: 4, deadline: q + Duration::from_millis(15), allow_bounded_wait: true },
+        &mut sink,
+        &mut || true,
+    );
+    assert!(matches!(result, Err(BoundedIoError::TransportFault("injected RX fault"))));
+    assert!(line.is_quarantined() && !line.has_exchange());
+    let closure = line.close_exchange(None);
+    assert_eq!(closure.outcome, ClosureOutcome::Quarantined(QuarantineReason::RxFault));
+    assert_eq!((closure.timely_mask, closure.missing_mask), (1, 2));
+    let frame = sink.as_slice()[0];
+    assert_eq!((frame.attributed, frame.error, frame.params[0]), (true, 0x04, 0));
+    fake.advance(Duration::from_millis(47));
+    intake(&mut line, &fake, 2, 20);
+    assert!(line.is_quarantined());
+    fake.advance(Duration::from_millis(1));
+    intake(&mut line, &fake, 3, 20);
+    assert!(!line.is_quarantined());
+}
+
+#[test]
+fn a1_six_axis_baseline_poll_and_strict_entry_points() {
+    let bus = Bus::new(true);
+    let mut driver = driver_with_ids(&bus, true, IDS6.to_vec());
+    begin(&mut driver, &bus, 1);
+    finish(&mut driver, &bus);
+    assert_eq!(driver.feedback_seqs(), vec![1; 6]);
+    assert_eq!(bus.wire.lock().unwrap().pose_reads, 6);
+
+    let (fake, mut line) = setup([false; 6], EchoMode::Absent, 20);
+    for (class, packet, bytes, ceiling) in [
+        (TxClass::AncillaryRead, sr(&IDS6, REG_PRESENT_POSITION, 8), 98, 56),
+        (TxClass::TorqueRead, sr(&IDS6, REG_TORQUE_ENABLE, 3), 68, 56),
+    ] {
+        let refusal = TxRefusal::ByteCeilingExceeded { bytes, ceiling };
+        tx_ref(&mut line, &fake, class, true, &packet, refusal);
+        assert_eq!(
+            line.tx_rt(class, &packet, &TxFence::NONE, &fake.sources(), None, true),
+            Tx::NotSent(refusal)
+        );
+    }
+    assert_eq!(fake.state.lock().unwrap().tx_calls, 0);
+}
+
+#[test]
+fn a1_ancillary_frame_cannot_refresh_pose_sequence_age_or_rest() {
+    let bus = Bus::new(true);
+    let mut driver = driver_with_ids(&bus, true, vec![ID]);
+    let mut frame = RxFrame::empty(bus.clock.now());
+    frame.id = ID;
+    frame.attributed = true;
+    frame.target_index = Some(0);
+    frame.req_started_at = Some(frame.rx_at);
+    frame.tx_class = Some(TxClass::PoseRead);
+    frame.exchange_kind = Some(ExchangeKind::PoseRead);
+    frame.request_register = Some(REG_PRESENT_POSITION);
+    frame.params_len = 2;
+    frame.request_params_len = 2;
+    frame.params[..2].copy_from_slice(&2100u16.to_le_bytes());
+    driver.testing_apply_attributed_frame(&frame);
+    let position = driver.fresh_measured_position_for(0, Duration::from_secs(1));
+    let mut rest_positions = [0.0; armd::rt_core::mailbox::MAX_DOF];
+    rest_positions[0] = position.unwrap();
+    driver.set_stopped_disable_gate(StoppedDisableGate {
+        safety_stopped: Arc::new(AtomicBool::new(true)),
+        has_resting_pose: true,
+        arm_joints: [0; armd::rt_core::mailbox::MAX_DOF],
+        arm_joints_len: 1,
+        rest_positions,
+        rest_pose_tolerance_rad: 0.05,
+    });
+    let seq = driver.feedback_seqs();
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
+    bus.clock.inner.advance(Duration::from_millis(5));
+    frame.rx_at = bus.clock.now();
+    frame.req_started_at = Some(frame.rx_at);
+    frame.tx_class = Some(TxClass::AncillaryRead);
+    frame.exchange_kind = Some(ExchangeKind::AncillaryRead);
+    frame.params_len = 8;
+    frame.request_params_len = 8;
+    frame.params[..2].copy_from_slice(&2300u16.to_le_bytes());
+    frame.params[7] = 31;
+    frame.error = 0x04;
+    driver.testing_apply_attributed_frame(&frame);
+    assert_eq!(driver.motor_status[0], 0x04);
+    assert_eq!(driver.fresh_measured_position_for(0, Duration::from_secs(1)), position);
+    assert_eq!(driver.feedback_seqs(), seq);
+    assert_eq!(driver.feedback_ages(), vec![Some(Duration::from_millis(5))]);
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
+}
+
+#[test]
+fn a1_strict_queue_proof_must_return_before_close_deadline() {
+    let (fake, mut line) = setup([true; 6], EchoMode::Absent, 30);
+    let q = fake.now();
+    let goal = goal_pkt(&IDS6, 2048);
+    tx_ok(&mut line, &fake, TxClass::Hold, false, &goal);
+    fake.advance(Duration::from_millis(2));
+    let mut sink = RxSinkBuf::new(q);
+    assert!(pump(&mut line, 4, q + Duration::from_millis(18), false, &mut sink).saw_empty);
+    fake.state.lock().unwrap().queue_probe_delay = Duration::from_millis(17);
+    assert_eq!(
+        line.close_write(None),
+        WriteClosure::Quarantined(QuarantineReason::ClosureDeadlineExceeded)
+    );
+    assert!(line.is_quarantined());
+}
+
+#[test]
+fn a1_baseline_read_uses_write_acceptance_and_legacy_quiet() {
+    let fake = WireFake::new([false; 6]);
+    let mut line = Line::new(fake.clone());
+    line.set_echo_mode(EchoMode::Required);
+    line.begin_release(fake.release(1, 3, 64, 50));
+    let q = fake.now();
+    let mut sink = RxSinkBuf::new(q);
+    assert!(line.pump_rt(&mut sink).unwrap().saw_empty);
+    fake.state.lock().unwrap().write_delay = Duration::from_millis(2);
+    let packet = sr(&IDS6, REG_TORQUE_ENABLE, 3);
+    let accepted = q + Duration::from_millis(2);
+    assert_eq!(
+        line.tx_rt(TxClass::TorqueRead, &packet, &TxFence::NONE, &fake.sources(), None, true),
+        Tx::Proven { at: accepted }
+    );
+    fake.advance(Duration::from_millis(29));
+    fake.enqueue(fake.now(), &sframe(1, 0, &[0, 0, 0]));
+    assert!(line.pump_rt(&mut sink).unwrap().saw_empty);
+    assert_eq!(sink.as_slice()[0].req_started_at, Some(accepted));
+    line.finish_exchange(false);
+    assert!(line.is_quarantined());
+    fake.advance(Duration::from_millis(20));
+    line.begin_release(fake.release(2, 3, 64, 20));
+    assert!(line.pump_rt(&mut sink).unwrap().saw_empty);
+    assert!(!line.is_quarantined());
+}
+
+#[test]
+fn a1_strict_adapter_preserves_hold_reserve_and_protective_bypass() {
+    let (fake, mut line) = setup([true; 6], EchoMode::Absent, 6);
+    let sources = fake.sources();
+    fake.advance(Duration::from_millis(5));
+    assert_eq!(
+        line.tx_rt(TxClass::Motion, &goal_pkt(&[1], 2048), &TxFence::NONE, &sources, None, false),
+        Tx::NotSent(TxRefusal::NoBudget)
+    );
+    assert_eq!(fake.state.lock().unwrap().tx_calls, 0);
+
+    fake.advance(Duration::from_millis(1));
+    let protective = toff_pkt(&[1], 0);
+    assert!(matches!(
+        line.tx_rt(TxClass::TorqueOffProtective, &protective, &TxFence::NONE, &sources, None, false),
+        Tx::Proven { .. }
+    ));
+    assert_eq!(fake.state.lock().unwrap().tx_calls, 1);
 }

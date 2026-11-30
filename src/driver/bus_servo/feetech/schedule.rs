@@ -8,8 +8,7 @@ use crate::transport::{BoundedIoError, Transport};
 use super::codec::write_sync_read_slice;
 use super::line::{Line, MAX_PACKET};
 use super::line_shapes::{
-    ClosureOutcome, ExchangeClosure, LineTxOutcome, PumpBudget, QuarantineReason, TxRequest,
-    WriteClosure,
+    ClosureOutcome, ExchangeClosure, LineTxOutcome, PumpBudget, TxRequest, WriteClosure,
 };
 use super::line_types::{FenceSources, RxSinkBuf, Tx, TxClass, TxFence};
 use super::table::{INST_SYNC_WRITE, REG_GOAL_POSITION, REG_PRESENT_POSITION, REG_TORQUE_ENABLE};
@@ -234,13 +233,11 @@ impl Slot {
         );
         let mut frames = RxSinkBuf::new(line.clock_now());
         let (closure, error) = if matches!(tx.tx, Tx::Proven { .. }) && !tx.overran_closure {
-            let natural_end = tx.started_at + READ_WINDOW;
-            let deadline = cutoff.min(natural_end);
             let clock = line.transport().clock();
             let pumped = line.pump_bounded(
                 PumpBudget {
                     max_probes: READ_PROBES,
-                    deadline,
+                    deadline: cutoff,
                     allow_bounded_wait: true,
                 },
                 &mut frames,
@@ -255,17 +252,6 @@ impl Slot {
                     )
                 },
             );
-            // A pump error, exhausted probe allotment or a fenced drain cannot establish closure.
-            if !pumped
-                .as_ref()
-                .is_ok_and(|out| out.saw_empty && !out.fenced && !out.budget_exhausted)
-            {
-                line.quarantine(line.clock_now(), QuarantineReason::UnprovenDrain);
-            } else if natural_end > cutoff
-                && line.exchange.as_ref().is_some_and(|ex| ex.remaining != 0)
-            {
-                line.quarantine(line.clock_now(), QuarantineReason::TruncatedWindow);
-            }
             (Some(line.close_exchange(Some(cutoff))), pumped.err())
         } else {
             (None, None)

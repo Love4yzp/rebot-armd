@@ -30,13 +30,13 @@ impl EchoMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum ExchangeKind { AuthorityRead = 1, PoseRead = 2, AncillaryRead = 3, TorqueRead = 4, LockRead = 5, LockWrite = 6, Ping = 7, OtherRead = 8 }
+pub enum ExchangeKind { AuthorityRead = 1, PoseRead = 2, AncillaryRead = 3, TorqueRead = 4, LockRead = 5, LockWrite = 6, Ping = 7, OtherRead = 8, BaselinePositionRead = 9 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuarantineReason {
     EchoMismatch, PartialOrMissingEcho, ForeignActivity, SurplusOrUnexpectedFrame, ParserNotAtBoundary,
     UnprovenDrain, TxQueueNotEmpty, WireNotSettled, TruncatedWindow, ClosureDeadlineExceeded,
-    ShortWrite, Reopened, ExchangeFailed,
+    ShortWrite, Reopened, ExchangeFailed, RxFault,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +92,7 @@ pub(super) fn validate_tx_packet(class: TxClass, packet: &[u8], expect_reply: bo
     match class {
         TxClass::AuthorityRead => validate_sync_read(class, ExchangeKind::AuthorityRead, id, op, params, REG_TORQUE_ENABLE, |l| l == 1, DEFAULT_BYTE_CEILING, true, None),
         TxClass::PoseRead => validate_sync_read(class, ExchangeKind::PoseRead, id, op, params, REG_PRESENT_POSITION, |l| l == 2, ABSOLUTE_BYTE_CEILING, true, None),
+        TxClass::AncillaryRead if !strict_byte_gate => validate_sync_read(class, ExchangeKind::BaselinePositionRead, id, op, params, REG_PRESENT_POSITION, |l| l == 8, DEFAULT_BYTE_CEILING, false, None),
         TxClass::AncillaryRead => validate_sync_read(class, ExchangeKind::AncillaryRead, id, op, params, REG_PRESENT_POSITION, |l| l == 8, DEFAULT_BYTE_CEILING, true, None),
         TxClass::TorqueRead => validate_sync_read(class, ExchangeKind::TorqueRead, id, op, params, REG_TORQUE_ENABLE, |l| LENGTHS.contains(&l), DEFAULT_BYTE_CEILING, strict_byte_gate, strict_byte_gate.then_some(MAX_TRANSITION_GROUP_IDS)),
         TxClass::Read => validate_generic_read(id, op, params, expect_reply),

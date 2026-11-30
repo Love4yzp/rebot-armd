@@ -30,7 +30,11 @@ pub struct Line<T: Transport> {
     pub(super) staged_cutoff: Option<Instant>,
     hold_owed: bool,
     pub(super) echo_mode: EchoMode,
-    pub(super) strict_byte_gate: bool,
+    strict_byte_gate: bool,
+    pending_write_close: bool,
+    pub(super) close_deadline: Option<Instant>,
+    // A drain before observation expiry cannot establish a missing reply.
+    pub(super) empty_probe_started_at: Option<Instant>,
     pub(super) exchange: Option<ExchangeSpec>,
     pub(super) last_retired: Option<ExchangeClosure>,
     pub(super) quarantine_attempt_since: Option<Instant>,
@@ -71,6 +75,9 @@ impl<T: Transport> Line<T> {
             hold_owed: false,
             echo_mode: EchoMode::Optional,
             strict_byte_gate: false,
+            pending_write_close: false,
+            close_deadline: None,
+            empty_probe_started_at: None,
             exchange: None,
             last_retired: None,
             quarantine_attempt_since: None,
@@ -167,17 +174,30 @@ impl<T: Transport> Line<T> {
     }
 
     pub fn is_quarantined(&self) -> bool {
-        self.quarantine_attempt_since.is_some()
+        self.quarantine_quiet_since.is_some()
     }
 
     pub fn finish_exchange(&mut self, completed_ok: bool) {
         if let Some(ex) = self.exchange.take() {
             if !completed_ok {
                 let now = self.clock_now();
-                self.record_retired(&ex, now, QuarantineReason::ExchangeFailed);
-                self.enter_quarantine(ex.started_at, now, QuarantineReason::ExchangeFailed);
+                if ex.explicit_close || self.strict_byte_gate {
+                    self.record_retired(&ex, now, QuarantineReason::ExchangeFailed);
+                    self.enter_quarantine(ex.started_at, now, QuarantineReason::ExchangeFailed);
+                } else {
+                    self.quarantine_baseline(now);
+                }
             }
         }
+    }
+
+    pub(super) fn quarantine_baseline(&mut self, now: Instant) {
+        self.exchange = None;
+        self.note_baseline_activity(now);
+    }
+
+    pub(super) fn note_baseline_activity(&mut self, now: Instant) {
+        self.quarantine_quiet_since = Some(now.max(self.wire_end_hi));
     }
 
     pub(super) fn quarantine(&mut self, at: Instant, reason: QuarantineReason) {
@@ -187,6 +207,9 @@ impl<T: Transport> Line<T> {
 
     pub(super) fn enter_quarantine(&mut self, attempt_start: Instant, at: Instant, reason: QuarantineReason) {
         if let Some(ex) = self.exchange.take() { self.record_retired(&ex, at, reason); }
+        self.pending_write_close = false;
+        self.close_deadline = None;
+        self.empty_probe_started_at = None;
         self.echo_len = 0;
         self.echo_matched = 0;
         self.used.rx_drained = false;
@@ -226,21 +249,34 @@ impl<T: Transport> Line<T> {
         expect_reply: bool,
     ) -> Tx {
         let now = self.clock_now();
+        let strict = self.strict_byte_gate;
+        let explicit_write_close = strict && !expect_reply && class != TxClass::TorqueOffProtective;
+        let close_deadline = self.release.filter(|_| explicit_write_close)
+            .map(|io| self.cutoff(io).min(caller_deadline.unwrap_or(io.tx_cutoff)));
+        let mut tx_deadline = caller_deadline.map_or(now + TX_WINDOW, |dl| dl.min(now + TX_WINDOW));
+        if explicit_write_close && class == TxClass::Motion {
+            if let Some(io) = self.release {
+                let cutoff = self.cutoff(io);
+                if cutoff.saturating_duration_since(now) <= HOLD_RESERVE {
+                    return Tx::NotSent(TxRefusal::NoBudget);
+                }
+                tx_deadline = tx_deadline.min(cutoff - HOLD_RESERVE);
+            }
+        }
         let req = TxRequest {
             class, expect_reply,
-            tx_deadline: caller_deadline.map_or(now + TX_WINDOW, |dl| dl.min(now + TX_WINDOW)),
-            close_deadline: None, positive_window: None,
+            tx_deadline,
+            close_deadline, positive_window: None,
             reply_window: expect_reply.then_some(REPLY_WINDOW),
             min_close_reserve: Duration::ZERO,
         };
-        let strict = self.strict_byte_gate;
-        self.submit_tx(req, packet, fence, sources, strict, !strict, false).tx
+        self.submit_tx(req, packet, fence, sources, strict, explicit_write_close).tx
     }
 
     #[allow(clippy::too_many_arguments)]
     fn submit_tx(
         &mut self, req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>,
-        strict_byte_gate: bool, allow_quarantined_torque_read: bool, explicit_close: bool,
+        strict_byte_gate: bool, explicit_close: bool,
     ) -> LineTxOutcome {
         let protective = req.class == TxClass::TorqueOffProtective;
         let now = self.clock_now();
@@ -249,7 +285,8 @@ impl<T: Transport> Line<T> {
             Err(refusal) => return not_sent(refusal, now, 0),
         };
         let total = validated.total_wire_bytes;
-        let deadline = match self.admit_tx(req, now, validated.exchange.as_ref(), allow_quarantined_torque_read) {
+        self.retire_overdue(now);
+        let deadline = match self.admit_tx(req, now, validated.exchange.as_ref(), strict_byte_gate) {
             Ok(deadline) => deadline,
             Err(refusal) => {
                 if refusal == TxRefusal::ShapeReuseGuard { self.spacing_skips = self.spacing_skips.saturating_add(1); }
@@ -280,13 +317,19 @@ impl<T: Transport> Line<T> {
         match self.transport.write_bounded_fenced(packet, deadline, &mut check_fence) {
             Ok(()) => {
                 mark_started(self, validated.exchange.as_ref());
-                self.record_accepted(req, packet, wire_budget, started_at, deadline, total, validated.exchange, protective, explicit_close)
+                self.record_accepted(req, packet, wire_budget, started_at, deadline, total, validated.exchange, protective, explicit_close, strict_byte_gate)
             }
             Err(BoundedIoError::ShortWrite { .. }) => {
                 mark_started(self, validated.exchange.as_ref());
                 let at = self.clock_now();
                 self.wire_end_hi = at + wire_budget;
-                self.enter_quarantine(started_at, at, QuarantineReason::ShortWrite);
+                if strict_byte_gate {
+                    self.enter_quarantine(started_at, at, QuarantineReason::ShortWrite);
+                } else {
+                    self.used.rx_drained = false;
+                    self.echo_len = 0;
+                    self.quarantine_baseline(at);
+                }
                 LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline: at > deadline, overran_closure: req.close_deadline.is_some_and(|cd| at > cd), total_wire_bytes: total }
             }
             Err(BoundedIoError::BudgetExhausted) => not_sent(TxRefusal::WouldNotFit, started_at, total),
@@ -295,7 +338,7 @@ impl<T: Transport> Line<T> {
         }
     }
 
-    fn admit_tx(&self, req: TxRequest, now: Instant, exchange: Option<&ValidatedExchange>, allow_q_torque: bool) -> Result<Instant, TxRefusal> {
+    fn admit_tx(&self, req: TxRequest, now: Instant, exchange: Option<&ValidatedExchange>, strict: bool) -> Result<Instant, TxRefusal> {
         let io = self.release.ok_or(TxRefusal::NoBudget)?;
         if !self.transport.supports_bounded_io() { return Err(TxRefusal::Io(BoundedIoError::Unsupported)); }
         let mut deadline = req.tx_deadline;
@@ -306,13 +349,15 @@ impl<T: Transport> Line<T> {
             if self.hold_owed && matches!(req.class, TxClass::Read | TxClass::Motion | TxClass::AuthorityRead | TxClass::PoseRead | TxClass::AncillaryRead) {
                 return Err(TxRefusal::HoldOwed);
             }
-            if self.is_quarantined() && !(allow_q_torque && req.class == TxClass::TorqueRead) { return Err(TxRefusal::Quarantine); }
+            if self.is_quarantined() && (strict || req.class != TxClass::TorqueRead) { return Err(TxRefusal::Quarantine); }
             if self.has_exchange() { return Err(TxRefusal::ExchangeOpen); }
             if self.echo_len != 0 { return Err(TxRefusal::EchoPending); }
-            if self.input_len != 0 || !self.used.rx_drained || now < self.wire_end_hi || self.transport.tx_outq_bytes() != Some(0) {
+            if self.input_len != 0 || !self.used.rx_drained
+                || (strict && (now < self.wire_end_hi || self.transport.tx_outq_bytes() != Some(0))) {
                 return Err(TxRefusal::QueueNotEmpty);
             }
-            if let Some(ex) = exchange.filter(|ex| ex.class != TxClass::TorqueRead) {
+            if self.pending_write_close { return Err(TxRefusal::ExchangeOpen); }
+            if let Some(ex) = exchange.filter(|ex| strict && ex.class != TxClass::TorqueRead) {
                 if self.last_len_start.get(usize::from(ex.params_len)).copied().flatten().is_some_and(|p| now.saturating_duration_since(p) < SHAPE_REUSE_GUARD) {
                     return Err(TxRefusal::ShapeReuseGuard);
                 }
@@ -332,15 +377,27 @@ impl<T: Transport> Line<T> {
     #[allow(clippy::too_many_arguments)]
     fn record_accepted(
         &mut self, req: TxRequest, packet: &[u8], wire_budget: Duration, started_at: Instant,
-        tx_deadline: Instant, total_wire_bytes: usize, exchange: Option<ValidatedExchange>, protective: bool, explicit_close: bool,
+        tx_deadline: Instant, total_wire_bytes: usize, exchange: Option<ValidatedExchange>, protective: bool, explicit_close: bool, strict: bool,
     ) -> LineTxOutcome {
         let at = self.clock_now();
-        let closed = self.is_quarantined() || self.has_exchange() || self.echo_len != 0 || self.input_len != 0;
+        let closed = self.is_quarantined() || self.has_exchange()
+            || (strict && (self.echo_len != 0 || self.pending_write_close)) || self.input_len != 0;
         let (overran_deadline, overran_closure) = (at > tx_deadline, req.close_deadline.is_some_and(|cd| at > cd));
-        self.last_retired = None;
+        if !protective { self.last_retired = None; }
+        self.pending_write_close = explicit_close && exchange.is_none();
+        self.close_deadline = req.close_deadline;
+        self.empty_probe_started_at = None;
         self.used.rx_drained = false;
         self.wire_end_hi = at + wire_budget;
         if protective && closed {
+            if !strict {
+                self.echo[..packet.len()].copy_from_slice(packet);
+                self.echo_len = packet.len();
+                if !self.is_quarantined() { self.quarantine_baseline(at); }
+                return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes };
+            }
+            self.pending_write_close = false;
+            self.close_deadline = None;
             self.echo_len = 0;
             self.echo_matched = 0;
             if !self.is_quarantined() { self.enter_quarantine(started_at, at, QuarantineReason::ForeignActivity); }
@@ -348,7 +405,7 @@ impl<T: Transport> Line<T> {
             return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes };
         }
         self.echo_matched = 0;
-        if self.echo_mode != EchoMode::Absent {
+        if !strict || self.echo_mode != EchoMode::Absent {
             self.echo[..packet.len()].copy_from_slice(packet);
             self.echo_len = packet.len();
         } else {
@@ -360,11 +417,24 @@ impl<T: Transport> Line<T> {
             return LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline: true, overran_closure: true, total_wire_bytes };
         }
         self.exchange = exchange.map(|ex| {
-            let mut expires = started_at + req.reply_window.unwrap_or(REPLY_WINDOW);
-            if let Some(cd) = req.close_deadline { expires = expires.min(cd); }
-            ExchangeSpec::from_validated(ex, started_at, req.positive_window.map(|w| started_at + w), expires, explicit_close)
+            let origin = if strict { started_at } else { at };
+            let expires = origin + req.reply_window.unwrap_or(REPLY_WINDOW);
+            ExchangeSpec::from_validated(ex, origin, req.positive_window.map(|w| origin + w), expires, explicit_close)
         });
         LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline, overran_closure: false, total_wire_bytes }
+    }
+
+    pub(super) fn retire_overdue(&mut self, now: Instant) -> bool {
+        if self.close_deadline.is_some_and(|deadline| now > deadline) {
+            self.quarantine(now, QuarantineReason::ClosureDeadlineExceeded);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn strict_rx(&self) -> bool {
+        self.strict_byte_gate || self.pending_write_close || self.quarantine_attempt_since.is_some()
+            || self.exchange.as_ref().is_some_and(|ex| ex.explicit_close)
     }
 
     fn record_retired(&mut self, ex: &ExchangeSpec, at: Instant, reason: QuarantineReason) {
@@ -386,8 +456,12 @@ impl<T: Transport> Line<T> {
     pub fn quarantine_reason(&self) -> Option<QuarantineReason> { self.quarantine_reason }
     pub fn mark_reopened(&mut self) { let now = self.clock_now(); self.enter_quarantine(now, now, QuarantineReason::Reopened); }
 
-    pub fn tx_exchange(&mut self, req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>) -> LineTxOutcome {
-        self.submit_tx(req, packet, fence, sources, true, false, true)
+    pub fn tx_exchange(&mut self, mut req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>) -> LineTxOutcome {
+        if let Some(io) = self.release.filter(|_| req.class != TxClass::TorqueOffProtective) {
+            let stop = self.cutoff(io);
+            req.close_deadline = Some(req.close_deadline.map_or(stop, |deadline| deadline.min(stop)));
+        }
+        self.submit_tx(req, packet, fence, sources, true, true)
     }
 
     fn clean_close_failure(&self, now: Instant, close_deadline: Option<Instant>) -> Option<QuarantineReason> {
@@ -407,24 +481,49 @@ impl<T: Transport> Line<T> {
         let Some(ex) = self.exchange.take() else {
             return ExchangeClosure { outcome: ClosureOutcome::NoActiveExchange, class: None, kind: None, started_at: None, closed_at: now, targets_mask: 0, timely_mask: 0, late_mask: 0, missing_mask: 0 };
         };
-        let reason = self.clean_close_failure(now, close_deadline).or_else(|| (ex.remaining != 0 && now < ex.expires_at).then_some(QuarantineReason::TruncatedWindow));
+        let deadline = self.take_close_deadline(close_deadline);
+        let truncated = ex.remaining != 0
+            && self.empty_probe_started_at.is_none_or(|probe| probe < ex.expires_at);
+        let reason = if truncated && deadline.is_some_and(|stop| stop <= ex.expires_at && now <= stop) {
+            Some(QuarantineReason::TruncatedWindow)
+        } else {
+            self.clean_close_failure(now, deadline)
+                .or_else(|| truncated.then_some(QuarantineReason::TruncatedWindow))
+        };
+        let closed_at = self.clock_now();
+        let reason = reason.or_else(|| deadline.filter(|&stop| closed_at > stop)
+            .map(|_| QuarantineReason::ClosureDeadlineExceeded));
         if let Some(reason) = reason {
-            self.enter_quarantine(ex.started_at, now, reason);
-            return self.closure_from(&ex, now, ClosureOutcome::Quarantined(reason));
+            self.enter_quarantine(ex.started_at, closed_at, reason);
+            return self.closure_from(&ex, closed_at, ClosureOutcome::Quarantined(reason));
         }
         let outcome = if ex.remaining == 0 {
             if ex.late_replied == 0 { ClosureOutcome::CleanComplete } else { ClosureOutcome::CleanCompleteLate }
         } else if ex.timely_replied != 0 || ex.late_replied != 0 { ClosureOutcome::CleanSubset } else { ClosureOutcome::CleanAllMissing };
-        self.closure_from(&ex, now, outcome)
+        self.closure_from(&ex, closed_at, outcome)
+    }
+
+    fn take_close_deadline(&mut self, caller: Option<Instant>) -> Option<Instant> {
+        self.close_deadline.take().into_iter().chain(caller).min()
     }
 
     pub fn close_write(&mut self, close_deadline: Option<Instant>) -> WriteClosure {
         let now = self.clock_now();
-        if let Some(reason) = self.clean_close_failure(now, close_deadline) {
-            self.enter_quarantine(self.last_tx_started_at.unwrap_or(now), now, reason);
+        if self.has_exchange() {
+            self.quarantine(now, QuarantineReason::ExchangeFailed);
+            return WriteClosure::Quarantined(QuarantineReason::ExchangeFailed);
+        }
+        let deadline = self.take_close_deadline(close_deadline);
+        let reason = self.clean_close_failure(now, deadline);
+        let closed_at = self.clock_now();
+        let reason = reason.or_else(|| deadline.filter(|&stop| closed_at > stop)
+            .map(|_| QuarantineReason::ClosureDeadlineExceeded));
+        self.pending_write_close = false;
+        if let Some(reason) = reason {
+            self.enter_quarantine(self.last_tx_started_at.unwrap_or(now), closed_at, reason);
             return WriteClosure::Quarantined(reason);
         }
-        WriteClosure::Clean { closed_at: now }
+        WriteClosure::Clean { closed_at }
     }
 }
 
