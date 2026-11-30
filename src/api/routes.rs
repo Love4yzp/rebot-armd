@@ -828,7 +828,7 @@ mod tests {
     async fn motor_settings_rest_refusals_keep_the_request_epoch() {
         use tower::ServiceExt;
 
-        for code in ["MOTOR_TIMEOUT_UNSET", "ARM_NOT_AT_RESTING_POSE"] {
+        for code in ["MOTOR_TIMEOUT_UNSET", "ARM_NOT_AT_RESTING_POSE", "ENABLE_FAILED"] {
             let supervisor = Arc::new(ArmSupervisor::new(crate::model::ArmConfig::rebot_dm()));
             let ingress_epoch = supervisor.estop_epoch();
             let router = gate_rest_router(
@@ -838,7 +838,14 @@ mod tests {
                         tokio::task::yield_now().await;
                         let ticket = supervisor.begin_e_stop_checked();
                         supervisor.finish_e_stop_checked(ticket).await.unwrap();
-                        rest::ApiError(StatusCode::CONFLICT, "test refusal".into(), code.into())
+                        let err = rest::ApiError(StatusCode::CONFLICT, "test refusal".into(), code.into());
+                        if code == "ENABLE_FAILED" {
+                            err.with_ctrl_mode_readback_mismatch(
+                                crate::driver::CtrlModeReadbackMismatchInfo::new(6, 4, 2),
+                            )
+                        } else {
+                            err
+                        }
                     }
                 })),
                 supervisor.clone(),

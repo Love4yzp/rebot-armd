@@ -234,23 +234,40 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    /// `MOTOR_TIMEOUT_UNSET`, or `ENABLE_FAILED` with a typed J7 `ctrl_mode_readback_mismatch`:
+    /// stamped with the request's epoch on REST and WS.
+    pub fn is_typed_motor_settings_refusal(&self) -> bool {
+        match self.code.as_deref() {
+            Some("MOTOR_TIMEOUT_UNSET") => true,
+            Some("ENABLE_FAILED") => self
+                .details
+                .as_deref()
+                .is_some_and(|d| d.get("ctrl_mode_readback_mismatch").is_some()),
+            _ => false,
+        }
+    }
+}
+
 tokio::task_local! {
     pub(super) static REST_REQUEST_EPOCH: u64;
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // Typed motor-settings refusals carry the request's epoch so clients drop stale ones.
+        let epoch_id = if self.code.as_deref() == Some("ARM_NOT_AT_RESTING_POSE")
+            || self.is_typed_motor_settings_refusal()
+        {
+            REST_REQUEST_EPOCH.try_with(|epoch| *epoch).ok()
+        } else {
+            None
+        };
         let (constraint_id, geometry_id, violation_phase, reason) = match self.workspace_violation {
             Some(d) => (d.constraint_id, d.geometry_id, d.violation_phase, d.reason),
             None => (None, None, None, None),
         };
         let retry_after_s = self.retry_after_s;
-        let epoch_id = match self.code.as_deref() {
-            Some("ARM_NOT_AT_RESTING_POSE" | "MOTOR_TIMEOUT_UNSET") => {
-                REST_REQUEST_EPOCH.try_with(|epoch| *epoch).ok()
-            }
-            _ => None,
-        };
         let body = Json(ApiErrorResponse {
             error: self.error,
             epoch_id,

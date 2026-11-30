@@ -266,20 +266,42 @@ impl super::ArmSupervisor {
         if obs.epoch_id != self.estop_epoch() {
             return false;
         }
-        let elapsed_ms = ((self.observation_elapsed() - obs.timestamp) * 1000.0) as u64;
-        let feedback_age = obs
-            .feedback_age_ms
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|age| *age <= 250)
-            .max()
-            .unwrap_or_default();
         // Avoid delivering expired positive evidence as a newly received cockpit frame.
         (settings.torque_evidence == MotorSettingsTorqueEvidence::Unknown
             && settings.rest_evidence == MotorSettingsRestEvidence::Unknown)
-            || elapsed_ms.saturating_add(feedback_age) <= 250
+            || self.motor_settings_publish_age_ms(obs) <= MOTOR_SETTINGS_EVIDENCE_MS
     }
+
+    /// Feedback age at publish time: time since the observation plus its oldest fresh joint sample.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn motor_settings_publish_age_ms(&self, obs: &ArmObservation) -> u64 {
+        let elapsed_ms = ((self.observation_elapsed() - obs.timestamp).max(0.0) * 1000.0) as u64;
+        elapsed_ms.saturating_add(fresh_feedback_age_ms(obs))
+    }
+
+    /// Stamps `motor_settings.sample_age_ms` with the age at this send (WS writer).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stamp_motor_settings_publish_age(&self, obs: &mut ArmObservation) {
+        if obs.motor_settings.is_some() {
+            let age = self.motor_settings_publish_age_ms(obs);
+            if let Some(settings) = obs.motor_settings.as_mut() {
+                settings.sample_age_ms = Some(age);
+            }
+        }
+    }
+}
+
+/// armd's positive-evidence limit for torque and rest evidence (ms).
+pub(crate) const MOTOR_SETTINGS_EVIDENCE_MS: u64 = 250;
+
+fn fresh_feedback_age_ms(obs: &ArmObservation) -> u64 {
+    obs.feedback_age_ms
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|age| *age <= MOTOR_SETTINGS_EVIDENCE_MS)
+        .max()
+        .unwrap_or_default()
 }
 
 fn is_j7_position_force(config: &crate::model::ArmConfig) -> bool {
@@ -325,6 +347,7 @@ fn project_gate(
     use MotorSettingsRestoreGate as Gate;
     use MotorSettingsTorqueEvidence as Torque;
     let (placement, rest) = project_rest(sample);
+    result.sample_age_ms = Some(fresh_feedback_age_ms(obs));
     result.rest_placement = Some(placement);
     result.rest_evidence = rest;
     let fresh = obs.feedback_valid;
@@ -333,7 +356,7 @@ fn project_gate(
         && obs
             .feedback_age_ms
             .iter()
-            .all(|sample_age| sample_age.is_some_and(|ms| ms <= 250));
+            .all(|sample_age| sample_age.is_some_and(|ms| ms <= MOTOR_SETTINGS_EVIDENCE_MS));
     result.torque_evidence = if !torque_fresh || !obs.driver_capabilities.enable_feedback {
         Torque::Unknown
     } else if obs.enable_state == EnableState::Enabled {
@@ -354,6 +377,9 @@ fn project_gate(
         Gate::Busy
     } else if result.rest_evidence == Rest::Unknown || result.torque_evidence == Torque::Unknown {
         Gate::FeedbackStale
+    } else if matches!(placement.failing_check, Some(MotorSettingsRestFailure::Velocity { .. })) {
+        // Still settling after a motion or a hand placement: wait and retry, no manual placement.
+        Gate::Settling
     } else if result.rest_evidence == Rest::OffRest {
         Gate::OffRest
     } else if result.torque_evidence == Torque::On {

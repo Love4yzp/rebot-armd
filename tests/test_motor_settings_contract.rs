@@ -65,6 +65,7 @@ fn motor_settings_types_are_copy_and_fieldwise_clone_preserves_them() {
         torque_evidence: MotorSettingsTorqueEvidence::Off,
         rest_evidence: MotorSettingsRestEvidence::InEnvelope,
         last_sample_at_ms: Some(1_764_500_000_000),
+        sample_age_ms: Some(90),
         restore_target: Some(MotorSettingsRestoreTarget { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }),
         rest_placement: Some(MotorSettingsRestPlacement {
             in_range_mask: 0b0011_1111,
@@ -124,6 +125,7 @@ fn motor_settings_enum_spellings_match_spec() {
         (MotorSettingsRestoreGate::Stopped, "stopped"),
         (MotorSettingsRestoreGate::Busy, "busy"),
         (MotorSettingsRestoreGate::FeedbackStale, "feedback_stale"),
+        (MotorSettingsRestoreGate::Settling, "settling"),
         (MotorSettingsRestoreGate::OffRest, "off_rest"),
         (MotorSettingsRestoreGate::TorqueOn, "torque_on"),
         (MotorSettingsRestoreGate::Ready, "ready"),
@@ -172,6 +174,7 @@ fn motor_settings_rows_sorted_by_one_based_joint_bounded_and_compact_when_health
         torque_evidence: MotorSettingsTorqueEvidence::Off,
         rest_evidence: MotorSettingsRestEvidence::InEnvelope,
         last_sample_at_ms: Some(1_764_500_000_500),
+        sample_age_ms: None,
         restore_target: Some(MotorSettingsRestoreTarget { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }),
         rest_placement: None,
         rows,

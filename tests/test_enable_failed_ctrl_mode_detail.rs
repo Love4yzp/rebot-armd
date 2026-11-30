@@ -231,6 +231,8 @@ async fn executor_ws_enable_failed_j7_ctrl_mode_mismatch_and_absence_on_other_ca
         json!({"joint": 7, "expected": 4, "observed": 2}),
         "must carry 1-based J7 ctrl_mode_readback_mismatch: {rej_j7}"
     );
+    // The typed refusal is stamped with the request's epoch (the fault it raises may advance it).
+    assert_eq!(rej_j7["epoch_id"], json!(ep), "{rej_j7}");
     assert!(matches!(sup.observation().await.unwrap().safety_state, SafetyState::Fault(_)));
 
     // 3. Clear fault, disable/restore J7 via a clean Enable, then fail with a DIFFERENT

@@ -55,6 +55,8 @@ pub enum MotorSettingsRestoreGate {
     Stopped,
     Busy,
     FeedbackStale,
+    /// A joint is near folded rest but its velocity is above the rest limit: wait and retry.
+    Settling,
     OffRest,
     TorqueOn,
     Ready,
@@ -284,6 +286,8 @@ pub struct MotorSettingsObservation {
     pub torque_evidence: MotorSettingsTorqueEvidence,
     pub rest_evidence: MotorSettingsRestEvidence,
     pub last_sample_at_ms: Option<u64>,
+    /// Age of the oldest fresh joint feedback behind the torque/rest evidence when published (ms).
+    pub sample_age_ms: Option<u64>,
     pub restore_target: Option<MotorSettingsRestoreTarget>,
     pub rest_placement: Option<MotorSettingsRestPlacement>,
     pub rows: MotorSettingsRows,
@@ -298,6 +302,8 @@ struct MotorSettingsObservationWire {
     rest_evidence: MotorSettingsRestEvidence,
     #[serde(default)]
     last_sample_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample_age_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_target: Option<MotorSettingsRestoreTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,6 +327,7 @@ impl Serialize for MotorSettingsObservation {
             torque_evidence: self.torque_evidence,
             rest_evidence: self.rest_evidence,
             last_sample_at_ms: self.last_sample_at_ms,
+            sample_age_ms: self.sample_age_ms,
             restore_target: self.restore_target,
             rest_placement: self.rest_placement,
             rows: if show_rows { Some(self.rows) } else { None },
@@ -344,6 +351,7 @@ impl<'de> Deserialize<'de> for MotorSettingsObservation {
             torque_evidence: w.torque_evidence,
             rest_evidence: w.rest_evidence,
             last_sample_at_ms: w.last_sample_at_ms,
+            sample_age_ms: w.sample_age_ms,
             restore_target: w.restore_target,
             rest_placement: w.rest_placement,
             rows,

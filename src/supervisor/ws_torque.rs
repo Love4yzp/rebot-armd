@@ -1102,6 +1102,8 @@ impl ArmSupervisor {
                                 .map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = self.format_executor_torque_error(&handle, request, code, st);
+                            // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
+                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         Reply::Terminal {
@@ -1137,6 +1139,8 @@ impl ArmSupervisor {
                             }
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = self.format_executor_torque_error(&handle, request, code, st);
+                            // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
+                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         _ => {

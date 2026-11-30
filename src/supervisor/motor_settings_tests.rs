@@ -238,14 +238,20 @@ fn motor_settings_hub_matches_locked_across_live_rest_and_torque_changes() {
         obs.positions[0] = envelope.rest_positions[0];
     }
 
+    // Still moving at folded rest: settling (wait and retry), not a manual-placement case.
     obs.velocities[1] = envelope.max_velocities[1] + 0.01;
     let settings = project(&mut inner, &obs, envelope.arm_mask());
-    assert_eq!(settings.restore_gate, MotorSettingsRestoreGate::OffRest);
+    assert_eq!(settings.restore_gate, MotorSettingsRestoreGate::Settling);
     assert_eq!(
         settings.rest_placement.unwrap().failing_check,
         Some(MotorSettingsRestFailure::Velocity { joint: 2 })
     );
+    let json = serde_json::to_value(settings).unwrap();
+    assert_eq!(json["restore_gate"], "settling", "{json}");
+    assert!(json["sample_age_ms"].is_u64(), "{json}");
     obs.velocities[1] = 0.0;
+    let settings = project(&mut inner, &obs, envelope.arm_mask());
+    assert_ne!(settings.restore_gate, MotorSettingsRestoreGate::Settling);
 
     assert!(envelope.support_torque_limits[1].is_finite());
     obs.torques[1] = envelope.support_torque_limits[1] + 0.1;

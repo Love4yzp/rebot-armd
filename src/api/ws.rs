@@ -1653,6 +1653,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             last_sent = Some(stamp);
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
+                        writer_supervisor.stamp_motor_settings_publish_age(&mut obs);
                         if let Some(text) = boot::observation_text(&obs) {
                             if let Err(e) = write_ws_frame_bounded(&writer_connection, &mut sender, Message::Text(text.into()), ws_write_timeout(&writer_connection), &writer_fatal_triggered, &writer_fatal_notify).await {
                                 if e == WriteErr::Timeout {
