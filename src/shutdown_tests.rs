@@ -568,9 +568,9 @@ fn cli_owner_flag_and_follower_gate() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_follower_executor_startup_failure_falls_back_to_legacy_holding_without_torque_off() {
-    // Energized real follower (away from rest) where executor init fails recoverably:
-    // must fall back to Legacy owner holding with zero torque-off commands sent!
+async fn real_follower_executor_startup_failure_retains_writer_without_torque_off() {
+    // An energized follower whose executor initialization fails stays with the writer
+    // in SAFE-HOLD until deliberate process exit.
     let state = Arc::new(std::sync::Mutex::new(EnableState::Enabled));
     let enable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let disable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -601,33 +601,27 @@ async fn real_follower_executor_startup_failure_falls_back_to_legacy_holding_wit
         hooks,
     )
     .await
-    .expect("recoverable executor startup failure on rebot-dm must fall back to legacy");
+    .expect("daemon must retain the detached SAFE-HOLD writer");
 
-    assert!(started.fell_back_to_legacy);
+    assert!(!started.fell_back_to_legacy);
     assert!(started.executor_handle.is_none());
-    let leg_stop = started
-        .legacy_control_stop
-        .expect("fallback must start a live legacy control loop");
-    assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_LEGACY);
-
-    // Wait for at least 3 legacy control ticks to prove the fallback loop is actively holding.
-    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while sup.tick_stats().releases_total < 3 && std::time::Instant::now() < wait_deadline {
+    assert!(started.legacy_control_stop.is_none());
+    assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_FAILED);
+    assert_eq!(sup.owner_reason(), armd::OwnerReason::StartupFailedDetachedSafeHold);
+    assert!(sup.inner().read().await.driver.is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !sup.is_detached_safe_hold_active() {
+        assert!(std::time::Instant::now() < deadline, "writer did not enter SAFE-HOLD");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let snap = sup.tick_stats();
-    assert_eq!(snap.owner_mode, "legacy");
-    assert!(snap.loop_active, "fallback legacy loop must be active: {snap:?}");
-    assert!(snap.releases_total >= 3, "fallback legacy loop must advance releases: {snap:?}");
     assert_eq!(
         disable_sent.load(Ordering::SeqCst),
         0,
-        "fallback to legacy holding must NEVER send torque-off away from rest"
+        "startup SAFE-HOLD must not send an automatic torque-off"
     );
     assert_eq!(*state.lock().unwrap(), EnableState::Enabled);
 
     // Clean teardown via deliberate process-exit signal.
-    sup.signal_legacy_stop(&leg_stop);
     let _ = sup
         .emergency_process_exit_disable_until(std::time::Instant::now() + Duration::from_millis(500))
         .await;
@@ -699,7 +693,7 @@ async fn real_follower_executor_startup_failure_falls_back_to_legacy_holding_wit
 }
 
 #[cfg(feature = "testing")]
-async fn make_dm_for_cli_test(legacy_armed: bool) -> (
+async fn make_dm_for_cli_test() -> (
     Arc<ArmSupervisor>,
     Arc<std::sync::Mutex<EnableState>>,
     Arc<std::sync::atomic::AtomicUsize>,
@@ -715,9 +709,6 @@ async fn make_dm_for_cli_test(legacy_armed: bool) -> (
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
     sup.start_dispatcher().unwrap();
-    if legacy_armed {
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    }
     (sup, state, disable_sent)
 }
 
@@ -755,12 +746,11 @@ async fn start_control_owner_for_cli_wires_test_fail_executor_startup_both_ways(
     // Case 1: without --test-fail-executor-startup -> executor owns and advances releases.
     let cli_off = parse_cli_args_from(["--follower", "rebot-dm", "--owner", "executor"]).unwrap();
     assert!(!cli_off.test_fail_executor_startup);
-    let (sup_off, state_off, disable_off) = make_dm_for_cli_test(false).await;
+    let (sup_off, state_off, disable_off) = make_dm_for_cli_test().await;
     let started_off = start_dm_for_cli(&sup_off, &cli_off)
         .await
         .expect("rebot-dm without D2 flag must start on executor");
     assert!(!started_off.fell_back_to_legacy);
-    assert!(started_off.fallback_error.is_none());
     assert!(started_off.legacy_control_stop.is_none());
     let exec_handle = started_off.executor_handle.expect("executor_handle must be present");
     armd::driver::rt_contract::testing::arm_executor(&exec_handle).await;
@@ -774,38 +764,23 @@ async fn start_control_owner_for_cli_wires_test_fail_executor_startup_both_ways(
     assert_eq!(*state_off.lock().unwrap(), EnableState::Enabled);
     let _ = tokio::task::spawn_blocking(move || exec_handle.stop_and_join()).await;
 
-    // Case 2: with --test-fail-executor-startup -> simulated spawn failure, handback to legacy
-    // holding with StartupFallbackToLegacy, >=3 legacy releases, and 0 torque-off.
+    // Case 2: the armed flag is passed to prespawn and fails before handing off any driver.
     let cli_on = parse_cli_args_from([
         "--follower", "rebot-dm", "--owner", "executor", "--test-fail-executor-startup",
     ])
     .unwrap();
     assert!(cli_on.test_fail_executor_startup);
-    let (sup_on, state_on, disable_on) = make_dm_for_cli_test(true).await;
-    let started_on = start_dm_for_cli(&sup_on, &cli_on)
+    let sup_on = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let err = start_dm_for_cli(&sup_on, &cli_on)
         .await
-        .expect("with D2 flag on rebot-dm must fall back to legacy");
-    assert!(started_on.fell_back_to_legacy);
-    assert!(started_on.executor_handle.is_none());
-    let err_msg = started_on
-        .fallback_error
-        .as_deref()
-        .expect("fallback_error must record the injected spawn failure");
-    assert!(err_msg.contains("simulated armd-control spawn failure"), "unexpected: {err_msg}");
-    let leg_stop = started_on.legacy_control_stop.expect("fallback must start legacy loop");
+        .err()
+        .expect("armed CLI must report the injected spawn failure");
+    assert!(err.contains("simulated armd-control spawn failure"), "{err}");
+    assert!(err.contains("check OS thread limits and retry"), "{err}");
     assert_eq!(sup_on.owner_mode(), armd::supervisor::OWNER_LEGACY);
-    assert_eq!(sup_on.owner_reason(), armd::OwnerReason::StartupFallbackToLegacy);
-    wait_for_releases(&sup_on, 3).await;
-    let snap_on = sup_on.tick_stats();
-    assert_eq!(snap_on.owner_mode, "legacy");
-    assert!(snap_on.loop_active, "fallback legacy loop must be active: {snap_on:?}");
-    assert!(snap_on.releases_total >= 3, "fallback legacy loop must advance releases: {snap_on:?}");
-    assert_eq!(disable_on.load(Ordering::SeqCst), 0, "fallback must never send torque-off");
-    assert_eq!(*state_on.lock().unwrap(), EnableState::Enabled);
-    sup_on.signal_legacy_stop(&leg_stop);
-    let _ = sup_on
-        .emergency_process_exit_disable_until(std::time::Instant::now() + Duration::from_millis(500))
-        .await;
+    assert!(sup_on.inner().read().await.driver.is_none());
+    assert!(sup_on.executor_handle().is_none());
+    assert_eq!(sup_on.tick_stats().releases_total, 0);
 }
 
 #[test]

@@ -18,28 +18,55 @@ pub(crate) struct StartupReadyPayload {
 
 /// Allocated by the spawner before transferring ownership to the control thread.
 pub(super) struct StartupBuffers {
+    pub(super) seed_mounted_feedback: bool,
     pub(super) ready: Box<std::mem::MaybeUninit<StartupReadyPayload>>,
     pub(super) notices: [String; 3],
 }
 
-/// Typed startup error preserving `503 UNSUPPORTED_RT_DRIVER` and untouched Legacy core rollback
-/// vs fatal `OWNER_FAILED` / detached SAFE-HOLD transitions.
+/// Worker failures carry the original operator-facing cause across custody settlement.
+pub(crate) enum StartupFailure {
+    Internal(String),
+    UnsupportedDriver(&'static str),
+}
+
+impl From<String> for StartupFailure {
+    fn from(msg: String) -> Self { Self::Internal(msg) }
+}
+
+impl From<&str> for StartupFailure {
+    fn from(msg: &str) -> Self { Self::Internal(msg.into()) }
+}
+
+impl From<StartupFailure> for crate::ArmError {
+    fn from(failure: StartupFailure) -> Self {
+        match failure {
+            StartupFailure::Internal(msg) => Self::Internal(msg),
+            StartupFailure::UnsupportedDriver(reason) => Self::Rejected {
+                status: 503,
+                code: "UNSUPPORTED_RT_DRIVER".into(),
+                message: format!("Cannot start RT executor: {reason}. Use a supported driver or correct the follower configuration."),
+            },
+        }
+    }
+}
+
 pub(crate) enum SpawnExecutorError {
-    Recoverable {
-        core: Box<SupervisorInner>,
-        unsupported_reason: Option<&'static str>,
-        msg: String,
-    },
-    Fatal(String),
+    /// The writer has not accepted custody. Restore the caller's original core.
+    BeforeTransfer { core: Box<SupervisorInner>, msg: String },
+    Fatal(StartupFailure),
     FatalDetachedSafeHold {
-        msg: String,
+        msg: StartupFailure,
         safe_hold: Arc<super::safe_hold::SafeHoldControl>,
         control_stop: Arc<AtomicBool>,
     },
 }
 
-/// Spawns the synchronous RT executor (`armd-control`) and dedicated persistence worker (`armd-persist`).
-pub(crate) fn spawn_executor(
+/// Bind the parked workers to this supervisor and transfer custody to the writer.
+pub(crate) fn transfer(
+    control_worker: super::prespawn::ParkedWorker,
+    persist_worker: super::prespawn::ParkedWorker,
+    monitor_worker: super::prespawn::ParkedWorker,
+    seed_mounted_feedback: bool,
     core: SupervisorInner,
     cfg: ExecutorConfig,
     initial_generation: u64,
@@ -74,8 +101,7 @@ pub(crate) fn spawn_executor(
     let mut core = Box::new(core);
     // Defer mutating `core`'s boot ID, `StopRequests`, driver E-stop gate, closed-connection
     // bitset, and `ActionPrepEnv` until inside `armd-control`'s `catch_unwind` startup transaction
-    // so: (a) recoverable spawn/init failure returns `core` cleanly with Legacy routing intact,
-    // and (b) any driver panic during gate/capability setup is caught on `armd-control` and
+    // so that any driver panic during gate/capability setup is caught on `armd-control` and
     // transitions cleanly to `OWNER_FAILED` instead of unwinding past the moved core on the caller.
 
     let (diag_tx, diag_rx) = RingBuffer::<TickSample>::new(DIAG_RING_CAPACITY);
@@ -220,11 +246,19 @@ pub(crate) fn spawn_executor(
     } else {
         Duration::ZERO
     };
-    let startup_deadline = Instant::now() + startup_bound + restore_bound + super::start_state::SURVEY_BUDGET;
+    let mapping_bound = if core.follower.as_deref() == Some("rebot-dm") {
+        crate::supervisor::PANIC_DISABLE_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    let startup_deadline =
+        Instant::now() + startup_bound + mapping_bound + restore_bound + super::start_state::SURVEY_BUDGET;
 
-    // Spawn dedicated persistence worker first so its thread handle can be woken on job push.
+    // Bind persistence first so its parked thread handle can be woken on job push.
     let persist_terminal_capture = core.terminal_capture_channel();
-    let persist_thread = match spawn_persist_worker(
+    let persist_park_thread = persist_worker.thread().clone();
+    let persist_thread = match start_persist_worker(
+        persist_worker,
         persist_job_rx,
         zero_check_stream_rx,
         Arc::clone(&zero_check_contexts),
@@ -247,14 +281,12 @@ pub(crate) fn spawn_executor(
         Ok(jh) => jh,
         Err(e) => {
             core.zero_check_stream_tx = None;
-            return Err(SpawnExecutorError::Recoverable {
+            return Err(SpawnExecutorError::BeforeTransfer {
                 core,
-                unsupported_reason: None,
-                msg: format!("failed to spawn armd-persist: {e}"),
+                msg: format!("failed to start prespawned armd-persist: {e}"),
             });
         }
     };
-    let persist_park_thread = persist_thread.thread().clone();
 
     let startup_watch = crate::rt_core::writer_monitor::StartupWatch::new(
         startup_status.clone(), safe_hold_ctrl.progress.clone(),
@@ -284,10 +316,9 @@ pub(crate) fn spawn_executor(
         let stop_requests_ctrl = stop_requests.clone();
         let closed_bitset_ctrl = Arc::clone(&closed_bitset);
         let startup_gate_ctrl = startup_gate.clone();
-        let spawn_res = if hooks.fail_control_spawn {
-            Err(std::io::Error::other("simulated armd-control spawn failure"))
-        } else {
+        let spawn_res = {
             let startup_buffers = StartupBuffers {
+                seed_mounted_feedback,
                 ready: Box::new_uninit(),
                 notices: [
                     String::with_capacity(64),
@@ -295,7 +326,7 @@ pub(crate) fn spawn_executor(
                     String::with_capacity(160),
                 ],
             };
-            thread::Builder::new().name("armd-control".into()).spawn(move || {
+            control_worker.start(move || {
                 let _control_thread_guard = ControlThreadGuard::enter();
                 let _lock_counter_guard =
                     super::rt_gate::bind_executor_lock_counter(Arc::clone(&stats));
@@ -367,17 +398,14 @@ pub(crate) fn spawn_executor(
                     startup_deadline,
                 );
                 core.zero_check_stream_tx = None;
-                return Err(SpawnExecutorError::Recoverable {
+                return Err(SpawnExecutorError::BeforeTransfer {
                     core,
-                    unsupported_reason: None,
-                    msg: format!("failed to spawn armd-control: {e}"),
+                    msg: format!("failed to start prespawned armd-control: {e}"),
                 });
             }
         }
     };
-    let monitor_spawn = if hooks.fail_monitor_spawn {
-        Err(std::io::Error::other("simulated armd-rt-monitor spawn failure"))
-    } else {
+    let monitor_start = {
         let hold = safe_hold_ctrl.clone();
         let estop = estop_state_caller.clone();
         let fence = internal_fault_lane.clone();
@@ -387,7 +415,7 @@ pub(crate) fn spawn_executor(
         // A detached SAFE-HOLD retains the bounded ring contents until writer exit.
         let mut writer_endpoints = Some(Arc::clone(&sinks));
         let mut hung_since = None;
-        stats.spawn_monitor_with(move || {
+        stats.start_monitor_with(monitor_worker, move || {
             if hold.progress.finished.load(Ordering::Acquire) {
                 drop(writer_endpoints.take());
                 return true;
@@ -401,7 +429,7 @@ pub(crate) fn spawn_executor(
             false
         })
     };
-    let monitor_thread = match monitor_spawn {
+    let monitor_thread = match monitor_start {
         Ok(jh) => jh,
         Err(error) => {
             // The writer is still waiting for custody. Close its mailbox before
@@ -416,10 +444,9 @@ pub(crate) fn spawn_executor(
             );
             let _ = join_or_detach_until(control_thread, startup_deadline, "armd-control");
             core.zero_check_stream_tx = None;
-            return Err(SpawnExecutorError::Recoverable {
+            return Err(SpawnExecutorError::BeforeTransfer {
                 core,
-                unsupported_reason: None,
-                msg: format!("failed to spawn armd-rt-monitor: {error}; check OS thread limits and retry RT executor startup"),
+                msg: format!("failed to start prespawned armd-rt-monitor: {error}; check OS thread limits and retry RT executor startup"),
             });
         }
     };
@@ -434,9 +461,8 @@ pub(crate) fn spawn_executor(
         let _ = join_or_detach_until(control_thread, startup_deadline, "armd-control");
         let _ = join_or_detach_until(monitor_thread, startup_deadline, "armd-rt-monitor");
         core.zero_check_stream_tx = None;
-        return Err(SpawnExecutorError::Recoverable {
+        return Err(SpawnExecutorError::BeforeTransfer {
             core,
-            unsupported_reason: None,
             msg: "armd-control exited before receiving core ownership".into(),
         });
     }
@@ -454,7 +480,7 @@ pub(crate) fn spawn_executor(
                 startup_deadline,
             );
             if matches!(err, SpawnExecutorError::FatalDetachedSafeHold { ref safe_hold, .. }
-                if safe_hold.reason() == super::safe_hold::SafeHoldReason::StartupEnergized) {
+                if safe_hold.is_active()) {
                 return Err(err);
             }
             let joined = join_or_detach_until(control_thread, startup_deadline, "armd-control");
@@ -712,23 +738,18 @@ impl StartupGate {
     }
 
     /// Attempts to publish `err` as the single startup outcome under the gate deadline.
-    /// If the caller already timed out (or `Instant::now() >= deadline`), returns any rejected
-    /// recoverable `core` BACK to `armd-control` so the worker can keep exclusive ownership in
-    /// SAFE-HOLD (or drop cleanly if confirmed disarmed).
-    pub(super) fn try_settle_failed(&self, err: SpawnExecutorError) -> Option<Box<SupervisorInner>> {
+    /// Writer custody is independent of the result slot, including after a caller timeout.
+    pub(super) fn try_settle_failed(&self, err: SpawnExecutorError) {
         let mut g = self.0.slot.lock().unwrap_or_else(|e| e.into_inner());
         self.expire_if_past_deadline(&mut g);
-        if !matches!(*g, StartupSlot::Pending) {
-            return match err {
-                SpawnExecutorError::Recoverable { core, .. } => Some(core),
-                SpawnExecutorError::Fatal(_) | SpawnExecutorError::FatalDetachedSafeHold { .. } => {
-                    None
-                }
-            };
+        if matches!(*g, StartupSlot::Pending) {
+            *g = StartupSlot::Failed(err);
+            self.0.cv.notify_all();
         }
-        *g = StartupSlot::Failed(err);
-        self.0.cv.notify_all();
-        None
+    }
+
+    pub(super) fn probe_deadline(&self) -> Instant {
+        self.deadline().min(Instant::now() + crate::supervisor::PANIC_DISABLE_TIMEOUT)
     }
 
     pub(super) fn wait_until(&self) -> StartupWaitOutcome {
@@ -869,7 +890,7 @@ impl Drop for StartupAbortGuard {
         );
         if still_pending {
             self.estop_state.latch();
-            let _ = self.gate.try_settle_failed(SpawnExecutorError::Fatal(
+            self.gate.try_settle_failed(SpawnExecutorError::Fatal(
                 "armd-control exited unexpectedly before signaling readiness".into(),
             ));
             self.exited.store(true, Ordering::Release);

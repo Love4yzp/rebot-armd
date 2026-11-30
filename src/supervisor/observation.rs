@@ -1386,6 +1386,7 @@ impl ArmSupervisor {
                 inner.driver_caps = driver.capabilities();
                 inner.apply_driver_limits(driver.as_ref());
                 inner.install_driver(driver);
+                self.startup_feedback_pending.store(false, Ordering::Relaxed);
                 inner.bump_motion_config_revision();
                 inner.refresh_schema_cache();
                 motion_cfg = Some(Arc::new(

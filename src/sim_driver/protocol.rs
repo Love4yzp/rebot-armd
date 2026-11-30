@@ -44,13 +44,6 @@ pub(super) fn connect_state(socket: &UdpSocket, dof: usize) -> io::Result<SimSta
             }
             next_hello = now + HELLO_RETRY;
         }
-        let remaining = deadline
-            .min(next_hello)
-            .saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            continue;
-        }
-        socket.set_read_timeout(Some(remaining))?;
         match socket.recv(&mut buf) {
             Ok(n) if Instant::now() < deadline => match decode_state(&buf[..n], dof) {
                 Ok(state) if state.hello_nonce == Some(nonce) && state.writer_id != 0 => {

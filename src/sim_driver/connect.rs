@@ -5,7 +5,7 @@ use super::*;
 impl SimArmDriver {
     /// Connect to the simulator at `addr` (`udp://host:port` or `host:port`).
     pub fn connect(addr: &str, dof: usize) -> std::io::Result<Self> {
-        Self::connect_inner(resolve(addr)?, dof, None)
+        Self::connect_inner(resolve(addr)?, dof, None, Self::prespawn_receiver()?)
     }
 
     /// Acquire custody of the resolved peer before opening the UDP socket.
@@ -15,24 +15,33 @@ impl SimArmDriver {
         lock_peer: impl FnOnce(SocketAddr) -> std::io::Result<std::fs::File>,
     ) -> std::io::Result<Self> {
         let peer = resolve(addr)?;
-        Self::connect_inner(peer, dof, Some(lock_peer(peer)?))
+        let receiver = Self::prespawn_receiver()?;
+        Self::connect_inner(peer, dof, Some(lock_peer(peer)?), receiver)
+    }
+
+    fn prespawn_receiver() -> std::io::Result<crate::rt_core::executor::ParkedWorker> {
+        crate::rt_core::executor::ParkedWorker::spawn("armd-sim-rx", false).map_err(|error| {
+            std::io::Error::other(format!(
+                "failed to spawn armd-sim-rx: {error}; check OS thread limits and retry simulator startup"
+            ))
+        })
     }
 
     fn connect_inner(
         peer: SocketAddr,
         dof: usize,
         lock: Option<std::fs::File>,
+        receiver: crate::rt_core::executor::ParkedWorker,
     ) -> std::io::Result<Self> {
         let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().expect("literal");
         let socket = UdpSocket::bind(bind)?;
         socket.connect(peer)?;
-        let bootstrap = connect_state(&socket, dof)?;
-        let writer_session = bootstrap.session;
-        let writer_id = bootstrap.writer_id;
+        // HELLO and the receiver share the same socket timeout. Configure it before
+        // sending HELLO so an accepted writer session needs no socket setup.
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
         let shared = Arc::new(Mutex::new(Shared {
-            latest: Some(bootstrap),
-            received_at: Some(Instant::now()),
+            latest: None,
+            received_at: None,
             enable_ack_at: None,
             continuity_epoch: 1,
             incompatible: false,
@@ -53,6 +62,7 @@ impl SimArmDriver {
             targets: None,
         })
         .expect("serialisable");
+        let (hello_pending, wait_for_hello) = std::sync::mpsc::channel::<std::convert::Infallible>();
         let thread = {
             let (socket, shared, rejected, stop, writer, rx_keepalives_sent, last_send_ms, keepalive) = (
                 socket.try_clone()?,
@@ -64,7 +74,13 @@ impl SimArmDriver {
                 last_send_ms.clone(),
                 keepalive_bytes.clone(),
             );
-            std::thread::Builder::new().name("armd-sim-rx".into()).spawn(move || {
+            receiver.start(move || {
+                // Dropping the gate wakes RX on both HELLO outcomes. Only a
+                // published bootstrap state grants permission to run the receiver.
+                let _ = wait_for_hello.recv();
+                if shared.lock().unwrap_or_else(|e| e.into_inner()).latest.is_none() {
+                    return;
+                }
                 receiver_loop(
                     socket,
                     dof,
@@ -79,7 +95,16 @@ impl SimArmDriver {
                 )
             })?
         };
-        Ok(Self {
+        let bootstrap = connect_state(&socket, dof)?;
+        let writer_session = bootstrap.session;
+        let writer_id = bootstrap.writer_id;
+        {
+            let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+            state.latest = Some(bootstrap);
+            state.received_at = Some(Instant::now());
+        }
+        drop(hello_pending);
+        let mut driver = Self {
             socket, dof, shared, rejected, stop, writer, rx_keepalives_sent,
             owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
             seq: 0, enable_requested: false, enable_seq: 0, writer_session, writer_id,
@@ -128,6 +153,8 @@ impl SimArmDriver {
             #[cfg(not(target_arch = "wasm32"))]
             shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
             _startup_lock: lock,
-        })
+        };
+        driver.refresh_from_rx();
+        Ok(driver)
     }
 }

@@ -176,9 +176,9 @@ pub(super) fn run_bounded_teardown_disable(
                 std::process::exit(1);
             }
             if let Some(ref gate) = startup_gate_on_timeout {
-                let _ = gate.try_settle_failed(SpawnExecutorError::Fatal(format!(
+                gate.try_settle_failed(SpawnExecutorError::Fatal(format!(
                     "{context}: bounded disable timed out"
-                )));
+                ).into()));
             }
             exited_obs.store(true, Ordering::Release);
             hub_obs.wake();

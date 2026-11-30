@@ -119,4 +119,8 @@ pub struct ArmSupervisor {
     /// fail so inline ownership retention is deterministically verified.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fail_drop_safe_hold_spawn: AtomicBool,
+    /// The current mount skipped initial feedback and awaits writer commissioning.
+    pub(super) startup_feedback_pending: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) drop_safe_hold_worker: std::sync::Mutex<Option<crate::rt_core::executor::ParkedWorker>>,
 }

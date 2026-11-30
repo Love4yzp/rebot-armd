@@ -157,11 +157,13 @@ impl Drop for ArmSupervisor {
         // detached SAFE-HOLD writer thread; if spawning fails, retain sole ownership and run
         // SAFE-HOLD inline (NEVER dropping an energized driver inside a failed spawn closure).
         #[cfg(not(target_arch = "wasm32"))]
-        let mut extracted_for_drop: Option<(
+        type DropHandoff = (
             Box<dyn crate::driver::ArmDriver>,
             crate::rt_core::safe_hold::SafeHoldBuffers,
             crate::torque::shadow::ShadowRuntime,
-        )> = None;
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut extracted_for_drop: Option<DropHandoff> = None;
         #[cfg(not(target_arch = "wasm32"))]
         if self.owner_mode.load(Ordering::Acquire) == OWNER_LEGACY {
             if let Ok(mut guard) = self.inner.try_write() {
@@ -174,6 +176,9 @@ impl Drop for ArmSupervisor {
                     );
                     let mut safe_hold_bufs =
                         crate::rt_core::safe_hold::SafeHoldBuffers::from_config(&guard.config, period);
+                    if self.startup_feedback_pending.load(Ordering::Relaxed) {
+                        safe_hold_bufs.fence_uncommissioned_mount();
+                    }
                     safe_hold_bufs.attach_stop_mirrors(
                         Arc::clone(&self.estop_state),
                         Arc::clone(&guard.estop_applied),
@@ -220,57 +225,18 @@ impl Drop for ArmSupervisor {
                 safe_hold_bufs,
                 extracted_shadow,
             ))));
-            let handoff_thread = Arc::clone(&handoff);
-            let sh_thread = Arc::clone(&sh_ctrl);
-            let spawn_res = if self.fail_drop_safe_hold_spawn.load(Ordering::Acquire) {
-                Err(std::io::Error::other(
-                    "injected SAFE-HOLD retention thread spawn failure",
-                ))
-            } else {
-                std::thread::Builder::new()
-                    .name("armd-safe-hold-drop".into())
-                    .spawn(move || {
-                        let Some((mut drv, mut safe_hold_bufs, mut extracted_shadow)) =
-                            handoff_thread.lock().unwrap_or_else(|e| e.into_inner()).take()
-                        else {
-                            return;
-                        };
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _ = safe_hold_bufs.run_loop_with_shadow(
-                                drv.as_mut(),
-                                &sh_thread,
-                                crate::rt_core::safe_hold::SafeHoldReason::TeardownWhileEnergized,
-                                Instant::now,
-                                std::thread::sleep,
-                                Some(&mut extracted_shadow),
-                            );
-                        }));
-                        if res.is_err() {
-                            // Never drop an energized driver on unexpected unwind.
-                            std::mem::forget(drv);
-                        } else {
-                            drop(drv);
-                            if sh_thread.operator_release_confirmed() {
-                                sh_thread.mark_operator_release_closed();
-                            }
-                        }
-                    })
-            };
-            if let Err(e) = spawn_res {
-                tracing::error!(
-                    "Failed to spawn SAFE-HOLD retention thread on ArmSupervisor::drop ({e}); retaining driver in inline SAFE-HOLD"
-                );
-                if let Some((mut drv, mut safe_hold_bufs, mut extracted_shadow)) =
+            let run_hold = |handoff: Arc<std::sync::Mutex<Option<DropHandoff>>>, sh_ctrl: Arc<crate::rt_core::safe_hold::SafeHoldControl>| {
+                if let Some((mut drv, mut buffers, mut shadow)) =
                     handoff.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let _ = safe_hold_bufs.run_loop_with_shadow(
+                        let _ = buffers.run_loop_with_shadow(
                             drv.as_mut(),
                             &sh_ctrl,
                             crate::rt_core::safe_hold::SafeHoldReason::TeardownWhileEnergized,
                             Instant::now,
                             std::thread::sleep,
-                            Some(&mut extracted_shadow),
+                            Some(&mut shadow),
                         );
                     }));
                     if res.is_err() {
@@ -282,6 +248,23 @@ impl Drop for ArmSupervisor {
                         }
                     }
                 }
+            };
+            let parked = self.drop_safe_hold_worker.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+            let worker = if self.fail_drop_safe_hold_spawn.load(Ordering::Acquire) {
+                Err(std::io::Error::other("injected SAFE-HOLD retention thread spawn failure"))
+            } else {
+                parked.map_or_else(
+                    || crate::rt_core::executor::ParkedWorker::spawn("armd-safe-hold-drop", false),
+                    Ok,
+                )
+            };
+            let handoff_thread = Arc::clone(&handoff);
+            let sh_thread = Arc::clone(&sh_ctrl);
+            if let Err(e) = worker.and_then(|worker| worker.start(move || run_hold(handoff_thread, sh_thread))) {
+                tracing::error!(
+                    "Failed to start SAFE-HOLD retention thread on ArmSupervisor::drop ({e}); retaining driver in inline SAFE-HOLD"
+                );
+                run_hold(handoff, sh_ctrl);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -451,6 +434,9 @@ impl ArmSupervisor {
             process_exit_requested: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             fail_drop_safe_hold_spawn: AtomicBool::new(false),
+            startup_feedback_pending: AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            drop_safe_hold_worker: std::sync::Mutex::new(None),
         }
     }
 
@@ -806,6 +792,32 @@ impl ArmSupervisor {
         cfg: crate::rt_core::executor::ExecutorConfig,
         hooks: crate::rt_core::executor::PersistTestHooks,
     ) -> Result<crate::rt_core::executor::RtExecutorHandle, ArmError> {
+        let workers = crate::rt_core::executor::PrespawnedExecutor::prespawn(&hooks)
+            .map_err(|e| ArmError::Internal(e.to_string()))?;
+        self.transfer_to_executor(cfg, hooks, workers).await
+    }
+
+    #[doc(hidden)]
+    pub fn reserve_executor_drop_worker(&self, workers: &mut crate::rt_core::executor::PrespawnedExecutor) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut parked = self.drop_safe_hold_worker.lock().unwrap_or_else(|e| e.into_inner());
+            if parked.is_none() {
+                *parked = workers.safe_hold_drop.take();
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = workers;
+    }
+
+    #[doc(hidden)]
+    pub async fn transfer_to_executor(
+        &self,
+        cfg: crate::rt_core::executor::ExecutorConfig,
+        hooks: crate::rt_core::executor::PersistTestHooks,
+        mut workers: crate::rt_core::executor::PrespawnedExecutor,
+    ) -> Result<crate::rt_core::executor::RtExecutorHandle, ArmError> {
+        self.reserve_executor_drop_worker(&mut workers);
         self.ensure_dispatcher()?;
         let saved_legacy_stop = {
             let mut slot = self.owner.lock().unwrap_or_else(|e| e.into_inner());
@@ -855,7 +867,7 @@ impl ArmSupervisor {
 
         // Zero `.await` points below this line: drain all socket-close disconnects queued while
         // the write lock was held or during `OWNER_TRANSFERRING` BEFORE checking transfer state,
-        // seeding `ConnLifecycleClient`, or spawning RT, so RT never inherits a stale connection
+        // seeding `ConnLifecycleClient`, or transferring to RT, so RT never inherits a stale connection
         // or lease.
         if !guard.detached {
             let _ = self.drain_pending_disconnects_under_guard(&mut guard, None);
@@ -950,8 +962,8 @@ impl ArmSupervisor {
         // - LegacyWs enable -> DetachedCancel (`Cancelling`) so the executor never retries or arms
         //   an abandoned legacy WS enable and cleanly calls `drv.abort_enable()`.
         // - LegacyWs disable -> Detached so dispatched/protective hardware disables complete cleanly.
-        // Waiters are settled as `OwnerTransferred` ONLY AFTER `spawn_executor` commits (or fails
-        // unrecoverably); on rollback (`Recoverable` or `into_exclusive` failure), the original
+        // Waiters are settled as `OwnerTransferred` ONLY AFTER the writer transfer commits (or fails
+        // unrecoverably); on rollback (`BeforeTransfer` or `into_exclusive` failure), the original
         // transition and waiter remain intact.
         let handoff_slots = guard.legacy_torque_slots.clone();
         let saved_legacy_transition = guard.torque_transition;
@@ -1014,7 +1026,11 @@ impl ArmSupervisor {
             }
         }
 
-        match crate::rt_core::executor::spawn_executor(
+        match crate::rt_core::executor::transfer(
+            workers.control,
+            workers.persist,
+            workers.monitor,
+            self.startup_feedback_pending.load(Ordering::Relaxed),
             real,
             cfg,
             initial_gen,
@@ -1139,6 +1155,7 @@ impl ArmSupervisor {
                         ));
                     }
                 }
+                self.startup_feedback_pending.store(false, Ordering::Relaxed);
                 rollback.armed = false;
                 drop(guard);
                 if any_settled {
@@ -1150,9 +1167,8 @@ impl ArmSupervisor {
                 self.hub.wake();
                 Ok(handle)
             }
-            Err(crate::rt_core::executor::SpawnExecutorError::Recoverable {
+            Err(crate::rt_core::executor::SpawnExecutorError::BeforeTransfer {
                 mut core,
-                unsupported_reason,
                 msg,
             }) => {
                 if let Some(mut slot) = core.driver.take() {
@@ -1172,15 +1188,7 @@ impl ArmSupervisor {
                 restore_legacy(&mut rollback);
                 drop(guard);
                 self.try_drain_pending_disconnects_legacy();
-                if let Some(reason) = unsupported_reason {
-                    Err(ArmError::Rejected {
-                        status: 503,
-                        code: "UNSUPPORTED_RT_DRIVER".into(),
-                        message: format!("Cannot transfer ownership: {reason}"),
-                    })
-                } else {
-                    Err(ArmError::Internal(msg))
-                }
+                Err(ArmError::Internal(msg))
             }
             Err(crate::rt_core::executor::SpawnExecutorError::Fatal(msg)) => {
                 let mut any_settled = false;
@@ -1209,7 +1217,7 @@ impl ArmSupervisor {
                 if any_settled {
                     self.legacy_torque_notify.notify_waiters();
                 }
-                Err(ArmError::Internal(msg))
+                Err(msg.into())
             }
             Err(crate::rt_core::executor::SpawnExecutorError::FatalDetachedSafeHold {
                 msg,
@@ -1236,7 +1244,7 @@ impl ArmSupervisor {
                 if any_settled {
                     self.legacy_torque_notify.notify_waiters();
                 }
-                Err(ArmError::Internal(msg))
+                Err(msg.into())
             }
         }
     }

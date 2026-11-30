@@ -398,6 +398,7 @@ pub struct SafeHoldBuffers {
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
     startup_hold_mask: Option<u64>,
+    periodic_driver_io_allowed: bool,
     startup_first_release: bool,
     feedback_sequences: Vec<u64>,
     feedback_loads: Vec<f32>,
@@ -436,6 +437,7 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             startup_hold_mask: None,
+            periodic_driver_io_allowed: true,
             startup_first_release: true,
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
             feedback_sequences: Vec::with_capacity(MAX_DOF),
@@ -456,6 +458,23 @@ impl SafeHoldBuffers {
             stop_requests: None,
             operator_release: OperatorRelease::from_config(config),
         }
+    }
+
+    pub(crate) fn fence_uncommissioned_mount(&mut self) {
+        self.require_startup_hold_proof();
+        self.set_periodic_driver_io_allowed(false);
+    }
+
+    pub(crate) fn require_startup_hold_proof(&mut self) {
+        self.startup_hold_mask = Some(0);
+    }
+
+    pub(crate) fn allow_regular_hold(&mut self) {
+        self.startup_hold_mask = None;
+    }
+
+    pub(crate) fn set_periodic_driver_io_allowed(&mut self, allowed: bool) {
+        self.periodic_driver_io_allowed = allowed;
     }
 
     pub(crate) fn restrict_startup_hold(&mut self, ctrl: &SafeHoldControl, mask: u64) {
@@ -1182,6 +1201,16 @@ impl SafeHoldBuffers {
         FNow: FnMut() -> Instant,
         FSleep: FnMut(Duration),
     {
+        if !self.periodic_driver_io_allowed {
+            self.publish_startup_hold_unconfirmed(ctrl);
+            ctrl.mark_active(reason);
+            while !ctrl.process_exit_requested() {
+                ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
+                ctrl.ticks.fetch_add(1, Ordering::Release);
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            return Some(ctrl.process_exit_deadline());
+        }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.prepare_driver_on_entry(drv);
         }));
@@ -1256,6 +1285,11 @@ impl SafeHoldBuffers {
         FNow: FnMut() -> Instant,
         FSleep: FnMut(Duration),
     {
+        if !self.periodic_driver_io_allowed {
+            loop {
+                std::thread::park();
+            }
+        }
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.prepare_driver_on_entry(drv);
         }));

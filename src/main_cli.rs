@@ -49,7 +49,7 @@ where
                 --operator-pin <PIN>         operator unlock PIN (or ARMD_OPERATOR_PIN; enforces operator auth)\n\
                 --operator-pin-file <PATH>   path to write generated PIN with 0600 permissions (or ARMD_OPERATOR_PIN_FILE; default /userdata/rebot-teleop/operator.pin)\n\
                 --no-operator-auth           disable operator auth (unsafe on real hardware; mock/sim default is disabled)\n\
-                --test-fail-executor-startup ATTENDED TEST ONLY: fail the RT executor's control-thread spawn once at start to exercise the legacy fallback (rebot-dm with owner executor only; never in a service config)\n\
+                --test-fail-executor-startup ATTENDED TEST ONLY: fail the RT executor's control-thread spawn before locking or opening the hardware device (rebot-dm with owner executor only; never in a service config)\n\
                 --help                       Print help\n\n\
                 Leader-following is not implemented. Hardware failures never fall back to mock.");
             std::process::exit(0);
@@ -155,8 +155,8 @@ where
 }
 
 /// `--test-fail-executor-startup` makes the RT executor's control-thread spawn fail once so the
-/// recoverable handback to the legacy owner runs on the real hardware. It is refused before the
-/// hardware is opened unless the follower is `rebot-dm` and the resolved owner is the executor,
+/// daemon exits before locking or opening the hardware device. It requires follower `rebot-dm`
+/// with the executor selected,
 /// and it logs an ERROR when armed.
 fn validate_test_fail_executor_startup(
     armed: bool,
@@ -178,7 +178,7 @@ fn validate_test_fail_executor_startup(
         ));
     }
     error!(
-        "--test-fail-executor-startup is ARMED: the RT executor start will fail on purpose and the legacy owner takes over; attended tests only, restart armd without this flag afterwards"
+        "--test-fail-executor-startup is ARMED: the RT executor start will fail before locking or opening the device; attended tests only, restart armd without this flag afterwards"
     );
     Ok(())
 }
