@@ -1227,3 +1227,35 @@ fn t8a_sequence_duration_includes_final_allowance_once() {
         assert_eq!(plan.expected_duration_s, expected);
     }
 }
+
+#[test]
+fn t8a_saved_pose_approach_survives_executor_install_and_finish() {
+    let (mut fx, mut broker, _, _) = fixture();
+    fx.core.rt_executor_owned = true;
+    fx.core.prewarm_rt_buffers();
+    fx.core.config.backlash_approach = Some(armd::backlash::BacklashApproach::default());
+    let mut target = INSPECT;
+    target[0] += 0.12;
+    armd::poses::save(&mut fx.core, &json!({"name": "parity", "positions": target})).unwrap();
+    let snapshot = snap_of(&fx);
+    let prepared = prepare_saved_pose(&snapshot, &json!({"name": "parity"})).unwrap();
+    let slot = prepared.to_plan_slot(None).unwrap();
+    let request = submit_slot_prepared(
+        &mut broker, ClientId(1), 1, auth(&fx), fx.now() + DEFAULT_ACTION_DEADLINE,
+        PreparedActionKind::MoveToPose, BOOT, slot, true, prepared.stamp.poses_revision,
+        prepared.stamp.power_budget_revision,
+    ).unwrap();
+    assert!(matches!(fx.step().command, Some((id, Ok(_))) if id == request));
+    let (_, hub) = armd::rt_core::publish::state_channel(7);
+    for state in ["running", "done"] {
+        if state == "done" {
+            assert_eq!(step_until_ended(&mut fx, 300).1, Outcome::Completed);
+        }
+        let mut observation = fx.core.current_observation();
+        hub.attach_action_diag(&mut observation);
+        let action = observation.action.unwrap();
+        assert_eq!(action.state, state);
+        assert_eq!(action.approach.as_deref(), Some("same_side"));
+        assert_eq!(action.approach_signs.as_deref(), Some([1; 6].as_slice()));
+    }
+}

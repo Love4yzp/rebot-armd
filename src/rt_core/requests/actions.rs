@@ -2006,7 +2006,7 @@ impl PreparedJointAction {
                 )
             })
         });
-        Ok(slot.with_action_tag(self.tag.as_deref()))
+        Ok(slot.with_action_tag(self.tag.as_deref()).with_pose_approach(self.approach_outcome.as_ref().filter(|_| child.is_none() && self.kind == PreparedActionKind::MoveToPose)))
     }
 }
 
@@ -3792,7 +3792,7 @@ fn install_move_joint_rt(
     duration_s: f64,
     max_velocity: [f32; MAX_DOF],
     power_scale: Option<f64>,
-    settle: bool,
+    _settle: bool,
     approach_then: Option<StagedQuinticLeg>,
     checked_joints: Option<u16>,
     slot: &PlanSlot,
@@ -3907,6 +3907,7 @@ fn install_move_joint_rt(
         .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
     this.last_heartbeat = ctx.now;
     let id = this.begin_action_rt_tagged(kind.action_kind_str(), slot.action_tag);
+    this.last_action.as_mut().expect("just began action").rt_pose_approach = slot.pose_approach;
     if let Some(s) = power_scale {
         this.note_action_power_scale(id, s);
     }
@@ -3914,7 +3915,6 @@ fn install_move_joint_rt(
     for i in 0..dof {
         caps[i] = limits_buf[i].max_velocity;
     }
-    let _ = settle;
     let total_dur = if let Some((seg, leg)) = then_traj {
         let d2 = seg.duration;
         if let Some(s) = leg.power_scale {

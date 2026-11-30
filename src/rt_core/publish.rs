@@ -1769,6 +1769,9 @@ impl StateHub {
     /// Applies accumulated (and seals terminal) action diagnostics onto `obs.action` and
     /// `obs.previous_action` (leaf lock; never calls back into `state` or `terminal_capture`).
     pub fn attach_action_diag(&self, obs: &mut ArmObservation) {
+        for action in [&mut obs.action, &mut obs.previous_action].into_iter().flatten() {
+            crate::motion::InlinePoseApproach::attach(action);
+        }
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
         }
@@ -1782,6 +1785,7 @@ impl StateHub {
     /// Single terminal freeze cutoff: drains pending patches, seals `action.id`, and overlays the
     /// frozen diagnostics onto a committed terminal `ActionStatus`.
     pub fn seal_and_attach_action_diag_to_action(&self, action: &mut crate::motion::ActionStatus) {
+        crate::motion::InlinePoseApproach::attach(action);
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
         }
