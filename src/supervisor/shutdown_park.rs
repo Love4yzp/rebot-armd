@@ -999,6 +999,8 @@ impl SupervisorInner {
             is_torqued: self.is_torqued,
             pending_rearm: self.pending_rearm,
             pending_normal_unload: self.pending_normal_unload,
+            mit_active: self.mit_active(),
+            park_continuation: self.park_continuation.filter(|c| c.broker.is_some()),
             collision_hold: self.collision.hold.is_some(),
             handover_settling: self.handover_settling_since.is_some(),
             gravity_comp_active: self.gravity_comp.is_some(),

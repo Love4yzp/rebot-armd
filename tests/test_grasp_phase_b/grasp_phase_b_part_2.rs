@@ -607,6 +607,7 @@ enum BoundaryEvent {
     Stop,
     EStop,
     Fault,
+    BusLoss,
     LeaseLoss,
     Timeout,
 }
@@ -617,6 +618,7 @@ async fn phase_b_boundary_stop_estop_fault_lease_timeout_matrix_both_owners() {
         BoundaryEvent::Stop,
         BoundaryEvent::EStop,
         BoundaryEvent::Fault,
+        BoundaryEvent::BusLoss,
         BoundaryEvent::LeaseLoss,
         BoundaryEvent::Timeout,
     ];
@@ -793,6 +795,9 @@ async fn phase_b_boundary_stop_estop_fault_lease_timeout_matrix_both_owners() {
                     rig.sup.trigger_e_stop_checked().await.unwrap();
                 }
                 BoundaryEvent::Fault => {
+                    rig.sim.lock().unwrap().fault_temperature = Some(cfg.max_temperature + 10.0);
+                }
+                BoundaryEvent::BusLoss => {
                     rig.sim.lock().unwrap().inject_fault = true;
                 }
                 BoundaryEvent::LeaseLoss => {
@@ -838,18 +843,26 @@ async fn phase_b_boundary_stop_estop_fault_lease_timeout_matrix_both_owners() {
             }
             assert_eq!(rig.held_label().await, None, "{owner:?} / {ev:?}: held must stay None");
 
-            // Record cutoff IMMEDIATELY at terminal observation (NO 25 ms skip!) and observe 80 ms
-            // to assert ZERO motion steps AND ZERO PosForce Target intents after cutoff.
+            // For faults the first over-limit or failed owner read defines the cutoff.
+            // It is recorded under the same mutex as TX. Other events use terminal
+            // observation. Observe another 80 ms for output after each cutoff.
             let (cutoff_idx, pf_cutoff_idx) = {
                 let s = rig.sim.lock().unwrap();
-                (s.tx_log.len(), s.pf_intent_log.len())
+                if matches!(ev, BoundaryEvent::Fault | BoundaryEvent::BusLoss) {
+                    s.fault_cutoff.expect("owner must observe the injected feedback fault")
+                } else {
+                    (s.tx_log.len(), s.pf_intent_log.len())
+                }
             };
             tokio::time::sleep(Duration::from_millis(80)).await;
-            let (post_tx, post_pf) = {
+            let (post_tx, post_pf, fault_motion_attempts, held_pose, enabled) = {
                 let s = rig.sim.lock().unwrap();
                 (
                     s.tx_log[cutoff_idx..].to_vec(),
                     s.pf_intent_log[pf_cutoff_idx..].to_vec(),
+                    s.fault_motion_attempts,
+                    s.last_feedback_pose,
+                    s.enabled,
                 )
             };
             assert!(
@@ -873,11 +886,41 @@ async fn phase_b_boundary_stop_estop_fault_lease_timeout_matrix_both_owners() {
                     }
                 }
                 BoundaryEvent::Fault => {
+                    let obs = rig.sup.get_observation().await;
+                    assert!(matches!(
+                        obs.safety_state,
+                        armd::safety::SafetyState::Fault(armd::safety::FaultReason::ThermalTrip { .. })
+                    ), "{owner:?}: expected ThermalTrip");
+                    assert!(!enabled, "{owner:?}: protective disable must reach the driver");
                     assert!(
                         post_tx.iter().all(|(_, en, _, _)| !*en),
                         "{owner:?} / {ev:?}: enabled TX continued after Fault cutoff ({} entries)",
                         post_tx.len()
                     );
+                }
+                BoundaryEvent::BusLoss => {
+                    let obs = rig.sup.get_observation().await;
+                    assert!(matches!(
+                        obs.safety_state,
+                        armd::safety::SafetyState::Fault(armd::safety::FaultReason::BusLoss)
+                    ), "{owner:?}: expected BusLoss");
+                    assert!(enabled, "{owner:?}: BusLoss must retain holding torque");
+                    assert_eq!(obs.commanded_positions.len(), held_pose.len());
+                    for (commanded, held) in obs.commanded_positions.iter().zip(held_pose) {
+                        assert!((commanded - held).abs() < 1e-4, "{owner:?}: BusLoss changed the commanded hold pose");
+                    }
+                    assert_eq!(
+                        fault_motion_attempts, 0,
+                        "{owner:?}: enabled motion reached the transport after BusLoss cutoff"
+                    );
+                    for (_, en, is_hold, target) in &post_tx {
+                        if *en {
+                            assert!(*is_hold, "{owner:?}: only holds may follow BusLoss");
+                            let step = target.iter().zip(held_pose).map(|(q, held)| (q - held).abs())
+                                .fold(0.0f32, f32::max);
+                            assert!(step < 1e-4, "{owner:?}: hold stepped ({step}) after BusLoss");
+                        }
+                    }
                 }
                 BoundaryEvent::Stop | BoundaryEvent::LeaseLoss | BoundaryEvent::Timeout => {
                     for w in post_tx.windows(2) {

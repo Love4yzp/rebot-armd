@@ -771,8 +771,7 @@ pub struct MitRuntime {
     pub lost_reason: Option<crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>>,
     /// A park was requested while MIT moved the arm: it starts after rest and the hand back.
     pub park_after_hand_back: bool,
-    /// When true, MIT handback transitions `park_continuation` to `ReadyForPlan` instead of
-    /// planning synchronously inside `tick_control`.
+    /// Plan off-owner after handback. Managed Park waits for new feedback first.
     pub deferred_park_off_owner: bool,
     /// Action id of that deferred park (its outcome is reported on it).
     pub deferred_park_action: Option<u64>,
@@ -2533,9 +2532,7 @@ impl crate::supervisor::SupervisorInner {
                     crate::supervisor::MitHandBackReason::Park => {
                         self.mit.park_after_hand_back = false;
                         if std::mem::take(&mut self.mit.deferred_park_off_owner) {
-                            if let Some(c) = self.park_continuation.as_mut() {
-                                c.phase = crate::supervisor::ParkContinuationPhase::ReadyForPlan;
-                            }
+                            self.park_wait_for_feedback();
                             if let Some(w) = self.watchdog_park_pending.as_mut() {
                                 w.waiting_mit_handback = false;
                             }

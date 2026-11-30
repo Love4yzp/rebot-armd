@@ -1086,7 +1086,7 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
         let id = this.begin_action_rt("park");
         debug_assert_eq!(id, tentative_id);
         let phase = match rearm { ParkRearmStart::ConfirmedNow => ParkContinuationPhase::ReadyForPlan, ParkRearmStart::Pending => ParkContinuationPhase::WaitingRearm };
-        this.park_continuation = Some(ParkContinuation { action_id: id, phase, epoch: this.safety.epoch_id(), stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
+        this.park_continuation = Some(ParkContinuation { action_id: id, phase, broker: None, epoch: this.safety.epoch_id(), stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
         if phase == ParkContinuationPhase::ReadyForPlan { this.notify_park_continuation(); }
         return Ok(MotionInstalled::DeferredContinuation { epoch: this.safety.epoch_id(), action_id: id, expected_duration_s: PARK_DURATION_S + PARK_EXTRA_DURATION_S });
     }
@@ -1094,14 +1094,14 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
     if this.mit_active() {
         // Never invoke blocking `mit_hand_back` / `set_joint_modes_confirmed` under the WS write
         // lock: defer immediately to the control tick, which brakes/hands back off the WS lock
-        // and advances `park_continuation` to `ReadyForPlan`.
+        // and starts the feedback wait for a managed continuation.
         this.replace_active_trajectory(None);
         this.release_servo_target();
         this.servo_stream_active = false;
         this.mit.park_after_hand_back = true;
         this.mit.deferred_park_off_owner = true;
         let id = this.begin_action_rt("park");
-        this.park_continuation = Some(ParkContinuation { action_id: id, phase: ParkContinuationPhase::WaitingMitHandback, epoch, stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
+        this.park_continuation = Some(ParkContinuation { action_id: id, phase: ParkContinuationPhase::WaitingMitHandback, broker: None, epoch, stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
         return Ok(MotionInstalled::DeferredContinuation { epoch, action_id: id, expected_duration_s: PARK_DURATION_S + PARK_EXTRA_DURATION_S });
     }
     install_park_trajectory(this, ParkActionMode::New, slot, heap_traj)
@@ -1333,11 +1333,28 @@ pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &Pr
         d.stamp.client.0,
         req_id,
     );
+    let estop_generation = inner.estop_state.requested_count();
     let installed = install_park_at(inner, stamp, &bounded, None, Some(d.stamp.authority.epoch), true, ctx.boot, ctx.now)
         .map_err(MotionInstallError::code)?;
+    if matches!(d.kind, crate::rt_core::broker::CommandKind::InstallPark { managed: true, .. }) {
+        if let Some(cont) = inner.park_continuation.as_mut().filter(|c| c.action_id == installed.action_id()) {
+            cont.broker = Some(crate::supervisor::ParkContinuationBinding {
+                stamp: d.stamp,
+                estop_generation,
+                ready_snapshot_seq: None,
+                rearm_release: None,
+            });
+            if cont.phase == ParkContinuationPhase::ReadyForPlan {
+                inner.park_wait_for_feedback();
+            }
+        }
+    }
     Ok(Committed::authorized(d, Some(ActionId(installed.action_id()))))
 }
 pub(crate) fn commit_park_continuation(inner: &mut SupervisorInner, d: &Descriptor, slot: &PreparedMotionSlot, ctx: &CommitCtx) -> Result<Committed, &'static str> {
     let Some(action_id) = slot.continuation_action else { return Err("INVALID_COMMAND"); };
+    if inner.park_continuation.is_some_and(|c| c.action_id == action_id && c.broker.is_some()) {
+        return Err("CONTINUATION_MISMATCH");
+    }
     commit_broker(inner, d, ctx, |i, _, ep| install_park_continuation_at(i, action_id, slot, None, Some(ep), true, ctx.boot, ctx.now))
 }

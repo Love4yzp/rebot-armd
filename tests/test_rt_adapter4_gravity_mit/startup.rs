@@ -1,12 +1,11 @@
-//! Public Park from an MIT-configured executor startup, followed by disarmed handback.
+//! Public Park from an MIT-configured executor startup, followed by disarmed shutdown.
 
 use super::*;
 use armd::rt_core::publish::PublishedModeProgress;
-use armd::supervisor::OWNER_LEGACY;
+use armd::supervisor::OWNER_EXECUTOR;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "D-MITPARK: executor MIT Park never submits ContinuePark after ReadyForPlan; needs an executor readiness signal and an authority-checked submission path (T7 cutover design). Unreachable in production while MIT profiles are refused on the executor."]
-async fn mit_startup_stop_then_public_park_allows_disarmed_handback() {
+async fn mit_startup_stop_then_public_park_allows_disarmed_shutdown() {
     let cfg = mit_config_j4();
     let pose = rest_pose_of(&cfg);
     let qualification = valid_mit_qualification_j4(&cfg);
@@ -109,14 +108,12 @@ async fn mit_startup_stop_then_public_park_allows_disarmed_handback() {
     );
     rig.assert_rt_clean("MIT startup stop/Park");
 
-    rig.sup
-        .handback_to_legacy(Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert_eq!(rig.sup.owner_mode(), OWNER_LEGACY);
-    assert!(rig
-        .bus
-        .with(|state| state.motors.iter().all(|motor| !motor.enabled)));
+    assert_eq!(rig.sup.owner_mode(), OWNER_EXECUTOR);
+    let executor = rig.exec.as_ref().unwrap().clone();
+    let bus = rig.bus.clone();
     drop(ws);
     rig.shutdown().await;
+    assert!(executor.is_exited());
+    assert!(!executor.is_in_safe_hold());
+    assert!(bus.with(|state| state.motors.iter().all(|motor| !motor.enabled)));
 }

@@ -1,6 +1,26 @@
 use super::*;
 use std::collections::HashSet;
 
+/// Runs the real managed Park worker without opening a WebSocket.
+#[doc(hidden)]
+pub async fn run_test_managed_park_worker(
+    supervisor: Arc<ArmSupervisor>,
+    client: crate::rt_core::broker::ClientId,
+    request: crate::rt_core::broker::RequestId,
+    action: crate::rt_core::broker::ActionId,
+    deadline: Instant,
+) {
+    park_continuation::run(
+        supervisor,
+        Arc::new(AtomicBool::new(false)),
+        client,
+        request,
+        action,
+        deadline,
+    )
+    .await;
+}
+
 /// Test hook: pause (ms) between stamping a delayed command ack with the current epoch and
 /// enqueueing it. 0 (no pause) outside tests.
 pub static TEST_ACK_STAMP_DELAY_MS: AtomicU64 = AtomicU64::new(0);

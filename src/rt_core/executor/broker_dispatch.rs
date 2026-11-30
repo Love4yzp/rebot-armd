@@ -380,6 +380,7 @@ impl BrokerDispatcher {
             super::broker::Submit::Install(_)
                 | super::broker::Submit::InstallHome(_)
                 | super::broker::Submit::InstallPark(_)
+                | super::broker::Submit::InstallManagedPark(_)
         ) {
             return Err(ExternalSubmitError::NotAnExternalAction);
         }
@@ -417,6 +418,21 @@ impl BrokerDispatcher {
             require_ack_commit,
         );
         Ok((req_id, ack_rx, guard))
+    }
+
+    pub(super) fn submit_park_continuation(
+        &self,
+        stamp: super::broker::Stamp,
+        action: super::broker::ActionId,
+        work: super::broker::ParkContinuationSubmission<'_, PlanSlot>,
+    ) -> Result<(), super::broker::ParkContinuationSubmitError> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.exited.load(Ordering::Acquire) || !self.conn_lifecycle.is_slot_open(stamp.client.0) {
+            return Err(super::broker::ParkContinuationSubmitError::Mismatch);
+        }
+        let mut broker = self.broker.lock().unwrap_or_else(|e| e.into_inner());
+        broker.reclaim_plans();
+        broker.submit_park_continuation(stamp, action, work)
     }
 
     /// Submits an internal non-action macro RPC (`InstallChild` or `FinishMacro`) under the

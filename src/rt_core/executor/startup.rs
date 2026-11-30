@@ -587,7 +587,11 @@ impl StartupGate {
     }
 
     fn remaining(&self) -> Duration {
-        let wall = self.0.deadline.saturating_duration_since(Instant::now());
+        self.remaining_at(Instant::now())
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        let wall = self.0.deadline.saturating_duration_since(now);
         #[cfg(feature = "testing")]
         if let Some(hooks) = self.0.startup_status.startup_race_hooks.get() {
             let simulated = self.0.deadline.saturating_duration_since(hooks.clock.now());
@@ -698,26 +702,35 @@ impl StartupGate {
         }
     }
 
-    /// Commits routing before releasing the control thread. Timeout and abort
-    /// take the same lock, so publication happens only after the last refusal point.
-    pub(crate) fn mark_activated(&self, publish: impl FnOnce() -> bool) -> bool {
+    /// Holds the activation gate while staging the mutex-protected route.
+    /// The reservation CAS is the commit point. On success, publish the
+    /// lock-free mode before the worker can leave the gate.
+    pub(crate) fn mark_activated(
+        &self,
+        stage: impl FnOnce() -> bool,
+        publish_mode: impl FnOnce(),
+    ) -> bool {
+        self.mark_activated_with_clock(stage, publish_mode, Instant::now)
+    }
+
+    fn mark_activated_with_clock(
+        &self,
+        stage: impl FnOnce() -> bool,
+        publish_mode: impl FnOnce(),
+        now: impl Fn() -> Instant,
+    ) -> bool {
         let worker = self.0.control_thread.lock().unwrap_or_else(|e| e.into_inner());
         if self.0.activation.load(Ordering::Acquire) != ACT_PENDING || self.expired() {
             return false;
         }
-        // During the routing commit the writer is still waiting on this gate.
-        // The monitor wins if it has already claimed the startup sample.
         let Some(activation) = self.0.progress.reserve_activation() else {
             return false;
         };
-        if self.expired() {
+        if !stage() || !activation.try_commit(now, |now| !self.remaining_at(now).is_zero()) {
             return false;
         }
-        if !publish() {
-            return false;
-        }
+        publish_mode();
         self.0.activation.store(ACT_ACTIVATED, Ordering::Release);
-        activation.complete();
         if let Some(worker) = worker.as_ref() {
             worker.unpark();
         }
@@ -827,13 +840,76 @@ mod tests {
 
         let after_both_deadlines = deadline + Duration::from_secs(90);
         assert!(gate.mark_activated(|| {
-            assert!(!progress.poll_at_for_test(after_both_deadlines, &estop, &fence));
+            assert!(!progress.poll_at_for_test(deadline, &estop, &fence));
             assert!(!estop.is_latched());
             assert!(!fence.is_fenced());
             true
-        }));
+        }, || {}));
         assert!(gate.wait_activation());
         assert!(progress.poll_at_for_test(after_both_deadlines, &estop, &fence));
+    }
+
+    #[test]
+    fn routing_commit_and_watchdog_claim_have_one_winner() {
+        for monitor_first in [true, false] {
+            let (gate, progress, deadline) = waiting_for_activation();
+            let estop = EstopState::new();
+            let fence = InternalFaultLane::default();
+            let deferred_poll = std::cell::RefCell::new(None);
+            let routed = std::cell::Cell::new(false);
+            let activated = gate.mark_activated(
+                || {
+                    let poll = progress.sample_poll_for_test(
+                        deadline + Duration::from_secs(90), &estop, &fence,
+                    );
+                    if monitor_first {
+                        assert!(poll());
+                    } else {
+                        deferred_poll.replace(Some(poll));
+                    }
+                    true
+                },
+                || routed.set(true),
+            );
+            if let Some(poll) = deferred_poll.into_inner() {
+                assert!(!poll(), "stale monitor sample cannot claim the committed route");
+            }
+            let routed = routed.get();
+            assert_eq!(routed, !monitor_first);
+            assert_eq!(activated, routed);
+            assert_eq!(progress.hung(), monitor_first);
+            assert_eq!(estop.is_latched(), monitor_first);
+            assert_eq!(fence.is_fenced(), monitor_first);
+            assert_eq!(gate.0.activation.load(Ordering::Acquire), if routed { ACT_ACTIVATED } else { ACT_PENDING });
+        }
+    }
+
+    #[test]
+    fn routing_commit_refuses_without_a_monitor_poll_when_either_bound_expires() {
+        for absolute in [true, false] {
+            for crosses_during_cas in [true, false] {
+                let (gate, progress, deadline) = waiting_for_activation();
+                let before = Instant::now();
+                let cutoff = if absolute {
+                    deadline
+                } else {
+                    // The phase bound expires before the absolute startup deadline.
+                    progress.configure(Duration::from_secs(1));
+                    before + Duration::from_secs(3)
+                };
+                let clock_reads = std::cell::Cell::new(0);
+                let now = || {
+                    let n = clock_reads.get();
+                    clock_reads.set(n + 1);
+                    if crosses_during_cas && n == 0 { before } else { cutoff }
+                };
+                let mut routed = false;
+                assert!(!gate.mark_activated_with_clock(|| true, || routed = true, now));
+                assert!(!routed);
+                assert!(!progress.hung());
+                assert_eq!(gate.0.activation.load(Ordering::Acquire), ACT_PENDING);
+            }
+        }
     }
 
     #[test]
@@ -847,7 +923,7 @@ mod tests {
                     assert!(!progress.poll_at_for_test(deadline, &estop, &fence));
                     assert!(!unwind, "injected publication unwind");
                     false
-                })
+                }, || panic!("routing published after refusal"))
             }));
             if unwind {
                 assert!(result.is_err());
@@ -855,7 +931,10 @@ mod tests {
                 assert!(!result.unwrap());
             }
             assert_eq!(gate.0.activation.load(Ordering::Acquire), ACT_PENDING);
-            assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+            assert!(progress.poll_at_for_test(
+                deadline + Duration::from_secs(60) + crate::rt_core::writer_monitor::POLL_INTERVAL,
+                &estop, &fence,
+            ));
             assert!(progress.hung());
         }
     }
@@ -865,9 +944,13 @@ mod tests {
         let (gate, progress, deadline) = waiting_for_activation();
         let estop = EstopState::new();
         let fence = InternalFaultLane::default();
-        assert!(progress.poll_at_for_test(deadline, &estop, &fence));
+        assert!(progress.poll_at_for_test(
+            deadline + Duration::from_secs(60) + crate::rt_core::writer_monitor::POLL_INTERVAL,
+            &estop,
+            &fence,
+        ));
         assert!(progress.hung());
-        assert!(!gate.mark_activated(|| panic!("routing published after a watchdog claim")));
+        assert!(!gate.mark_activated(|| panic!("routing staged after a watchdog claim"), || panic!("routing published after a watchdog claim")));
         assert!(progress.hung());
         assert!(estop.is_latched());
         assert!(fence.is_fenced());

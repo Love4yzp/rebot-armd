@@ -21,6 +21,7 @@ use wire_epoch::enforce_monotonic_epoch;
 pub mod refusal_log;
 #[allow(unused_imports)] use lease::*;
 mod motion;
+mod park_continuation;
 #[allow(unused_imports)]
 use motion::*;
 mod actions;
@@ -96,6 +97,7 @@ pub use test_hooks::{
     set_test_ws_write_paused,
     set_test_ws_write_timeout,
     test_ws_writer_blocked_count,
+    run_test_managed_park_worker,
 };
 
 fn sleep_cancellable_ms(delay_ms: u64, cancel: &AtomicBool) -> bool {
@@ -2230,6 +2232,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                             &worker_closing,
                                             &worker_command_reply_pending,
                                             &worker_ack_tracker,
+                                            &worker_tasks,
                                         )
                                         .await
                                     }

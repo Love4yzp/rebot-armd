@@ -23,6 +23,7 @@ fn safe_hold_entry_finishes_pending_park_action_as_stopped() {
             core.park_continuation = Some(ParkContinuation {
                 action_id: id,
                 phase: ParkContinuationPhase::ReadyForPlan,
+                broker: None,
                 epoch: core.safety.epoch_id(),
                 stop_gen: 0,
                 lease_gen: None,

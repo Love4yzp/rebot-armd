@@ -164,6 +164,15 @@ impl RtExecutorHandle {
         )
     }
 
+    pub(crate) fn submit_park_continuation(
+        &self,
+        stamp: super::broker::Stamp,
+        action: super::broker::ActionId,
+        work: super::broker::ParkContinuationSubmission<'_, PlanSlot>,
+    ) -> Result<(), super::broker::ParkContinuationSubmitError> {
+        self.shared.broker_dispatcher.submit_park_continuation(stamp, action, work)
+    }
+
     /// Submits an internal non-action macro RPC (`InstallChild` or `FinishMacro`) and atomically
     /// registers its private ACK waiter in the separate `internal_waiters` table under the
     /// unified dispatcher lock order. Rejects `starts_action()` commands (`BeginMacro`,

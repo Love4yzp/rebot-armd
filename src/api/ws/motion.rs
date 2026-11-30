@@ -738,6 +738,7 @@ pub(super) fn gravity_comp_request(body: &Value) -> Result<crate::gravity_comp::
 
 enum ExecutorMotionSubmitOutcome {
     Ack {
+        request: crate::rt_core::broker::RequestId,
         action_id: u64,
         expected_duration_s: f64,
         ack_guard: crate::rt_core::reply_router::AckCommitGuard,
@@ -784,14 +785,14 @@ async fn submit_prepared_motion_executor_ws(
     };
 
     let client = ClientId(conn_id);
-    let submit_deadline = if retrying_bridge {
+    let submit_deadline = if retrying_bridge || kind == req::MotionKind::Park {
         deadline
     } else {
         deadline.max(Instant::now() + Duration::from_millis(50))
     };
     let retry_until = Instant::now() + Duration::from_millis(50);
 
-    let (_req_id, mut rx, ack_guard) = loop {
+    let (request, mut rx, ack_guard) = loop {
         let mut slot = plan.slot;
         slot.retry_live_bridge = true;
         let write = |dst: &mut PlanSlot| match kind {
@@ -802,7 +803,7 @@ async fn submit_prepared_motion_executor_ws(
         let sub = match kind {
             req::MotionKind::Jog => Submit::Install(&write),
             req::MotionKind::Home => Submit::InstallHome(&write),
-            req::MotionKind::Park => Submit::InstallPark(&write),
+            req::MotionKind::Park => Submit::InstallManagedPark(&write),
         };
         match handle.submit_external_motion(
             client,
@@ -899,6 +900,7 @@ async fn submit_prepared_motion_executor_ws(
         match tokio::time::timeout(step, &mut rx).await {
             Ok(Ok(Ok(Reply::Ack { action: Some(id), .. }))) => {
                 return ExecutorMotionSubmitOutcome::Ack {
+                    request,
                     action_id: id.0,
                     expected_duration_s: plan.slot.duration,
                     ack_guard,
@@ -981,6 +983,7 @@ pub(super) async fn handle_executor_ws_motion(
     worker_closing: &Arc<AtomicBool>,
     command_reply_pending: &Arc<AtomicBool>,
     wire_ack_tracker: &Arc<crate::rt_core::reply_router::WsWireAckTracker>,
+    worker_tasks: &ConnectionTasks,
 ) -> Option<actions::ExecutorActionDispatch> {
     let reply_kind = match frame_kind {
         FrameKind::Command => {
@@ -1154,6 +1157,7 @@ pub(super) async fn handle_executor_ws_motion(
                 .into(),
             ));
         };
+        plan_snap.mit_active = latest.rt.owner.mit_active;
         plan_snap.authority.epoch = epoch;
         plan_snap.authority.lease_generation = local_generation;
         plan_snap.authority.stop_generation = stamp.stop_gen;
@@ -1296,10 +1300,21 @@ pub(super) async fn handle_executor_ws_motion(
         .await
         {
             ExecutorMotionSubmitOutcome::Ack {
+                request: broker_request,
                 action_id,
                 expected_duration_s,
                 ack_guard,
             } => {
+                if request.kind == req::MotionKind::Park {
+                    worker_tasks.spawn(super::park_continuation::run(
+                        Arc::clone(recv_supervisor),
+                        Arc::clone(worker_closing),
+                        crate::rt_core::broker::ClientId(recv_conn_id),
+                        broker_request,
+                        crate::rt_core::broker::ActionId(action_id),
+                        deadline,
+                    ));
+                }
                 let ack_epoch = recv_supervisor
                     .hub()
                     .latest()

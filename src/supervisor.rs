@@ -84,7 +84,7 @@ pub use terminal_plumbing::{TerminalSubscription, TERMINAL_FIFO_CAPACITY};
 pub(crate) use terminal_plumbing::TerminalBroadcaster;
 pub use types::{
     ActiveLease, GripperBaselineCmd, GripperCalibrationCandidate, GripperCalibrationRun,
-    GripperStreamContact, HeldObject, ParkContinuation, ParkContinuationPhase, ParkRelease,
+    GripperStreamContact, HeldObject, ParkContinuation, ParkContinuationBinding, ParkContinuationPhase, ParkRelease,
     PendingZeroCheckPersist, TickPublished, UnloadSettle, UnloadSettleSample, WatchdogPark,
     WatchdogParkPending, ZeroCheckParams, ZeroCheckPersistContext, ZeroCheckStreamEvent,
     BUS_LOSS_TIMEOUT, CONTROL_DEADLINE, GRIPPER_BASELINE_PENDING_MAX, GRIPPER_END_LEAD_RAD,

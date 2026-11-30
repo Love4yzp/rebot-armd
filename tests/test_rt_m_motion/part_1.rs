@@ -106,6 +106,7 @@ struct DriverKnobs {
     disable_started: Arc<AtomicBool>,
     nudge_q0_on_enable: Arc<Mutex<Option<f32>>>,
     reported_vel_j0_bits: Arc<std::sync::atomic::AtomicU32>,
+    cached_feedback_mask: Arc<std::sync::atomic::AtomicU32>,
     override_q0_bits: Arc<std::sync::atomic::AtomicU32>,
 }
 
@@ -118,6 +119,7 @@ impl DriverKnobs {
             disable_started: Arc::new(AtomicBool::new(false)),
             nudge_q0_on_enable: Arc::new(Mutex::new(None)),
             reported_vel_j0_bits: Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
+            cached_feedback_mask: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             override_q0_bits: Arc::new(std::sync::atomic::AtomicU32::new(f32::NAN.to_bits())),
         }
     }
@@ -129,6 +131,8 @@ struct MotionTestDriver {
     enabled: bool,
     caps: DriverCapabilities,
     rx_at: Vec<Option<Instant>>,
+    cached_feedback: Vec<JointState>,
+    report_feedback_sequences: bool,
     seqs: Vec<u64>,
     pending: Option<(bool, Instant)>,
     enable_delay: Duration,
@@ -148,6 +152,8 @@ impl MotionTestDriver {
                 velocity_feedback: true, torque_feedback: true, temperature_feedback: true,
                 torque_feedforward: false, enable_feedback: true, load_feedback: false,
             },
+            cached_feedback: vec![JointState::default(); dof],
+            report_feedback_sequences: true,
             rx_at: vec![Some(now); dof], seqs: vec![1; dof], pending: None,
             enable_delay, disable_delay, clock, knobs: knobs.clone(),
         };
@@ -169,7 +175,9 @@ impl ArmDriver for MotionTestDriver {
     fn is_feedback_valid(&self) -> bool { true }
     fn feedback_ages(&self) -> Vec<Option<Duration>> { let n = self.now(); self.rx_at.iter().map(|t| t.map(|t| n.saturating_duration_since(t))).collect() }
     fn feedback_instants(&self) -> Vec<Option<Instant>> { self.rx_at.clone() }
-    fn feedback_seqs(&self) -> Vec<u64> { self.seqs.clone() }
+    fn feedback_seqs(&self) -> Vec<u64> {
+        if self.report_feedback_sequences { self.seqs.clone() } else { Vec::new() }
+    }
     fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { self.rx_at.clone() }
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         let n = self.now(); out.clear();
@@ -197,7 +205,12 @@ impl ArmDriver for MotionTestDriver {
         for t in &self.rx_at { out.push(t.map(|t| n.saturating_duration_since(t).as_millis() as u64)); }
     }
     fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.rx_at); }
-    fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); out.extend_from_slice(&self.seqs); }
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        if self.report_feedback_sequences {
+            out.extend_from_slice(&self.seqs);
+        }
+    }
     fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { out.clear(); out.extend_from_slice(&self.rx_at); }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         let mut out = Vec::with_capacity(self.dof);
@@ -208,19 +221,24 @@ impl ArmDriver for MotionTestDriver {
         let now = self.now();
         let vel0 = f32::from_bits(self.knobs.reported_vel_j0_bits.load(Ordering::Relaxed));
         let ov_q0 = f32::from_bits(self.knobs.override_q0_bits.load(Ordering::Relaxed));
+        let cached = self.knobs.cached_feedback_mask.load(Ordering::Relaxed);
         out.clear();
         for i in 0..self.dof {
-            let position = if i == 0 && ov_q0.is_finite() { ov_q0 } else { self.q[i] };
-            let velocity = if i == 0 { vel0 } else { 0.0 };
-            out.push(JointState { position, velocity, torque: 0.0, temperature: 30.0 });
-            self.rx_at[i] = Some(now);
-            self.seqs[i] += 1;
+            if cached & (1 << i) == 0 {
+                let position = if i == 0 && ov_q0.is_finite() { ov_q0 } else { self.q[i] };
+                let velocity = if i == 0 { vel0 } else { 0.0 };
+                self.cached_feedback[i] = JointState { position, velocity, torque: 0.0, temperature: 30.0 };
+                self.rx_at[i] = Some(now);
+                self.seqs[i] += 1;
+            }
+            out.push(self.cached_feedback[i]);
         }
         Ok(())
     }
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _: Instant, _: u16) -> Result<(u16, bool), ArmDriverError> {
         self.read_joint_states_into(out)?;
-        Ok((self.dof as u16, false))
+        let cached = self.knobs.cached_feedback_mask.load(Ordering::Relaxed);
+        Ok(((0..self.dof).filter(|i| cached & (1 << i) == 0).count() as u16, false))
     }
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
         for (i, t) in targets.iter().enumerate().take(self.dof) { self.q[i] = t.position; }
@@ -294,6 +312,15 @@ fn dm_config_with_planning_load() -> ArmConfig {
 
 async fn start_scripted_executor(sup: &Arc<ArmSupervisor>, period: Duration, clock: Arc<ScriptedClock>, alloc_timing: bool) -> RtExecutorHandle {
     sup.set_lease_enabled(false).await;
+    start_scripted_executor_with_lease_policy(sup, period, clock, alloc_timing).await
+}
+
+async fn start_scripted_executor_with_lease_policy(
+    sup: &Arc<ArmSupervisor>,
+    period: Duration,
+    clock: Arc<ScriptedClock>,
+    alloc_timing: bool,
+) -> RtExecutorHandle {
     sup.inner().write().await.register_live_connection(1).unwrap();
     let mut cfg = ExecutorConfig::for_tests(period);
     cfg.alloc_timing = alloc_timing;

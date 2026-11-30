@@ -81,8 +81,16 @@ struct DriverSim {
     dropped: bool,
     /// Optional early obstruction during insertion (for `COLLISION` test).
     contact: Option<ContactInject>,
-    /// When true, `read_joint_state` returns a driver fault.
+    /// Simulated feedback and ordinary TX loss. Measured hold has its own TX path.
     inject_fault: bool,
+    /// A live over-temperature sample with the transport still working.
+    fault_temperature: Option<f32>,
+    /// Owner feedback cutoff in the same ordered logs as output.
+    fault_cutoff: Option<(usize, usize)>,
+    /// Most recent measured pose reported to the driver caller.
+    last_feedback_pose: [f32; 7],
+    /// Enabled ordinary writes attempted after the first failed feedback read.
+    fault_motion_attempts: usize,
     /// Realistic per-read feedback sequence and timestamp.
     fb_seq: u64,
     fb_instant: Instant,
@@ -125,6 +133,10 @@ impl PhaseBDriver {
             dropped: false,
             contact: None,
             inject_fault: false,
+            fault_temperature: None,
+            fault_cutoff: None,
+            last_feedback_pose: *q0,
+            fault_motion_attempts: 0,
             fb_seq: 1,
             fb_instant: Instant::now(),
             pos_force_active,
@@ -187,6 +199,7 @@ impl ArmDriver for PhaseBDriver {
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             torque_feedback: true,
+            temperature_feedback: true,
             ..Default::default()
         }
     }
@@ -256,18 +269,23 @@ impl ArmDriver for PhaseBDriver {
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
         let mut s = self.sim.lock().unwrap();
+        if s.inject_fault || s.fault_temperature.is_some() {
+            let cutoff = (s.tx_log.len(), s.pf_intent_log.len());
+            s.fault_cutoff.get_or_insert(cutoff);
+        }
         if s.inject_fault {
             return Err(ArmDriverError::HardwareFault("injected Phase B driver fault".into()));
         }
         s.fb_seq = s.fb_seq.saturating_add(1);
         s.fb_instant = Instant::now();
+        s.last_feedback_pose = s.pos;
         out.clear();
         for i in 0..7 {
             out.push(JointState {
                 position: s.pos[i],
                 velocity: s.vel[i],
                 torque: s.tau[i],
-                temperature: 30.0,
+                temperature: if i == 0 { s.fault_temperature.unwrap_or(30.0) } else { 30.0 },
             });
         }
         Ok(())
@@ -284,6 +302,9 @@ impl ArmDriver for PhaseBDriver {
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
         let mut s = self.sim.lock().unwrap();
         if s.inject_fault {
+            if s.fault_cutoff.is_some() && s.enabled {
+                s.fault_motion_attempts += 1;
+            }
             return Err(ArmDriverError::HardwareFault("injected Phase B driver TX fault".into()));
         }
         let mut cmd = s.pos;

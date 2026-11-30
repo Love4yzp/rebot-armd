@@ -219,6 +219,24 @@ pub enum TransitionOp {
     TorqueOff,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkContinuationSubmitError {
+    Mismatch,
+    CommandsFull,
+    PlansFull,
+}
+
+pub enum ParkContinuationSubmission<'a, P> {
+    Install { measured_snapshot_seq: u64, write: &'a dyn Fn(&mut P) },
+    Abort(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkContinuationWork {
+    Install { plan: PlanHandle, measured_snapshot_seq: u64 },
+    Abort { code: &'static str },
+}
+
 /// What a descriptor asks the RT to do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(clippy::large_enum_variant)] // Fixed-size `Copy` SPSC ring descriptor (32 slots): boxing would allocate on RT.
@@ -228,9 +246,13 @@ pub enum CommandKind {
     /// Install a prepared home motion from a plan slot; starts a `home` action.
     InstallHome { plan: PlanHandle },
     /// Install a prepared park motion (or `holding_after_clear` park rearm); starts a `park` action.
-    InstallPark { plan: PlanHandle },
+    InstallPark { plan: PlanHandle, managed: bool },
     /// Attach a prepared park continuation trajectory to an existing `park` action (ACK/Refused only).
     ContinuePark { plan: PlanHandle },
+    ContinueParkForParent {
+        action: ActionId,
+        work: ParkContinuationWork,
+    },
     /// A command without a plan; ACK or refusal only.
     Immediate(ImmediateOp),
     /// Start a driver transition; a terminal reply follows the ACK.
@@ -261,19 +283,23 @@ impl CommandKind {
             Self::Action(a) => a.starts_action(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
             Self::Policy(p) => p.starts_action(),
-            Self::ContinuePark { .. } | Self::Immediate(_) | Self::Lease(_) => false,
+            Self::ContinuePark { .. } | Self::ContinueParkForParent { .. } | Self::Immediate(_) | Self::Lease(_) => false,
         }
     }
     pub fn plan(&self) -> Option<PlanHandle> {
         match self {
             Self::Install { plan }
             | Self::InstallHome { plan }
-            | Self::InstallPark { plan }
+            | Self::InstallPark { plan, .. }
             | Self::ContinuePark { plan } => Some(*plan),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Action(a) => a.plan(),
             #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
             Self::Policy(_) => None,
+            Self::ContinueParkForParent { work, .. } => match work {
+                ParkContinuationWork::Install { plan, .. } => Some(*plan),
+                ParkContinuationWork::Abort { .. } => None,
+            },
             Self::Immediate(_) | Self::Transition(_) | Self::Lease(_) => None,
         }
     }
@@ -730,10 +756,17 @@ pub struct BrokerStats {
 
 struct Pending {
     client: ClientId,
+    managed_park: Option<ManagedParkReply>,
     /// ACK / refusal still to come.
     ack: bool,
     /// Terminal still to come (reserved).
     terminal: bool,
+}
+
+struct ManagedParkReply {
+    stamp: Stamp,
+    action: Option<ActionId>,
+    continuation_queued: bool,
 }
 
 /// Outcome of one caller delivery attempt in [`Broker::try_poll`].
@@ -755,6 +788,7 @@ pub enum Submit<'a, P> {
     InstallHome(&'a dyn Fn(&mut P)),
     InstallPark(&'a dyn Fn(&mut P)),
     ContinuePark(&'a dyn Fn(&mut P)),
+    InstallManagedPark(&'a dyn Fn(&mut P)),
     Immediate(ImmediateOp),
     Transition(TransitionOp),
     Lease(super::requests::lease::LeaseRequest),
@@ -894,6 +928,11 @@ impl<P> Broker<P> {
     pub fn arm(&self) -> ArmId { self.arm }
     pub fn boot(&self) -> BootId { self.boot }
     pub fn plan_capacity(&self) -> usize { self.plans.capacity() }
+
+    #[doc(hidden)]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+    pub fn test_free_plan_slots(&self) -> usize { self.plans.free() }
+
     pub fn stats(&self) -> BrokerStats { BrokerStats { retired: self.plans.retired_total(), ..self.stats } }
 
     /// Shared lock-free closed-connection bitset read on `armd-control` before every action commit.
@@ -943,6 +982,7 @@ impl<P> Broker<P> {
             Submit::Install(_)
             | Submit::InstallHome(_)
             | Submit::InstallPark(_)
+            | Submit::InstallManagedPark(_)
             | Submit::Transition(_) => true,
             #[cfg(not(target_arch = "wasm32"))]
             Submit::Action(a) => a.starts_action(),
@@ -958,6 +998,7 @@ impl<P> Broker<P> {
             self.stats.refused_admission += 1;
             return Err(e);
         }
+        let managed = matches!(what, Submit::InstallManagedPark(_));
         let kind = match what {
             Submit::Install(write) => match self.plans.stage(write) {
                 Some(plan) => CommandKind::Install { plan },
@@ -973,8 +1014,8 @@ impl<P> Broker<P> {
                     return Err(AdmitError::PlansFull);
                 }
             },
-            Submit::InstallPark(write) => match self.plans.stage(write) {
-                Some(plan) => CommandKind::InstallPark { plan },
+            Submit::InstallPark(write) | Submit::InstallManagedPark(write) => match self.plans.stage(write) {
+                Some(plan) => CommandKind::InstallPark { plan, managed },
                 None => {
                     self.stats.refused_admission += 1;
                     return Err(AdmitError::PlansFull);
@@ -1062,9 +1103,49 @@ impl<P> Broker<P> {
             return Err(AdmitError::CommandsFull);
         }
         self.reserved += need;
-        self.pending.insert(request, Pending { client, ack: true, terminal });
+        let managed_park = managed.then_some(ManagedParkReply {
+            stamp: d.stamp,
+            action: None,
+            continuation_queued: false,
+        });
+        self.pending.insert(request, Pending { client, managed_park, ack: true, terminal });
         self.stats.admitted += 1;
         Ok(request)
+    }
+
+    /// Queues follow-up work under the existing Park terminal credit. The parent
+    /// stamp is echoed unchanged and this command emits no independent reply.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn submit_park_continuation(
+        &mut self,
+        stamp: Stamp,
+        action: ActionId,
+        work: ParkContinuationSubmission<'_, P>,
+    ) -> Result<(), ParkContinuationSubmitError> {
+        use ParkContinuationSubmitError as Error;
+
+        let parent = self.pending.get_mut(&stamp.request)
+            .and_then(|pending| pending.managed_park.as_mut())
+            .filter(|parent| parent.stamp == stamp && parent.action == Some(action)
+                && !parent.continuation_queued && !self.disconnected.contains(&stamp.client))
+            .ok_or(Error::Mismatch)?;
+        if self.commands.slots() == 0 {
+            return Err(Error::CommandsFull);
+        }
+        let work = match work {
+            ParkContinuationSubmission::Install { measured_snapshot_seq, write } => ParkContinuationWork::Install {
+                plan: self.plans.stage(write).ok_or(Error::PlansFull)?,
+                measured_snapshot_seq,
+            },
+            ParkContinuationSubmission::Abort(code) => ParkContinuationWork::Abort { code },
+        };
+        let kind = CommandKind::ContinueParkForParent { action, work };
+        if self.commands.push(Descriptor { stamp, kind }).is_err() {
+            if let Some(plan) = kind.plan() { self.plans.unpublish(plan); }
+            return Err(Error::CommandsFull);
+        }
+        parent.continuation_queued = true;
+        Ok(())
     }
 
     /// Disposes all remaining pending broker reservations and queued replies/commands strictly
@@ -1220,6 +1301,9 @@ impl<P> Broker<P> {
                         self.reserved = self.reserved.saturating_sub(2);
                     }
                     Reply::Ack { .. } | Reply::Lease { .. } => {
+                        if let (Some(parent), Reply::Ack { action, .. }) = (&mut p.managed_park, reply) {
+                            parent.action = action;
+                        }
                         self.stats.acked += 1;
                         p.ack = false;
                         self.reserved -= 1;
@@ -1458,12 +1542,20 @@ impl<P> Taken<'_, P> {
         }
     }
 
+    pub(crate) fn finish_park_continuation(mut self) {
+        self.answered = true;
+        if let Some(plan) = self.d.kind.plan() { self.intake.plans.retire(plan); }
+    }
+
     /// Refuses the command with `code`; retires its plan slot.
     pub fn refuse(mut self, code: &'static str) { self.refuse_now(code); }
 
     fn refuse_now(&mut self, code: &'static str) {
         self.answered = true;
         if let Some(plan) = self.d.kind.plan() { self.intake.plans.retire(plan); }
+        if matches!(self.d.kind, CommandKind::ContinueParkForParent { .. }) {
+            return; // The parent owns the only reply credit.
+        }
         let request = self.d.stamp.request;
         self.intake.reply(Reply::Refused { request, code, detail: None });
     }

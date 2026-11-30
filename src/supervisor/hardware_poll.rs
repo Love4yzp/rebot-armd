@@ -404,6 +404,7 @@ impl SupervisorInner {
                     } else {
                         false
                     };
+                let mut states_written = true;
                 let read_res = match (budget, transition_rx) {
                     (Some(b), Some((frames, exhausted))) => {
                         if driver.read_cached_joint_states_into(&mut sc.states).is_some() {
@@ -411,6 +412,9 @@ impl SupervisorInner {
                                 && self.enable_lifecycle
                                     == driver_transitions::EnableLifecycle::FailedHold
                             {
+                                // Refresh can update driver counters after the
+                                // cached positions were copied.
+                                states_written = false;
                                 driver
                                     .bus_recovery_mut().service_pending_refresh()
                                     .map(|()| (frames, exhausted))
@@ -420,13 +424,14 @@ impl SupervisorInner {
                         } else {
                             let remaining = b.max_rx_frames.saturating_sub(frames);
                             if remaining == 0 {
+                                states_written = false;
                                 Ok((frames, true))
                             } else {
                                 match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
                                     Ok((_, _, drv_deadline)) => read_budgeted(driver, &mut sc.states, drv_deadline, remaining)
                                         .map(|(f2, ex2)| (frames.saturating_add(f2), exhausted || ex2)),
                                     Err(_) => {
-                                        let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                                        states_written = driver.read_cached_joint_states_into(&mut sc.states).is_some();
                                         Ok((frames, true))
                                     }
                                 }
@@ -435,7 +440,7 @@ impl SupervisorInner {
                     }
                     (Some(b), None) => {
                         if b.max_rx_frames == 0 {
-                            let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                            states_written = driver.read_cached_joint_states_into(&mut sc.states).is_some();
                             Ok((0, true))
                         } else {
                             match translate_driver_cutoff_conservative(driver, b.deadline, now_fn) {
@@ -443,7 +448,7 @@ impl SupervisorInner {
                                     read_budgeted(driver, &mut sc.states, drv_deadline, b.max_rx_frames)
                                 }
                                 Err(_) => {
-                                    let _ = driver.read_cached_joint_states_into(&mut sc.states);
+                                    states_written = driver.read_cached_joint_states_into(&mut sc.states).is_some();
                                     Ok((0, true))
                                 }
                             }
@@ -560,6 +565,17 @@ impl SupervisorInner {
                                 &sc.states,
                                 has_loads.then_some(sc.loads.as_slice()),
                             );
+                            if driver_valid && states_written {
+                                crate::rt_core::requests::park_continuation::qualify_feedback(
+                                    &mut self.park_continuation,
+                                    self.control_release_seq,
+                                    self.core.next_publish_seq(),
+                                    self.config.dof,
+                                    &sc.fb.seqs,
+                                    &sc.rx,
+                                    sc.park_feedback_watermark.as_ref(),
+                                );
+                            }
                         }
                         if self.feedback_numeric_valid && all_fresh_age && driver_valid {
                             if sc.rx.len() == self.config.dof && sc.rx.iter().all(Option::is_some) {
@@ -725,6 +741,17 @@ impl SupervisorInner {
             self.driver_feedback_confirmed_cached = false;
             let sim_now = Instant::now();
             self.core.simulate_feedback(self.config.dof, sim_now);
+            if self.feedback_numeric_valid {
+                crate::rt_core::requests::park_continuation::qualify_feedback(
+                    &mut self.park_continuation,
+                    self.control_release_seq,
+                    self.core.next_publish_seq(),
+                    self.config.dof,
+                    self.core.feedback().seqs(),
+                    self.core.feedback().instants(),
+                    sc.park_feedback_watermark.as_ref(),
+                );
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if self.torque_shadow.is_enabled() {
                 let n = self.config.dof.min(crate::torque::MAX_CHANNELS);
