@@ -1348,7 +1348,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(dir) = std::env::var_os("ARMD_MOCK_TEST_STARTUP_DIR") {
                 let disables = std::path::Path::new(&dir).join("disables");
                 if disables.is_file() {
-                    let driver = mock_startup_driver::MockStartupDriver::open(&disables, config_dof)?;
+                    let driver = mock_startup_driver::MockStartupDriver::open(&disables, config_dof)?
+                        .with_energized_start();
                     supervisor.try_set_driver(Box::new(driver)).await?;
                 }
             }
@@ -1734,6 +1735,11 @@ mod shutdown_tests {
         fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
             Ok(vec![JointState::default(); 7])
         }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            out.clear();
+            out.resize(7, JointState::default());
+            Some(())
+        }
         fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
             Ok(())
         }
@@ -1755,6 +1761,7 @@ mod shutdown_tests {
         }
     }
 
+    #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn finalize_shutdown_propagates_refusal_non_zero_and_keeps_torque_off_guarantee() {
         struct AliveGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -1767,7 +1774,7 @@ mod shutdown_tests {
         // (a) Executor final commit refused (never confirmed / torqued): must return Err (non-zero
         // exit), log refusal, keep API alive WHILE the owner is handling `CommitShutdown`, AND
         // issue bounded disable through the RT owner before exiting!
-        let state = Arc::new(std::sync::Mutex::new(EnableState::Enabled));
+        let state = Arc::new(std::sync::Mutex::new(EnableState::Disabled));
         let enable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let disable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let drv = ToggleableRtDriver {
@@ -1777,7 +1784,6 @@ mod shutdown_tests {
         };
         let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
 
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -1801,6 +1807,7 @@ mod shutdown_tests {
             )
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
         let server_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let alive_for_task = server_alive.clone();
         let mut server_handle = tokio::spawn(async move {
@@ -2388,13 +2395,13 @@ mod shutdown_tests {
         assert!(mock_err.contains("Failed to start RT executor"), "{mock_err}");
     }
 
-    #[cfg(test)]
-    async fn make_enabled_dm_for_cli_test() -> (
+    #[cfg(feature = "testing")]
+    async fn make_dm_for_cli_test(legacy_armed: bool) -> (
         Arc<ArmSupervisor>,
         Arc<std::sync::Mutex<EnableState>>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        let state = Arc::new(std::sync::Mutex::new(EnableState::Enabled));
+        let state = Arc::new(std::sync::Mutex::new(EnableState::Disabled));
         let enable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let disable_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let drv = ToggleableRtDriver {
@@ -2405,10 +2412,13 @@ mod shutdown_tests {
         let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
         sup.start_dispatcher().unwrap();
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+        if legacy_armed {
+            sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+        }
         (sup, state, disable_sent)
     }
 
+    #[cfg(feature = "testing")]
     async fn wait_for_releases(sup: &ArmSupervisor, min: u64) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while sup.tick_stats().releases_total < min && std::time::Instant::now() < deadline {
@@ -2416,6 +2426,7 @@ mod shutdown_tests {
         }
     }
 
+    #[cfg(feature = "testing")]
     async fn start_dm_for_cli(
         sup: &Arc<ArmSupervisor>,
         cli: &CliArgs,
@@ -2435,12 +2446,13 @@ mod shutdown_tests {
         .await
     }
 
+    #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_control_owner_for_cli_wires_test_fail_executor_startup_both_ways() {
         // Case 1: without --test-fail-executor-startup -> executor owns and advances releases.
         let cli_off = parse_cli_args_from(["--follower", "rebot-dm", "--owner", "executor"]).unwrap();
         assert!(!cli_off.test_fail_executor_startup);
-        let (sup_off, state_off, disable_off) = make_enabled_dm_for_cli_test().await;
+        let (sup_off, state_off, disable_off) = make_dm_for_cli_test(false).await;
         let started_off = start_dm_for_cli(&sup_off, &cli_off)
             .await
             .expect("rebot-dm without D2 flag must start on executor");
@@ -2448,6 +2460,7 @@ mod shutdown_tests {
         assert!(started_off.fallback_error.is_none());
         assert!(started_off.legacy_control_stop.is_none());
         let exec_handle = started_off.executor_handle.expect("executor_handle must be present");
+        armd::driver::rt_contract::testing::arm_executor(&exec_handle).await;
         assert_eq!(sup_off.owner_mode(), armd::supervisor::OWNER_EXECUTOR);
         wait_for_releases(&sup_off, 3).await;
         let snap_off = sup_off.tick_stats();
@@ -2465,7 +2478,7 @@ mod shutdown_tests {
         ])
         .unwrap();
         assert!(cli_on.test_fail_executor_startup);
-        let (sup_on, state_on, disable_on) = make_enabled_dm_for_cli_test().await;
+        let (sup_on, state_on, disable_on) = make_dm_for_cli_test(true).await;
         let started_on = start_dm_for_cli(&sup_on, &cli_on)
             .await
             .expect("with D2 flag on rebot-dm must fall back to legacy");

@@ -75,6 +75,59 @@ pub async fn arm_executor_stepped(
     panic!("fixture enable did not finish within 32 releases");
 }
 
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+mod post_ready {
+    use crate::SupervisorInner;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    use std::time::Instant;
+
+    pub type FixtureSetupHook = Arc<dyn Fn(&mut SupervisorInner, Instant) + Send + Sync>;
+
+    /// Installs synthetic fixture state on the writer after the test enables torque.
+    pub struct PostReadySetup {
+        state: Arc<AtomicU8>,
+        hook: FixtureSetupHook,
+    }
+
+    impl PostReadySetup {
+        pub fn new(install: impl Fn(&mut SupervisorInner, Instant) + Send + Sync + 'static) -> Self {
+            let state = Arc::new(AtomicU8::new(0));
+            let writer_state = Arc::clone(&state);
+            let hook = Arc::new(move |core: &mut SupervisorInner, now| {
+                if writer_state.load(Ordering::Acquire) == 1 {
+                    install(core, now);
+                    writer_state.store(2, Ordering::Release);
+                }
+            });
+            Self { state, hook }
+        }
+
+        pub fn hook(&self) -> FixtureSetupHook {
+            Arc::clone(&self.hook)
+        }
+
+        pub fn request(&self) {
+            assert_eq!(self.state.swap(1, Ordering::AcqRel), 0);
+        }
+
+        pub fn applied(&self) -> bool {
+            self.state.load(Ordering::Acquire) == 2
+        }
+
+        pub fn apply_stepped(&self, release: impl FnOnce()) {
+            self.request();
+            release();
+            assert!(self.applied(), "fixture setup did not run on the writer");
+        }
+    }
+}
+
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+pub use post_ready::{FixtureSetupHook, PostReadySetup};
+
 /// Implement the adapter for an in-memory driver. Use the `accessors` arm
 /// inside its existing `ArmDriver` implementation. For a fixture whose test
 /// explicitly exercises a different startup state, supply a probe method.

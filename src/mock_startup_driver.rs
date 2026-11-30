@@ -1,4 +1,4 @@
-//! Energized driver fixture for subprocess tests using the mock startup gate.
+//! In-memory driver fixture for subprocess tests using the mock startup gate.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -21,8 +21,33 @@ impl MockStartupDriver {
         Ok(Self {
             disables: OpenOptions::new().append(true).open(path)?,
             dof,
-            enabled: true,
+            enabled: false,
         })
+    }
+
+    pub(super) fn with_energized_start(mut self) -> Self {
+        self.enabled = true;
+        self
+    }
+
+    fn probe_startup(
+        &mut self,
+        _: std::time::Instant,
+        out: &mut [armd::driver::rt_contract::AxisProbe],
+    ) -> armd::driver::rt_contract::ProbeReport {
+        use armd::driver::rt_contract::{AxisProbe, ProbeReport, TorqueReg};
+
+        if !self.enabled {
+            return armd::driver::rt_contract::testing::disarmed_probe(out);
+        }
+        out.fill(AxisProbe::Answered {
+            torque: TorqueReg::On,
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: std::time::Instant::now(),
+        });
+        ProbeReport::PASSIVE
     }
 
     fn disable(&mut self, kind: impl std::fmt::Debug) -> Result<(), ArmDriverError> {
@@ -33,7 +58,7 @@ impl MockStartupDriver {
     }
 }
 
-armd::memory_rt_ext!(MockStartupDriver);
+armd::memory_rt_ext!(MockStartupDriver, MockStartupDriver::probe_startup);
 
 impl ArmDriver for MockStartupDriver {
     armd::memory_rt_ext!(accessors);

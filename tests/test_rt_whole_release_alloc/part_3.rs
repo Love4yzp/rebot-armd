@@ -1,3 +1,5 @@
+use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor_stepped};
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rt_gate_tracking_position_lead_and_ramp_out_zero_alloc_zero_lock() {
@@ -245,13 +247,12 @@ async fn rt_gate_counts_enabled_post_publish_delay_once_hook_lock() {
 async fn rt_gate_tracking_rejection_braking_fallback_ramp_zero_alloc_zero_lock() {
     use armd::rt_core::rt_gate::RtReleaseGate;
     use armd::tracking::{
-        FallbackRamp, JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
+        JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
         TrackingStrategy,
     };
 
     let clock = ScriptedClock::new();
     let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-    drv.enabled = true;
     drv.q[0] = 0.10;
     let mut cfg = ArmConfig::rebot_dm();
     cfg.joint_tracking = Some(JointTrackingConfig {
@@ -267,13 +268,9 @@ async fn rt_gate_tracking_rejection_braking_fallback_ramp_zero_alloc_zero_lock()
     });
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    // Pre-install an energized arm with an active `FallbackRamp` rejection braking state
-    // off-thread before handing ownership to `armd-control`, so the RT thread executes
-    // multi-release rejection braking + completion purely on `armd-control`.
-    {
-        let mut inner = sup.inner().write().await;
-        inner.is_torqued = true;
-        inner.torque_intent = armd::supervisor::TorqueIntent::On;
+    // Seed rejection braking after normal torque enable, before measuring the
+    // releases that advance and complete the fallback ramp.
+    let setup = PostReadySetup::new(move |inner, _| {
         let q_start = vec![0.10f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let v_start = vec![0.50f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let q_hold = vec![0.0f32; 7];
@@ -283,23 +280,23 @@ async fn rt_gate_tracking_rejection_braking_fallback_ramp_zero_alloc_zero_lock()
         inner.commanded_velocities = v_start.clone();
         inner.tracking.record_issued_in_place(&q_start, &v_start, None, None);
         inner.tracking.history_state = TrackingHistoryState::Issued;
-        inner.tracking.fallback_ramp = Some(FallbackRamp {
-            hold: q_hold,
-            keepout_only: false,
-            limits: cfg.limits.clone(),
-        });
-    }
+        inner.tracking.fallback_ramp = Some(inner.tracking.build_fallback_ramp(&q_hold, false, &cfg.limits));
+    });
     let period_ns = 20_000_000u64;
     let handle = sup
         .start_executor_with_hooks(
             alloc_cfg(Duration::from_nanos(period_ns)),
             PersistTestHooks {
                 clock: Some(clock.clone()),
+                after_release_fixture_setup: Some(setup.hook()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
+
+    arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+    setup.apply_stepped(|| clock.run_steps(period_ns, 1));
 
     let gate = RtReleaseGate::new(&sup, &handle);
     let (_, delta) = gate.run_phase("tracking_rejection_braking_fallback_ramp", || {
@@ -332,13 +329,12 @@ async fn rt_gate_tracking_rejection_braking_fallback_ramp_zero_alloc_zero_lock()
 async fn rt_gate_tracking_fallback_error_and_candidate_retry_zero_alloc_zero_lock() {
     use armd::rt_core::rt_gate::RtReleaseGate;
     use armd::tracking::{
-        FallbackRamp, JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
+        JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
         TrackingStrategy,
     };
 
     let clock = ScriptedClock::new();
     let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-    drv.enabled = true;
     drv.q[0] = 0.10;
     let mut cfg = ArmConfig::rebot_dm();
     cfg.joint_tracking = Some(JointTrackingConfig {
@@ -358,10 +354,7 @@ async fn rt_gate_tracking_fallback_error_and_candidate_retry_zero_alloc_zero_loc
     // an out-of-limits hold pose with no prior issued positions yields
     // `Err(FallbackStepErr::HoldOutsideLimits { .. })`, exercising error return, tracing,
     // and `FaultDetail::formatted(FaultCode::ServoNoBrake, ...)` with zero heap allocation.
-    {
-        let mut inner = sup.inner().write().await;
-        inner.is_torqued = true;
-        inner.torque_intent = armd::supervisor::TorqueIntent::On;
+    let setup = PostReadySetup::new(move |inner, _| {
         let q_start = vec![0.10f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut q_bad_hold = vec![0.0f32; 7];
         q_bad_hold[0] = cfg.limits[0].max_position + 10.0;
@@ -371,23 +364,23 @@ async fn rt_gate_tracking_fallback_error_and_candidate_retry_zero_alloc_zero_loc
         inner.tracking.last_issued_positions = None;
         inner.tracking.last_issued_velocities = None;
         inner.tracking.history_state = TrackingHistoryState::Unknown;
-        inner.tracking.fallback_ramp = Some(FallbackRamp {
-            hold: q_bad_hold,
-            keepout_only: false,
-            limits: cfg.limits.clone(),
-        });
-    }
+        inner.tracking.fallback_ramp = Some(inner.tracking.build_fallback_ramp(&q_bad_hold, false, &cfg.limits));
+    });
     let period_ns = 20_000_000u64;
     let handle = sup
         .start_executor_with_hooks(
             alloc_cfg(Duration::from_nanos(period_ns)),
             PersistTestHooks {
                 clock: Some(clock.clone()),
+                after_release_fixture_setup: Some(setup.hook()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
+
+    arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+    setup.apply_stepped(|| clock.run_steps(period_ns, 1));
 
     let gate = RtReleaseGate::new(&sup, &handle);
     let (_, delta) = gate.run_phase("tracking_fallback_error_zero_alloc", || {
@@ -418,7 +411,7 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
     use armd::model::WorkspacePolicy;
     use armd::rt_core::rt_gate::RtReleaseGate;
     use armd::tracking::{
-        FallbackRamp, JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
+        JointTrackingConfig, JointTrackingJoint, TrackingHistoryState,
         TrackingStrategy,
     };
 
@@ -428,7 +421,6 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
     {
         let clock = ScriptedClock::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         let q_start = vec![0.10f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let v_start = vec![0.40f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let q_hold = vec![0.0f32; 7];
@@ -471,22 +463,17 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
 
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.commanded_positions = q_start.clone();
-            inner.target_positions = q_start.clone();
-            inner.measured_positions = q_start.clone();
-            inner.commanded_velocities = v_start.clone();
-            inner.tracking.record_issued_in_place(&q_start, &v_start, None, None);
+        let (q_start_seed, v_start_seed, q_hold_seed) =
+            (q_start.clone(), v_start.clone(), q_hold.clone());
+        let setup = PostReadySetup::new(move |inner, _| {
+            inner.commanded_positions = q_start_seed.clone();
+            inner.target_positions = q_start_seed.clone();
+            inner.measured_positions = q_start_seed.clone();
+            inner.commanded_velocities = v_start_seed.clone();
+            inner.tracking.record_issued_in_place(&q_start_seed, &v_start_seed, None, None);
             inner.tracking.history_state = TrackingHistoryState::Issued;
-            inner.tracking.fallback_ramp = Some(FallbackRamp {
-                hold: q_hold.clone(),
-                keepout_only: false,
-                limits: cfg.limits.clone(),
-            });
-        }
+            inner.tracking.fallback_ramp = Some(inner.tracking.build_fallback_ramp(&q_hold_seed, false, &cfg.limits));
+        });
 
         let period_ns = 20_000_000u64;
         let handle = sup
@@ -494,11 +481,15 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let ((saw_step, first_step_q, settled_at_hold, safety_state), delta) =
@@ -580,7 +571,6 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
     {
         let clock = ScriptedClock::new();
         let (mut drv, _fail) = WakeDriver::new(7, Duration::from_millis(2), Some(clock.clone()));
-        drv.enabled = true;
         let q_start = vec![0.10f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let v_start = vec![0.40f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let q_hold = vec![0.0f32; 7];
@@ -626,22 +616,17 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
 
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(drv)));
         sup.set_lease_enabled(false).await;
-        {
-            let mut inner = sup.inner().write().await;
-            inner.is_torqued = true;
-            inner.torque_intent = armd::supervisor::TorqueIntent::On;
-            inner.commanded_positions = q_start.clone();
-            inner.target_positions = q_start.clone();
-            inner.measured_positions = q_start.clone();
-            inner.commanded_velocities = v_start.clone();
-            inner.tracking.record_issued_in_place(&q_start, &v_start, None, None);
+        let (q_start_seed, v_start_seed, q_hold_seed) =
+            (q_start.clone(), v_start.clone(), q_hold.clone());
+        let setup = PostReadySetup::new(move |inner, _| {
+            inner.commanded_positions = q_start_seed.clone();
+            inner.target_positions = q_start_seed.clone();
+            inner.measured_positions = q_start_seed.clone();
+            inner.commanded_velocities = v_start_seed.clone();
+            inner.tracking.record_issued_in_place(&q_start_seed, &v_start_seed, None, None);
             inner.tracking.history_state = TrackingHistoryState::Issued;
-            inner.tracking.fallback_ramp = Some(FallbackRamp {
-                hold: q_hold,
-                keepout_only: false,
-                limits: cfg.limits.clone(),
-            });
-        }
+            inner.tracking.fallback_ramp = Some(inner.tracking.build_fallback_ramp(&q_hold_seed, false, &cfg.limits));
+        });
 
         let period_ns = 20_000_000u64;
         let handle = sup
@@ -649,11 +634,15 @@ async fn rt_gate_tracking_fallback_full_workspace_sweep_and_rejection_zero_alloc
                 alloc_cfg(Duration::from_nanos(period_ns)),
                 PersistTestHooks {
                     clock: Some(clock.clone()),
+                    after_release_fixture_setup: Some(setup.hook()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
 
         let gate = RtReleaseGate::new(&sup, &handle);
         let (_, delta) = gate.run_phase("tracking_fallback_full_ws_rejection", || {

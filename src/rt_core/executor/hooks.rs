@@ -7,6 +7,9 @@ type ReleaseLedgerProbe = Arc<
     dyn Fn(crate::rt_core::budget::ReleaseBudget, crate::rt_core::budget::ReleaseBudget) + Send + Sync,
 >;
 
+#[cfg(feature = "testing")]
+use crate::driver::rt_contract::testing::FixtureSetupHook;
+
 /// Deterministic clock hook for [`RtExecutor`] tests (`PersistTestHooks::clock`).
 /// Production runs leave `hooks.clock == None` and use real `Instant::now()`, `CLOCK_MONOTONIC`,
 /// and `clock_nanosleep` with zero overhead.
@@ -159,6 +162,9 @@ pub struct PersistTestHooks {
     pub on_panic_disable_timeout: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs on `armd-control` strictly before Step 6 `StateHub` publication.
     pub before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Installs test state between releases, outside the measured release.
+    #[cfg(feature = "testing")]
+    pub after_release_fixture_setup: Option<FixtureSetupHook>,
     /// Receives the ledgers before and after adapter release cleanup.
     #[cfg(test)]
     pub(crate) after_release_ledger: Option<ReleaseLedgerProbe>,

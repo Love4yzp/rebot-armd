@@ -1937,6 +1937,10 @@ fn control_thread_main_inner(
                 internal_fault_lane.latch_control_safe_hold_fence();
                 break;
             }
+            #[cfg(feature = "testing")]
+            if let Some(hook) = state.hooks.after_release_fixture_setup.as_ref() {
+                hook(core, now_inst());
+            }
         }
     }
 
