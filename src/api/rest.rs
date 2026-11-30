@@ -593,8 +593,7 @@ pub async fn get_owner_status(
         } else {
             "unclassified"
         },
-        startup_notice: (start_state == StartState::UncertainQualified)
-            .then_some(crate::rt_core::executor::start_state::UNQUALIFIED_NOTICE),
+        startup_notice: startup.startup_notice(),
         safe_hold_state: if exited {
             "exited"
         } else if active {

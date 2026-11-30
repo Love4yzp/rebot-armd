@@ -662,6 +662,14 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
         self.rt.enable = None;
     }
 
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        if self.rt_available() {
+            Ok(())
+        } else {
+            Err("RobStride RT requires 1–8 axes and a non-blocking CAN transport with bounded, no-op flush")
+        }
+    }
+
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
         self.rt_available().then_some(self)
     }

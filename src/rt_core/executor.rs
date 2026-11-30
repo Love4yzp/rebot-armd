@@ -658,34 +658,52 @@ fn control_thread_main_inner(
         if let Some(ref d) = core.driver {
             let dof = core.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
             let owner_grant = core.release_tx_budget_limit();
-            let (cap_res, bounds, grant_check) = d
+            let (admission, bounds, doc_based) = d
                 .with_ref(|drv| {
                     for (i, slot) in cached_pos.iter_mut().take(dof).enumerate() {
                         *slot = drv.position_limits(i);
                     }
                     let adapter = drv.rt_ext();
+                    let admission = owner::executor_admission(drv).and_then(|()| {
+                        owner::check_adapter_tx_grant(
+                            adapter.ok_or(owner::AdmissionRefusal::MissingAdapter)?,
+                            owner_grant,
+                        )
+                    });
                     (
-                        drv.supports_rt_executor(),
+                        admission,
                         adapter.map(|ext| ext.rt_io_bounds()),
-                        adapter.map(|ext| owner::check_adapter_tx_grant(ext, owner_grant)),
+                        adapter.is_some_and(|ext| ext.doc_based_unqualified()),
                     )
                 })
-                .unwrap_or((Err("driver unavailable"), None, None));
+                .unwrap_or((Err(owner::AdmissionRefusal::Unqualified("driver unavailable")), None, false));
+            if doc_based {
+                startup_gate.startup_status().set_startup_unqualified();
+                tracing::warn!("{}", start_state::UNQUALIFIED_NOTICE);
+            }
             progress.set_driver_bounds(bounds);
             let safe_hold = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
-            if cap_res.is_err() || cold_mount {
-                safe_hold.set_periodic_driver_io_allowed(cap_res.is_ok() && bounds.is_some());
+            if admission.is_err() || cold_mount {
+                safe_hold.set_periodic_driver_io_allowed(admission.is_ok());
             }
             if progress.tripped() {
                 return StartupStepOutcome::TimedOut;
             }
-            if let Err(reason) = cap_res {
-                return StartupStepOutcome::Failed(startup::StartupFailure::UnsupportedDriver(reason));
-            }
-            if let Some(Err(owner::AdmissionRefusal::InsufficientTxGrant { granted, required })) = grant_check {
-                return StartupStepOutcome::Failed(format!(
-                    "RT executor configuration grants {granted} TX attempts per release, but the driver requires {required}. Set the per-release TX frame limit to at least {required}."
-                ).into());
+            if let Err(refusal) = admission {
+                use owner::AdmissionRefusal::*;
+                let failure = match refusal {
+                    MissingAdapter => startup::StartupFailure::UnsupportedDriver(
+                        "driver does not provide a bounded real-time adapter",
+                    ),
+                    Unqualified(reason) => startup::StartupFailure::UnsupportedDriver(reason),
+                    InvalidBounds => startup::StartupFailure::UnsupportedDriver(
+                        "driver declares invalid real-time I/O bounds",
+                    ),
+                    InsufficientTxGrant { granted, required } => format!(
+                        "RT executor configuration grants {granted} TX attempts per release, but the driver requires {required}. Set the per-release TX frame limit to at least {required}."
+                    ).into(),
+                };
+                return StartupStepOutcome::Failed(failure);
             }
         }
         if startup_gate.is_timed_out() {

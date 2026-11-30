@@ -380,7 +380,7 @@ pub fn check_adapter_tx_grant(
 /// Validate the constructed driver's adapter and transport qualification.
 pub fn executor_admission(drv: &dyn crate::driver::ArmDriver) -> Result<(), AdmissionRefusal> {
     let adapter = drv.rt_ext().ok_or(AdmissionRefusal::MissingAdapter)?;
-    drv.supports_rt_executor().map_err(AdmissionRefusal::Unqualified)?;
+    drv.qualify_rt_executor().map_err(AdmissionRefusal::Unqualified)?;
 
     let bounds = adapter.rt_io_bounds();
     let memory_fixture = cfg!(any(test, feature = "testing")) && bounds.max_rx_per_release == 0;

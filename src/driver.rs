@@ -1102,10 +1102,14 @@ pub trait ArmDriver: Send {
         }
     }
 
-    /// Ok when this driver and its underlying transport support non-blocking synchronous
-    /// RT executor ownership (`armd-control`).
+    /// Legacy torque paths use this predicate to select their nonblocking driver calls.
     fn supports_rt_executor(&self) -> Result<(), &'static str> {
         Err("driver does not support non-blocking RT executor ownership")
+    }
+
+    /// Check ownership by the RT executor, whose writer supplies an adapter release grant.
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        self.supports_rt_executor()
     }
 
     /// Enables or disables strict non-sleeping RT mode on the driver (set `true` once
