@@ -431,6 +431,12 @@ async fn y6_executor_policy_zero_alloc_and_zero_supervisor_lock_proof() {
     .await;
     let _ = next_of(&mut ws, "command_ack").await;
     wait_until(Duration::from_secs(1), || handle.is_policy_closed(aid_l)).await;
+    // `closed` is set by the runner task while the stop's velocity ramp is still running
+    // (one more tick); a live start is refused with MOTION_BUSY until the arm is at rest.
+    wait_until(Duration::from_secs(2), || {
+        sup.hub().latest().is_some_and(|s| s.obs.velocities.iter().all(|v| v.abs() < 1e-3))
+    })
+    .await;
 
     // 3. Live run + E-stop + disconnect
     send(
