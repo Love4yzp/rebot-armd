@@ -817,6 +817,7 @@ const safetySrc = fs.readFileSync({safety:?}, 'utf8');
 const notedRefusals = [];
 const ctx = {{
   location: {{ search: '', hostname: '127.0.0.1' }},
+  window: {{ addEventListener() {{}} }},
   URLSearchParams,
   document: {{ getElementById: () => null, querySelectorAll: () => [], body: {{ classList: {{ toggle() {{}} }} }} }},
   t: (k) => k,
