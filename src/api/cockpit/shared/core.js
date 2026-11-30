@@ -379,15 +379,19 @@ function store(k, v) { try { if (v === undefined) return localStorage.getItem(k)
 const actuatorPaths = new Set(['/api/v1/mode/gravity_comp', '/api/v1/torque', '/api/v1/arm', '/api/v1/motion/home', '/api/v1/motion/jog', '/api/v1/motion/servo', '/api/v1/motion/unload', '/api/v1/motion/stop', '/api/v1/safety/clear_fault']);
 const pendingCommands = new Map();
 let nextRequestId = 0;
-function rejectPendingCommands(message) {
-  for (const pending of pendingCommands.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); }
-  pendingCommands.clear();
+// An epoch change rejects pending commands except those sent with opts.keepAcrossEpoch: their own terminal may
+// latch a fault (a partial Restore) and still arrives on the same socket under the same request id.
+function rejectPendingCommands(message, epochChange = false) {
+  for (const [id, pending] of pendingCommands) {
+    if (epochChange && pending.keepAcrossEpoch) continue;
+    clearTimeout(pending.timer); pending.reject(new Error(message)); pendingCommands.delete(id);
+  }
 }
 function syncEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 0) return;
   if (S.epoch != null && epoch < S.epoch) return;
   if (S.epoch != null && S.epoch !== epoch) {
-    rejectPendingCommands(t('err.epoch'));
+    rejectPendingCommands(t('err.epoch'), true);
     invalidateControlIntents();
   }
   S.epoch = epoch;
@@ -614,7 +618,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
       pendingCommands.delete(request_id);
       reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' }));
     }, timeoutMs);
-    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch });
+    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
     catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); reject(error); }
   });

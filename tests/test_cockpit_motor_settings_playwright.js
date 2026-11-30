@@ -81,7 +81,9 @@ async function startArmd(port, extra = []) {
   return { stop };
 }
 
-// link.patch(o): edit each observation; link.hook(cmd): a reply object answers the command instead of armd.
+// link.patch(o): edit each observation; link.hook(cmd): a reply object answers the command instead of armd
+// (`delayMs` in it delays the reply). link.epochOffset models fault latches/clears that advance the safety epoch the way
+// armd does: inbound epoch_id fields are shifted up, outbound ones down, so the mock armd keeps accepting commands.
 async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = null } = {}) {
   const context = ctx || await browser.newContext({ viewport: { width, height: width < 600 ? 844 : 800 }, locale: lang === 'zh' ? 'zh-CN' : 'en-US', hasTouch: width < 600 });
   const page = await context.newPage();
@@ -96,7 +98,7 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
     if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false, mode: 'off', available: {} }) });
     return route.continue();
   });
-  const link = { patch: null, hook: null, silent: false, epoch: null, sent: [] };
+  const link = { patch: null, hook: null, silent: false, epoch: null, sent: [], epochOffset: 0 };
   await page.routeWebSocket(/.*/, (ws) => {
     const u = new URL(ws.url());
     if (u.hostname !== '127.0.0.1' || Number(u.port) !== port || u.pathname !== '/api/v1/ws') { ws.close(); return; }
@@ -105,13 +107,22 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
       let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
       if (j && j.type === 'command') link.sent.push(j);
       const r = j && j.type === 'command' && link.hook ? link.hook(j) : null;
-      if (r) { ws.send(JSON.stringify({ request_id: j.request_id, epoch_id: link.epoch, ...r })); return; }
+      if (r) {
+        const { delayMs = 0, ...reply } = r;
+        const send = () => ws.send(JSON.stringify({ request_id: j.request_id, epoch_id: link.epoch, ...reply }));
+        if (delayMs) setTimeout(send, delayMs); else send();
+        return;
+      }
+      if (link.epochOffset && j && Number.isSafeInteger(j.epoch_id)) { server.send(JSON.stringify({ ...j, epoch_id: j.epoch_id - link.epochOffset })); return; }
       server.send(raw);
     });
     server.onMessage((raw) => {
       if (link.silent) return;
       let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
+      const shifted = !!(link.epochOffset && j && Number.isSafeInteger(j.epoch_id));
+      if (shifted) j.epoch_id += link.epochOffset;
       if (j && !j.type && Array.isArray(j.positions)) { link.epoch = j.epoch_id; if (link.patch) { link.patch(j); ws.send(JSON.stringify(j)); return; } }
+      if (shifted) { ws.send(JSON.stringify(j)); return; }
       ws.send(raw);
     });
   });
@@ -211,7 +222,7 @@ async function shotSeries(browser, port, lang, width) {
     await waitTxt(page, '#ms-next', c.next);
     link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', restore_watermark: restoreWatermark(cmd), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
     await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
-    await waitTxt(page, '#ms-result-sub', c.partial);
+    await waitTxt(page, '#ms-result-sub', c.partial, 12000);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-4-partial`);
     link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(cmd), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
     await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
@@ -271,11 +282,16 @@ async function main() {
       await waitTxt(page, '#ms-banner', EN.ready);
       await shot(page, 'en-1024-ready');
       pass('unlock -> confirmation -> one mit_timeout write from backend targets -> per-axis verified -> ready');
-      link.patch = (o) => { pendingJ7(o); o.safety_state = 'Fault'; o.fault = { code: 'TEST_FAULT', message: 'test fault' }; };
+      // armd latches a fault with safety_state {Fault: ...} and advances the epoch on every latch and clear.
+      const receiptEpoch = await page.evaluate(() => S.epoch);
+      link.epochOffset = 1;
+      link.patch = (o) => { pendingJ7(o); o.safety_state = { Fault: { Other: 'test fault' } }; o.fault = { code: 'TEST_FAULT', message: 'test fault' }; };
+      await page.waitForFunction((e) => S.epoch > e && S.state === 'Fault', receiptEpoch, { timeout: 3000 });
       await waitTxt(page, '#ms-result-sub', 'Clear fault');
       assert.equal((await txt(page, '#ms-result-sub')).includes('Hold “Enable”'), false);
       await waitTxt(page, '#ms-gate-act', 'Clear fault');
       pass('retained ready receipt shows Clear fault before Hold Enable while a fault is active');
+      link.epochOffset = 2; // Clear fault advances the epoch again
       link.patch = pendingJ7;
       await waitTxt(page, '#ms-result-sub', 'Hold “Enable” to continue.');
       await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.');
@@ -298,12 +314,12 @@ async function main() {
       pass('refusal opens L1 (zh 390), PIN not required');
       link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'write not confirmed; applied [1, 2], uncertain [3] (write sent, not confirmed), not attempted [4, 5, 6]', restore_watermark: restoreWatermark(c), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
-      await waitTxt(page, '#ms-result-sub', 'J3, J4, J5, J6 未确认。确认机械臂电源已接通后重试。');
+      await waitTxt(page, '#ms-result-sub', 'J3, J4, J5, J6 未确认。确认机械臂电源已接通后重试。', 12000);
       const axes = await page.evaluate(() => [...document.querySelectorAll('#ms-axes li')].map((x) => x.textContent));
       assert.deepEqual(axes, ['J1 已验证', 'J2 已验证', 'J3 未确认', 'J4 未尝试', 'J5 未尝试', 'J6 未尝试']);
       await waitTxt(page, '#ms-retry', '重试');
       await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
-      await waitTxt(page, '#ms-result-sub', '保持机械臂在收纳位。复制技术详情发给支持。');
+      await waitTxt(page, '#ms-result-sub', '保持机械臂在收纳位。复制技术详情发给支持。', 12000);
       await waitTxt(page, '#ms-copy-inline', '复制技术详情');
       await shot(page, 'zh-390-partial');
       pass('partial terminal: per-axis verified/unconfirmed/not attempted, Retry, repeated-failure support copy');
@@ -342,8 +358,11 @@ async function main() {
       await waitTxt(page, '#msd-preface', '已失去力矩关闭证据。');
       assert.equal((await txt(page, '#msd-steps')).includes('用手将机械臂'), false); await clearSavedDrawer();
       pass('manual drawer switches to power-off guidance after torque-on, link loss, and reload without hardware evidence');
+      // The reload dropped the inline result (a receipt, not incident state); armd's detector still reports the
+      // J3..J6 mismatch left by the partial Restore, which reopens L1 from observation.
+      const stillMismatch = (dq, torqued) => { const base = link.atRest(dq, torqued); return (o) => { base(o); o.motor_settings.state = 'mismatch'; }; };
       // drawer, manual variant (torque positively off)
-      link.patch = link.atRest({ 1: 0.4 }, false);
+      link.patch = stillMismatch({ 1: 0.4 }, false);
       await waitTxt(page, '#ms-gate-act', '开始处理');
       await page.click('#ms-gate-act');
       await page.waitForSelector('#msd:not([hidden])');
@@ -353,15 +372,15 @@ async function main() {
       await waitTxt(page, '#msd-joints', '将 J2 向收纳位移动');
       await waitTxt(page, '#msd-joints', 'J1 已在收纳范围内');
       await shot(page, 'zh-390-drawer-manual');
-      link.patch = link.atRest({ 0: 0.12 }, false); // inside the J1 envelope (0.15 rad), outside 0.08
+      link.patch = stillMismatch({ 0: 0.12 }, false); // inside the J1 envelope (0.15 rad), outside 0.08
       await page.click('#msd-steps li:nth-child(2) input');
       await waitTxt(page, '#msd-final', '机械臂已在收纳位，力矩已关闭。');
       await page.click('#msd-finish');
-      await waitTxt(page, '#ms-retry', '重试'); // after the earlier partial result, Retry is the one primary action
-      assert.equal(await page.evaluate(() => document.getElementById('ms-restore').hidden), true);
+      await waitTxt(page, '#ms-restore', '恢复电机设置'); // the reload discarded the partial result: Restore is the primary action
+      assert.equal(await page.evaluate(() => document.getElementById('ms-result').hidden), true);
       pass('drawer manual variant: live placement hints, J1 uses its 0.15 rad envelope, automatic final check');
       // power-cycle variant (torque on away from rest), saved across a same-tab reload
-      link.patch = link.atRest({ 1: 0.4 }, true);
+      link.patch = stillMismatch({ 1: 0.4 }, true);
       await waitTxt(page, '#ms-gate-act', '开始处理');
       await page.click('#ms-gate-act');
       await waitTxt(page, '#msd-preface', '先扶住机械臂。断电后电机不再出力，抬起的机械臂可能下落。');
@@ -392,9 +411,12 @@ async function main() {
       await refuseAndShowBanner(page, link, 'en');
       await showBanner(page); await shot(page, 'en-390-banner');
       await page.evaluate(() => {
+        // Move both protected elements to <body> so their fixed boxes are viewport-relative in any page layout
+        // (at 390 px a hidden or transformed ancestor would otherwise collapse or offset them).
+        window.__keepClearHome = ['fault-msg', 'lease-status'].map((id) => { const e = $(id); const home = [e, e.parentNode, e.nextSibling, e.hidden, e.textContent]; document.body.appendChild(e); return home; });
         const f = $('fault-msg'); f.hidden = false; f.textContent = 'Persistent fault status line that must remain visible';
         f.style.cssText = 'display:block;position:fixed;left:0;right:0;top:0;height:280px';
-        const lease = $('lease-status'); lease.style.cssText = 'display:block;position:fixed;left:0;right:0;bottom:0;height:280px';
+        const lease = $('lease-status'); lease.hidden = false; lease.style.cssText = 'display:block;position:fixed;left:0;right:0;bottom:0;height:280px';
         for (let i = 0; i < 3; i++) toast('Wrapped keep-clear toast '.repeat(3) + i, 'warn');
         placeToasts();
       });
@@ -403,7 +425,10 @@ async function main() {
         return { marker: $('toasts').dataset.keepClear, constrained: !!$('toasts').style.maxHeight, hits: ['fault-msg', 'lease-status', 'btn-stop', 'btn-estop', 'btn-enable'].filter((id) => { const e = $(id); return e && !e.hidden && e.getClientRects().length && over(box, e.getBoundingClientRect()); }) };
       });
       assert.deepEqual(constrainedToast, { marker: 'ok', constrained: true, hits: [] });
-      await page.evaluate(() => { $('toasts').textContent = ''; const f = $('fault-msg'); f.hidden = true; f.style.cssText = ''; $('lease-status').style.cssText = ''; });
+      await page.evaluate(() => {
+        $('toasts').textContent = '';
+        for (const [e, parent, next, hidden, text] of window.__keepClearHome) { e.style.cssText = ''; e.hidden = hidden; e.textContent = text; parent.insertBefore(e, next); }
+      });
       pass('short viewport with three wrapped toasts avoids the fault line and protected controls after fallback');
       const malformedBase = link.atRest();
       link.patch = (o) => { malformedBase(o); o.motor_settings.state = 'mismatch'; o.motor_settings.restore_target = { joints: [1, 2, 3, 4, 5, 5], timeout_counts: 2000 }; };
@@ -466,6 +491,39 @@ async function main() {
       await waitTxt(page, '#ms-title', EN.ready);
       pass('reject with all rows waits for a strictly newer same-scope healthy sweep before ready');
       await page.evaluate(() => msResetScope());
+      const mismatch = (o) => { partialBase(o); o.motor_settings.state = 'mismatch'; };
+      // a sweep started after the terminal (retired at 1100) that still disagrees ends "Verifying" at once
+      const laterMismatch = (o) => { mismatch(o); o.motor_settings.watermark.sweep_start_uptime_ms = 1200; };
+      link.patch = mismatch;
+      await sleep(200); await page.evaluate((r) => msNoteRefusal(r), refusal());
+      const requestEpoch = await page.evaluate(() => S.epoch), restoresBefore = link.sent.filter(isRestore).length;
+      // armd: the partial Restore latches a fault (epoch + 1) and the observation can arrive before the reject.
+      link.hook = (c) => {
+        if (!isRestore(c)) return null;
+        link.epochOffset += 1;
+        link.patch = (o) => { laterMismatch(o); o.safety_state = { Fault: { Other: 'MIT_TIMEOUT_FAILED' } }; o.fault = { code: 'MIT_TIMEOUT_FAILED', message: 'partial restore' }; };
+        return { delayMs: 400, type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', restore_watermark: restoreWatermark(c), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] };
+      };
+      await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-result-sub', COPY.en.partial, 3000);
+      assert(await page.evaluate((e) => S.epoch > e && S.state === 'Fault', requestEpoch), 'the fault latch advanced the epoch');
+      const partialAxes = () => page.evaluate(() => [...document.querySelectorAll('#ms-axes li')].filter((x) => !x.hidden).map((x) => x.textContent));
+      assert.deepEqual(await partialAxes(), ['J1 verified', 'J2 verified', 'J3 unconfirmed', 'J4 not attempted', 'J5 not attempted', 'J6 not attempted']);
+      await waitTxt(page, '#ms-gate-act', 'Clear fault');
+      await waitTxt(page, '#ms-why', 'Unavailable: Tap “Clear fault”, then continue.');
+      assert.equal(await page.evaluate(() => document.getElementById('ms-retry').disabled), true, 'Retry waits for Clear fault');
+      link.hook = null; link.epochOffset += 1; link.patch = laterMismatch; // Clear fault: epoch + 1, Idle
+      await page.waitForFunction(() => S.state === 'Idle' && !document.getElementById('ms-retry').disabled, null, { timeout: 3000 });
+      await waitTxt(page, '#ms-result-sub', COPY.en.partial);
+      assert.deepEqual(await partialAxes(), ['J1 verified', 'J2 verified', 'J3 unconfirmed', 'J4 not attempted', 'J5 not attempted', 'J6 not attempted']);
+      // the retry retires after the 1200 sweep that reported the mismatch
+      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(c, 1300), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
+      await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-title', EN.ready);
+      assert.equal(link.sent.filter(isRestore).length, restoresBefore + 2);
+      link.hook = null; link.patch = partialBase;
+      pass('partial Restore result survives the epoch advance of its own fault latch and the Clear fault, until Retry');
+      await page.evaluate(() => msResetScope());
       const typed = await page.evaluate(() => {
         rpcError({ code: 'CLEAR_FAULT_REJECTED', message: 'legacy', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
         const legacy = msJ7Fault();
@@ -478,7 +536,7 @@ async function main() {
       pass('flattened legacy J7 evidence is typed; non-J7 and equal readback stay generic');
       await page.evaluate(() => {
         MSD.saved = { arm: msdArm(), variant: 'manual', checks: { ack: true } }; MSD.open = true; $('msd').hidden = false;
-        S.obs.is_torqued = true; renderMsDrawer();
+        S.obs.is_torqued = true; if (S.obs.motor_settings) S.obs.motor_settings.torque_evidence = 'on'; renderMsDrawer();
       });
       assert.equal(await page.evaluate(() => MSD.saved.variant), 'power');
       await waitTxt(page, '#msd-preface', 'Torque-off evidence was lost.');
@@ -508,6 +566,10 @@ async function main() {
       link.patch = link.atRest();
       link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', message: 'canonical rest evidence incomplete', restore_watermark: restoreWatermark(c) } : null);
       await waitTxt(page, '#ms-restore', 'Restore motor settings');
+      // the simulated armd restart above released control; take it again (as "Take control" would)
+      await page.evaluate(() => (S.leaseGeneration == null ? acquireLeaseDirect() : null));
+      await page.waitForFunction(() => !document.getElementById('ms-restore').disabled, null, { timeout: 5000 })
+        .catch(async (e) => { console.error('restore gate', await page.evaluate(() => [msAccess(), msGate(), S.leaseGeneration])); throw e; });
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-gate-act', 'Start recovery');
       await page.click('#ms-gate-act'); await page.waitForSelector('#msd:not([hidden])');

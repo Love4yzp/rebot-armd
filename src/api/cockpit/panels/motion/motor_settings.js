@@ -17,8 +17,19 @@ const msDriverGeneration = () => {
 };
 const msScope = () => ({ boot: S.bootId || null, epoch: S.obs ? S.obs.epoch_id : S.epoch, driverGeneration: msDriverGeneration() });
 const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.epoch && a.driverGeneration === b.driverGeneration);
+// A Restore request and its result belong to one armd run and driver generation, not to one safety epoch:
+// a partial Restore latches a fault and advances the epoch, and the operator must still see its per-axis result.
+const msSameRun = (a, b) => !!(a && b && a.boot === b.boot && a.driverGeneration === b.driverGeneration);
 function msResetScope(scope = msScope()) {
   MSR.refusal = null; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null;
+  MSR.scope = scope;
+}
+// A new epoch discards live evidence (refusal, J7 refusal, confirmation); a new boot or driver generation also
+// discards the Restore request, its result and the failure count.
+function msSyncScope(scope = msScope()) {
+  if (msSameScope(MSR.scope, scope)) return;
+  if (!msSameRun(MSR.scope, scope)) { msResetScope(scope); return; }
+  MSR.refusal = null; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null;
   MSR.scope = scope;
 }
 
@@ -26,7 +37,7 @@ function msResetScope(scope = msScope()) {
 function msNoteRefusal(reply) {
   const d = msFlat(reply);
   const scope = msScope();
-  if (!msSameScope(MSR.scope, scope)) msResetScope(scope);
+  msSyncScope(scope);
   MSR.refusal = {
     id: ++MSR.seq, scope, at: new Date().toISOString(), resolved: false,
     message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
@@ -41,7 +52,7 @@ function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('m
 // ENABLE_FAILED with details.ctrl_mode_readback_mismatch {joint, expected, observed}: typed Gripper (J7) copy.
 function msNoteEnableFailed(reply) {
   const scope = msScope();
-  if (!msSameScope(MSR.scope, scope)) msResetScope(scope);
+  msSyncScope(scope);
   const m = msFlat(reply).ctrl_mode_readback_mismatch;
   const joint = Number(m && m.joint), expected = Number(m && m.expected), observed = Number(m && m.observed);
   MSR.j7 = joint === 7 && Number.isFinite(expected) && Number.isFinite(observed) && expected !== observed
@@ -138,10 +149,10 @@ function msAccess() {
 // Precedence 1: a confirmed mismatch or a current refusal not yet retired by a newer all-match sweep or Restore.
 function msIncident() {
   const f = msField(), scope = msScope();
-  if (isLive() && scope.epoch != null && !msSameScope(MSR.scope, scope)) msResetScope(scope);
+  if (isLive() && scope.epoch != null) msSyncScope(scope);
   const op = MSR.op, at = msSweepAt(f);
   if (op && op.phase === 'done' && op.terminalVerified && op.terminalFailure && !op.receiptReady
-    && msSameScope(op.scope, scope) && msHealthy(f) && at != null && at > op.retiredAt) {
+    && msSameRun(op.scope, scope) && msHealthy(f) && at != null && at > op.retiredAt) {
     op.retiredBySweep = true; op.receiptReady = true; op.displayPersistent = false;
     if (MSR.refusal) MSR.refusal.resolved = true;
   }
@@ -213,9 +224,10 @@ async function msRun() {
   MSR.op = op;
   renderMotorSettings();
   let reply = null, err = null;
-  try { reply = await commandRPC(MS_PATH, { joints: tg.joints, timeout_counts: tg.counts, dry_run: false }, false, 15000); }
+  try { reply = await commandRPC(MS_PATH, { joints: tg.joints, timeout_counts: tg.counts, dry_run: false }, false, 15000, { keepAcrossEpoch: true }); }
   catch (e) { err = e; reply = e && e.reply; }
-  if (MSR.op !== op || !msSameScope(op.scope, msScope())) return; // an old-scope reply never becomes a receipt
+  // An old-run reply never becomes a receipt; the watermark below binds the terminal to the request's epoch.
+  if (MSR.op !== op || !msSameRun(op.scope, msScope())) return;
   const rw = reply && reply.restore_watermark;
   const validWatermark = rw && Number.isSafeInteger(rw.epoch_id) && Number.isSafeInteger(rw.driver_generation)
     && Number.isSafeInteger(rw.retired_uptime_ms) && rw.retired_uptime_ms >= op.requestSweepAt
@@ -285,13 +297,19 @@ function msGateActLabel(a) {
   return '';
 }
 
+// A sweep that started after the Restore terminal and still disagrees: the current problem, not a pending verification.
+const msFreshDisagreement = (op, f) => !!(f && f.state === 'mismatch' && op.retiredAt != null && msSweepAt(f) != null && msSweepAt(f) > op.retiredAt);
+
 /* ---- render (render.js frame, ~16 Hz; text and state only, so focus is kept) ---- */
 function msSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classList.toggle('ok', ok); }
 function renderMotorSettings() {
   const box = $('ms-banner');
   if (!box) return;
-  const live = isLive(), incident = live || S.connLost ? msIncident() : false, op = MSR.op, f = msField();
-  if (op && op.phase === 'done' && op.receiptReady && isOperational()) MSR.op = null; // only a successful receipt is consumed by Enable
+  const live = isLive(), incident = live || S.connLost ? msIncident() : false, f = msField();
+  // Enable consumes a successful receipt; a later refusal or a mismatch sweep started after the terminal makes it obsolete.
+  const ro = MSR.op && MSR.op.phase === 'done' && MSR.op.receiptReady ? MSR.op : null;
+  if (ro && (isOperational() || (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > ro.id) || msFreshDisagreement(ro, f))) MSR.op = null;
+  const op = MSR.op;
   const showReady = !!(op && op.phase === 'done' && op.receiptReady && !isOperational());
   box.hidden = !(incident || showReady || (op && (op.phase === 'pending' || op.displayPersistent)));
   if (box.hidden) { MSR.confirm = false; return; }
@@ -349,7 +367,7 @@ function renderMsResult(op, showReady, a, f) {
   if (res.hidden) return;
   const unresolved = op.joints.filter((j) => op.res[j] !== 'verified');
   const detectorOn = !!(f && f.last_sample_at_ms != null);
-  const verifying = !showReady && !op.refused && unresolved.length && detectorOn && Date.now() - op.doneAt < MS_VERIFY_MS;
+  const verifying = !showReady && !op.refused && unresolved.length && detectorOn && !msFreshDisagreement(op, f) && Date.now() - op.doneAt < MS_VERIFY_MS;
   setText($('ms-result-h'), showReady ? '' : verifying ? t('ms.verifying') : op.refused ? op.refused : t('ms.unconfirmed'));
   $('ms-result-h').hidden = showReady;
   for (const li of $('ms-axes').children) li.hidden = true;
