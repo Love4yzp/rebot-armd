@@ -38,6 +38,7 @@ impl SupervisorInner {
                     timeout_unset,
                     ..
                 } => {
+                    self.measured_hold.pending_ctrl_mode_mismatch = None;
                     break Err(if let Some(info) = timeout_unset {
                         SafetyError::motor_timeout_unset(info, &self.config.joint_names)
                     } else if feedback_unavailable {
@@ -552,6 +553,9 @@ impl SupervisorInner {
             budgeted,
             mit_qualified,
         };
+        self.measured_hold.pending_ctrl_mode_mismatch = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = self.safety.take_timeout_unset();
         self.torque_intent = TorqueIntent::On;
         self.enable_lifecycle = EnableLifecycle::Enabling;
         #[cfg(not(target_arch = "wasm32"))]
@@ -698,9 +702,12 @@ impl SupervisorInner {
             Err(e) => {
                 let rt_code = enable_driver_err_code(&e);
                 let estop_interrupted = crate::driver::is_estop_inhibited(&e);
-                let message = self.enter_failed_hold(was_torqued, |buf| {
-                    e.write_bounded(buf);
-                });
+                let message = self.enter_enable_driver_error_failed_hold(
+                    was_torqued,
+                    &e,
+                    rt_code,
+                    estop_interrupted,
+                );
                 EnableStepOutcome::Failed {
                     rt_code,
                     message,
