@@ -485,6 +485,10 @@ function rpcError(response) {
     message = formatGcExitOutsideError(response);
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
+    msNoteRefusal(response);
+  } else if (response.code === 'ENABLE_FAILED') {
+    msNoteEnableFailed(response);
+    message = response.message || response.error || t('err.rejected');
   } else {
     message = response.message || response.error || t('err.rejected');
   }
@@ -595,9 +599,13 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     err.status = res.status;
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
       err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
+      msNoteRefusal(data);
     }
+    if (err.code === 'ENABLE_FAILED' && data) msNoteEnableFailed(data);
+    err.reply = data;
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (!quiet) toast(err.message, 'err', err.code, err.code === 'MOTOR_TIMEOUT_UNSET' ? { ms: 10000 } : null);
+    else if (err.code === 'MOTOR_TIMEOUT_UNSET' && !quiet) toast(t('ms.enable_not_run'), 'warn');
+    else if (!quiet) toast(err.message, 'err', err.code);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);
