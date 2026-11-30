@@ -253,6 +253,37 @@ fn motor_settings_hub_matches_locked_across_live_rest_and_torque_changes() {
     let settings = project(&mut inner, &obs, envelope.arm_mask());
     assert_ne!(settings.restore_gate, MotorSettingsRestoreGate::Settling);
 
+    // Mixed: J1 in tolerance but moving, J2 out of position. The driver predicate stops at J1's
+    // velocity; the advisory gate must still report the off-rest J2 (not settling).
+    obs.velocities[0] = envelope.max_velocities[0] + 0.01;
+    obs.positions[1] += envelope.position_tolerances[1] + 0.01;
+    let settings = project(&mut inner, &obs, envelope.arm_mask());
+    assert_eq!(settings.restore_gate, MotorSettingsRestoreGate::OffRest);
+    assert_eq!(settings.rest_evidence, MotorSettingsRestEvidence::OffRest);
+    assert_eq!(
+        settings.rest_placement.unwrap().failing_check,
+        Some(MotorSettingsRestFailure::Position { joint: 2 })
+    );
+    // Moving J1 with every position in tolerance but the aggregate deviation exceeded: off rest.
+    obs.positions[1] = envelope.rest_positions[1];
+    let per_joint = envelope.max_total_deviation / 6.0 + 1e-3;
+    let fits = (0..6).all(|j| per_joint < envelope.position_tolerances[j]);
+    if fits {
+        for j in 0..6 {
+            obs.positions[j] = envelope.rest_positions[j] + per_joint;
+        }
+        let settings = project(&mut inner, &obs, envelope.arm_mask());
+        assert_eq!(settings.restore_gate, MotorSettingsRestoreGate::OffRest);
+        assert_eq!(
+            settings.rest_placement.unwrap().failing_check,
+            Some(MotorSettingsRestFailure::TotalDeviation)
+        );
+        for j in 0..6 {
+            obs.positions[j] = envelope.rest_positions[j];
+        }
+    }
+    obs.velocities[0] = 0.0;
+
     assert!(envelope.support_torque_limits[1].is_finite());
     obs.torques[1] = envelope.support_torque_limits[1] + 0.1;
     let mut states = std::array::from_fn::<_, 6, _>(|slot| JointState {

@@ -397,7 +397,8 @@ fn project_rest(
     use MotorSettingsRestFailure as Failure;
 
     let mut placement = MotorSettingsRestPlacement::default();
-    let verdict = sample
+    // `still` zeroes velocities: the same canonical checks, minus the velocity check.
+    let evaluate = |still: bool, placement: &mut MotorSettingsRestPlacement| sample
         .ok_or(Violation::InvalidOrMissingFeedback)
         .and_then(|sample| {
             let envelope = &sample.envelope;
@@ -411,6 +412,9 @@ fn project_rest(
                     continue;
                 };
                 states[slot] = state;
+                if still {
+                    states[slot].velocity = 0.0;
+                }
                 all_valid &= crate::driver::joint_state_valid(&state, sample.capabilities);
                 if state.position.is_finite() {
                     let delta = (state.position - envelope.rest_positions[joint]).abs();
@@ -438,17 +442,33 @@ fn project_rest(
                     if !crate::driver::joint_state_valid(state, sample.capabilities) {
                         return Err(Violation::InvalidOrMissingFeedback);
                     }
-                    envelope.check_joint(joint, state, sample.capabilities, None)?;
+                    let mut state = *state;
+                    if still {
+                        state.velocity = 0.0;
+                    }
+                    envelope.check_joint(joint, &state, sample.capabilities, None)?;
                 }
             }
             Err(Violation::InvalidOrMissingFeedback)
         });
+    let mut verdict = evaluate(false, &mut placement);
+    let mut settling = None;
+    if let Err(Violation::JointMoving { joint, .. }) = verdict {
+        // Settling only when velocity is the only failing check (all joints and the aggregate);
+        // otherwise report the first non-velocity failure. The driver predicate is unchanged.
+        match evaluate(true, &mut MotorSettingsRestPlacement::default()) {
+            Ok(()) => settling = Some(joint),
+            other => verdict = other,
+        }
+    }
     let failure = match verdict {
-        Ok(()) => return (placement, Rest::InEnvelope),
+        Ok(()) if settling.is_none() => return (placement, Rest::InEnvelope),
+        Ok(()) => Failure::Velocity { joint: settling.map_or(0, |joint| (joint + 1) as u8) },
         Err(Violation::JointOutsideTolerance { joint, .. }) => {
             Failure::Position { joint: (joint + 1) as u8 }
         }
         Err(Violation::TotalDeviationExceeded { .. }) => Failure::TotalDeviation,
+        // Not reached: a moving joint is reclassified above (settling or the non-velocity failure).
         Err(Violation::JointMoving { joint, .. }) => Failure::Velocity { joint: (joint + 1) as u8 },
         Err(Violation::SupportTorqueExceeded { joint, .. }) => {
             Failure::SupportTorque { joint: (joint + 1) as u8 }
