@@ -28,7 +28,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             .copied()
             .enumerate()
         {
-            let Some(mode) = mode else {
+            let Some((mode, _)) = mode else {
                 continue;
             };
             // A configured J7 emitter is the only supported path for PosForce.

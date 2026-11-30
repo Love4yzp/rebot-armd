@@ -67,7 +67,7 @@ fn sim_startup_hold_uses_the_modes_from_the_energized_snapshot() {
     copy_hold_modes(&rx.latest.as_ref().unwrap().modes, &mut commands, &mut axes);
     assert_eq!(commands, [Some(JointMode::Position), Some(JointMode::Mit), Some(JointMode::Position)]);
     for (axis, reported) in axes.into_iter().zip(&rx.latest.as_ref().unwrap().modes) {
-        assert!(matches!(axis, AxisProbe::Answered { mode: Some(mode), .. } if mode == *reported as u8));
+        assert!(matches!(axis, AxisProbe::Answered { mode: Some(mode), .. } if mode.value == *reported as u8 && mode.verified_at == now));
     }
 }
 
@@ -106,17 +106,11 @@ fn sim_startup_sample_rejects_stale_and_late_packets() {
     for (at, now) in [
         (start - Duration::from_millis(1), start),
         (start, start),
-        (deadline, deadline),
-        (
-            deadline + Duration::from_millis(1),
-            deadline + Duration::from_millis(2),
-        ),
         (start + Duration::from_millis(1), start),
-        (start + Duration::from_millis(1), deadline),
     ] {
         assert_eq!(
             snapshot_into(&sample(true, at), start, deadline, now, &mut out),
-            (now >= deadline).then_some(ProbeReport::PASSIVE),
+            None,
         );
         assert_eq!(out, [AxisProbe::Silent; DOF]);
     }
@@ -136,6 +130,47 @@ fn sim_startup_sample_rejects_stale_and_late_packets() {
 }
 
 #[test]
+fn sim_startup_sample_after_window_does_not_prove_silence() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(5);
+    for (enabled, at) in [(false, deadline), (true, deadline + Duration::from_millis(1))] {
+        let mut out = [AxisProbe::Silent; DOF];
+        assert_eq!(
+            snapshot_into(&sample(enabled, at), start, deadline, at, &mut out),
+            Some(failed(ProbeFailure::Incomplete)),
+        );
+        assert_eq!(out, [AxisProbe::Silent; DOF]);
+    }
+}
+
+#[test]
+fn sim_startup_sample_at_deadline_checks_in_window_state_before_silence() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(5);
+    let at = deadline - Duration::from_micros(500);
+    let rx = sample(true, at);
+    let mut out = [AxisProbe::Silent; DOF];
+    assert_eq!(
+        snapshot_into(&rx, start, deadline, deadline, &mut out),
+        Some(ProbeReport { rx: 1, ..ProbeReport::PASSIVE }),
+    );
+    assert_eq!(
+        out,
+        [AxisProbe::Answered {
+            torque: TorqueReg::On,
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at,
+        }; DOF],
+    );
+    assert_eq!(
+        snapshot_into(&rx, start, deadline, at + SIM_FEEDBACK_STALE + Duration::from_nanos(1), &mut out),
+        Some(failed(ProbeFailure::Incomplete)),
+    );
+}
+
+#[test]
 fn sim_startup_sample_rejects_missing_or_partial_packets() {
     let start = Instant::now();
     let at = start + Duration::from_millis(1);
@@ -152,7 +187,7 @@ fn sim_startup_sample_rejects_missing_or_partial_packets() {
     assert_eq!(snapshot_into(&rx, start, deadline, at, &mut out), None);
     assert_eq!(
         snapshot_into(&rx, start, deadline, deadline, &mut out),
-        Some(ProbeReport::PASSIVE),
+        Some(ProbeReport { queried: true, ..ProbeReport::PASSIVE }),
     );
     assert_eq!(out, [AxisProbe::Silent; DOF]);
 }

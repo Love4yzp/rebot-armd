@@ -5,7 +5,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use armd::driver::rt_contract::{
-    AxisProbe, ProbeFailure, ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence, TorqueReg,
+    AxisProbe, ProbeFailure, ProbeReport, ReleaseIo, RtDriverExt, StopOutput, TorqueEvidence,
+    TorqueReg,
 };
 use armd::driver::{
     ArmDriver, ArmDriverError, DisableKind, DisableProtectiveReason, FashionStarArmDriver,
@@ -56,6 +57,7 @@ struct Line {
     input: Vec<u8>,
     next_release: Vec<u8>,
     delay_replies: bool,
+    release_replies_at: Option<Instant>,
     angle: Option<i16>,
     status: bool,
     silent_status_axis: Option<u8>,
@@ -93,6 +95,14 @@ impl Transport for Line {
 
 impl Line {
     fn read_once(&mut self, out: &mut [u8]) -> Result<usize, TransportError> {
+        if self
+            .release_replies_at
+            .is_some_and(|at| self.clock.clock.now() >= at)
+        {
+            self.release_replies_at = None;
+            self.delay_replies = false;
+            self.input.append(&mut self.next_release);
+        }
         let n = out.len().min(self.input.len());
         out[..n].copy_from_slice(&self.input[..n]);
         self.input.drain(..n);
@@ -191,6 +201,7 @@ fn rig(dof: usize) -> (Driver, MockClock, Arc<AtomicU64>) {
             input: Vec::new(),
             next_release: Vec::new(),
             delay_replies: false,
+            release_replies_at: None,
             angle: None,
             status: false,
             silent_status_axis: None,
@@ -804,31 +815,37 @@ fn startup_status_failed_tx_counts_once_and_reports_incomplete_coverage() {
 }
 
 #[test]
-fn reprobe_rejects_late_status_and_charges_one_query_per_release() {
+fn startup_status_six_silent_axes_complete_at_300ms() {
+    let (mut driver, clock, _) = rig(6);
+    let mut axes = [AxisProbe::Unknown; 6];
+    let deadline = clock.now() + Duration::from_millis(300);
+    let report = driver.startup_probe(deadline, &mut axes);
+
+    assert_eq!(report, ProbeReport {
+        queried: true,
+        tx: 6,
+        rx: 0,
+        complete: true,
+        failure: None,
+    });
+    assert_eq!(axes, [AxisProbe::Silent; 6]);
+    assert_eq!(clock.now(), deadline);
+    assert_eq!(
+        driver.transport().attempts,
+        [1, 2, 3, 4, 5, 6].map(wire::build_query_status)
+    );
+}
+
+#[test]
+fn startup_status_rejects_late_reply_after_axis_timeout() {
     let (mut driver, clock, _) = rig(2);
     let line = driver.transport_mut();
     line.status = true;
     line.delay_replies = true;
+    line.release_replies_at = Some(clock.now() + Duration::from_millis(6));
+
     let mut axes = [AxisProbe::Unknown; 2];
-
-    begin(&mut driver, &clock, 1, 0);
-    assert_eq!(driver.startup_reprobe_step(&mut axes), None);
-    assert_eq!(driver.end_release().tx, 0);
-    assert!(!driver.probe_hardware_disarmed_until(clock.now() + Duration::from_millis(10)));
-    assert!(driver.transport().attempts.is_empty());
-
-    begin(&mut driver, &clock, 2, 2);
-    assert_eq!(driver.startup_reprobe_step(&mut axes), None);
-    assert_eq!(driver.startup_reprobe_step(&mut axes), None);
-    assert_eq!(driver.end_release().tx, 1);
-
-    clock.advance(Duration::from_millis(101));
-    let line = driver.transport_mut();
-    line.input = std::mem::take(&mut line.next_release);
-    line.delay_replies = false;
-    begin(&mut driver, &clock, 3, 2);
-    let report = driver.startup_reprobe_step(&mut axes).unwrap();
-    assert_eq!(driver.end_release().tx, 1);
+    let report = driver.startup_probe(clock.now() + Duration::from_millis(12), &mut axes);
     assert_eq!((report.complete, report.tx), (true, 2));
     assert_eq!(axes[0], AxisProbe::Silent);
     assert!(matches!(

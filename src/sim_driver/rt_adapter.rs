@@ -291,10 +291,6 @@ impl RtDriverExt for SimArmDriver {
         }
     }
 
-    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        self.sim_startup_reprobe_step(out)
-    }
-
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         if let Some(release) = &mut self.release {
             release.stop_called = true;

@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::driver::rt_contract::{AxisProbe, ProbeFailure, ProbeReport, TorqueEvidence, TorqueReg};
+use crate::driver::rt_contract::{
+    AxisProbe, ProbeFailure, ProbeReport, TorqueEvidence, TorqueReg, VerifiedMode,
+};
 use crate::driver::{
     ArmDriver, Deadline, DAMIAO_FEEDBACK_VALID_WINDOW, SHUTDOWN_DISARM_PROOF_WINDOW,
 };
@@ -29,7 +31,7 @@ pub(super) struct StartupProbeState {
     survey: Option<Survey>,
     pending_status: [Option<PendingStatus>; MAX_MODE_JOINTS],
     attempts: u16,
-    pub(super) readback_modes: [Option<DamiaoControlMode>; MAX_MODE_JOINTS],
+    pub(super) readback_modes: [Option<(DamiaoControlMode, Instant)>; MAX_MODE_JOINTS],
     epoch: [Option<QueryMark>; MAX_MODE_JOINTS],
 }
 
@@ -142,7 +144,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 torque,
                 fault: (status >= 0x8).then_some(status),
                 mode: self.startup_probe.readback_modes[axis]
-                    .map(|mode| Self::mode_value(mode) as u8),
+                    .map(|(mode, verified_at)| VerifiedMode {
+                        value: Self::mode_value(mode) as u8,
+                        verified_at,
+                    }),
                 position_fresh: position.is_finite(),
                 at,
             };
@@ -196,7 +201,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             return failed_probe(failure);
         }
         loop {
-            if let Some(report) = self.poll_startup_survey(deadline, out) {
+            if let Some(report) = self.poll_startup_survey(out) {
                 return report;
             }
             let remaining = deadline
@@ -204,24 +209,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 .min(wall_deadline.saturating_duration_since(Instant::now()));
             self.pause(remaining.min(Duration::from_millis(1)));
         }
-    }
-
-    pub(super) fn step_startup_survey(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        out.fill(AxisProbe::Silent);
-        let Some(cutoff) = self
-            .tx_release_deadline
-            .filter(|_| self.in_active_control_release())
-        else {
-            return Some(failed_probe(ProbeFailure::Incomplete));
-        };
-        if self.startup_probe.survey.is_none() {
-            let deadline = self.now() + DAMIAO_FEEDBACK_VALID_WINDOW;
-            let wall_deadline = Instant::now() + DAMIAO_FEEDBACK_VALID_WINDOW;
-            if let Err(failure) = self.begin_startup_survey(deadline, wall_deadline, out.len()) {
-                return Some(failed_probe(failure));
-            }
-        }
-        self.poll_startup_survey(cutoff, out)
     }
 
     fn begin_startup_survey(
@@ -264,11 +251,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         Ok(())
     }
 
-    fn poll_startup_survey(
-        &mut self,
-        io_cutoff: Instant,
-        out: &mut [AxisProbe],
-    ) -> Option<ProbeReport> {
+    fn poll_startup_survey(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
         let survey = self
             .startup_probe
             .survey
@@ -276,20 +259,19 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             .expect("active startup survey");
         let deadline = survey.deadline;
         let wall_deadline = survey.wall_deadline;
-        let limit = io_cutoff.min(deadline);
         if out.len() < self.motor_ids.len()
             || !self.poll_tx_allowed()
             || self.torque_transition_pending()
         {
             return Some(self.finish_startup_survey(out, Some(ProbeFailure::Incomplete)));
         }
-        if self.now() < limit && Instant::now() < wall_deadline {
+        if self.now() < deadline && Instant::now() < wall_deadline {
             if !survey.dispatched {
-                if let Some(failure) = self.dispatch_startup_queries(limit) {
+                if let Some(failure) = self.dispatch_startup_queries(deadline) {
                     return Some(self.finish_startup_survey(out, Some(failure)));
                 }
             }
-            let (rx, drained) = self.drain_startup_survey_rx(limit);
+            let (rx, drained) = self.drain_startup_survey_rx(deadline);
             let survey = self
                 .startup_probe
                 .survey
@@ -343,10 +325,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     fn dispatch_startup_queries(&mut self, limit: Instant) -> Option<ProbeFailure> {
-        // A new fence is required for each query batch. Until the empty read,
-        // the decoder may drain existing frames but cannot attribute a status.
-        self.awaiting_rx_boundary = true;
-        self.last_read_drained = false;
+        // Require an empty read before recording query marks without arming
+        // the torque-transition RX boundary.
         let (rx, drain) = self.drain_startup_survey_rx(limit);
         let survey = self
             .startup_probe
@@ -397,6 +377,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         survey.report.tx = tx;
         survey.report.queried = tx != 0;
         survey.report.failure = failure;
+        for (answer, mark) in survey.answers.iter_mut().zip(&marks).take(self.motor_ids.len()) {
+            if mark.is_none() {
+                *answer = AxisProbe::Unknown;
+            }
+        }
         if marks.iter().any(Option::is_some) {
             if !self.can.flush_is_noop() && self.now() >= limit {
                 return Some(ProbeFailure::Deadline);
@@ -443,6 +428,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
         if report.complete {
             for (axis, answer) in out.iter().enumerate().take(count) {
+                if *answer == AxisProbe::Silent {
+                    // Silence breaks continuity with the earlier mode readback.
+                    self.startup_probe.readback_modes[axis] = None;
+                }
                 if matches!(
                     answer,
                     AxisProbe::Answered {
@@ -453,9 +442,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     self.startup_probe.epoch[axis] = survey.marks[axis];
                 }
             }
-        }
-        let all_off = report.complete
-            && out[..count].iter().enumerate().all(|(axis, answer)| {
+            let all_off = out[..count].iter().enumerate().all(|(axis, answer)| {
                 matches!(
                     answer,
                     AxisProbe::Answered {
@@ -464,7 +451,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     }
                 ) && self.startup_torque_observation(axis).state == TorqueReg::Off
             });
-        self.motor_disarmed_after_enable.fill(all_off);
+            self.motor_disarmed_after_enable.fill(all_off);
+        }
         report
     }
 }
@@ -484,3 +472,7 @@ fn failed_probe(failure: ProbeFailure) -> ProbeReport {
         ..ProbeReport::PASSIVE
     }
 }
+
+#[cfg(test)]
+#[path = "startup_probe_tests.rs"]
+mod tests;

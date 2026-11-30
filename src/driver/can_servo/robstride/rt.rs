@@ -557,18 +557,6 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
         self.rt_startup_intake(deadline, Some((self.now(), out)))
     }
 
-    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        out.fill(AxisProbe::Silent);
-        let Some(io) = self.rt.io.filter(|_| out.len() >= self.motor_ids.len()) else {
-            return Some(ProbeReport {
-                complete: false,
-                failure: Some(ProbeFailure::Incomplete),
-                ..ProbeReport::PASSIVE
-            });
-        };
-        Some(self.rt_passive_survey(io.tx_cutoff, Some((self.now(), out))))
-    }
-
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         if !self.rt_active() {
             return Err(ArmDriverError::ProtocolStatic("no active RT release"));
@@ -582,29 +570,54 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     fn rt_passive_survey(
         &mut self,
         deadline: Instant,
-        survey: Option<(Instant, &mut [AxisProbe])>,
+        mut survey: Option<(Instant, &mut [AxisProbe])>,
     ) -> ProbeReport {
-        let io = self.rt.io.expect("active release");
-        let limit = io.rx_remaining - self.rt.used.rx;
-        if limit == 0 {
-            return ProbeReport {
-                complete: false,
-                failure: Some(ProbeFailure::Incomplete),
-                ..ProbeReport::PASSIVE
-            };
-        }
-        let (rx, drained, error) = self.rt_receive(deadline, limit, survey);
-        let failure = if error {
-            Some(ProbeFailure::Transport)
-        } else if self.now() >= deadline {
-            Some(ProbeFailure::Deadline)
-        } else if !drained {
-            Some(ProbeFailure::Incomplete)
-        } else {
-            None
+        const POLL_INTERVAL: Duration = Duration::from_millis(1);
+        const FINAL_SAMPLE_INTERVAL: Duration = Duration::from_micros(50);
+        let grant = self.rt.io.expect("active release").rx_remaining;
+        let failure = loop {
+            if self.now() >= deadline {
+                let covered = self.rt.used.rx_drained && self.rx_empty_instant.is_some_and(|at| {
+                    at < deadline && deadline - at <= FINAL_SAMPLE_INTERVAL
+                });
+                break (!covered).then_some(ProbeFailure::Incomplete);
+            }
+            let remaining_rx = grant - self.rt.used.rx;
+            let (_, drained, error) = self.rt_receive(
+                deadline,
+                remaining_rx,
+                survey.as_mut().map(|(entered, out)| (*entered, &mut **out)),
+            );
+            if error {
+                break Some(ProbeFailure::Transport);
+            }
+            if self.now() >= deadline && (!drained || survey.is_none()) {
+                break Some(ProbeFailure::Deadline);
+            }
+            if !drained {
+                break Some(ProbeFailure::Incomplete);
+            }
+            if survey.is_none() {
+                break None;
+            }
+            let remaining = deadline.saturating_duration_since(self.now());
+            let coarse = remaining > POLL_INTERVAL;
+            // Poll nonblocking through the final millisecond. The injected
+            // clock needs an explicit step between reads.
+            if let Some(clock) = &self.clock {
+                clock.sleep(if coarse {
+                    POLL_INTERVAL.min(remaining - POLL_INTERVAL)
+                } else {
+                    FINAL_SAMPLE_INTERVAL.min(remaining)
+                });
+            } else if coarse {
+                std::thread::sleep(POLL_INTERVAL.min(remaining - POLL_INTERVAL));
+            } else {
+                std::hint::spin_loop();
+            }
         };
         ProbeReport {
-            rx,
+            rx: self.rt.used.rx,
             complete: failure.is_none(),
             failure,
             ..ProbeReport::PASSIVE

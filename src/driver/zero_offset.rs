@@ -693,16 +693,6 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
             .startup_probe(deadline, out)
     }
 
-    fn startup_reprobe_step(
-        &mut self,
-        out: &mut [rt_contract::AxisProbe],
-    ) -> Option<rt_contract::ProbeReport> {
-        self.inner
-            .rt_ext_mut()
-            .expect("RT adapter")
-            .startup_reprobe_step(out)
-    }
-
     fn write_stop_hold(
         &mut self,
         hold: &[JointTarget],

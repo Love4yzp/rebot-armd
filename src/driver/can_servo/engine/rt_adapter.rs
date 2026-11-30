@@ -173,10 +173,6 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         }
     }
 
-    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        self.step_startup_survey(out)
-    }
-
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         self.write_estop_hold_bounded_impl(hold, true)?;
         let due = self.last_hold_tx_due_mask;

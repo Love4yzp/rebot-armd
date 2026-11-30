@@ -218,7 +218,6 @@ pub struct SimArmDriver {
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
-    startup_reprobe_since: Option<Instant>,
     startup_hold_modes: [Option<JointMode>; crate::rt_core::mailbox::MAX_DOF],
     startup_hold_tx: Option<startup_probe::HoldTx>,
     startup_hold_tracking: bool,
@@ -349,7 +348,6 @@ impl SimArmDriver {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             release: None,
-            startup_reprobe_since: None,
             startup_hold_modes: [None; crate::rt_core::mailbox::MAX_DOF],
             startup_hold_tx: None,
             startup_hold_tracking: false,

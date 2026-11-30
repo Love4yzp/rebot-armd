@@ -1,6 +1,6 @@
 use super::{SIM_FEEDBACK_STALE, Shared, SimArmDriver, SimMode, SimTarget};
 use crate::driver::JointMode;
-use crate::driver::rt_contract::{AxisProbe, ProbeFailure, ProbeReport, TorqueReg};
+use crate::driver::rt_contract::{AxisProbe, ProbeFailure, ProbeReport, TorqueReg, VerifiedMode};
 use std::sync::TryLockError;
 use std::time::{Duration, Instant};
 
@@ -53,7 +53,7 @@ impl SimArmDriver {
     ) -> ProbeReport {
         self.startup_hold_modes.fill(None);
         let started = Instant::now();
-        if self.release.is_some() || self.startup_reprobe_since.is_some() {
+        if self.release.is_some() {
             out.fill(AxisProbe::Unknown);
             return failed(ProbeFailure::Incomplete);
         }
@@ -62,7 +62,7 @@ impl SimArmDriver {
             return failed(ProbeFailure::Deadline);
         }
         loop {
-            if let Some(report) = self.sim_probe_step(started, deadline, out, true) {
+            if let Some(report) = self.sim_probe_step(started, deadline, out) {
                 return report;
             }
             std::thread::sleep(
@@ -73,29 +73,11 @@ impl SimArmDriver {
         }
     }
 
-    pub(super) fn sim_startup_reprobe_step(
-        &mut self,
-        out: &mut [AxisProbe],
-    ) -> Option<ProbeReport> {
-        if self.release.is_none() {
-            self.startup_reprobe_since = None;
-            out.fill(AxisProbe::Unknown);
-            return Some(failed(ProbeFailure::Incomplete));
-        }
-        let started = *self.startup_reprobe_since.get_or_insert_with(Instant::now);
-        let report = self.sim_probe_step(started, started + SIM_FEEDBACK_STALE, out, false);
-        if report.is_some() {
-            self.startup_reprobe_since = None;
-        }
-        report
-    }
-
     fn sim_probe_step(
         &mut self,
         started: Instant,
         deadline: Instant,
         out: &mut [AxisProbe],
-        readback_modes: bool,
     ) -> Option<ProbeReport> {
         out.fill(AxisProbe::Unknown);
         if self.dof == 0 || out.len() < self.dof {
@@ -113,7 +95,7 @@ impl SimArmDriver {
             return Some(failed(ProbeFailure::Transport));
         }
         let report = snapshot_into(&rx, started, deadline, Instant::now(), out)?;
-        if readback_modes && report.rx != 0 {
+        if report.rx != 0 {
             let state = rx.latest.as_ref().expect("survey read the snapshot under this guard");
             if state.enabled && state.session == self.writer_session && state.writer_id == self.writer_id {
                 copy_hold_modes(&state.modes, &mut self.startup_hold_modes, out);
@@ -129,8 +111,11 @@ fn copy_hold_modes(reported: &[SimMode], candidates: &mut [Option<JointMode>], a
             SimMode::PosVel => JointMode::Position,
             SimMode::Mit => JointMode::Mit,
         });
-        if let AxisProbe::Answered { mode: verified, .. } = axis {
-            *verified = Some(*mode as u8);
+        if let AxisProbe::Answered { mode: verified, at, .. } = axis {
+            *verified = Some(VerifiedMode {
+                value: *mode as u8,
+                verified_at: *at,
+            });
         }
     }
 }
@@ -147,11 +132,27 @@ fn snapshot_into(
     now: Instant,
     out: &mut [AxisProbe],
 ) -> Option<ProbeReport> {
-    if now >= deadline {
-        return Some(ProbeReport::PASSIVE);
+    let silent_at_deadline = || {
+        (now >= deadline).then_some(ProbeReport {
+            queried: true,
+            ..ProbeReport::PASSIVE
+        })
+    };
+    let (Some(state), Some(at)) = (rx.latest.as_ref(), rx.received_at) else {
+        return silent_at_deadline();
+    };
+    if at <= started || at > now {
+        return silent_at_deadline();
     }
-    let (state, at) = (rx.latest.as_ref()?, rx.received_at?);
-    if at <= started || at > now || now - at > SIM_FEEDBACK_STALE {
+    // The receiver retains one packet. A late replacement can hide a
+    // packet that arrived inside the survey window.
+    if at >= deadline {
+        return Some(failed(ProbeFailure::Incomplete));
+    }
+    if now - at > SIM_FEEDBACK_STALE {
+        if now >= deadline {
+            return Some(failed(ProbeFailure::Incomplete));
+        }
         return None;
     }
     out.fill(AxisProbe::Answered {

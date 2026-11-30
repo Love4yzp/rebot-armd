@@ -97,7 +97,12 @@ pub enum AxisProbe {
 /// The mode value is adapter-defined, but must only be populated after a
 /// verified mode readback. Keeping the wire value opaque avoids duplicating
 /// mode tables across adapters.
-pub type VerifiedMode = u8;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedMode {
+    pub value: u8,
+    /// Time of the readback that verified the value.
+    pub verified_at: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeFailure {
@@ -111,7 +116,8 @@ pub enum ProbeFailure {
 /// represented as per-axis silence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbeReport {
-    /// True if the survey attempted active status queries.
+    /// True if the survey attempted active status queries or observed the
+    /// simulator state stream through the deadline to establish silence.
     pub queried: bool,
     /// Status transmission attempts, including failed submissions.
     pub tx: u16,
@@ -243,16 +249,6 @@ pub trait RtDriverExt {
     fn startup_probe(&mut self, _deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
         out.fill(AxisProbe::Unknown);
         ProbeReport::PASSIVE
-    }
-
-    /// Advances a survey within the current release without waiting for I/O.
-    ///
-    /// Use the owner release allowance and keep one survey in flight.
-    /// Returns `None` while the survey is pending. The completed result
-    /// describes probe coverage independently from per-axis silence.
-    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        out.fill(AxisProbe::Unknown);
-        Some(ProbeReport::PASSIVE)
     }
 
     /// Services stop output subject to the release allowance and the final

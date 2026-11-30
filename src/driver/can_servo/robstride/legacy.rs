@@ -266,11 +266,13 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         let mut frames_processed = 0usize;
         let mut rx_drained = false;
         let mut hit_err = false;
-        while frames_processed < max_frames
-            && deadline.is_none_or(|dl| self.now() < dl)
-            && self.since(t0) < max_span
-        {
+        while frames_processed < max_frames {
             let attempt = self.now();
+            if deadline.is_some_and(|dl| attempt >= dl)
+                || attempt.saturating_duration_since(t0) >= max_span
+            {
+                break;
+            }
             match self.can.receive_with_rx_time() {
                 Ok((frame, rx_time)) => {
                     frames_processed += 1;

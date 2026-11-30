@@ -59,7 +59,6 @@ pub(super) struct ReleaseState {
     status_issued: u64,
     startup_cursor: usize,
     status_survey: Option<StatusSurvey>,
-    survey_query_this_release: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +132,6 @@ impl ReleaseState {
             status_issued: 0,
             startup_cursor: 0,
             status_survey: None,
-            survey_query_this_release: false,
         }
     }
 }
@@ -179,41 +177,6 @@ impl<T: Transport> FashionStarArmDriver<T> {
             self.tx_release_deadline,
         ) = previous_release;
         false
-    }
-
-    /// Probe configured servos in sequence within the startup budget and deadline.
-    /// Status replies have no qualified torque-state interpretation.
-    pub fn rt_probe_startup(&mut self, deadline: Instant) -> TorqueOutcome {
-        if self.rt_active()
-            || self.rt.status_survey.is_some()
-            || !self.rt_available()
-            || self.now() >= deadline
-        {
-            return TorqueOutcome::Unconfirmed;
-        }
-        let previous_release = (
-            self.control_release_id,
-            self.control_release_managed,
-            self.tx_release_deadline,
-        );
-        self.begin_release(ReleaseIo {
-            release_seq: self.control_release_id.wrapping_add(1),
-            tx_cutoff: deadline,
-            rx_remaining: MAX_RX,
-            tx_remaining: MAX_TX,
-        });
-        for _ in 0..self.servo_ids.len() {
-            if !self.rt_startup_query().is_ok_and(|sent| sent) {
-                break;
-            }
-        }
-        self.end_release();
-        (
-            self.control_release_id,
-            self.control_release_managed,
-            self.tx_release_deadline,
-        ) = previous_release;
-        TorqueOutcome::Unconfirmed
     }
 
     fn rt_startup_query(&mut self) -> Result<bool, ArmDriverError> {
@@ -713,7 +676,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
             .min(STALL_LIMIT);
         let report = loop {
             let before = self.rt.used.tx;
-            if let Some(report) = self.rt_survey_step(out, query_budget, false) {
+            if let Some(report) = self.rt_survey_step(out, query_budget) {
                 break report;
             }
             if self.rt.pending_query.is_some() || self.rt.used.tx == before {
@@ -733,6 +696,7 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
                 // Startup polls may read again after sleeping. The byte/frame
                 // caps and deadline still bound the total pass.
                 self.rt.read_calls = 0;
+                self.rt.parse_steps = 0;
             }
         };
         self.end_release();
@@ -742,15 +706,6 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
             self.tx_release_deadline,
         ) = previous_release;
         report
-    }
-
-    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
-        if !self.rt_active() || out.len() < self.servo_ids.len() {
-            out.fill(AxisProbe::Silent);
-            return Some(Self::survey_failure(ProbeFailure::Incomplete));
-        }
-        self.rt.status_survey.get_or_insert_with(StatusSurvey::new);
-        self.rt_survey_step(out, STALL_LIMIT, true)
     }
 
     fn min_tx_per_release(&self) -> u32 {
@@ -832,7 +787,6 @@ impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
         self.rt.parse_steps = 0;
         self.rt.angle_queries = 0;
         self.rt.angle_expired_this_release = 0;
-        self.rt.survey_query_this_release = false;
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
@@ -1164,10 +1118,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
         &mut self,
         out: &mut [AxisProbe],
         query_budget: Duration,
-        in_release: bool,
     ) -> Option<ProbeReport> {
         let before = self.rt.used;
-        let progress = self.rt_service_survey(query_budget, in_release);
+        let progress = self.rt_service_survey(query_budget);
         let survey = self
             .rt
             .status_survey
@@ -1203,7 +1156,6 @@ impl<T: Transport> FashionStarArmDriver<T> {
     fn rt_service_survey(
         &mut self,
         query_budget: Duration,
-        in_release: bool,
     ) -> Result<bool, ProbeFailure> {
         let io = self.rt.io.expect("active release");
         let cutoff = self.rt_output_cutoff(io, Output::Read);
@@ -1220,26 +1172,17 @@ impl<T: Transport> FashionStarArmDriver<T> {
             return Ok(true);
         }
         if self.now() >= cutoff {
-            return if in_release {
-                Ok(false)
-            } else {
-                Err(ProbeFailure::Deadline)
-            };
+            return Err(ProbeFailure::Deadline);
         }
         if self.rt.used.rx >= io.rx_remaining
             || self.rt.read_bytes == 256
             || self.rt.parse_steps == 256
         {
-            return if in_release {
-                Ok(false)
-            } else {
-                Err(ProbeFailure::Incomplete)
-            };
+            return Err(ProbeFailure::Incomplete);
         }
         // The exclusive line must be observed empty with no pending request
         // before arming a query. A later empty read never arms it retroactively.
         if !self.rt_query_line_ready()
-            || (in_release && self.rt.survey_query_this_release)
             || self.rt.used.tx - self.rt.protective_attempts >= io.tx_remaining
         {
             return Ok(false);
@@ -1249,19 +1192,9 @@ impl<T: Transport> FashionStarArmDriver<T> {
                 .rt_query_fence(cutoff)
                 .map_err(|_| ProbeFailure::Transport)?
         {
-            return if in_release {
-                Ok(false)
-            } else {
-                Err(ProbeFailure::Incomplete)
-            };
+            return Err(ProbeFailure::Incomplete);
         }
-        self.rt.survey_query_this_release = true;
-        let expiry = self.now() + query_budget;
-        let expiry = if in_release {
-            expiry
-        } else {
-            expiry.min(cutoff)
-        };
+        let expiry = (self.now() + query_budget).min(cutoff);
         if !self
             .rt_send_query_expiring(axis, fashionstar::CMD_QUERY_STATUS, Some(expiry))
             .map_err(|_| ProbeFailure::Transport)?

@@ -128,7 +128,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                             && (base_mode != DamiaoControlMode::PosForce || *fid == expected_id)
                     })
                 })
-                .and_then(|(reply, ..)| Self::mode_from_u32(reply.as_u32()));
+                .and_then(|(reply, _, verified_at, ..)| {
+                    Self::mode_from_u32(reply.as_u32()).map(|mode| (mode, *verified_at))
+                });
             if let Some(mode) = self.startup_probe.readback_modes.get_mut(i) {
                 *mode = startup_mode;
             }
