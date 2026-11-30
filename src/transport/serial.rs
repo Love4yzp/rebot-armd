@@ -1,7 +1,38 @@
 use std::io::{Read, Write};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use crate::transport::BoundedIoError;
 use crate::transport::{AsyncTransport, Transport, TransportError};
+
+/// Conservative UART FIFO / RS-485 turnaround allowance for generic serial ports (bench-tunable).
+pub const DEFAULT_UART_TX_FIFO_ALLOWANCE: Duration = Duration::from_micros(100);
+/// Minimum modeled FIFO / SPI turnaround allowance for SC16IS752 (`/dev/ttySC*`).
+pub const DEFAULT_SC16IS752_TX_FIFO_ALLOWANCE: Duration = Duration::from_micros(700);
+const SC16IS752_FIFO_BYTES: usize = 64;
+const SC16IS752_TURNAROUND_MARGIN: Duration = Duration::from_micros(60);
+
+/// Wire transmission duration for `len` bytes at 8N1 (10 bits/byte) for `baud_rate`.
+#[inline]
+pub fn serial_wire_time(len: usize, baud_rate: u32) -> Duration {
+    if len == 0 {
+        return Duration::ZERO;
+    }
+    let ns = (len as u64)
+        .saturating_mul(10_000_000_000)
+        .div_ceil(u64::from(baud_rate.max(1)));
+    Duration::from_nanos(ns)
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn raw_last_errno() -> i32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
+}
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -48,6 +79,17 @@ impl SerialTransportConfig {
     pub fn resolve_rs485_rts_on_send(&self) -> bool {
         self.rs485_rts_on_send.unwrap_or_else(|| self.is_tty_sc())
     }
+
+    /// Modeled time for bytes hidden from `TIOCOUTQ` and adapter turnaround.
+    pub fn default_tx_fifo_allowance(&self) -> Duration {
+        if self.is_tty_sc() {
+            serial_wire_time(SC16IS752_FIFO_BYTES, self.baud_rate)
+                .saturating_add(SC16IS752_TURNAROUND_MARGIN)
+                .max(DEFAULT_SC16IS752_TX_FIFO_ALLOWANCE)
+        } else {
+            DEFAULT_UART_TX_FIFO_ALLOWANCE
+        }
+    }
 }
 
 impl Default for SerialTransportConfig {
@@ -66,6 +108,11 @@ impl Default for SerialTransportConfig {
 pub struct SerialTransport {
     port: Box<dyn serialport::SerialPort>,
     config: SerialTransportConfig,
+    tx_fifo_allowance: Duration,
+    #[cfg(target_os = "linux")]
+    raw_fd: std::os::unix::io::RawFd,
+    #[cfg(target_os = "linux")]
+    nonblocking_active: bool,
 }
 
 impl SerialTransport {
@@ -145,7 +192,17 @@ impl SerialTransport {
             }
         }
 
-        Ok(Self { port, config })
+        let tx_fifo_allowance = config.default_tx_fifo_allowance();
+
+        Ok(Self {
+            port,
+            config,
+            tx_fifo_allowance,
+            #[cfg(target_os = "linux")]
+            raw_fd: fd,
+            #[cfg(target_os = "linux")]
+            nonblocking_active: false,
+        })
     }
 
     /// Open a serial port with default 1ms timeout and low-latency enabled
@@ -229,10 +286,227 @@ impl SerialTransport {
     pub fn port_name(&self) -> &str {
         &self.config.port
     }
+
+    /// Configured hardware FIFO / RS-485 turnaround allowance added to wire time in `write_bounded`.
+    pub fn tx_fifo_allowance(&self) -> Duration {
+        self.tx_fifo_allowance
+    }
+
+    /// Override the hardware FIFO / turnaround allowance (e.g. from bench measurements or tests).
+    pub fn with_tx_fifo_allowance(mut self, allowance: Duration) -> Self {
+        self.tx_fifo_allowance = allowance;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_nonblocking(&mut self, enable: bool) -> Result<(), BoundedIoError> {
+        if self.nonblocking_active == enable {
+            return Ok(());
+        }
+        // SAFETY: `self.raw_fd` is owned by `self.port` for the lifetime of `self`.
+        let flags = unsafe { libc::fcntl(self.raw_fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(BoundedIoError::OsError(raw_last_errno()));
+        }
+        let desired = if enable {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
+        if desired != flags {
+            // SAFETY: valid open fd and `F_SETFL` integer flags.
+            let rc = unsafe { libc::fcntl(self.raw_fd, libc::F_SETFL, desired) };
+            if rc < 0 {
+                return Err(BoundedIoError::OsError(raw_last_errno()));
+            }
+        }
+        self.nonblocking_active = enable;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_outq_bytes(&self) -> Result<usize, BoundedIoError> {
+        let mut outq: libc::c_int = 0;
+        // SAFETY: valid open TTY/PTY fd; `TIOCOUTQ` writes one `c_int`.
+        let rc = unsafe { libc::ioctl(self.raw_fd, libc::TIOCOUTQ as _, &mut outq) };
+        if rc < 0 {
+            return Err(BoundedIoError::OsError(raw_last_errno()));
+        }
+        Ok(outq.max(0) as usize)
+    }
 }
 
 impl Transport for SerialTransport {
+    #[cfg(target_os = "linux")]
+    fn supports_bounded_io(&self) -> bool {
+        true
+    }
+
+    fn tx_wire_budget(&self, len: usize) -> Duration {
+        serial_wire_time(len, self.config.baud_rate).saturating_add(self.tx_fifo_allowance)
+    }
+
+    fn tx_wire_min_time(&self, len: usize) -> Duration {
+        serial_wire_time(len, self.config.baud_rate)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tx_outq_bytes(&self) -> Option<usize> {
+        self.raw_outq_bytes().ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_bounded_fenced(
+        &mut self,
+        buf: &[u8],
+        deadline: Instant,
+        pre_write_check: &mut dyn FnMut() -> bool,
+    ) -> Result<(), BoundedIoError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let needed = self.tx_wire_budget(buf.len());
+        let now = Instant::now();
+        if now >= deadline || deadline.saturating_duration_since(now) < needed {
+            return Err(BoundedIoError::BudgetExhausted);
+        }
+        self.ensure_nonblocking(true)?;
+        loop {
+            if self.raw_outq_bytes()? != 0 {
+                return Err(BoundedIoError::QueueNotEmpty);
+            }
+            let now = Instant::now();
+            if now >= deadline || deadline.saturating_duration_since(now) < needed {
+                return Err(BoundedIoError::BudgetExhausted);
+            }
+            if !pre_write_check() {
+                return Err(BoundedIoError::Fenced);
+            }
+            if deadline.saturating_duration_since(Instant::now()) < needed {
+                return Err(BoundedIoError::BudgetExhausted);
+            }
+            // SAFETY: `self.raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is readable for `buf.len()`.
+            let rc = unsafe { libc::write(self.raw_fd, buf.as_ptr().cast(), buf.len()) };
+            if rc < 0 {
+                let err = raw_last_errno();
+                if err == libc::EINTR {
+                    continue;
+                }
+                if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    return Err(BoundedIoError::QueueNotEmpty);
+                }
+                return Err(BoundedIoError::OsError(err));
+            }
+            let written = rc as usize;
+            if written == 0 {
+                return Err(BoundedIoError::WriteZero);
+            }
+            if written < buf.len() {
+                return Err(BoundedIoError::ShortWrite { written });
+            }
+            return Ok(());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_bounded(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, BoundedIoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_nonblocking(true)?;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(0);
+            }
+            // SAFETY: `self.raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is writable for `buf.len()`.
+            let rc = unsafe { libc::read(self.raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                return Ok(rc as usize);
+            }
+            if rc == 0 {
+                return Err(BoundedIoError::OsError(libc::EIO));
+            }
+            let err = raw_last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
+                return Err(BoundedIoError::OsError(err));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(0);
+            }
+            let ts = libc::timespec {
+                tv_sec: rem.as_secs().min(i64::MAX as u64) as _,
+                tv_nsec: rem.subsec_nanos() as libc::c_long,
+            };
+            let mut pfd = libc::pollfd {
+                fd: self.raw_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid `pollfd` array of length 1 and valid `timespec`; null sigmask leaves signal mask unchanged.
+            let prc = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+            if prc < 0 {
+                let pe = raw_last_errno();
+                if pe == libc::EINTR {
+                    continue;
+                }
+                return Err(BoundedIoError::OsError(pe));
+            }
+            if prc == 0 {
+                return Ok(0);
+            }
+            if (pfd.revents & libc::POLLIN) == 0
+                && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            {
+                return Err(BoundedIoError::OsError(libc::EIO));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, BoundedIoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_nonblocking(true)?;
+        const MAX_EINTR_RETRIES: u8 = 4;
+        for _ in 0..MAX_EINTR_RETRIES {
+            // SAFETY: `self.raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is writable.
+            let rc = unsafe { libc::read(self.raw_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if rc > 0 {
+                return Ok(rc as usize);
+            }
+            if rc == 0 {
+                return Err(BoundedIoError::OsError(libc::EIO));
+            }
+            let err = raw_last_errno();
+            if err == libc::EINTR {
+                continue;
+            }
+            if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                return Ok(0);
+            }
+            return Err(BoundedIoError::OsError(err));
+        }
+        Err(BoundedIoError::OsError(libc::EINTR))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {
+        // SAFETY: `self.raw_fd` is owned by `self.port`.
+        if unsafe { libc::tcflush(self.raw_fd, libc::TCIFLUSH) } < 0 {
+            return Err(BoundedIoError::OsError(raw_last_errno()));
+        }
+        Ok(())
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        #[cfg(target_os = "linux")]
+        self.ensure_nonblocking(false)?;
         match self.port.read(buf) {
             Ok(n) => Ok(n),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(0),
@@ -241,10 +515,14 @@ impl Transport for SerialTransport {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<usize, TransportError> {
+        #[cfg(target_os = "linux")]
+        self.ensure_nonblocking(false)?;
         self.port.write(buf).map_err(TransportError::Io)
     }
 
     fn flush(&mut self) -> Result<(), TransportError> {
+        #[cfg(target_os = "linux")]
+        self.ensure_nonblocking(false)?;
         self.port.flush().map_err(TransportError::Io)
     }
 
