@@ -19,7 +19,7 @@
   "events": [
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ws_holder","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ws_holder","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"7909de12bcd4e0e3","client_id":"ws_holder","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"rest_response","method":"POST","path":"/api/v1/torque","status":409,"body":{"code":"LEASE_ACTIVE","error":"LEASE_ACTIVE","message":"Use actuator commands on the WebSocket connection holding the control lease"}},
     {"ev":"rest_response","method":"POST","path":"/api/v1/motion/jog","status":409,"body":{"code":"LEASE_ACTIVE","error":"LEASE_ACTIVE","message":"Use actuator commands on the WebSocket connection holding the control lease"}},
     {"ev":"rest_response","method":"POST","path":"/api/v1/motion/home","status":409,"body":{"code":"LEASE_ACTIVE","error":"LEASE_ACTIVE","message":"Use actuator commands on the WebSocket connection holding the control lease"}},

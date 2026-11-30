@@ -21,7 +21,7 @@
   "events": [
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ctrl","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"9b37ce1b27dbf0d6","client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"enable":true},"epoch_id":1,"generation":1,"path":"/api/v1/torque","request_id":1,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"control_mode":"position","epoch_id":1,"is_torqued":true,"request_id":1,"safety_state":"Armed","status":"accepted","type":"command_ack"}},
     {"ev":"rest_response","method":"POST","path":"/api/v1/safety/e_stop","status":200,"body":{"epoch_id":2,"safety_state":"EStop"}},

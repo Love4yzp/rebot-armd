@@ -27,7 +27,7 @@ use ws_replay_harness::runner::{
     execute_binary_session, quantize_positions_mrad, run_steps_against,
 };
 
-const EXPECTED_BASELINE_COMMIT: &str = "0afeb1d";
+const EXPECTED_BASELINE_COMMIT: &str = "ee3e1041";
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ws_replay")
