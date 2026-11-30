@@ -268,6 +268,7 @@ impl SupervisorInner {
         self.measured_hold.clear();
         #[cfg(not(target_arch = "wasm32"))]
         self.safety.record_timeout_unset(info);
+        self.record_motor_settings_refusal(info);
         #[cfg(not(target_arch = "wasm32"))]
         self.torque_shadow.enqueue(
             crate::torque::shadow::ShadowInputKind::EnableCancelledPreTx {

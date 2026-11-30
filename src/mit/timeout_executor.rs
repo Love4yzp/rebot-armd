@@ -250,7 +250,7 @@ pub(crate) async fn run_mit_timeout_executor_with_guard(
     let snap_res = run_rt_commissioning_op(sup, start_req, auth.auth_check.as_ref()).await;
     let snap = match snap_res {
         Ok(s) => s,
-        Err(CommissioningRunError::DefinitivePreTxRefusal(err)) => {
+        Err(CommissioningRunError::DefinitivePreTxRefusal(mut err)) => {
             // RT owner definitively refused StartCommissioning before any TX could occur:
             // safe to unlink marker & release reservation.
             let mp_rm = marker_path.clone();
@@ -271,7 +271,9 @@ pub(crate) async fn run_mit_timeout_executor_with_guard(
                 res_guard.mark_hw_mutated();
                 txn_guard.mark_remote_mutated();
             }
-            txn_guard.release().await;
+            if let Some(watermark) = txn_guard.release().await.filter(|wm| wm.epoch_id == auth.admission.estop_epoch) {
+                err.extra.insert(MOTOR_SETTINGS_RESTORE_WATERMARK_KEY.into(), json!(watermark));
+            }
             return Err(err);
         }
         Err(CommissioningRunError::UnknownPostStartOutcome(err)) => {

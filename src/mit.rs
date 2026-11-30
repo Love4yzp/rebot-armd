@@ -3513,7 +3513,6 @@ pub struct CommissioningSnapshot {
     pub error_code: &'static str,
     pub error_msg: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 const COMM_IDENTITY_RIDS: [u8; 8] = [
     damiao::RID_ESC_ID,
@@ -5798,6 +5797,7 @@ impl crate::supervisor::SupervisorInner {
                         } => {
                             // Irreversible TX accepted by transport -> immediately mark Uncertain
                             // and hw_mutated (NEVER auto-retry once accepted!).
+                            self.record_timeout_restore_evidence(joint, None);
                             self.commissioning.hw_mutated = true;
                             self.commissioning.outcomes[idx].disposition = JointCommissioningDisposition::Uncertain;
                             self.commissioning.outcomes[idx].written_raw = counts;
@@ -5809,6 +5809,7 @@ impl crate::supervisor::SupervisorInner {
                             self.commissioning.write_phase = WriteTimeoutPhase::AwaitWriteAck;
                         }
                         CommissioningTxStatus::SentFlushFailed { .. } => {
+                            self.record_timeout_restore_evidence(joint, None);
                             self.commissioning.hw_mutated = true;
                             self.commissioning.outcomes[idx].disposition = JointCommissioningDisposition::Uncertain;
                             self.commissioning.outcomes[idx].written_raw = counts;
@@ -5984,6 +5985,7 @@ impl crate::supervisor::SupervisorInner {
                         );
                         return Err((502, "MIT_TIMEOUT_FAILED", buf));
                     }
+                    self.record_timeout_restore_evidence(joint, Some(readback.timeout_raw));
                     self.commissioning.outcomes[idx].readback = Some(readback);
                     self.commissioning.outcomes[idx].disposition = JointCommissioningDisposition::Applied;
                     self.commissioning.joint_idx += 1;
@@ -5995,7 +5997,6 @@ impl crate::supervisor::SupervisorInner {
         self.commissioning.state = CommissioningOpState::Done;
         Ok(())
     }
-
     #[allow(clippy::result_large_err)]
     fn step_motor_zero_disable_with_drv(
         &mut self,
@@ -6632,7 +6633,6 @@ async fn run_rt_commissioning_op_inner(
     op_guard.clear(clean_complete, force_reconcile).await;
     Ok(snap)
 }
-
 #[cfg(not(target_arch = "wasm32"))]
 fn timeout_unit_json() -> Value {
     json!({

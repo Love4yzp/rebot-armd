@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 mod motion_limit;
 pub use motion_limit::{MotionLimit, MotionLimitReason};
 
-mod motor_settings;
+pub(crate) mod motor_settings;
 pub use motor_settings::{
     is_match_row_fresh, MotorSettingsObservation, MotorSettingsRegister,
     MotorSettingsRestEvidence, MotorSettingsRestPlacement, MotorSettingsRestoreGate,

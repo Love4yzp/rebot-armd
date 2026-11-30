@@ -1341,3 +1341,96 @@ async fn msr_executor_enable_shortened_deadline_and_mit_unqualified_preserved() 
         rig.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn msr_executor_observation_projects_refusal_and_restore_without_scan() {
+    use armd::model::{MotorSettingsRestoreGate as Gate, MotorSettingsRowStatus as Row, MotorSettingsState as State};
+
+    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |_, _| {}).await;
+    let gen = ws_acquire_lease(&mut ws, "msr_observation").await;
+    let ep = rig.epoch().await;
+    let before = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    let target = before.restore_target.unwrap();
+    assert_eq!(target.joints, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(target.timeout_counts, 2000);
+    assert_eq!(before.state, State::Unknown);
+    assert_eq!(before.restore_gate, Gate::Ready, "{before:?}");
+    assert!(before.watermark.unwrap().sweep_start_uptime_ms.is_none());
+    rig.bus.with(|s| s.motors[2].q += 0.14);
+    tokio::time::sleep(ms(60)).await;
+    let off_rest = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    assert_eq!(off_rest.restore_gate, Gate::OffRest, "{off_rest:?}");
+    let denied = ws_cmd(&mut ws, 10, gen, ep, mit::TIMEOUT_PATH,
+        json!({"joints": target.joints, "timeout_counts": 2000, "dry_run": false})).await;
+    assert_eq!(denied["code"], "ARM_NOT_AT_RESTING_POSE", "{denied}");
+    assert!(denied.get(MOTOR_SETTINGS_RESTORE_WATERMARK_KEY).is_some(), "{denied}");
+    assert!(timeout_writes(&rig.bus).is_empty());
+    rig.bus.with(|s| s.motors[2].q -= 0.14);
+    tokio::time::sleep(ms(60)).await;
+
+    let refusal = ws_cmd(&mut ws, 11, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(refusal["code"], "MOTOR_TIMEOUT_UNSET", "{refusal}");
+    let mismatch = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    assert_eq!(mismatch.state, State::Mismatch);
+    assert_eq!(mismatch.restore_gate, Gate::Ready);
+    assert_eq!(mismatch.rows.len(), 6);
+    for (joint, row) in (1..=6).zip(mismatch.rows.as_slice()) {
+        assert_eq!((row.joint, row.expected, row.observed, row.status), (joint, 2000, Some(0), Row::Mismatch));
+    }
+    let wm = mismatch.watermark.unwrap();
+    assert_eq!(wm.driver_generation, before.watermark.unwrap().driver_generation);
+    assert!(wm.first_seen_uptime_ms <= wm.last_sample_uptime_ms);
+    assert!(wm.last_sample_uptime_ms.is_some());
+    assert!(wm.sweep_start_uptime_ms.is_none());
+    println!("motor_settings JSON {}", serde_json::to_string(&mismatch).unwrap());
+
+    let stream_settings = tokio::time::timeout(ms(1500), async {
+        loop {
+            if let Message::Text(frame) = ws.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&frame).unwrap();
+                let settings = &value["motor_settings"];
+                if settings["state"] == "mismatch" {
+                    break settings.clone();
+                }
+            }
+        }
+    }).await.expect("stream did not publish the refusal evidence");
+    assert_eq!(stream_settings["rows"], serde_json::to_value(mismatch.rows).unwrap());
+    assert!(stream_settings["watermark"].get("sweep_start_uptime_ms").is_none());
+
+    let alternate = ws_cmd(&mut ws, 12, gen, ep, mit::TIMEOUT_PATH,
+        json!({"joints": [1], "timeout_counts": 1000, "dry_run": false})).await;
+    assert_eq!(alternate["type"], "command_ack", "{alternate}");
+    let mismatched = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    assert_eq!(mismatched.state, State::Mismatch);
+    assert_eq!(mismatched.rows.as_slice()[0].observed, Some(1000));
+    assert_eq!(mismatched.rows.as_slice()[0].status, Row::Mismatch);
+
+    let restored = ws_cmd(&mut ws, 13, gen, ep, mit::TIMEOUT_PATH,
+        json!({"joints": target.joints, "timeout_counts": 2000, "dry_run": false})).await;
+    assert_eq!(restored["type"], "command_ack", "{restored}");
+    let ready = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    assert_eq!(ready.state, State::ReadyToEnable);
+    assert_eq!(ready.rows.len(), 6);
+    assert!(ready.rows.as_slice().iter().all(|row| row.status == Row::Match && row.observed == Some(2000)));
+    assert!(serde_json::to_value(ready).unwrap().get("rows").is_none());
+
+    let enabled = ws_cmd(&mut ws, 14, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(enabled["type"], "command_ack", "{enabled}");
+    let torque_on = rig.sup.observation().await.unwrap().motor_settings.unwrap();
+    assert_eq!(torque_on.restore_gate, Gate::TorqueOn, "{torque_on:?}");
+    rig.shutdown().await;
+
+    // A Damiao driver requires explicit register targets. Run the no-target profile
+    // through the same executor owner without mounting a Damiao driver.
+    let unsupported = ArmSupervisor::new(ArmConfig {
+        expected_timeout_counts: None,
+        ..b601_config(5_000)
+    });
+    let handle = unsupported.start_executor(ExecutorConfig::for_tests(ms(10))).await.unwrap();
+    let observation = unsupported.observation().await.unwrap();
+    assert!(!observation.positions.is_empty());
+    assert!(observation.motor_settings.is_none());
+    assert!(serde_json::to_value(observation).unwrap().get("motor_settings").is_none());
+    handle.stop_and_join();
+}

@@ -293,6 +293,7 @@ impl SupervisorInner {
             start_time: now,
             driver: None,
             motor_settings_driver_generation: 0,
+            motor_settings_sample: Default::default(),
             driver_lock_attempts: Arc::new(AtomicU64::new(0)),
             gravity_compensated,
             gravity_torques: Vec::new(),

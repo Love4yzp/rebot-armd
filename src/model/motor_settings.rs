@@ -228,6 +228,9 @@ pub struct MotorSettingsWatermark {
     pub oldest_sample_uptime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sample_uptime_ms: Option<u64>,
+    /// Newest mismatch witness, independent of subsequent partial matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mismatch_uptime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_seen_uptime_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,7 +297,7 @@ impl Serialize for MotorSettingsObservation {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let show_rows = self.state.publishes_rows() && !self.rows.is_empty();
         let watermark = self.watermark.map(|mut wm| {
-            if !self.state.publishes_rows() { wm.first_seen_uptime_ms = None; }
+            if !self.state.publishes_rows() { wm.first_seen_uptime_ms = None; wm.last_mismatch_uptime_ms = None; }
             wm
         });
         MotorSettingsObservationWire {
@@ -317,7 +320,7 @@ impl<'de> Deserialize<'de> for MotorSettingsObservation {
         let w = MotorSettingsObservationWire::deserialize(d)?;
         let rows = if w.state.publishes_rows() { w.rows.unwrap_or_default() } else { MotorSettingsRows::new() };
         let watermark = w.watermark.map(|mut wm| {
-            if !w.state.publishes_rows() { wm.first_seen_uptime_ms = None; }
+            if !w.state.publishes_rows() { wm.first_seen_uptime_ms = None; wm.last_mismatch_uptime_ms = None; }
             wm
         });
         Ok(Self {
@@ -332,4 +335,13 @@ impl<'de> Deserialize<'de> for MotorSettingsObservation {
             watermark,
         })
     }
+}
+
+/// Fixed-size evidence captured by the control owner in event order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MotorSettingsSample {
+    pub(crate) epoch: u64,
+    pub(crate) generation: u64,
+    pub(crate) counts: [Option<(u32, u64)>; 6],
+    pub(crate) first_seen: Option<u64>,
 }

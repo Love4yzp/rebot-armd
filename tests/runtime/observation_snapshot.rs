@@ -75,6 +75,9 @@ async fn published_sample_matches_the_locked_observation_field_by_field() {
             sup.tick(0.02).await;
             let published = sup.get_observation().await;
             let locked = sup.inner().read().await.current_observation();
+            let snapshot = sup.hub().latest().unwrap();
+            assert!(locked.motor_settings.is_some(), "{label}: configured motor settings");
+            assert_eq!(snapshot.obs.motor_settings, locked.motor_settings, "{label}: raw hub payload");
             (label, published, locked)
         }
     };

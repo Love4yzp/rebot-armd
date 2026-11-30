@@ -1632,6 +1632,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         if obs.safe_hold.is_none() && writer_supervisor.safety_route().is_some() {
                             continue;
                         }
+                        if !writer_supervisor.motor_settings_telemetry_is_current(&obs) {
+                            continue;
+                        }
                         // Suppress any buffered or lag-resynced `running` snapshot whose action
                         // already terminated via a synthetic post-publish terminal frame.
                         if obs.action.as_ref().is_some_and(|a| {
