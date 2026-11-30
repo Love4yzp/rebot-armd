@@ -147,15 +147,54 @@ TIMEOUT (`RID_TIMEOUT`, RID 9) is RAM only. A motor power cycle resets it to `0`
   `expected_timeout_counts` at enable time (both legacy and RT executor owners, including
   `ParkRearm`), `armd` refuses enable before sending any `CMD_ENABLE` frame. The arm stays `Idle` +
   `Disarmed` with no fault latched, returning `409 MOTOR_TIMEOUT_UNSET` with
-  `{joints, expected, observed, repair}` (and the repair instruction embedded in `message`). On an
-  MIT-configured profile, `mit_gate` checks the MIT joint's `RID_TIMEOUT` against the qualification
-  record before enable, so a mid-run `TIMEOUT` mismatch on an MIT joint surfaces as `MIT_UNQUALIFIED`
-  (also with zero `CMD_ENABLE` frames).
-- **Mid-run power-loss limitation (1.6.2):** There are no automatic TIMEOUT writes on the RT path
-  (`CTRL_MODE` restore still runs on the RT path). If motors lose power while `armd` is already
-  running, place the arm at the resting pose (disarmed, stationary) and either run the TIMEOUT write
-  in the cockpit Calibration page (WS `/api/v1/calibration/mit_timeout`) or restart `armd`
-  (triggering startup restore), then retry `enable`.
+  `{joints, expected, observed, recovery_action: "restore_motor_settings", repair}` (`message`
+  reports the affected joints and observed counts without embedding an English workflow; `repair`
+  carries the compatibility string `"Restore motor settings from the cockpit banner with the arm at
+  rest, or restart the service."`). On an MIT-configured profile, `mit_gate` checks the MIT joint's
+  `RID_TIMEOUT` against the qualification record before enable, so a mid-run `TIMEOUT` mismatch on
+  an MIT joint surfaces as `MIT_UNQUALIFIED` (also with zero `CMD_ENABLE` frames).
+- **Mid-run power-loss recovery via cockpit banner:** There are no automatic TIMEOUT writes on the RT path
+  (`CTRL_MODE` restore still runs on the RT path). When Enable returns `MOTOR_TIMEOUT_UNSET` (or
+  when a supported observation reports a confirmed mismatch), the cockpit opens a single L1
+  motor-settings recovery banner instead of routing operators to the Calibration page:
+  - **Restore gates and action:** With the arm at folded rest, torque off, fresh feedback, an active
+    control lease, and operator PIN unlocked (when enforced), **Restore motor settings** sends one
+    manual WS `/api/v1/calibration/mit_timeout` request carrying the backend profile's six
+    homogeneous arm-axis targets (on B601-DM: `{"joints": [1, 2, 3, 4, 5, 6], "timeout_counts": 2000,
+    "dry_run": false}`, RAM opcode `0x55`, never EEPROM `0xAA`). Off-rest arms use the at-arm
+    recovery drawer (hand placement to folded rest when torque is confirmed off, or support →
+    power-off → fold → power-on when torque-off is unconfirmed) before returning to the banner.
+  - **Restore results:** Per-axis outcomes are rendered strictly from causal readback
+    (`commissioning[*].readback.timeout_raw == timeout_counts` → verified, `uncertain` →
+    unconfirmed, `not_attempted` → not attempted), never from TX alone. Six fresh verified
+    readbacks retire the refusal banner and show the ready state with an explicit **Enable**
+    follow-through (Restore never auto-enables, clears faults, or changes torque). A partial or
+    uncertain write returns `502 MIT_TIMEOUT_FAILED` with `{applied, commissioning, uncertain,
+    not_attempted}`, releases the transaction busy guard, and keeps the fail-closed `Reconciling`
+    hold and durable pending marker when hardware RAM was mutated; a pre-TX refusal leaves all
+    registers untouched, releases the calibration reservation cleanly, and permits manual retry.
+  - **J7 follow-through via Enable:** Gripper (J7) `CTRL_MODE` (`4`, `POS_FORCE` on B601-DM) is
+    never written by `/api/v1/calibration/mit_timeout`; explicit **Enable** owns J7 restoration.
+    At cold start, `CTRL_MODE = 2` is restored to `4` on the first admissible Enable without
+    latching a fault. If a previously verified J7 drifts to `2` mid-run, Enable fails with
+    `409 ENABLE_FAILED` carrying typed `details.ctrl_mode_readback_mismatch: {joint: 7, expected: 4,
+    observed: 2}` and latches a fault; after admitted **Clear fault**, the next explicit **Enable**
+    restores J7 `2 → 4`. In the combined drift case (J7 `2` and J1–J6 `TIMEOUT = 0`), Enable fails
+    first with typed J7 `ENABLE_FAILED`; after **Clear fault**, the following Enable restores and
+    verifies J7 `2 → 4` before returning zero-frame `MOTOR_TIMEOUT_UNSET` (`Idle` + `Disarmed`),
+    after which Restore and the next Enable succeed without restarting `armd`. Silent J7 or other
+    `ENABLE_FAILED` causes omit `ctrl_mode_readback_mismatch` and show generic fault guidance.
+  - **Scope (B601-DM profile shape) and Enable authority ceiling:** Live cockpit recovery applies
+    to Damiao profiles with six homogeneous positive arm-axis `expected_timeout_counts` (J1–J6) and
+    a configured Damiao J7 position-force gripper; J7 `TIMEOUT` remains excluded from scan and
+    write scope, and J1–J6 `CTRL_MODE` remains outside monitoring. Enable's live authority ceiling
+    is bounded by `min(lease_expiry, request_deadline)` (`enable_prepare.rs`, `broker.rs`; on
+    B601-DM defaults, ~2.35 s remaining on a 2.5 s lease heartbeated every 150 ms and a 5 s WS
+    torque request deadline — not the shadow reducer's 500 ms constant; on the RT executor
+    `request_deadline` gates broker admission and `lease_expiry` remains the live in-flight TX
+    ceiling). A shortened deadline or expired lease refuses with the existing `DEADLINE_EXPIRED` or
+    `LEASE_LOST` code and zero `CMD_ENABLE` frames. Restarting `armd`
+    at folded rest also remains available as an alternative fallback via startup restore.
 
 ## Recovery after a motor command timeout
 

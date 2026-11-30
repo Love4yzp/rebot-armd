@@ -814,6 +814,7 @@ const fs = require('fs');
 const vm = require('vm');
 const coreSrc = fs.readFileSync({core:?}, 'utf8');
 const safetySrc = fs.readFileSync({safety:?}, 'utf8');
+const notedRefusals = [];
 const ctx = {{
   location: {{ search: '', hostname: '127.0.0.1' }},
   URLSearchParams,
@@ -822,6 +823,8 @@ const ctx = {{
   LANG: 'en',
   S: {{}},
   opRefused: () => {{}},
+  msNoteRefusal: (r) => {{ notedRefusals.push(r); }},
+  msNoteEnableFailed: () => {{}},
   formatWorkspaceViolation: () => '',
   wsEdgeAndDir: () => ({{ edge: '' }}),
   formatWsDist: () => '',
@@ -840,6 +843,9 @@ if (dupCount !== 1) {{
 const r2 = ctx.rpcError({sep});
 if (!r2.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
   throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
+}}
+if (notedRefusals.length !== 2) {{
+  throw new Error('rpcError must notify msNoteRefusal on MOTOR_TIMEOUT_UNSET replies: ' + notedRefusals.length);
 }}
 if (!safetySrc.includes('MOTOR_TIMEOUT_UNSET')) {{
   throw new Error('safety.js must explicitly handle MOTOR_TIMEOUT_UNSET enable failure toast');
