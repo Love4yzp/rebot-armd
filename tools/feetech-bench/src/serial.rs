@@ -80,6 +80,8 @@ pub struct Exchange {
     pub outq_zero: Option<Instant>,
     pub rx: Vec<u8>,
     pub received: Vec<Instant>,
+    /// One entry per userspace read() that returned data: completion time and byte count.
+    pub chunks: Vec<(Instant, usize)>,
     pub initial_outq: libc::c_int,
     pub echo_bytes: usize,
     pub torque_trip: Option<u8>,
@@ -181,6 +183,7 @@ impl Line {
             outq_zero: None,
             rx: Vec::new(),
             received: Vec::new(),
+            chunks: Vec::new(),
             initial_outq,
             echo_bytes: 0,
             torque_trip: None,
@@ -205,6 +208,7 @@ impl Line {
                 Ok(n) => {
                     let stamp = Instant::now();
                     exchange.rx.extend_from_slice(&buf[..n]);
+                    exchange.chunks.push((stamp, n));
                     exchange.received.resize(exchange.rx.len(), stamp);
                     if !torque_targets.is_empty() {
                         let rx = codec::strip_echo(&exchange.rx, tx);

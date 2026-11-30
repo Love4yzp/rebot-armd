@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 mod reads;
 mod serial;
+mod sync;
 mod timing;
 mod torque;
 
@@ -33,6 +34,17 @@ enum Command {
         #[arg(long, value_delimiter = ',', default_value = "1,3,4,5,6,7,9,10", value_parser = clap::value_parser!(u8).range(1..=16))]
         lens: Vec<u8>,
         #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..))]
+        reps: u32,
+    },
+    /// Record every read() chunk of SYNC_READ replies
+    SyncRead {
+        #[arg(long, default_value = "1..6", value_parser = reads::parse_ids)]
+        ids: String,
+        #[arg(long, value_parser = sync::parse_u8)]
+        addr: u8,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=32))]
+        len: u8,
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..))]
         reps: u32,
     },
     /// Measure host PING/READ latency and kernel output queue drain
@@ -181,6 +193,12 @@ fn execute(command: Command, line: &mut Line, report: &mut Report<impl Write>) -
         Command::B2Lengths {
             ids, lens, reps, ..
         } => reads::lengths(line, report, &reads::ids(&ids)?, &lens, reps),
+        Command::SyncRead {
+            ids,
+            addr,
+            len,
+            reps,
+        } => sync::sync_read(line, report, &reads::ids(&ids)?, addr, len, reps),
         Command::B1Latency { minutes } => reads::latency(line, report, minutes),
         Command::B3BroadcastOff => torque::broadcast(line, report),
         Command::B4GoalAtTorque0 { id } => torque::goal(line, report, id),
