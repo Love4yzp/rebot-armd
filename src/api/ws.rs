@@ -298,7 +298,7 @@ fn owner_routing_reject(
     }
     let owner_mode = supervisor.owner_mode();
     if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-        if let Some(reply) = dispatch::unknown_frame_missing_generation(value, supervisor, connection, generation) {
+        if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
             return Some(reply);
         }
     }
@@ -2620,21 +2620,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 })
                             } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
                                 call_owner!(handler, path, epoch, local_generation)
-                            } else if path.starts_with("/api/v1/action/") {
-                                let err = if !value["body"].is_object() {
-                                    invalid_command("Command body must be an object")
-                                } else {
-                                    invalid_command("Unknown action")
-                                };
-                                Some(dispatch::OwnerReply::CommandReject {
-                                    epoch: inner.safety.epoch_id(),
-                                    error: err,
-                                })
                             } else {
-                                let error = match validate_command_body_common(&value["body"]) {
-                                    Ok(()) => invalid_command("Unknown actuator command"),
-                                    Err(msg) => invalid_command(msg),
-                                };
+                                let error = dispatch::unknown_command_error(value.get("path").and_then(Value::as_str), &value["body"]);
                                 Some(dispatch::OwnerReply::CommandReject {
                                     epoch: inner.safety.epoch_id(),
                                     error,

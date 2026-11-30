@@ -1149,12 +1149,16 @@ SG2002 上电原因 `reset_reason`）；`blackbox?seconds=N` 返回本次启动�
 | `MOTOR_ZERO_UNVERIFIED`, `MOTOR_ZERO_FAILED` (motor zero) | 500 |
 | `VISION_ERROR`, `VISION_UNREACHABLE` (calibration apply / restore) | 502 |
 | `BACKUP_NOT_FOUND` | 404 |
-| `INVALID_COMMAND` (bad or missing params, path too long) | 400 |
+| `INVALID_COMMAND` (bad or missing params, path too long, or unknown WS command path / 参数无效或缺失、路径过长或未知的 WS 指令路径) | 400 |
 | `UNSUPPORTED`, `GRAVITY_MODEL_UNAVAILABLE` | 422 |
 | `NOT_ARMED` | 412 |
 | `POSE_NOT_FOUND` | 404 |
 | `GRAVITY_COMP_NOT_STATIONARY`, `GRAVITY_COMP_JOINT_LIMIT`, `GRAVITY_COMP_SWITCH_FAILED`, `FEEDBACK_STALE`, `LEASE_REQUIRED` (gravity compensation entry) | 409 |
 | `CLEAR_FAULT_REJECTED` (`clear_fault` refused while a clear condition persists: stale feedback, active hardware fault, thermal cooldown, resting-pose support, or driver config error. Feedback `enable_state` is telemetry only and does not reject `clear_fault`. Resting-pose support messages list the first 32 failing entries, then ` (+N more)` when more than 32 entries fail; driver error strings longer than 256 bytes are truncated at 256 bytes on a UTF-8 character boundary with `…` appended. The error code remains `CLEAR_FAULT_REJECTED`.) | 409 |
+
+An unknown WS command path on the executor returns `command_reject` with `epoch_id` and `safety_state`. With a valid body, the message is `Unknown action` for paths under `/api/v1/action/` and `Unknown actuator command` for other paths. A registered WS command awaiting executor routing returns `503 EXECUTOR_ROUTING_PENDING`.
+
+执行器收到未知 WS 指令路径时返回 `command_reject`，包含 `epoch_id` 和 `safety_state`。请求体有效时，`/api/v1/action/` 下的路径返回 `Unknown action`，其他路径返回 `Unknown actuator command`。已注册但尚未接入执行器的 WS 指令返回 `503 EXECUTOR_ROUTING_PENDING`。
 
 `CLEAR_FAULT_REJECTED`（409）：清除故障条件仍未满足时拒绝（反馈过期、硬件故障未清除、温度未低于复位阈值、未满足静止位支撑规则或驱动限位配置错误；反馈 `enable_state` 仅作遥测，不阻塞 `clear_fault`）。错误码保持 `CLEAR_FAULT_REJECTED`；静止位支撑拒绝最多列出前 32 条失败项，超出时末尾附加 ` (+N more)`；驱动错误消息超过 256 字节时在 256 字节 UTF-8 字符边界截断并附加 `…`。
 
