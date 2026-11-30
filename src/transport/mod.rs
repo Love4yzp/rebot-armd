@@ -383,6 +383,17 @@ pub trait Transport: Send {
         Err(BoundedIoError::Unsupported)
     }
 
+    /// Bounded read that rechecks the live fence before each read and wait syscall.
+    /// A transport that cannot fence reads returns `Unsupported` without reading.
+    fn read_bounded_fenced(
+        &mut self,
+        _buf: &mut [u8],
+        _deadline: std::time::Instant,
+        _pre_read_check: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
+    }
+
     /// Single non-blocking read returning immediately with `Ok(0)` on `EAGAIN` / empty queue
     /// without sleeping or advancing mock clocks. Used for quarantine final drain to `EAGAIN`.
     fn try_read_nonblocking(&mut self, _buf: &mut [u8]) -> Result<usize, BoundedIoError> {

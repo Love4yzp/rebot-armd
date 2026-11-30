@@ -180,3 +180,28 @@ fn sc16is752_fifo_allowance_grows_at_lower_baud() {
         Duration::from_nanos(5_615_556)
     );
 }
+
+#[test]
+fn bounded_read_checks_fence_again_after_wait_before_consuming_rx() {
+    let (mut master, mut serial) = pty_serial_pair();
+    let mut checks = 0;
+    let mut buffer = [0; 1];
+    let result = serial.read_bounded_fenced(
+        &mut buffer,
+        Instant::now() + Duration::from_secs(1),
+        &mut || {
+            checks += 1;
+            if checks == 2 {
+                master.write_all(&[0x5a]).unwrap();
+            }
+            checks < 3
+        },
+    );
+    assert_eq!(result, Err(BoundedIoError::Fenced));
+    assert_eq!(checks, 3);
+    assert_eq!(
+        serial.read_bounded(&mut buffer, Instant::now() + Duration::from_secs(1)),
+        Ok(1)
+    );
+    assert_eq!(buffer, [0x5a]);
+}

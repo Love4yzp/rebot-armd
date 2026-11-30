@@ -410,6 +410,16 @@ impl Transport for SerialTransport {
 
     #[cfg(target_os = "linux")]
     fn read_bounded(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, BoundedIoError> {
+        self.read_bounded_fenced(buf, deadline, &mut || true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_bounded_fenced(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+        pre_read_check: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, BoundedIoError> {
         if buf.is_empty() {
             return Ok(0);
         }
@@ -417,6 +427,12 @@ impl Transport for SerialTransport {
         loop {
             let now = Instant::now();
             if now >= deadline {
+                return Ok(0);
+            }
+            if !pre_read_check() {
+                return Err(BoundedIoError::Fenced);
+            }
+            if Instant::now() >= deadline {
                 return Ok(0);
             }
             // SAFETY: `self.raw_fd` is valid, `O_NONBLOCK` is set, and `buf` is writable for `buf.len()`.
@@ -433,6 +449,9 @@ impl Transport for SerialTransport {
             }
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK {
                 return Err(BoundedIoError::OsError(err));
+            }
+            if !pre_read_check() {
+                return Err(BoundedIoError::Fenced);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
