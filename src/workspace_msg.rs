@@ -74,6 +74,21 @@ pub(crate) fn box_edge_info(cid: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+pub(crate) fn write_self_collision_recovery(
+    w: &mut impl core::fmt::Write,
+    cid: &str,
+    overlap_confirmed: bool,
+) -> bool {
+    let Some(pair) = cid.strip_prefix("self_collision:") else { return false; };
+    if overlap_confirmed {
+        let _ = write!(w, "The arm starts inside the modelled clearance of {pair}; armd cannot plan a move out. ");
+    } else {
+        let _ = write!(w, "The arm may start inside the modelled clearance of {pair}; armd cannot verify this move. ");
+    }
+    let _ = w.write_str("Support the arm, cut power or move it away from the base by hand, then restart.");
+    true
+}
+
 fn recovery_direction(cid: Option<&str>) -> &'static str {
     match cid {
         Some("box_max_x") => "back (-X)", Some("box_min_x") => "forward (+X)",
@@ -137,6 +152,9 @@ impl WorkspaceFailure {
                 }
                 let depth = depth.max(0.0);
                 let prev = if prev_depth.is_finite() { prev_depth.max(0.0) } else { 0.0 };
+                if prev > k::WORKSPACE_EPS && write_self_collision_recovery(w, cid, true) {
+                    return;
+                }
                 let sub_mm = depth > 0.0 && depth < 0.001;
                 let (deepening, delta) = (!conservative_bound && prev > k::WORKSPACE_EPS, (depth - prev).max(0.0));
                 let depth_lbl = if conservative_bound { "bound depth" } else { "new depth" };

@@ -2911,3 +2911,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     }
     connection_generation.store(0, Ordering::SeqCst);
 }
+
+#[cfg(test)]
+#[path = "ws/workspace_recovery_tests.rs"]
+mod workspace_recovery_tests;

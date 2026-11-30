@@ -2601,6 +2601,9 @@ impl WorkspaceEvaluator<'_> {
             }
             WorkspaceFailureKindRt::TerminalNoProgress { slot, clr, depth, start_depth } => {
                 let (_, cid, limit, gid, _, value, bound) = self.slot_meta_bounded(slot, clr, depth);
+                if crate::workspace_msg::write_self_collision_recovery(w, cid.as_str(), true) {
+                    return;
+                }
                 let _ = write!(
                     w, "{} ({}) remains {:.3} m beyond {} ({} {:.3} m, limit {:.3} m; start depth {:.3} m, end depth {:.3} m; move makes no net return toward the workspace)",
                     super::workspace_geometry_part(gid.as_str()), gid.as_str(), depth, limit.as_str(), cid.as_str(), value, bound, start_depth, depth,
@@ -2692,6 +2695,20 @@ pub(crate) fn write_return_witness_reason_rt(
     gid: &str,
     rw: &ReturnWitness,
 ) {
+    // An elevated allowance means this pair was already intruding. An unresolved
+    // cell at the start can also block a return before overlap can be verified.
+    let at_start = rw.segment == 0 && rw.u_lo == 0.0;
+    let intruding = rw.allowance_m.is_some_and(|allow| allow > k::WORKSPACE_EPS);
+    if (intruding || (at_start && rw.kind == ReturnWitnessKind::ReturnUnverified))
+        && cid.starts_with("self_collision:")
+    {
+        if rw.kind == ReturnWitnessKind::ReturnUnverified {
+            // The Cartesian planner recognizes this prefix when hydrating witnesses.
+            let _ = w.write_str("return path unverified. ");
+        }
+        crate::workspace_msg::write_self_collision_recovery(w, cid, intruding);
+        return;
+    }
     match rw.kind {
         ReturnWitnessKind::ReturnUnverified => {
             let _ = write!(w, "return path unverified near ");
