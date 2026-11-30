@@ -51,6 +51,7 @@ from .scene import Scene, parse_objects
 
 PROTOCOL_VERSION = 2
 STATE_EVERY = 2  # physics steps per state datagram (250 Hz at 500 Hz physics)
+REST_HOLD_TOL_RAD = 0.08  # re-hold on disable only near the folded start pose (armd rest tolerance)
 TEMPERATURE_C = 35.0
 # POS_VEL loop gains (assumed; not identified on the motors). KPOS in 1/s, KV in N·m·s/rad.
 KPOS = np.array([25.0, 25.0, 25.0, 25.0, 25.0, 25.0, 25.0])
@@ -391,6 +392,7 @@ class Simulator:
             self.objects,
         ) = self._build_world(scene=scene, tool=tool, objects=objects, seed=seed)
         self._startup_hold = None
+        self._rest_hold = None
         if hold_start_pose:
             idx = self.motors.idx
             qpos, qvel = idx.qpos, idx.qvel
@@ -399,6 +401,8 @@ class Simulator:
                 qpos = np.append(qpos, idx.right_qpos)
                 qvel = np.append(qvel, self.model.jnt_dofadr[joint])
             self._startup_hold = (self.data, qpos, qvel, self.data.qpos[qpos].copy())
+        # The real arm rests on its stops at the folded pose; the scene has no J4 support.
+        self._rest_hold = self._startup_hold
         self.dr = SimDomainRandomizer(self.model, self.dr_config)
         self.dr_generation = 0
         self.dr_seed: int | None = None
@@ -581,6 +585,10 @@ class Simulator:
             self.enable_seq = seq
             if enable:
                 self._startup_hold = None
+            elif self._rest_hold is not None:
+                data, qpos, qvel, start = self._rest_hold
+                if self.data is data and np.max(np.abs(data.qpos[qpos] - start)) <= REST_HOLD_TOL_RAD:
+                    self._startup_hold = (data, qpos, qvel, data.qpos[qpos].copy())
         if targets is not None:
             self.motors.set_targets(targets)
         if hold_targets is not None:
