@@ -11,7 +11,10 @@ const AXES: usize = u64::BITS as usize;
 #[derive(Clone, Copy)]
 enum Reply {
     Missing,
-    Matched(TorqueReg),
+    Matched {
+        state: TorqueReg,
+        received_at: Instant,
+    },
     Rejected,
 }
 
@@ -85,8 +88,13 @@ impl TorqueSequence {
         Some(len)
     }
 
-    /// The line passes only checksum-valid, successful status replies.
-    pub(in crate::driver::bus_servo) fn record(&mut self, axis: usize, params: &[u8]) {
+    /// The line passes only checksum-valid, attributed status replies.
+    pub(in crate::driver::bus_servo) fn record(
+        &mut self,
+        axis: usize,
+        params: &[u8],
+        received_at: Instant,
+    ) {
         let Some(read) = self.active.as_mut() else {
             return;
         };
@@ -97,14 +105,24 @@ impl TorqueSequence {
         {
             return;
         }
-        read.replies[axis] = match (read.replies[axis], params[0]) {
-            (Reply::Missing, 0) => Reply::Matched(TorqueReg::Off),
-            (Reply::Missing, 1) => Reply::Matched(TorqueReg::On),
+        let state = match params[0] {
+            0 => TorqueReg::Off,
+            1 => TorqueReg::On,
+            _ => TorqueReg::Unknown,
+        };
+        let evidence = &mut self.evidence[axis];
+        // A contradictory sample immediately withdraws the previous proof.
+        // New positive evidence is committed only after the exchange drains.
+        if state != evidence.state {
+            evidence.reads = 0;
+        }
+        read.replies[axis] = match read.replies[axis] {
+            Reply::Missing if state != TorqueReg::Unknown => Reply::Matched { state, received_at },
             _ => Reply::Rejected,
         };
     }
 
-    pub(in crate::driver::bus_servo) fn finish(&mut self, now: Instant) {
+    pub(in crate::driver::bus_servo) fn finish(&mut self) {
         let Some(read) = self.active.take() else {
             return;
         };
@@ -113,14 +131,14 @@ impl TorqueSequence {
             if read.seq <= evidence.last_torque_tx_seq {
                 continue;
             }
-            if let Reply::Matched(state) = read.replies[axis] {
+            if let Reply::Matched { state, received_at } = read.replies[axis] {
                 let consecutive = evidence.reads != 0
                     && evidence.request_seq == self.last_read_seq
                     && evidence.state == state
                     && self.last_len[axis] != read.len;
                 evidence.state = state;
                 evidence.request_seq = read.seq;
-                evidence.at = Some(now);
+                evidence.at = Some(received_at);
                 evidence.reads = if consecutive { 2 } else { 1 };
                 self.last_len[axis] = read.len;
             } else {

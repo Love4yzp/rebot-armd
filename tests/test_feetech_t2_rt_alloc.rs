@@ -112,6 +112,7 @@ struct RegisterBus {
     attempted: u16,
     sent: u16,
     goals: u16,
+    goals_by_axis: [u16; AXES],
     reads: u16,
     flushes: u16,
     stop_during_prepare: bool,
@@ -126,6 +127,10 @@ struct RegisterBus {
     stale_torque_len: Option<u8>,
     torque_lengths: [u8; 2],
     torque_length_count: usize,
+    torque_error: [u8; AXES],
+    short_register: Option<u8>,
+    delay_next_torque: Option<Duration>,
+    rx_ready_at: Option<Instant>,
 }
 
 impl RegisterBus {
@@ -140,6 +145,7 @@ impl RegisterBus {
             attempted: 0,
             sent: 0,
             goals: 0,
+            goals_by_axis: [0; AXES],
             reads: 0,
             flushes: 0,
             stop_during_prepare: false,
@@ -154,6 +160,10 @@ impl RegisterBus {
             stale_torque_len: None,
             torque_lengths: [0; 2],
             torque_length_count: 0,
+            torque_error: [0; AXES],
+            short_register: None,
+            delay_next_torque: None,
+            rx_ready_at: None,
         };
         for regs in &mut bus.regs {
             regs[usize::from(REG_PRESENT_POSITION_L)..][..2]
@@ -178,10 +188,14 @@ impl RegisterBus {
     }
 
     fn status(&mut self, id: u8, params: &[u8]) {
+        self.status_with_error(id, params, 0);
+    }
+
+    fn status_with_error(&mut self, id: u8, params: &[u8], error: u8) {
         let length = u8::try_from(params.len() + 2).unwrap();
-        self.push(&[0xff, 0xff, id, length, 0]);
+        self.push(&[0xff, 0xff, id, length, error]);
         self.push(params);
-        self.push(&[calculate_checksum(id, length, 0, params)]);
+        self.push(&[calculate_checksum(id, length, error, params)]);
     }
 
     fn read_regs(&mut self, id: u8, reg: u8, count: u8) {
@@ -209,7 +223,12 @@ impl RegisterBus {
         let mut data = [0; 20];
         let count = usize::from(count);
         data[..count].copy_from_slice(&self.regs[axis][usize::from(reg)..][..count]);
-        self.status(id, &data[..count]);
+        let error = if reg == REG_TORQUE_ENABLE {
+            self.torque_error[axis]
+        } else {
+            0
+        };
+        self.status_with_error(id, &data[..count], error);
     }
 
     fn write_regs(&mut self, id: u8, addr: u8, data: &[u8]) {
@@ -238,6 +257,7 @@ impl RegisterBus {
         let goal = usize::from(REG_GOAL_POSITION_L);
         if first <= goal && first + data.len() > goal + 1 {
             self.goals += 1;
+            self.goals_by_axis[axis] += 1;
             regs[usize::from(REG_TORQUE_ENABLE)] = 1;
             let position = [regs[goal], regs[goal + 1]];
             regs[usize::from(REG_PRESENT_POSITION_L)..][..2].copy_from_slice(&position);
@@ -352,6 +372,19 @@ impl Transport for Bus {
         if !check() {
             return Err(BoundedIoError::Fenced);
         }
+        if bus.short_register.is_some() && bus.short_register == packet.get(5).copied() {
+            bus.short_register = None;
+            let written = packet.len() - 1;
+            if bus.echo {
+                bus.push(&packet[..written]);
+            }
+            return Err(BoundedIoError::ShortWrite { written });
+        }
+        if packet[4] == INST_SYNC_READ && packet[5] == REG_TORQUE_ENABLE {
+            if let Some(delay) = bus.delay_next_torque.take() {
+                bus.rx_ready_at = Some(self.clock.now() + delay);
+            }
+        }
         bus.receive(packet);
         Ok(())
     }
@@ -362,9 +395,18 @@ impl Transport for Bus {
         }
         let count = self.try_read_nonblocking(out)?;
         if count == 0 {
+            let wake = self
+                .wire
+                .lock()
+                .unwrap()
+                .rx_ready_at
+                .map_or(deadline, |at| at.min(deadline));
             self.clock
                 .inner
-                .advance(deadline.saturating_duration_since(self.clock.now()));
+                .advance(wake.saturating_duration_since(self.clock.now()));
+            if self.clock.now() < deadline {
+                return self.try_read_nonblocking(out);
+            }
         }
         Ok(count)
     }
@@ -382,7 +424,12 @@ impl Transport for Bus {
     }
 
     fn try_read_nonblocking(&mut self, out: &mut [u8]) -> Result<usize, BoundedIoError> {
-        Ok(self.wire.lock().unwrap().pull(out))
+        let mut wire = self.wire.lock().unwrap();
+        if wire.rx_ready_at.is_some_and(|at| self.clock.now() < at) {
+            return Ok(0);
+        }
+        wire.rx_ready_at = None;
+        Ok(wire.pull(out))
     }
 
     fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {
@@ -585,6 +632,7 @@ fn feetech_release_phases_meter_wire_attempts_without_allocating() {
 #[test]
 fn implicit_enable_and_protective_disable_each_need_two_fresh_readbacks() {
     let bus = Bus::new(true);
+    bus.wire.lock().unwrap().torque_error[0] = 0x20; // overload
     let mut driver = driver(&bus, true);
     let mut states = Vec::with_capacity(1);
     let mut evidence = [TorqueEvidence::UNKNOWN; 1];
@@ -622,6 +670,7 @@ fn implicit_enable_and_protective_disable_each_need_two_fresh_readbacks() {
                         first_on_seq = evidence[0].request_seq;
                     }
                     2 => {
+                        assert_eq!(driver.motor_status[0], 0x20);
                         assert!(matches!(
                             progress,
                             TorqueProgress::Done(TorqueOutcome::Confirmed)
@@ -651,6 +700,7 @@ fn implicit_enable_and_protective_disable_each_need_two_fresh_readbacks() {
     }
 
     bus.clock.inner.advance(RELEASE_PERIOD);
+    bus.wire.lock().unwrap().torque_error[0] = 0x04; // overheat
     let kind = DisableKind::DisableProtective {
         reason: DisableProtectiveReason::Thermal,
     };
@@ -712,7 +762,7 @@ fn implicit_enable_and_protective_disable_each_need_two_fresh_readbacks() {
             assert_eq!(wire.goals, 1);
             assert_eq!(wire.regs[0][usize::from(REG_TORQUE_ENABLE)], 0);
             match evidence[0].reads {
-                // Quarantining the surplus frame may discard the fresh reply.
+                // A foreign length leaves the active read open for its own reply.
                 0 => assert!(matches!(progress, TorqueProgress::Pending { .. })),
                 1 => {
                     assert_eq!(evidence[0].state, TorqueReg::Off);
@@ -721,6 +771,7 @@ fn implicit_enable_and_protective_disable_each_need_two_fresh_readbacks() {
                     first_off = Some((wire.last_torque_len, evidence[0].request_seq));
                 }
                 2 => {
+                    assert_eq!(driver.motor_status[0], 0x04);
                     assert_eq!(evidence[0].state, TorqueReg::Off);
                     assert!(evidence[0].request_seq > evidence[0].last_torque_tx_seq);
                     assert!(matches!(
@@ -1151,3 +1202,6 @@ fn silent_relock_axis_cannot_starve_peer_relock_or_pose_polling() {
         .fresh_measured_position_for(0, RELEASE_PERIOD * 3)
         .is_none());
 }
+
+#[path = "feetech_t2_rt_regressions/mod.rs"]
+mod regressions;
