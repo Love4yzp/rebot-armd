@@ -242,11 +242,12 @@ function renderMotorSettings() {
   $('ms-safety').hidden = showReady;
   setText($('ms-safety'), msSafetyLine(ev));
   const gate = msGate();
-  const next = !showReady && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
+  const opRan = !!(op && op.phase === 'done'); // the result panel then owns the next step (Retry / Enable)
+  const next = !showReady && !opRan && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
   $('ms-next').hidden = !next;
   if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
   const fl = $('ms-flash');
-  fl.hidden = !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
+  fl.hidden = showReady || !!op || !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
   $('ms-reqs').hidden = showReady;
   // met: the state ("At rest"); not met: the requirement ("At rest pose only")
   const rOk = ev.rest === 'in_envelope', tOk = ev.torque === 'off', lOk = S.leaseGeneration != null;
@@ -261,6 +262,7 @@ function renderMotorSettings() {
   const rb = $('ms-restore');
   setText(rb, t(a === 'pin' ? 'ms.act.unlock' : 'ms.act.restore'));
   rb.disabled = pending || MSR.confirm || !(a === 'ready' || a === 'pin');
+  rb.hidden = opRan; // one primary action: Retry in the result panel replaces Restore
   const gl = msGateActLabel(a), ga = $('ms-gate-act');
   ga.hidden = !gl; if (gl) setText(ga, gl);
   ga.disabled = a === 'lease' ? !!leaseModalOrPending() : a === 'torque_on' ? torqueOffInflight : false;

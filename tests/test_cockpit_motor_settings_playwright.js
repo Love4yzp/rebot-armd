@@ -315,7 +315,8 @@ async function main() {
       await page.click('#msd-steps li:nth-child(2) input');
       await waitTxt(page, '#msd-final', '机械臂已在收纳位，力矩已关闭。');
       await page.click('#msd-finish');
-      await waitTxt(page, '#ms-restore', '恢复电机设置');
+      await waitTxt(page, '#ms-retry', '重试'); // after the earlier partial result, Retry is the one primary action
+      assert.equal(await page.evaluate(() => document.getElementById('ms-restore').hidden), true);
       pass('drawer manual variant: live placement hints, J1 uses its 0.15 rad envelope, automatic final check');
       // power-cycle variant (torque on away from rest), saved across a same-tab reload
       link.patch = link.atRest({ 1: 0.4 }, true);
