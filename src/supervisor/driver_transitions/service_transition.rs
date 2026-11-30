@@ -625,7 +625,7 @@ impl SupervisorInner {
                                 }
                             }
                             EnableOrigin::LegacyWs { token, slot, .. } => {
-                                let failure = Self::classify_legacy_enable_failure(
+                                let failure = self.classify_legacy_enable_failure(
                                     rt_code,
                                     message,
                                     feedback_unavailable,
@@ -634,7 +634,10 @@ impl SupervisorInner {
                                 );
                                 self.settle_legacy_ws_failed(token, slot, failure);
                             }
-                            EnableOrigin::BrokerTransition | EnableOrigin::DetachedCancel => {}
+                            EnableOrigin::BrokerTransition => {}
+                            EnableOrigin::DetachedCancel => {
+                                self.measured_hold.pending_ctrl_mode_mismatch = None;
+                            }
                         }
                         Err(rt_code)
                     }

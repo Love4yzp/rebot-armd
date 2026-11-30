@@ -410,6 +410,57 @@ impl MotorTimeoutUnsetInfo {
     }
 }
 
+/// Fixed-size, `Copy` details for a `CTRL_MODE` readback mismatch during enable (0 allocs on RT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtrlModeReadbackMismatchInfo {
+    /// 0-based joint index from [`ArmDriverError::CtrlModeReadbackMismatch`].
+    pub joint: usize,
+    pub expected: u32,
+    pub observed: u32,
+}
+
+impl CtrlModeReadbackMismatchInfo {
+    #[inline]
+    pub const fn new(joint: usize, expected: u32, observed: u32) -> Self {
+        Self { joint, expected, observed }
+    }
+
+    /// Public 1-based joint number for wire serialization.
+    #[inline]
+    pub const fn joint_one_based(self) -> usize {
+        self.joint + 1
+    }
+
+    /// Nested JSON object `{"joint": <1-based>, "expected": <u32>, "observed": <u32>}`.
+    pub fn to_wire_object(self) -> serde_json::Value {
+        serde_json::json!({
+            "joint": self.joint_one_based(),
+            "expected": self.expected,
+            "observed": self.observed,
+        })
+    }
+
+    /// Wire-level `details` JSON object flattened into REST and WS `ENABLE_FAILED` replies.
+    pub fn to_wire_details(self) -> serde_json::Value {
+        serde_json::json!({
+            "ctrl_mode_readback_mismatch": self.to_wire_object(),
+        })
+    }
+}
+
+impl ArmDriverError {
+    /// Projects typed `CtrlModeReadbackMismatch` fields without allocation on RT.
+    #[inline]
+    pub const fn ctrl_mode_readback_mismatch(&self) -> Option<CtrlModeReadbackMismatchInfo> {
+        match *self {
+            Self::CtrlModeReadbackMismatch { joint, expected, observed } => {
+                Some(CtrlModeReadbackMismatchInfo::new(joint, expected, observed))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ArmDriverError {
     #[error("Transport error: {0}")]

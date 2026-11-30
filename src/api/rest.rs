@@ -206,34 +206,29 @@ impl ApiError {
         )
     }
 
-    /// Builds a consistent `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply (`safety_state: "Idle"`,
+    /// Builds a `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply (`safety_state: "Idle"`,
     /// details `{recovery_action, joints, expected, observed, repair}`) from formatted details.
-    pub fn from_motor_timeout_unset_details(
-        details: crate::driver::MotorTimeoutUnsetDetails,
-    ) -> Self {
+    pub fn from_motor_timeout_unset_details(details: crate::driver::MotorTimeoutUnsetDetails) -> Self {
         let wire_details = details.to_wire_details();
-        ApiError {
-            status: StatusCode::CONFLICT,
-            error: "MOTOR_TIMEOUT_UNSET".to_string(),
-            message: details.message,
-            code: Some("MOTOR_TIMEOUT_UNSET".to_string()),
-            safety_state: Some("Idle".to_string()),
-            details: Some(Box::new(wire_details)),
-            workspace_violation: None,
-            current_revision: None,
-            retry_after_s: None,
-        }
+        let mut err = ApiError(StatusCode::CONFLICT, details.message, "MOTOR_TIMEOUT_UNSET".to_string());
+        err.safety_state = Some("Idle".to_string());
+        err.details = Some(Box::new(wire_details));
+        err
     }
 
-    /// Builds a consistent `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply for both detailed and
-    /// fallback REST and WS paths via the shared [`crate::driver::MotorTimeoutUnsetDetails`] formatter.
-    pub fn motor_timeout_unset(
-        info: Option<crate::driver::MotorTimeoutUnsetInfo>,
-        joint_names: &[String],
-    ) -> Self {
-        Self::from_motor_timeout_unset_details(
-            crate::driver::MotorTimeoutUnsetDetails::format(info, joint_names),
-        )
+    /// Builds a `409 Conflict` `MOTOR_TIMEOUT_UNSET` reply via [`crate::driver::MotorTimeoutUnsetDetails`].
+    pub fn motor_timeout_unset(info: Option<crate::driver::MotorTimeoutUnsetInfo>, joint_names: &[String]) -> Self {
+        Self::from_motor_timeout_unset_details(crate::driver::MotorTimeoutUnsetDetails::format(info, joint_names))
+    }
+
+    /// Attaches typed `details.ctrl_mode_readback_mismatch` without altering status/code/message.
+    pub fn with_ctrl_mode_readback_mismatch(mut self, info: crate::driver::CtrlModeReadbackMismatchInfo) -> Self {
+        let entry = info.to_wire_object();
+        match self.details.as_deref_mut() {
+            Some(serde_json::Value::Object(map)) => { map.insert("ctrl_mode_readback_mismatch".into(), entry); }
+            _ => { self.details = Some(Box::new(serde_json::json!({ "ctrl_mode_readback_mismatch": entry }))); }
+        }
+        self
     }
 }
 
