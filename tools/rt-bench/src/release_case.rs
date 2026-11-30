@@ -1,5 +1,5 @@
 use super::{faithful, pace_next, summarize, Cli, Fixture, ReleasePriority, StatsUs};
-use armd::chain::RtWorkspaceCaps;
+use armd::chain::{RtWorkspaceCaps, KEEPOUT_SWEEP_FK_CAP};
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,18 @@ struct Record<'a> {
     wake_late: Option<StatsUs>,
 }
 
-pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) -> bool {
+pub(super) fn run(
+    cli: &Cli,
+    fx: &Fixture,
+    caps: RtWorkspaceCaps,
+    case: &str,
+    keepout: bool,
+) -> bool {
+    let sweep_cap = if keepout {
+        KEEPOUT_SWEEP_FK_CAP
+    } else {
+        caps.parity_sweep_fks
+    };
     let check = |release: &faithful::Prepared, sample: &faithful::Sample| {
         assert!(
             release.installed(sample),
@@ -50,7 +61,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
         );
         assert_eq!(
             sample.sweeps,
-            caps.parity_sweep_fks + caps.fallback_sweep_fks,
+            sweep_cap + caps.fallback_sweep_fks,
             "{} combined tracking and braking bisections",
             fx.name
         );
@@ -61,7 +72,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
         );
     };
     for _ in 0..cli.warmup {
-        let mut release = faithful::Prepared::new(fx);
+        let mut release = faithful::Prepared::new(fx, keepout);
         let sample = release.sample();
         check(&release, &sample);
     }
@@ -74,7 +85,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
     const BATCH: usize = 16;
     for first in (0..cli.iters).step_by(BATCH) {
         let mut releases: Vec<_> = (0..(cli.iters - first).min(BATCH))
-            .map(|_| faithful::Prepared::new(fx))
+            .map(|_| faithful::Prepared::new(fx, keepout))
             .collect();
         let _priority = cli.rt_fifo.then(|| ReleasePriority::raise(cli.rt_prio));
         let mut next_release = Instant::now() + period;
@@ -108,8 +119,8 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
         frees,
         cert_cells_cap: caps.bridge_cells,
         cert_cells_used: caps.bridge_cells,
-        sweep_fks_cap: caps.parity_sweep_fks,
-        sweep_fks_used: caps.parity_sweep_fks,
+        sweep_fks_cap: sweep_cap,
+        sweep_fks_used: sweep_cap,
         fallback_reserve_fks: caps.fallback_sweep_fks,
         stats: summarize(&mut total),
         pre_commit,

@@ -1,8 +1,8 @@
 //! In-process driver feedback for a release through the actual supervisor tracking path.
-use super::{counted, Fixture};
+use super::{counted, max_z_and_reach_at, Fixture};
 use armd::chain::bench_timing::measure_release;
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
-use armd::model::{ArmConfig, JointState};
+use armd::model::{ArmConfig, JointState, KeepoutBox};
 use armd::rt_core::broker::{BootId, Broker, Capacities, ClientId, RequestId, Submit};
 use armd::rt_core::ops::{Checkpoint, CoreOps, PlanSlot, ReleaseFixture, ReleaseReport};
 use armd::rt_core::requests::motion::{
@@ -162,7 +162,7 @@ pub(super) struct Sample {
 }
 
 impl Prepared {
-    pub(super) fn new(fixture: &Fixture) -> Self {
+    pub(super) fn new(fixture: &Fixture, keepout: bool) -> Self {
         let mut cfg = ArmConfig::rebot_dm();
         cfg.collision = None;
         cfg.power_budget = None;
@@ -172,14 +172,38 @@ impl Prepared {
         cfg.joint_tracking = Some(tracking);
         cfg.tcp_offset = [0.0; 3];
         let mut workspace = fixture.ws.clone();
-        // The fixture yaw is tangential to the reach sphere. Tighten its clearance from
-        // 0.20 mm to 0.05 mm so normal tracking and braking velocities exercise bisections.
-        *workspace.max_reach_m.as_mut().expect("reach grazing limit") -= 0.00015;
-        cfg.workspace = Some(workspace);
+        let reach_limit = workspace.max_reach_m.as_mut().expect("reach slot");
+        if keepout {
+            // Keep the same slot count and put an actual box on the tangential yaw path.
+            // A shallow contact within the 0.1 mm tolerance makes even small steps subdivide.
+            *reach_limit = 2.0;
+            if workspace.keepout_boxes.is_empty() {
+                // Use 14 geometries × 8 slots instead of 16 × 7 at the 119-slot size.
+                workspace
+                    .check_points_end_m
+                    .truncate(workspace.check_points_end_m.len() - 2);
+            }
+            let (top, _) =
+                max_z_and_reach_at(&fixture.model, &workspace, &fixture.cam, &fixture.q_in_a);
+            let near_box = KeepoutBox {
+                name: "tangent_yaw".into(),
+                min_m: [-1.0, -1.0, (top - 0.00009) as f32],
+                max_m: [1.0, 1.0, 1.0],
+            };
+            if let Some(first) = workspace.keepout_boxes.first_mut() {
+                *first = near_box;
+            } else {
+                workspace.keepout_boxes.push(near_box);
+            }
+        } else {
+            // Tighten the tangential reach clearance from 0.20 mm to 0.05 mm.
+            *reach_limit -= 0.00015;
+        }
         cfg.camera_mount = fixture.cam.clone();
         cfg.arm_model = fixture.model.clone();
         cfg.base_check_points_end_m
-            .clone_from(&fixture.ws.check_points_end_m);
+            .clone_from(&workspace.check_points_end_m);
+        cfg.workspace = Some(workspace);
         cfg.permanent_tool_check_points_end_m.clear();
         cfg.transient_payload_check_points_end_m.clear();
         let drift = Arc::new(AtomicU32::new(0));
@@ -216,7 +240,7 @@ impl Prepared {
         let plan = prepare_motion(&snapshot, &MotionRequest::jog(target, Some(0.4), None))
             .expect("prepare grazing fixture's jog");
         // Seed a previously issued leading output and its velocity. The new jog's active
-        // tracking continuation grazes the reach limit, and the braking candidate still moves.
+        // tracking continuation grazes the active constraint, and the braking candidate still moves.
         let mut issued = core.commanded_positions.clone();
         issued[0] -= 0.01;
         let mut velocity = vec![0.0; core.config.dof];

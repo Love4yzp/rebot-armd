@@ -9,7 +9,10 @@
 //!   plus per-component `p50`/`p99` and wake lateness when paced (`--period-ms 20`).
 //! - `production_release` on the three shipped sizes drives one supervisor install and
 //!   tracking/braking release with in-process feedback. Component timings use release checkpoints,
-//!   and non-sweep timing accumulates the intervals outside adaptive sweep traversal.
+//!   and non-sweep timing includes the endpoint FK and the first interval check.
+//! - `production_release_keepout` exercises the box sweep budget at the same three slot counts.
+//!   At 119 slots the benchmark adds one box and removes two point geometries to keep the
+//!   slot count. At 135 and 183 slots it moves the first shipped box into the grazing position.
 //! - `sweep_cap_trial` is opt-in and measures the production sweep kernel with lower, bench-only
 //!   caps. For 12 shared bisections with shipped 7/6/6 reserves, use
 //!   `--case sweep_cap_trial --shared-sweep-cap 12`.
@@ -308,18 +311,19 @@ fn max_z_and_reach_at(model: &ArmModel, ws: &WorkspacePolicy, cam: &CameraMount,
     let ev = WorkspaceEvaluator::new_with_tcp(model, &probe, cam, [0.0; 3]);
     let mut c = ev.alloc_buf();
     ev.eval_into(q, &mut c, "probe").unwrap();
-    let mut best = (f64::NEG_INFINITY, 0usize);
-    for gi in 0..ev.num_geoms {
-        let z = 2.0 - c.as_slice()[gi * ev.slots_per_geom + 6];
-        if z > best.0 {
-            best = (z, gi);
-        }
-    }
     let dof = model.arm_dof();
     let unit = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let reach = ev.geom_bound(best.1, &unit[..dof], dof);
-    assert!(reach > 0.10, "grazing top geometry (gi={}) must have J1 reach > 0.10 m, got {reach}", best.1);
-    (best.0, reach)
+    // Fixed capsules have zeroed clearance slots, so their +Z slots are not heights.
+    let mut best = (f64::NEG_INFINITY, 0.0);
+    for gi in 0..ev.num_geoms {
+        let reach = ev.geom_bound(gi, &unit[..dof], dof);
+        let z = 2.0 - c.as_slice()[gi * ev.slots_per_geom + 6];
+        if reach > 0.0 && z > best.0 {
+            best = (z, reach);
+        }
+    }
+    assert!(best.1 > 0.10, "grazing top geometry must have J1 reach > 0.10 m, got {}", best.1);
+    best
 }
 
 fn pick_reach_grazing_pose(
@@ -1126,7 +1130,11 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
 
     let release_case = format!("production_release_{}", fx.name);
     if fx.is_shipped() && should_run(cli, fx.name, &release_case) {
-        ok &= release_case::run(cli, fx, caps, &release_case);
+        ok &= release_case::run(cli, fx, caps, &release_case, false);
+    }
+    let keepout_release_case = format!("production_release_keepout_{}", fx.name);
+    if fx.is_shipped() && should_run(cli, fx.name, &keepout_release_case) {
+        ok &= release_case::run(cli, fx, caps, &keepout_release_case, true);
     }
 
     let trial_case = format!("sweep_cap_trial_{}", fx.name);
