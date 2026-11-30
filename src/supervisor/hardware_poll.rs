@@ -85,10 +85,12 @@ impl SupervisorInner {
         let adapter_release = install_tx_cap
             && self.rt_executor_owned
             && crate::rt_core::executor::on_rt_control_thread();
-        // The owner and driver must consume the same admitted grid slot.
+        // Tracking owns target generation and does not submit staged reference candidates.
+        // Filter the shared owner/driver grid before either side enters scheduled mode.
         if budget.schedule.is_some()
             && !(adapter_release
                 && self.config.feetech.is_some()
+                && !self.config.joint_tracking.as_ref().is_some_and(|tracking| tracking.enabled)
                 && self.driver.as_ref()
                     .and_then(|slot| slot.as_exclusive_ref())
                     .and_then(ArmDriver::rt_ext)

@@ -16,6 +16,7 @@
 mod source_scan;
 #[path = "../mit_support/mod.rs"]
 mod mit_support;
+mod path_replay;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

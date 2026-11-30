@@ -225,10 +225,15 @@ impl SupervisorInner {
         before.install(&mut active.reference);
 
         if let Some(out) = sample.action_step().filter(|o| matches!(o.status, StepStatus::Failed { .. })) {
+            let tracking_stall = matches!(out.status, StepStatus::Failed { code: "TRACKING_STALL", .. });
             // Failed safety checks retire on this owner tick, without presenting a new target.
             copy_into(&mut out.positions, &self.commanded_positions);
             out.velocities.fill(0.0);
             self.apply_timed_reference(Some((action_id, sample)), None, &mut point, true, done);
+            if tracking_stall {
+                // Subsequent scheduled Holds must preserve the measured stop set by failure handling.
+                self.feetech_motion_baseline = Some(MotionBaseline::from_owner(self));
+            }
             self.scratch.point = point;
             return None;
         }

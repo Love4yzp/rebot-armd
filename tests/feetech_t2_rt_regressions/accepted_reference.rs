@@ -18,14 +18,18 @@ struct Owner {
 
 impl Owner {
     fn new() -> Self {
+        Self::with_config(ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap())
+    }
+
+    fn with_config(config: ArmConfig) -> Self {
         let bus = Bus::new(true);
         let mut driver = driver_with_ids(&bus, true, (ID..ID + AXES as u8).collect());
         enable(&mut driver, &bus, false);
-        let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
         let mut core = SupervisorInner::new(config).with_driver(Box::new(driver));
         let driver = core.driver.take().unwrap().into_driver_recover_for_safe_hold();
         core.driver = Some(DriverSlot::exclusive(driver));
         core.rt_executor_owned = true;
+        core.safety.set_off_thread_reclaim(true);
         core.lease_enabled = false;
         core.is_torqued = true;
         core.torque_intent = TorqueIntent::On;
@@ -46,7 +50,7 @@ impl Owner {
         self.bus.wire.lock().unwrap().scheduled_trace_len = Some(0);
         let schedule =
             ReleaseSchedule { index: self.index, scheduled_at: start, cutoff: start + Duration::from_millis(18) };
-        self.core.testing_tick_feetech_release(schedule, &mut || self.bus.clock.now());
+        no_alloc(|| self.core.testing_tick_feetech_release(schedule, &mut || self.bus.clock.now()));
         let now = self.bus.clock.now();
         self.bus.clock.inner.advance((start + RELEASE_PERIOD).duration_since(now));
         self.index += 1;
@@ -377,4 +381,53 @@ fn owner_suspended_motion_reports_partial_hold_for_isolated_axis() {
         let expected = if j == 2 { JointHoldStatus::UnheldNoFreshFeedback } else { JointHoldStatus::Held };
         assert_eq!(*status, expected, "joint {j}");
     }
+}
+
+#[test]
+fn owner_tracking_stall_holds_measured_stop() {
+    let mut owner = Owner::new();
+    let mut target = [0.0; 7];
+    target[0] = 0.6;
+    owner.core.commanded_positions[0] = target[0];
+    owner.install(Reference::Path(PathTrajectory::new(JointPath {
+        dof: AXES,
+        arm_dof: AXES - 1,
+        q: vec![target, target],
+        s: vec![0.0, 1.0],
+        duration: 2.0,
+        power_scale: 1.0,
+    })));
+    assert_eq!(owner.tick(), AXES as u16);
+    owner.assert_goal(0, target[0]);
+    // The obstructed joint stays at zero after accepting the original goal.
+    let present = usize::from(REG_PRESENT_POSITION_L);
+    owner.bus.wire.lock().unwrap().regs[0][present..present + 2]
+        .copy_from_slice(&FeetechJointCalib::default().rad_to_steps(0.0).to_le_bytes());
+    let Reference::Path(path) = &mut owner.core.active_trajectory.as_mut().unwrap().reference else {
+        unreachable!();
+    };
+    path.stalled_for = armd::motion::STALL_TIMEOUT_S - 0.04;
+    owner.tick();
+    owner.tick();
+    assert!(owner.core.active_trajectory.is_none());
+    for _ in 0..3 {
+        assert_eq!(owner.core.commanded_positions[0], 0.0);
+        owner.assert_goal(0, 0.0);
+        owner.tick();
+    }
+}
+
+#[test]
+fn owner_joint_tracking_refuses_accepted_step_schedule() {
+    let mut config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    config.joint_tracking = Some(armd::tracking::JointTrackingConfig {
+        enabled: true,
+        joints: vec![Default::default(); AXES - 1],
+    });
+    let mut owner = Owner::with_config(config);
+    owner.install(Reference::Quintic(quintic(2.0)));
+    assert_eq!(owner.tick(), AXES as u16);
+    assert_eq!(owner.elapsed(), 0.02);
+    assert_eq!(owner.tick(), AXES as u16);
+    assert_eq!(owner.elapsed(), 0.04);
 }
