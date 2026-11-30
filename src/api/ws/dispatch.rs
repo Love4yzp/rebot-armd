@@ -424,14 +424,11 @@ impl OwnerReply {
                     })
                 } else if raw_kind == "release_lease" {
                     serde_json::json!({"type": "lease_released", "success": false})
-                } else if local_generation == 0 {
-                    serde_json::json!({"type": "lease_lost", "generation": 0})
                 } else {
-                    serde_json::json!({
-                        "type": "lease_lost",
-                        "generation": local_generation,
-                        "reason": reason.unwrap_or("expired"),
-                    })
+                    lease::format_frame_lease_lost(
+                        local_generation,
+                        (local_generation != 0).then_some(reason.unwrap_or("expired")),
+                    )
                 }
             }
             Self::EpochMismatch {
@@ -862,6 +859,26 @@ pub(super) fn normalize_frame_kind(value: &Value) -> FrameKind {
             }
         }
     }
+}
+
+/// Reply to an unknown executor frame that cannot pass the legacy generation check.
+pub(super) fn unknown_frame_missing_generation(
+    value: &Value,
+    supervisor: &ArmSupervisor,
+    connection: &str,
+    generation: u64,
+) -> Option<Value> {
+    if normalize_frame_kind(value) != FrameKind::Unknown
+        || value.get("generation").and_then(Value::as_u64).unwrap_or(0) != 0
+    {
+        return None;
+    }
+    let reason = (generation != 0).then(|| {
+        supervisor.hub().latest().map_or("expired", |snapshot| {
+            snapshot.owner.lease_loss_reason(connection, generation)
+        })
+    });
+    Some(lease::format_frame_lease_lost(generation, reason))
 }
 
 /// Look up an entry by normalized [`FrameKind`] and exact command path (when `kind == Command`).

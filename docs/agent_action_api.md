@@ -21,6 +21,10 @@ The existing `/api/v1/motion/jog`, `/motion/home`, `/motion/unload` commands and
 
 已有的 jog / home / unload 指令与 WS `preset` 请求体不变，同时生成动作记录（`joint_move` / `home` / `park`），ack 带 `action_id`。
 
+Under normal WS routing, an unrecognized frame with a missing, invalid or zero `generation` receives `{"type":"lease_lost","generation":0}` before the connection has a lease generation. If the connection has a recorded generation, the reply carries that generation and `reason` (`preempted` for a recorded eviction, otherwise `expired`). An unrecognized frame with a valid lease and epoch is ignored.
+
+WS 正常路由时，未知帧的 `generation` 缺失、无效或为 0 时，若连接尚无租约代号，返回 `{"type":"lease_lost","generation":0}`。若连接记录了租约代号，返回该代号及 `reason`（有对应抢占记录时为 `preempted`，其余为 `expired`）。租约及 epoch 有效的未知帧会被忽略。
+
 ## Paths / 路径
 
 | path | body |

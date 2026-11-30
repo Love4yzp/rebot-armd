@@ -130,6 +130,13 @@ pub(super) async fn current_reject_epoch(supervisor: &ArmSupervisor) -> u64 {
         .map_or_else(|_| supervisor.estop_epoch(), |s| s.obs.epoch_id)
 }
 
+pub(super) fn format_frame_lease_lost(generation: u64, reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({"type":"lease_lost", "generation":generation, "reason":reason}),
+        None => json!({"type":"lease_lost", "generation":generation}),
+    }
+}
+
 pub(super) fn format_command_lease_lost(request_id: &Value, epoch_id: u64) -> Value {
     json!({
         "type": "command_reject",
@@ -462,10 +469,9 @@ pub(super) async fn handle_heartbeat_ws_async(
         .await
     {
         Ok(HeartbeatInstallOutcome::Renewed) => None,
-        Ok(HeartbeatInstallOutcome::LeaseLost { generation, reason }) => Some(match reason {
-            Some(r) => json!({"type":"lease_lost", "generation":generation, "reason":r}),
-            None => json!({"type":"lease_lost", "generation":generation}),
-        }),
+        Ok(HeartbeatInstallOutcome::LeaseLost { generation, reason }) => {
+            Some(format_frame_lease_lost(generation, reason))
+        }
         Ok(HeartbeatInstallOutcome::EpochSync { epoch, safety_state }) => {
             Some(json!({"type":"epoch_sync", "epoch_id":epoch, "safety_state":safety_state}))
         }
