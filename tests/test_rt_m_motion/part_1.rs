@@ -294,6 +294,15 @@ fn dm_config_with_planning_load() -> ArmConfig {
 
 async fn start_scripted_executor(sup: &Arc<ArmSupervisor>, period: Duration, clock: Arc<ScriptedClock>, alloc_timing: bool) -> RtExecutorHandle {
     sup.set_lease_enabled(false).await;
+    start_scripted_executor_with_lease_policy(sup, period, clock, alloc_timing).await
+}
+
+async fn start_scripted_executor_with_lease_policy(
+    sup: &Arc<ArmSupervisor>,
+    period: Duration,
+    clock: Arc<ScriptedClock>,
+    alloc_timing: bool,
+) -> RtExecutorHandle {
     sup.inner().write().await.register_live_connection(1).unwrap();
     let mut cfg = ExecutorConfig::for_tests(period);
     cfg.alloc_timing = alloc_timing;

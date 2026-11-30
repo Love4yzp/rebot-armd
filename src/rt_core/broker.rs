@@ -928,6 +928,11 @@ impl<P> Broker<P> {
     pub fn arm(&self) -> ArmId { self.arm }
     pub fn boot(&self) -> BootId { self.boot }
     pub fn plan_capacity(&self) -> usize { self.plans.capacity() }
+
+    #[doc(hidden)]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+    pub fn test_free_plan_slots(&self) -> usize { self.plans.free() }
+
     pub fn stats(&self) -> BrokerStats { BrokerStats { retired: self.plans.retired_total(), ..self.stats } }
 
     /// Shared lock-free closed-connection bitset read on `armd-control` before every action commit.

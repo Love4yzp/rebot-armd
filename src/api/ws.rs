@@ -97,6 +97,7 @@ pub use test_hooks::{
     set_test_ws_write_paused,
     set_test_ws_write_timeout,
     test_ws_writer_blocked_count,
+    run_test_managed_park_worker,
 };
 
 fn sleep_cancellable_ms(delay_ms: u64, cancel: &AtomicBool) -> bool {
