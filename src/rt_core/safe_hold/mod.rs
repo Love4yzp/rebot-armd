@@ -604,6 +604,9 @@ impl SafeHoldBuffers {
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
         let progress_entry = ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
+        if drv.hold_cadence_blocks_release() {
+            ctrl.mark_operator_release_blocked_by_hold_cadence();
+        }
         if let Some(estop) = &self.estop_state {
             estop.enter_safe_hold();
         }

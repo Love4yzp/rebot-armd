@@ -558,6 +558,7 @@ impl ArmSupervisor {
 
 fn release_refusal(code: &'static str) -> ArmError {
     let (status, message) = match code {
+        "fashionstar_hold_cadence" => (409, "Release from SAFE-HOLD is not available for FashionStar arms in this armd version: rest cannot be confirmed while the arm is held. Support the arm and stop armd (motors turn off in any pose), or cut arm power."),
         "off_rest" => (409, "The arm is outside verified rest. Support the arm and stop armd — motors turn off in any pose — or cut power."),
         "stale_feedback" => (409, "Fresh feedback from every axis is required. Check the motor bus and wait for fresh feedback before retrying."),
         "bus_loss" => (503, "SAFE-HOLD detected bus loss. Support the arm and check motor power and communications."),

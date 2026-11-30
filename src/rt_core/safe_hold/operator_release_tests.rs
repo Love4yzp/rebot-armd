@@ -18,6 +18,7 @@ struct ReleaseDriver {
     bus_ok: bool,
     outcome: Option<TorqueOutcome>,
     qualified: bool,
+    blocked_by_hold_cadence: bool,
     rest_pose_gate: RestPoseGateStatus,
 }
 
@@ -103,6 +104,10 @@ impl ArmDriver for ReleaseDriver {
         }
         self.submissions += self.submit_count;
         Ok(TorqueProgress::Pending { wake: self.now })
+    }
+
+    fn hold_cadence_blocks_release(&self) -> bool {
+        self.blocked_by_hold_cadence
     }
 
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
@@ -201,6 +206,7 @@ fn fixture() -> (
         bus_ok: true,
         outcome: None,
         qualified: true,
+        blocked_by_hold_cadence: false,
         rest_pose_gate: RestPoseGateStatus::Confirmed,
     };
     (buffers, control, estop, driver, auth, grant)
@@ -215,6 +221,37 @@ fn tick(buffers: &mut SafeHoldBuffers, ctrl: &SafeHoldControl, driver: &mut Rele
         &mut || now,
         None,
     );
+}
+
+#[test]
+fn fashionstar_hold_cadence_blocks_release_through_zero_offsets() {
+    use crate::driver::{zero_offset::ZeroOffsetDriver, FashionStarArmDriver};
+    use crate::transport::MockTransport;
+
+    let driver = FashionStarArmDriver::new(MockTransport::new(), vec![1]);
+    assert!(driver.rt_ext().is_none());
+    assert!(ZeroOffsetDriver::new(Box::new(driver), &[0.1]).hold_cadence_blocks_release());
+}
+
+#[test]
+fn hold_cadence_refuses_release_without_disabling_even_with_valid_rest() {
+    let (mut buffers, control, estop, mut driver, _auth, grant) = fixture();
+    driver.blocked_by_hold_cadence = true;
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.endpoint.latest().unwrap().release_refusal.is_none());
+    assert_eq!(
+        control.operator_release_refusal(&estop, driver.now).map(|status| status.refusal()),
+        Some("fashionstar_hold_cadence")
+    );
+
+    // Exercise the writer-side veto independently of the HTTP admission check.
+    let submitter = control.try_lock_operator_release().unwrap();
+    control.submit_operator_release(grant, &submitter);
+    tick(&mut buffers, &control, &mut driver);
+    assert_eq!(control.operator_release_status().refusal(), "fashionstar_hold_cadence");
+    assert_eq!(driver.submissions, 0);
+    assert_eq!(driver.last_hold, 0b111_1111);
+    assert!(!estop.release_dispatching());
 }
 
 #[test]

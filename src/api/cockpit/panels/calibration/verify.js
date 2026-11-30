@@ -965,7 +965,8 @@ function renderSafeHoldRelease() {
   }
   button.hidden = status !== 'available';
   hint.hidden = status === null;
-  setText(hint, status ? safeHoldReleaseMessage(status) + ' ' + t('owner.release.other_exits') : '');
+  const otherExits = status === 'fashionstar_hold_cadence' ? '' : ' ' + t('owner.release.other_exits');
+  setText(hint, status ? safeHoldReleaseMessage(status) + otherExits : '');
 }
 
 async function requestSafeHoldRelease() {

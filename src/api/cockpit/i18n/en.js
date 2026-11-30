@@ -599,6 +599,7 @@ Object.assign(I18N.en, {
   'owner.release.title': 'SAFE-HOLD active',
   'owner.release.button': 'Release at verified rest',
   'owner.release.available': 'Release turns the motors off at verified rest and stops armd.',
+  'owner.release.fashionstar_hold_cadence': 'Release from SAFE-HOLD is not available for FashionStar arms in this armd version: rest cannot be confirmed while the arm is held. Support the arm and stop armd (motors turn off in any pose), or cut arm power.',
   'owner.release.off_rest': 'Release unavailable because the arm is outside its verified resting pose.',
   'owner.release.stale_feedback': 'Release unavailable because current feedback is missing or stale for one or more axes.',
   'owner.release.bus_loss': 'Release unavailable because communication with the motors was lost.',

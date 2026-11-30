@@ -606,6 +606,7 @@ Object.assign(I18N.zh, {
   'owner.release.title': '安全保持已启用',
   'owner.release.button': '在经验证的静止位释放',
   'owner.release.available': '机械臂已确认处于静止位。释放将关闭电机并停止 armd。',
+  'owner.release.fashionstar_hold_cadence': '此版本的 armd 不支持 FashionStar 机械臂从 SAFE-HOLD 释放，因为无法确认保持中的机械臂是否处于静止位。请托住机械臂并停止 armd（电机在任何姿态下都会关闭），或切断机械臂电源。',
   'owner.release.off_rest': '机械臂未处于经验证的静止位，无法释放。',
   'owner.release.stale_feedback': '部分关节缺少最新反馈，无法释放。',
   'owner.release.bus_loss': '电机通信已中断，无法释放。',

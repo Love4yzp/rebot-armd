@@ -932,6 +932,9 @@ pub trait ArmDriver: Send {
     /// A refused authorization or definitely zero-write attempt contributes no axes.
     fn safe_hold_release_affected_mask(&self) -> u64 { 0 }
 
+    /// Whether the required hold cadence prevents verifying rest during SAFE-HOLD.
+    fn hold_cadence_blocks_release(&self) -> bool { false }
+
     /// Starts or retries verified-rest disable on the detached SAFE-HOLD writer.
     /// Implementations authorize the first submission at their transport boundary.
     fn begin_safe_hold_release(

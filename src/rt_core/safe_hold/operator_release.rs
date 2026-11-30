@@ -20,6 +20,7 @@ pub(crate) enum OperatorReleaseStatus {
     Unavailable,
     AuthRequired,
     DisableUnconfirmed,
+    HoldCadence,
 }
 
 impl OperatorReleaseStatus {
@@ -33,6 +34,7 @@ impl OperatorReleaseStatus {
             Self::EstopLatched => "estop_latched",
             Self::AuthRequired => "auth_required",
             Self::DisableUnconfirmed => "disable_unconfirmed",
+            Self::HoldCadence => "fashionstar_hold_cadence",
             _ => "unavailable",
         }
     }
@@ -40,6 +42,7 @@ impl OperatorReleaseStatus {
 
 pub(super) struct OperatorReleaseMailbox {
     status: AtomicU8,
+    blocked_by_hold_cadence: AtomicBool,
     grant: UnsafeCell<OperatorGrant>,
     pub(crate) submitter: tokio::sync::Mutex<()>,
 }
@@ -52,6 +55,7 @@ impl OperatorReleaseMailbox {
     pub(super) fn new() -> Self {
         Self {
             status: AtomicU8::new(OperatorReleaseStatus::Idle as u8),
+            blocked_by_hold_cadence: AtomicBool::new(false),
             grant: UnsafeCell::new(OperatorGrant::DENIED),
             submitter: tokio::sync::Mutex::new(()),
         }
@@ -63,7 +67,7 @@ impl OperatorReleaseMailbox {
 
     fn decode(status: u8) -> OperatorReleaseStatus {
         use OperatorReleaseStatus::*;
-        const STATES: [OperatorReleaseStatus; 12] = [
+        const STATES: [OperatorReleaseStatus; 13] = [
             Idle,
             Pending,
             Confirmed,
@@ -76,6 +80,7 @@ impl OperatorReleaseMailbox {
             Unavailable,
             AuthRequired,
             DisableUnconfirmed,
+            HoldCadence,
         ];
         STATES[status as usize]
     }
@@ -86,6 +91,10 @@ impl OperatorReleaseMailbox {
 }
 
 impl SafeHoldControl {
+    pub(super) fn mark_operator_release_blocked_by_hold_cadence(&self) {
+        self.operator_release.blocked_by_hold_cadence.store(true, Ordering::Release);
+    }
+
     pub(crate) fn operator_release_status(&self) -> OperatorReleaseStatus {
         self.operator_release.status()
     }
@@ -155,7 +164,9 @@ impl SafeHoldControl {
 
     fn operator_release_common_refusal(&self, estop: &EstopState) -> Option<OperatorReleaseStatus> {
         use OperatorReleaseStatus::*;
-        if self.progress.hung() {
+        if self.operator_release.blocked_by_hold_cadence.load(Ordering::Acquire) {
+            Some(HoldCadence)
+        } else if self.progress.hung() {
             Some(WriterHung)
         } else if self.bus_loss_latched() {
             Some(BusLoss)

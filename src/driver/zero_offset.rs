@@ -254,6 +254,10 @@ impl ArmDriver for ZeroOffsetDriver {
     fn begin_disable_torque_budgeted(&mut self, kind: DisableKind, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
         self.inner.begin_disable_torque_budgeted(kind, max_rx_frames)
     }
+    fn hold_cadence_blocks_release(&self) -> bool {
+        self.inner.hold_cadence_blocks_release()
+    }
+
     fn safe_hold_release_affected_mask(&self) -> u64 {
         self.inner.safe_hold_release_affected_mask()
     }
