@@ -1133,7 +1133,7 @@ pub trait ArmDriver: Send {
 
     /// Writes a hardware-fault description into bounded storage on the RT path.
     /// Drivers with an allocating legacy error formatter should override this method.
-    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<192>) -> bool {
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>) -> bool {
         if let Err(err) = self.check_hardware_status() {
             err.write_bounded(out);
             true

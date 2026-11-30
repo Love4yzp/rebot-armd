@@ -339,7 +339,7 @@ impl ArmDriver for ZeroOffsetDriver {
     fn clock_pause(&self, d: Duration) { self.inner.clock_pause(d) }
     fn is_feedback_valid(&self) -> bool { self.inner.is_feedback_valid() }
     fn check_hardware_status(&self) -> Result<(), ArmDriverError> { self.inner.check_hardware_status() }
-    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<192>) -> bool {
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>) -> bool {
         self.inner.hardware_fault_detail_bounded(out)
     }
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> { self.inner.clear_fault() }

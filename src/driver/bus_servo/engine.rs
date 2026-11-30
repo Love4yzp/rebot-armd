@@ -875,7 +875,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         Ok(())
     }
 
-    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<192>) -> bool {
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>) -> bool {
         use core::fmt::Write;
         for (i, &status) in self.motor_status.iter().enumerate() {
             if status == 0 || self.is_benign_gripper_overload(i, status) {

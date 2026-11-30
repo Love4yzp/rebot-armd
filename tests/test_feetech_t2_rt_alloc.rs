@@ -1260,3 +1260,83 @@ fn silent_relock_axis_cannot_starve_peer_relock_or_pose_polling() {
 
 #[path = "feetech_t2_rt_regressions/mod.rs"]
 mod regressions;
+
+#[test]
+fn supervisor_latches_full_bounded_driver_fault_without_allocating() {
+    use armd::safety::{BoundedFaultReason, FaultKind, FaultReason, SafetyState, SAFETY_LOG_TEXT_CAPACITY};
+    use armd::supervisor::SupervisorInner;
+
+    struct FaultDriver(&'static str, usize);
+
+    impl ArmDriver for FaultDriver {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, ArmDriverError> {
+            Ok(vec![armd::model::JointState::default(); self.1])
+        }
+
+        fn read_joint_states_into(&mut self, out: &mut Vec<armd::model::JointState>) -> Result<(), ArmDriverError> {
+            out.clear();
+            out.resize(self.1, armd::model::JointState::default());
+            Ok(())
+        }
+
+        fn feedback_all_within(&self, dof: usize, _: Duration) -> bool {
+            dof == self.1
+        }
+
+        fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
+            out.clear();
+            out.resize(self.1, Some(Duration::ZERO));
+        }
+
+        fn is_feedback_valid(&self) -> bool {
+            true
+        }
+
+        fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
+            Ok(())
+        }
+
+        fn set_torque(&mut self, _: bool) -> Result<(), ArmDriverError> {
+            panic!("fault test does not change torque")
+        }
+
+        fn check_hardware_status(&self) -> Result<(), ArmDriverError> {
+            Err(ArmDriverError::ProtocolStatic(self.0))
+        }
+    }
+
+    let latch = |cause: &'static str| {
+        let config = armd::ArmConfig::rebot_dm();
+        let driver = FaultDriver(cause, config.dof);
+        let mut inner = SupervisorInner::new(config).with_driver(Box::new(driver));
+        inner.lease_enabled = false;
+        inner.is_torqued = true;
+        no_alloc(|| inner.tick_control(0.02));
+        let detail = inner.safety.latched_fault_detail(FaultKind::Other).unwrap();
+        assert_eq!(detail.code, armd::FaultCode::HardwareFault);
+        let BoundedFaultReason::Other(message) = detail.reason else {
+            panic!("expected a formatted driver fault");
+        };
+        assert_eq!(inner.safety.fault().unwrap().message, message);
+        let SafetyState::Fault(FaultReason::Other(legacy_message)) = inner.safety.state() else {
+            panic!("expected a formatted legacy safety state");
+        };
+        assert_eq!(legacy_message, &message.to_string());
+        message
+    };
+
+    let prefix = "x".repeat(250 - "Protocol error: ".len() - "cause A".len());
+    let cause_a = format!("{prefix}cause A").leak();
+    let cause_b = format!("{prefix}cause B").leak();
+    let a = latch(cause_a);
+    let b = latch(cause_b);
+    assert_eq!(a.as_str().len(), 250);
+    assert_eq!(&a.as_str()[..192], &b.as_str()[..192]);
+    assert_eq!(a.to_string(), format!("Protocol error: {cause_a}"));
+    assert_eq!(b.to_string(), format!("Protocol error: {cause_b}"));
+
+    let long = latch("x".repeat(SAFETY_LOG_TEXT_CAPACITY).leak());
+    assert_eq!(long.as_str().len(), SAFETY_LOG_TEXT_CAPACITY);
+    assert!(long.is_truncated());
+    assert_eq!(long.to_string(), format!("{}…", long.as_str()));
+}
