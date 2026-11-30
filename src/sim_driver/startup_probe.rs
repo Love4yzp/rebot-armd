@@ -1,14 +1,57 @@
-use super::{SIM_FEEDBACK_STALE, Shared, SimArmDriver};
+use super::{SIM_FEEDBACK_STALE, Shared, SimArmDriver, SimMode, SimTarget};
+use crate::driver::JointMode;
 use crate::driver::rt_contract::{AxisProbe, ProbeFailure, ProbeReport, TorqueReg};
 use std::sync::TryLockError;
 use std::time::{Duration, Instant};
 
+pub(super) struct HoldTx {
+    seq: u64,
+    at: Instant,
+    mask: u64,
+}
+
+impl HoldTx {
+    pub(super) fn new(seq: u64, at: Instant, targets: &[Option<SimTarget>]) -> Self {
+        let mut mask = 0;
+        for (axis, target) in targets.iter().take(u64::BITS as usize).enumerate() {
+            if target.is_some() {
+                mask |= 1 << axis;
+            }
+        }
+        Self { seq, at, mask }
+    }
+
+    fn live_on_mask(&self, rx: &Shared, session: u64, writer: u64, now: Instant) -> u64 {
+        if rx.incompatible {
+            return 0;
+        }
+        let Some(at) = rx.received_at else { return 0 };
+        if at <= self.at || at > now || now - at > SIM_FEEDBACK_STALE {
+            return 0;
+        }
+        rx.latest.as_ref().filter(|state| {
+            state.session == session
+                && state.writer_id == writer
+                && state.applied_seq == self.seq
+                && state.enabled
+        }).map_or(0, |_| self.mask)
+    }
+}
+
 impl SimArmDriver {
+    pub(super) fn sim_startup_hold_on_mask(&self) -> u64 {
+        let Some(tx) = &self.startup_hold_tx else { return 0 };
+        self.shared.try_lock().ok().map_or(0, |rx| {
+            tx.live_on_mask(&rx, self.writer_session, self.writer_id, Instant::now())
+        })
+    }
+
     pub(super) fn sim_startup_probe(
         &mut self,
         deadline: Instant,
         out: &mut [AxisProbe],
     ) -> ProbeReport {
+        self.startup_hold_modes.fill(None);
         let started = Instant::now();
         if self.release.is_some() || self.startup_reprobe_since.is_some() {
             out.fill(AxisProbe::Unknown);
@@ -19,7 +62,7 @@ impl SimArmDriver {
             return failed(ProbeFailure::Deadline);
         }
         loop {
-            if let Some(report) = self.sim_probe_step(started, deadline, out) {
+            if let Some(report) = self.sim_probe_step(started, deadline, out, true) {
                 return report;
             }
             std::thread::sleep(
@@ -40,7 +83,7 @@ impl SimArmDriver {
             return Some(failed(ProbeFailure::Incomplete));
         }
         let started = *self.startup_reprobe_since.get_or_insert_with(Instant::now);
-        let report = self.sim_probe_step(started, started + SIM_FEEDBACK_STALE, out);
+        let report = self.sim_probe_step(started, started + SIM_FEEDBACK_STALE, out, false);
         if report.is_some() {
             self.startup_reprobe_since = None;
         }
@@ -48,10 +91,11 @@ impl SimArmDriver {
     }
 
     fn sim_probe_step(
-        &self,
+        &mut self,
         started: Instant,
         deadline: Instant,
         out: &mut [AxisProbe],
+        readback_modes: bool,
     ) -> Option<ProbeReport> {
         out.fill(AxisProbe::Unknown);
         if self.dof == 0 || out.len() < self.dof {
@@ -68,7 +112,26 @@ impl SimArmDriver {
         if rx.incompatible {
             return Some(failed(ProbeFailure::Transport));
         }
-        snapshot_into(&rx, started, deadline, Instant::now(), out)
+        let report = snapshot_into(&rx, started, deadline, Instant::now(), out)?;
+        if readback_modes && report.rx != 0 {
+            let state = rx.latest.as_ref().expect("survey read the snapshot under this guard");
+            if state.enabled && state.session == self.writer_session && state.writer_id == self.writer_id {
+                copy_hold_modes(&state.modes, &mut self.startup_hold_modes, out);
+            }
+        }
+        Some(report)
+    }
+}
+
+fn copy_hold_modes(reported: &[SimMode], candidates: &mut [Option<JointMode>], axes: &mut [AxisProbe]) {
+    for ((mode, candidate), axis) in reported.iter().zip(candidates).zip(axes) {
+        *candidate = Some(match mode {
+            SimMode::PosVel => JointMode::Position,
+            SimMode::Mit => JointMode::Mit,
+        });
+        if let AxisProbe::Answered { mode: verified, .. } = axis {
+            *verified = Some(*mode as u8);
+        }
     }
 }
 

@@ -672,6 +672,14 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
     }
 
+    fn startup_hold_on_mask(&self) -> u64 {
+        self.inner.rt_ext().expect("RT adapter").startup_hold_on_mask()
+    }
+
+    fn begin_startup_hold_tracking(&mut self) {
+        self.inner.rt_ext_mut().expect("RT adapter").begin_startup_hold_tracking();
+    }
+
     fn startup_probe(
         &mut self,
         deadline: Instant,

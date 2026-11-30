@@ -276,6 +276,21 @@ impl RtDriverExt for SimArmDriver {
         self.sim_startup_probe(deadline, out)
     }
 
+    fn startup_hold_on_mask(&self) -> u64 {
+        self.sim_startup_hold_on_mask()
+    }
+
+    fn begin_startup_hold_tracking(&mut self) {
+        if !self.startup_hold_tracking {
+            self.startup_hold_tracking = true;
+            for (mode, candidate) in self.modes.iter_mut().zip(self.startup_hold_modes) {
+                if let Some(candidate) = candidate {
+                    *mode = candidate;
+                }
+            }
+        }
+    }
+
     fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
         self.sim_startup_reprobe_step(out)
     }

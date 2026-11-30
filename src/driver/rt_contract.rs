@@ -223,6 +223,15 @@ pub trait RtDriverExt {
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
 
+    /// Enters detached startup SAFE-HOLD after the read-only survey.
+    fn begin_startup_hold_tracking(&mut self) {}
+
+    /// Axes with fresh On evidence after their last measured hold transmission.
+    /// Never uses the startup survey or the normal torque request evidence.
+    fn startup_hold_on_mask(&self) -> u64 {
+        0
+    }
+
     /// Performs a bounded, pre-ready startup survey into caller-owned storage.
     ///
     /// Call on the writer before readiness, outside an owner release and

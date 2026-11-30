@@ -32,6 +32,46 @@ fn sample(enabled: bool, at: Instant) -> Shared {
 }
 
 #[test]
+fn sim_hold_requires_fresh_applied_state_from_its_writer() {
+    let sent = Instant::now();
+    let now = sent + Duration::from_millis(1);
+    let tx = HoldTx::new(3, sent, &[
+        Some(SimTarget::PosVel { q: 0.0, vlim: 0.0 }),
+        None,
+        Some(SimTarget::PosVel { q: 0.0, vlim: 0.0 }),
+    ]);
+    let mut rx = sample(true, now);
+    assert_eq!(tx.live_on_mask(&rx, 1, 7, now), 0);
+    rx.latest.as_mut().unwrap().applied_seq = 3;
+    assert_eq!(tx.live_on_mask(&rx, 1, 7, now), 0b101);
+    assert_eq!(tx.live_on_mask(&rx, 1, 8, now), 0);
+    assert_eq!(tx.live_on_mask(&rx, 2, 7, now), 0);
+    assert_eq!(tx.live_on_mask(&rx, 1, 7, now + SIM_FEEDBACK_STALE + Duration::from_nanos(1)), 0);
+    rx.received_at = Some(sent);
+    assert_eq!(tx.live_on_mask(&rx, 1, 7, now), 0);
+    rx.received_at = Some(now);
+    rx.latest.as_mut().unwrap().enabled = false;
+    assert_eq!(tx.live_on_mask(&rx, 1, 7, now), 0);
+}
+
+#[test]
+fn sim_startup_hold_uses_the_modes_from_the_energized_snapshot() {
+    let start = Instant::now();
+    let now = start + Duration::from_millis(1);
+    let mut rx = sample(true, now);
+    let modes = &mut rx.latest.as_mut().unwrap().modes;
+    modes[1] = SimMode::Mit;
+    let mut axes = [AxisProbe::Unknown; DOF];
+    assert!(snapshot_into(&rx, start, now + Duration::from_millis(1), now, &mut axes).is_some());
+    let mut commands = [None; DOF];
+    copy_hold_modes(&rx.latest.as_ref().unwrap().modes, &mut commands, &mut axes);
+    assert_eq!(commands, [Some(JointMode::Position), Some(JointMode::Mit), Some(JointMode::Position)]);
+    for (axis, reported) in axes.into_iter().zip(&rx.latest.as_ref().unwrap().modes) {
+        assert!(matches!(axis, AxisProbe::Answered { mode: Some(mode), .. } if mode == *reported as u8));
+    }
+}
+
+#[test]
 fn sim_startup_sample_reports_all_axes_without_enable_ack() {
     let start = Instant::now();
     let at = start + Duration::from_millis(1);

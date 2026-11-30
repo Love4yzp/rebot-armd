@@ -219,6 +219,9 @@ pub struct SimArmDriver {
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
     startup_reprobe_since: Option<Instant>,
+    startup_hold_modes: [Option<JointMode>; crate::rt_core::mailbox::MAX_DOF],
+    startup_hold_tx: Option<startup_probe::HoldTx>,
+    startup_hold_tracking: bool,
     control_release_seq: Option<u64>,
     release_tx_attempts: u16,
     release_tx_limit: Option<u16>,
@@ -347,6 +350,9 @@ impl SimArmDriver {
             tx_release_deadline: None,
             release: None,
             startup_reprobe_since: None,
+            startup_hold_modes: [None; crate::rt_core::mailbox::MAX_DOF],
+            startup_hold_tx: None,
+            startup_hold_tracking: false,
             control_release_seq: None,
             release_tx_attempts: 0,
             release_tx_limit: None,
@@ -608,7 +614,16 @@ impl SimArmDriver {
             }
             SendGate::DisableRequested { .. } | SendGate::DisableProtective { .. } => {}
         }
+        let hold_sent_at = (with_hold_targets && self.startup_hold_tracking).then(|| {
+            self.startup_hold_tx = None;
+            Instant::now()
+        });
         let send_outcome = self.submit_owner_datagram(gate, None)?;
+        if let Some(at) = hold_sent_at {
+            self.startup_hold_tx = (send_outcome == MotorWriteOutcome::Sent).then(|| {
+                startup_probe::HoldTx::new(next_seq, at, &self.cmd_hold_targets)
+            });
+        }
         self.seq = next_seq;
         // Any UDP attempt invalidates the previous evidence. The owner publishes the new
         // stamp before it can read evidence again, and RX only updates its separate snapshot.
