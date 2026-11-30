@@ -688,8 +688,10 @@ fn init_hotspot_off_starts_no_ap_guard_or_takeover() {
     assert!(env.p("run/dnsmasq.pid").exists(), "USB DHCP pidfile untouched");
     assert!(out.contains("hostapd now: 500 \n"), "{out}");
     assert!(!env.p("run/hostapd_arm.conf").exists(), "{out}");
+    // Turning STA Wi-Fi power save off is the one allowed `iw` call; it does not touch the AP stack.
+    let calls_ap = calls.replace("iw dev wlan0 set power_save off", "");
     for forbidden in ["hostapd ", "ap-guard", "ifconfig", "ssd ", "interface add", "dnsmasq", "killall", "iw "] {
-        assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
+        assert!(!calls_ap.contains(forbidden), "{forbidden}: {calls}");
     }
     let log = env.read("log");
     assert!(log.contains("network.hotspot=off"), "{log}");
@@ -719,8 +721,10 @@ fn init_hotspot_off_leaves_running_ap_stack_untouched_and_logs_reboot() {
     assert!(env.p("run/hostapd_arm.pid").exists(), "hostapd pidfile untouched");
     assert!(env.p("run/apguard.pid").exists(), "apguard pidfile untouched");
     let calls = env.read("calls");
+    // Turning STA Wi-Fi power save off is the one allowed `iw` call; it does not touch the AP stack.
+    let calls_ap = calls.replace("iw dev wlan0 set power_save off", "");
     for forbidden in ["hostapd ", "ap-guard", "ifconfig", "ssd ", "interface add", "dnsmasq", "killall", "iw "] {
-        assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
+        assert!(!calls_ap.contains(forbidden), "{forbidden}: {calls}");
     }
     assert!(out_off.contains("hotspot off takes effect after reboot"), "{out_off}");
     assert!(env.read("log").contains("hotspot off takes effect after reboot"), "{}", env.read("log"));
