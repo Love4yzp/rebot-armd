@@ -312,10 +312,31 @@ function toast(msg, kind = '', code = '', opts = null) {
     el.classList.add('has-act'); el.appendChild(btn);
   }
   box.appendChild(el);
+  placeToasts();
   el._toastTimer = setTimeout(() => el.remove(), ms);
   while (box.children.length > 3) { clearTimeout(box.firstChild._toastTimer); box.firstChild.remove(); }
   return el;
 }
+// Toasts never cover Stop, E-stop, Enable or the lease/status line: when the default (top) placement would,
+// the container moves to the bottom centre (.at-bottom). Re-checked on each toast, resize and scroll.
+const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status'];
+let toastPlaceRaf = 0;
+function placeToasts() {
+  const box = $('toasts');
+  if (!box || !box.children.length) return;
+  box.classList.remove('at-bottom');
+  const tr = box.getBoundingClientRect();
+  const hit = TOAST_KEEP_CLEAR.some((id) => {
+    const e = $(id);
+    if (!e || e.hidden || !e.getClientRects().length) return false;
+    const r = e.getBoundingClientRect();
+    return tr.left < r.right && r.left < tr.right && tr.top < r.bottom && r.top < tr.bottom;
+  });
+  box.classList.toggle('at-bottom', hit);
+}
+const queuePlaceToasts = () => { if (!toastPlaceRaf) toastPlaceRaf = requestAnimationFrame(() => { toastPlaceRaf = 0; placeToasts(); }); };
+window.addEventListener('resize', queuePlaceToasts);
+window.addEventListener('scroll', queuePlaceToasts, { capture: true, passive: true });
 // Removes the toasts showing `msg` (a toast whose statement no longer holds).
 function dismissToast(msg) {
   const box = $('toasts');

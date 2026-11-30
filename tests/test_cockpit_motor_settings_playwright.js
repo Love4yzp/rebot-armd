@@ -165,9 +165,7 @@ async function assertNoCover(page) {
     }
     return out;
   });
-  const own = hits.filter((h) => h.startsWith('banner/') || /did not run|本次未使能/.test(h));
-  assert.deepEqual(own, [], `overlaps: ${own}`);
-  for (const h of hits) if (!own.includes(h)) console.log(`NOTE existing toast overlap: ${h}`);
+  assert.deepEqual(hits, [], `overlaps: ${hits}`);
 }
 async function refuseAndShowBanner(page, link, lang) {
   link.hook = (c) => (isEnable(c) ? refusal() : null);
@@ -190,6 +188,8 @@ async function shotSeries(browser, port, lang, width) {
     assert.equal(await page.evaluate(() => document.getElementById('ms-drawer-open').hidden), true, 'at rest, torque off: one primary action');
     await showBanner(page); await shot(page, `${tag}-1-locked`);
     await page.click('#ms-restore'); await page.fill('#op-pin', '123456'); await page.click('#op-unlock');
+    await page.waitForFunction(() => document.querySelectorAll('#toasts .toast').length > 0, null, { timeout: 3000 });
+    await sleep(100); await assertNoCover(page);
     await waitTxt(page, '#ms-confirm', lang === 'zh' ? '此操作不会开启力矩' : 'Torque stays off');
     await page.click('#ms-confirm-cancel');
     await waitTxt(page, '#ms-next', c.next);
@@ -197,13 +197,13 @@ async function shotSeries(browser, port, lang, width) {
     link.patch = link.atRest({ 1: 0.4 }, false);
     await waitTxt(page, '#ms-why', c.offRest); await waitTxt(page, '#ms-gate-act', c.start);
     assert.equal(await page.evaluate(() => [document.getElementById('ms-next').hidden, document.getElementById('ms-drawer-open').hidden].join()), 'true,true');
-    await showBanner(page); await shot(page, `${tag}-3-off-rest`);
+    await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-3-off-rest`);
     link.patch = link.atRest();
     await waitTxt(page, '#ms-next', c.next);
     link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
     await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
     await waitTxt(page, '#ms-result-sub', c.partial);
-    await showBanner(page); await shot(page, `${tag}-4-partial`);
+    await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-4-partial`);
     link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
     await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
     await waitTxt(page, '#ms-title', c.ready);

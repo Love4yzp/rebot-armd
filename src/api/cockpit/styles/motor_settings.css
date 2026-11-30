@@ -1,3 +1,5 @@
+/* Toast container moved off the safety controls by placeToasts() (core.js). */
+html body .toasts.at-bottom { top: auto; bottom: calc(max(16px, env(safe-area-inset-bottom)) + 8px); flex-direction: column-reverse; }
 /* Motor settings recovery: L1 banner in the safety card (#ms-banner) and the at-arm drawer (#msd). */
 .ms-banner { border-color: #f87171; border-left-color: var(--sc-status-danger-fg); background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); gap: 8px; }
 .ms-banner.is-ok { border-color: #86efac; border-left-color: var(--sc-status-success-fg, #15803d); background: var(--sc-status-success-bg, #f0fdf4); color: var(--sc-status-success-fg, #15803d); }

@@ -650,7 +650,7 @@ Object.assign(I18N.zh, {
   'ms.l1': '电机设置异常，机械臂无法使能', 'ms.ready': '电机设置已恢复，可以使能',
   'ms.safe.off_rest': '机械臂未上力，不会运动。', 'ms.safe.off': '机械臂未上力。', 'ms.safe.holding': '电机正把机械臂保持在当前位置。',
   'ms.safe.unconfirmed': '无法确认机械臂是否被保持：扶住机械臂并切断机械臂电源。', 'ms.safe.stale': '正在等待新的电机反馈，力矩状态尚未确认。',
-  'ms.req.rest': '仅收纳位', 'ms.req.torque': '需先关闭力矩', 'ms.req.pin': '需要操作员 PIN', 'ms.req.lease': '需要控制权', 'ms.req.fresh': '等待电机反馈', 'ms.req.no_pin': '无需 PIN',
+  'ms.req.rest': '需在收纳位', 'ms.req.torque': '需关闭力矩', 'ms.req.pin': '需要操作员 PIN', 'ms.req.lease': '需要控制权', 'ms.req.fresh': '等待电机反馈', 'ms.req.no_pin': '无需 PIN',
   'ms.req.rest_ok': '已在收纳位', 'ms.req.torque_ok': '力矩已关闭', 'ms.req.pin_ok': '操作员已解锁', 'ms.req.lease_ok': '已获取控制权',
   'ms.next.restore': '点「恢复电机设置」。', 'ms.next.unlock': '点「🔒 解锁并恢复」。',
   'ms.act.restore': '恢复电机设置', 'ms.act.unlock': '🔒 解锁并恢复', 'ms.locked_hint': '需要操作员 PIN。',
