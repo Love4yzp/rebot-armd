@@ -691,7 +691,9 @@ async function main() {
       await page.evaluate(() => { MSD.saved = null; MSD.open = false; $('msd').hidden = true; msResetScope(); });
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
       await holdEnable(page);
-      await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.')), null, { timeout: 5000 }).catch(async (e) => { console.error('toasts', await toasts(page), link.sent.slice(-3).map((c) => c.path + JSON.stringify(c.body))); throw e; });
+      // the typed J7 refusal opens the banner with the Gripper (J7) guidance; the banner owns it, so no toast
+      await waitTxt(page, '#ms-next', 'Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.').catch(async (e) => { console.error('toasts', await toasts(page), link.sent.slice(-3).map((c) => c.path + JSON.stringify(c.body))); throw e; });
+      assert(!(await toasts(page)).some((x) => x.includes('Gripper') || x.includes('CTRL_MODE')), 'no J7 toast while the banner owns it');
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'motor 3 did not confirm enable' } : null);
       await holdEnable(page);
       await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('motor 3 did not confirm enable') && !x.textContent.includes('Gripper')), null, { timeout: 5000 });

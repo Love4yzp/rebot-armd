@@ -70,6 +70,15 @@ function msJ7(m) {
   if (!m || m.joint !== 7 || !Number.isSafeInteger(m.expected) || !Number.isSafeInteger(m.observed) || m.expected === m.observed) return null;
   return { joint: 7, expected: m.expected, observed: m.observed };
 }
+// The current-epoch typed J7 refusal recorded from a reply (not the observation's fault details).
+const msJ7Refused = () => !!(MSR.j7 && msSameScope(MSR.j7.scope, msScope()));
+// Enable/clear-fault refusals the motor-settings banner owns: MOTOR_TIMEOUT_UNSET (L3 "Enable did not run.") and a
+// typed J7 refusal (Gripper (J7) guidance). Returns true when the caller must not show its own message.
+function msTakeRefusal(err) {
+  const code = err && err.code;
+  if (code === 'MOTOR_TIMEOUT_UNSET') { msFlashNotRun(); return true; }
+  return (code === 'ENABLE_FAILED' || code === 'CLEAR_FAULT_REJECTED') && msJ7Refused();
+}
 function msJ7Fault() {
   const f = S.obs && S.obs.fault;
   const m = msJ7(f && msObj(f.details).ctrl_mode_readback_mismatch);
@@ -181,6 +190,7 @@ function msIncident() {
     op.receiptReady = true; op.displayPersistent = false;
     if (r && r.id < op.id) r.resolved = true;
   }
+  if (msJ7Refused()) return true; // typed J7 refusal: the banner carries the Gripper (J7) guidance
   if (f && f.state === 'mismatch') {
     const at = msMismatchAt(f);
     // Queued telemetry from before this tab's Restore receipt; a newer refusal keeps the incident open.
@@ -390,6 +400,10 @@ function renderMotorSettings() {
   const next = !showReady && !opRan && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
   $('ms-next').hidden = !next;
   if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
+  // A current typed J7 refusal: the next step is the Gripper (J7) guidance.
+  if (!showReady && msJ7Refused()) {
+    $('ms-next').hidden = false; setText($('ms-next'), t('ms.j7.fault'));
+  }
   const fl = $('ms-flash');
   fl.hidden = showReady || !!op || !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
   $('ms-reqs').hidden = showReady || noRestore;
