@@ -727,6 +727,9 @@ pub struct ReplayMotion {
     phase: Phase,
 }
 
+#[path = "supervisor/tick/reference/replay_step_state.rs"]
+pub(crate) mod accepted_step_state;
+
 impl ReplayMotion {
     /// Episode identifier of this replay.
     pub fn episode_str(&self) -> &str { self.episode.as_str() }
@@ -736,14 +739,6 @@ impl ReplayMotion {
 
     /// True when samples are borrowed directly from an immutable plan slot (no vector copy).
     pub fn borrows_plan_slot(&self) -> bool { matches!(self.samples, ReplaySamples::Slot { .. }) }
-
-    /// True when dropping this replay motion would free heap memory.
-    pub fn has_heap_storage(&self) -> bool {
-        matches!(self.episode, ReplayEpisode::Owned(_))
-            || matches!(self.samples, ReplaySamples::Owned(_))
-            || self.tag.is_some()
-            || matches!(&self.phase, Phase::Approach(q) if q.polynomials.is_heap())
-    }
 
     /// Recording time reached (s): 0 during the approach.
     pub fn t_s(&self) -> f64 {

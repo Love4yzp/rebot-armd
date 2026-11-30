@@ -5,10 +5,11 @@
 
 mod gripper;
 mod reconcile;
-mod reference;
+pub(super) mod reference;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OutputAccept {
+    pub(super) feetech_release_index: Option<u64>,
     pub(super) allow_output_accepted: bool,
     pub(super) driverless_accepted: bool,
     pub(super) gravity_exiting_or_failed: bool,

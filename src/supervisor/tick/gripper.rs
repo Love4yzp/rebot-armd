@@ -22,7 +22,10 @@ impl SupervisorInner {
                 if let Some(driver) = self.read_driver_for_tick() {
                     let fresh = self.feedback_numeric_valid
                         && self.last_can_feedback_instant.is_some_and(|t| t.elapsed() < Duration::from_millis(50))
-                        && driver.is_feedback_valid();
+                        && driver.is_feedback_valid()
+                        && (!self.scheduled_feetech() || driver.fresh_joint_states_into(
+                            &[g_idx], Duration::from_millis(100), &mut [crate::model::JointState::default(); 1],
+                        ));
                     let caps = driver.capabilities();
                     let pf = driver.pos_force().gripper_pos_force_info().filter(|info| info.joint == g_idx);
                     (fresh, caps.torque_feedback, caps.load_feedback, pf)

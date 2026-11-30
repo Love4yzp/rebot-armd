@@ -14,6 +14,7 @@ impl SupervisorInner {
         now_fn: &mut dyn FnMut() -> Instant,
     ) {
         let OutputAccept {
+            feetech_release_index,
             allow_output_accepted,
             driverless_accepted,
             gravity_exiting_or_failed,
@@ -210,9 +211,12 @@ impl SupervisorInner {
                 }
             } else if let Some(settle) = self.unload_settle.as_mut() {
                 settle.pending_s += servo_dt;
-                settle.held_s = 0.0;
-                settle.held_since_s = None;
-                settle.samples.clear();
+                let skipped = feetech_release_index.is_some_and(|index| index % 2 != 0);
+                if !skipped || self.output_suspended {
+                    settle.held_s = 0.0;
+                    settle.held_since_s = None;
+                    settle.samples.clear();
+                }
             }
         }
 
@@ -284,7 +288,14 @@ impl SupervisorInner {
 
         // Settle and action completion require an accepted output on both tracking-on and
         // tracking-off paths so deferred releases never finalize an action early.
-        self.reconcile_action(servo_dt, tick_output_accepted, tick_now);
+        let settle_dt = if feetech_release_index.is_some() {
+            super::reference::accepted_step::SERVED_INTERVAL
+        } else {
+            servo_dt
+        };
+        let settle_accepted = tick_output_accepted && (self.quintic_settle.is_none()
+            || self.feetech_native_fresh(Duration::from_millis(100)));
+        self.reconcile_action(settle_dt, settle_accepted, tick_now);
         self.expire_motion_limit();
     }
 }

@@ -385,6 +385,7 @@ impl SupervisorInner {
             tool_commissioning_confirmed_at: None,
             tool_commissioning_revision: 1,
             pending_rx_poll: PendingRxPoll::default(),
+            feetech_motion_baseline: None,
             active_tx_cutoff: None,
             stop_requests: None,
             detached: false,

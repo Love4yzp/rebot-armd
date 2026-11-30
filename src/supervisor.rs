@@ -696,6 +696,7 @@ pub struct SupervisorInner {
     pub tool_commissioning_revision: u64,
     /// Single-pass Step-2 hardware poll state consumed once by `tick_control` in the same release.
     pub(crate) pending_rx_poll: PendingRxPoll,
+    feetech_motion_baseline: Option<tick::reference::accepted_step::MotionBaseline>,
     /// Active per-tick TX cutoff installed for the current control output pass (`None` outside tick).
     pub(crate) active_tx_cutoff: Option<EffectiveTxCutoff>,
     /// Authorized-stop generations wired into `estop_gate()` when owned by an RT executor.
@@ -1187,6 +1188,7 @@ impl SupervisorInner {
         } else {
             None
         };
+        self.begin_feetech_motion_release(rx.feetech_schedule);
         let invalid_feedback = rx.invalid_feedback;
         let driver_torque_lost = rx.driver_torque_lost;
         let driver_enable_confirmed_ok = rx.driver_enable_confirmed_ok;
@@ -1371,8 +1373,10 @@ impl SupervisorInner {
         if !dt_raw.is_finite() || dt_raw <= 0.0 || dt_raw > 0.25 {
             self.reset_table_stillness();
         }
+        let table_feedback_age = Duration::from_millis(250);
         let is_still_sample = self.feedback_numeric_valid
-            && (self.driver.is_none() || (self.hardware_feedback_fresh(Duration::from_millis(250)) && hw_rx))
+            && (self.driver.is_none() || (self.hardware_feedback_fresh(table_feedback_age) && hw_rx))
+            && self.feetech_native_fresh(table_feedback_age)
             && self.active_trajectory.is_none()
             && self.servo_target.is_none()
             && self.commanded_velocities.iter().all(|v| v.abs() <= 1e-3)
@@ -1760,10 +1764,10 @@ impl SupervisorInner {
         let output_tx_cap_expired = output_tx_cap_outcome == DriverTxCapOutcome::Expired;
         self.active_tx_cutoff = tx_cutoff;
         let mut deferred_done: Option<DeferredActionDone> = None;
-        let tick::RefStep {
-            reference_stepped,
-            time_scale,
-        } = self.tick_step_reference(servo_dt, dt, driver_feedback_ok, &mut deferred_done);
+        let (tick::RefStep { reference_stepped, time_scale }, mut candidate) =
+            self.tick_reference_for_release(
+                rx.feetech_schedule, servo_dt, dt, driver_feedback_ok, &mut deferred_done,
+            );
 
         let feedback_fresh = self.feedback_numeric_valid && bus_feedback_fresh;
         if self.driver.is_some() && self.is_torqued {
@@ -2115,7 +2119,9 @@ impl SupervisorInner {
                 && !matches!(self.safety.state(), SafetyState::EStop)
                 && (self.tracking.fallback_ramp.is_some() || self.tracking.holding_fallback_pose);
 
-            if (is_stopped_or_failed_hold && !has_fallback_ramp) || pending_disable_hold {
+            if let Some(hold) = self.service_feetech_isolated_hold(rx.feetech_schedule, servo_dt, gravity_output_enabled) {
+                tick_output = hold;
+            } else if (is_stopped_or_failed_hold && !has_fallback_ramp) || pending_disable_hold {
                 self.tracking.invalidate();
                 if self.stopped_hold_eligible() {
                     if self.driver.is_some() {
@@ -2489,27 +2495,9 @@ impl SupervisorInner {
                         self.tracking.holding_fallback_pose = keep_fallback;
                     }
                     if self.driver.is_some() {
-                        // built in the tick's scratch (no allocation)
-                        let mut targets = std::mem::take(&mut self.scratch.targets);
-                        targets.clear();
-                        targets.extend(self
-                            .commanded_positions
-                            .iter()
-                            .zip(self.commanded_velocities.iter())
-                            .enumerate()
-                            .map(|(i, (&p, &v))| JointTarget {
-                                position: p,
-                                velocity: Some(v),
-                                torque: if gravity_output_enabled {
-                                    self.gravity_torques_ramped.get(i).copied()
-                                } else {
-                                    Some(0.0)
-                                },
-                                kp: None,
-                                kd: None,
-                            }));
-                        self.scratch.targets = targets;
-                        tick_output = self.write_output_scratch(servo_dt);
+                        tick_output = self.write_untracked_output(
+                            rx.feetech_schedule, candidate.as_mut(), servo_dt, gravity_output_enabled,
+                        );
                         if matches!(tick_output, TickOutput::Complete { .. }) {
                             allow_output_accepted = true;
                         }
@@ -2772,10 +2760,12 @@ impl SupervisorInner {
                 }
             }
         }
+        self.reconcile_feetech_step(rx.feetech_schedule, candidate, &tick_output, &mut deferred_done);
         self.tick_reconcile_output(
             servo_dt,
             tick_output,
             tick::OutputAccept {
+                feetech_release_index: rx.feetech_schedule.map(|release| release.index),
                 allow_output_accepted,
                 driverless_accepted,
                 gravity_exiting_or_failed,
