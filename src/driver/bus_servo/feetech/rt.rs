@@ -12,7 +12,9 @@ use crate::protocol::feetech;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::transport::{BoundedIoError, Transport};
 
+use super::line_shapes::EchoMode;
 use super::line_types::{FenceSources, RxSinkBuf, Tx, TxClass, TxFence, TxRefusal};
+use super::rt_dispatch::query_tx_class;
 use super::torque_sequence::TorqueSequence;
 
 const MAX_TX: u16 = 3;
@@ -57,20 +59,20 @@ impl Transition {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PositionAuthority {
+pub(super) enum PositionAuthority {
     Unverified,
     Ready,
     AwaitingReadback { deadline: Instant },
 }
 
 pub(in crate::driver::bus_servo) struct FeetechRt {
-    position_authority: [PositionAuthority; MAX_DOF],
-    torque_status: [u8; MAX_DOF],
+    pub(super) position_authority: [PositionAuthority; MAX_DOF],
+    pub(super) torque_status: [u8; MAX_DOF],
     pub(in crate::driver::bus_servo) active: bool,
-    sequence: TorqueSequence,
+    pub(super) sequence: TorqueSequence,
     read_active: bool,
     next_torque_poll: Option<Instant>,
-    relock_written: Option<usize>,
+    pub(super) relock_written: Option<usize>,
     pose_owed: bool,
     pub(in crate::driver::bus_servo) enable_dispatched: bool,
     transition: Option<Transition>,
@@ -132,6 +134,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.line.finish_exchange(false);
         self.line.set_hold_owed(false);
+        self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
         self.rt = FeetechRt::new();
         self.rt.active = active;
         if active {
@@ -215,57 +218,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.line.pump_rt(&mut frames)
         };
         for frame in frames.as_slice().iter().filter(|frame| frame.attributed) {
-            if frame.request_register == Some(feetech::REG_TORQUE_ENABLE) {
-                if let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) {
-                    self.rt.torque_status[axis] = frame.error;
-                    self.motor_status[axis] = frame.error;
-                    self.rt.sequence.record(
-                        axis,
-                        &frame.params[..usize::from(frame.params_len)],
-                        frame.rx_at,
-                    );
-                    // Surplus data can invalidate positive evidence, but must
-                    // never undo a withdrawal of position authority.
-                    let raw = frame.params[0];
-                    if raw == 0 {
-                        self.rt.position_authority[axis] = PositionAuthority::Unverified;
-                    }
-                    if raw == 0 && self.reported_enable[axis] == Some(1) {
-                        self.reported_torque_loss_sample_seq =
-                            self.reported_torque_loss_sample_seq.wrapping_add(1).max(1);
-                    }
-                    if raw <= 1 && self.reported_enable[axis] == Some(1 - raw) {
-                        self.reported_enable[axis] = None;
-                        self.last_enable_confirmed[axis] = None;
-                    }
-                }
-            } else if frame.request_register == Some(feetech::REG_LOCK)
-                && frame.error == 0
-                && frame.params_len == 1
-                && frame.params[0] == 1
-            {
-                if let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) {
-                    self.relock_mask &= !(1 << axis);
-                    self.rt.relock_written = None;
-                }
-            } else if frame.request_register == Some(feetech::REG_PRESENT_POSITION)
-                && frame.params_len == 8
-            {
-                let mut params = [0; 8];
-                params.copy_from_slice(&frame.params[..8]);
-                self.apply_decoded_position_reply(
-                    frame.id,
-                    frame.error,
-                    &params,
-                    frame.rx_at,
-                    frame.req_started_at,
-                );
-                // Keep the release's torque-read status available when a pose
-                // exchange follows it in the same release.
-                if let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) {
-                    self.motor_status[axis] |= self.rt.torque_status[axis];
-                }
-            }
+            self.rt_apply_attributed_frame(frame);
         }
         let invalid = result.as_ref().map_or(true, |out| out.saw_surplus);
         let drained = result.as_ref().is_ok_and(|out| out.saw_empty);
@@ -631,15 +584,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             expected_stop_stamp: Some(self.rt.release_stamp),
             ..TxFence::NONE
         };
-        let torque = register == feetech::REG_TORQUE_ENABLE;
-        let class = if torque {
-            TxClass::TorqueRead
-        } else {
-            TxClass::Read
-        };
+        let class = query_tx_class(register, len);
         let deadline = self.rt.transition.map(|job| job.expires);
         let tx = self.rt_submit(class, &packet[..used], fence, None, deadline, true);
-        if register == feetech::REG_TORQUE_ENABLE {
+        if class == TxClass::TorqueRead {
             match tx {
                 Tx::Proven { at } => {
                     if self.rt.sequence.attempt(at, mask) != Some(len) {
@@ -1131,6 +1079,10 @@ fn ignore_deferral(reason: TxRefusal) -> Result<(), ArmDriverError> {
         TxRefusal::Fence | TxRefusal::Io(BoundedIoError::Fenced) => {
             Err(ArmDriverError::EstopInhibited)
         }
+        TxRefusal::ByteCeilingExceeded { .. } => Err(ArmDriverError::ProtocolStatic(
+            "FEETECH_EXCHANGE_BYTE_CEILING",
+        )),
+        TxRefusal::InvalidShape(code) => Err(ArmDriverError::ProtocolStatic(code)),
         TxRefusal::Io(BoundedIoError::QueueNotEmpty | BoundedIoError::BudgetExhausted) => Ok(()),
         TxRefusal::Io(err) => Err(serial_io(err)),
         _ => Ok(()),
@@ -1166,6 +1118,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
 
     fn begin_release(&mut self, mut io: ReleaseIo) {
         self.rt_set_mode(true);
+        self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
         self.rt.release_stamp = self.current_stop_stamp();
         self.rt.torque_status.fill(0);
         self.rt.target_sent = 0;

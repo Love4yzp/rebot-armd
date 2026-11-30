@@ -1,0 +1,88 @@
+//! Narrow TX class selection and exact kind/address/length RX sink dispatch for Feetech RT.
+
+use std::time::Instant;
+
+use crate::driver::FeetechArmDriver;
+use crate::protocol::feetech;
+use crate::transport::Transport;
+
+use super::line_shapes::ExchangeKind;
+use super::line_types::{RxFrame, TxClass};
+use super::rt::PositionAuthority;
+use super::torque_sequence::LENGTHS;
+
+pub(super) fn query_tx_class(register: u8, len: u8) -> TxClass {
+    match (register, len) {
+        (feetech::REG_TORQUE_ENABLE, 1) => TxClass::AuthorityRead,
+        (feetech::REG_TORQUE_ENABLE, len) if LENGTHS.contains(&len) => TxClass::TorqueRead,
+        (feetech::REG_PRESENT_POSITION, 2) => TxClass::PoseRead,
+        (feetech::REG_PRESENT_POSITION, 8) => TxClass::AncillaryRead,
+        _ => TxClass::Read,
+    }
+}
+
+impl<T: Transport> FeetechArmDriver<T> {
+    /// Dispatch an attributed frame only on exact `(tx_class, exchange_kind, request_register,
+    /// params_len)` and requested ID membership; never falls through to register-only dispatch.
+    pub(super) fn rt_apply_attributed_frame(&mut self, frame: &RxFrame) {
+        if !frame.attributed || frame.target_index.is_none() { return; }
+        let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) else { return; };
+        match (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len) {
+            (Some(TxClass::TorqueRead), Some(ExchangeKind::TorqueRead), Some(feetech::REG_TORQUE_ENABLE), len) if LENGTHS.contains(&len) => {
+                self.rt.torque_status[axis] = frame.error;
+                self.motor_status[axis] = frame.error;
+                if !frame.late { self.rt.sequence.record(axis, &frame.params[..usize::from(frame.params_len)], frame.rx_at); }
+                self.rt_apply_torque_withdrawal(axis, frame.params[0]);
+            }
+            (Some(TxClass::AuthorityRead), Some(ExchangeKind::AuthorityRead), Some(feetech::REG_TORQUE_ENABLE), 1) => {
+                self.rt.torque_status[axis] = frame.error;
+                self.motor_status[axis] = frame.error;
+                self.rt_apply_torque_withdrawal(axis, frame.params[0]);
+            }
+            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
+                if frame.late { self.motor_status[axis] |= frame.error; }
+                else { self.rt_apply_pose2_reply(axis, frame.error, [frame.params[0], frame.params[1]], frame.rx_at, frame.req_started_at); }
+            }
+            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
+                if frame.late { self.motor_status[axis] |= frame.error; } else {
+                    let mut params = [0; 8];
+                    params.copy_from_slice(&frame.params[..8]);
+                    self.apply_decoded_position_reply(frame.id, frame.error, &params, frame.rx_at, frame.req_started_at);
+                    self.motor_status[axis] |= self.rt.torque_status[axis];
+                }
+            }
+            (Some(TxClass::Read), Some(ExchangeKind::LockRead), Some(feetech::REG_LOCK), 1) if !frame.late && frame.error == 0 && frame.params[0] == 1 => {
+                self.relock_mask &= !(1 << axis);
+                self.rt.relock_written = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn rt_apply_torque_withdrawal(&mut self, axis: usize, raw: u8) {
+        if raw == 0 { self.rt.position_authority[axis] = PositionAuthority::Unverified; }
+        if raw == 0 && self.reported_enable[axis] == Some(1) {
+            self.reported_torque_loss_sample_seq = self.reported_torque_loss_sample_seq.wrapping_add(1).max(1);
+        }
+        if raw <= 1 && self.reported_enable[axis] == Some(1 - raw) {
+            self.reported_enable[axis] = None;
+            self.last_enable_confirmed[axis] = None;
+        }
+    }
+
+    fn rt_apply_pose2_reply(&mut self, axis: usize, error: u8, bytes: [u8; 2], rx_at: Instant, req_started_at: Option<Instant>) {
+        let raw_pos = feetech::decode_present_position(u16::from_le_bytes(bytes));
+        let default_calib = feetech::FeetechJointCalib::default();
+        let pos_rad = self.config.joints.get(axis).unwrap_or(&default_calib).steps_to_rad(raw_pos);
+        if !pos_rad.is_finite() { return; }
+        self.cached_raw_steps[axis] = raw_pos;
+        self.cached_states[axis].position = pos_rad;
+        self.motor_status[axis] = error | self.rt.torque_status[axis];
+        self.last_feedback_instant[axis] = Some(req_started_at.unwrap_or(rx_at));
+        self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
+    }
+
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn testing_apply_attributed_frame(&mut self, frame: &RxFrame) { self.rt_apply_attributed_frame(frame); }
+}

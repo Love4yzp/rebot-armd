@@ -205,3 +205,79 @@ fn bounded_read_checks_fence_again_after_wait_before_consuming_rx() {
     );
     assert_eq!(buffer, [0x5a]);
 }
+
+#[cfg(feature = "testing")]
+#[test]
+fn pty_line_enforces_goal_echo_interlock_and_62b_pose_ceiling() {
+    use armd::driver::rt_contract::ReleaseIo;
+    use armd::protocol::feetech::testing_line::{
+        ClosureOutcome, EchoMode, FenceSources, Line, PumpBudget, RxSinkBuf, Tx, TxClass, TxFence,
+        TxRefusal, TxRequest, DEFAULT_BYTE_CEILING,
+    };
+    use armd::protocol::feetech::{
+        build_sync_read, build_sync_write_positions, calculate_checksum, REG_PRESENT_POSITION,
+        REG_TORQUE_ENABLE,
+    };
+
+    let (mut master, serial) = pty_serial_pair();
+    let mut line = Line::new(serial);
+    line.set_echo_mode(EchoMode::Required);
+    line.set_strict_byte_gate(true);
+    let (srcs, ids) = (FenceSources::default(), [1u8, 2, 3, 4, 5, 6]);
+    let goal = build_sync_write_positions(&ids.map(|id| (id, 2048u16))).unwrap();
+    let pose = build_sync_read(&ids, REG_PRESENT_POSITION, 2).unwrap();
+    let bad98 = build_sync_read(&ids, REG_PRESENT_POSITION, 8).unwrap();
+    let ret = build_sync_read(&ids, REG_TORQUE_ENABLE, 2).unwrap();
+    let mk_req = |class, reply| TxRequest {
+        class, expect_reply: reply, tx_deadline: Instant::now() + Duration::from_millis(500),
+        close_deadline: Some(Instant::now() + Duration::from_secs(1)),
+        positive_window: reply.then_some(Duration::from_millis(500)),
+        reply_window: reply.then_some(Duration::from_millis(800)), min_close_reserve: Duration::from_millis(5),
+    };
+    let read_exact_pty = |m: &mut File, out: &mut [u8]| {
+        let mut got = 0;
+        while got < out.len() { assert!(master_readable(m, 200)); got += m.read(&mut out[got..]).unwrap(); }
+    };
+
+    let now = Instant::now();
+    line.begin_release(ReleaseIo { release_seq: 1, tx_cutoff: now + Duration::from_secs(1), rx_remaining: 64, tx_remaining: 3 });
+    let mut sink = RxSinkBuf::new(now);
+    assert!(line.pump_bounded(PumpBudget { max_probes: 4, deadline: now + Duration::from_millis(20), allow_bounded_wait: false }, &mut sink, &mut || true).unwrap().saw_empty);
+
+    // Pre-TX 62 B gate & retired 0x28/2 emit zero bytes on the PTY.
+    assert_eq!(line.tx_exchange(mk_req(TxClass::AncillaryRead, true), &bad98, &TxFence::NONE, &srcs).tx, Tx::NotSent(TxRefusal::ByteCeilingExceeded { bytes: 98, ceiling: DEFAULT_BYTE_CEILING }));
+    assert_eq!(line.tx_exchange(mk_req(TxClass::AuthorityRead, true), &ret, &TxFence::NONE, &srcs).tx, Tx::NotSent(TxRefusal::InvalidShape("FEETECH_RETIRED_SHAPE_0X28_2")));
+    assert!(!master_readable(&master, 10));
+
+    // Send 26 B goal; without echo drain (even on next release), 62 B PoseRead fails with EchoPending + 0 PTY bytes.
+    assert!(matches!(line.tx_exchange(mk_req(TxClass::Hold, false), &goal, &TxFence::NONE, &srcs).tx, Tx::Proven { .. }));
+    let mut sent = [0u8; 26];
+    read_exact_pty(&mut master, &mut sent);
+    assert_eq!(sent.as_slice(), goal.as_slice());
+    line.end_release();
+    line.begin_release(ReleaseIo { release_seq: 2, tx_cutoff: Instant::now() + Duration::from_secs(1), rx_remaining: 64, tx_remaining: 3 });
+    assert_eq!(line.tx_exchange(mk_req(TxClass::PoseRead, true), &pose, &TxFence::NONE, &srcs).tx, Tx::NotSent(TxRefusal::EchoPending));
+    assert!(!master_readable(&master, 10));
+
+    // Drain exact 26 B echo + real TIOCOUTQ == 0 -> 62 B 6-ID PoseRead succeeds cleanly.
+    master.write_all(&sent).unwrap();
+    let drained = line.pump_bounded(PumpBudget { max_probes: 8, deadline: Instant::now() + Duration::from_millis(200), allow_bounded_wait: true }, &mut sink, &mut || true).unwrap();
+    assert!(drained.echo_complete && drained.saw_empty);
+    let opened = line.tx_exchange(mk_req(TxClass::PoseRead, true), &pose, &TxFence::NONE, &srcs);
+    assert!(matches!(opened.tx, Tx::Proven { .. }) && opened.total_wire_bytes == 62);
+    let mut req_rx = [0u8; 14];
+    read_exact_pty(&mut master, &mut req_rx);
+    assert_eq!(req_rx.as_slice(), pose.as_slice());
+
+    let mut wire = req_rx.to_vec();
+    for id in ids {
+        let p = (2048u16 + u16::from(id)).to_le_bytes();
+        wire.extend_from_slice(&[0xff, 0xff, id, 4, 0, p[0], p[1], calculate_checksum(id, 4, 0, &p)]);
+    }
+    assert_eq!(wire.len(), 62);
+    master.write_all(&wire).unwrap();
+    let mut psink = RxSinkBuf::new(Instant::now());
+    let pumped = line.pump_bounded(PumpBudget { max_probes: 17, deadline: Instant::now() + Duration::from_millis(300), allow_bounded_wait: true }, &mut psink, &mut || true).unwrap();
+    assert!(pumped.saw_empty && pumped.exchange_complete && psink.as_slice().len() == 6);
+    assert_eq!(line.close_exchange(Some(Instant::now() + Duration::from_millis(50))).outcome, ClosureOutcome::CleanComplete);
+}

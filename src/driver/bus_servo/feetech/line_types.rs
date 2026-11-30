@@ -6,6 +6,8 @@ use std::time::Instant;
 use crate::rt_core::urgent::{EstopGate, EstopState};
 use crate::transport::BoundedIoError;
 
+use super::line_shapes::{ExchangeKind, ValidatedExchange};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TxClass {
@@ -23,11 +25,23 @@ pub enum TxClass {
     TorqueOffProtective = 6,
     /// Length-sequenced torque-register confirmation (SYNC_READ 0x28).
     TorqueRead = 7,
+    /// Ordinary single-byte torque authority check (`SYNC_READ 0x28/1`).
+    AuthorityRead = 8,
+    /// Ordinary two-byte position/status read (`SYNC_READ 0x38/2`).
+    PoseRead = 9,
+    /// Ancillary 8-byte telemetry / grouped pose read (`SYNC_READ 0x38/8`).
+    AncillaryRead = 10,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxRefusal {
     Quarantine,
+    ExchangeOpen,
+    EchoPending,
+    QueueNotEmpty,
+    ShapeReuseGuard,
+    ByteCeilingExceeded { bytes: usize, ceiling: usize },
+    InvalidShape(&'static str),
     NoBudget,
     Fence,
     HoldOwed,
@@ -167,13 +181,23 @@ pub struct RxFrame {
     pub params: [u8; 10],
     pub params_len: u8,
     pub rx_at: Instant,
+    /// TX class of the matching open exchange, if attributed.
+    pub tx_class: Option<TxClass>,
+    /// Exact wire exchange kind of the matching open exchange, if attributed.
+    pub exchange_kind: Option<ExchangeKind>,
     /// Register targeted by the matching request, if any.
     pub request_register: Option<u8>,
-    /// Open-exchange start instant when `attributed == true`.
+    /// Expected payload length of the matching request, if attributed.
+    pub request_params_len: u8,
+    /// 0-based index of `id` in the open exchange's requested ID list when `attributed == true`.
+    pub target_index: Option<u8>,
+    /// Open-exchange start instant (pre-syscall request start) when `attributed == true`.
     pub req_started_at: Option<Instant>,
+    /// True iff `attributed == true` and `rx_at >= positive_cutoff` (diagnostic/negative only).
+    pub late: bool,
     /// True iff this frame matched the open exchange's single expected reply.
     pub attributed: bool,
-    /// True iff `Line` classified this frame as a `SurplusFrame` (closing the line & restarting L).
+    /// True iff `Line` classified this frame as a `SurplusFrame` (closing the line & restarting quiet).
     pub surplus: bool,
 }
 
@@ -186,8 +210,13 @@ impl RxFrame {
             params: [0u8; 10],
             params_len: 0,
             rx_at: now,
+            tx_class: None,
+            exchange_kind: None,
             request_register: None,
+            request_params_len: 0,
+            target_index: None,
             req_started_at: None,
+            late: false,
             attributed: false,
             surplus: false,
         }
@@ -233,62 +262,26 @@ impl RxSinkBuf {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PumpOutcome {
-    pub saw_empty: bool,
-    pub saw_surplus: bool,
+    pub saw_empty: bool, pub saw_surplus: bool, pub probes_used: u16,
+    pub budget_exhausted: bool, pub fenced: bool, pub echo_complete: bool, pub exchange_complete: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ExchangeSpec {
-    pub ids: [u8; 8],
-    pub targets: u8,
-    pub remaining: u8,
-    pub torque_read: bool,
-    pub register: Option<u8>,
-    pub params_len: u8,
-    pub started_at: Instant,
-    pub expires_at: Instant,
+    pub class: TxClass, pub kind: ExchangeKind, pub ids: [u8; 8], pub count: u8,
+    pub targets: u8, pub remaining: u8, pub timely_replied: u8, pub late_replied: u8,
+    pub register: Option<u8>, pub params_len: u8, pub started_at: Instant,
+    pub positive_cutoff: Option<Instant>, pub expires_at: Instant, pub explicit_close: bool,
 }
 
 impl ExchangeSpec {
-    pub fn from_request(
-        packet: &[u8],
-        started_at: Instant,
-        expires_at: Instant,
-        torque_read: bool,
-    ) -> Option<Self> {
-        use super::table::{BROADCAST_ID, INST_PING, INST_READ, INST_SYNC_READ, INST_WRITE};
-
-        let id = packet[2];
-        let params = &packet[5..packet.len() - 1];
-        let single = [id];
-        let (ids, register, params_len) = match (packet[4], params) {
-            (INST_PING, []) if id < BROADCAST_ID => (&single[..], None, 0),
-            (INST_WRITE, [reg, _, ..]) if id < BROADCAST_ID => (&single[..], Some(*reg), 0),
-            (INST_READ, [reg, len]) if id < BROADCAST_ID => (&single[..], Some(*reg), *len),
-            (INST_SYNC_READ, [reg, len, ids @ ..]) if id == BROADCAST_ID => (ids, Some(*reg), *len),
-            _ => return None,
-        };
-        if params_len > 10 || ids.is_empty() || ids.len() > 8 {
-            return None;
+    pub fn from_validated(v: ValidatedExchange, started_at: Instant, positive_cutoff: Option<Instant>, expires_at: Instant, explicit_close: bool) -> Self {
+        Self {
+            class: v.class, kind: v.kind, ids: v.ids, count: v.count, targets: v.targets, remaining: v.targets,
+            timely_replied: 0, late_replied: 0, register: v.register, params_len: v.params_len,
+            started_at, positive_cutoff, expires_at, explicit_close,
         }
-        let mut expected = [0; 8];
-        for (index, &servo) in ids.iter().enumerate() {
-            if servo >= BROADCAST_ID || ids[..index].contains(&servo) {
-                return None;
-            }
-            expected[index] = servo;
-        }
-        let targets = ((1u16 << ids.len()) - 1) as u8;
-        Some(Self {
-            ids: expected,
-            targets,
-            remaining: targets,
-            torque_read,
-            register,
-            params_len,
-            started_at,
-            expires_at,
-        })
     }
 }

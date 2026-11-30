@@ -314,6 +314,12 @@ pub fn parse_response_ref(buf: &[u8]) -> Result<(FeetechPacketRef<'_>, usize), F
     ))
 }
 
+/// Maximum echo + response bytes for a `SYNC_READ` of `id_count` servos and `data_len` payload bytes.
+#[inline]
+pub const fn sync_read_exchange_bytes(id_count: usize, data_len: u8) -> usize {
+    8 + id_count * (7 + data_len as usize)
+}
+
 /// Zero-allocation `SYNC_READ` builder writing directly into a caller-owned slice, returning the
 /// written packet byte length.
 pub fn write_sync_read_slice(
@@ -653,4 +659,18 @@ pub fn feetech_error_name(status_byte: u8) -> Option<String> {
     } else {
         Some(flags.join(" | "))
     }
+}
+
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod testing_line {
+    pub use super::super::line::Line;
+    pub use super::super::line_shapes::{
+        ClosureOutcome, EchoMode, ExchangeClosure, ExchangeKind, LineTxOutcome, PumpBudget,
+        QuarantineReason, TxRequest, WriteClosure, ABSOLUTE_BYTE_CEILING, DEFAULT_BYTE_CEILING,
+        QUARANTINE_ATTEMPT_GUARD, QUARANTINE_QUIET_WINDOW, SHAPE_REUSE_GUARD,
+    };
+    pub use super::super::line_types::{
+        FenceSources, PumpOutcome, RxFrame, RxSinkBuf, Tx, TxClass, TxFence, TxRefusal,
+    };
 }

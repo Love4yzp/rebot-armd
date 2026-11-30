@@ -609,3 +609,6 @@ fn contradicting_on_revokes_disarm_before_its_exchange_drains() {
     }
     panic!("fixture never delivered a contradictory torque reply");
 }
+
+#[cfg(feature = "testing")]
+mod line_a1;
