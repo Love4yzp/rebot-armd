@@ -157,7 +157,7 @@ pub(super) fn run(
     let period = Duration::from_millis(cli.period_ms);
     let (mut allocs, mut frees) = (0, 0);
     {
-        let _priority = cli.rt_fifo.then(ReleasePriority::raise);
+        let _priority = cli.rt_fifo.then(|| ReleasePriority::raise(cli.rt_prio));
         let mut next_release = Instant::now() + period;
         for _ in 0..cli.iters {
             if !period.is_zero() {

@@ -154,6 +154,7 @@ struct Cli {
     warmup: usize,
     period_ms: u64,
     rt_fifo: bool,
+    rt_prio: u32,
     case_filter: Option<String>,
     trial: sweep_trial::Overrides,
 }
@@ -164,6 +165,7 @@ fn parse_cli() -> Cli {
         warmup: 20,
         period_ms: 0,
         rt_fifo: false,
+        rt_prio: 70,
         case_filter: None,
         trial: sweep_trial::Overrides::default(),
     };
@@ -190,6 +192,13 @@ fn parse_cli() -> Cli {
                     .expect("--period-ms requires a non-negative integer");
             }
             "--rt-fifo" => cli.rt_fifo = true,
+            "--rt-prio" => {
+                cli.rt_prio = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (1..79).contains(n))
+                    .expect("--rt-prio requires an integer from 1 to 78");
+            }
             "--shared-sweep-cap" => cli.trial.shared = Some(parse_budget(&mut args, &arg)),
             "--braking-reserve" => cli.trial.reserve = Some(parse_budget(&mut args, &arg)),
             "--quick" => {
@@ -202,8 +211,9 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--rt-fifo] [--case SUBSTR] [--shared-sweep-cap N] [--braking-reserve N]"
+                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--rt-fifo] [--rt-prio N] [--case SUBSTR] [--shared-sweep-cap N] [--braking-reserve N]"
                 );
+                eprintln!("FIFO priority defaults to 70 and accepts 1 through 78.");
                 eprintln!("Sweep overrides enable sweep_cap_trial. Omitted values use the shipped per-size caps.");
                 std::process::exit(0);
             }
@@ -1038,7 +1048,7 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
             let mut releases: Vec<_> = (0..(cli.iters - first).min(RELEASE_BATCH_SIZE))
                 .map(|_| production::PreparedRelease::new(fx))
                 .collect();
-            let _priority = cli.rt_fifo.then(ReleasePriority::raise);
+            let _priority = cli.rt_fifo.then(|| ReleasePriority::raise(cli.rt_prio));
             let mut next_release = Instant::now() + period;
             for release in &mut releases {
                 if cli.period_ms > 0 {

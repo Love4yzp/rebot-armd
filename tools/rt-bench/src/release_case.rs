@@ -78,7 +78,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
         let mut releases: Vec<_> = (0..(cli.iters - first).min(BATCH))
             .map(|_| faithful::Prepared::new(fx))
             .collect();
-        let _priority = cli.rt_fifo.then(ReleasePriority::raise);
+        let _priority = cli.rt_fifo.then(|| ReleasePriority::raise(cli.rt_prio));
         let mut next_release = Instant::now() + period;
         for release in &mut releases {
             if !period.is_zero() {

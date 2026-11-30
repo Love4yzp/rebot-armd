@@ -38,10 +38,19 @@ impl ReleasePriority {
         // sched_attr buffer of the size supplied to the syscall.
         let rc = unsafe { libc::syscall(libc::SYS_sched_getattr, 0, &mut saved, size, 0) };
         if rc != 0 {
-            panic!(
-                "read benchmark thread scheduler: {}",
-                std::io::Error::last_os_error()
-            );
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOSYS) {
+                saved = unsafe { std::mem::zeroed() };
+                saved.size = size;
+                saved.sched_policy = libc::SCHED_OTHER as u32;
+                // Establish normal priority before setup when the inherited
+                // scheduler cannot be inspected.
+                Self::set(&saved).unwrap_or_else(|error| {
+                    panic!("set benchmark thread to normal priority: {error}");
+                });
+            } else {
+                panic!("read benchmark thread scheduler: {error}");
+            }
         }
         assert_eq!(
             saved.sched_policy,
@@ -57,32 +66,37 @@ impl ReleasePriority {
         Self::normal();
     }
 
-    pub(super) fn raise() -> Self {
+    pub(super) fn raise(priority: u32) -> Self {
         let saved = Self::normal();
-        let mut fifo: libc::sched_param = unsafe { std::mem::zeroed() };
-        fifo.sched_priority = 79;
-        // SAFETY: PID 0 is the calling thread and fifo is initialized.
-        if unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &fifo) } != 0 {
-            panic!(
-                "enable FIFO for benchmark samples: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        let fifo = libc::sched_attr {
+            size: saved.size,
+            sched_policy: libc::SCHED_FIFO as u32,
+            sched_priority: priority,
+            ..unsafe { std::mem::zeroed() }
+        };
+        Self::set(&fifo).unwrap_or_else(|error| {
+            panic!("enable FIFO for benchmark samples: {error}");
+        });
         Self(saved)
+    }
+
+    fn set(attr: &libc::sched_attr) -> std::io::Result<()> {
+        // SAFETY: PID 0 selects the calling thread. attr is an initialized
+        // kernel sched_attr with its size set. The raw syscall bypasses
+        // sched_setscheduler, which fails with ENOSYS on the SG2002.
+        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, attr, 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
 impl Drop for ReleasePriority {
     fn drop(&mut self) {
-        // SAFETY: PID 0 is the calling thread and the saved attributes have the
-        // layout and size used for sched_getattr on this same thread.
-        let rc = unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &self.0, 0) };
-        if rc != 0 {
-            eprintln!(
-                "restore benchmark thread scheduler: {}",
-                std::io::Error::last_os_error()
-            );
+        if let Err(error) = Self::set(&self.0) {
+            eprintln!("restore benchmark thread scheduler: {error}");
             std::process::exit(1);
         }
     }
@@ -97,7 +111,7 @@ impl ReleasePriority {
         panic!("--rt-fifo requires Linux");
     }
 
-    pub(super) fn raise() -> Self {
+    pub(super) fn raise(_priority: u32) -> Self {
         Self::require_normal();
         unreachable!()
     }
