@@ -875,6 +875,22 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         Ok(())
     }
 
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<192>) -> bool {
+        use core::fmt::Write;
+        for (i, &status) in self.motor_status.iter().enumerate() {
+            if status == 0 || self.is_benign_gripper_overload(i, status) {
+                continue;
+            }
+            let id = self.servo_ids.get(i).copied().unwrap_or(0);
+            let _ = write!(out, "Hardware fault: Feetech joint {i} (ID {id}) fault 0x{status:02X}: ");
+            if !feetech::feetech_error_name_into(status, out) {
+                let _ = write!(out, "0x{status:02X}");
+            }
+            return true;
+        }
+        false
+    }
+
     fn clear_fault_disables_joints(&self) -> Vec<usize> {
         self.motor_status
             .iter()

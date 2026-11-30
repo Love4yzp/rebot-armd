@@ -633,33 +633,37 @@ pub fn feetech_error_name(status_byte: u8) -> Option<String> {
     if status_byte == 0 {
         return None;
     }
-    let mut flags = Vec::new();
-    if (status_byte & 0x01) != 0 {
-        flags.push("Voltage".to_string());
-    }
-    if (status_byte & 0x02) != 0 {
-        flags.push("Sensor".to_string());
-    }
-    if (status_byte & 0x04) != 0 {
-        flags.push("Overtemperature".to_string());
-    }
-    if (status_byte & 0x08) != 0 {
-        flags.push("Overcurrent".to_string());
-    }
-    if (status_byte & 0x20) != 0 {
-        flags.push("Overload".to_string());
+    let mut name = String::new();
+    let _ = feetech_error_name_into(status_byte, &mut name);
+    Some(name)
+}
+
+/// Writes the same status name as [`feetech_error_name`] into caller-owned storage.
+pub(crate) fn feetech_error_name_into(status_byte: u8, out: &mut impl core::fmt::Write) -> bool {
+    if status_byte == 0 { return false; }
+    let mut first = true;
+    for (mask, name) in [
+        (0x01, "Voltage"),
+        (0x02, "Sensor"),
+        (0x04, "Overtemperature"),
+        (0x08, "Overcurrent"),
+        (0x20, "Overload"),
+    ] {
+        if status_byte & mask != 0 {
+            if !first { let _ = out.write_str(" | "); }
+            let _ = out.write_str(name);
+            first = false;
+        }
     }
     let known_mask = 0x01 | 0x02 | 0x04 | 0x08 | 0x20;
     let unknown = status_byte & !known_mask;
     if unknown != 0 {
-        flags.push(format!("Error(0x{:02X})", unknown));
+        if !first { let _ = out.write_str(" | "); }
+        let _ = core::fmt::write(out, format_args!("Error(0x{:02X})", unknown));
     }
-    if flags.is_empty() {
-        None
-    } else {
-        Some(flags.join(" | "))
-    }
+    true
 }
+
 
 #[cfg(feature = "testing")]
 #[doc(hidden)]

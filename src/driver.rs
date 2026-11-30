@@ -1131,6 +1131,17 @@ pub trait ArmDriver: Send {
         Ok(())
     }
 
+    /// Writes a hardware-fault description into bounded storage on the RT path.
+    /// Drivers with an allocating legacy error formatter should override this method.
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<192>) -> bool {
+        if let Err(err) = self.check_hardware_status() {
+            err.write_bounded(out);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reset internal fault state flags when clearing safety faults
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> {
         Ok(())

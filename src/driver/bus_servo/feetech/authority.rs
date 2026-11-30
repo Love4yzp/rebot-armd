@@ -475,7 +475,13 @@ impl<T: Transport> FeetechArmDriver<T> {
             } else {
                 self.rt.authority.idle_torque_reads -= 1;
             }
+            if self.rt.pending() {
+                return Ok(());
+            }
         }
+        // Disarmed recovery needs concurrent freshness of Off and rest evidence.
+        // Each read closes before the next intake and shares the slot cutoff
+        // and the Line's remaining release budget.
         let sources = FenceSources {
             abort_flag: self.abort_flag.as_deref(), estop_state: self.estop_state.as_deref(),
             estop_gate: self.estop_gate.as_ref(), ..FenceSources::default()

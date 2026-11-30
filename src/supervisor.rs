@@ -1511,7 +1511,8 @@ impl SupervisorInner {
                     let hw_err = if !self.safety.has_latched_fault_code(FaultCode::HardwareFault)
                         || !self.safety.has_latched_fault_kind(crate::safety::FaultKind::Other)
                     {
-                        driver.check_hardware_status().err()
+                        let mut detail = crate::safety::BoundedText::<192>::empty();
+                        driver.hardware_fault_detail_bounded(&mut detail).then_some(detail)
                     } else {
                         None
                     };
@@ -1557,7 +1558,7 @@ impl SupervisorInner {
                         crate::safety::FaultKind::Other,
                         crate::safety::FaultDetail::formatted(FaultCode::HardwareFault, |buf| {
                             if let Some(ref e) = hw_err {
-                                e.write_bounded(buf);
+                                buf.push_str(e.as_str());
                             } else {
                                 buf.push_str("Hardware motor fault");
                             }

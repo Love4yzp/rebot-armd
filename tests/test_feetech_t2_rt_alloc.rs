@@ -137,6 +137,7 @@ struct RegisterBus {
     read_chunk: Option<usize>,
     scheduled_trace: [(u8, u8, u8, usize); 4],
     scheduled_trace_len: Option<usize>,
+    recovery_cutoff: Option<Instant>,
 }
 
 impl RegisterBus {
@@ -176,6 +177,7 @@ impl RegisterBus {
             read_chunk: None,
             scheduled_trace: [(0, 0, 0, 0); 4],
             scheduled_trace_len: None,
+            recovery_cutoff: None,
         };
         for regs in &mut bus.regs {
             regs[usize::from(REG_PRESENT_POSITION_L)..][..2]
@@ -395,6 +397,10 @@ impl Transport for Bus {
         }
         if !check() {
             return Err(BoundedIoError::Fenced);
+        }
+        if let Some(cutoff) = bus.recovery_cutoff {
+            assert!(self.clock.now() < cutoff, "recovery TX at or after cutoff");
+            assert_eq!(bus.used, 0, "recovery TX with previous exchange still on the wire");
         }
         if bus.short_register.is_some() && bus.short_register == packet.get(5).copied() {
             bus.short_register = None;
