@@ -127,6 +127,13 @@ async fn executor_motion_ack_reports_published_state() {
 }
 
 #[tokio::test]
+async fn executor_park_ack_includes_settle_allowance() {
+    let (reply, _) = executor_motion_reply("/api/v1/motion/unload", json!({})).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    assert_eq!(reply["expected_duration_s"], 2.3);
+}
+
+#[tokio::test]
 async fn motion_ack_uses_the_published_install_and_bounds_a_missing_sample() {
     use crate::rt_core::broker::BootId;
     use crate::rt_core::publish::{state_channel, PublishedOwnerMeta, RtInputs};

@@ -935,7 +935,7 @@ async fn submit_prepared_motion_executor_ws(
                 return ExecutorMotionSubmitOutcome::Ack {
                     request,
                     action_id: id.0,
-                    expected_duration_s: plan.slot.duration,
+                    expected_duration_s: kind.expected_duration(plan.slot.duration),
                     ack_guard,
                 };
             }
