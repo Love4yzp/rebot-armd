@@ -174,6 +174,7 @@ async function disableTorque({ fallback = true } = {}) {
           .catch((err) => {
             if (isCancelledErr(err)) return;
             // A banner that owns the refusal shows it (no toast): motor settings first, then the position latch.
+            if (err.code === 'MOTOR_TIMEOUT_UNSET') { msFlashNotRun(); return; } // motor-settings banner: "Enable did not run."
             if (msTakeRefusal(err) || piNoteRefusal(err)) return;
             toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code);
           });
