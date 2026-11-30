@@ -553,6 +553,7 @@ impl SupervisorInner {
         allow_legacy_fallback: bool,
     ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
         use crate::rt_core::ops::TorqueProgress as Rt;
+        let recovery_inhibit_mask = self.check_position_inhibit_recovery_gate(origin)?;
         let use_rt_path = self.rt_executor_owned || matches!(origin, EnableOrigin::BrokerTransition);
         let prep_res: Result<(bool, Option<f32>, bool), &'static str> = if use_rt_path {
             self.enable_prepare_rt(Some(authority))
@@ -601,13 +602,14 @@ impl SupervisorInner {
             || self.driver.is_none()
             || self.driver_supports_rt_executor_nonblocking();
         Ok(
-            match self.start_enable_reducer(
+            match self.start_enable_reducer_with_recovery(
                 origin,
                 was_torqued,
                 prev_gripper_cmd,
                 Some(authority),
                 budgeted,
                 mit_qualified,
+                recovery_inhibit_mask,
             ) {
                 EnableStepOutcome::Armed(_) => Ok(Rt::Done),
                 EnableStepOutcome::Pending { wake } => Ok(Rt::Pending { wake }),

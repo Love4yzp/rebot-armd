@@ -127,6 +127,7 @@ Each migration step lands as small, behaviour-preserving PRs. Every PR must sati
 - Route `FeetechArmDriver` target and hold output through the unified per-tick emitter, preserving single-packet `INST_SYNC_WRITE` serial batching in caller-owned fixed buffers (zero allocation).
 - **Removed special-case code:** independent position-write assembly paths in `FeetechArmDriver`.
 - **Retained:** `configure_servos` provisioning (`REG_OPERATING_MODE = 0x21` read/write/verify under `REG_LOCK`), serial TX-echo handling, and chunked `SYNC_READ` polling.
+- **RT position authority, recovery, and reporting contract:** see [feetech_position_authority.md](feetech_position_authority.md) (EN) / [feetech_position_authority.zh-CN.md](feetech_position_authority.zh-CN.md) (中文).
 
 ### Step 4: RobStride Migration
 

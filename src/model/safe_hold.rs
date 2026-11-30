@@ -46,7 +46,16 @@ pub struct SafeHoldObservation {
     pub stop_applied: u64,
     pub estop_requested: u64,
     pub estop_applied: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub inhibited_axis_mask: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub isolated_axis_mask: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub holding_unconfirmed: bool,
 }
+
+fn is_zero_u64(v: &u64) -> bool { *v == 0 }
+fn is_false(v: &bool) -> bool { !*v }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SafeHoldTorqueEvidence {

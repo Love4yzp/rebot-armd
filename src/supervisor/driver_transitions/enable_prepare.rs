@@ -17,15 +17,19 @@ impl SupervisorInner {
         }
         // Torque changes and re-arming are refused in gravity compensation: exit first.
         self.gravity_comp_servo_busy()?;
+        let recovery_inhibit_mask = self
+            .check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition)
+            .map_err(|code| SafetyError::ClearFaultRejected(code.into()))?;
         let (was_torqued, prev_gripper_cmd) = self.enable_prepare()?;
         let mit_qualified = self.config.joint_tracking.as_ref().is_some_and(|jt| jt.mit_requested());
-        let mut outcome = self.start_enable_reducer(
+        let mut outcome = self.start_enable_reducer_with_recovery(
             EnableOrigin::BrokerTransition,
             was_torqued,
             prev_gripper_cmd,
             None,
             false,
             mit_qualified,
+            recovery_inhibit_mask,
         );
         let mut first = true;
         let res = loop {
@@ -501,6 +505,30 @@ impl SupervisorInner {
             budgeted,
             false,
             mit_qualified,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_enable_reducer_with_recovery(
+        &mut self,
+        origin: EnableOrigin,
+        was_torqued: bool,
+        prev_gripper_cmd: Option<f32>,
+        authority: Option<EnableAuthority>,
+        budgeted: bool,
+        mit_qualified: bool,
+        recovery_inhibit_mask: u64,
+    ) -> EnableStepOutcome {
+        self.start_enable_reducer_inner(
+            origin,
+            was_torqued,
+            prev_gripper_cmd,
+            authority,
+            budgeted,
+            false,
+            mit_qualified,
+            recovery_inhibit_mask,
         )
     }
 
@@ -532,6 +560,7 @@ impl SupervisorInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_enable_reducer_inner(
         &mut self,
         origin: EnableOrigin,
@@ -541,16 +570,35 @@ impl SupervisorInner {
         budgeted: bool,
         retry_unverified_ranges: bool,
         mit_qualified: bool,
+        recovery_inhibit_mask: u64,
     ) -> EnableStepOutcome {
         use crate::driver::{TorqueOutcome, TorqueProgress as Drv};
+        if recovery_inhibit_mask != 0 {
+            if let Some(d) = self.driver.as_ref() {
+                let egress_res = d.read().map_or(
+                    Err("FEEDBACK_UNAVAILABLE"),
+                    |drv| self.revalidate_recovery_at_preseed_egress(&*drv, recovery_inhibit_mask),
+                );
+                if let Err(rt_code) = egress_res {
+                    return EnableStepOutcome::Failed {
+                        rt_code,
+                        message: crate::safety::BoundedText::new(rt_code),
+                        feedback_unavailable: rt_code == "FEEDBACK_UNAVAILABLE",
+                        estop_interrupted: false,
+                        timeout_unset: None,
+                    };
+                }
+            }
+        }
         let reducer = EnableReducer {
             origin,
             phase: EnableReducerPhase::Enable,
-            was_torqued,
-            prev_gripper_cmd,
+            was_torqued: if recovery_inhibit_mask != 0 { false } else { was_torqued },
+            prev_gripper_cmd: if recovery_inhibit_mask != 0 { None } else { prev_gripper_cmd },
             authority,
             budgeted,
             mit_qualified,
+            recovery_inhibit_mask,
         };
         self.torque_intent = TorqueIntent::On;
         self.enable_lifecycle = EnableLifecycle::Enabling;
@@ -847,6 +895,7 @@ impl SupervisorInner {
                 authority: None,
                 budgeted: true,
                 mit_qualified: false,
+                recovery_inhibit_mask: 0,
             }));
         }
         self.sync_detached_torque_flag();

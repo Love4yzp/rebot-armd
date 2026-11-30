@@ -168,6 +168,37 @@ impl TorqueEvidence {
     };
 }
 
+/// Bounded, zero-allocation driver snapshot of one per-axis position inhibit latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisPositionInhibit {
+    pub joint: u8,
+    pub motor_id: u16,
+    pub reason: crate::model::PositionInhibitReason,
+    pub latched_status_bits: u8,
+    pub live_status_bits: u8,
+    pub last_attributable_torque: TorqueReg,
+    pub last_torque_at: Option<Instant>,
+    pub sample_source: crate::model::TorqueSampleSource,
+    pub triggering_release: u64,
+}
+
+/// Bounded, zero-allocation driver snapshot of one isolated (silent) axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisIsolationState {
+    pub joint: u8,
+    pub motor_id: u16,
+    pub consecutive_clean_misses: u8,
+    pub last_sample_at: Option<Instant>,
+}
+
+/// Admission metrics reported by a real-time driver (e.g. Feetech goal-write closure overruns).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtAdmissionMetrics {
+    pub goal_write_overruns: u64,
+    pub goal_write_overrun_limit: Option<u64>,
+    pub max_goal_acceptance_us: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutput {
     Sent { mask: u64 },
@@ -277,6 +308,45 @@ pub trait RtDriverExt {
     /// Services stop output subject to the release allowance and the final
     /// transport authorization check.
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError>;
+
+    /// Copies active per-axis position inhibit latches into `out` (no I/O, zero heap alloc).
+    fn position_inhibits_into(&self, out: &mut [Option<AxisPositionInhibit>]) -> usize {
+        out.fill(None);
+        0
+    }
+
+    /// Bitmask of axes with an active durable position inhibit latch.
+    fn position_inhibit_mask(&self) -> u64 {
+        0
+    }
+
+    /// Copies isolated (silent) axes into `out` (no I/O, zero heap alloc).
+    fn isolated_axes_into(&self, out: &mut [Option<AxisIsolationState>]) -> usize {
+        out.fill(None);
+        0
+    }
+
+    /// Bitmask of axes currently isolated due to consecutive clean silence.
+    fn isolated_axis_mask(&self) -> u64 {
+        0
+    }
+
+    /// Optional RT admission metrics (such as goal-write closure overrun counts).
+    fn rt_admission_metrics(&self) -> Option<RtAdmissionMetrics> {
+        None
+    }
+
+    /// Revalidates recovery prerequisites at preseed egress under the same owner authority.
+    /// Returns `Ok(())` when whole-arm measured-position preseed may proceed.
+    fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Clears inhibited axes ONLY after owner-authorized whole-arm recovery confirmation
+    /// (two distinct fresh attributable On samples per axis and no intervening adverse status).
+    fn confirm_recovery_clear_inhibits(&mut self, _expected_mask: u64) -> bool {
+        false
+    }
 }
 
 impl dyn ArmDriver + '_ {

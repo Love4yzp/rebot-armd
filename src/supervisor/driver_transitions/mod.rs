@@ -1030,9 +1030,7 @@ pub enum EnableReducerPhase {
     Cancelling,
 }
 
-/// State of the single enable transition reducer shared by blocking `set_torque(true)`, RT
-/// `begin_enable_torque_transition` / `service_torque_transition`, and park `holding_after_clear`
-/// rearm (`EnableOrigin::ParkRearm`).
+/// State of the single enable transition reducer shared by `set_torque(true)`, RT transitions, and park rearm.
 #[derive(Debug, Clone, Copy)]
 pub struct EnableReducer {
     pub origin: EnableOrigin,
@@ -1042,9 +1040,10 @@ pub struct EnableReducer {
     pub authority: Option<EnableAuthority>,
     pub budgeted: bool,
     /// True iff this exact enable admission passed MIT qualification (sync `mit_gate` on legacy
-    /// or admission-bound `MitGateProof` consumed on RT executor). Only this reducer's successful
-    /// arming may set `mit.armed_ok`.
+    /// or admission-bound `MitGateProof` consumed on RT executor).
     pub mit_qualified: bool,
+    /// Non-zero when this enable is an explicit whole-arm recovery of inhibited axes.
+    pub recovery_inhibit_mask: u64,
 }
 
 /// Result of one step of the unified enable reducer (stack-only, 0 heap allocs on RT).

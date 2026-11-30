@@ -42,6 +42,7 @@ mod shutdown_park;
 mod diagnostics;
 mod shutdown;
 mod safe_hold_route;
+pub(crate) mod position_inhibit;
 pub(crate) use safe_hold_route::SafeHoldStopReceipts;
 mod ws_lease;
 mod ws_torque;
@@ -49,8 +50,7 @@ mod j7_output;
 mod hardware_poll;
 mod tick_io;
 mod tick;
-/// Broker side of the servo, teleop and policy latest-target path (track D); the WS loop
-/// and the policy runner submit through it once they route through the mailbox.
+/// Broker side of the servo, teleop and policy latest-target path (track D).
 pub use streams::targets;
 pub use driver_transitions::{
     run_with_panic_deadline_observer, EnableLifecycle, PanicDisableOutcome, TorqueIntent,

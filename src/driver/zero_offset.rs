@@ -748,4 +748,34 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
             inner.rt_ext_mut().expect("RT adapter").write_stop_hold(motor_hold)
         })
     }
+
+    fn position_inhibits_into(&self, out: &mut [Option<rt_contract::AxisPositionInhibit>]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.position_inhibits_into(out))
+    }
+
+    fn position_inhibit_mask(&self) -> u64 {
+        self.inner.rt_ext().map_or(0, rt_contract::RtDriverExt::position_inhibit_mask)
+    }
+
+    fn isolated_axes_into(&self, out: &mut [Option<rt_contract::AxisIsolationState>]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.isolated_axes_into(out))
+    }
+
+    fn isolated_axis_mask(&self) -> u64 {
+        self.inner.rt_ext().map_or(0, rt_contract::RtDriverExt::isolated_axis_mask)
+    }
+
+    fn rt_admission_metrics(&self) -> Option<rt_contract::RtAdmissionMetrics> {
+        self.inner.rt_ext().and_then(rt_contract::RtDriverExt::rt_admission_metrics)
+    }
+
+    fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
+        self.inner.rt_ext().map_or(Ok(()), rt_contract::RtDriverExt::check_recovery_preseed_egress)
+    }
+
+    fn confirm_recovery_clear_inhibits(&mut self, expected_mask: u64) -> bool {
+        self.inner
+            .rt_ext_mut()
+            .is_some_and(|ext| ext.confirm_recovery_clear_inhibits(expected_mask))
+    }
 }
