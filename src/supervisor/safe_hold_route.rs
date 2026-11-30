@@ -372,11 +372,7 @@ impl ArmSupervisor {
         }
         let bound = self.hold_ack_bound(&route);
         self.wait_hold_sample(&route, bound, |s| s.estop_applied >= req).await
-            .map(|_| CheckedEstopAck {
-                state: SafetyState::EStop,
-                epoch: self.estop_epoch(),
-                from_safe_hold_sample: true,
-            })
+            .map(|_| CheckedEstopAck::from_safe_hold_sample(self.estop_epoch()))
             .ok_or_else(|| ArmError::Rejected {
                 status: 503,
                 code: "ESTOP_UNCONFIRMED".into(),

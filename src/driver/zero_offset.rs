@@ -680,6 +680,8 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").begin_startup_hold_tracking();
     }
 
+    fn doc_based_unqualified(&self) -> bool { self.inner.rt_ext().is_some_and(|ext| ext.doc_based_unqualified()) }
+
     fn startup_probe(
         &mut self,
         deadline: Instant,

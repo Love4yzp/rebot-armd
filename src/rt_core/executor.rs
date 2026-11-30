@@ -115,6 +115,7 @@ mod lifecycle;
 mod servo_dispatch;
 mod handle;
 mod startup;
+pub(crate) mod start_state;
 pub(crate) mod startup_restore;
 pub use startup_restore::STARTUP_RESTORE_BUDGET;
 mod teardown;
@@ -605,6 +606,8 @@ fn control_thread_main_inner(
             msg: String,
         },
         TimedOut,
+        CancelledSilent,
+        StartupHold(u64),
     }
 
     // Complete ALL driver preflight, executor routing, driver RT mode handoff, and private
@@ -680,7 +683,22 @@ fn control_thread_main_inner(
         if startup_gate.is_timed_out() {
             return StartupStepOutcome::TimedOut;
         }
-        startup_gate.restore_timeout(core, progress);
+        use start_state::{Commissioning, StartState};
+        match start_state::commission(core, &startup_gate, progress, || {
+            control_stop.load(Ordering::Acquire) || startup_gate.startup_cancelled()
+        }) {
+            Commissioning::CancelledSilent => return StartupStepOutcome::CancelledSilent,
+            Commissioning::TimedOut => return StartupStepOutcome::TimedOut,
+            Commissioning::Classified(survey) => match survey.state {
+                StartState::Energized | StartState::Contradictory => {
+                    return StartupStepOutcome::StartupHold(survey.hold_mask);
+                }
+                StartState::Disarmed => startup_gate.restore_timeout(core, progress),
+                StartState::Faulted => core.startup_fault_status = Some(startup_gate.startup_status()),
+                StartState::UncertainQualified => {}
+                StartState::Unclassified | StartState::Silent => unreachable!(),
+            },
+        }
         if startup_gate.is_timed_out() || progress.tripped() {
             return StartupStepOutcome::TimedOut;
         }
@@ -823,6 +841,51 @@ fn control_thread_main_inner(
                 lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
                 mark_control_exited(&exited, &control_exited_cv, &hub);
             }
+            return;
+        }
+        Ok(StartupStepOutcome::CancelledSilent) => {
+            lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
+            if let Some(mut core) = core_slot.take() {
+                core.shutdown_committed = true;
+                drop(core);
+            }
+            lifecycle.safe_hold.mark_exited();
+            startup_gate.startup_status().complete_silent_startup_cancel();
+            let _ = startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
+                "Startup cancelled while the motor bus was silent".into(),
+            ));
+            *startup_settled = true;
+            mark_control_exited(&exited, &control_exited_cv, &hub);
+            return;
+        }
+        Ok(StartupStepOutcome::StartupHold(mask)) => {
+            let reason = super::safe_hold::SafeHoldReason::StartupEnergized;
+            let buffers = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
+            buffers.restrict_startup_hold(&lifecycle.safe_hold, mask);
+            estop_state.latch();
+            internal_fault_lane.latch_control_safe_hold_fence();
+            lifecycle.safe_hold.mark_active(reason);
+            let _ = startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
+                msg: "Startup torque state requires SAFE-HOLD".into(),
+                safe_hold: lifecycle.safe_hold.clone(),
+                control_stop: control_stop.clone(),
+            });
+            *startup_settled = true;
+            run_executor_safe_hold(
+                core_slot,
+                buffers,
+                &lifecycle,
+                &teardown_disable,
+                &hooks,
+                &estop_state,
+                &internal_fault_lane,
+                &exited,
+                &control_exited_cv,
+                &hub,
+                &clock_hook_top,
+                &control_stop,
+                reason,
+            );
             return;
         }
         Ok(StartupStepOutcome::TimedOut) => {

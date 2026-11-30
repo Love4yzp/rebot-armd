@@ -541,6 +541,8 @@ impl<C: CanTransport> RtDriverExt for RobStrideArmDriver<C> {
         count
     }
 
+    fn doc_based_unqualified(&self) -> bool { true }
+
     fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
         out.fill(AxisProbe::Silent);
         if out.len() < self.motor_ids.len() {

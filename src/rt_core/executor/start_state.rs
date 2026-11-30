@@ -1,0 +1,272 @@
+//! Writer-side commissioning before TIMEOUT restoration or periodic releases.
+
+use std::time::{Duration, Instant};
+
+use crate::driver::rt_contract::{AxisProbe, ProbeReport, TorqueReg};
+use crate::rt_core::mailbox::MAX_DOF;
+use crate::rt_core::writer_monitor::{Phase, WriterProgress};
+use crate::SupervisorInner;
+
+use super::StartupGate;
+
+pub(crate) const SURVEY_BUDGET: Duration = Duration::from_millis(250);
+pub(crate) const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const ARM_SILENT: &str =
+    "Arm not powered / bus silent. Check motor power and bus connections.";
+pub(crate) const UNQUALIFIED_NOTICE: &str =
+    "Motor adapter not tested on hardware; torque state cannot be confirmed";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum StartState {
+    #[default]
+    Unclassified,
+    Disarmed,
+    Silent,
+    Faulted,
+    UncertainQualified,
+    Energized,
+    Contradictory,
+}
+
+impl StartState {
+    pub(crate) fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Disarmed,
+            2 => Self::Silent,
+            3 => Self::Faulted,
+            4 => Self::UncertainQualified,
+            5 => Self::Energized,
+            6 => Self::Contradictory,
+            _ => Self::Unclassified,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unclassified => "unclassified",
+            Self::Disarmed => "disarmed_confirmed",
+            Self::Silent => "silent",
+            Self::Faulted => "faulted",
+            Self::UncertainQualified => "uncertain_qualified",
+            Self::Energized => "energized",
+            Self::Contradictory => "contradictory",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Survey {
+    pub state: StartState,
+    pub hold_mask: u64,
+    pub fault: Option<(usize, u8)>,
+    partial: bool,
+}
+
+fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Survey {
+    let mut survey = Survey {
+        state: StartState::Contradictory,
+        hold_mask: 0,
+        fault: None,
+        partial: false,
+    };
+    let mut answered = 0;
+    let mut silent = 0;
+    let mut off = 0;
+    let mut on = 0;
+    let mut unknown = 0;
+    for (joint, axis) in axes.iter().enumerate() {
+        match *axis {
+            AxisProbe::Silent => silent += 1,
+            AxisProbe::Unknown => {}
+            AxisProbe::Answered {
+                torque,
+                fault,
+                mode,
+                position_fresh,
+                ..
+            } => {
+                answered += 1;
+                if let Some(code) = fault {
+                    survey.fault.get_or_insert((joint, code));
+                }
+                match torque {
+                    TorqueReg::Off => off += 1,
+                    TorqueReg::On => {
+                        on += 1;
+                        if fault.is_none() && mode.is_some() && position_fresh {
+                            survey.hold_mask |= 1 << joint;
+                        }
+                    }
+                    TorqueReg::Unknown => unknown += 1,
+                }
+            }
+        }
+    }
+    if !report.complete || report.failure.is_some() {
+        // Failed proof cannot license output, even if some slots were written.
+        survey.hold_mask = 0;
+        return survey;
+    }
+    let count = axes.len();
+    // A1': an attributable On preempts grace even in a partial survey.
+    survey.partial = silent != 0 && silent != count && on == 0;
+    survey.state = if on != 0 && survey.fault.is_none() && silent == 0 && answered == count {
+        StartState::Energized
+    } else if on != 0 {
+        StartState::Contradictory
+    } else if silent == count && report.queried {
+        StartState::Silent
+    } else if answered == count && survey.fault.is_some() {
+        StartState::Faulted
+    } else if off == count {
+        StartState::Disarmed
+    } else if unqualified
+        && survey.fault.is_none()
+        && answered == count
+        && (unknown == count || !report.queried)
+    {
+        StartState::UncertainQualified
+    } else {
+        StartState::Contradictory
+    };
+    survey
+}
+
+pub(super) enum Commissioning {
+    Classified(Survey),
+    CancelledSilent,
+    TimedOut,
+}
+
+pub(super) fn commission(
+    core: &mut SupervisorInner,
+    gate: &StartupGate,
+    progress: &WriterProgress,
+    mut cancelled: impl FnMut() -> bool,
+) -> Commissioning {
+    let previously_torqued = core.is_torqued || core.torque_transition.is_some();
+    let Some(driver) = core
+        .driver
+        .as_mut()
+        .and_then(crate::supervisor_lock::DriverSlot::as_exclusive_mut)
+    else {
+        let survey = classify(&[], ProbeReport::PASSIVE, false);
+        gate.publish_start_state(survey.state, None);
+        return Commissioning::Classified(survey);
+    };
+    let dof = core.config.dof.min(MAX_DOF);
+    let mut axes = [AxisProbe::Unknown; MAX_DOF];
+    let mut after_silent = false;
+    let mut waiting = false;
+    loop {
+        let started = Instant::now();
+        let deadline = started + SURVEY_BUDGET;
+        let (report, unqualified) = match driver.rt_ext_mut() {
+            Some(adapter) => {
+                let report = adapter.startup_probe(deadline, &mut axes[..dof]);
+                (report, adapter.doc_based_unqualified())
+            }
+            None => (ProbeReport::PASSIVE, false),
+        };
+        let mut survey = classify(&axes[..dof], report, unqualified);
+        if previously_torqued && survey.state == StartState::Silent {
+            survey.state = StartState::Contradictory;
+        }
+        if unqualified {
+            debug_assert_eq!(survey.hold_mask, 0);
+        }
+        let defer_partial = after_silent && survey.partial;
+        let interrupted = progress.tripped() || gate.is_timed_out();
+        // The caller can time out independently of the writer. A completed
+        // unsafe survey still governs the writer's output after that race.
+        if matches!(survey.state, StartState::Energized | StartState::Contradictory)
+            && (!defer_partial || interrupted)
+        {
+            gate.publish_start_state(survey.state, survey.fault);
+            return Commissioning::Classified(survey);
+        }
+        if interrupted {
+            return Commissioning::TimedOut;
+        }
+        if survey.state == StartState::Silent && cancelled() {
+            gate.publish_start_state(StartState::Silent, None);
+            return Commissioning::CancelledSilent;
+        }
+        if survey.state != StartState::Silent && !defer_partial {
+            if waiting && !gate.resume_startup() {
+                return Commissioning::TimedOut;
+            }
+            gate.publish_start_state(survey.state, survey.fault);
+            if survey.state == StartState::UncertainQualified {
+                tracing::warn!("{UNQUALIFIED_NOTICE}");
+            }
+            return Commissioning::Classified(survey);
+        }
+        after_silent = survey.state == StartState::Silent;
+        waiting = true;
+        progress.enter(Phase::SilentDelay);
+        gate.publish_start_state(StartState::Silent, None);
+        let next_survey = started + SURVEY_INTERVAL;
+        if !gate.extend_silent_deadline(next_survey) {
+            return Commissioning::TimedOut;
+        }
+        while let Some(remaining) = next_survey.checked_duration_since(Instant::now()) {
+            if progress.tripped() {
+                return Commissioning::TimedOut;
+            }
+            if cancelled() && after_silent {
+                return Commissioning::CancelledSilent;
+            }
+            std::thread::park_timeout(remaining.min(Duration::from_millis(20)));
+        }
+        progress.enter(Phase::SilentWait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_survey_with_on_is_never_deferred() {
+        let report = ProbeReport {
+            queried: true,
+            ..ProbeReport::PASSIVE
+        };
+        let axis = |torque| AxisProbe::Answered {
+            torque,
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        };
+        let off = classify(&[axis(TorqueReg::Off), AxisProbe::Silent], report, false);
+        assert!(off.partial);
+        let unknown = classify(&[AxisProbe::Unknown, AxisProbe::Silent], report, false);
+        assert!(unknown.partial);
+        assert_eq!(unknown.state, StartState::Contradictory);
+        let on = classify(&[axis(TorqueReg::On), AxisProbe::Silent], report, false);
+        assert!(!on.partial);
+        assert_eq!(on.state, StartState::Contradictory);
+        assert_eq!(on.hold_mask, 0);
+    }
+
+    #[test]
+    fn unknown_torque_requires_documentation_based_qualification() {
+        let axis = AxisProbe::Answered {
+            torque: TorqueReg::Unknown,
+            fault: None,
+            mode: None,
+            position_fresh: true,
+            at: Instant::now(),
+        };
+        let qualified = classify(&[axis; 2], ProbeReport::PASSIVE, false);
+        let documentation = classify(&[axis; 2], ProbeReport::PASSIVE, true);
+        let uncovered = classify(&[axis, AxisProbe::Unknown], ProbeReport::PASSIVE, true);
+        assert_eq!(qualified.state, StartState::Contradictory);
+        assert_eq!(documentation.state, StartState::UncertainQualified);
+        assert_eq!(uncovered.state, StartState::Contradictory);
+        assert_eq!(qualified.hold_mask | documentation.hold_mask | uncovered.hold_mask, 0);
+    }
+}

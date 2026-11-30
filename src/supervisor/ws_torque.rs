@@ -437,6 +437,13 @@ impl ArmSupervisor {
                 }
             }
         };
+        if self.startup_bus_silent() {
+            return Err(ArmError::Rejected {
+                status: 503,
+                code: "ARM_SILENT".into(),
+                message: crate::rt_core::executor::start_state::ARM_SILENT.into(),
+            });
+        }
         // Off-lock typed preparation shared by both legacy and RT executor owners.
         let snap = self.fresh_snapshot(None).await?;
         let now = Instant::now();

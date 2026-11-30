@@ -794,13 +794,24 @@ fn rest_gate_rejection(
             ).into_response())
         }
         _ => {
+            let silent = supervisor.startup_bus_silent();
             let allowed = spec.is_some_and(|s| {
                 s.owner_unavailable == OwnerUnavailableAvailability::Allowed
+                    // The WebSocket reader can latch urgent E-stop before owner
+                    // registration. Its ordinary actuator traffic remains fenced.
+                    || (silent && matches!(
+                        (method, path),
+                        (&Method::POST, "/api/v1/safety/e_stop") | (&Method::GET, "/api/v1/ws")
+                    ))
             });
             (!allowed).then(|| rest::ApiError(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "RT executor ownership is transitioning or unavailable".into(),
-                "EXECUTOR_UNAVAILABLE".into(),
+                if silent {
+                    crate::rt_core::executor::start_state::ARM_SILENT
+                } else {
+                    "RT executor ownership is transitioning or unavailable"
+                }.into(),
+                if silent { "ARM_SILENT" } else { "EXECUTOR_UNAVAILABLE" }.into(),
             ).into_response())
         }
     }

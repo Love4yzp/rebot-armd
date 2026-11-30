@@ -682,6 +682,8 @@ impl<T: Transport> FashionStarArmDriver<T> {
 }
 
 impl<T: Transport> RtDriverExt for FashionStarArmDriver<T> {
+    fn doc_based_unqualified(&self) -> bool { true }
+
     fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
         out.fill(AxisProbe::Silent);
         if self.rt_active()

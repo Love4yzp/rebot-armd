@@ -1185,8 +1185,12 @@ impl ArmSupervisor {
 
     /// Coherent control frequency for WS upgrade (`?obs_hz=...`).
     /// In executor mode, requires a fresh `StateHub` snapshot (`503 OBSERVATION_UNAVAILABLE` if
-    /// unavailable); in legacy mode, serves from `StateHub` or the immutable configured value.
+    /// unavailable). Legacy uses the latest sample or the configured value. Silent
+    /// startup has no owner sample yet and uses the configured value.
     pub async fn control_frequency_hz_checked(&self) -> Result<u32, ArmError> {
+        if self.startup_bus_silent() {
+            return Ok(self.control_frequency_hz.max(1));
+        }
         if self.owner_mode() == OWNER_LEGACY {
             if let Some(s) = self.running_sample() {
                 return Ok(s.owner.control_frequency_hz.max(1));

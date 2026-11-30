@@ -9,12 +9,20 @@ use super::*;
 pub(crate) struct CheckedEstopTicket {
     req: u64,
     mode: u8,
+    startup_silent: bool,
 }
 
 pub(crate) struct CheckedEstopAck {
     pub(crate) state: SafetyState,
     pub(crate) epoch: u64,
-    pub(crate) from_safe_hold_sample: bool,
+    source: EstopAckSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EstopAckSource {
+    Owner,
+    SafeHoldSample,
+    SoftwareOnly,
 }
 
 impl CheckedEstopAck {
@@ -22,12 +30,43 @@ impl CheckedEstopAck {
         Self {
             state,
             epoch,
-            from_safe_hold_sample: false,
+            source: EstopAckSource::Owner,
         }
     }
 
-    fn into_state_epoch(self) -> (SafetyState, u64) {
-        (self.state, self.epoch)
+    pub(super) fn from_safe_hold_sample(epoch: u64) -> Self {
+        Self {
+            state: SafetyState::EStop,
+            epoch,
+            source: EstopAckSource::SafeHoldSample,
+        }
+    }
+
+    fn software_only(epoch: u64) -> Self {
+        Self {
+            state: SafetyState::EStop,
+            epoch,
+            source: EstopAckSource::SoftwareOnly,
+        }
+    }
+
+    pub(crate) fn is_software_only(&self) -> bool {
+        self.source == EstopAckSource::SoftwareOnly
+    }
+
+    pub(crate) fn is_from_safe_hold_sample(&self) -> bool {
+        self.source == EstopAckSource::SafeHoldSample
+    }
+
+    fn into_confirmed_state_epoch(self) -> Result<(SafetyState, u64), ArmError> {
+        if self.is_software_only() {
+            return Err(ArmError::Rejected {
+                status: 503,
+                code: "ESTOP_UNCONFIRMED".into(),
+                message: "E-stop is latched in software. The motor bus is silent and hardware acknowledgment is unavailable.".into(),
+            });
+        }
+        Ok((self.state, self.epoch))
     }
 }
 
@@ -420,7 +459,7 @@ impl ArmSupervisor {
     ) -> Result<(SafetyState, u64), ArmError> {
         self.await_estop_ack(req, rx)
             .await
-            .map(CheckedEstopAck::into_state_epoch)
+            .and_then(CheckedEstopAck::into_confirmed_state_epoch)
     }
 
     async fn await_estop_ack(
@@ -494,7 +533,8 @@ impl ArmSupervisor {
         crate::rt_core::executor::assert_not_in_rt_release("ArmSupervisor::begin_e_stop_checked");
         let req = self.estop_state.request_and_latch();
         let mode = self.owner_mode.load(Ordering::Acquire);
-        CheckedEstopTicket { req, mode }
+        let startup_silent = mode == OWNER_TRANSFERRING && self.startup_bus_silent();
+        CheckedEstopTicket { req, mode, startup_silent }
     }
 
     pub(crate) async fn finish_e_stop_checked(
@@ -503,14 +543,14 @@ impl ArmSupervisor {
     ) -> Result<(SafetyState, u64), ArmError> {
         self.finish_e_stop_checked_with_source(ticket)
             .await
-            .map(CheckedEstopAck::into_state_epoch)
+            .and_then(CheckedEstopAck::into_confirmed_state_epoch)
     }
 
     pub(crate) async fn finish_e_stop_checked_with_source(
         &self,
         ticket: CheckedEstopTicket,
     ) -> Result<CheckedEstopAck, ArmError> {
-        let CheckedEstopTicket { req, mode } = ticket;
+        let CheckedEstopTicket { req, mode, startup_silent } = ticket;
         if let Some(route) = self.safety_route() {
             return self.wait_safe_hold_estop(route, req).await;
         }
@@ -520,6 +560,9 @@ impl ArmSupervisor {
                 code: "ESTOP_UNCONFIRMED".into(),
                 message: super::safe_hold_route::WRITER_EXITED.into(),
             });
+        }
+        if startup_silent || self.startup_bus_silent() {
+            return Ok(CheckedEstopAck::software_only(self.estop_epoch()));
         }
         // Off-reader waiter registration / early-ACK resolution (never runs on WS reader).
         let wait = self

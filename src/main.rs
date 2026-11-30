@@ -1462,33 +1462,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, String>(started)
     }));
     let mut shutdown_during_startup = false;
-    let started_owner = tokio::select! {
-        biased;
-        _ = signals.next() => {
-            supervisor.revoke_startup_activation();
-            info!("Shutdown signal received during owner startup; activation revoked");
-            shutdown_during_startup = true;
-            starting_owner.await??
-        }
-        started = &mut starting_owner => started??,
+    let start_server = || {
+        info!("armd API server listening on http://{}", listener.local_addr()?);
+        let router = create_router_with_auth(supervisor.clone(), operator_auth);
+        Ok::<_, std::io::Error>(tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        }))
     };
+    let mut start_server = Some(start_server);
+    let mut early_server = None;
+    let started = loop {
+        tokio::select! {
+            biased;
+            _ = signals.next() => {
+                supervisor.revoke_startup_activation();
+                info!("Shutdown signal received during owner startup; activation revoked");
+                shutdown_during_startup = true;
+                break starting_owner.await?;
+            }
+            started = &mut starting_owner => break started?,
+            _ = tokio::time::sleep(Duration::from_millis(20)), if start_server.is_some() => {
+                if supervisor.startup_bus_silent() {
+                    early_server = Some(start_server.take().expect("pending API startup")()?);
+                }
+            }
+        }
+    };
+    if shutdown_during_startup && started.is_err()
+        && supervisor.legacy_safe_hold_control().silent_startup_cancel_completed()
+    {
+        if let Some(server) = early_server {
+            server.abort();
+        }
+        return Ok(());
+    }
+    let started_owner = started?;
     let legacy_control_stop = started_owner.legacy_control_stop;
     let executor_handle = started_owner.executor_handle;
-    // Start the off-control-thread automatic gripper baseline consumer for both owners.
     armd::gripper_calib::spawn_baseline_persister(supervisor.clone());
-
-    info!(
-        "armd API server listening on http://{}",
-        listener.local_addr()?
-    );
-    let router = create_router_with_auth(supervisor.clone(), operator_auth);
-    let mut server_handle = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-    });
+    let mut server_handle = match early_server {
+        Some(server) => server,
+        None => start_server.expect("pending API startup")()?,
+    };
     let mut server_finished = false;
     let mut shutdown_deadline;
     let mut detached_safe_hold_sig_seen = false;

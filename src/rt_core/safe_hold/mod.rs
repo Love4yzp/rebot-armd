@@ -94,7 +94,9 @@ pub struct SafeHoldControl {
     unheld_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
+    start_state: AtomicU8,
     startup_fault: AtomicU64,
+    startup_cancel: AtomicU8,
     #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
     #[doc(hidden)]
     pub startup_race_hooks: std::sync::OnceLock<crate::rt_core::executor::StartupRaceHooks>,
@@ -141,7 +143,9 @@ impl SafeHoldControl {
             unheld_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
+            start_state: AtomicU8::new(0),
             startup_fault: AtomicU64::new(0),
+            startup_cancel: AtomicU8::new(0),
             #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
             startup_race_hooks: std::sync::OnceLock::new(),
             startup_timeout_restore: std::sync::OnceLock::new(),
@@ -151,6 +155,40 @@ impl SafeHoldControl {
             process_exit_outcome_code: AtomicU8::new(OUTCOME_NONE),
             process_exit_outcome: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn publish_start_state(
+        &self,
+        state: crate::rt_core::executor::start_state::StartState,
+        fault: Option<(usize, u8)>,
+    ) {
+        self.startup_fault.store(fault.map_or(0, |(joint, code)| {
+            (((joint + 1) as u64) << 8) | u64::from(code)
+        }), Ordering::Relaxed);
+        self.start_state.store(state as u8, Ordering::Release);
+    }
+
+    pub(crate) fn start_state(&self) -> crate::rt_core::executor::start_state::StartState {
+        crate::rt_core::executor::start_state::StartState::from_u8(
+            self.start_state.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn request_startup_cancel(&self) {
+        self.startup_cancel.fetch_max(1, Ordering::Release);
+    }
+
+    pub(crate) fn startup_cancelled(&self) -> bool {
+        self.startup_cancel.load(Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn complete_silent_startup_cancel(&self) {
+        self.startup_cancel.store(2, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn silent_startup_cancel_completed(&self) -> bool {
+        self.startup_cancel.load(Ordering::Acquire) == 2
     }
 
     pub(crate) fn startup_fault(&self) -> Option<(usize, u8)> {
@@ -354,6 +392,7 @@ pub struct SafeHoldBuffers {
     pub gripper_index: Option<usize>,
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
+    startup_hold_mask: Option<u64>,
     feedback_sequences: Vec<u64>,
     feedback_loads: Vec<f32>,
     rx_states: Vec<JointState>,
@@ -389,6 +428,7 @@ impl SafeHoldBuffers {
             gripper_is_pos_force,
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
+            startup_hold_mask: None,
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
             feedback_sequences: Vec::with_capacity(MAX_DOF),
             feedback_loads: Vec::with_capacity(MAX_DOF),
@@ -407,6 +447,17 @@ impl SafeHoldBuffers {
             estop_applied: None,
             stop_requests: None,
         }
+    }
+
+    pub(crate) fn restrict_startup_hold(&mut self, ctrl: &SafeHoldControl, mask: u64) {
+        self.startup_hold_mask = Some(mask);
+        self.publish_startup_hold_unconfirmed(ctrl);
+    }
+
+    fn publish_startup_hold_unconfirmed(&self, ctrl: &SafeHoldControl) {
+        ctrl.holding_unconfirmed.store(true, Ordering::Release);
+        let all = (1u64 << self.dof.min(MAX_DOF)) - 1;
+        ctrl.unheld_axis_mask.store(all, Ordering::Release);
     }
 
     /// Attaches the owner's lock-free E-stop/stop mirrors once at control-thread startup (off RT)
@@ -513,6 +564,11 @@ impl SafeHoldBuffers {
     pub fn prepare_driver_on_entry(&self, drv: &mut dyn ArmDriver) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drv.prepare_safe_hold();
+            if self.startup_hold_mask.is_some() {
+                if let Some(adapter) = drv.rt_ext_mut() {
+                    adapter.begin_startup_hold_tracking();
+                }
+            }
         }));
     }
 
@@ -545,12 +601,20 @@ impl SafeHoldBuffers {
         let dof = self.dof.min(MAX_DOF);
         // 1. Conservative driver-clock-first release cap; reject expired cutoffs before staging.
         let Some(owner_cap) = release_deadline.checked_sub(self.tx_publish_margin) else {
+            if let Some(allowed) = self.startup_hold_mask.as_mut() {
+                *allowed = 0;
+                self.publish_startup_hold_unconfirmed(ctrl);
+            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };
         let Ok((drv_now, _, drv_cap)) =
             translate_driver_cutoff_conservative(drv, owner_cap, now_fn)
         else {
+            if let Some(allowed) = self.startup_hold_mask.as_mut() {
+                *allowed = 0;
+                self.publish_startup_hold_unconfirmed(ctrl);
+            }
             ctrl.ticks.fetch_add(1, Ordering::Release);
             return;
         };
@@ -629,6 +693,9 @@ impl SafeHoldBuffers {
         let stop_request = ctrl.endpoint.stops.current();
         let estop_request = self.estop_state.as_ref().map_or(0, |state| state.requested_count());
         let has_fresh_api = drv.has_driver_fresh_position_api();
+        if self.startup_hold_mask.is_some() {
+            self.last_fresh_positions.fill(None);
+        }
         for j in 0..dof {
             let age_fresh = self
                 .ages_buf
@@ -752,7 +819,11 @@ impl SafeHoldBuffers {
                     sh.drain_from_driver(drv);
                 }
             }
-            ctrl.unheld_axis_mask.store((1u64 << dof) - 1, Ordering::Release);
+            if self.startup_hold_mask.is_some() {
+                self.publish_startup_hold_unconfirmed(ctrl);
+            } else {
+                ctrl.unheld_axis_mask.store((1u64 << dof) - 1, Ordering::Release);
+            }
             let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
             self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
@@ -804,6 +875,18 @@ impl SafeHoldBuffers {
                 }
             }
         }
+        let mut startup_pending_rx = 0;
+        if let Some(allowed) = self.startup_hold_mask {
+            let live = if ctrl.ticks() == 0 {
+                allowed
+            } else {
+                drv.rt_ext().map_or(0, |adapter| adapter.startup_hold_on_mask())
+            };
+            // An axis with pending post-TX evidence cannot transmit in this
+            // release. One final RX intake can keep it eligible for the next.
+            startup_pending_rx = allowed & !live;
+            hold_mask &= allowed & live;
+        }
         let j7_bit = self
             .gripper_index
             .filter(|&j| j < 64)
@@ -820,7 +903,7 @@ impl SafeHoldBuffers {
         let mut hold_outcome_incomplete = false;
         let mut estop_hold_sent = false;
         let mut stopped_this_release = false;
-        if hold_mask != 0 || self.gripper_is_pos_force {
+        if hold_mask != 0 || (self.gripper_is_pos_force && self.startup_hold_mask.is_none()) {
             let before_hold = drv.release_budget_consumed();
             // Retire normal-owner requests. Detached E-stop receipts are published
             // only after the captured generation has a confirmed hold output.
@@ -915,10 +998,12 @@ impl SafeHoldBuffers {
                 sh.drain_from_driver(drv);
             }
         }
-        ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !sent_hold_mask, Ordering::Release);
-        if estop_hold_sent && !hold_tx_failed {
-            self.confirmed_estop = self.confirmed_estop.max(estop_request);
-        }
+        let hold_coverage = if self.startup_hold_mask.is_some() {
+            sent_hold_mask & !stale_hold_mask
+        } else {
+            sent_hold_mask
+        };
+        ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !hold_coverage, Ordering::Release);
         let has_hold_evidence = if all_bus_fresh {
             // Fresh feedback confirms holding only when:
             // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
@@ -930,12 +1015,19 @@ impl SafeHoldBuffers {
             let unconfirmed = unverified_mask != 0
                 || hold_tx_failed
                 || hold_outcome_incomplete
-                || zero_arm_frames;
+                || zero_arm_frames
+                || (self.startup_hold_mask.is_some() && hold_coverage != (1u64 << dof) - 1);
             ctrl.holding_unconfirmed.store(unconfirmed, Ordering::Release);
             !unconfirmed && sent_hold_mask != 0
         } else {
             false
         };
+        if estop_hold_sent
+            && !hold_tx_failed
+            && (self.startup_hold_mask.is_none() || has_hold_evidence)
+        {
+            self.confirmed_estop = self.confirmed_estop.max(estop_request);
+        }
         if let Some(ref mut sh) = shadow {
             // One checkpoint per tick; with no hold attempted both masks are empty.
             let checkpoint_now = drv.clock_now();
@@ -955,6 +1047,27 @@ impl SafeHoldBuffers {
         }
 
         let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+        if let Some(allowed) = self.startup_hold_mask.as_mut() {
+            let mut next = hold_mask & sent_hold_mask & !stale_hold_mask;
+            if startup_pending_rx != 0 {
+                let before_rx = drv.release_budget_consumed();
+                if ledger.rx_remaining() != 0 && drv.clock_now() < drv_cap {
+                    match drv.read_joint_states_safe_hold(
+                        &mut self.rx_states,
+                        drv_cap,
+                        ledger.rx_remaining(),
+                    ) {
+                        Ok((frames, exhausted)) => {
+                            let used = drv.release_budget_consumed().0.saturating_sub(before_rx.0);
+                            ledger.charge_rx(used.max(frames), exhausted);
+                        }
+                        Err(_) => ledger.charge_rx(drv.release_budget_consumed().0.saturating_sub(before_rx.0), true),
+                    }
+                }
+                next |= startup_pending_rx & drv.rt_ext().map_or(0, |ext| ext.startup_hold_on_mask());
+            }
+            *allowed &= next;
+        }
         self.service_post_output(&mut release, ctrl, &ledger, owner_cap, stopped_this_release, now_fn);
         drop(release);
         self.hold_tail_max = self.hold_tail_max.max(now_fn().saturating_duration_since(hold_started_at));

@@ -387,6 +387,54 @@ fn hang_invalidates_hold_evidence_until_a_successful_release_publication() {
 }
 
 #[test]
+fn startup_hold_reports_only_fresh_output_and_invalidates_skipped_release() {
+    use crate::driver::{HoldPassReport, JointHoldStatus};
+
+    let now = Instant::now();
+    let period = Duration::from_millis(20);
+    let config = ArmConfig { dof: 1, ..ArmConfig::default() };
+    for (status, expected_held) in [
+        (JointHoldStatus::Held, 1),
+        (JointHoldStatus::HeldStaleTarget, 0),
+    ] {
+        let mut hold = SafeHoldBuffers::from_config(&config, period);
+        let control = SafeHoldControl::new();
+        hold.restrict_startup_hold(&control, 1);
+        assert_eq!(control.unheld_axis_mask(), 1);
+        assert!(control.holding_unconfirmed());
+        let mut driver = ReleaseProbe {
+            now,
+            fresh_feedback: true,
+            active: None,
+            panic_at: None,
+            record_post_output: false,
+            tail_allowance: None,
+            tail_cutoff: None,
+            clock_panics_after_begin: false,
+            stop_on_feedback: None,
+            stop_on_thermal_disable: None,
+            events: Default::default(),
+            before_hold_flush: Some(Box::new(move || {
+                let mut report = HoldPassReport::empty(1);
+                report.sent_any = true;
+                report.joint_status[0] = status;
+                report
+            })),
+        };
+        hold.step_driver(&mut driver, &control, now + period, &mut || now);
+        assert_eq!(control.unheld_axis_mask(), 1 ^ expected_held);
+        assert_eq!(control.holding_unconfirmed(), expected_held == 0);
+        assert_eq!(control.hold_tx_count(), 1);
+
+        driver.events.get_mut().clear();
+        hold.step_driver(&mut driver, &control, now, &mut || now);
+        assert!(driver.events.get_mut().is_empty());
+        assert_eq!(control.unheld_axis_mask(), 1);
+        assert!(control.holding_unconfirmed());
+    }
+}
+
+#[test]
 fn safe_hold_hook_has_no_io_after_acknowledging_a_stop_during_feedback() {
     use Callback::*;
     let now = Instant::now();

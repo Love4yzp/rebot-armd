@@ -464,6 +464,12 @@ impl ArmSupervisor {
         crate::rt_core::safe_hold::mutations_fenced(&self.internal_fault_lane)
     }
 
+    #[doc(hidden)]
+    pub fn startup_bus_silent(&self) -> bool {
+        self.owner_mode() == OWNER_TRANSFERRING
+            && self.legacy_safe_hold.start_state() == crate::rt_core::executor::start_state::StartState::Silent
+    }
+
     fn startup_mutations_fenced(&self) -> bool {
         // Explicit ProcessExit already latched E-stop and needs the writer endpoint for
         // protective disable. Ordinary daemon signals do not authorize that handoff.
@@ -475,6 +481,7 @@ impl ArmSupervisor {
     pub fn revoke_startup_activation(&self) {
         let _writer = self.active_writer.lock().unwrap_or_else(|e| e.into_inner());
         self.internal_fault_lane.latch_control_safe_hold_fence();
+        self.legacy_safe_hold.request_startup_cancel();
     }
 
     /// Detached SAFE-HOLD requires a second signal before final shutdown runs ProcessExit.

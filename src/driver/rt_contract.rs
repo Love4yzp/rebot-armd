@@ -232,6 +232,9 @@ pub trait RtDriverExt {
         0
     }
 
+    /// Whether this adapter relies on vendor documentation without hardware qualification.
+    fn doc_based_unqualified(&self) -> bool { false }
+
     /// Performs a bounded, pre-ready startup survey into caller-owned storage.
     ///
     /// Call on the writer before readiness, outside an owner release and
