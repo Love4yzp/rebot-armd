@@ -717,6 +717,7 @@ impl SupervisorInner {
         self.disable_pending = false;
         self.active_disable_kind = None;
         self.active_disable_client_park = None;
+        self.requested_disable.clear();
         self.last_disable_attempt = None;
         self.background_disable_retry = None;
     }
@@ -853,6 +854,17 @@ impl SupervisorInner {
                 return true;
             }
         }
+        let poll_ctx = self.active_requested_disable_context_for_kind(retry_kind);
+        let retry_base = self.active_requested_disable_context();
+        let mint_spec = self.requested_disable_mint_spec(
+            None,
+            Some(self.current_stop_gen()),
+            client_park.map(|expected_stop_gen| crate::driver::ext::RequestedDisablePark {
+                watchdog: false,
+                action_id: None,
+                expected_stop_gen,
+            }),
+        );
         let mut ages_buf = std::mem::take(&mut self.scratch.ages);
         let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
         let dof = self.config.dof;
@@ -873,17 +885,21 @@ impl SupervisorInner {
                     drv.begin_control_release(control_release_seq);
                 }
                 let drv_now = drv.clock_now();
-                let poll_res = if pending_hs {
-                    drv.poll_torque(drv_now + per_tick_budget)
+                let (poll_res, updated_ctx) = if pending_hs {
+                    (with_requested_disable_context(drv, poll_ctx, |d| d.poll_torque(drv_now + per_tick_budget)), None)
                 } else {
                     let k = retry_kind.unwrap_or(crate::driver::DisableKind::DisableRequested {
                         started_at: drv_now,
                     });
-                    if let Some(expected_stop_gen) = client_park {
-                        drv.begin_client_park_disable_with_kind(k, None, expected_stop_gen)
-                    } else {
-                        drv.begin_disable_torque(k)
-                    }
+                    let retry_ctx = mint_spec.resolve_for_kind(retry_base, true, k, drv_now);
+                    let res = with_requested_disable_context(drv, retry_ctx, |drv| {
+                        if let Some(expected_stop_gen) = client_park {
+                            drv.begin_client_park_disable_with_kind(k, None, expected_stop_gen)
+                        } else {
+                            drv.begin_disable_torque(k)
+                        }
+                    });
+                    (res, retry_ctx)
                 };
                 let post_now = drv.clock_now();
                 let frames_dispatched = drv.disable_frames_dispatched();
@@ -896,7 +912,7 @@ impl SupervisorInner {
                     &mut ages_buf,
                     &mut bounds_buf,
                 );
-                Some((poll_res, post_now, frames_dispatched, dispatched_mask, snap))
+                Some((poll_res, updated_ctx, post_now, frames_dispatched, dispatched_mask, snap))
             })
             .flatten()
         };
@@ -905,7 +921,10 @@ impl SupervisorInner {
         let Some(step) = step else {
             return false;
         };
-        let (poll_res, post_now, frames_dispatched, dispatched_mask, snap) = step;
+        let (poll_res, updated_ctx, post_now, frames_dispatched, dispatched_mask, snap) = step;
+        if let Some(ctx) = updated_ctx {
+            self.requested_disable.commit_active(ctx);
+        }
         self.owner_driver_snapshot = snap;
         let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
         let active_kind = self.active_disable_kind.unwrap_or(
@@ -930,6 +949,7 @@ impl SupervisorInner {
                     if !partial_remaining {
                         self.disable_pending = false;
                         self.active_disable_kind = None;
+                        self.requested_disable.clear();
                         self.last_disable_attempt = None;
                     } else if let crate::driver::DisableKind::DisableRequested { started_at } = active_kind {
                         if post_now.saturating_duration_since(started_at)
@@ -945,12 +965,14 @@ impl SupervisorInner {
                                 self.exhaust_background_disable_retry();
                                 self.disable_pending = false;
                                 self.active_disable_kind = None;
+                                self.requested_disable.clear();
                             }
                         }
                     }
                 } else {
                     self.disable_pending = false;
                     self.active_disable_kind = None;
+                    self.requested_disable.clear();
                     self.last_disable_attempt = None;
                     self.background_disable_retry = None;
                 }

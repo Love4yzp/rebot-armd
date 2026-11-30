@@ -55,6 +55,7 @@ impl SupervisorInner {
         let feedback_numeric_valid = self.feedback_numeric_valid;
         let measured_positions = &self.measured_positions;
         let conservative_cap = self.pending_conservative_tx_cap;
+        let poll_ctx = self.active_requested_disable_context_for_kind(self.active_disable_kind);
         let mut cons_rx_delta = 0u16;
         let mut cons_tx_delta = 0u16;
         let mut new_snap = None;
@@ -83,7 +84,12 @@ impl SupervisorInner {
                     } else {
                         None
                     };
-                    let poll_res = drv.poll_torque_budgeted(drv_deadline, budget.max_rx_frames);
+                    let poll_res = {
+                        let mut guard = RequestedDisableContextGuard::install(drv, poll_ctx);
+                        guard
+                            .driver_mut()
+                            .poll_torque_budgeted(drv_deadline, budget.max_rx_frames)
+                    };
                     if let Some(bc) = before_cons {
                         let after = drv.release_budget_consumed();
                         cons_rx_delta = cons_rx_delta.saturating_add(after.0.saturating_sub(bc.0));
@@ -215,6 +221,7 @@ impl SupervisorInner {
                         } else {
                             self.disable_pending = false;
                             self.active_disable_kind = None;
+                            self.requested_disable.clear();
                             self.last_disable_attempt = None;
                             self.background_disable_retry = None;
                         }
@@ -237,6 +244,7 @@ impl SupervisorInner {
                                 {
                                     self.disable_pending = false;
                                     self.active_disable_kind = None;
+                                    self.requested_disable.clear();
                                     self.last_disable_attempt = None;
                                     self.background_disable_retry = None;
                                 } else {
@@ -369,14 +377,27 @@ impl SupervisorInner {
         let dof = self.config.dof;
         let feedback_numeric_valid = self.feedback_numeric_valid;
         let measured_positions = &self.measured_positions;
+        let retry_base = self.active_requested_disable_context();
+        let mint_spec = self.requested_disable_mint_spec(
+            None,
+            Some(self.current_stop_gen()),
+            client_park.map(|expected_stop_gen| crate::driver::ext::RequestedDisablePark {
+                watchdog: false,
+                action_id: None,
+                expected_stop_gen,
+            }),
+        );
         let retry_out = {
             let d = self.driver.as_mut().expect("checked is_some");
             match d.try_with_mut(|drv| {
-                let res = if let Some(expected_stop_gen) = client_park {
-                    drv.begin_client_park_disable_with_kind(kind, Some(0), expected_stop_gen)
-                } else {
-                    drv.begin_disable_torque_budgeted(kind, 0)
-                };
+                let retry_ctx = mint_spec.resolve_for_kind(retry_base, true, kind, drv.clock_now());
+                let res = with_requested_disable_context(drv, retry_ctx, |drv| {
+                    if let Some(expected_stop_gen) = client_park {
+                        drv.begin_client_park_disable_with_kind(kind, Some(0), expected_stop_gen)
+                    } else {
+                        drv.begin_disable_torque_budgeted(kind, 0)
+                    }
+                });
                 let handshake_pending = drv.torque_transition_pending();
                 let frames_dispatched = drv.disable_frames_dispatched();
                 let dispatched_mask = drv.disable_dispatched_mask();
@@ -389,7 +410,7 @@ impl SupervisorInner {
                     &mut ages_buf,
                     &mut bounds_buf,
                 );
-                (res, handshake_pending, frames_dispatched, dispatched_mask, post_now, snap)
+                (res, retry_ctx, handshake_pending, frames_dispatched, dispatched_mask, post_now, snap)
             }) {
                 Ok(v) => Ok(v),
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(true),
@@ -398,7 +419,7 @@ impl SupervisorInner {
         };
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
-        let (res, handshake_pending, frames_dispatched, dispatched_mask, post_now, snap) = match retry_out {
+        let (res, retry_ctx, handshake_pending, frames_dispatched, dispatched_mask, post_now, snap) = match retry_out {
             Ok(v) => {
                 self.reset_disable_lock_contention();
                 v
@@ -409,6 +430,7 @@ impl SupervisorInner {
             }
             Err(false) => return None,
         };
+        if let Some(ctx) = retry_ctx { self.requested_disable.commit_active(ctx); }
         self.owner_driver_snapshot = snap;
         let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
 
@@ -428,6 +450,7 @@ impl SupervisorInner {
                 if !partial_remaining {
                     self.disable_pending = false;
                     self.active_disable_kind = None;
+                    self.requested_disable.clear();
                     self.last_disable_attempt = None;
                     self.background_disable_retry = None;
                     return None;
@@ -680,6 +703,7 @@ impl SupervisorInner {
                 let feedback_numeric_valid = self.feedback_numeric_valid;
                 let measured_positions = &self.measured_positions;
                 let conservative_cap = self.pending_conservative_tx_cap;
+                let poll_ctx = self.active_requested_disable_context_for_kind(Some(kind));
                 let mut cons_rx_delta = 0u16;
                 let mut cons_tx_delta = 0u16;
                 let mut ages_buf = std::mem::take(&mut self.scratch.ages);
@@ -739,10 +763,14 @@ impl SupervisorInner {
                         } else {
                             None
                         };
-                        let r = if use_budgeted {
-                            drv.poll_torque_budgeted(drv_deadline, budget.max_rx_frames)
-                        } else {
-                            drv.poll_torque(drv_deadline)
+                        let r = {
+                            let mut guard = RequestedDisableContextGuard::install(drv, poll_ctx);
+                            let drv = guard.driver_mut();
+                            if use_budgeted {
+                                drv.poll_torque_budgeted(drv_deadline, budget.max_rx_frames)
+                            } else {
+                                drv.poll_torque(drv_deadline)
+                            }
                         };
                         if let Some(bc) = before_cons {
                             let after = drv.release_budget_consumed();

@@ -720,17 +720,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn begin_torque_budgeted(&mut self, enabled: bool, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
         if self.rt.active {
-            let disable = (!enabled).then(|| DisableKind::DisableRequested {
-                started_at: self.clock_now(),
-            });
-            return self.rt_start_torque(disable, None);
+            return if enabled { self.rt_start_torque(None, None) } else { self.rt_start_requested_disable_default() };
         }
         if !enabled {
             let started_at = self.clock_now();
-            return self.begin_disable_torque_budgeted(
-                DisableKind::DisableRequested { started_at },
-                _max_rx_frames,
-            );
+            return self.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, _max_rx_frames);
         }
         Err(ArmDriverError::ProtocolStatic("UNSUPPORTED: serial driver does not support budgeted torque transitions"))
     }
@@ -921,6 +915,18 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) {
         self.assert_clock_matches_transport();
         self.estop_gate = Some(gate);
+    }
+
+    fn begin_client_park_disable(
+        &mut self,
+        max_rx_frames: Option<u16>,
+        expected_stop_gen: Option<u64>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return self.rt_start_client_park_default(max_rx_frames, expected_stop_gen);
+        }
+        let kind = DisableKind::DisableRequested { started_at: self.clock_now() };
+        self.begin_client_park_disable_with_kind(kind, max_rx_frames, expected_stop_gen)
     }
 
     fn begin_client_park_disable_with_kind(
@@ -1364,25 +1370,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             || self.has_known_partial_enable()
     }
 
-    fn set_rt_mode(&mut self, active: bool) {
-        self.rt_set_mode(active);
-    }
-
-    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> {
-        self.rt_available().then_some(self)
-    }
-
-    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> {
-        self.rt_available().then_some(self)
-    }
-
-    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> {
-        self.rt_available().then_some(self)
-    }
-
-    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> {
-        self.rt_available().then_some(self)
-    }
+    fn set_rt_mode(&mut self, active: bool) { self.rt_set_mode(active); }
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_available().then_some(self) }
 
     fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
         if self.rt.active {

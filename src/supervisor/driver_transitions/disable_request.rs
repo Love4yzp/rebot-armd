@@ -72,9 +72,24 @@ impl SupervisorInner {
                 refused_by_chokepoint: false,
             });
         }
+        let is_requested_retry = matches!(kind, crate::driver::DisableKind::DisableRequested { .. })
+            && self.active_requested_disable_context().is_some();
+        let retry_base = self.active_requested_disable_context();
+        let mint_spec = self.requested_disable_mint_spec(
+            None,
+            Some(self.current_stop_gen()),
+            self.active_disable_client_park.map(|expected_stop_gen| {
+                crate::driver::ext::RequestedDisablePark {
+                    watchdog: false,
+                    action_id: None,
+                    expected_stop_gen,
+                }
+            }),
+        );
         if is_protective {
             self.mit_torque_off();
             self.active_disable_client_park = None;
+            self.requested_disable.clear();
         }
         self.active_disable_kind = Some(kind);
         self.disable_requested();
@@ -105,7 +120,10 @@ impl SupervisorInner {
                     let d = self.driver.as_mut().expect("checked is_some");
                     match d.try_with_mut(|drv| {
                         let drv_now = drv.clock_now();
-                        let res = drv.begin_disable_torque_budgeted(kind, 0);
+                        let req_ctx = mint_spec.resolve_for_kind(retry_base, is_requested_retry, kind, drv_now);
+                        let res = with_requested_disable_context(drv, req_ctx, |d| {
+                            d.begin_disable_torque_budgeted(kind, 0)
+                        });
                         let post_now = drv.clock_now();
                         let frames_dispatched = drv.disable_frames_dispatched();
                         let dispatched_mask = drv.disable_dispatched_mask();
@@ -119,7 +137,7 @@ impl SupervisorInner {
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         shadow_rt.drain_from_driver(drv);
-                        (res, drv_now, post_now, frames_dispatched, dispatched_mask, snap)
+                        (res, req_ctx, drv_now, post_now, frames_dispatched, dispatched_mask, snap)
                     }) {
                         Ok(v) => Ok(v),
                         Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(true),
@@ -128,7 +146,7 @@ impl SupervisorInner {
                 };
                 self.scratch.ages = ages_buf;
                 self.scratch.fb.bounds = bounds_buf;
-                let (res, drv_now, post_now, frames_dispatched, dispatched_mask, snap) = match outcome {
+                let (res, req_ctx, drv_now, post_now, frames_dispatched, dispatched_mask, snap) = match outcome {
                     Ok(v) => {
                         self.reset_disable_lock_contention();
                         v
@@ -186,6 +204,9 @@ impl SupervisorInner {
                         });
                     }
                 };
+                if let Some(ctx) = req_ctx {
+                    self.requested_disable.commit_active(ctx);
+                }
                 let res = match res {
                     Ok(p) => p,
                     Err(e) => {
@@ -245,6 +266,7 @@ impl SupervisorInner {
                             } else if refused {
                                 self.disable_pending = false;
                                 self.active_disable_kind = None;
+                                self.requested_disable.clear();
                                 self.last_disable_attempt = None;
                                 self.background_disable_retry = None;
                             } else {
@@ -348,6 +370,7 @@ impl SupervisorInner {
                     });
                 }
             };
+            let req_ctx = mint_spec.resolve_for_kind(retry_base, is_requested_retry, kind, drv.clock_now());
             // R12 B1: Never hold the driver mutex while waiting/sleeping for K=3 rest-pose
             // evidence on legacy owners. Drivers supporting deferred per-release rest-gate wait
             // (`FeetechArmDriver`, `DamiaoArmDriver`) begin non-blockingly: if awaiting K=3
@@ -355,9 +378,12 @@ impl SupervisorInner {
             // legacy releases advance one bounded poll step while holds keep running between
             // releases.
             if drv.supports_budgeted_disable_await() {
-                match drv.begin_disable_torque(kind) {
-                    Ok(crate::driver::TorqueProgress::Done(_)) => {}
+                match with_requested_disable_context(&mut **drv, req_ctx, |d| d.begin_disable_torque(kind)) {
+                    Ok(crate::driver::TorqueProgress::Done(_)) => {
+                        if let Some(ctx) = req_ctx { self.requested_disable.commit_active(ctx); }
+                    }
                     Ok(crate::driver::TorqueProgress::Pending { .. }) => {
+                        if let Some(ctx) = req_ctx { self.requested_disable.commit_active(ctx); }
                         let frames_dispatched = drv.disable_frames_dispatched();
                         if !frames_dispatched {
                             let mut ages_buf = std::mem::take(&mut self.scratch.ages);
@@ -434,6 +460,7 @@ impl SupervisorInner {
                                 if refused && partial_retry.is_none() {
                                     self.disable_pending = false;
                                     self.active_disable_kind = None;
+                                    self.requested_disable.clear();
                                     self.last_disable_attempt = None;
                                     self.background_disable_retry = None;
                                 }
@@ -463,6 +490,9 @@ impl SupervisorInner {
                         #[cfg(not(target_arch = "wasm32"))]
                         self.torque_shadow.drain_from_driver(&mut **drv);
                         drop(drv);
+                        if let Some(ctx) = req_ctx {
+                            self.requested_disable.commit_active(ctx);
+                        }
                         let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
                         let partial_retry = self.commit_partial_disable_retry_kind(
                             kind,
@@ -500,6 +530,7 @@ impl SupervisorInner {
                             if refused && partial_retry.is_none() {
                                 self.disable_pending = false;
                                 self.active_disable_kind = None;
+                                self.requested_disable.clear();
                                 self.last_disable_attempt = None;
                                 self.background_disable_retry = None;
                             }
@@ -514,7 +545,7 @@ impl SupervisorInner {
                         });
                     }
                 }
-            } else if let Err(e) = drv.disable_torque(kind) {
+            } else if let Err(e) = with_requested_disable_context(&mut **drv, req_ctx, |d| d.disable_torque(kind)) {
                 let refused = matches!(
                     e,
                     crate::driver::ArmDriverError::TorqueOffWouldDrop
@@ -529,6 +560,7 @@ impl SupervisorInner {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.torque_shadow.drain_from_driver(&mut **drv);
                 drop(drv);
+                if let Some(ctx) = req_ctx { self.requested_disable.commit_active(ctx); }
                 let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
                 let partial_retry = self.commit_partial_disable_retry_kind(
                     kind,
@@ -566,6 +598,7 @@ impl SupervisorInner {
                     if refused && partial_retry.is_none() {
                         self.disable_pending = false;
                         self.active_disable_kind = None;
+                        self.requested_disable.clear();
                         self.last_disable_attempt = None;
                         self.background_disable_retry = None;
                     }
@@ -578,6 +611,8 @@ impl SupervisorInner {
                     message,
                     refused_by_chokepoint: refused && !frames_dispatched,
                 });
+            } else if let Some(ctx) = req_ctx {
+                self.requested_disable.commit_active(ctx);
             }
             let mut ages_buf = std::mem::take(&mut self.scratch.ages);
             let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
@@ -687,6 +722,7 @@ impl SupervisorInner {
         self.disable_pending = false;
         self.active_disable_kind = None;
         self.active_disable_client_park = None;
+        self.requested_disable.clear();
         self.background_disable_retry = None;
         self.gripper_hold_vel_ceiling = None;
         self.enable_lifecycle = EnableLifecycle::Disarmed;

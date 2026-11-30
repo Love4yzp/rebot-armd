@@ -438,6 +438,11 @@ impl SupervisorInner {
         let active_lease_gen = (self.lease_enabled && !self.safety.state().is_stopped())
             .then(|| self.current_active_lease_gen())
             .filter(|&g| g > 0);
+        let mint_spec = self.requested_disable_mint_spec(
+            active_lease_gen,
+            Some(self.current_stop_gen()),
+            None,
+        );
         let mut ages_buf = std::mem::take(&mut self.scratch.ages);
         let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
         let locked = {
@@ -472,15 +477,19 @@ impl SupervisorInner {
                     let disable_kind = crate::driver::DisableKind::DisableRequested {
                         started_at: requested_at,
                     };
+                    let ctx = mint_spec.mint_at(requested_at);
                     let req_rem = deadline.saturating_duration_since(Instant::now());
                     let step_budget = req_rem.min(per_tick_tx_budget);
                     let use_budgeted = drv.supports_rt_executor().is_ok();
                     drv.tx_mut().set_disable_authority(Some(requested_at + req_rem), active_lease_gen);
                     drv.set_tx_release_deadline(Some(requested_at + step_budget));
-                    let res = if use_budgeted {
-                        drv.begin_disable_torque_budgeted(disable_kind, 0)
-                    } else {
-                        drv.begin_disable_torque(disable_kind)
+                    let res = {
+                        let mut guard = RequestedDisableContextGuard::install(drv, Some(ctx));
+                        if use_budgeted {
+                            guard.driver_mut().begin_disable_torque_budgeted(disable_kind, 0)
+                        } else {
+                            guard.driver_mut().begin_disable_torque(disable_kind)
+                        }
                     };
                     drv.set_tx_release_deadline(None);
                     let frames_dispatched = drv.disable_frames_dispatched();
@@ -501,6 +510,7 @@ impl SupervisorInner {
                         requested_at,
                         post_now,
                         disable_kind,
+                        ctx,
                         frames_dispatched,
                         dispatched_mask,
                         snap,
@@ -515,8 +525,16 @@ impl SupervisorInner {
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
 
-        let (res, requested_at, post_now, disable_kind, frames_dispatched, dispatched_mask, snap) =
-            match locked {
+        let (
+            res,
+            requested_at,
+            post_now,
+            disable_kind,
+            ctx,
+            frames_dispatched,
+            dispatched_mask,
+            snap,
+        ) = match locked {
                 Ok(v) => {
                     self.reset_disable_lock_contention();
                     #[cfg(not(target_arch = "wasm32"))]
@@ -595,6 +613,7 @@ impl SupervisorInner {
         self.disable_requested_at(requested_at);
         self.active_disable_kind = Some(disable_kind);
         self.active_disable_client_park = None;
+        self.requested_disable.commit_active(ctx);
 
         match res {
             Ok(crate::driver::TorqueProgress::Done(_)) => {

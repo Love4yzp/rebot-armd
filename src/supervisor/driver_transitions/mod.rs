@@ -14,11 +14,15 @@ mod enable_poll;
 mod torque_off_gate;
 mod legacy_torque;
 mod park_disable;
+mod requested_disable_ctx;
 mod service_transition;
 mod clear_fault_legacy;
 mod clear_fault_support;
 mod clear_fault_executor;
 mod panic_disable;
+pub(crate) use requested_disable_ctx::{
+    with_requested_disable_context, RequestedDisableContextGuard, RequestedDisableOwnerState,
+};
 
 /// Interval between service polls in bounded panic-disable teardown.
 pub const PANIC_DISABLE_SERVICE: Duration = Duration::from_millis(2);
@@ -1246,6 +1250,7 @@ impl SupervisorInner {
         self.pending_rearm = true;
         self.disable_pending = false;
         self.active_disable_kind = None;
+        self.requested_disable.clear();
         self.last_disable_attempt = None;
 
         // 5. Store cause and latch non-recoverable ENABLE_FAILED with per-joint torque & hold
@@ -1469,13 +1474,10 @@ impl SupervisorInner {
         if refused && !committed_partial {
             self.disable_pending = false;
             self.active_disable_kind = None;
+            self.requested_disable.clear();
             self.last_disable_attempt = None;
             self.background_disable_retry = None;
-            if self.torque_off_stopped() {
-                // Non-blocking refresh of refusal details so refusal handling never stalls on a
-                // contended driver mutex under `SupervisorLock::write()` or `armd-control`.
-                let _ = self.eval_stopped_torque_off_nonblocking();
-            }
+            if self.torque_off_stopped() { let _ = self.eval_stopped_torque_off_nonblocking(); }
         }
         let already_stopped = self.torque_off_stopped();
         let detail = (!already_stopped && !refused).then(|| {
@@ -1484,15 +1486,10 @@ impl SupervisorInner {
                 e.write_bounded(buf);
             })
         });
-        let code = crate::driver::handshake::rt_progress(false, Err(e))
-            .err()
-            .unwrap_or("HARDWARE_FAULT");
-        if let Some(detail) = detail {
-            self.safety.latch(crate::safety::FaultKind::Other, detail);
-        }
+        let code = crate::driver::handshake::rt_progress(false, Err(e)).err().unwrap_or("HARDWARE_FAULT");
+        if let Some(detail) = detail { self.safety.latch(crate::safety::FaultKind::Other, detail); }
         code
     }
-
 }
 
 fn clear_fault_driver_error(e: &crate::driver::ArmDriverError) -> crate::safety::ClearFaultDriverError {

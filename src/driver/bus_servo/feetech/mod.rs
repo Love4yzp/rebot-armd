@@ -3,6 +3,7 @@
 pub(crate) mod codec;
 mod commissioning;
 mod correlator;
+mod disable_key;
 pub(super) mod line;
 mod line_rx;
 mod line_shapes;
