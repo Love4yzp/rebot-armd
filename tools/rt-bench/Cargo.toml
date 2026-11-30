@@ -10,7 +10,7 @@ description = "Standalone RT workspace budget benchmark for armd (SG2002 / host,
 [workspace]
 
 [dependencies]
-armd = { path = "../..", default-features = false }
+armd = { path = "../..", default-features = false, features = ["testing"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
