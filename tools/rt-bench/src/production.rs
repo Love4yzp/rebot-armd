@@ -357,14 +357,12 @@ impl PreparedRelease {
         &mut self,
         fixture_name: &str,
         caps: RtWorkspaceCaps,
-        fifo: bool,
         work: impl FnOnce() -> WorkSample,
     ) -> (f64, WorkSample, usize, usize) {
         let Self { release, request, output, .. } = self;
         let clock = release.clock().clone();
         let mut work = Some(work);
         let mut measured_work = None;
-        let priority = fifo.then(ReleasePriority::raise);
         let ((report, elapsed_us), allocs, frees) = counted(|| {
             let start = Instant::now();
             let report = release.step_with_clock(|| {
@@ -375,7 +373,6 @@ impl PreparedRelease {
             });
             (report, start.elapsed().as_secs_f64() * 1e6)
         });
-        drop(priority);
         assert!(
             matches!(report.command, Some((id, Ok(_))) if id == *request),
             "{}: prewarmed release must install the jog ({report:?})",
@@ -384,58 +381,6 @@ impl PreparedRelease {
         assert!((1..=caps.bridge_cells).contains(&release.core.release_cert_cells_used()));
         assert!(release.core.release_fk_evals_used() >= 3);
         (elapsed_us, measured_work.expect("output workload ran"), allocs, frees)
-    }
-}
-
-#[cfg(target_os = "linux")]
-struct ReleasePriority {
-    policy: libc::c_int,
-    param: libc::sched_param,
-}
-
-#[cfg(target_os = "linux")]
-impl ReleasePriority {
-    fn raise() -> Self {
-        // SAFETY: pthread_self identifies the calling thread and sched_param's integer
-        // fields, including musl's extensions, can be zero-initialized.
-        unsafe {
-            let thread = libc::pthread_self();
-            let mut policy = 0;
-            let mut param: libc::sched_param = std::mem::zeroed();
-            let rc = libc::pthread_getschedparam(thread, &mut policy, &mut param);
-            if rc != 0 {
-                panic!("read scheduler: {}", std::io::Error::from_raw_os_error(rc));
-            }
-            let mut fifo: libc::sched_param = std::mem::zeroed();
-            fifo.sched_priority = 79;
-            let rc = libc::pthread_setschedparam(thread, libc::SCHED_FIFO, &fifo);
-            if rc != 0 {
-                panic!("enable FIFO for benchmark release: {}", std::io::Error::from_raw_os_error(rc));
-            }
-            Self { policy, param }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for ReleasePriority {
-    fn drop(&mut self) {
-        // SAFETY: this scoped guard restores the calling thread with its saved parameters.
-        let rc = unsafe { libc::pthread_setschedparam(libc::pthread_self(), self.policy, &self.param) };
-        if rc != 0 {
-            eprintln!("restore benchmark scheduler: {}", std::io::Error::from_raw_os_error(rc));
-            std::process::exit(1);
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct ReleasePriority;
-
-#[cfg(not(target_os = "linux"))]
-impl ReleasePriority {
-    fn raise() -> Self {
-        panic!("--rt-fifo requires Linux");
     }
 }
 

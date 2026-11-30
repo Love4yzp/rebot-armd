@@ -7,10 +7,21 @@
 //!   certificate or sweep + a successful grazing sweep + 4 point evals + failure detail) on `min_14x6`, `K=0 (119×6)`,
 //!   `K=1 (135×6)`, `K=4 (183×6)`, and `256×8`, reporting both total and non-sweep percentiles
 //!   plus per-component `p50`/`p99` and wake lateness when paced (`--period-ms 20`).
+//! - `production_release` on the three shipped sizes drives one supervisor install and
+//!   tracking/braking release with in-process feedback. Component timings use release checkpoints.
+//! - `sweep_cap_trial` is opt-in and measures the production sweep kernel with lower, bench-only
+//!   caps. For 16 shared bisections with shipped 7/6/6 reserves, use
+//!   `--case sweep_cap_trial --shared-sweep-cap 16`.
 //!
 //! Verifies `(0, 0)` RT heap allocations/frees per case via a global counting allocator.
 
+mod faithful;
+mod pacing;
 mod production;
+mod release_case;
+mod sweep_trial;
+
+use pacing::{pace_next, ReleasePriority};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -144,6 +155,7 @@ struct Cli {
     period_ms: u64,
     rt_fifo: bool,
     case_filter: Option<String>,
+    trial: sweep_trial::Overrides,
 }
 
 fn parse_cli() -> Cli {
@@ -153,6 +165,7 @@ fn parse_cli() -> Cli {
         period_ms: 0,
         rt_fifo: false,
         case_filter: None,
+        trial: sweep_trial::Overrides::default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -177,6 +190,8 @@ fn parse_cli() -> Cli {
                     .expect("--period-ms requires a non-negative integer");
             }
             "--rt-fifo" => cli.rt_fifo = true,
+            "--shared-sweep-cap" => cli.trial.shared = Some(parse_budget(&mut args, &arg)),
+            "--braking-reserve" => cli.trial.reserve = Some(parse_budget(&mut args, &arg)),
             "--quick" => {
                 cli.iters = 30;
                 cli.warmup = 5;
@@ -187,8 +202,9 @@ fn parse_cli() -> Cli {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--rt-fifo] [--case SUBSTR]"
+                    "Usage: rt-bench [--iters N] [--warmup N] [--period-ms MS] [--quick] [--rt-fifo] [--case SUBSTR] [--shared-sweep-cap N] [--braking-reserve N]"
                 );
+                eprintln!("Sweep overrides enable sweep_cap_trial. Omitted values use the shipped per-size caps.");
                 std::process::exit(0);
             }
             other => {
@@ -197,7 +213,15 @@ fn parse_cli() -> Cli {
             }
         }
     }
+    assert!(!cli.rt_fifo || cli.period_ms > 0, "--rt-fifo requires --period-ms > 0");
     cli
+}
+
+fn parse_budget(args: &mut impl Iterator<Item = String>, flag: &str) -> usize {
+    args.next()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| panic!("{flag} requires a positive integer"))
 }
 
 fn build_8dof_arm() -> (ArmModel, ChainSpec) {
@@ -643,17 +667,10 @@ fn build_256x8_fixture() -> Fixture {
     }
 }
 
-fn pace_next(next_release: &mut Instant, period: Duration) -> f64 {
-    let now = Instant::now();
-    if *next_release > now {
-        std::thread::sleep(*next_release - now);
+impl Fixture {
+    fn is_shipped(&self) -> bool {
+        matches!(self.expected_slots, 119 | 135 | 183)
     }
-    let woke = Instant::now();
-    let late_us = woke
-        .checked_duration_since(*next_release)
-        .map_or(0.0, |d| d.as_secs_f64() * 1e6);
-    *next_release = (*next_release + period).max(woke);
-    late_us
 }
 
 fn emit(rec: &BenchRecord) {
@@ -1021,13 +1038,14 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
             let mut releases: Vec<_> = (0..(cli.iters - first).min(RELEASE_BATCH_SIZE))
                 .map(|_| production::PreparedRelease::new(fx))
                 .collect();
+            let _priority = cli.rt_fifo.then(ReleasePriority::raise);
             let mut next_release = Instant::now() + period;
             for release in &mut releases {
                 if cli.period_ms > 0 {
                     wake_late_us.push(pace_next(&mut next_release, period));
                 }
                 let (elapsed, work, release_allocs, release_frees) =
-                    release.sample(fx.name, caps, cli.rt_fifo, || {
+                    release.sample(fx.name, caps, || {
                         run_one(&mut component_bufs, &mut min_d, &mut detail)
                     });
                 allocs += release_allocs;
@@ -1095,12 +1113,31 @@ fn run_fixture(cli: &Cli, fx: &Fixture) -> bool {
         });
     }
 
+    let release_case = format!("production_release_{}", fx.name);
+    if fx.is_shipped() && should_run(cli, fx.name, &release_case) {
+        ok &= release_case::run(cli, fx, caps, &release_case);
+    }
+
+    let trial_case = format!("sweep_cap_trial_{}", fx.name);
+    let trial_selected = cli
+        .case_filter
+        .as_deref()
+        .is_some_and(|filter| filter.starts_with("sweep_cap_trial"));
+    if (cli.trial.enabled() || trial_selected)
+        && fx.is_shipped()
+        && should_run(cli, fx.name, &trial_case)
+    {
+        ok &= sweep_trial::run(cli, fx, caps, (&c_in_init, &md_in_init), trial_case);
+    }
     eval.recycle(&mut bufs);
     ok
 }
 
 fn main() {
     let cli = parse_cli();
+    if cli.rt_fifo {
+        ReleasePriority::require_normal();
+    }
     let fixtures = [
         build_min_14x6_fixture(),
         build_shipped_fixture("shipped_k0_119x6", 0, 119),
