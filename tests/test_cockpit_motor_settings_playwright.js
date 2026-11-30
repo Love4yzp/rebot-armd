@@ -142,7 +142,7 @@ const ident = (j, timeout) => ({ joint: j, motor_id: j, reply_id: 0x10 + j, esc_
 const commissionRow = (j) => ({ before: ident(j, 0), written_raw: 2000, ack_raw: 2000, readback: ident(j, 2000), unit_us: 50, unit_verified: false });
 const isEnable = (c) => c.path === '/api/v1/torque' && c.body && c.body.enable === true;
 const isRestore = (c) => c.path === '/api/v1/calibration/mit_timeout';
-const restoreWatermark = (link, retired = 1100) => ({ epoch_id: link.epoch, driver_generation: 1, retired_uptime_ms: retired });
+const restoreWatermark = (cmd, retired = 1100) => ({ retired_uptime_ms: retired, epoch_id: cmd.epoch_id, driver_generation: 1 });
 
 async function holdEnable(page) {
   await sleep(400); // the enable handler ignores presses for 300 ms after a send
@@ -209,13 +209,14 @@ async function shotSeries(browser, port, lang, width) {
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-3-off-rest`);
     link.patch = link.atRest();
     await waitTxt(page, '#ms-next', c.next);
-    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', restore_watermark: restoreWatermark(link), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
+    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', restore_watermark: restoreWatermark(cmd), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
     await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
     await waitTxt(page, '#ms-result-sub', c.partial);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-4-partial`);
-    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(link), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
+    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(cmd), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
     await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
     await waitTxt(page, '#ms-title', c.ready);
+    if (lang === 'en') await waitTxt(page, '#ms-j7', 'Gripper (J7) is verified.');
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-5-restored`);
     assert.deepEqual(errors, []);
     pass(`screenshot series ${tag}: locked, ready-to-restore, off-rest, partial, restored; chips show state; no cover`);
@@ -234,6 +235,13 @@ async function main() {
     {
       const { page, link, errors, context } = await openCockpit(browser, portPin, { width: 1024, lang: 'en' }); pages.push(context);
       await refuseAndShowBanner(page, link, 'en');
+      // This synthetic refusal does not represent an Enable that verified J7.
+      const atRest = link.atRest();
+      const pendingJ7 = (o) => {
+        atRest(o);
+        if (o.safety_state !== 'Armed' || o.is_torqued !== true) o.motor_settings.state = 'ready_to_enable';
+      };
+      link.patch = pendingJ7;
       await waitTxt(page, '#ms-safety', 'Torque is off. The arm will not move.');
       await waitTxt(page, '#ms-restore', '🔒 Unlock and restore');
       await waitTxt(page, '#ms-why', 'Operator PIN required.');
@@ -250,7 +258,7 @@ async function main() {
       assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'ms-confirm-ok');
       assert.equal(link.sent.filter(isRestore).length, 0, 'no write before confirmation');
       await shot(page, 'en-1024-confirm');
-      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(link), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, restore_watermark: restoreWatermark(c), commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
       await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-title', EN.ready);
       const req = link.sent.filter(isRestore);
@@ -263,14 +271,14 @@ async function main() {
       await waitTxt(page, '#ms-banner', EN.ready);
       await shot(page, 'en-1024-ready');
       pass('unlock -> confirmation -> one mit_timeout write from backend targets -> per-axis verified -> ready');
-      const atRest = link.atRest();
-      link.patch = (o) => { atRest(o); o.safety_state = 'Fault'; o.fault = { code: 'TEST_FAULT', message: 'test fault' }; };
+      link.patch = (o) => { pendingJ7(o); o.safety_state = 'Fault'; o.fault = { code: 'TEST_FAULT', message: 'test fault' }; };
       await waitTxt(page, '#ms-result-sub', 'Clear fault');
       assert.equal((await txt(page, '#ms-result-sub')).includes('Hold “Enable”'), false);
       await waitTxt(page, '#ms-gate-act', 'Clear fault');
       pass('retained ready receipt shows Clear fault before Hold Enable while a fault is active');
-      link.patch = link.atRest();
+      link.patch = pendingJ7;
       await waitTxt(page, '#ms-result-sub', 'Hold “Enable” to continue.');
+      await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.');
       link.hook = null;
       await holdEnable(page);
       await page.waitForFunction(() => S.state === 'Armed' && S.obs?.is_torqued === true, null, { timeout: 6000 });
@@ -288,7 +296,7 @@ async function main() {
       assert.equal(await page.evaluate(() => document.getElementById('ms-restore').disabled), false);
       await showBanner(page); await shot(page, 'zh-390-banner');
       pass('refusal opens L1 (zh 390), PIN not required');
-      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'write not confirmed; applied [1, 2], uncertain [3] (write sent, not confirmed), not attempted [4, 5, 6]', restore_watermark: restoreWatermark(link), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'write not confirmed; applied [1, 2], uncertain [3] (write sent, not confirmed), not attempted [4, 5, 6]', restore_watermark: restoreWatermark(c), applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-result-sub', 'J3, J4, J5, J6 未确认。确认机械臂电源已接通后重试。');
       const axes = await page.evaluate(() => [...document.querySelectorAll('#ms-axes li')].map((x) => x.textContent));
@@ -419,7 +427,7 @@ async function main() {
       link.patch = (o) => { partialBase(o); delete o.motor_settings.restore_target; o.motor_settings.state = 'mismatch'; };
       await sleep(200);
       await page.evaluate(() => msNoteRefusal({ joints: ['J3'], expected: { J3: 2000 }, observed: { J3: 0 }, message: 'J3 only' }));
-      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', restore_watermark: restoreWatermark(link), commissioning: [commissionRow(3)] } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', restore_watermark: restoreWatermark(c), commissioning: [commissionRow(3)] } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-title', EN.ready);
       assert.deepEqual(link.sent.filter(isRestore).at(-1).body, { joints: [3], timeout_counts: 2000, dry_run: false });
@@ -440,7 +448,7 @@ async function main() {
       await page.evaluate(() => msResetScope());
       link.patch = (o) => { partialBase(o); delete o.motor_settings.restore_target; o.motor_settings.state = 'mismatch'; };
       await sleep(200); await page.evaluate(() => msNoteRefusal({ joints: ['J3'], expected: { J3: 2000 }, observed: { J3: 0 }, message: 'J3 old retirement' }));
-      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', restore_watermark: restoreWatermark(link, 900), commissioning: [commissionRow(3)] } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', restore_watermark: restoreWatermark(c, 900), commissioning: [commissionRow(3)] } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-result-h', 'could not be tied to this arm session');
       link.patch = (o) => { partialBase(o); o.motor_settings.state = 'ok'; o.motor_settings.watermark.sweep_start_uptime_ms = 9000; delete o.motor_settings.restore_target; };
@@ -449,7 +457,7 @@ async function main() {
       await page.evaluate(() => msResetScope());
       link.patch = (o) => { partialBase(o); delete o.motor_settings.restore_target; o.motor_settings.state = 'mismatch'; };
       await sleep(200); await page.evaluate(() => msNoteRefusal({ joints: ['J3'], expected: { J3: 2000 }, observed: { J3: 0 }, message: 'J3 rejected' }));
-      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', code: 'MIT_TIMEOUT_FAILED', message: 'rejected after rows', restore_watermark: restoreWatermark(link, 1100), commissioning: [commissionRow(3)] } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', code: 'MIT_TIMEOUT_FAILED', message: 'rejected after rows', restore_watermark: restoreWatermark(c, 1100), commissioning: [commissionRow(3)] } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       assert.equal((await txt(page, '#ms-title')) === EN.ready, false);
       link.patch = (o) => { partialBase(o); delete o.motor_settings.restore_target; o.motor_settings.state = 'ok'; o.motor_settings.watermark.sweep_start_uptime_ms = 1100; };
@@ -498,7 +506,7 @@ async function main() {
       pass('driver-generation change clears old recovery evidence');
       await page.evaluate((r) => msNoteRefusal(r), refusal());
       link.patch = link.atRest();
-      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', message: 'canonical rest evidence incomplete', restore_watermark: restoreWatermark(link) } : null);
+      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', message: 'canonical rest evidence incomplete', restore_watermark: restoreWatermark(c) } : null);
       await waitTxt(page, '#ms-restore', 'Restore motor settings');
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await waitTxt(page, '#ms-gate-act', 'Start recovery');

@@ -44,7 +44,7 @@ use armd::driver::{
 };
 use armd::grasp::GraspDeps;
 use armd::mit::{self, MitJointQualification, MitQualificationFile};
-use armd::model::ArmConfig;
+use armd::model::{ArmConfig, MotorSettingsRestoreWatermark, MOTOR_SETTINGS_RESTORE_WATERMARK_KEY};
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::rt_core::config_iface::{ConfigDomain, HoldState};
 use armd::rt_core::executor::{ExecutorConfig, RtExecutorHandle};
@@ -55,13 +55,32 @@ use armd::{ArmSupervisor, OperatorAuth};
 use futures_util::{SinkExt, StreamExt};
 use mit_support::{assert_no_flash_write, FakeBus, SW_VER};
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::net::TcpListener;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::{client_async, connect_async};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsStream<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> =
+    tokio_tungstenite::WebSocketStream<S>;
+
+struct DuplexListener(Option<DuplexStream>);
+
+impl axum::serve::Listener for DuplexListener {
+    type Io = DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (DuplexStream, ()) {
+        match self.0.take() {
+            Some(stream) => (stream, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 fn ms(v: u64) -> Duration {
     Duration::from_millis(v)
@@ -118,7 +137,7 @@ struct ExecRig {
     sup: Arc<ArmSupervisor>,
     bus: FakeBus,
     handle: RtExecutorHandle,
-    addr: SocketAddr,
+    addr: Option<SocketAddr>,
     feeder_stop: Arc<AtomicBool>,
     feeder_paused: Arc<AtomicBool>,
     feeder_jh: tokio::task::JoinHandle<()>,
@@ -141,6 +160,28 @@ impl ExecRig {
         auth: OperatorAuth,
         init_bus: impl FnOnce(&mut mit_support::FakeBusState, &ArmConfig),
         setup_sup: impl FnOnce(&mut armd::SupervisorInner),
+    ) -> Self {
+        Self::start_with_listener(cfg, auth, init_bus, setup_sup, None).await
+    }
+
+    async fn start_duplex(
+        cfg: ArmConfig,
+        init_bus: impl FnOnce(&mut mit_support::FakeBusState, &ArmConfig),
+    ) -> (Self, WsStream<DuplexStream>) {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let rig = Self::start_with_listener(
+            cfg, OperatorAuth::disabled(), init_bus, |_| {}, Some(server),
+        ).await;
+        let (ws, _) = client_async("ws://localhost/api/v1/ws?obs_hz=5", client).await.unwrap();
+        (rig, ws)
+    }
+
+    async fn start_with_listener(
+        cfg: ArmConfig,
+        auth: OperatorAuth,
+        init_bus: impl FnOnce(&mut mit_support::FakeBusState, &ArmConfig),
+        setup_sup: impl FnOnce(&mut armd::SupervisorInner),
+        duplex: Option<DuplexStream>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let calib_path = dir.path().join("calibration.json");
@@ -233,11 +274,16 @@ impl ExecRig {
             cal_deps,
             auth,
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_jh = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
+        let (addr, server_jh) = if let Some(stream) = duplex {
+            (None, tokio::spawn(async move {
+                axum::serve(DuplexListener(Some(stream)), app).await.unwrap();
+            }))
+        } else {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (Some(listener.local_addr().unwrap()), tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            }))
+        };
 
         Self {
             sup,
@@ -254,7 +300,7 @@ impl ExecRig {
     }
 
     async fn connect_ws(&self, headers: &[(&str, &str)]) -> WsStream {
-        let mut req = format!("ws://{}/api/v1/ws?obs_hz=5", self.addr)
+        let mut req = format!("ws://{}/api/v1/ws?obs_hz=5", self.addr.unwrap())
             .into_client_request()
             .unwrap();
         for (k, v) in headers {
@@ -269,7 +315,7 @@ impl ExecRig {
     async fn unlock_pin(&self, pin: &str) -> (u16, Option<String>) {
         let client = reqwest::Client::new();
         let resp = client
-            .post(format!("http://{}/api/v1/auth/unlock", self.addr))
+            .post(format!("http://{}/api/v1/auth/unlock", self.addr.unwrap()))
             .json(&json!({ "pin": pin }))
             .send()
             .await
@@ -326,7 +372,7 @@ impl ExecRig {
     }
 }
 
-async fn ws_next_matching(ws: &mut WsStream, want: &[&str], timeout: Duration) -> Value {
+async fn ws_next_matching<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WsStream<S>, want: &[&str], timeout: Duration) -> Value {
     let dl = Instant::now() + timeout;
     while Instant::now() < dl {
         let rem = dl.saturating_duration_since(Instant::now());
@@ -342,12 +388,12 @@ async fn ws_next_matching(ws: &mut WsStream, want: &[&str], timeout: Duration) -
     panic!("timed out waiting for WS frame in {want:?}");
 }
 
-async fn ws_send_expect(ws: &mut WsStream, msg: Value, want: &[&str]) -> Value {
+async fn ws_send_expect<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WsStream<S>, msg: Value, want: &[&str]) -> Value {
     ws.send(Message::Text(msg.to_string().into())).await.unwrap();
     ws_next_matching(ws, want, Duration::from_secs(10)).await
 }
 
-async fn ws_acquire_lease(ws: &mut WsStream, client_id: &str) -> u64 {
+async fn ws_acquire_lease<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WsStream<S>, client_id: &str) -> u64 {
     let r = ws_send_expect(
         ws,
         json!({"type": "acquire_lease", "client_id": client_id, "force": false, "seq": 1}),
@@ -357,8 +403,8 @@ async fn ws_acquire_lease(ws: &mut WsStream, client_id: &str) -> u64 {
     r["generation"].as_u64().unwrap()
 }
 
-async fn ws_cmd(
-    ws: &mut WsStream,
+async fn ws_cmd<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WsStream<S>,
     req_id: u64,
     gen: u64,
     epoch_id: u64,
@@ -378,6 +424,18 @@ async fn ws_cmd(
         &["command_ack", "command_reject"],
     )
     .await
+}
+
+fn assert_restore_watermark(reply: &Value, epoch: u64, before: f64, after: f64) {
+    let wire = &reply[MOTOR_SETTINGS_RESTORE_WATERMARK_KEY];
+    let watermark: MotorSettingsRestoreWatermark = serde_json::from_value(wire.clone())
+        .unwrap_or_else(|err| panic!("invalid Restore watermark ({err}): {reply}"));
+    assert_eq!(*wire, json!(watermark));
+    assert_eq!(watermark.epoch_id, epoch);
+    assert_eq!(watermark.driver_generation, 1, "the harness installed one driver");
+    assert!((before * 1000.0) as u64 <= watermark.retired_uptime_ms, "{reply}");
+    assert!(watermark.retired_uptime_ms <= (after * 1000.0) as u64, "{reply}");
+    println!("Restore terminal: {reply}");
 }
 
 fn assert_timeout_unset_refusal(rej: &Value, expected_joints: &[&str]) {
@@ -866,7 +924,7 @@ async fn msr_executor_ineligible_restore_paths_perform_zero_config_writes() {
 
     // 5. Stopped (E-stop via REST /api/v1/safety/e_stop) -> MIT_TIMEOUT_ARMED, 0 writes.
     let estop_resp = reqwest::Client::new()
-        .post(format!("http://{}/api/v1/safety/e_stop", rig.addr))
+        .post(format!("http://{}/api/v1/safety/e_stop", rig.addr.unwrap()))
         .send()
         .await
         .unwrap();
@@ -1011,16 +1069,16 @@ async fn msr_executor_partial_restore_reports_applied_uncertain_not_attempted_an
     // Part A: J1 verified, J2 write transmitted onto FakeBus without write ACK / readback,
     // J3..J6 untouched -> applied: [1], uncertain: [2], not_attempted: [3, 4, 5, 6].
     {
-        let rig = ExecRig::start(b601_config(5_000), OperatorAuth::disabled(), |s, _cfg| {
+        let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |s, _cfg| {
             // J2 accepts the REG_WRITE (mutating its register to 2000) but drops its write ACK,
             // leaving J2 transmitted without readback confirmation.
             s.motors[1].no_write_ack = true;
         })
         .await;
-        let mut ws = rig.connect_ws(&[]).await;
         let gen = ws_acquire_lease(&mut ws, "msr_partial").await;
         let ep = rig.epoch().await;
         rig.bus.clear_log();
+        let before = rig.sup.observation().await.unwrap().timestamp;
 
         let rej = ws_cmd(
             &mut ws,
@@ -1033,6 +1091,7 @@ async fn msr_executor_partial_restore_reports_applied_uncertain_not_attempted_an
         .await;
         assert_eq!(rej["type"], json!("command_reject"), "{rej}");
         assert_eq!(rej["status"], json!(502), "{rej}");
+        assert_restore_watermark(&rej, ep, before, rig.sup.observation().await.unwrap().timestamp);
         assert_eq!(rej["code"], json!("MIT_TIMEOUT_FAILED"), "{rej}");
         assert_eq!(rej["applied"], json!([1]), "{rej}");
         assert_eq!(rej["uncertain"], json!([2]), "{rej}");
@@ -1071,11 +1130,10 @@ async fn msr_executor_partial_restore_reports_applied_uncertain_not_attempted_an
     // applied: [], uncertain: [], not_attempted: [1..6], 0 writes, FULL reservation release,
     // and manual Retry succeeds end-to-end once the motor identity is healthy.
     {
-        let rig = ExecRig::start(b601_config(5_000), OperatorAuth::disabled(), |s, _cfg| {
+        let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |s, _cfg| {
             s.motors[0].set_reg_u32(damiao::RID_MST_ID, 0x55);
         })
         .await;
-        let mut ws = rig.connect_ws(&[]).await;
         let gen = ws_acquire_lease(&mut ws, "msr_pretx_retry").await;
         let ep = rig.epoch().await;
         rig.bus.clear_log();
@@ -1093,9 +1151,11 @@ async fn msr_executor_partial_restore_reports_applied_uncertain_not_attempted_an
         // Fix J1 MST_ID and manually Retry -> all 6 verified, then Enable succeeds.
         rig.bus.with(|s| s.motors[0].set_reg_u32(damiao::RID_MST_ID, 0x11));
         let ep = rig.epoch().await;
+        let before = rig.sup.observation().await.unwrap().timestamp;
         let ok = ws_cmd(&mut ws, 2, gen, ep, mit::TIMEOUT_PATH, body).await;
         assert_eq!(ok["type"], json!("command_ack"), "Retry after pre-TX release failed: {ok}");
         assert_eq!(ok["commissioning"].as_array().unwrap().len(), 6);
+        assert_restore_watermark(&ok, ep, before, rig.sup.observation().await.unwrap().timestamp);
         rig.assert_calibration_released("after Retry success").await;
 
         let ep = rig.epoch().await;
