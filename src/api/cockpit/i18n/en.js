@@ -660,6 +660,7 @@ Object.assign(I18N.en, {
   'ms.fail.feedback_unavailable': 'Motor feedback for the rest check is missing.', 'ms.fail.other': 'A rest check failed.',
   'msd.evidence_stalled': 'Motor feedback stopped arriving, so torque-off is no longer confirmed. Support the arm and use the power-off sequence; do not move it by hand while power is on or unconfirmed.',
   'ms.why.off_rest': 'Unavailable: The arm is away from rest. Tap “Start recovery”.', 'ms.why.torque_on': 'Unavailable: Tap “Torque off”, then continue.', 'ms.act.torque_off': 'Torque off',
+  'ms.why.settling': 'Wait: J{j} is still settling.', 'ms.why.settling_any': 'Wait: the arm is still settling.',
   'ms.why.stale': 'Unavailable: Wait for fresh motor feedback.', 'ms.why.busy': 'Unavailable: Wait for the current operation to finish.', 'ms.why.unsupported': 'This arm cannot be restored here. Copy the technical details for support.',
   'ms.why.moving': 'Let the arm settle at folded rest, then retry.',
   'ms.confirm': 'This writes the motor settings configured for this arm. Torque stays off.', 'ms.confirm_ok': 'Restore',

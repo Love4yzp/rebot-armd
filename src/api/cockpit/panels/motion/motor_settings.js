@@ -57,9 +57,12 @@ function msNoteRefusal(reply) {
 function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('ms.enable_not_run')); }
 // ENABLE_FAILED with details.ctrl_mode_readback_mismatch {joint, expected, observed}: typed Gripper (J7) copy.
 function msNoteEnableFailed(reply) {
-  const scope = msScope();
+  const d = msFlat(reply), scope = msScope();
+  const m = msJ7(d.ctrl_mode_readback_mismatch);
+  // armd stamps the typed J7 refusal with its request's epoch: an unstamped or older one (delivered after an
+  // E-stop or a cleared fault advanced the epoch) is not current evidence.
+  if (m && (!Number.isSafeInteger(d.epoch_id) || (Number.isSafeInteger(scope.epoch) && d.epoch_id < scope.epoch))) return;
   msSyncScope(scope);
-  const m = msJ7(msFlat(reply).ctrl_mode_readback_mismatch);
   MSR.j7 = m ? Object.assign(m, { scope }) : null;
 }
 // Typed J7 evidence only from integer register values (null or strings are not coerced to 0).
@@ -89,13 +92,21 @@ function msTarget() {
   return Number.isSafeInteger(tg.timeout_counts) && tg.timeout_counts > 0 ? { joints: tg.joints.slice(), counts: tg.timeout_counts } : null;
 }
 
-// armd's positive-evidence limit (src/supervisor/motor_settings.rs motor_settings_telemetry_is_current): torque and
-// rest evidence older than this, counted from this tab's receipt of the observation that carried it, is unknown.
+// armd's positive-evidence limit (src/supervisor/motor_settings.rs MOTOR_SETTINGS_EVIDENCE_MS): torque and rest
+// evidence is unknown once the feedback age armd published with it (motor_settings.sample_age_ms, at send time)
+// plus the time since this tab received it exceeds this limit.
 const MS_EVIDENCE_MS = 250;
+function msSampleAge() {
+  const a = msField() && msField().sample_age_ms;
+  if (Number.isSafeInteger(a) && a >= 0) return a;
+  // Older armd: the observation's oldest fresh per-joint feedback age.
+  const ages = Array.isArray(S.obs && S.obs.feedback_age_ms) ? S.obs.feedback_age_ms.filter((x) => Number.isFinite(x) && x <= MS_EVIDENCE_MS) : [];
+  return ages.length ? Math.max(...ages) : 0;
+}
 function msEvFresh() {
   if (!obsFresh() || !S.obs) return false;
-  if (S.obs.timestamp !== MSR.evTs) { MSR.evTs = S.obs.timestamp; MSR.evRx = S.obsAt; }
-  return Date.now() - MSR.evRx <= MS_EVIDENCE_MS;
+  if (S.obs.timestamp !== MSR.evTs) { MSR.evTs = S.obs.timestamp; MSR.evRx = S.obsAt; MSR.evAge = msSampleAge(); }
+  return MSR.evAge + Date.now() - MSR.evRx <= MS_EVIDENCE_MS;
 }
 // The socket is open and observations are not yet stale for the controls, but none arrived within the evidence limit.
 const msEvStalled = () => obsFresh() && !msEvFresh();
@@ -138,8 +149,8 @@ function msEvidence() {
   return { torque, rest, joints, combined, fail, fresh, stillAtRest };
 }
 
-// Gate priority (first applicable): no_field (older armd), unsupported, stopped, busy, feedback_stale, off_rest,
-// torque_on, ready. Without the field armd gives no target or driver generation, so Restore cannot be verified.
+// Gate priority (first applicable): no_field (older armd), unsupported, stopped, busy, feedback_stale, settling
+// (a joint still moving at rest: wait, no manual placement), off_rest, torque_on, ready. Without the field armd gives no target or driver generation, so Restore cannot be verified.
 function msGate() {
   const f = msField();
   if (!f) return 'no_field';
@@ -195,6 +206,10 @@ function msWhy(a) {
   if (a === 'stopped') return msJ7Fault() && leaseOther() == null ? t('ms.j7.fault') : t(leaseOther() == null ? 'ms.why.stopped' : 'ms.why.stopped_na');
   if (a === 'pin') return t('ms.locked_hint');
   if (a === 'off_rest') { const fx = msEvidence().fail; if (fx) return t('ms.why.off_rest_check', { why: fx }); }
+  if (a === 'settling') {
+    const fc = msObj(msObj(msField()).rest_placement).failing_check, j = fc && fc.joint;
+    return Number.isSafeInteger(j) && j >= 1 && j <= 7 ? t('ms.why.settling', { j }) : t('ms.why.settling_any');
+  }
   return MS_WHY[a] ? t(MS_WHY[a]) : '';
 }
 const msAxes = (list) => list.map((j) => 'J' + j).join(', ');
@@ -396,7 +411,7 @@ function renderMotorSettings() {
   MSR.gateAction = act;
   ga.hidden = !act; if (act) { setText(ga, act.label); ga.disabled = act.disabled; }
   const dr = $('ms-drawer-open');
-  dr.hidden = showReady || noRestore || a === 'off_rest' || !(ev.torque === 'unknown' || msdSaved());
+  dr.hidden = showReady || noRestore || a === 'off_rest' || a === 'settling' || !(ev.torque === 'unknown' || msdSaved());
   setText(dr, t(msdSaved() ? 'ms.act.continue' : 'ms.act.start'));
   const why = $('ms-why');
   // With a receipt, the result panel states the blocking reason once (#ms-result-sub).

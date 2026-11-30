@@ -667,6 +667,7 @@ Object.assign(I18N.zh, {
   'ms.fail.feedback_unavailable': '缺少收纳位检查所需的电机反馈。', 'ms.fail.other': '有一项收纳位检查未通过。',
   'msd.evidence_stalled': '电机反馈已中断，无法再确认力矩已关闭。请扶住机械臂并按断电步骤处理；电源接通或状态未确认时不要用手移动。',
   'ms.why.off_rest': '不可用：机械臂不在收纳位。点「开始处理」。', 'ms.why.torque_on': '不可用：点「关闭力矩」，然后继续。', 'ms.act.torque_off': '关闭力矩',
+  'ms.why.settling': '请稍候：J{j} 仍在停稳。', 'ms.why.settling_any': '请稍候：机械臂仍在停稳。',
   'ms.why.stale': '不可用：等待新的电机反馈。', 'ms.why.busy': '不可用：等待当前操作完成。', 'ms.why.unsupported': '无法在此恢复这台机械臂。复制技术详情发给支持。',
   'ms.why.moving': '请让机械臂在收纳位停稳，然后重试。',
   'ms.confirm': '将写入此机械臂配置中的电机设置。此操作不会开启力矩。', 'ms.confirm_ok': '恢复',

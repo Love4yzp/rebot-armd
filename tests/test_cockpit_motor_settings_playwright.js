@@ -169,7 +169,8 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
     const offRest = !!failing;
     const stopped = o.fault != null || (o.safety_state && typeof o.safety_state === 'object') || /Stop|Fault/.test(String(o.safety_state));
     const torque = o.is_torqued ? 'on' : 'off';
-    const gate = stopped ? 'stopped' : o.safety_state === 'Moving' ? 'busy' : offRest ? 'off_rest' : torque === 'on' ? 'torque_on' : 'ready';
+    // armd's settling gate: the first failing check is a joint's velocity (still moving at rest).
+    const gate = stopped ? 'stopped' : o.safety_state === 'Moving' ? 'busy' : failing && failing.check === 'velocity' ? 'settling' : offRest ? 'off_rest' : torque === 'on' ? 'torque_on' : 'ready';
     const ms = { state, restore_gate: gate, torque_evidence: torque, rest_evidence: offRest ? 'off_rest' : 'in_envelope', last_sample_at_ms: null,
       restore_target: { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }, rest_placement: { in_range_mask: inRange, feedback_valid_mask: 63, combined_in_envelope: !posOff } };
     if (failing) ms.rest_placement.failing_check = failing;
@@ -381,6 +382,17 @@ async function main() {
       await waitTxt(page, '#ms-why', '不可用：点「关闭力矩」，然后继续。');
       await waitTxt(page, '#ms-gate-act', '关闭力矩');
       await waitTxt(page, '#ms-safety', '电机正把机械臂保持在当前位置。');
+      // a joint still moving at folded rest: wait and retry, no drawer and no "Start recovery"
+      const primaryDisabled = () => page.evaluate(() => ($('ms-restore').hidden ? $('ms-retry').disabled : $('ms-restore').disabled));
+      link.fail = { check: 'velocity', joint: 2 }; link.patch = link.atRest({}, false);
+      await waitTxt(page, '#ms-why', '请稍候：J2 仍在停稳。');
+      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, $('ms-drawer-open').hidden].join()), 'true,true');
+      assert.equal(await primaryDisabled(), true, 'settling disables the primary action');
+      await showBanner(page); await shot(page, 'zh-390-settling');
+      link.fail = null;
+      await page.waitForFunction(() => !($('ms-restore').hidden ? $('ms-retry').disabled : $('ms-restore').disabled), null, { timeout: 3000 });
+      assert.equal(await txt(page, '#ms-why'), '');
+      pass('settling (velocity at rest): wait text, no drawer, no Start recovery, primary disabled until it settles (zh)');
       link.patch = link.atRest();
       link.silent = true;
       await waitTxt(page, '#ms-why', '不可用：等待新的电机反馈。');
@@ -402,6 +414,25 @@ async function main() {
       await page.waitForFunction(() => $('msd-preface').textContent.includes('电机反馈已中断，无法再确认力矩已关闭。') && obsFresh(), null, { timeout: 1500 }).catch(async (e) => { console.error('stall dbg', await page.evaluate(() => JSON.stringify({ pre: $('msd-preface').textContent, hid: $('msd-preface').hidden, fresh: obsFresh(), ev: msEvFresh(), age: Date.now() - MSR.evRx, saved: MSD.saved, open: MSD.open, torque: msEvidence().torque }))); throw e; });
       assert.equal((await txt(page, '#msd-steps')).includes('用手将机械臂'), false);
       link.silent = false; await clearSavedDrawer();
+      // armd publishes the feedback age at send time (sample_age_ms): 90 ms at receipt + 200 ms stall > 250 ms.
+      link.patch = (o) => { link.atRest({ 1: 0.4 }, false)(o); o.motor_settings.sample_age_ms = 90; };
+      await page.waitForFunction(() => msEvidence().torque === 'off' && S.obs.motor_settings.sample_age_ms === 90, null, { timeout: 3000 });
+      await seedSavedManual();
+      assert.equal(await page.evaluate(() => MSD.saved.variant), 'manual');
+      link.silent = true;
+      const aged = await page.evaluate(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        for (let last = S.obsAt; ; last = S.obsAt) { await wait(20); if (S.obsAt === last) break; } // frames in flight drained
+        while (Date.now() - S.obsAt < 200) await wait(5);
+        renderMsDrawer();
+        return { since: Date.now() - S.obsAt, variant: MSD.saved.variant, lost: MSD.saved.evidenceLost, fresh: obsFresh() };
+      });
+      log('aged evidence', JSON.stringify(aged));
+      assert.ok(aged.since < 250 && aged.fresh, `checked before the receipt-only limit: ${JSON.stringify(aged)}`);
+      assert.deepEqual([aged.variant, aged.lost], ['power', 'stalled']);
+      await waitTxt(page, '#msd-preface', '电机反馈已中断，无法再确认力矩已关闭。');
+      link.silent = false; await clearSavedDrawer();
+      pass('evidence age counts armd\'s published feedback age: 90 ms + 200 ms stall switches the drawer to power-off guidance');
       link.patch = link.atRest({ 1: 0.4 }, false);
       await page.waitForFunction(() => msEvidence().torque === 'off', null, { timeout: 3000 }); // fresh evidence again
       await seedSavedManual();
@@ -574,7 +605,11 @@ async function main() {
       pass('partial Restore result survives the epoch advance of its own fault latch and the Clear fault, until Retry');
       await page.evaluate(() => msResetScope());
       const typed = await page.evaluate(() => {
-        rpcError({ code: 'CLEAR_FAULT_REJECTED', message: 'legacy', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        rpcError({ code: 'ENABLE_FAILED', message: 'unstamped', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        const unstamped = msJ7Fault();
+        rpcError({ code: 'ENABLE_FAILED', message: 'older', epoch_id: S.epoch - 1, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        const older = msJ7Fault();
+        rpcError({ code: 'CLEAR_FAULT_REJECTED', message: 'legacy', epoch_id: S.epoch, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
         const legacy = msJ7Fault();
         rpcError({ code: 'ENABLE_FAILED', message: 'J3', details: { ctrl_mode_readback_mismatch: { joint: 3, expected: 4, observed: 2 } } });
         const nonJ7 = msJ7Fault();
@@ -583,10 +618,10 @@ async function main() {
         rpcError({ code: 'ENABLE_FAILED', message: 'null', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: null } });
         const nul = msJ7Fault();
         rpcError({ code: 'ENABLE_FAILED', message: 'string', ctrl_mode_readback_mismatch: { joint: '7', expected: '4', observed: '2' } });
-        return { legacy: legacy && legacy.joint, nonJ7, equal, nul, str: msJ7Fault() };
+        return { unstamped, older, legacy: legacy && legacy.joint, nonJ7, equal, nul, str: msJ7Fault() };
       });
-      assert.deepEqual(typed, { legacy: 7, nonJ7: null, equal: null, nul: null, str: null });
-      pass('flattened legacy J7 evidence is typed; non-J7, equal, null and string readbacks stay generic');
+      assert.deepEqual(typed, { unstamped: null, older: null, legacy: 7, nonJ7: null, equal: null, nul: null, str: null });
+      pass('flattened legacy J7 evidence is typed; unstamped, older-epoch, non-J7, equal, null and string readbacks stay generic');
       await page.evaluate(() => {
         MSD.saved = { arm: msdArm(), variant: 'manual', checks: { ack: true } }; MSD.open = true; $('msd').hidden = false;
         S.obs.is_torqued = true; if (S.obs.motor_settings) S.obs.motor_settings.torque_evidence = 'on'; renderMsDrawer();
@@ -648,6 +683,20 @@ async function main() {
       await holdEnable(page);
       await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('motor 3 did not confirm enable') && !x.textContent.includes('Gripper')), null, { timeout: 5000 });
       pass('J7 typed failure copy with ctrl_mode_readback_mismatch, generic copy without');
+      // a J7 mismatch delivered after the epoch advanced (E-stop / cleared fault meanwhile) is not current evidence
+      await page.evaluate(() => msResetScope());
+      const staleEpoch = link.epoch;
+      link.hook = (c) => (isEnable(c) ? { delayMs: 2500, epoch_id: staleEpoch, type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
+      const toastsBefore = (await toasts(page)).length;
+      await holdEnable(page);
+      link.epochOffset += 1;
+      await page.waitForFunction((e) => S.epoch > e, staleEpoch, { timeout: 3000 });
+      await page.waitForFunction(() => S.obs && S.state === 'Idle', null, { timeout: 3000 });
+      await sleep(2600); // the delayed reply has arrived
+      assert.ok(link.sent.filter(isEnable).length > 0);
+      assert.deepEqual(await page.evaluate(() => [MSR.j7, msJ7Fault()]), [null, null], 'delayed older-epoch J7 refusal must not mutate MSR');
+      assert.equal((await toasts(page)).slice(toastsBefore).some((x) => x.includes('Gripper (J7)')), false);
+      pass('delayed J7 ctrl_mode mismatch stamped with the older epoch is dropped after an epoch advance');
       link.hook = null;
       await context.close(); pages.pop();
     }
