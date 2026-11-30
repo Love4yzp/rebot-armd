@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ArmDriver, ArmDriverError, JointTarget, TxBatchOutcome};
+use super::{ArmDriver, ArmDriverError, JointTarget, TorqueProgress, TxBatchOutcome};
 use crate::model::JointState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +11,17 @@ pub enum IoUnit {
     CanFrame,
     SerialTransaction,
     UdpPacket,
+}
+
+pub(crate) const RECOVERY_DISARM_REQUIRED: &str = "FEETECH_POSITION_INHIBITED_DISARM_REQUIRED";
+pub(crate) const RECOVERY_REST_REQUIRED: &str = "FEETECH_POSITION_INHIBITED_REST_REQUIRED";
+pub(crate) const RECOVERY_UNCONFIRMED: &str = "FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED";
+
+/// Owner authorization for a whole-arm measured preseed during inhibit recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryPreseedAuthorization {
+    pub inhibit_mask: u64,
+    pub stop_generation: u64,
 }
 
 /// TX classes declared for release capacity analysis.
@@ -333,6 +344,20 @@ pub trait RtDriverExt {
 
     /// Optional RT admission metrics (such as goal-write closure overrun counts).
     fn rt_admission_metrics(&self) -> Option<RtAdmissionMetrics> {
+        None
+    }
+
+    /// Copies live motor status into bounded caller storage for inhibit reporting.
+    fn position_status_into(&self, _out: &mut [u8]) -> usize {
+        0
+    }
+
+    /// Begins an authorized recovery job. Implementations that defer preseed
+    /// retain this authorization with the job through physical egress.
+    fn begin_recovery_preseed(
+        &mut self,
+        _authorization: RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
         None
     }
 

@@ -115,6 +115,10 @@ impl<T: Transport> Line<T> {
         self.transport.write_all(bytes)
     }
 
+    pub(super) fn clock_handle(&self) -> Option<Arc<dyn DriverClock>> {
+        self.clock.clone()
+    }
+
     pub fn clock_now(&self) -> Instant {
         self.clock
             .as_ref()
@@ -346,7 +350,11 @@ impl<T: Transport> Line<T> {
             if self.protective_attempted { return Err(TxRefusal::NoBudget); }
         } else {
             if self.ordinary_attempts >= io.tx_remaining { return Err(TxRefusal::NoBudget); }
-            if self.hold_owed && matches!(req.class, TxClass::Read | TxClass::Motion | TxClass::AuthorityRead | TxClass::PoseRead | TxClass::AncillaryRead) {
+            // A scheduled Hold needs the authority and pose reads before it can spend its
+            // reserved write slot.
+            if self.hold_owed
+                && matches!(req.class, TxClass::Read | TxClass::Motion | TxClass::AncillaryRead)
+            {
                 return Err(TxRefusal::HoldOwed);
             }
             if self.is_quarantined() && (strict || req.class != TxClass::TorqueRead) { return Err(TxRefusal::Quarantine); }

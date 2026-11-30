@@ -8,7 +8,7 @@ use super::config_iface::{ConfigDomain, ConfigHold, HeldConfig};
 use super::mailbox::TargetAuthority;
 use super::ops::TorqueProgress;
 use super::ids::{ArmId, BusId};
-use super::publish::{state_channel, ObservationSpares, OwnerStateSnapshot, PublishedOwnerMeta, RtInputs, RtMotionMeta, StateHub, StatePublisher};
+use super::publish::{state_channel, AxisObservationSpares, ObservationSpares, OwnerStateSnapshot, PublishedOwnerMeta, RtInputs, RtMotionMeta, StateHub, StatePublisher};
 use super::record_ring::{Fence, Finished, RecordProducer, RecordRing};
 use crate::driver::ArmDriver;
 use crate::model::ArmObservation;
@@ -17,9 +17,15 @@ use crate::rt_core::scratch::{copy_into, FeedbackScratch};
 /// The publication slot's observation, out for filling ([`ArmCore::take_observation_buffer`]);
 /// only [`ArmCore::publish`] takes it back.
 #[derive(Debug)]
-pub struct ObservationBuffer(ArmObservation, ObservationSpares);
+pub struct ObservationBuffer(ArmObservation, ObservationSpares, AxisObservationSpares);
 
 impl ObservationBuffer {
+    pub(crate) fn split_for_owner(
+        &mut self,
+    ) -> (&mut ArmObservation, &mut ObservationSpares, &mut AxisObservationSpares) {
+        (&mut self.0, &mut self.1, &mut self.2)
+    }
+
     /// Borrows the observation and its preallocated string spares together (0 alloc).
     pub fn split_mut(&mut self) -> (&mut ArmObservation, &mut ObservationSpares) {
         (&mut self.0, &mut self.1)
@@ -202,7 +208,7 @@ impl ArmCore {
         self.buffer_out = true;
         let obs = self.publisher.take_back_observation().unwrap_or_else(ArmObservation::blank_rt);
         let spares = self.publisher.take_back_spares();
-        ObservationBuffer(obs, spares)
+        ObservationBuffer(obs, spares, self.publisher.take_back_axis_spares())
     }
 
     /// Publishes one tick's observation, filled in place, back into the slot it came from:
@@ -249,6 +255,7 @@ impl ArmCore {
     ) {
         self.buffer_out = false;
         self.publisher.restore_back_spares(buffer.1);
+        self.publisher.restore_back_axis_spares(buffer.2);
         let rt = RtInputs {
             positions,
             velocities,

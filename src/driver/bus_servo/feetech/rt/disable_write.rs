@@ -1,0 +1,245 @@
+use super::super::disable_key::ERR_CTX_MISSING;
+use super::*;
+
+impl<T: Transport> FeetechArmDriver<T> {
+    pub(in crate::driver::bus_servo::feetech) fn rt_begin_scheduled_disable(
+        &mut self,
+        mut fence: TxFence,
+        park: Option<(Option<u64>, Option<u64>)>,
+        staged: Option<(Option<Instant>, Option<u64>)>,
+    ) -> Option<RequestedDisableContext> {
+        if self.rt.transition.is_some() {
+            return None;
+        }
+        let ctx = self.rt.disable_keys.require_installed().ok()?;
+        self.rt_validate_staged_disable_authority(ctx, self.current_stop_stamp(), staged)
+            .ok()?;
+        self.rt_validate_requested_disable_fence(ctx, &fence, park)
+            .ok()?;
+        let started_at = ctx.attempt_started_at;
+        let expires = started_at + STOPPED_DISABLE_REQUEST_LIFETIME;
+        let deadline = fence.authority_deadline?.min(expires);
+        let deadline = staged
+            .and_then(|(at, _)| at)
+            .map_or(deadline, |at| at.min(deadline));
+        if self.clock_now() >= deadline {
+            return None;
+        }
+        let decision = self
+            .rt
+            .disable_keys
+            .evaluate_begin(ctx, started_at, park, None)
+            .ok()?;
+        let BeginKeyDecision::StartNew(ctx) = decision else {
+            return None;
+        };
+        fence.authority_deadline = Some(deadline);
+        self.rt_cancel_read();
+        self.rt.finished = None;
+        self.rt.disable_keys.commit_started(ctx);
+        self.rt.transition = Some(Transition {
+            disable: Some(DisableKind::DisableRequested { started_at }),
+            phase: Phase::ScheduledRest,
+            expires,
+            fence,
+            park,
+            mask: self.axis_mask(),
+            retry_after: None,
+            requested_ctx: Some(ctx),
+            recovery: None,
+        });
+        Some(ctx)
+    }
+
+    fn rt_scheduled_disable_job(&self, ctx: RequestedDisableContext) -> Option<Transition> {
+        self.rt.transition.filter(|job| {
+            matches!(job.phase, Phase::ScheduledRest) && job.requested_ctx == Some(ctx)
+        })
+    }
+
+    pub(super) fn rt_check_scheduled_disable_scope(&mut self) -> Result<(), ArmDriverError> {
+        let Some(job) = self
+            .rt
+            .transition
+            .filter(|job| matches!(job.phase, Phase::ScheduledRest))
+        else {
+            return Ok(());
+        };
+        let Some(ctx) = job.requested_ctx else {
+            return Err(ArmDriverError::ProtocolStatic(ERR_CTX_MISSING));
+        };
+        if job
+            .fence
+            .authority_deadline
+            .is_none_or(|at| self.clock_now() >= at)
+        {
+            self.rt_cancel_scheduled_disable(ctx);
+            return Ok(());
+        }
+        let result = self
+            .rt
+            .disable_keys
+            .validate_active_scope(ctx)
+            .and_then(|()| self.rt_validate_disable_authority(ctx, self.current_stop_stamp()));
+        if result.is_err() {
+            self.rt_cancel_scheduled_disable(ctx);
+        }
+        result
+    }
+
+    pub(in crate::driver::bus_servo::feetech) fn rt_scheduled_disable_request(
+        &mut self,
+        ctx: RequestedDisableContext,
+    ) -> Option<(TxFence, Option<(Option<u64>, Option<u64>)>)> {
+        self.rt_scheduled_disable_job(ctx)?;
+        self.rt_check_scheduled_disable_scope().ok()?;
+        let job = self.rt_scheduled_disable_job(ctx)?;
+        Some((job.fence, job.park))
+    }
+
+    pub(in crate::driver::bus_servo::feetech) fn rt_commit_scheduled_disable(
+        &mut self,
+        ctx: RequestedDisableContext,
+        at: Instant,
+    ) {
+        if let Some(job) = self.rt_scheduled_disable_job(ctx) {
+            self.rt_record_disable_dispatch(job, job.mask, at);
+        }
+    }
+
+    pub(in crate::driver::bus_servo::feetech) fn rt_cancel_scheduled_disable(
+        &mut self,
+        ctx: RequestedDisableContext,
+    ) {
+        if self.rt_scheduled_disable_job(ctx).is_some() {
+            self.rt_finish_unconfirmed_disable(ctx);
+        }
+    }
+
+    fn rt_finish_unconfirmed_disable(&mut self, ctx: RequestedDisableContext) {
+        self.rt_cancel_read();
+        self.rt.transition = None;
+        self.rt
+            .disable_keys
+            .record_terminal(ctx, TorqueOutcome::Unconfirmed);
+    }
+
+    pub(super) fn rt_retire_revoked_disable(&mut self, stop: (u64, u64)) {
+        let Some(ctx) = self.rt.transition.and_then(|job| job.requested_ctx) else {
+            return;
+        };
+        if !self.rt_disable_live(ctx, stop) {
+            self.rt_finish_unconfirmed_disable(ctx);
+        }
+    }
+
+    pub(super) fn rt_check_disable_or_retire(
+        &mut self,
+        ctx: RequestedDisableContext,
+    ) -> Result<(), ArmDriverError> {
+        let stop = self.current_stop_stamp();
+        let result = self.rt_validate_disable_authority(ctx, stop);
+        if result.is_err() {
+            self.rt_retire_revoked_disable(stop);
+        }
+        result
+    }
+
+    pub(super) fn rt_write_torque(
+        &mut self,
+        job: Transition,
+        mask: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(), ArmDriverError> {
+        if !job.protective() {
+            match self.evaluate_rest_pose_gate() {
+                RestPoseGateStatus::Confirmed => {}
+                RestPoseGateStatus::RefusedNonRest => {
+                    return Err(ArmDriverError::TorqueOffWouldDrop)
+                }
+                _ => return Ok(()),
+            }
+        }
+        let (packet, len) = super::super::schedule::disable_packet(&self.servo_ids, mask);
+        let mut deadline = deadline.map_or(job.expires, |d| d.min(job.expires));
+        if !job.protective() {
+            let Some(gate) = &self.stopped_disable_gate else {
+                return Err(ArmDriverError::TorqueOffWouldDrop);
+            };
+            for &axis in gate.arm_joint_indices() {
+                let window = &self.rest_pose_window[axis];
+                let mut expire = self.last_feedback_instant[axis]
+                    .map(|at| at + STOPPED_DISABLE_FEEDBACK_MAX_AGE);
+                for &sample in window
+                    .samples
+                    .iter()
+                    .take(usize::from(window.len))
+                    .rev()
+                    .skip(2)
+                {
+                    if let Some(at) = sample.filter(|&at| {
+                        window.last_rx().is_some_and(|last| {
+                            last.saturating_duration_since(at) >= EVIDENCE_WINDOW_MIN_SPAN
+                        })
+                    }) {
+                        expire = expire
+                            .map(|current| current.min(at + STOPPED_DISABLE_FEEDBACK_MAX_AGE));
+                        break;
+                    }
+                }
+                let Some(expire) = expire else {
+                    return Ok(());
+                };
+                deadline = deadline.min(expire);
+            }
+        }
+        let tx = if job.protective() {
+            self.rt_submit(
+                TxClass::TorqueOffProtective,
+                &packet[..len],
+                job.fence,
+                job.park,
+                Some(deadline),
+                false,
+            )
+        } else {
+            let ctx = job
+                .requested_ctx
+                .ok_or(ArmDriverError::ProtocolStatic(ERR_CTX_MISSING))?;
+            self.rt_requested_disable_egress(ctx, &job.fence, job.park, |line, fence, sources| {
+                line.tx_rt(
+                    TxClass::TorqueOffRequested,
+                    &packet[..len],
+                    fence,
+                    sources,
+                    Some(deadline),
+                    false,
+                )
+            })?
+        };
+        match tx {
+            Tx::Proven { at } | Tx::Unproven { at } => {
+                self.rt_record_disable_dispatch(job, mask, at);
+                Ok(())
+            }
+            Tx::NotSent(reason) => ignore_deferral(reason),
+        }
+    }
+
+    fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
+        self.rt.sequence.invalidate(mask);
+        for axis in 0..self.servo_ids.len() {
+            if mask & (1 << axis) != 0 {
+                self.reported_enable[axis] = None;
+                self.last_enable_confirmed[axis] = None;
+                self.rt.position_authority[axis] = PositionAuthority::Unverified;
+            }
+        }
+        self.disable_dispatched_mask |= mask;
+        self.rt.transition = Some(Transition {
+            phase: Phase::Verify,
+            retry_after: Some(at + FIRST_PROOF_WINDOW),
+            ..job
+        });
+    }
+}

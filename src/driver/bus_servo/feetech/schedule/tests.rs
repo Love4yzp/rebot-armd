@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::diagnostics::alloc::{snapshot_counts, time_this_thread, AllocCounts};
 use crate::driver::rt_contract::ReleaseIo;
 use crate::transport::{DriverClock, MockClock, TransportError};
 
@@ -13,10 +14,45 @@ use super::*;
 const IDS: [u8; 6] = [1, 2, 3, 4, 5, 6];
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
+#[derive(Clone, Copy)]
+struct WirePacket {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+impl WirePacket {
+    fn from_slice(bytes: &[u8]) -> Self {
+        let mut packet = Self {
+            bytes: [0; 128],
+            len: 0,
+        };
+        packet.append(bytes);
+        packet
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.bytes.copy_within(count..self.len, 0);
+        self.len -= count;
+    }
+}
+
+impl std::ops::Deref for WirePacket {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 struct Wire {
     clock: MockClock,
-    rx: VecDeque<(Instant, Vec<u8>)>,
-    writes: Vec<(Instant, Vec<u8>)>,
+    rx: VecDeque<(Instant, WirePacket)>,
+    writes: Vec<(Instant, WirePacket)>,
     probes: u16,
     torque: [bool; 6],
     authority_status: [u8; 6],
@@ -33,8 +69,8 @@ impl Default for Wire {
     fn default() -> Self {
         Self {
             clock: MockClock::default(),
-            rx: VecDeque::new(),
-            writes: Vec::new(),
+            rx: VecDeque::with_capacity(7),
+            writes: Vec::with_capacity(3),
             probes: 0,
             torque: [true; 6],
             authority_status: [0; 6],
@@ -59,7 +95,7 @@ impl Wire {
         }
         let n = bytes.len().min(out.len());
         out[..n].copy_from_slice(&bytes[..n]);
-        bytes.drain(..n);
+        bytes.consume(n);
         if bytes.is_empty() {
             self.rx.pop_front();
         }
@@ -94,7 +130,7 @@ impl Transport for Wire {
             return Err(BoundedIoError::Fenced);
         }
         let started = self.clock.now();
-        self.writes.push((started, packet.to_vec()));
+        self.writes.push((started, WirePacket::from_slice(packet)));
         if packet[4] == INST_SYNC_WRITE {
             let disable = packet[5] == REG_TORQUE_ENABLE;
             for axis in packet[7..packet.len() - 1].chunks_exact(usize::from(packet[6]) + 1) {
@@ -103,8 +139,10 @@ impl Transport for Wire {
             }
             self.clock.advance(self.goal_write_delay);
             if self.goal_echo {
-                self.rx
-                    .push_back((self.clock.now() + MS(1), packet.to_vec()));
+                self.rx.push_back((
+                    self.clock.now() + MS(1),
+                    WirePacket::from_slice(packet),
+                ));
             }
             return Ok(());
         }
@@ -119,18 +157,16 @@ impl Transport for Wire {
                 self.pose_delay
             };
         if self.split_responses {
-            self.rx.push_back((started + MS(1), packet.to_vec()));
+            self.rx
+                .push_back((started + MS(1), WirePacket::from_slice(packet)));
         }
-        let mut combined = if self.split_responses {
-            Vec::new()
-        } else {
-            packet.to_vec()
-        };
+        let mut combined = WirePacket::from_slice(if self.split_responses { &[] } else { packet });
         for (n, &id) in request_ids.iter().enumerate() {
             if authority && self.missing_authority && id == 6 {
                 continue;
             }
-            let mut params = vec![0; usize::from(width)];
+            let mut params = [0; 8];
+            let params = &mut params[..usize::from(width)];
             params[0] = if authority {
                 u8::from(self.torque[usize::from(id - 1)])
             } else {
@@ -142,14 +178,14 @@ impl Transport for Wire {
             } else {
                 0
             };
-            let mut frame = vec![0xff, 0xff, id, length, status];
-            frame.extend_from_slice(&params);
-            frame.push(calculate_checksum(id, length, status, &params));
+            let mut frame = WirePacket::from_slice(&[0xff, 0xff, id, length, status]);
+            frame.append(params);
+            frame.append(&[calculate_checksum(id, length, status, params)]);
             if self.split_responses {
                 self.rx
                     .push_back((reply_at + Duration::from_micros(n as u64 * 100), frame));
             } else {
-                combined.extend(frame);
+                combined.append(&frame);
             }
         }
         if !self.split_responses {
@@ -226,13 +262,23 @@ fn stage(line: &mut Line<Wire>, schedule: &mut Schedule, index: u64, cutoff: Dur
 fn ordinary(line: &mut Line<Wire>, schedule: &mut Schedule) -> OrdinaryResult {
     let gate = crate::rt_core::urgent::EstopGate::new(Arc::default(), Arc::default());
     let packet = build_sync_write_positions(&IDS.map(|id| (id, 2500))).unwrap();
+    ordinary_with_goal(line, schedule, &gate, TxClass::Motion, &packet)
+}
+
+fn ordinary_with_goal(
+    line: &mut Line<Wire>,
+    schedule: &mut Schedule,
+    gate: &crate::rt_core::urgent::EstopGate,
+    class: TxClass,
+    packet: &[u8],
+) -> OrdinaryResult {
     schedule
         .claim(line.clock_now(), Lane::Ordinary)
         .unwrap()
         .ordinary(
             line,
             &IDS,
-            &FenceSources { estop_gate: Some(&gate), ..FenceSources::default() },
+            &FenceSources { estop_gate: Some(gate), ..FenceSources::default() },
             &TxFence::motion_or_enable(Some((0, 0)), None, None),
             |authority| {
                 authority
@@ -247,12 +293,62 @@ fn ordinary(line: &mut Line<Wire>, schedule: &mut Schedule) -> OrdinaryResult {
                     .iter()
                     .all(|frame| frame.error == 0)
                     .then_some(Goal {
-                        class: TxClass::Motion,
-                        packet: &packet,
+                        class,
+                        packet,
                         fence: TxFence::NONE,
                     })
             },
         )
+}
+
+#[test]
+fn scheduled_authority_pose_goal_release_does_not_allocate() {
+    let mut line = open(Wire {
+        split_responses: true,
+        ..Wire::default()
+    });
+    let mut schedule = Schedule::default();
+    let gate = crate::rt_core::urgent::EstopGate::new(Arc::default(), Arc::default());
+    let packet = build_sync_write_positions(&IDS.map(|id| (id, 2500))).unwrap();
+
+    time_this_thread();
+    let before = snapshot_counts();
+    stage(&mut line, &mut schedule, 0, TICK_IO);
+    let result = ordinary_with_goal(&mut line, &mut schedule, &gate, TxClass::Motion, &packet);
+    line.end_release();
+    assert_eq!(snapshot_counts().delta_since(before), AllocCounts::ZERO);
+    assert!(result.authority.unwrap().complete());
+    assert!(result.pose.unwrap().complete());
+    assert!(matches!(result.goal.unwrap().closure, Some(WriteClosure::Clean { .. })));
+    assert_eq!(&*line.transport().writes[2].1, &packet);
+}
+
+#[test]
+fn first_clean_release_after_deferred_hold_writes_measured_goal() {
+    let mut line = open(Wire {
+        pose_delay: MS(13),
+        ..Wire::default()
+    });
+    let mut schedule = Schedule::default();
+    let gate = crate::rt_core::urgent::EstopGate::new(Arc::default(), Arc::default());
+    let packet = build_sync_write_positions(&IDS.map(|id| (id, u16::from(id)))).unwrap();
+
+    stage(&mut line, &mut schedule, 0, TICK_IO);
+    let deferred = ordinary_with_goal(&mut line, &mut schedule, &gate, TxClass::Hold, &packet);
+    assert!(deferred.pose.unwrap().complete());
+    assert!(deferred.goal.is_none());
+    assert_eq!(line.transport().writes.len(), 2);
+    line.set_hold_owed(true);
+    line.end_release();
+    line.transport_mut().pose_delay = MS(2);
+
+    stage(&mut line, &mut schedule, 2, TICK_IO);
+    let resumed = ordinary_with_goal(&mut line, &mut schedule, &gate, TxClass::Hold, &packet);
+    assert!(resumed.authority.unwrap().complete());
+    assert!(resumed.pose.unwrap().complete());
+    assert!(matches!(resumed.goal.unwrap().closure, Some(WriteClosure::Clean { .. })));
+    assert_eq!(line.transport().writes.len(), 5);
+    assert_eq!(&*line.transport().writes[4].1, &packet);
 }
 
 #[test]
@@ -507,7 +603,56 @@ fn grouped_transition_proofs_use_four_serialized_wire_exchanges() {
 
 #[test]
 fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
-    use crate::driver::{FeetechArmDriver, RestPoseEnvelope, StoppedDisableGate};
+    for case in [ScheduledDisableCase::Complete, ScheduledDisableCase::Skipped] {
+        scheduled_requested_disable(case);
+    }
+}
+
+#[test]
+fn scheduled_requested_disable_rejects_replacement_key_at_final_egress() {
+    for path in [ScheduledService::Sweep, ScheduledService::Poll, ScheduledService::PostOutput] {
+        scheduled_requested_disable(ScheduledDisableCase::Replace(path));
+    }
+}
+
+#[test]
+fn scheduled_requested_disable_rejects_duplicate_and_stale_attempts() {
+    scheduled_requested_disable(ScheduledDisableCase::Replay);
+}
+
+#[test]
+fn scheduled_requested_disable_blocks_enable_but_allows_protective_preemption() {
+    scheduled_requested_disable(ScheduledDisableCase::Compete);
+}
+
+#[test]
+fn scheduled_requested_disable_retires_on_captured_attempt_expiry() {
+    scheduled_requested_disable(ScheduledDisableCase::Expire);
+}
+
+enum ScheduledService {
+    Sweep,
+    Poll,
+    PostOutput,
+}
+
+enum ScheduledDisableCase {
+    Complete,
+    Skipped,
+    Replace(ScheduledService),
+    Replay,
+    Compete,
+    Expire,
+}
+
+fn scheduled_requested_disable(case: ScheduledDisableCase) {
+    let skipped = matches!(case, ScheduledDisableCase::Skipped);
+    let replace_key = matches!(case, ScheduledDisableCase::Replace(_));
+    use crate::driver::ext::{RequestedDisableContext, RequestedDisableOpKey};
+    use crate::driver::{
+        ArmDriver, ArmDriverError, DisableKind, DisableProtectiveReason, FeetechArmDriver,
+        RestPoseEnvelope, StoppedDisableGate,
+    };
     use crate::protocol::feetech::FeetechJointCalib;
     let mut env = RestPoseEnvelope::from_config(&crate::model::ArmConfig::default());
     env.has_resting_pose = true;
@@ -524,8 +669,9 @@ fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
         env.rest_positions[axis] = FeetechJointCalib::default().steps_to_rad(i32::from(id));
     }
 
-    for skipped in [false, true] {
+    {
         let mut driver = FeetechArmDriver::new(Wire::default(), IDS.to_vec());
+        driver.set_rt_mode(true);
         driver.line.set_echo_mode(EchoMode::Required);
         driver.stopped_disable_gate = Some(StoppedDisableGate {
             safety_stopped: Arc::default(),
@@ -546,7 +692,56 @@ fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
             check_aborted: false,
             ..TxFence::motion_or_enable(Some((0, 0)), None, Some(start + MS(300)))
         };
+        let started_at = if matches!(case, ScheduledDisableCase::Expire) {
+            start - MS(930)
+        } else {
+            start
+        };
+        let mut ctx = RequestedDisableContext {
+            key: RequestedDisableOpKey { owner_generation: 1, op_seq: 1 },
+            attempt_id: 1,
+            logical_started_at: started_at,
+            attempt_started_at: started_at,
+            owner_epoch: 1,
+            lease_gen: None,
+            stop_gen: Some(0),
+            park: None,
+        };
+        driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
         let mut rest = super::rest::StoppedDisable::begin(0, &mut driver, request, None).unwrap();
+        if matches!(case, ScheduledDisableCase::Replay) {
+            assert!(super::rest::StoppedDisable::begin(0, &mut driver, request, None).is_none());
+            let stale = ctx;
+            ctx.key.op_seq += 1;
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
+            assert!(super::rest::StoppedDisable::begin(0, &mut driver, request, None).is_none());
+            driver.rt_cancel_scheduled_disable(stale);
+            assert!(super::rest::StoppedDisable::begin(0, &mut driver, request, None).is_some());
+            driver.rt_cancel_scheduled_disable(ctx);
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(stale));
+            assert!(super::rest::StoppedDisable::begin(0, &mut driver, request, None).is_none());
+            ctx = ctx.next_retry(start);
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
+            rest = super::rest::StoppedDisable::begin(0, &mut driver, request, None).unwrap();
+        }
+        if matches!(case, ScheduledDisableCase::Compete) {
+            stage(&mut driver.line, &mut schedule, 0, MS(18));
+            let slot = schedule.claim(driver.line.clock_now(), Lane::Transition).unwrap();
+            assert!(matches!(
+                driver.begin_torque_budgeted(true, 64),
+                Err(ArmDriverError::ProtocolStatic("FEETECH_DISABLE_PENDING"))
+            ));
+            assert!(driver.begin_disable_torque_budgeted(
+                DisableKind::DisableProtective { reason: DisableProtectiveReason::Thermal },
+                64,
+            ).is_ok());
+            assert!(rest.service(slot, &mut driver).is_none());
+            let writes = &driver.line.transport().writes;
+            assert_eq!(writes.len(), 1);
+            assert_eq!(&writes[0].1[4..7], &[INST_SYNC_WRITE, REG_TORQUE_ENABLE, 1]);
+            assert_eq!(driver.line.transport().torque, [false; 6]);
+            return;
+        }
         let first = if skipped {
             for tick in [0, 2, 3, 4] {
                 stage(&mut driver.line, &mut schedule, tick, MS(18));
@@ -558,6 +753,8 @@ fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
             }
             assert_eq!(driver.line.transport().writes.len(), 1);
             assert_eq!(driver.line.transport().torque, [true; 6]);
+            let retry = ctx.next_retry(driver.line.clock_now());
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(retry));
             rest = super::rest::StoppedDisable::begin(5, &mut driver, request, None).unwrap();
             5
         } else {
@@ -568,11 +765,47 @@ fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
             let slot = schedule
                 .claim(driver.line.clock_now(), Lane::Transition)
                 .unwrap();
+            if replace_key && tick == first + 4 {
+                driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(RequestedDisableContext {
+                    key: RequestedDisableOpKey { op_seq: 2, ..ctx.key },
+                    ..ctx
+                }));
+            }
+            if tick == first + 4 {
+                let service = match case {
+                    ScheduledDisableCase::Replace(ScheduledService::Poll) => {
+                        Some(driver.poll_torque_budgeted(slot.cutoff, 64).map(|_| ()))
+                    }
+                    ScheduledDisableCase::Replace(ScheduledService::PostOutput) => {
+                        Some(driver.rt_ext_mut().unwrap().service_post_output())
+                    }
+                    _ => None,
+                };
+                if let Some(service) = service {
+                    assert!(matches!(
+                        service, Err(ArmDriverError::ProtocolStatic("FEETECH_DISABLE_CONTEXT_MISMATCH"))
+                    ));
+                    assert!(!driver.torque_transition_pending());
+                }
+                if matches!(case, ScheduledDisableCase::Expire) {
+                    driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
+                    assert!(driver.rt_ext_mut().unwrap().service_post_output().is_ok());
+                    assert!(!driver.torque_transition_pending());
+                }
+            }
             let result = rest.service(slot, &mut driver);
-            assert_eq!(result.is_some(), tick == first + 4);
+            if !replace_key && !matches!(case, ScheduledDisableCase::Expire) {
+                assert_eq!(result.is_some(), tick == first + 4);
+            }
             driver.line.end_release();
         }
         let writes = &driver.line.transport().writes;
+        if replace_key || matches!(case, ScheduledDisableCase::Expire) {
+            assert_eq!(writes.iter().filter(|(_, p)| p[4] == INST_SYNC_WRITE).count(), 0);
+            assert_eq!(driver.line.transport().torque, [true; 6]);
+            assert!(!driver.torque_transition_pending());
+            return;
+        }
         let batch = &writes[writes.len() - 6..];
         let egress = batch[5].0;
         for (entry, expected_ms) in batch[..5].iter().zip([82, 62, 42, 22, 2]) {
@@ -581,5 +814,11 @@ fn requested_disable_writes_in_final_pose_tick_with_fresh_split_evidence() {
         assert_eq!(&batch[5].1[4..7], &[INST_SYNC_WRITE, REG_TORQUE_ENABLE, 1]);
         assert_eq!(&batch[5].1[7..19], &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
         assert_eq!(driver.line.transport().torque, [false; 6]);
+        if matches!(case, ScheduledDisableCase::Replay) {
+            assert!(driver.torque_transition_pending());
+            let retry = ctx.next_retry(driver.line.clock_now());
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(retry));
+            assert!(super::rest::StoppedDisable::begin(5, &mut driver, request, None).is_none());
+        }
     }
 }

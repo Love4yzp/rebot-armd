@@ -573,21 +573,24 @@ impl SupervisorInner {
         recovery_inhibit_mask: u64,
     ) -> EnableStepOutcome {
         use crate::driver::{TorqueOutcome, TorqueProgress as Drv};
-        if recovery_inhibit_mask != 0 {
-            if let Some(d) = self.driver.as_ref() {
-                let egress_res = d.read().map_or(
-                    Err("FEEDBACK_UNAVAILABLE"),
-                    |drv| self.revalidate_recovery_at_preseed_egress(&*drv, recovery_inhibit_mask),
-                );
-                if let Err(rt_code) = egress_res {
-                    return EnableStepOutcome::Failed {
-                        rt_code,
-                        message: crate::safety::BoundedText::new(rt_code),
-                        feedback_unavailable: rt_code == "FEEDBACK_UNAVAILABLE",
-                        estop_interrupted: false,
-                        timeout_unset: None,
-                    };
-                }
+        let recovery = (recovery_inhibit_mask != 0).then(|| {
+            crate::driver::rt_contract::RecoveryPreseedAuthorization {
+                inhibit_mask: recovery_inhibit_mask,
+                stop_generation: authority.map_or_else(|| self.current_stop_gen(), |a| a.stop_gen),
+            }
+        });
+        if recovery.is_some() {
+            let egress = self.read_driver_for_tick().ok_or("DRIVER_BUSY").and_then(
+                |drv| self.revalidate_recovery_at_preseed_egress(&*drv, recovery_inhibit_mask),
+            );
+            if let Err(rt_code) = egress {
+                return EnableStepOutcome::Failed {
+                    rt_code,
+                    message: crate::safety::BoundedText::new(rt_code),
+                    feedback_unavailable: false,
+                    estop_interrupted: false,
+                    timeout_unset: None,
+                };
             }
         }
         let reducer = EnableReducer {
@@ -649,7 +652,13 @@ impl SupervisorInner {
                 let drv_now = drv.clock_now();
                 let tx_dl = owner_dl.map(|dl| drv_now + dl.saturating_duration_since(owner_now));
                 drv.tx_mut().set_enable_authority(tx_dl, expected_lease_gen);
-                let started = if budgeted && retry_unverified_ranges {
+                let started = if let Some(authorization) = recovery {
+                    drv.rt_ext_mut()
+                        .and_then(|ext| ext.begin_recovery_preseed(authorization))
+                        .unwrap_or(Err(crate::driver::ArmDriverError::ProtocolStatic(
+                            crate::supervisor::position_inhibit::CODE_RECOVERY_UNCONFIRMED,
+                        )))
+                } else if budgeted && retry_unverified_ranges {
                     drv.begin_torque_budgeted_with_range_retry(true, 0)
                 } else if budgeted {
                     drv.begin_torque_budgeted(true, 0)

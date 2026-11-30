@@ -329,3 +329,152 @@ fn zero_offset_wrapper_forwards_context_and_enforces_park_metadata() {
     let (wd_outcome, _) = run_keyed_disable(&mut wrapped2, &bus, seq2, wd_ctx, None);
     assert_eq!(wd_outcome, TorqueOutcome::Confirmed);
 }
+
+#[test]
+fn requested_disable_rejects_stale_stop_at_begin() {
+    let bus = Bus::new(false);
+    let (mut drv, seq) = setup_enabled_at_rest(&bus);
+    drv.set_estop_gate(
+        EstopGate::new(Arc::default(), Arc::default())
+            .with_owner_stop_gen(Arc::new(AtomicU64::new(1))),
+    );
+    let now = bus.clock.now();
+    let ctx = req_ctx(1, 1, 1, now, now, None);
+    in_rel(&mut drv, &bus, seq, |d, _| {
+        let begin = with_ctx(d, Some(ctx), |d| {
+            d.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at: now }, 64)
+        });
+        assert_err(begin, "FEETECH_DISABLE_CONTEXT_MISMATCH");
+        assert!(!d.torque_transition_pending());
+    });
+    assert_eq!(bus.wire.lock().unwrap().disables, 0);
+}
+
+#[test]
+fn requested_disable_rejects_stop_changed_before_egress() {
+    let bus = Bus::new(false);
+    let (mut drv, seq) = setup_enabled_at_rest(&bus);
+    let stop_gen = Arc::new(AtomicU64::new(0));
+    drv.set_estop_gate(
+        EstopGate::new(Arc::default(), Arc::default()).with_owner_stop_gen(stop_gen.clone()),
+    );
+    let now = bus.clock.now();
+    let ctx = req_ctx(1, 1, 1, now, now, None);
+    in_rel(&mut drv, &bus, seq, |d, _| {
+        with_ctx(d, Some(ctx), |d| {
+            assert!(matches!(
+                d.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at: now }, 64),
+                Ok(TorqueProgress::Pending { .. })
+            ));
+            stop_gen.store(1, Ordering::SeqCst);
+            assert_err(
+                d.rt_ext_mut().unwrap().service_post_output(),
+                "FEETECH_DISABLE_CONTEXT_MISMATCH",
+            );
+            assert!(!d.torque_transition_pending());
+        });
+    });
+    assert_eq!(bus.wire.lock().unwrap().disables, 0);
+}
+
+fn install_disable_lease(drv: &mut FeetechArmDriver<Bus>) -> Arc<AtomicU64> {
+    let lease_gen = Arc::new(AtomicU64::new(7));
+    drv.set_estop_gate(EstopGate::new(Arc::default(), Arc::default()).with_lease_gate(
+        armd::rt_core::urgent::LeaseGate::new(lease_gen.clone(), Arc::default(), Arc::default()),
+    ));
+    drv.tx_ext_mut().unwrap().set_disable_authority(None, Some(7));
+    lease_gen
+}
+
+#[test]
+fn requested_disable_rejects_missing_lease_binding() {
+    let bus = Bus::new(false);
+    let (mut drv, seq) = setup_enabled_at_rest(&bus);
+    install_disable_lease(&mut drv);
+    let now = bus.clock.now();
+    let ctx = req_ctx(1, 1, 1, now, now, None);
+    in_rel(&mut drv, &bus, seq, |d, _| {
+        let begin = with_ctx(d, Some(ctx), |d| {
+            d.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at: now }, 64)
+        });
+        assert_err(begin, "FEETECH_DISABLE_CONTEXT_MISMATCH");
+        assert!(!d.torque_transition_pending());
+    });
+    assert_eq!(bus.wire.lock().unwrap().disables, 0);
+}
+
+#[test]
+fn requested_disable_rejects_replay_after_lease_changes() {
+    let bus = Bus::new(false);
+    let (mut drv, seq) = setup_enabled_at_rest(&bus);
+    let lease_gen = install_disable_lease(&mut drv);
+    let now = bus.clock.now();
+    let ctx = RequestedDisableContext {
+        lease_gen: Some(7),
+        ..req_ctx(1, 1, 1, now, now, None)
+    };
+    let kind = DisableKind::DisableRequested { started_at: now };
+    let (outcome, next) = run_keyed_disable(&mut drv, &bus, seq, ctx, None);
+    assert_eq!(outcome, TorqueOutcome::Confirmed);
+
+    // Replay carries the original identity, but ownership has changed.
+    lease_gen.store(8, Ordering::SeqCst);
+    in_rel(&mut drv, &bus, next, |d, io| {
+        with_ctx(d, Some(ctx), |d| {
+            assert_err(d.poll_torque_budgeted(io.tx_cutoff, 64), "FEETECH_DISABLE_CONTEXT_MISMATCH");
+            assert_err(d.begin_disable_torque_budgeted(kind, 64), "FEETECH_DISABLE_CONTEXT_MISMATCH");
+        });
+    });
+    assert_eq!(bus.wire.lock().unwrap().disables, 1);
+}
+
+#[test]
+fn requested_disable_staging_does_not_survive_refusal_or_terminal_replay() {
+    for replay in [false, true] {
+        let bus = Bus::new(false);
+        let (mut drv, mut seq) = setup_enabled_at_rest(&bus);
+        install_disable_lease(&mut drv);
+        let now = bus.clock.now();
+        let bound = RequestedDisableContext {
+            lease_gen: Some(7),
+            stop_gen: Some(u64::from(!replay)),
+            ..req_ctx(1, 1, 1, now, now, None)
+        };
+        let kind = DisableKind::DisableRequested { started_at: now };
+        if replay {
+            let (outcome, next) = run_keyed_disable(&mut drv, &bus, seq, bound, None);
+            assert_eq!(outcome, TorqueOutcome::Confirmed);
+            drv.tx_ext_mut().unwrap().set_disable_authority(None, Some(7));
+            in_rel(&mut drv, &bus, next, |d, _| {
+                assert!(matches!(
+                    with_ctx(d, Some(bound), |d| d.begin_disable_torque_budgeted(kind, 64)),
+                    Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
+                ));
+            });
+            seq = enable(&mut drv, &bus, false);
+            seq = confirm_rest(&mut drv, &bus, seq, false);
+        } else {
+            in_rel(&mut drv, &bus, seq, |d, _| {
+                assert_err(
+                    with_ctx(d, Some(bound), |d| d.begin_disable_torque_budgeted(kind, 64)),
+                    "FEETECH_DISABLE_CONTEXT_MISMATCH",
+                );
+            });
+            bus.clock.inner.advance(RELEASE_PERIOD);
+            seq += 1;
+        }
+
+        let now = bus.clock.now();
+        let unbound = req_ctx(1, 2, 1, now, now, None);
+        in_rel(&mut drv, &bus, seq, |d, _| {
+            assert!(matches!(
+                with_ctx(d, Some(unbound), |d| d.begin_disable_torque_budgeted(
+                    DisableKind::DisableRequested { started_at: now },
+                    64,
+                )),
+                Ok(TorqueProgress::Pending { .. })
+            ));
+        });
+        assert_eq!(bus.wire.lock().unwrap().disables, u16::from(replay));
+    }
+}

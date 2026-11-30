@@ -487,8 +487,8 @@ impl SupervisorInner {
         self.refresh_gravity_comp_workspace_rt();
         let mut obs = self.core.take_observation_buffer();
         {
-            let (obs_ref, spares) = obs.split_mut();
-            self.fill_observation_with_spare(timestamp, obs_ref, Some(spares));
+            let (obs_ref, spares, axis_spares) = obs.split_for_owner();
+            self.fill_observation_with_spare(timestamp, obs_ref, Some((spares, axis_spares)));
         }
         self.tick_phase(4);
         let body_end = self.tick_phase_mark.take();
@@ -606,9 +606,7 @@ impl SupervisorInner {
         obs
     }
 
-    /// Pre-warms ONLY private `core`-owned RT scratch/history/spare buffers and constructs
-    /// privately staged pre-sized observation slots `(template, front, back, mid)` WITHOUT
-    /// touching shared `hub` state (so a timed-out startup loser never mutates `hub`).
+    /// Stages pre-sized observation slots and warms private RT scratch without touching the hub.
     pub(crate) fn prewarm_rt_observation_spares(
         &mut self,
     ) -> (
@@ -618,8 +616,7 @@ impl SupervisorInner {
         ArmObservation,
     ) {
         let _ = Self::default_rebot_dm_resting_pose();
-        let dof = self.config.dof;
-        let arm_dof = self.config.arm_dof();
+        let (dof, arm_dof) = (self.config.dof, self.config.arm_dof());
         self.still_anchor_positions.reserve(dof);
         self.table_still_anchor_positions.reserve(dof);
         self.table_still_first_rx_instants.reserve(dof);
@@ -685,7 +682,10 @@ impl SupervisorInner {
             self.held_label_spare.reserve(128);
         }
         self.prewarm_rt_gripper_spares();
-        let tmpl = self.current_observation();
+        let mut tmpl = self.current_observation();
+        // Each publication slot owns the capacity for these optional records.
+        tmpl.position_inhibits = None;
+        tmpl.isolated_axes = None;
         let make_one = || {
             let mut obs = tmpl.clone();
             obs.ensure_rt_safety_text_spare();
@@ -724,9 +724,10 @@ impl SupervisorInner {
         &self,
         timestamp: f64,
         out: &mut ArmObservation,
-        mut spares: Option<&mut crate::rt_core::publish::ObservationSpares>,
+        spares: Option<(&mut crate::rt_core::publish::ObservationSpares, &mut crate::rt_core::publish::AxisObservationSpares)>,
     ) {
         use crate::rt_core::scratch::{fill_n, set_opt, set_opt_eq};
+        let (mut spares, axis_spares) = spares.map_or((None, None), |(spares, axes)| (Some(spares), Some(axes)));
         let tcp = if self.config.kinematics.is_some() {
             self.config.tcp_pose_f32(&self.measured_positions).map(|pose| {
                 let rpy = crate::kinematics::r_to_rpy(&pose.r);
@@ -818,7 +819,6 @@ impl SupervisorInner {
             Some(drv) => drv.joint_mode().with_range_check(&mut |rc| set_opt_eq(&mut out.driver_range_check, rc)),
             None => out.driver_range_check = None,
         }
-        // inline label: setting or clearing it never allocates or frees on the tick
         let holder = self.lease_holder_str();
         if out.lease_holder.as_deref() != holder { out.lease_holder = holder.map(crate::model::HolderLabel::new); }
         out.motion_limit.clone_from(&self.motion_limit);
@@ -846,7 +846,7 @@ impl SupervisorInner {
         out.safety_log_dropped = self.safety.log_dropped().saturating_add(self.safety_log_ring_dropped);
         out.effective_owner = if self.rt_executor_owned { crate::model::EffectiveOwner::Executor } else { crate::model::EffectiveOwner::Legacy };
         out.owner_reason = self.owner_reason;
-        self.fill_position_inhibit_observation(out);
+        self.fill_position_inhibit_observation(out, axis_spares);
     }
 }
 

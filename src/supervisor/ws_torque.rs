@@ -551,9 +551,10 @@ impl ArmSupervisor {
                         LegacyTorqueFailure::StaticCode(code) => {
                             let obs = self.hub.latest();
                             let error = if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
-                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                crate::supervisor::position_inhibit::build_observed_position_inhibit_api_error(
                                     code,
-                                    obs.as_ref().and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    obs.as_ref().map(|s| &s.obs),
+                                    self.hub.prep_env().as_ref().map(|e| &e.config),
                                     Some(safety_state),
                                 )
                             } else {
@@ -1127,9 +1128,10 @@ impl ArmSupervisor {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
                             } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
-                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                crate::supervisor::position_inhibit::build_observed_position_inhibit_api_error(
                                     code,
-                                    post.as_ref().or(Some(&snap)).and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    post.as_ref().or(Some(&snap)).map(|s| &s.obs),
+                                    self.hub.prep_env().as_ref().map(|e| &e.config),
                                     st,
                                 )
                             } else {
@@ -1189,9 +1191,10 @@ impl ArmSupervisor {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
                             } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
-                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                crate::supervisor::position_inhibit::build_observed_position_inhibit_api_error(
                                     code,
-                                    post.as_ref().or(Some(&snap)).and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    post.as_ref().or(Some(&snap)).map(|s| &s.obs),
+                                    self.hub.prep_env().as_ref().map(|e| &e.config),
                                     st,
                                 )
                             } else {

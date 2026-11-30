@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::driver::ext::RequestedDisableContext;
 use crate::driver::rt_contract::{
-    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
-    RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
+    ExemptTxBound, ExemptTxClass, IoUnit, RecoveryPreseedAuthorization, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
+    RtIoBounds, StopOutput, TorqueEvidence, TorqueReg, RECOVERY_DISARM_REQUIRED,
+    RECOVERY_REST_REQUIRED, RECOVERY_UNCONFIRMED,
 };
 use crate::driver::*;
 use crate::model::JointState;
@@ -19,6 +20,8 @@ use super::line_types::{FenceSources, RxSinkBuf, Tx, TxClass, TxFence, TxRefusal
 use super::rt_dispatch::query_tx_class;
 use super::torque_sequence::TorqueSequence;
 
+mod disable_write;
+
 const MAX_TX: u16 = 3;
 const MAX_RX: u16 = 64;
 const UNIT: Duration = Duration::from_micros(3500);
@@ -30,6 +33,7 @@ const TORQUE_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
 enum Phase {
+    ScheduledRest,
     Preseed,
     Actuate,
     Verify,
@@ -45,6 +49,7 @@ struct Transition {
     mask: u64,
     retry_after: Option<Instant>,
     requested_ctx: Option<RequestedDisableContext>,
+    recovery: Option<RecoveryPreseedAuthorization>,
 }
 
 impl Transition {
@@ -80,11 +85,14 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pose_owed: bool,
     pub(in crate::driver::bus_servo) enable_dispatched: bool,
     transition: Option<Transition>,
+    #[cfg(test)]
+    recovery_test_inhibit_mask: u64,
     finished: Option<TorqueOutcome>,
     release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
-    disable_authority: (Option<Instant>, Option<u64>),
-    disable_keys: RequestedDisableKeyState,
+    // Staged by the owner and consumed when copied into a new requested transition.
+    pub(super) disable_authority: Option<(Option<Instant>, Option<u64>)>,
+    pub(super) disable_keys: RequestedDisableKeyState,
     output_lease: Option<u64>,
     target_sent: u64,
     last_goal_steps: [Option<u16>; MAX_DOF],
@@ -106,10 +114,12 @@ impl FeetechRt {
             pose_owed: true,
             enable_dispatched: false,
             transition: None,
+            #[cfg(test)]
+            recovery_test_inhibit_mask: 0,
             finished: None,
             release_stamp: (0, 0),
             enable_authority: (None, None),
-            disable_authority: (None, None),
+            disable_authority: None,
             disable_keys: RequestedDisableKeyState::new(),
             output_lease: None,
             target_sent: 0,
@@ -192,9 +202,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
     pub(in crate::driver::bus_servo) fn rt_disarmed(&self) -> bool {
+        self.rt.transition.is_none() && self.rt_whole_arm_off()
+    }
+
+    fn rt_whole_arm_off(&self) -> bool {
         let now = self.clock_now();
-        self.rt.transition.is_none()
-            && !self.rt.enable_dispatched
+        !self.rt.enable_dispatched
             && self.is_feedback_valid()
             && !self.servo_ids.is_empty()
             && (0..self.servo_ids.len())
@@ -288,8 +301,16 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
+    fn rt_disable_entry_ctx(&mut self) -> Result<RequestedDisableContext, ArmDriverError> {
+        let result = self.rt.disable_keys.require_installed();
+        if result.is_err() {
+            self.rt.disable_authority = None;
+        }
+        result
+    }
+
     pub(in crate::driver::bus_servo) fn rt_start_requested_disable_default(&mut self) -> Result<TorqueProgress, ArmDriverError> {
-        let ctx = self.rt.disable_keys.require_installed()?;
+        let ctx = self.rt_disable_entry_ctx()?;
         self.rt_start_torque(Some(DisableKind::DisableRequested { started_at: ctx.attempt_started_at }), None)
     }
 
@@ -298,7 +319,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         max_rx_frames: Option<u16>,
         expected_stop_gen: Option<u64>,
     ) -> Result<TorqueProgress, ArmDriverError> {
-        let ctx = self.rt.disable_keys.require_installed()?;
+        let ctx = self.rt_disable_entry_ctx()?;
         let initial_estop_gen = self.estop_gate.as_ref().map(|g| g.generations().0);
         if let Some(max) = max_rx_frames { self.line.tighten_rx(max); }
         self.rt_start_torque(
@@ -333,17 +354,37 @@ impl<T: Transport> FeetechArmDriver<T> {
         disable: Option<DisableKind>,
         park: Option<(Option<u64>, Option<u64>)>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_start_torque_inner(disable, park, None)
+    }
+
+    fn rt_start_torque_inner(
+        &mut self,
+        disable: Option<DisableKind>,
+        park: Option<(Option<u64>, Option<u64>)>,
+        recovery: Option<RecoveryPreseedAuthorization>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        let staged_disable_authority = if matches!(disable, Some(DisableKind::DisableRequested { .. })) {
+            self.rt.disable_authority.take()
+        } else {
+            self.rt.disable_authority
+        };
         if !self.rt_available() { return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_LINE_UNAVAILABLE")); }
         let now = self.clock_now();
+        let stop = self.current_stop_stamp();
         let protective = matches!(disable, Some(DisableKind::DisableProtective { .. }));
         if !protective && self.rt.transition.is_some_and(|job| {
-            job.protective() || (disable.is_none() && job.disable.is_some() && matches!(job.phase, Phase::Verify))
+            job.protective()
+                || matches!(job.phase, Phase::ScheduledRest)
+                || (disable.is_none() && job.disable.is_some() && matches!(job.phase, Phase::Verify))
         }) {
             return Err(ArmDriverError::ProtocolStatic("FEETECH_DISABLE_PENDING"));
         }
         let requested_ctx = if let Some(DisableKind::DisableRequested { started_at }) = disable {
+            let ctx = self.rt.disable_keys.require_installed()?;
+            self.rt_validate_staged_disable_authority(ctx, stop, staged_disable_authority)?;
+            self.rt_retire_revoked_disable(stop);
             let active_requested = self.rt.transition.and_then(|job| job.requested_ctx);
-            match self.rt.disable_keys.evaluate_begin(started_at, park, self.rt.disable_authority.1, active_requested)? {
+            match self.rt.disable_keys.evaluate_begin(ctx, started_at, park, active_requested)? {
                 BeginKeyDecision::KeepActive => return self.rt_poll_torque(now + UNIT),
                 BeginKeyDecision::RetryActive { ctx, extend_deadline_from } => {
                     return self.rt_retry_active_requested_disable(disable, park, ctx, extend_deadline_from, now);
@@ -352,7 +393,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 BeginKeyDecision::StartNew(ctx) => Some(ctx),
             }
         } else {
-            if self.rt.transition.is_some_and(|job| job.park == park && job.disable == disable) {
+            if self.rt.transition.is_some_and(|job| job.park == park && job.disable == disable && job.recovery == recovery) {
                 return self.rt_poll_torque(now + UNIT);
             }
             None
@@ -382,14 +423,13 @@ impl<T: Transport> FeetechArmDriver<T> {
             if ctx.park.is_some() {
                 (None, ctx.lease_gen)
             } else {
-                (self.rt.disable_authority.0, ctx.lease_gen.or(self.rt.disable_authority.1))
+                (staged_disable_authority.and_then(|authority| authority.0), ctx.lease_gen)
             }
         } else if disable.is_some() {
-            self.rt.disable_authority
+            staged_disable_authority.unwrap_or_default()
         } else {
             self.rt.enable_authority
         };
-        let stop = self.current_stop_stamp();
         let mut fence = TxFence::motion_or_enable(Some(stop), lease, deadline);
         if disable.is_some() {
             fence.check_aborted = false;
@@ -397,9 +437,14 @@ impl<T: Transport> FeetechArmDriver<T> {
         if let Some((e, s)) = park {
             self.client_park_stop_check(e, s)?;
         }
+        if let Some(authorization) = recovery {
+            self.rt_check_recovery(authorization)?;
+        }
         self.rt_cancel_read();
         let mask = self.axis_mask();
-        self.rt.sequence.invalidate(mask);
+        if recovery.is_none() {
+            self.rt.sequence.invalidate(mask);
+        }
         self.rt.finished = None;
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
@@ -415,6 +460,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             mask,
             retry_after: None,
             requested_ctx,
+            recovery,
         });
         if protective {
             self.line.set_hold_owed(false);
@@ -428,10 +474,13 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         deadline: Instant,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_check_scheduled_disable_scope()?;
         let active_requested = self.rt.transition.map(|job| job.requested_ctx);
-        if let PollKeyDecision::Terminal(outcome) =
-            self.rt.disable_keys.evaluate_poll(active_requested)?
-        {
+        let decision = self.rt.disable_keys.evaluate_poll(active_requested)?;
+        if let Some(ctx) = self.rt.disable_keys.installed() {
+            self.rt_check_disable_or_retire(ctx)?;
+        }
+        if let PollKeyDecision::Terminal(outcome) = decision {
             return Ok(TorqueProgress::Done(outcome));
         }
         let polled_requested_ctx = self.rt.transition.and_then(|job| job.requested_ctx);
@@ -450,6 +499,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if let Some(ctx) = polled_requested_ctx {
             if self.rt.transition.is_none() {
                 if let Some(outcome) = self.rt.disable_keys.terminal_outcome_for(ctx) {
+                    self.rt_validate_disable_authority(ctx, self.current_stop_stamp())?;
                     return Ok(TorqueProgress::Done(outcome));
                 }
             }
@@ -495,7 +545,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.disable_dispatched_mask = 0;
                 if job.disable.is_none() {
                     for axis in 0..self.servo_ids.len() {
-                        let at = self.rt.sequence.evidence(axis).at;
+                        let at = self.rt.sequence.latest_at(axis);
                         if let Some(at) = at {
                             self.record_reported_enable(axis, 1, at);
                             self.rt.position_authority[axis] = PositionAuthority::Ready;
@@ -533,92 +583,6 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt_write_torque(job, mask, Some(deadline))?;
         }
         Ok(())
-    }
-
-    fn rt_write_torque(
-        &mut self,
-        job: Transition,
-        mask: u64,
-        deadline: Option<Instant>,
-    ) -> Result<(), ArmDriverError> {
-        let class = if job.protective() {
-            TxClass::TorqueOffProtective
-        } else if job.disable.is_some() {
-            match self.evaluate_rest_pose_gate() {
-                RestPoseGateStatus::Confirmed => {}
-                RestPoseGateStatus::RefusedNonRest => {
-                    return Err(ArmDriverError::TorqueOffWouldDrop)
-                }
-                _ => return Ok(()),
-            }
-            TxClass::TorqueOffRequested
-        } else {
-            return Err(ArmDriverError::ProtocolStatic(
-                "FEETECH_DISABLE_KIND_MISSING",
-            ));
-        };
-        let (packet, len) = super::schedule::disable_packet(&self.servo_ids, mask);
-        let mut deadline = deadline.map_or(job.expires, |d| d.min(job.expires));
-        if !job.protective() {
-            let Some(gate) = &self.stopped_disable_gate else {
-                return Err(ArmDriverError::TorqueOffWouldDrop);
-            };
-            for &axis in gate.arm_joint_indices() {
-                let window = &self.rest_pose_window[axis];
-                let mut expire = self.last_feedback_instant[axis]
-                    .map(|at| at + STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-                for &sample in window
-                    .samples
-                    .iter()
-                    .take(usize::from(window.len))
-                    .rev()
-                    .skip(2)
-                {
-                    if let Some(at) = sample.filter(|&at| {
-                        window.last_rx().is_some_and(|last| {
-                            last.saturating_duration_since(at) >= EVIDENCE_WINDOW_MIN_SPAN
-                        })
-                    }) {
-                        expire = expire
-                            .map(|current| current.min(at + STOPPED_DISABLE_FEEDBACK_MAX_AGE));
-                        break;
-                    }
-                }
-                let Some(expire) = expire else {
-                    return Ok(());
-                };
-                deadline = deadline.min(expire);
-            }
-        }
-        match self.rt_submit(
-            class,
-            &packet[..len],
-            job.fence,
-            job.park,
-            Some(deadline),
-            false,
-        ) {
-            Tx::Proven { at } | Tx::Unproven { at } => {
-                self.rt.sequence.invalidate(mask);
-                for axis in 0..self.servo_ids.len() {
-                    if mask & (1 << axis) != 0 {
-                        self.reported_enable[axis] = None;
-                        self.last_enable_confirmed[axis] = None;
-                        self.rt.position_authority[axis] = PositionAuthority::Unverified;
-                    }
-                }
-                if job.disable.is_some() {
-                    self.disable_dispatched_mask |= mask;
-                }
-                self.rt.transition = Some(Transition {
-                    phase: Phase::Verify,
-                    retry_after: Some(at + FIRST_PROOF_WINDOW),
-                    ..job
-                });
-                Ok(())
-            }
-            Tx::NotSent(reason) => ignore_deferral(reason),
-        }
     }
 
     fn rt_query(&mut self, register: u8, len: u8, mask: u64) -> Result<(), ArmDriverError> {
@@ -783,6 +747,45 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok(())
     }
 
+    fn rt_check_recovery(
+        &self,
+        authorization: RecoveryPreseedAuthorization,
+    ) -> Result<Instant, ArmDriverError> {
+        if self.current_stop_stamp().1 != authorization.stop_generation
+            || self.estop_gate.as_ref().is_some_and(|gate| gate.pending())
+        {
+            return Err(ArmDriverError::EstopInhibited);
+        }
+        if authorization.inhibit_mask == 0 || self.position_inhibit_mask() != authorization.inhibit_mask {
+            return Err(ArmDriverError::ProtocolStatic(RECOVERY_UNCONFIRMED));
+        }
+        if !self.rt_whole_arm_off() || self.enable_state() != EnableState::Disabled {
+            return Err(ArmDriverError::ProtocolStatic(RECOVERY_DISARM_REQUIRED));
+        }
+        if self.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed
+            || !self.feedback_all_within(self.servo_ids.len(), STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+        {
+            return Err(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED));
+        }
+        let off_deadline = (0..self.servo_ids.len())
+            .filter_map(|axis| self.rt.sequence.evidence(axis).at)
+            .min()
+            .map(|at| at + TORQUE_FRESH)
+            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_DISARM_REQUIRED))?;
+        let gate = self.stopped_disable_gate.as_ref()
+            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
+        gate.arm_joint_indices().iter().try_fold(off_deadline, |deadline, &axis| {
+            let window = &self.rest_pose_window[axis];
+            let last = window.last_rx()
+                .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
+            window.samples[..usize::from(window.len)]
+                .iter().rev().skip(usize::from(EVIDENCE_WINDOW_SAMPLES - 1)).flatten()
+                .find(|&&at| last.saturating_duration_since(at) >= EVIDENCE_WINDOW_MIN_SPAN)
+                .map(|&at| deadline.min(at + STOPPED_DISABLE_FEEDBACK_MAX_AGE))
+                .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))
+        })
+    }
+
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
         if !self.is_feedback_valid() || self.has_hardware_fault() {
             return Err(ArmDriverError::ProtocolStatic(
@@ -805,7 +808,10 @@ impl<T: Transport> FeetechArmDriver<T> {
                 "FEETECH_ENABLE_POSE_UNVERIFIED",
             ))?;
         let mut fence = job.fence;
-        let deadline = pose_deadline.min(job.expires);
+        let mut deadline = pose_deadline.min(job.expires);
+        if let Some(authorization) = job.recovery {
+            deadline = deadline.min(self.rt_check_recovery(authorization)?);
+        }
         fence.authority_deadline = Some(
             fence
                 .authority_deadline
@@ -1185,8 +1191,13 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
     }
 
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
-        if let Some(ctx) = self.rt.transition.and_then(|job| job.requested_ctx) {
+        self.rt_check_scheduled_disable_scope()?;
+        if let Some(ctx) = self.rt.transition
+            .filter(|job| !matches!(job.phase, Phase::ScheduledRest))
+            .and_then(|job| job.requested_ctx)
+        {
             self.rt.disable_keys.validate_active_scope(ctx)?;
+            self.rt_check_disable_or_retire(ctx)?;
         }
         self.rt_finalize();
         if !self.rt_pump(true)? || self.line.has_exchange() {
@@ -1195,6 +1206,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.rt_finalize();
         if let Some(job) = self.rt.transition {
             match job.phase {
+                Phase::ScheduledRest => return Ok(()),
                 Phase::Preseed if self.relock_mask != 0 => {}
                 Phase::Preseed => {
                     let result = self.rt_preseed(job);
@@ -1278,6 +1290,24 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         true
     }
 
+    #[cfg(test)]
+    fn position_inhibit_mask(&self) -> u64 {
+        self.rt.recovery_test_inhibit_mask
+    }
+
+    fn position_status_into(&self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.motor_status.len());
+        out[..n].copy_from_slice(&self.motor_status[..n]);
+        n
+    }
+
+    fn begin_recovery_preseed(
+        &mut self,
+        authorization: RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        Some(self.rt_start_torque_inner(None, None, Some(authorization)))
+    }
+
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
         let count = out.len().min(self.servo_ids.len());
         for (axis, entry) in out.iter_mut().take(count).enumerate() {
@@ -1330,7 +1360,7 @@ impl<T: Transport> BoundedTxExt for FeetechArmDriver<T> {
     }
 
     fn set_disable_authority(&mut self, deadline: Option<Instant>, lease: Option<u64>) {
-        self.rt.disable_authority = (deadline, lease);
+        self.rt.disable_authority = Some((deadline, lease));
     }
 
     fn set_requested_disable_context(&mut self, ctx: Option<RequestedDisableContext>) {
@@ -1351,3 +1381,6 @@ impl<T: Transport> BoundedTxExt for FeetechArmDriver<T> {
         self.rt.motion_wait_since = None;
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

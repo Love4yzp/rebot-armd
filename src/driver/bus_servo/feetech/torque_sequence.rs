@@ -34,6 +34,7 @@ pub(in crate::driver::bus_servo) struct TorqueSequence {
     last_read_seq: u64,
     evidence: [TorqueEvidence; AXES],
     last_len: [u8; AXES],
+    last_received_at: [Option<Instant>; AXES],
 }
 
 impl TorqueSequence {
@@ -47,6 +48,7 @@ impl TorqueSequence {
             last_read_seq: 0,
             evidence: [TorqueEvidence::UNKNOWN; AXES],
             last_len: [0; AXES],
+            last_received_at: [None; AXES],
         }
     }
 
@@ -138,7 +140,12 @@ impl TorqueSequence {
                     && self.last_len[axis] != read.len;
                 evidence.state = state;
                 evidence.request_seq = read.seq;
-                evidence.at = Some(received_at);
+                evidence.at = if consecutive {
+                    self.last_received_at[axis].map(|last| last.min(received_at))
+                } else {
+                    Some(received_at)
+                };
+                self.last_received_at[axis] = Some(received_at);
                 evidence.reads = if consecutive { 2 } else { 1 };
                 self.last_len[axis] = read.len;
             } else {
@@ -164,6 +171,10 @@ impl TorqueSequence {
             self.evidence[axis].last_torque_tx_seq = self.seq;
             self.evidence[axis].reads = 0;
         }
+    }
+
+    pub(super) fn latest_at(&self, axis: usize) -> Option<Instant> {
+        self.last_received_at[axis]
     }
 
     pub(in crate::driver::bus_servo) fn evidence(&self, axis: usize) -> TorqueEvidence {

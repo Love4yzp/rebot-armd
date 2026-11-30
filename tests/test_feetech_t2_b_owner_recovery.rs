@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use armd::auth::OperatorGrant;
 use armd::driver::rt_contract::{
     AxisIsolationState, AxisPositionInhibit, ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo,
-    ReleaseIoUsed, RtAdmissionMetrics, RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence,
+    RecoveryPreseedAuthorization, ReleaseIoUsed, RtAdmissionMetrics, RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence,
     TorqueReg,
 };
 use armd::driver::zero_offset::ZeroOffsetDriver;
@@ -44,6 +44,11 @@ struct ProducerState {
     evidence: Vec<TorqueEvidence>,
     begin_torque_calls: usize,
     clear_calls: usize,
+    defer_preseed: bool,
+    preseed_pending: bool,
+    recovery_authorization: Option<RecoveryPreseedAuthorization>,
+    preseed_writes: usize,
+    hold_writes: Vec<(u64, f32)>,
     preseed_egress_err: Option<&'static str>,
     enable_on_reads_after_tx: u8,
     tx_seq: u64,
@@ -57,7 +62,24 @@ impl ProducerState {
             any_enabled: true, rest_status: RestPoseGateStatus::Confirmed, motor_status: vec![0; dof],
             inhibits: vec![None; dof], isolated: vec![None; dof], admission_metrics: None,
             evidence: vec![TorqueEvidence::UNKNOWN; dof], begin_torque_calls: 0, clear_calls: 0,
+            defer_preseed: false, preseed_pending: false, recovery_authorization: None, preseed_writes: 0, hold_writes: Vec::new(),
             preseed_egress_err: None, enable_on_reads_after_tx: 2, tx_seq: 1,
+        }
+    }
+
+    fn record_preseed(&mut self, now: Instant) {
+        self.tx_seq += 1;
+        self.enable_state = EnableState::Enabled;
+        self.disarmed_confirmed = false;
+        self.any_enabled = true;
+        for ev in &mut self.evidence {
+            *ev = TorqueEvidence {
+                state: TorqueReg::On,
+                request_seq: self.tx_seq + 1,
+                last_torque_tx_seq: self.tx_seq,
+                at: Some(now),
+                reads: self.enable_on_reads_after_tx,
+            };
         }
     }
 
@@ -93,12 +115,16 @@ impl ProducerState {
     }
 }
 
-struct TestLatchProducer { clock: MockClock, state: Arc<Mutex<ProducerState>> }
+struct TestLatchProducer {
+    clock: MockClock,
+    state: Arc<Mutex<ProducerState>>,
+    stop_gate: Option<armd::rt_core::urgent::EstopGate>,
+}
 
 impl TestLatchProducer {
     fn new(dof: usize) -> (Self, Arc<Mutex<ProducerState>>, MockClock) {
         let (clock, state) = (MockClock::new(), Arc::new(Mutex::new(ProducerState::new(dof))));
-        (Self { clock: clock.clone(), state: Arc::clone(&state) }, state, clock)
+        (Self { clock: clock.clone(), state: Arc::clone(&state), stop_gate: None }, state, clock)
     }
 }
 
@@ -113,6 +139,9 @@ impl ArmDriver for TestLatchProducer {
     fn is_hardware_disarmed_confirmed(&self) -> bool { self.state.lock().unwrap().disarmed_confirmed }
     fn has_any_joint_enabled(&self) -> bool { self.state.lock().unwrap().any_enabled }
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus { self.state.lock().unwrap().rest_status }
+    fn set_estop_gate(&mut self, gate: armd::rt_core::urgent::EstopGate) {
+        self.stop_gate = Some(gate);
+    }
     fn has_hardware_fault(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.motor_status.iter().enumerate().any(|(j, &b)| b != 0 && !(j + 1 == s.dof && b == 0x20))
@@ -123,7 +152,22 @@ impl ArmDriver for TestLatchProducer {
         let s = self.state.lock().unwrap();
         vec![Some(if s.feedback_valid { Duration::from_millis(10) } else { Duration::from_secs(2) }); s.dof]
     }
-    fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { *out = self.feedback_ages(); }
+    fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
+        let s = self.state.lock().unwrap();
+        let age = if s.feedback_valid { Duration::from_millis(10) } else { Duration::from_secs(2) };
+        out.clear();
+        out.resize(s.dof, Some(age));
+    }
+    fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
+        let s = self.state.lock().unwrap();
+        out.clear();
+        out.resize(s.dof, Some(if s.feedback_valid { 10 } else { 2000 }));
+    }
+    fn feedback_all_within(&self, dof: usize, max_age: Duration) -> bool {
+        let s = self.state.lock().unwrap();
+        let age = if s.feedback_valid { Duration::from_millis(10) } else { Duration::from_secs(2) };
+        dof == s.dof && age <= max_age
+    }
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
         Ok(self.state.lock().unwrap().positions.iter().map(|&p| JointState { position: p, velocity: 0.0, torque: 0.0, temperature: 30.0 }).collect())
     }
@@ -140,7 +184,7 @@ impl ArmDriver for TestLatchProducer {
     fn joint_loads_into(&self, out: &mut Vec<f32>) -> bool { out.clear(); out.resize(self.state.lock().unwrap().dof, 0.0); true }
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> { Ok(()) }
     fn write_measured_hold_masked(&mut self, hold_mask: u64, targets: &[JointTarget]) -> Result<HoldPassReport, ArmDriverError> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
         let dof = s.dof.min(MAX_DOF).min(targets.len());
         let mut report = HoldPassReport::empty(dof);
         let (inh, iso) = (s.inhibit_mask(), s.isolated_mask());
@@ -152,6 +196,12 @@ impl ArmDriver for TestLatchProducer {
             else if (iso & bit) != 0 { report.joint_status[j] = JointHoldStatus::UnheldNoFreshFeedback; unheld += 1; }
             else { report.joint_status[j] = JointHoldStatus::Held; report.sent_any = true; }
         }
+        if report.sent_any {
+            let sent = report.joint_status.iter().take(dof).enumerate().fold(0, |mask, (i, status)| {
+                if *status == JointHoldStatus::Held { mask | (1 << i) } else { mask }
+            });
+            s.hold_writes.push((sent, targets[dof - 1].position));
+        }
         if unheld > 0 { report.outcome = TxBatchOutcome::Deferred { pending: unheld }; }
         Ok(report)
     }
@@ -160,16 +210,37 @@ impl ArmDriver for TestLatchProducer {
         let now = self.clock.now();
         let mut s = self.state.lock().unwrap();
         s.begin_torque_calls += 1;
-        s.tx_seq += 1;
+        if enable && s.defer_preseed {
+            s.preseed_pending = true;
+            return Ok(TorqueProgress::Pending { wake: now });
+        }
         if enable {
-            let (reads, tx_seq) = (s.enable_on_reads_after_tx, s.tx_seq);
-            s.enable_state = EnableState::Enabled; s.disarmed_confirmed = false; s.any_enabled = true;
-            for ev in &mut s.evidence {
-                *ev = TorqueEvidence { state: TorqueReg::On, request_seq: tx_seq + 1, last_torque_tx_seq: tx_seq, at: Some(now), reads };
-            }
+            s.preseed_writes += 1;
+            s.record_preseed(now);
         } else {
             s.enable_state = EnableState::Disabled; s.disarmed_confirmed = true; s.any_enabled = false;
         }
+        Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
+    }
+    fn poll_torque(&mut self, _: Instant) -> Result<TorqueProgress, ArmDriverError> {
+        let mut s = self.state.lock().unwrap();
+        assert!(s.preseed_pending);
+        s.preseed_pending = false;
+        if let Some(authorization) = s.recovery_authorization.take() {
+            if self.stop_gate.as_ref().is_some_and(|gate| {
+                gate.pending() || gate.generations().1 != authorization.stop_generation
+            }) {
+                return Err(ArmDriverError::EstopInhibited);
+            }
+            if s.inhibit_mask() != authorization.inhibit_mask || !s.disarmed_confirmed {
+                return Err(ArmDriverError::ProtocolStatic("FEETECH_POSITION_INHIBITED_DISARM_REQUIRED"));
+            }
+            if s.rest_status != RestPoseGateStatus::Confirmed || !s.feedback_valid {
+                return Err(ArmDriverError::ProtocolStatic("FEETECH_POSITION_INHIBITED_REST_REQUIRED"));
+            }
+        }
+        s.preseed_writes += 1;
+        s.record_preseed(self.clock.now());
         Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
     }
     fn rt_ext(&self) -> Option<&dyn RtDriverExt> { Some(self) }
@@ -219,6 +290,22 @@ impl RtDriverExt for TestLatchProducer {
     }
     fn isolated_axis_mask(&self) -> u64 { self.state.lock().unwrap().isolated_mask() }
     fn rt_admission_metrics(&self) -> Option<RtAdmissionMetrics> { self.state.lock().unwrap().admission_metrics }
+    fn position_status_into(&self, out: &mut [u8]) -> usize {
+        let s = self.state.lock().unwrap();
+        let n = out.len().min(s.motor_status.len());
+        out[..n].copy_from_slice(&s.motor_status[..n]);
+        n
+    }
+    fn begin_recovery_preseed(
+        &mut self,
+        authorization: RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        let mut s = self.state.lock().unwrap();
+        s.begin_torque_calls += 1;
+        s.preseed_pending = true;
+        s.recovery_authorization = Some(authorization);
+        Some(Ok(TorqueProgress::Pending { wake: self.clock.now() }))
+    }
     fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
         self.state.lock().unwrap().preseed_egress_err.map_or(Ok(()), Err)
     }
@@ -361,10 +448,23 @@ async fn recovery_refused_while_holding_preserves_hold_and_gripper_goal_zero_gap
     let (drv, state, clock) = TestLatchProducer::new(6);
     state.lock().unwrap().latch(1, PositionInhibitReason::TorqueOff, 0x00, 0x00, TorqueReg::Off, clock.now(), 9);
 
-    let sup = ArmSupervisor::new(six_dof_config()).with_driver(Box::new(drv));
+    state.lock().unwrap().positions[5] = 0.42;
+    let cfg = six_dof_config();
+    let mut hold = SafeHoldBuffers::from_config(&cfg, Duration::from_millis(20));
+    let ctrl = SafeHoldControl::new();
+    let sup = ArmSupervisor::new(cfg).with_driver(Box::new(drv));
+    let mut step_hold = |inner: &mut SupervisorInner| {
+        let now = clock.now();
+        inner.driver.as_mut().unwrap().with_mut(|drv| {
+            hold.step_driver_with_shadow(drv, &ctrl, now + Duration::from_millis(20), &mut || now, None);
+        }).unwrap();
+    };
     {
         let mut inner = sup.inner().write().await;
-        inner.is_torqued = true; inner.torque_intent = TorqueIntent::On; inner.commanded_positions[5] = 0.42;
+        inner.is_torqued = true;
+        inner.torque_intent = TorqueIntent::On;
+        inner.commanded_positions[5] = 0.42;
+        step_hold(&mut inner);
         inner.publish_at(0.1, 1, false);
     }
     let (conn, lease_gen, epoch) = setup_leased_ws(&sup).await;
@@ -377,6 +477,14 @@ async fn recovery_refused_while_holding_preserves_hold_and_gripper_goal_zero_gap
     assert_eq!(state.lock().unwrap().inhibit_mask(), 1u64 << 1);
     let inner = sup.inner().read().await;
     assert!(inner.is_torqued && inner.torque_intent == TorqueIntent::On && (inner.commanded_positions[5] - 0.42).abs() < 1e-6);
+    drop(inner);
+    clock.advance(Duration::from_millis(20));
+    {
+        let mut inner = sup.inner().write().await;
+        step_hold(&mut inner);
+    }
+    let hold_writes = state.lock().unwrap().hold_writes.clone();
+    assert_eq!(hold_writes.as_slice(), &[(0b11_1101, 0.42), (0b11_1101, 0.42)]);
 }
 
 #[tokio::test]
@@ -408,9 +516,20 @@ async fn recovery_refused_for_non_rest_sticky_live_status_and_park_rearm_caller(
 
     // 3. Combined gripper adverse status (0x24) still blocks even when J2 live status clears.
     { let mut s = state.lock().unwrap(); s.motor_status[1] = 0x00; s.inhibits[1].as_mut().unwrap().live_status_bits = 0x00; s.motor_status[5] = 0x24; }
-    sup.inner().write().await.publish_at(0.3, 3, false);
+    {
+        let mut inner = sup.inner().write().await;
+        inner.motor_errors.resize_with(6, || None);
+        inner.motor_errors[5] = Some(armd::model::MotorError {
+            code: 0x24,
+            name: std::borrow::Cow::Borrowed("gripper status"),
+        });
+        inner.publish_at(0.3, 3, false);
+    }
     let d3 = parse_refusal(send_leased_enable(&sup, conn, lease_gen, epoch, 3).await);
     assert_eq!(d3.refusal_kind, PositionInhibitRefusalKind::BlockingLiveStatus);
+    assert_eq!(d3.blocking_live_joints.len(), 1);
+    let blocker = d3.blocking_live_joints[0];
+    assert_eq!((blocker.joint_name.as_str(), blocker.motor_id, blocker.live_status_bits), ("gripper", 6, 0x24));
     assert_eq!(state.lock().unwrap().begin_torque_calls, 0);
 
     // 4. Non-operator caller refusal wire shape.
@@ -472,4 +591,115 @@ async fn recovery_enable_succeeds_after_disarm_rest_clear_live_status_and_two_on
     { let s = state.lock().unwrap(); assert_eq!((s.begin_torque_calls, s.clear_calls, s.inhibit_mask()), (1, 1, 0)); }
     let inner = sup.inner().read().await;
     assert!(inner.active_trajectory.is_none() && (inner.commanded_positions[5] - 0.55).abs() < 1e-6 && inner.current_observation().position_inhibits.is_none());
+}
+
+#[tokio::test]
+async fn deferred_recovery_preseed_refuses_when_pose_leaves_rest() {
+    let (drv, state, clock) = TestLatchProducer::new(6);
+    {
+        let mut s = state.lock().unwrap();
+        s.set_disarmed(RestPoseGateStatus::Confirmed);
+        s.latch(1, PositionInhibitReason::TorqueOff, 0, 0, TorqueReg::Off, clock.now(), 25);
+        s.defer_preseed = true;
+    }
+    let sup = ArmSupervisor::new(six_dof_config()).with_driver(Box::new(drv));
+    {
+        let mut inner = sup.inner().write().await;
+        inner.is_torqued = false;
+        inner.torque_intent = TorqueIntent::Off;
+        inner.publish_at(0.1, 1, false);
+    }
+    let (conn, lease_gen, epoch) = setup_leased_ws(&sup).await;
+    let invalidates_rest = async {
+        loop {
+            {
+                let mut s = state.lock().unwrap();
+                if s.preseed_pending {
+                    assert_eq!(s.preseed_writes, 0);
+                    s.rest_status = RestPoseGateStatus::RefusedNonRest;
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        sup.control_tick(0.02).await;
+    };
+    let enable = send_leased_enable(&sup, conn, lease_gen, epoch, 1);
+    tokio::pin!(enable);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            outcome = &mut enable => panic!("Enable completed before deferred preseed: {outcome:?}"),
+            () = invalidates_rest => {}
+        }
+    }).await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(2), enable).await.unwrap();
+    assert!(matches!(outcome, TorqueWsOutcome::Rejected { .. }));
+    let observed = {
+        let s = state.lock().unwrap();
+        (s.preseed_writes, s.inhibit_mask(), s.clear_calls)
+    };
+    assert_eq!(observed, (0, 1 << 1, 0));
+}
+
+#[global_allocator]
+static ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::TimedAlloc;
+
+#[test]
+fn owner_publication_does_not_allocate_through_latch_lifecycle() {
+    let (drv, state, clock) = TestLatchProducer::new(6);
+    let mut inner = SupervisorInner::new(six_dof_config()).with_driver(Box::new(drv));
+    inner.prewarm_observation_slots();
+    inner.publish_at(0.0, 1, false);
+    use armd::diagnostics::alloc::{snapshot_counts, time_this_thread, AllocCounts};
+    time_this_thread();
+    let before = snapshot_counts();
+    {
+        let mut s = state.lock().unwrap();
+        s.latch(1, PositionInhibitReason::TorqueOff, 0, 0, TorqueReg::Off, clock.now(), 6);
+        s.isolate(3, 2, clock.now());
+        drop(s);
+        inner.publish_at(0.1, 6, false);
+        inner.publish_at(0.2, 7, false);
+        state.lock().unwrap().set_disarmed(RestPoseGateStatus::Confirmed);
+        inner.is_torqued = false;
+        inner.torque_intent = TorqueIntent::Off;
+        inner.publish_at(0.3, 8, false);
+        let mut s = state.lock().unwrap();
+        s.inhibits.fill(None);
+        s.isolated.fill(None);
+        drop(s);
+        for generation in 9..=12 {
+            inner.publish_at(0.4, generation, false);
+        }
+    }
+    assert_eq!(snapshot_counts().delta_since(before), AllocCounts::default());
+}
+
+#[tokio::test]
+async fn park_rearm_install_refuses_inhibited_axis_without_preseed() {
+    use armd::rt_core::requests::motion::{
+        install_park, prepare_motion, MotionInstallError, MotionPlanSnapshot, MotionRequest,
+    };
+
+    let (drv, state, clock) = TestLatchProducer::new(6);
+    {
+        let mut s = state.lock().unwrap();
+        s.set_disarmed(RestPoseGateStatus::Confirmed);
+        s.latch(1, PositionInhibitReason::TorqueOff, 0, 0, TorqueReg::Off, clock.now(), 1);
+    }
+    let sup = ArmSupervisor::new(six_dof_config()).with_driver(Box::new(drv));
+    let (_, _, epoch) = setup_leased_ws(&sup).await;
+    let mut inner = sup.inner().write().await;
+    inner.is_torqued = true;
+    inner.pending_rearm = true;
+    assert!(inner.holding_after_clear());
+    let plan = prepare_motion(&MotionPlanSnapshot::from_supervisor(&inner), &MotionRequest::park())
+        .expect("park plan from holding after clear");
+    let stamp = inner.current_admission_stamp();
+    let result = install_park(&mut inner, stamp, &plan.slot, None, Some(epoch), false);
+    assert!(matches!(result, Err(MotionInstallError::EnableFailed)), "{result:?}");
+    assert!(inner.holding_after_clear());
+    assert!(inner.active_trajectory.is_none());
+    let s = state.lock().unwrap();
+    assert_eq!((s.begin_torque_calls, s.inhibit_mask()), (0, 1 << 1));
 }

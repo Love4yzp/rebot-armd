@@ -75,7 +75,7 @@ fn consecutive_equal_readbacks_are_required_on_each_axis() {
     let second = sequence.evidence(1);
     assert_eq!(second.state, TorqueReg::On);
     assert_eq!(second.reads, 2);
-    assert_eq!(second.at, Some(next));
+    assert_eq!(second.at, Some(now));
     assert!(second.request_seq > first.request_seq);
     assert_eq!(second.last_torque_tx_seq, first.last_torque_tx_seq);
 
@@ -87,7 +87,7 @@ fn consecutive_equal_readbacks_are_required_on_each_axis() {
     let expiry = sequence.evidence(1);
     assert_eq!(expiry.state, TorqueReg::On);
     assert_eq!(expiry.request_seq, second.request_seq);
-    assert_eq!(expiry.at, Some(next));
+    assert_eq!(expiry.at, Some(now));
     assert_eq!(expiry.reads, 0);
 }
 
@@ -141,4 +141,23 @@ fn attributed_contradiction_revokes_previous_proof_before_exchange_drains() {
     );
     sequence.abort();
     assert_eq!(sequence.evidence(0).reads, 0);
+}
+
+#[test]
+fn recovery_pair_carries_oldest_on_sample_and_slides_on_third_read() {
+    let (mut sequence, open) = opened();
+    let first = open + REUSE;
+    let second = first + Duration::from_millis(80);
+    let third = second + Duration::from_millis(30);
+    sequence.invalidate(1);
+    for (len, at) in [(3, first), (4, second), (5, third)] {
+        assert_eq!(sequence.attempt(at, 1), Some(len));
+        sequence.record(0, &[1; 5][..usize::from(len)], at);
+        sequence.finish();
+        let evidence = sequence.evidence(0);
+        if at != first {
+            assert_eq!(evidence.reads, 2);
+            assert_eq!(evidence.at, Some(if at == second { first } else { second }));
+        }
+    }
 }

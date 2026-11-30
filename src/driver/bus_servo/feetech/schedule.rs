@@ -168,7 +168,7 @@ impl Slot {
         fence: &TxFence,
     ) -> bool {
         let mut frames = RxSinkBuf::new(line.clock_now());
-        let clock = line.transport().clock();
+        let clock = line.clock_handle();
         line.pump_bounded(
             PumpBudget {
                 max_probes: INTAKE_PROBES,
@@ -233,7 +233,7 @@ impl Slot {
         );
         let mut frames = RxSinkBuf::new(line.clock_now());
         let (closure, error) = if matches!(tx.tx, Tx::Proven { .. }) && !tx.overran_closure {
-            let clock = line.transport().clock();
+            let clock = line.clock_handle();
             let pumped = line.pump_bounded(
                 PumpBudget {
                     max_probes: READ_PROBES,

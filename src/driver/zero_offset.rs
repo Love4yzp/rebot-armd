@@ -769,6 +769,17 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext().and_then(rt_contract::RtDriverExt::rt_admission_metrics)
     }
 
+    fn position_status_into(&self, out: &mut [u8]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.position_status_into(out))
+    }
+
+    fn begin_recovery_preseed(
+        &mut self,
+        authorization: rt_contract::RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        self.inner.rt_ext_mut()?.begin_recovery_preseed(authorization)
+    }
+
     fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
         self.inner.rt_ext().map_or(Ok(()), rt_contract::RtDriverExt::check_recovery_preseed_egress)
     }
