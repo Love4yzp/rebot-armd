@@ -63,7 +63,7 @@ function msNoteEnableFailed(reply) {
   // E-stop or a cleared fault advanced the epoch) is not current evidence.
   if (m && (!Number.isSafeInteger(d.epoch_id) || (Number.isSafeInteger(scope.epoch) && d.epoch_id < scope.epoch))) return;
   msSyncScope(scope);
-  MSR.j7 = m ? Object.assign(m, { scope }) : null;
+  MSR.j7 = m ? Object.assign(m, { scope, id: ++MSR.seq }) : null;
 }
 // Typed J7 evidence only from integer register values (null or strings are not coerced to 0).
 function msJ7(m) {
@@ -71,7 +71,8 @@ function msJ7(m) {
   return { joint: 7, expected: m.expected, observed: m.observed };
 }
 // The current-epoch typed J7 refusal recorded from a reply (not the observation's fault details).
-const msJ7Refused = () => !!(MSR.j7 && msSameScope(MSR.j7.scope, msScope()));
+// A successful Enable verified J7, so the refusal no longer applies once the arm is operational.
+const msJ7Refused = () => !!(MSR.j7 && msSameScope(MSR.j7.scope, msScope()) && !isOperational());
 // Enable/clear-fault refusals the motor-settings banner owns: MOTOR_TIMEOUT_UNSET (L3 "Enable did not run.") and a
 // typed J7 refusal (Gripper (J7) guidance). Returns true when the caller must not show its own message.
 function msTakeRefusal(err) {
@@ -377,7 +378,9 @@ function renderMotorSettings() {
   const live = isLive(), incident = live || S.connLost ? msIncident() : false, f = msField();
   // Enable consumes a successful receipt; a later refusal or mismatch rows recorded after the terminal make it obsolete.
   const ro = MSR.op && MSR.op.phase === 'done' && MSR.op.receiptReady ? MSR.op : null;
-  if (ro && (isOperational() || (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > ro.id) || msFreshDisagreement(ro, f))) MSR.op = null;
+  // A newer refusal (TIMEOUT or typed J7) retires the receipt so the refusal is shown, not "Ready to enable".
+  const newer = (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > (ro ? ro.id : 0)) || (msJ7Refused() && MSR.j7.id > (ro ? ro.id : 0));
+  if (ro && (isOperational() || newer || msFreshDisagreement(ro, f))) MSR.op = null;
   const op = MSR.op;
   const showReady = !!(op && op.phase === 'done' && op.receiptReady && !isOperational());
   box.hidden = !(incident || showReady || (op && (op.phase === 'pending' || op.displayPersistent)));

@@ -343,6 +343,14 @@ async function main() {
       link.patch = pendingJ7;
       await waitTxt(page, '#ms-result-sub', 'Hold “Enable” to continue.');
       await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.');
+      // a newer typed J7 refusal retires the J1-J6 receipt: the banner shows the refusal, not "Ready to enable"
+      link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
+      await holdEnable(page);
+      await waitTxt(page, '#ms-next', 'Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.');
+      await waitTxt(page, '#ms-title', EN.l1);
+      assert.equal(await page.evaluate(() => [$('ms-result').hidden, $('ms-banner').classList.contains('is-ok')].join()), 'true,false', 'the old receipt is retired');
+      assert(!(await toasts(page)).some((x) => x.includes('Gripper') || x.includes('CTRL_MODE')), 'no J7 toast while the banner owns it');
+      pass('a J7 refusal after a Restore receipt retires the receipt and shows the J7 guidance');
       link.hook = null;
       await holdEnable(page);
       await page.waitForFunction(() => S.state === 'Armed' && S.obs?.is_torqued === true, null, { timeout: 6000 });
