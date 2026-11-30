@@ -7,6 +7,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
 
     struct CaptureAuditDriver {
         dof: usize,
+        enabled: bool,
         positions: Vec<f32>,
         in_capture: Arc<AtomicBool>,
         driver_calls_during_capture: Arc<AtomicUsize>,
@@ -38,7 +39,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
         }
         fn enable_state(&self) -> EnableState {
             self.note_call();
-            EnableState::Enabled
+            if self.enabled { EnableState::Enabled } else { EnableState::Disabled }
         }
         fn is_feedback_valid(&self) -> bool {
             self.note_call();
@@ -57,8 +58,14 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
             dof == self.dof && max_age >= Duration::from_millis(5)
         }
         fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+            let mut states = Vec::with_capacity(self.dof);
+            self.read_cached_joint_states_into(&mut states);
+            Ok(states)
+        }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
             self.note_call();
-            Ok(self
+            out.clear();
+            out.extend(self
                 .positions
                 .iter()
                 .map(|&p| JointState {
@@ -66,8 +73,8 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
                     velocity: 0.0,
                     torque: 0.0,
                     temperature: 30.0,
-                })
-                .collect())
+                }));
+            Some(())
         }
         fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
             self.note_call();
@@ -76,8 +83,9 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
             }
             Ok(())
         }
-        fn set_torque(&mut self, _enable: bool) -> Result<(), ArmDriverError> {
+        fn set_torque(&mut self, enable: bool) -> Result<(), ArmDriverError> {
             self.note_call();
+            self.enabled = enable;
             Ok(())
         }
         fn supports_rt_executor(&self) -> Result<(), &'static str> {
@@ -96,6 +104,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
             let driver_calls_during_capture = Arc::new(AtomicUsize::new(0));
             let drv = CaptureAuditDriver {
                 dof: 7,
+                enabled: true,
                 positions: vec![0.0; 7],
                 in_capture: Arc::clone(&in_capture),
                 driver_calls_during_capture: Arc::clone(&driver_calls_during_capture),
@@ -224,6 +233,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
             let rt_driver_calls = Arc::new(AtomicUsize::new(0));
             let rt_drv = CaptureAuditDriver {
                 dof: 7,
+                enabled: false,
                 in_capture: Arc::clone(&rt_in_capture),
                 driver_calls_during_capture: Arc::clone(&rt_driver_calls),
                 positions: vec![0.0; 7],
@@ -233,10 +243,6 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
             );
             sup_rt.set_lease_enabled(false).await;
             sup_rt.register_ws_connection(1).await.unwrap();
-            sup_rt
-                .enable_torque(sup_rt.capture_admission_stamp())
-                .await
-                .unwrap();
             let inner_lock = Arc::clone(sup_rt.inner());
             let sup_rt_for_hook = Arc::clone(&sup_rt);
             let rt_in_capture_hook = Arc::clone(&rt_in_capture);
@@ -293,6 +299,7 @@ fn terminal_capture_lock_proof_action_completion_dwell_saturation_and_positive_c
                 )
                 .await
                 .unwrap();
+            armd::driver::rt_contract::testing::arm_executor(&handle).await;
             let writer_hold = DetachedLegacyWriterHold::acquire(Arc::clone(&sup_rt), deadline);
             // Hold ALL three capture/broadcaster mutexes simultaneously while `armd-control`
             // runs jog completion + dwell: any lock attempt would deadlock/fail before deadline.
@@ -968,21 +975,15 @@ fn production_executor_lock_free_transport_zero_locks_and_zero_allocs() {
             let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
             sup.set_lease_enabled(false).await;
             sup.register_ws_connection(1).await.unwrap();
-            let init_epoch = {
-                let mut inner = sup.inner().write().await;
-                let stamp = inner.current_admission_stamp();
-                let admitted = inner.check_admission(stamp).expect("admit torque on");
-                SupervisorInner::enable_torque(admitted).expect("enable torque before handover");
-                inner.tick(0.02);
-                inner.safety.epoch_id()
-            };
-
             let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
             cfg.alloc_timing = true;
             let handle = sup
                 .start_executor(cfg)
                 .await
                 .expect("start production executor with LockFreeScriptedBus");
+            armd::driver::rt_contract::testing::arm_executor(&handle).await;
+            let allocs_before = handle.stats().total_allocs();
+            let init_epoch = sup.hub().latest().unwrap().obs.epoch_id;
             assert_eq!(sup.owner_mode(), OWNER_EXECUTOR);
             ctrl.stop_cell
                 .set(handle.stop_requests().clone())
@@ -1108,17 +1109,20 @@ fn production_executor_lock_free_transport_zero_locks_and_zero_allocs() {
                 "lock-free TX trace ring must not drop any frames"
             );
             assert_eq!(
-                handle.stats().total_allocs(),
+                handle.stats().total_allocs().delta_since(allocs_before),
                 AllocCounts::ZERO,
-                "zero allocator ops across all releases and wakes on lock-free transport: {:?}",
-                handle.stats().total_allocs()
+                "zero allocator ops after fixture enable on lock-free transport: {:?}",
+                handle.stats().total_allocs().delta_since(allocs_before)
             );
 
             writer_hold.release();
             handle.stop_and_join();
             assert_eq!(sup.inner().control_thread_attempts(), 0);
             assert_eq!(sup.driver_lock_attempts(), 0);
-            assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+            assert_eq!(
+                handle.stats().total_allocs().delta_since(allocs_before),
+                AllocCounts::ZERO,
+            );
         });
     });
 }
@@ -1370,7 +1374,7 @@ struct OwnershipAuditDriver {
     block_set_estop_gate: Option<(Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
     block_rt_mode_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
     block_enable_state_gate: Option<(Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
-    block_release_read_gate: Option<(Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
+    block_release_read_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
     block_disable_gate: Option<(Arc<AtomicBool>, Arc<(Mutex<bool>, std::sync::Condvar)>)>,
     block_drop_gate: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
     release_reads: Arc<AtomicUsize>,

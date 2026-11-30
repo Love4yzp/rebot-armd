@@ -142,7 +142,7 @@ impl ZeroAllocDriver {
         Self {
             dof,
             q: init_q.to_vec(),
-            enabled: true,
+            enabled: false,
             rx_at: vec![Some(now); dof],
             seqs: vec![1; dof],
             clock,
@@ -221,13 +221,19 @@ impl ArmDriver for ZeroAllocDriver {
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
         let now = self.clock.now();
-        out.clear();
+        self.read_cached_joint_states_into(out);
         for i in 0..self.dof {
-            out.push(JointState { position: self.q[i], velocity: 0.0, torque: 0.0, temperature: 30.0 });
             self.rx_at[i] = Some(now);
             self.seqs[i] += 1;
         }
         Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.extend(self.q[..self.dof].iter().map(|&position| JointState {
+            position, velocity: 0.0, torque: 0.0, temperature: 30.0,
+        }));
+        Some(())
     }
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _dl: Instant, _max: u16) -> Result<(u16, bool), ArmDriverError> {
         self.read_joint_states_into(out)?;
@@ -385,9 +391,6 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(1).unwrap();
         inner.tick(0.02);
     }
@@ -405,9 +408,15 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle, || {
+        clock.run_steps(period_ns, 1);
+    }).await;
+    let release_alloc_baseline = handle.stats().release_allocs.snapshot();
+    let wake_alloc_baseline = handle.stats().wake_allocs.snapshot();
+    let handle_alloc_baseline = release_alloc_baseline.saturating_add(wake_alloc_baseline);
     let boot = handle.boot();
     clock.run_steps(period_ns, 3);
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     let submit_prep = |seq: u64, kind: PreparedActionKind, slot: PlanSlot, auth: Authority, check_ws: bool| {
         let dl = clock.now() + DEFAULT_ACTION_DEADLINE;
@@ -445,7 +454,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 80);
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == r1)), "{reps:?}");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Cartesian prepared action must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Cartesian prepared action must be 0-alloc");
 
     // 2) A6 Prepared Joint move
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -456,7 +465,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 80);
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == r2)), "{reps:?}");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Joint prepared action must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Joint prepared action must be 0-alloc");
 
     // 3) A6 Prepared Gripper move
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -466,7 +475,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 250);
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == r3)), "{reps:?}");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Gripper prepared action must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Gripper prepared action must be 0-alloc");
 
     // 4) A6 Prepared Replay
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -506,7 +515,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 80);
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == r4)), "{reps:?}");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Replay prepared action must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Replay prepared action must be 0-alloc");
 
     // 5) Full A7 Macro Lifecycle: BeginMacro -> Cartesian child -> Joint child -> Gripper child -> FinishMacro(Done, Set held)
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -520,7 +529,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         Reply::Ack { request, action: Some(a), .. } if *request == r_b => Some(*a),
         _ => None,
     }).expect("BeginMacro ACK");
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "BeginMacro must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "BeginMacro must be 0-alloc");
 
     // Child 1: Cartesian
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -542,7 +551,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 60);
     let _ = drain(&handle);
     assert!(matches!(sup.hub().latest().unwrap().rt.owner.macro_state.child_sub, SubState::Done(_)));
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Cartesian child must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Cartesian child must be 0-alloc");
 
     // Child 2: Joint
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -559,7 +568,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 60);
     let _ = drain(&handle);
     assert!(matches!(sup.hub().latest().unwrap().rt.owner.macro_state.child_sub, SubState::Done(_)));
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Joint child must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Joint child must be 0-alloc");
 
     // Child 3: Gripper
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -573,7 +582,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     clock.run_steps(period_ns, 250);
     let _ = drain(&handle);
     assert!(matches!(sup.hub().latest().unwrap().rt.owner.macro_state.child_sub, SubState::Done(_)));
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "Gripper child must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "Gripper child must be 0-alloc");
 
     // FinishMacro(Done, HeldUpdate::Set)
     let snap = latest_snap(&sup, clock.now() + DEFAULT_FINISH_DEADLINE);
@@ -589,7 +598,7 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         sup.hub().latest().unwrap().rt.owner.held.map(|h| (h.label, h.spill_safe)),
         Some((HolderLabel::new("mug"), true))
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "FinishMacro(Done) must be 0-alloc");
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "FinishMacro(Done) must be 0-alloc");
 
     // 6) Forced FinishMacro(Failed) during active gripper under REJECTED bus writes + duplicate
     //    finish -> PARENT_REPLACED + later acceptance (Blocker 2 + Major 7 pre-seeded held clear)!
@@ -692,12 +701,12 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
 
     // Final hard B2 invariant: 0 allocs across ALL releases and sub-release wakes!
     assert_eq!(
-        handle.stats().release_allocs.snapshot(),
+        handle.stats().release_allocs.snapshot().delta_since(release_alloc_baseline),
         AllocCounts::ZERO,
         "PR P release allocs must be strictly zero"
     );
     assert_eq!(
-        handle.stats().wake_allocs.snapshot(),
+        handle.stats().wake_allocs.snapshot().delta_since(wake_alloc_baseline),
         AllocCounts::ZERO,
         "PR P wake allocs must be strictly zero"
     );
@@ -728,9 +737,6 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(1).unwrap();
         inner.tick(0.02);
     }
@@ -747,6 +753,10 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle, || {
+        clock.run_steps(period_ns, 1);
+    }).await;
+    let handle_alloc_baseline = handle.stats().total_allocs();
     let boot = handle.boot();
     clock.run_steps(period_ns, 2);
 
@@ -798,7 +808,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         reps.iter().any(|r| matches!(r, Reply::Refused { request, code: "UNSUPPORTED", .. } if *request == r_a)),
         "expected UNSUPPORTED for missing torque feedback, got {reps:?}"
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
     handle.stop_and_join();
 
     // (b) Pos-force close speed quantizing to zero -> INVALID_COMMAND, 0 alloc!
@@ -826,9 +836,6 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(1).unwrap();
         inner.tick(0.02);
     }
@@ -844,6 +851,10 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle2, || {
+        clock2.run_steps(period_ns, 1);
+    }).await;
+    let handle2_alloc_baseline = handle2.stats().total_allocs();
     let boot2 = handle2.boot();
     clock2.run_steps(period_ns, 2);
     let snap2 = latest_snap(&sup2, clock2.now() + DEFAULT_ACTION_DEADLINE);
@@ -893,7 +904,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
         reps2.iter().any(|r| matches!(r, Reply::Refused { request, code: "INVALID_COMMAND", .. } if *request == r_b)),
         "expected INVALID_COMMAND for 0-quantized pos_force close speed, got {reps2:?}"
     );
-    assert_eq!(handle2.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle2.stats().total_allocs().delta_since(handle2_alloc_baseline), AllocCounts::ZERO);
     handle2.stop_and_join();
 }
 
@@ -1089,9 +1100,6 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(1).unwrap();
         inner.tick(0.02);
         let env = armd::rt_core::requests::actions::ActionPrepEnv::from_inner(&inner);
@@ -1111,6 +1119,12 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle, || {
+        clock.run_steps(period_ns, 1);
+    }).await;
+    let release_alloc_baseline = handle.stats().release_allocs.snapshot();
+    let wake_alloc_baseline = handle.stats().wake_allocs.snapshot();
+    let handle_alloc_baseline = release_alloc_baseline.saturating_add(wake_alloc_baseline);
     let boot = handle.boot();
     clock.run_steps(period_ns, 2);
 
@@ -1161,7 +1175,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         reps.iter().any(|r| matches!(r, Reply::Refused { request, code: "PLAN_STALE", .. } if *request == r_drift)),
         "expected PLAN_STALE for drifted replay start, got {reps:?}"
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     // 3) Invalid preplanned approach duration (0.0) -> INVALID_COMMAND, 0 alloc!
     let mut bad_dur_slot = prep.to_plan_slot(None).unwrap();
@@ -1197,7 +1211,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         reps.iter().any(|r| matches!(r, Reply::Refused { request, code: "INVALID_COMMAND", .. } if *request == r_bad)),
         "expected INVALID_COMMAND for 0 approach duration, got {reps:?}"
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     // 4) Accepted standalone replay with displaced pre-planned approach -> Completed, 0 alloc!
     let ok_slot = prep.to_plan_slot(None).unwrap();
@@ -1230,7 +1244,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         reps.iter().any(|r| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == r_ok)),
         "expected Completed standalone replay with displaced approach, got {reps:?}"
     );
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     // 5) Accepted macro-child replay with displaced pre-planned approach -> Done + Completed, 0 alloc!
     let snap2 = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
@@ -1322,7 +1336,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
         reps.iter().any(|r| matches!(r, Reply::Terminal { request, action, outcome: Outcome::Completed, children: 1 } if *request == r_b && *action == parent)),
         "expected macro parent Completed, got {reps:?}"
     );
-    assert_eq!(handle.stats().release_allocs.snapshot(), AllocCounts::ZERO);
-    assert_eq!(handle.stats().wake_allocs.snapshot(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().release_allocs.snapshot().delta_since(release_alloc_baseline), AllocCounts::ZERO);
+    assert_eq!(handle.stats().wake_allocs.snapshot().delta_since(wake_alloc_baseline), AllocCounts::ZERO);
     handle.stop_and_join();
 }

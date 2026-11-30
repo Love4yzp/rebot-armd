@@ -6,7 +6,12 @@
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
     use armd::gripper_baseline::{FreeTorqueBaseline, MoveRecord, MoveSamples};
+    use armd::rt_core::broker::{ClientId, DeliveryDecision, Reply};
     use armd::rt_core::executor::ExecutorConfig;
+    use armd::rt_core::reply_router::ExternalDestinationPolicy;
+    use armd::rt_core::requests::actions::{
+        prepare_gripper_request, ActionSnapshot, ActionSubmit, PreparedActionKind,
+    };
     use armd::ArmSupervisor;
 
     // Positive control proving `TimedAlloc` is active as #[global_allocator] in this test binary
@@ -38,12 +43,9 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
         }
     };
 
-    // 1. Executor owner: a live unloaded full opening move (0.0 -> -5.7) finishes on `armd-control`
-    //    with `RigDriver` (Finger::Old = 0.40 N·m, torque_feedback = true) and queues a real
-    //    `MoveRecord` into `core.gripper_baseline_pending`. A foreign-tool baseline (`"other-tool"`,
-    //    0.99 N·m, 7 open moves) is seeded on the owner right before executor start so
-    //    `TakeBaselinePending` MUST filter it out via `belongs_to` and `StoreBaseline` MUST return
-    //    it off-thread for zero-free reclamation on `armd-control`.
+    // The live executor queues an unloaded full opening move (0.0 -> -5.7).
+    // Seed a foreign baseline before the stroke finishes so the consumer must
+    // filter it out and reclaim it off the control thread.
     let dir = tempfile::tempdir().unwrap();
     let baseline_path = dir.path().join("gripper_baseline.rig.json");
 
@@ -71,43 +73,87 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
         inner.follower = Some("rig".into());
         inner.gripper_baseline_path = Some(baseline_path.clone());
         inner.tick(DT);
-        let stamp = inner.current_admission_stamp();
-        let admitted = inner.check_admission(stamp).unwrap();
-        SupervisorInner::enable_torque(admitted).unwrap();
-        let ep = inner.safety.epoch_id();
-        let stamp = inner.current_admission_stamp();
-        let admitted = inner.check_admission(stamp).unwrap();
-        SupervisorInner::start_gripper(
-            admitted,
-            GripperRequest {
-                command: GripperCommand::Open,
-                fraction: None,
-                grasp: false,
-                speed: 3.0,
-                timeout_s: Some(10.0),
-                tag: None,
-            },
-            ep,
-        )
-        .unwrap();
-        // Seed the foreign-tool baseline AFTER `start_gripper` (which calls
-        // `gripper_baseline_for_motion`) so it is genuinely present in `core.gripper_baseline`
-        // when `TakeBaselinePending` and `StoreBaseline` execute on `armd-control`.
-        let mut foreign = FreeTorqueBaseline::new(
-            0.0,
-            -5.7,
-            Some("other-tool".into()),
-            Some("deadbeef".into()),
-            Some("rig".into()),
-        );
-        foreign.learn(&make_open_record(0.99), 2.0);
-        foreign.open_moves = 7;
-        inner.gripper_baseline = Some(foreign);
     }
 
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg.alloc_timing = true;
     let handle = sup.start_executor(cfg).await.unwrap();
+    armd::driver::rt_contract::testing::arm_executor(&handle).await;
+    let measured_from = sup.tick_samples().last().map_or(3, |sample| sample.release_seq.max(3));
+
+    let client = ClientId(1);
+    handle
+        .open_connection_with_reply_sink_async(
+            client.0,
+            Arc::new(|_, _| DeliveryDecision::Delivered),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut stamp = sup.capture_admission_stamp();
+    stamp.connection_id = client.0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let snap = ActionSnapshot::capture(&sup, stamp, deadline).await.unwrap();
+    let prepared = prepare_gripper_request(
+        &snap,
+        GripperRequest {
+            command: GripperCommand::Open,
+            fraction: None,
+            grasp: false,
+            speed: 3.0,
+            timeout_s: Some(10.0),
+            tag: None,
+        },
+        None,
+        armd::supervisor::GripperBaselineCmd::None,
+        None,
+        false,
+    )
+    .unwrap();
+    let plan = prepared.to_plan_slot(None).unwrap();
+    let (_, ack, commit) = handle
+        .submit_external_action(
+            client,
+            1,
+            prepared.stamp.broker_authority(),
+            prepared.stamp.deadline,
+            ActionSubmit::InstallPrepared {
+                write: &|slot| *slot = plan.clone(),
+                kind: PreparedActionKind::Gripper,
+                prepared_boot: prepared.stamp.boot,
+                admission_request_id: prepared.stamp.admission.request_id,
+                check_workspace_revision: false,
+                poses_revision: None,
+                calibration_revision: prepared.stamp.calibration_revision,
+                gripper_calib_revision: prepared.stamp.gripper_calib_revision,
+                power_budget_revision: prepared.stamp.power_budget_revision,
+            },
+            ExternalDestinationPolicy::ConnectionOnly,
+            false,
+            None,
+        )
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(2), ack)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(reply, Reply::Ack { action: Some(_), .. }), "{reply:?}");
+    commit.confirm_enqueued();
+
+    // Install after the start, which otherwise reconciles the baseline when
+    // selecting the learned model for the gripper action.
+    let mut foreign = FreeTorqueBaseline::new(
+        0.0,
+        -5.7,
+        Some("other-tool".into()),
+        Some("deadbeef".into()),
+        Some("rig".into()),
+    );
+    foreign.learn(&make_open_record(0.99), 2.0);
+    foreign.open_moves = 7;
+    let prior = handle.take_baseline_pending_async().await.unwrap();
+    assert!(handle.store_baseline_async(foreign, prior.generation).await.unwrap());
 
     // Let the live full-stroke opening motion finish on `armd-control` first: the control thread
     // only queues the MoveRecord (never learns synchronously on `armd-control`), so `open_moves`
@@ -179,7 +225,7 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
     let samples = sup.tick_samples();
     let maint_allocs: Vec<(u64, u32)> = samples
         .iter()
-        .filter(|s| s.maint_req_id != 0)
+        .filter(|s| s.release_seq > measured_from && s.maint_req_id != 0)
         .map(|s| (s.maint_req_id, s.usage.lock_alloc_calls))
         .collect();
     assert!(maint_allocs.len() >= 2, "expected >= 2 baseline maintenance releases, got {maint_allocs:?}");
@@ -187,15 +233,14 @@ async fn executor_owner_consumes_queued_baseline_records_off_control_thread() {
         maint_allocs.iter().all(|&(_, calls)| calls == 0),
         "baseline maintenance op allocated on armd-control: {maint_allocs:?}"
     );
-    // Verify EVERY post-warmup tick (`release_seq > 3`, after the 3 triple-buffer slots obtain
-    // their initial `ArmObservation` buffers — covering the live opening motion, its completion
+    // Verify every tick after fixture arming and observation warmup, covering the live opening motion, its completion
     // tick retiring `ActiveTrajectory` off-thread, and every baseline maintenance op) did 0
     // allocations/frees on `armd-control` (measured by active `TimedAlloc` global allocator).
-    let post_warmup = samples.iter().filter(|s| s.release_seq > 3).count();
+    let post_warmup = samples.iter().filter(|s| s.release_seq > measured_from).count();
     assert!(post_warmup >= 50, "expected >= 50 post-warmup ticks, got {post_warmup}");
     let nonzero_ticks: Vec<(u64, u64, u32)> = samples
         .iter()
-        .filter(|s| s.release_seq > 3 && s.usage.lock_alloc_calls != 0)
+        .filter(|s| s.release_seq > measured_from && s.usage.lock_alloc_calls != 0)
         .map(|s| (s.release_seq, s.maint_req_id, s.usage.lock_alloc_calls))
         .collect();
     assert!(

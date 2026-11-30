@@ -99,7 +99,9 @@ impl ArmDriver for OwnershipAuditDriver {
             0
         };
         if count >= 2 {
-            if let Some((entered, gate)) = &self.block_release_read_gate {
+            if let Some((_, entered, gate)) = self.block_release_read_gate.as_ref()
+                .filter(|(armed, _, _)| armed.load(Ordering::Acquire))
+            {
                 entered.store(true, Ordering::Release);
                 let (lock, cvar) = &**gate;
                 let mut released = lock.lock().unwrap();
@@ -851,7 +853,7 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
             //    runs exclusively on `armd-control` with 0 DriverLock attempts and detached shell
             //    retains `driver: None`.
             for emergency in [false, true] {
-                let enabled = Arc::new(AtomicBool::new(true));
+                let enabled = Arc::new(AtomicBool::new(false));
                 let disables = Arc::new(AtomicUsize::new(0));
                 let drop_t = Arc::new(Mutex::new(None));
                 let drv = OwnershipAuditDriver::new(
@@ -861,15 +863,11 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                 );
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
                 sup.set_lease_enabled(false).await;
-                {
-                    let mut inner = sup.inner().write().await;
-                    inner.is_torqued = true;
-                    inner.safety.set_torque(true).unwrap();
-                }
                 let handle = sup
                     .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
                     .await
                     .expect("start executor for shutdown test");
+                armd::driver::rt_contract::testing::arm_executor(&handle).await;
                 let exec_tid = handle.executor_thread_id();
                 wait_until_deadline_async(deadline, ">= 3 releases before shutdown", || {
                     handle.stats().steps.load(Ordering::Relaxed) >= 3
@@ -909,7 +907,7 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
             //     stalls: `emergency_disable_and_join()` must return bounded without entering an
             //     unbounded `join()`, and driver remains owned by `armd-control` until unblocked.
             {
-                let enabled = Arc::new(AtomicBool::new(true));
+                let enabled = Arc::new(AtomicBool::new(false));
                 let disables = Arc::new(AtomicUsize::new(0));
                 let drop_t = Arc::new(Mutex::new(None));
                 let drop_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -921,11 +919,6 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                 drv.block_drop_gate = Some(Arc::clone(&drop_gate));
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
                 sup.set_lease_enabled(false).await;
-                {
-                    let mut inner = sup.inner().write().await;
-                    inner.is_torqued = true;
-                    inner.safety.set_torque(true).unwrap();
-                }
                 let hooks = PersistTestHooks {
                     panic_disable_timeout: Some(Duration::from_millis(40)),
                     ..Default::default()
@@ -934,6 +927,7 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
                     .await
                     .expect("start executor for emergency blocked-drop test");
+                armd::driver::rt_contract::testing::arm_executor(&handle).await;
                 let exec_tid = handle.executor_thread_id();
                 wait_until_deadline_async(deadline, ">= 2 releases before emergency blocked drop", || {
                     handle.stats().steps.load(Ordering::Relaxed) >= 2
@@ -971,7 +965,7 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
             //     stalls: `stop_and_join` is invoked BEFORE the timeout observer fires and must
             //     still wake on timeout and detach instead of blocking in an unbounded `join()`.
             {
-                let enabled = Arc::new(AtomicBool::new(true));
+                let enabled = Arc::new(AtomicBool::new(false));
                 let disables = Arc::new(AtomicUsize::new(0));
                 let drop_t = Arc::new(Mutex::new(None));
                 let disable_entered = Arc::new(AtomicBool::new(false));
@@ -984,15 +978,11 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                 drv.block_disable_gate = Some((Arc::clone(&disable_entered), Arc::clone(&disable_gate)));
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
                 sup.set_lease_enabled(false).await;
-                {
-                    let mut inner = sup.inner().write().await;
-                    inner.is_torqued = true;
-                    inner.safety.set_torque(true).unwrap();
-                }
                 let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
                 cfg.panic_policy = PanicPolicy::StopExecutor;
+                let tail_panic = Arc::new(AtomicBool::new(false));
                 let hooks = PersistTestHooks {
-                    panic_on_release: Some(2),
+                    panic_in_release_tail_once: Some(tail_panic.clone()),
                     panic_disable_timeout: Some(Duration::from_millis(80)),
                     ..Default::default()
                 };
@@ -1000,6 +990,8 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     .start_executor_with_hooks(cfg, hooks)
                     .await
                     .expect("start executor for ordinary teardown racing release panic");
+                armd::driver::rt_contract::testing::arm_executor(&handle).await;
+                tail_panic.store(true, Ordering::Release);
                 let exec_tid = handle.executor_thread_id();
                 wait_until_deadline(deadline, "release panic entered SAFE-HOLD", || {
                     handle.is_in_safe_hold()
@@ -1042,9 +1034,10 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
             //     release: must latch shared E-stop BEFORE detaching, and once unblocked the late
             //     worker must enter SAFE-HOLD (0 disables away from rest) until ProcessExit.
             {
-                let enabled = Arc::new(AtomicBool::new(true));
+                let enabled = Arc::new(AtomicBool::new(false));
                 let disables = Arc::new(AtomicUsize::new(0));
                 let drop_t = Arc::new(Mutex::new(None));
+                let read_armed = Arc::new(AtomicBool::new(false));
                 let read_entered = Arc::new(AtomicBool::new(false));
                 let read_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
                 let mut drv = OwnershipAuditDriver::new(
@@ -1052,14 +1045,9 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     Arc::clone(&disables),
                     Arc::clone(&drop_t),
                 );
-                drv.block_release_read_gate = Some((Arc::clone(&read_entered), Arc::clone(&read_gate)));
+                drv.block_release_read_gate = Some((Arc::clone(&read_armed), Arc::clone(&read_entered), Arc::clone(&read_gate)));
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
                 sup.set_lease_enabled(false).await;
-                {
-                    let mut inner = sup.inner().write().await;
-                    inner.is_torqued = true;
-                    inner.safety.set_torque(true).unwrap();
-                }
                 let hooks = PersistTestHooks {
                     panic_disable_timeout: Some(Duration::from_millis(40)),
                     ..Default::default()
@@ -1068,8 +1056,10 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
                     .await
                     .expect("start executor for forced teardown stalled-release test");
+                armd::driver::rt_contract::testing::arm_executor(&handle).await;
+                read_armed.store(true, Ordering::Release);
                 let exec_tid = handle.executor_thread_id();
-                wait_until_deadline(deadline, "release #2 entered stalled read", || {
+                wait_until_deadline(deadline, "armed release entered stalled read", || {
                     read_entered.load(Ordering::Acquire)
                 });
                 let t0 = Instant::now();
@@ -1130,28 +1120,22 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                 drv.read_joint_states().unwrap();
                 drv.check_mapping_ranges();
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
-                {
-                    let mut inner = sup.inner().write().await;
-                    inner.lease_enabled = false;
-                    let s = inner.current_admission_stamp();
-                    let a = inner.check_admission(s).unwrap();
-                    SupervisorInner::enable_torque(a).unwrap();
-                    inner.gripper_calib_path = Some(calib_path);
+                sup.set_lease_enabled(false).await;
+                sup.inner().write().await.gripper_calib_path = Some(calib_path);
+                let body = serde_json::json!({"threshold_rad": 0.10, "store_offset": true});
+                let setup = armd::driver::rt_contract::testing::PostReadySetup::new(move |inner, _| {
                     let ep = inner.safety.epoch_id();
                     let s2 = inner.current_admission_stamp();
                     let a2 = inner.check_admission(s2).unwrap();
-                    let _ = SupervisorInner::start_gripper_zero_check(
-                        a2,
-                        &serde_json::json!({"threshold_rad": 0.10, "store_offset": true}),
-                        ep,
-                    );
-                }
+                    SupervisorInner::start_gripper_zero_check(a2, &body, ep).unwrap();
+                });
                 let (in_sync_tx, in_sync_rx) = mpsc::sync_channel::<()>(1);
                 let sync_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
                 let in_sync_tx = Arc::new(Mutex::new(Some(in_sync_tx)));
                 let sync_gate_h = Arc::clone(&sync_gate);
                 let hooks = PersistTestHooks {
                     panic_disable_timeout: Some(Duration::from_millis(40)),
+                    after_release_fixture_setup: Some(setup.hook()),
                     dir_sync_override: Some(Arc::new(move |_| {
                         if let Some(tx) = in_sync_tx.lock().unwrap().take() {
                             let _ = tx.send(());
@@ -1169,6 +1153,8 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
                     .await
                     .expect("start executor for ordinary teardown stalled-fsync test");
+                armd::driver::rt_contract::testing::arm_executor(&handle).await;
+                setup.request();
                 in_sync_rx
                     .recv_timeout(Duration::from_secs(3))
                     .expect("armd-persist must enter dir_sync_override");

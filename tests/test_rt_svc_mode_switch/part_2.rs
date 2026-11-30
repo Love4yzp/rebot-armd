@@ -82,6 +82,7 @@ async fn dual_owner_energized_mode_switch_and_rollback_parity() {
             let mut cfg = ArmConfig::rebot_dm();
             cfg.control_frequency_hz = 50;
             let bus_rb = configure_damiao_bus(None, Duration::ZERO, true, TIMEOUT_2000_COUNTS);
+            bus_rb.with(|state| state.immediate_replies = true);
             let mut drv_rb = build_damiao_driver(bus_rb.clone(), &cfg, 8);
             bus_rb.with(|s| {
                 s.immediate_replies = true;
@@ -95,12 +96,14 @@ async fn dual_owner_energized_mode_switch_and_rollback_parity() {
             });
             let sup_rb = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv_rb)));
             sup_rb.set_lease_enabled(true).await;
-            let _ = sup_rb.acquire_lease("rb-client").await.unwrap();
-            sup_rb.enable_torque(sup_rb.capture_admission_stamp()).await.unwrap();
-            bus_rb.with(|s| {
-                s.immediate_replies = false;
-                s.push_all_feedback();
-            });
+            if owner == OwnerKind::Legacy {
+                sup_rb.acquire_lease("rb-client").await.unwrap();
+                sup_rb.enable_torque(sup_rb.capture_admission_stamp()).await.unwrap();
+                bus_rb.with(|s| {
+                    s.immediate_replies = false;
+                    s.push_all_feedback();
+                });
+            }
             let mut exec_rb = None;
             let mut stop_rb = None;
             let mut jh_rb = None;
@@ -109,7 +112,19 @@ async fn dual_owner_energized_mode_switch_and_rollback_parity() {
                     let mut ecfg = ExecutorConfig::for_tests(Duration::from_millis(20));
                     ecfg.alloc_timing = true;
                     ecfg.panic_policy = PanicPolicy::StopExecutor;
-                    exec_rb = Some(sup_rb.start_executor(ecfg).await.unwrap());
+                    let exec = sup_rb.start_executor(ecfg).await.unwrap();
+                    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome};
+
+                    let conn = ConnectionHandle::try_new(11, "rb-client").unwrap();
+                    sup_rb.register_ws_connection(conn.id()).await.unwrap();
+                    let grant = sup_rb.acquire_lease_ws(conn, conn.as_str(), 1).await.unwrap();
+                    assert!(matches!(grant, LeaseOutcome::Granted { .. }));
+                    armd::driver::rt_contract::testing::arm_executor_as(&exec, conn.id()).await;
+                    bus_rb.with(|s| {
+                        s.immediate_replies = false;
+                        s.push_all_feedback();
+                    });
+                    exec_rb = Some(exec);
                 }
                 OwnerKind::Legacy => {
                     let stop = Arc::new(AtomicBool::new(false));

@@ -840,12 +840,13 @@ async fn executor_sync_mit_only_driver_fails_closed_unsupported() {
     };
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
 
     let mut ecfg = ExecutorConfig::for_tests(PERIOD_50HZ);
     ecfg.alloc_timing = true;
     ecfg.panic_policy = PanicPolicy::StopExecutor;
     let exec = sup.start_executor(ecfg).await.unwrap();
+    armd::driver::rt_contract::testing::arm_executor(&exec).await;
+    let allocs_at_ready = exec.stats().total_allocs();
     let dl = Instant::now() + Duration::from_secs(2);
     while sup.hub().latest().is_none() {
         assert!(Instant::now() < dl);
@@ -889,7 +890,7 @@ async fn executor_sync_mit_only_driver_fails_closed_unsupported() {
         mode_history.lock().unwrap().is_empty(),
         "0 set_joint_modes calls allowed on Executor for sync-MIT-only driver"
     );
-    assert_eq!(exec.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(exec.stats().total_allocs().delta_since(allocs_at_ready), AllocCounts::ZERO);
     assert_eq!(sup.inner().control_thread_attempts(), 0);
     tokio::task::spawn_blocking(move || exec.stop_and_join()).await.unwrap();
 }

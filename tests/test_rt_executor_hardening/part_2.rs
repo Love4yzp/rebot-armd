@@ -27,17 +27,9 @@ async fn emergency_disable_reaches_driver_while_persistence_stalled_in_dir_sync(
     {
         let mut inner = sup.inner().write().await;
         inner.lease_enabled = false;
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        inner.gripper_calib_path = Some(calib_path.clone());
-        let epoch = inner.safety.epoch_id();
-        let _ = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::start_gripper_zero_check(__a,
-                &serde_json::json!({"threshold_rad": 0.10, "store_offset": true}),
-                epoch,
-            )) } }
-            .unwrap();
+        inner.gripper_calib_path = Some(calib_path);
     }
-    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-    bus.with(|s| s.tx_log.clear());
+    sup.register_ws_connection(1).await.unwrap();
 
     let (in_sync_tx, in_sync_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (release_sync_tx, release_sync_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -58,9 +50,60 @@ async fn emergency_disable_reaches_driver_while_persistence_stalled_in_dir_sync(
     };
 
     let handle = sup
-        .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
+        .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(10)), hooks)
         .await
         .unwrap();
+
+    arm_executor(&handle).await;
+    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
+    bus.with(|s| {
+        s.follow_commands = false;
+        s.push_all_feedback();
+    });
+    bus.clear_log();
+
+    use armd::rt_core::publish::ReadRequirements;
+    use armd::rt_core::requests::actions::{
+        ActionSubmit, PreparedActionKind, prepare_gripper_zero_check,
+    };
+    let service = sup.read_services(ReadRequirements {
+        require_within_valid_until: false,
+        require_prep_env: true,
+        ..ReadRequirements::identity()
+    }).await.unwrap();
+    let config = sup.published_config().await.unwrap();
+    let mut admission = sup.capture_admission_stamp();
+    admission.connection_id = 1;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (prepared, context) = prepare_gripper_zero_check(
+        &service,
+        &config,
+        admission,
+        deadline,
+        &serde_json::json!({"threshold_rad": 0.10, "store_offset": true}),
+        armd::auth::OperatorGrant::unenforced(),
+        None,
+    ).unwrap();
+    let context_id = handle.stage_zero_check_context(context.unwrap()).unwrap();
+    let slot = prepared.to_plan_slot(context_id).unwrap();
+    let authority = service.snapshot.rt.owner.authority;
+    handle.broker().lock().unwrap().submit(
+        ClientId(1),
+        1,
+        authority,
+        deadline,
+        Submit::Action(ActionSubmit::InstallPrepared {
+            write: &|dst| *dst = slot.clone(),
+            kind: PreparedActionKind::GripperZeroCheck,
+            prepared_boot: prepared.stamp.boot,
+            admission_request_id: admission.request_id,
+            check_workspace_revision: true,
+            poses_revision: None,
+            calibration_revision: prepared.stamp.calibration_revision,
+            gripper_calib_revision: prepared.stamp.gripper_calib_revision,
+            power_budget_revision: None,
+        }),
+    ).unwrap();
 
     // Wait until `armd-persist` is actively blocked inside directory `sync_all()`.
     tokio::task::spawn_blocking(move || {
@@ -159,6 +202,12 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
             self.driver_tids.lock().unwrap().push(thread::current().id());
             Ok(vec![JointState::default(); 7])
         }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            self.driver_tids.lock().unwrap().push(thread::current().id());
+            out.clear();
+            out.resize(7, JointState::default());
+            Some(())
+        }
         fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
             self.driver_tids.lock().unwrap().push(thread::current().id());
             Ok(())
@@ -197,15 +246,14 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
     };
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
     driver_tids.lock().unwrap().clear();
-
     let (obs_tx, obs_rx) = std::sync::mpsc::sync_channel::<std::thread::ThreadId>(1);
     let obs_tx = Arc::new(std::sync::Mutex::new(Some(obs_tx)));
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg.panic_policy = PanicPolicy::StopExecutor;
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
     let hooks = PersistTestHooks {
-        panic_on_release: Some(2),
+        before_publish: Some(before_publish),
         panic_disable_timeout: Some(Duration::from_millis(60)),
         on_panic_disable_timeout: Some(Arc::new(move || {
             if let Some(tx) = obs_tx.lock().unwrap().take() {
@@ -215,7 +263,9 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
         ..Default::default()
     };
     let handle = sup.start_executor_with_hooks(cfg, hooks).await.unwrap();
+    arm_executor(&handle).await;
     let exec_tid = handle.executor_thread_id();
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || handle.is_in_safe_hold()).await;
     assert!(
         entered_rx.try_recv().is_err(),
@@ -277,7 +327,6 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
     };
     let sup2 = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv2)));
     sup2.set_lease_enabled(false).await;
-    sup2.enable_torque(sup2.capture_admission_stamp()).await.unwrap();
     driver_tids2.lock().unwrap().clear();
     let hooks2 = PersistTestHooks {
         panic_disable_timeout: Some(Duration::from_millis(60)),
@@ -287,6 +336,7 @@ async fn panic_disable_deadline_observer_fires_on_blocking_driver_and_preserves_
         .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks2)
         .await
         .unwrap();
+    arm_executor(&handle2).await;
     let exec_tid2 = handle2.executor_thread_id();
     let h2 = handle2.clone();
     let t_em = Instant::now();
@@ -582,7 +632,6 @@ async fn estop_ack_waits_for_step6_publication_barrier() {
 
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
 
     // Arm the publication barrier once `trigger_e_stop_checked()` has bumped `requested_estop_count`
     // and Step 1 has applied E-stop: pause right BEFORE Step 6 `core.publish(...)`!
@@ -613,6 +662,8 @@ async fn estop_ack_waits_for_step6_publication_barrier() {
         .await
         .unwrap();
     wait_until_async(Duration::from_secs(1), || handle.stats().steps.load(Ordering::Relaxed) >= 3).await;
+
+    arm_executor(&handle).await;
 
     let snap_before = sup.hub().latest().expect("operational snapshot before E-stop");
     assert_eq!(snap_before.obs.safety_state, SafetyState::Armed);
@@ -739,16 +790,17 @@ async fn panic_disable_retries_transient_j3_send_failure_and_disables_all_motors
     drv.check_mapping_ranges();
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    assert!(inner_bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-    inner_bus.with(|s| s.tx_log.clear());
-
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg.panic_policy = PanicPolicy::StopExecutor;
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
     let handle = sup
-        .start_executor_with_hooks(cfg, PersistTestHooks { panic_on_release: Some(2), ..Default::default() })
+        .start_executor_with_hooks(cfg, PersistTestHooks { before_publish: Some(before_publish), ..Default::default() })
         .await
         .unwrap();
+    arm_executor(&handle).await;
+    assert!(inner_bus.with(|s| s.motors.iter().all(|m| m.enabled)));
+    inner_bus.clear_log();
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || handle.is_in_safe_hold()).await;
     assert_eq!(bus.j3_failures.load(Ordering::SeqCst), 0, "panic alone must hold without disabling");
     let h_em = handle.clone();
@@ -1006,12 +1058,7 @@ async fn mit_fence_trip_confirmed_disable_stays_shutdown_ready_and_repeated_unkn
     // (c) Repeated shutdown signal while Unknown on the RT executor path also issues a bounded
     // non-blocking disable request rather than only re-checking.
     let bus_exec = FakeBus::new(&dm_limits());
-    bus_exec.with(|s| {
-        s.immediate_replies = true;
-        for m in &mut s.motors {
-            m.silent = true;
-        }
-    });
+    bus_exec.with(|s| s.immediate_replies = true);
     let drv_exec = DamiaoArmDriver::new_without_timeout_check(bus_exec.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
         .unwrap();
@@ -1022,6 +1069,7 @@ async fn mit_fence_trip_confirmed_disable_stays_shutdown_ready_and_repeated_unkn
         .await
         .unwrap();
     wait_until_async(Duration::from_secs(1), || h_exec.stats().steps.load(Ordering::Relaxed) >= 2).await;
+    bus_exec.with(|s| s.motors.iter_mut().for_each(|motor| motor.silent = true));
     assert!(!sup_exec.request_shutdown().await.unwrap());
     bus_exec.with(|s| {
         s.tx_log.clear();
@@ -1088,6 +1136,11 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
         fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
             Ok(vec![JointState::default(); 7])
         }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            out.clear();
+            out.resize(7, JointState::default());
+            Some(())
+        }
         fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
             Ok(())
         }
@@ -1122,7 +1175,6 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
     };
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
     let hooks = PersistTestHooks {
         panic_disable_timeout: Some(Duration::from_millis(60)),
         ..Default::default()
@@ -1132,6 +1184,7 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
         .await
         .unwrap();
 
+    arm_executor(&handle).await;
     let h_em = handle.clone();
     let t_em = Instant::now();
     let outcome = tokio::task::spawn_blocking(move || h_em.emergency_disable_and_join())
@@ -1177,11 +1230,11 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
     };
     let sup2 = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv2)));
     sup2.set_lease_enabled(false).await;
-    sup2.enable_torque(sup2.capture_admission_stamp()).await.unwrap();
     let mut cfg2 = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg2.panic_policy = PanicPolicy::StopExecutor;
+    let (panic_trigger, before_publish) = inject_panic_after_enable();
     let hooks2 = PersistTestHooks {
-        panic_on_release: Some(2),
+        before_publish: Some(before_publish),
         panic_disable_timeout: Some(Duration::from_millis(60)),
         on_panic_disable_timeout: Some(Arc::new(move || {
             if let Some(tx) = obs_tx2.lock().unwrap().take() {
@@ -1191,6 +1244,8 @@ async fn emergency_timeout_detaches_stalled_control_thread_so_drop_is_bounded() 
         ..Default::default()
     };
     let handle2 = sup2.start_executor_with_hooks(cfg2, hooks2).await.unwrap();
+    arm_executor(&handle2).await;
+    panic_trigger.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), || handle2.is_in_safe_hold()).await;
     let h2_em = handle2.clone();
     let em2_task = tokio::task::spawn_blocking(move || h2_em.emergency_disable_and_join());

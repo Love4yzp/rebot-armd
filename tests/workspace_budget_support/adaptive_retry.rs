@@ -20,11 +20,6 @@ async fn adaptive_path_replans_once_and_cancellation_prevents_retry_install() {
         {
             let mut inner = sup.inner().write().await;
             inner.lease_enabled = false;
-            let stamp = inner.current_admission_stamp();
-            inner
-                .check_admission(stamp)
-                .and_then(SupervisorInner::enable_torque)
-                .unwrap();
             inner.commanded_positions = q0.to_vec();
             inner.measured_positions = q0.to_vec();
             inner.target_positions = q0.to_vec();
@@ -33,6 +28,7 @@ async fn adaptive_path_replans_once_and_cancellation_prevents_retry_install() {
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&exec).await;
         exec.attach_external_reply_sink(Arc::new(|_, _| {
             armd::rt_core::broker::DeliveryDecision::Delivered
         }));

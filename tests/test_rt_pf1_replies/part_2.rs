@@ -87,7 +87,7 @@ impl ZeroAllocDriver {
         Self {
             dof,
             q: init.to_vec(),
-            enabled: true,
+            enabled: false,
             rx_at: vec![Some(now); dof],
             seqs: vec![1; dof],
             clock,
@@ -161,13 +161,19 @@ impl ArmDriver for ZeroAllocDriver {
     }
     fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
         let now = self.clock.now();
-        out.clear();
+        self.read_cached_joint_states_into(out);
         for i in 0..self.dof {
-            out.push(JointState { position: self.q[i], velocity: 0.0, torque: 0.0, temperature: 30.0 });
             self.rx_at[i] = Some(now);
             self.seqs[i] += 1;
         }
         Ok(())
+    }
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.extend(self.q[..self.dof].iter().map(|&position| JointState {
+            position, velocity: 0.0, torque: 0.0, temperature: 30.0,
+        }));
+        Some(())
     }
     fn read_joint_states_budgeted(&mut self, out: &mut Vec<JointState>, _dl: Instant, _max: u16) -> Result<(u16, bool), ArmDriverError> {
         self.read_joint_states_into(out)?;
@@ -219,9 +225,6 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
         inner.commanded_positions = INSPECT.to_vec();
         inner.measured_positions = INSPECT.to_vec();
         inner.target_positions = INSPECT.to_vec();
-        let s = inner.current_admission_stamp();
-        let a = inner.check_admission(s).unwrap();
-        SupervisorInner::enable_torque(a).unwrap();
         inner.register_live_connection(501).unwrap();
         inner.register_live_connection(502).unwrap();
         inner.tick(0.02);
@@ -240,8 +243,12 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
         )
         .await
         .unwrap();
+    armd::driver::rt_contract::testing::arm_executor_stepped(&handle, || {
+        clock.run_steps(period_ns, 1);
+    }).await;
+    let handle_alloc_baseline = handle.stats().total_allocs();
     clock.run_steps(period_ns, 3);
-    assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO);
+    assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO);
 
     let term_count = Arc::new(AtomicUsize::new(0));
     let tc = Arc::clone(&term_count);
@@ -422,7 +429,7 @@ async fn pf1_zero_rt_allocs_from_admission_to_retirement_and_slot_reuse() {
     handle.pump_broker_replies();
 
     assert_eq!(
-        handle.stats().total_allocs(),
+        handle.stats().total_allocs().delta_since(handle_alloc_baseline),
         AllocCounts::ZERO,
         "B2 violation: RT thread allocated during P-F1 admission->terminal->retirement->slot-reuse"
     );
@@ -450,15 +457,13 @@ async fn pf1_reentry_shutdown_emergency_teardown_and_open_rollback() {
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
             inner.target_positions = INSPECT.to_vec();
-            let s = inner.current_admission_stamp();
-            let a = inner.check_admission(s).unwrap();
-            SupervisorInner::enable_torque(a).unwrap();
             inner.tick(0.02);
         }
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
         wait_pub_ready(&sup).await;
 
         sup.register_ws_connection(601).await.unwrap();
@@ -545,15 +550,13 @@ async fn pf1_reentry_shutdown_emergency_teardown_and_open_rollback() {
             inner.commanded_positions = INSPECT.to_vec();
             inner.measured_positions = INSPECT.to_vec();
             inner.target_positions = INSPECT.to_vec();
-            let s = inner.current_admission_stamp();
-            let a = inner.check_admission(s).unwrap();
-            SupervisorInner::enable_torque(a).unwrap();
             inner.tick(0.02);
         }
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
         wait_pub_ready(&sup).await;
 
         sup.register_ws_connection(701).await.unwrap();

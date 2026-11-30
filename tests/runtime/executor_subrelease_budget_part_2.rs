@@ -807,6 +807,16 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             self.read_joint_states_into(out)?;
             Ok((7, false))
         }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            out.clear();
+            out.extend(self.q.iter().map(|&position| JointState {
+                position,
+                velocity: 0.0,
+                torque: 0.0,
+                temperature: 30.0,
+            }));
+            Some(())
+        }
         fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
             self.tx_count.fetch_add(1, Ordering::AcqRel);
             for (i, t) in targets.iter().enumerate().take(7) {
@@ -861,9 +871,13 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         }
         fn begin_torque_budgeted(
             &mut self,
-            _enable: bool,
+            enable: bool,
             _max_frames: u16,
         ) -> Result<TorqueProgress, ArmDriverError> {
+            if enable {
+                self.set_torque(true)?;
+                return Ok(TorqueProgress::Done(armd::driver::TorqueOutcome::Confirmed));
+            }
             self.pending = true;
             Ok(TorqueProgress::Pending {
                 wake: Instant::now() + Duration::from_millis(2),
@@ -905,7 +919,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         let now = Instant::now();
         let drv = CountingPollDriver {
             q: vec![0.0; 7],
-            enabled: true,
+            enabled: false,
             pending: false,
             rx_at: vec![Some(now); 7],
             seqs: vec![1; 7],
@@ -948,10 +962,6 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
         {
             let mut inner = sup.inner().write().await;
             let _ = inner.tick(DT);
-            let stamp = inner.current_admission_stamp();
-            let auth = inner.check_admission(stamp).unwrap();
-            SupervisorInner::enable_torque(auth).unwrap();
-            assert!(inner.is_torqued);
         }
 
         let mut ecfg =
@@ -968,6 +978,7 @@ async fn production_executor_urgent_stop_bypass_zero_alloc_and_zero_locks() {
             )
             .await
             .unwrap();
+        armd::driver::rt_contract::testing::arm_executor_as(&handle, 1).await;
         *stats_handle.lock().unwrap() = Some(handle.stats().clone());
         *stop_handle.lock().unwrap() = Some(handle.stop_requests().clone());
         *sup_handle.lock().unwrap() = Some(sup.clone());

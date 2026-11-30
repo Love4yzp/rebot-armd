@@ -75,6 +75,7 @@ struct OffsetFollowDriver {
     written: Arc<Mutex<Vec<JointTarget>>>,
     offset_j0: f32,
     follow_targets: bool,
+    enabled: bool,
 }
 
 impl OffsetFollowDriver {
@@ -87,6 +88,7 @@ impl OffsetFollowDriver {
             written: Arc::new(Mutex::new(Vec::with_capacity(32 * q.len()))),
             offset_j0,
             follow_targets: true,
+            enabled: false,
         }
     }
     fn stationary(q: &[f32], v: &[f32]) -> Self {
@@ -96,6 +98,7 @@ impl OffsetFollowDriver {
             written: Arc::new(Mutex::new(Vec::with_capacity(32 * q.len()))),
             offset_j0: 0.0,
             follow_targets: false,
+            enabled: false,
         }
     }
 }
@@ -109,9 +112,11 @@ impl ArmDriver for OffsetFollowDriver {
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities { velocity_feedback: true, enable_feedback: true, ..DriverCapabilities::default() }
     }
-    fn enable_state(&self) -> EnableState { EnableState::Enabled }
+    fn enable_state(&self) -> EnableState {
+        if self.enabled { EnableState::Enabled } else { EnableState::Disabled }
+    }
     fn is_feedback_valid(&self) -> bool { true }
-    fn is_enabled(&self) -> bool { true }
+    fn is_enabled(&self) -> bool { self.enabled }
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
         vec![Some(Duration::from_millis(2)); self.positions.lock().unwrap().len()]
     }
@@ -172,7 +177,10 @@ impl ArmDriver for OffsetFollowDriver {
         }
         Ok(())
     }
-    fn set_torque(&mut self, _enable: bool) -> Result<(), ArmDriverError> { Ok(()) }
+    fn set_torque(&mut self, enable: bool) -> Result<(), ArmDriverError> {
+        self.enabled = enable;
+        Ok(())
+    }
 }
 
 /// V6 T1: Shipped B601-DM + 1 distant keep-out (135 slots), `measured = commanded + 1e-4`,
@@ -1108,8 +1116,6 @@ async fn v1_child_cartesian_approach_certified_and_late_result_cannot_arm_cancel
     {
         let mut inner = sup.inner().write().await;
         inner.lease_enabled = false;
-        let s0 = inner.current_admission_stamp();
-        inner.check_admission(s0).and_then(|a| SupervisorInner::enable_torque(a)).unwrap();
         inner.commanded_positions = q0.to_vec();
         inner.measured_positions = {
             let mut m = q0.to_vec();
@@ -1122,6 +1128,7 @@ async fn v1_child_cartesian_approach_certified_and_late_result_cannot_arm_cancel
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
         .await
         .expect("start_executor");
+    armd::driver::rt_contract::testing::arm_executor(&exec).await;
     exec.attach_external_reply_sink(Arc::new(|_, _| {
         armd::rt_core::broker::DeliveryDecision::Delivered
     }));

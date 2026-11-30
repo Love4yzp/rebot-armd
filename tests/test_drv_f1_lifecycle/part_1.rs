@@ -8,6 +8,7 @@ use armd::driver::{
     ArmDriver, ArmDriverError, DamiaoArmDriver, DriverCapabilities, EnableState, HoldPassReport,
     JointTarget, TorqueProgress,
 };
+use armd::driver::rt_contract::testing::arm_executor;
 use armd::model::{ArmConfig, JointState};
 use armd::panic_coord::{install_process_panic_coordinator, InternalFaultParkOutcome};
 use armd::protocol::damiao::{self, DamiaoLimits};
@@ -65,6 +66,7 @@ struct FakeBusInner {
     rx: VecDeque<(CanFrame, Option<Instant>)>,
     tx_log: Vec<CanFrame>,
     immediate_replies: bool,
+    panic_on_next_receive: bool,
     withhold_disable_feedback: bool,
     follow_targets: bool,
     clock: Option<MockClock>,
@@ -111,6 +113,7 @@ impl FakeBus {
             rx: VecDeque::new(),
             tx_log: Vec::new(),
             immediate_replies: true,
+            panic_on_next_receive: false,
             withhold_disable_feedback: false,
             follow_targets: false,
             clock,
@@ -119,6 +122,13 @@ impl FakeBus {
 
     fn with<R>(&self, f: impl FnOnce(&mut FakeBusInner) -> R) -> R {
         f(&mut self.0.lock().unwrap())
+    }
+
+    fn panic_on_next_receive(&self) {
+        self.with(|state| {
+            state.tx_log.clear();
+            state.panic_on_next_receive = true;
+        });
     }
 }
 
@@ -226,6 +236,10 @@ impl CanTransport for FakeBus {
 
     fn receive_timestamped(&mut self) -> Result<(CanFrame, Option<Instant>), TransportError> {
         let mut s = self.0.lock().unwrap();
+        if std::mem::take(&mut s.panic_on_next_receive) {
+            drop(s);
+            panic!("injected control release panic during fake CAN receive");
+        }
         let now = s.clock.as_ref().map_or_else(Instant::now, |c| c.now());
         s.rx.pop_front()
             .map(|(f, ts)| (f, Some(ts.unwrap_or(now))))
@@ -270,7 +284,7 @@ fn wait_until(timeout: Duration, label: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
-fn make_energized_dm_supervisor(
+fn make_dm_supervisor(
     q_init: [f32; 7],
     clock: Option<MockClock>,
     follow_targets: bool,
@@ -309,24 +323,15 @@ fn make_energized_dm_supervisor(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_control_panic_enters_safe_hold_holds_measured_pose_j7_emitter_and_exits_only_on_process_exit() {
     let raised = [0.40, -0.30, 0.50, 0.20, -0.20, 0.10, -1.20];
-    let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+    let (sup, bus) = make_dm_supervisor(raised, None, false);
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
-    bus.with(|s| s.tx_log.clear());
 
     let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
     cfg.panic_policy = PanicPolicy::StopExecutor;
-    let handle = sup
-        .start_executor_with_hooks(
-            cfg,
-            PersistTestHooks {
-                panic_on_release: Some(2),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let handle = sup.start_executor(cfg).await.unwrap();
+    arm_executor(&handle).await;
+    assert!(bus.with(|s| s.motors.iter().all(|m| m.enabled)));
+    bus.panic_on_next_receive();
 
     wait_until_async(Duration::from_secs(2), "executor entered SAFE-HOLD", || {
         handle.is_in_safe_hold() && handle.safe_hold_control().ticks() >= 3
@@ -667,23 +672,14 @@ async fn safe_hold_thermal_trip_issues_protective_disable_and_bus_loss_holds_unc
 
     // (a) Bus loss during SAFE-HOLD: NEVER disables torque!
     {
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-        bus.with(|s| s.tx_log.clear());
 
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
         cfg.panic_policy = PanicPolicy::StopExecutor;
-        let handle = sup
-            .start_executor_with_hooks(
-                cfg,
-                PersistTestHooks {
-                    panic_on_release: Some(2),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let handle = sup.start_executor(cfg).await.unwrap();
+        arm_executor(&handle).await;
+        bus.panic_on_next_receive();
         let sh = handle.safe_hold_control();
         wait_until_async(Duration::from_secs(2), "entered SAFE-HOLD", || {
             sh.is_active() && sh.ticks() >= 2
@@ -724,23 +720,14 @@ async fn safe_hold_thermal_trip_issues_protective_disable_and_bus_loss_holds_unc
 
     // (b) Thermal trip during SAFE-HOLD: issues DisableProtective { Thermal }!
     {
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-        bus.with(|s| s.tx_log.clear());
 
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
         cfg.panic_policy = PanicPolicy::StopExecutor;
-        let handle = sup
-            .start_executor_with_hooks(
-                cfg,
-                PersistTestHooks {
-                    panic_on_release: Some(2),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let handle = sup.start_executor(cfg).await.unwrap();
+        arm_executor(&handle).await;
+        bus.panic_on_next_receive();
         let sh = handle.safe_hold_control();
         wait_until_async(Duration::from_secs(2), "entered SAFE-HOLD for thermal", || {
             sh.is_active() && sh.ticks() >= 2
@@ -780,7 +767,7 @@ async fn non_control_panic_fences_commands_parks_to_rest_disables_and_latches_na
     // (a) Legacy owner: panicking non-control thread via process panic hook -> park succeeds at rest.
     {
         let rest_pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (sup, bus) = make_energized_dm_supervisor(rest_pose, None, true);
+        let (sup, bus) = make_dm_supervisor(rest_pose, None, true);
         sup.set_lease_enabled(false).await;
         sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         install_process_panic_coordinator(Arc::clone(sup.internal_fault_lane()));
@@ -829,9 +816,8 @@ async fn non_control_panic_fences_commands_parks_to_rest_disables_and_latches_na
     // (b) Executor owner: non-control panic -> parks to rest, disables, latches named fault.
     {
         let rest_pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let (sup, bus) = make_energized_dm_supervisor(rest_pose, None, true);
+        let (sup, bus) = make_dm_supervisor(rest_pose, None, true);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         // Run the executor at the profile's real 50 Hz (20 ms) control period rather than a 5 ms
         // (200 Hz) period whose 3 ms TX budget after DAMIAO_TX_RELEASE_PUBLISH_MARGIN (2 ms)
         // spuriously expires on a non-RT test thread under host CPU load.
@@ -839,6 +825,8 @@ async fn non_control_panic_fences_commands_parks_to_rest_disables_and_latches_na
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
             .await
             .unwrap();
+        arm_executor(&handle).await;
+
         wait_until_async(Duration::from_secs(2), "executor running", || {
             handle.stats().steps.load(Ordering::Relaxed) >= 3
         })
@@ -890,7 +878,7 @@ async fn non_control_panic_fences_commands_parks_to_rest_disables_and_latches_na
     //     MUST keep holding (0 disables away from rest) + latch non-recoverable fault!
     {
         let raised = [0.55, -0.45, 0.65, 0.25, -0.25, 0.15, -0.40];
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
         // Clear resting_pose so park cannot run -> HoldingFallback immediately away from rest.
         sup.inner().write().await.config.resting_pose = None;
@@ -931,15 +919,15 @@ async fn non_control_panic_fences_commands_parks_to_rest_disables_and_latches_na
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn energized_handback_to_legacy_with_live_loop_preserves_hold_single_writer_and_process_exit_routing() {
     let raised = [0.35, -0.25, 0.40, 0.10, -0.10, 0.05, -0.60];
-    let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+    let (sup, bus) = make_dm_supervisor(raised, None, false);
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    bus.with(|s| s.tx_log.clear());
 
     let handle = sup
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
         .await
         .unwrap();
+    arm_executor(&handle).await;
+    bus.with(|s| s.tx_log.clear());
     wait_until_async(Duration::from_secs(2), "executor stepped", || {
         handle.stats().steps.load(Ordering::Relaxed) >= 4
     })
@@ -990,6 +978,7 @@ async fn energized_handback_to_legacy_with_live_loop_preserves_hold_single_write
 // ============================================================================
 
 struct StallingReadDriver {
+    stall_armed: Arc<AtomicBool>,
     inner: DamiaoArmDriver<FakeBus>,
     reads: AtomicUsize,
     entered: Arc<AtomicBool>,
@@ -1011,8 +1000,9 @@ impl ArmDriver for StallingReadDriver {
         deadline: Instant,
         max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
-        let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
-        if n == 2 {
+        if self.stall_armed.load(Ordering::Acquire)
+            && self.reads.fetch_add(1, Ordering::AcqRel) == 1
+        {
             self.entered.store(true, Ordering::Release);
             let (lock, cv) = &*self.gate;
             let mut open = lock.lock().unwrap();
@@ -1085,7 +1075,9 @@ async fn stalled_handback_retains_exclusive_driver_in_safe_hold_never_publishes_
     dm.check_mapping_ranges();
     let entered = Arc::new(AtomicBool::new(false));
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let stall_armed = Arc::new(AtomicBool::new(false));
     let drv = StallingReadDriver {
+        stall_armed: Arc::clone(&stall_armed),
         inner: dm,
         reads: AtomicUsize::new(0),
         entered: Arc::clone(&entered),
@@ -1093,13 +1085,14 @@ async fn stalled_handback_retains_exclusive_driver_in_safe_hold_never_publishes_
     };
     let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
     sup.set_lease_enabled(false).await;
-    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-    bus.with(|s| s.tx_log.clear());
 
-    let _handle = sup
+    let handle = sup
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
         .await
         .unwrap();
+    arm_executor(&handle).await;
+    bus.with(|s| s.tx_log.clear());
+    stall_armed.store(true, Ordering::Release);
     wait_until_async(Duration::from_secs(2), "entered stalled read #2", || {
         entered.load(Ordering::Acquire)
     })
@@ -1152,7 +1145,7 @@ async fn atomic_startup_activation_and_commit_shutdown_expiry_and_release_unwind
     // (a) Failed startup timeout never leaks prewarm_template into StateHub.
     {
         let raised = [0.0; 7];
-        let (sup, _bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, _bus) = make_dm_supervisor(raised, None, false);
         assert!(!sup.hub().has_prewarm_template());
         let hooks = PersistTestHooks {
             fail_init: Some(true),
@@ -1174,16 +1167,8 @@ async fn atomic_startup_activation_and_commit_shutdown_expiry_and_release_unwind
     //     mutating shutdown_committed.
     {
         let rest = [0.0; 7];
-        let (sup, bus) = make_energized_dm_supervisor(rest, None, true);
+        let (sup, _bus) = make_dm_supervisor(rest, None, true);
         sup.set_lease_enabled(false).await;
-        for step in 0..3 {
-            if step > 0 {
-                tokio::time::sleep(Duration::from_millis(12)).await;
-            }
-            bus.with(|s| s.push_all_feedback());
-            sup.tick(0.02).await;
-        }
-        sup.disable_torque().await.unwrap();
         let handle = sup
             .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
             .await
@@ -1247,11 +1232,11 @@ async fn safe_hold_and_handback_emit_and_flush_torque_shadow() {
 
     // (a) Energized handback flushes torque shadow and restores ShadowOwner::Legacy.
     {
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         let cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
-        let _handle = sup.start_executor(cfg).await.unwrap();
+        let handle = sup.start_executor(cfg).await.unwrap();
+        arm_executor(&handle).await;
         wait_until_async(Duration::from_secs(2), "shadow worker sees Executor owner", || {
             sup.torque_shadow_hub().drain_now();
             let d = sup.torque_shadow_diagnostics();
@@ -1312,21 +1297,13 @@ async fn safe_hold_and_handback_emit_and_flush_torque_shadow() {
 
     // (b) Control-thread panic into SAFE-HOLD emits shadow events and flushes on ProcessExit.
     {
-        let (sup, bus) = make_energized_dm_supervisor(raised, None, false);
+        let (sup, bus) = make_dm_supervisor(raised, None, false);
         sup.set_lease_enabled(false).await;
-        sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
         let mut cfg = ExecutorConfig::for_tests(Duration::from_millis(5));
         cfg.panic_policy = PanicPolicy::StopExecutor;
-        let handle = sup
-            .start_executor_with_hooks(
-                cfg,
-                PersistTestHooks {
-                    panic_on_release: Some(2),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
+        let handle = sup.start_executor(cfg).await.unwrap();
+        arm_executor(&handle).await;
+        bus.panic_on_next_receive();
         wait_until_async(Duration::from_secs(2), "executor entered SAFE-HOLD", || {
             handle.is_in_safe_hold() && handle.safe_hold_control().ticks() >= 4
         })

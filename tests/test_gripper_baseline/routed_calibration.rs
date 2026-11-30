@@ -61,6 +61,11 @@ async fn run_routed_calibration(load: Option<Load>) {
     .await
     .unwrap();
 
+    let connection_id = armd::api::ws::test_ws_connection_id_for_supervisor(sup).unwrap();
+    let connection_id = connection_id.strip_prefix("connection:").unwrap().parse().unwrap();
+    let connection = armd::rt_core::requests::lease::ConnectionHandle::from_ws_id(connection_id).unwrap();
+    fixture.arm_if_needed(connection, generation).await;
+
     let (mut writer, mut reader) = ws.split();
     let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let drain = tokio::spawn(async move {
@@ -143,6 +148,7 @@ async fn executor_calibration_worker_runs_broker_child_loop_and_preserves_obstru
     else {
         panic!("expected a lease grant");
     };
+    fixture.arm_if_needed(connection, generation).await;
     fixture
         .assert_stroke_loop(async |_request_id| {
             let mut stamp = fixture.sup.capture_admission_stamp();
@@ -214,6 +220,7 @@ async fn executor_calibration_publishes_tag_without_rt_heap_activity() {
     else {
         panic!("expected a lease grant");
     };
+    fixture.arm_if_needed(connection, generation).await;
 
     let stats = fixture.handle.stats();
     assert!(stats.alloc_timing_enabled.load(std::sync::atomic::Ordering::Acquire));
@@ -343,12 +350,8 @@ impl CalibrationLoopFixture {
             baseline.open_moves = 42;
             std::fs::write(&baseline_path, serde_json::to_vec(&baseline).unwrap()).unwrap();
             inner.gripper_baseline = Some(baseline);
-            inner.lease_enabled = false;
-            inner.tick(DT);
-            let stamp = inner.current_admission_stamp();
-            let admitted = inner.check_admission(stamp).unwrap();
-            SupervisorInner::enable_torque(admitted).unwrap();
             inner.lease_enabled = true;
+            inner.tick(DT);
         }
 
         let mut cfg = ExecutorConfig::for_tests(Duration::from_secs_f64(DT));
@@ -477,7 +480,33 @@ impl CalibrationLoopFixture {
         else {
             panic!("expected a lease grant");
         };
+        self.arm_if_needed(connection, generation).await;
         (connection, generation)
+    }
+
+    async fn arm_if_needed(
+        &self,
+        connection: armd::rt_core::requests::lease::ConnectionHandle,
+        generation: u64,
+    ) {
+        use armd::rt_core::requests::{
+            config::capture_config_admission,
+            lease::{OwnerAuthPolicy, TorqueWsOutcome},
+        };
+        if self.rig.lock().unwrap().enabled == EnableState::Disabled {
+            let outcome = self.sup.torque_ws(
+                connection,
+                generation,
+                Some(self.sup.get_observation().await.epoch_id),
+                true,
+                1,
+                Ok(true),
+                OwnerAuthPolicy::None,
+                armd::auth::OperatorGrant::unenforced(),
+                capture_config_admission(&self.sup, connection.id(), generation, None),
+            ).await.unwrap();
+            assert!(matches!(outcome, TorqueWsOutcome::Accepted { is_torqued: true, .. }), "{outcome:?}");
+        }
     }
 
     async fn start_worker(

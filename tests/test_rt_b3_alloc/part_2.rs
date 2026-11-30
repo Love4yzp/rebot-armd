@@ -723,6 +723,8 @@ async fn recoverable_worst_of_across_record_other_details_observation_and_ws_api
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watchdog_latch_and_executor_clear_retry_zero_alloc_on_tagged_live_releases() {
+    use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor};
+
     let _serial = global_log().guard.lock().await;
 
     // Part A: Live RtExecutor watchdog latching (`latch_watchdog_fault`) -> 0 heap ops on the SPECIFIC tagged release.
@@ -733,20 +735,26 @@ async fn watchdog_latch_and_executor_clear_retry_zero_alloc_on_tagged_live_relea
     let sup_wd = Arc::new(ArmSupervisor::new(wd_cfg.clone()));
     {
         let mut g = sup_wd.inner().write().await;
-        g.lease_enabled = true;
-        g.is_torqued = true;
+        g.lease_enabled = false;
         g.feedback_numeric_valid = true;
         g.measured_positions = wd_cfg.home_positions.clone();
         g.commanded_positions = wd_cfg.home_positions.clone();
         g.target_positions = wd_cfg.home_positions.clone();
         g.measured_velocities = vec![0.0; g.config.dof];
         g.temperatures = vec![30.0; g.config.dof];
-        let _ = g.safety.set_torque(true).unwrap();
-        g.last_heartbeat = Instant::now();
     }
     let mut exec_cfg = ExecutorConfig::for_tests(Duration::from_millis(4));
     exec_cfg.alloc_timing = true;
-    let handle_wd = sup_wd.start_executor(exec_cfg.clone()).await.unwrap();
+    let setup = PostReadySetup::new(|inner, now| {
+        inner.lease_enabled = true;
+        inner.last_heartbeat = now - Duration::from_millis(26);
+    });
+    let handle_wd = sup_wd.start_executor_with_hooks(exec_cfg.clone(), PersistTestHooks {
+        after_release_fixture_setup: Some(setup.hook()),
+        ..Default::default()
+    }).await.unwrap();
+    arm_executor(&handle_wd).await;
+    setup.request();
     wait_until_async(Duration::from_secs(2), || {
         sup_wd.hub().latest().is_some_and(|s| matches!(s.obs.safety_state, SafetyState::Fault(FaultReason::WatchdogTimeout)))
             && handle_wd.stats().last_fault_latch_release_seq.load(Ordering::Acquire) > 0

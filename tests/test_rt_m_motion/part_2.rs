@@ -188,6 +188,8 @@ fn m1_prepared_plan_authority_and_deadline_enforced_at_install() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_alloc() {
+    use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor_stepped};
+
     let period = Duration::from_millis(5);
     let period_ns = period.as_nanos() as u64;
 
@@ -224,23 +226,27 @@ async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         {
             let mut inner = sup.inner().write().await;
-            inner.lease_enabled = true;
-            let _ = inner.acquire_lease("client-wd").unwrap();
-            let s = inner.current_admission_stamp();
-            SupervisorInner::enable_torque(inner.check_admission(s).unwrap()).unwrap();
+            inner.lease_enabled = false;
             inner.commanded_positions = vec![0.6, 0.3];
             inner.measured_positions = vec![0.6, 0.3];
             inner.target_positions = vec![0.6, 0.3];
-            // Pre-expire heartbeat so release #1 triggers lease-expiry watchdog immediately.
-            inner.last_heartbeat = std::time::Instant::now() - Duration::from_millis(200);
         }
+        let setup = PostReadySetup::new(|inner, _| {
+            inner.lease_enabled = true;
+            inner.acquire_lease("client-wd").unwrap();
+            inner.last_heartbeat = Instant::now() - Duration::from_millis(200);
+        });
         let mut exec_cfg = ExecutorConfig::for_tests(period);
         exec_cfg.alloc_timing = true;
         let mut hooks = PersistTestHooks::default();
         hooks.clock = Some(clock.clone());
+        hooks.after_release_fixture_setup = Some(setup.hook());
         let handle = sup.start_executor_with_hooks(exec_cfg, hooks).await.unwrap();
+        arm_executor_stepped(&handle, || clock.run_steps(period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(period_ns, 1));
+        let before_watchdog = handle.stats().total_allocs();
 
-        // Release #1: watchdog triggers -> holds at measured [0.6, 0.3] & publishes watchdog_park_pending_gen != 0.
+        // The next release triggers watchdog park preparation and holds at the measured pose.
         clock.run_steps(period_ns, 1);
         let snap1 = sup.hub().latest().unwrap();
         assert_ne!(snap1.rt.watchdog_park_pending_gen, 0, "must defer watchdog park planning off armd-control");
@@ -269,7 +275,7 @@ async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_
         assert!(knobs.disable_started.load(Ordering::Acquire));
         let end_snap = sup.hub().latest().unwrap();
         assert!(end_snap.obs.positions.iter().all(|p| p.abs() < 1e-2), "ended at rest: {:?}", end_snap.obs.positions);
-        assert_eq!(handle.stats().total_allocs(), AllocCounts::ZERO, "lease-expiry watchdog park must perform zero alloc/free on armd-control");
+        assert_eq!(handle.stats().total_allocs().delta_since(before_watchdog), AllocCounts::ZERO, "lease-expiry watchdog park must perform zero alloc/free on armd-control");
         drop(handle);
     }
 
@@ -391,22 +397,27 @@ async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_
         let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(drv)));
         {
             let mut inner = sup.inner().write().await;
-            inner.lease_enabled = true;
-            let _ = inner.acquire_lease("client-wd-settle-timeout").unwrap();
-            let s = inner.current_admission_stamp();
-            SupervisorInner::enable_torque(inner.check_admission(s).unwrap()).unwrap();
+            inner.lease_enabled = false;
             inner.commanded_positions = vec![0.12, 0.05];
             inner.measured_positions = vec![0.12, 0.05];
             inner.target_positions = vec![0.12, 0.05];
-            inner.last_heartbeat = std::time::Instant::now() - Duration::from_millis(200);
         }
+        let setup = PostReadySetup::new(|inner, _| {
+            inner.lease_enabled = true;
+            inner.acquire_lease("client-wd-settle-timeout").unwrap();
+            inner.last_heartbeat = Instant::now() - Duration::from_millis(200);
+        });
         let mut exec_cfg = ExecutorConfig::for_tests(step_period);
         exec_cfg.alloc_timing = true;
         let mut hooks = PersistTestHooks::default();
         hooks.clock = Some(clock.clone());
+        hooks.after_release_fixture_setup = Some(setup.hook());
         let handle = sup.start_executor_with_hooks(exec_cfg, hooks).await.unwrap();
+        arm_executor_stepped(&handle, || clock.run_steps(step_period_ns, 1)).await;
+        setup.apply_stepped(|| clock.run_steps(step_period_ns, 1));
+        let before_watchdog = handle.stats().total_allocs();
 
-        // Step 1 triggers lease expiry and defers watchdog park planning off-thread.
+        // The next release expires the lease and defers watchdog park planning off-thread.
         clock.run_steps(step_period_ns, 1);
         assert_ne!(sup.hub().latest().unwrap().rt.watchdog_park_pending_gen, 0);
 
@@ -455,7 +466,7 @@ async fn m2_off_thread_watchdog_park_bare_quintic_refusal_mit_handback_and_zero_
         assert!(latched_watchdog_fault, "settle timeout (test_at_pose_grace={test_at_pose_grace}) must latch WatchdogTimeout");
         assert!(!knobs.disable_started.load(Ordering::Acquire), "must not cut torque when settle timed out");
         assert_eq!(
-            handle.stats().total_allocs(),
+            handle.stats().total_allocs().delta_since(before_watchdog),
             AllocCounts::ZERO,
             "RT settle-timeout branch (test_at_pose_grace={test_at_pose_grace}) must perform zero heap alloc/free on armd-control"
         );

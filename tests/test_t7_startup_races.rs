@@ -62,6 +62,7 @@ enum Restore {
     Match,
     Panic,
     Block(Arc<Barrier>),
+    BlockEnergized(Arc<Barrier>),
 }
 
 impl armd::driver::CommissioningExt for Driver {}
@@ -95,13 +96,18 @@ impl ArmDriver for Driver {
         check()?;
         match self.restore.as_ref().unwrap() {
             Restore::Match => Ok(StartupTimeoutOutcome::AlreadyMatches),
-            Restore::Panic => panic!("injected panic inside restore exchange"),
-            Restore::Block(barrier) if joint == 0 => {
+            Restore::Panic => {
+                // An external controller energizes the fixture after the survey.
+                self.energized = true;
+                panic!("injected panic inside restore exchange");
+            }
+            Restore::Block(barrier) | Restore::BlockEnergized(barrier) if joint == 0 => {
+                self.energized = matches!(self.restore, Some(Restore::BlockEnergized(_)));
                 barrier.park();
                 // Model an exchange that completed despite expiring while blocked.
                 Ok(StartupTimeoutOutcome::AlreadyMatches)
             }
-            Restore::Block(_) => panic!("another exchange started after the deadline"),
+            Restore::Block(_) | Restore::BlockEnergized(_) => panic!("another exchange started after the deadline"),
         }
     }
 
@@ -480,7 +486,7 @@ async fn safety_fence_during_transfer_prevents_activation_without_disable() {
     assert_no_commands(&counts);
 }
 
-fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Arc<Counts>) {
+fn restore_fixture(restore: Restore) -> (Arc<ArmSupervisor>, Arc<Counts>) {
     let counts = Arc::new(Counts::default());
     counts.opens.store(1, Ordering::Relaxed);
     let mut config = ArmConfig::default();
@@ -489,7 +495,7 @@ fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Ar
         counts: counts.clone(),
         barrier: None,
         refuse_preflight: false,
-        energized,
+        energized: false,
         restore: Some(restore),
         _custody: None,
     })));
@@ -501,7 +507,7 @@ fn restore_fixture(restore: Restore, energized: bool) -> (Arc<ArmSupervisor>, Ar
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writer_watchdog_allows_activation_wait_inside_timeout_restore_deadline() {
-    let (supervisor, counts) = restore_fixture(Restore::Match, false);
+    let (supervisor, counts) = restore_fixture(Restore::Match);
     let barrier = Arc::new(Barrier::default());
     let activation = barrier.clone();
     hooks(&supervisor, MockClock::new(), move |final_check| {
@@ -535,7 +541,7 @@ async fn writer_watchdog_allows_activation_wait_inside_timeout_restore_deadline(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_panic_keeps_custody_and_second_shutdown_signal_permits_process_exit() {
-    let (supervisor, counts) = restore_fixture(Restore::Panic, true);
+    let (supervisor, counts) = restore_fixture(Restore::Panic);
     rejected(supervisor.clone(), false).await;
     until(|| supervisor.is_detached_safe_hold_active()).await;
     assert_eq!(counts.exchanges.load(Ordering::Relaxed), 1);
@@ -571,7 +577,7 @@ async fn restore_panic_keeps_custody_and_second_shutdown_signal_permits_process_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn blocked_restore_returning_after_deadline_does_not_start_another_exchange() {
     let barrier = Arc::new(Barrier::default());
-    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()), false);
+    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()));
     let clock = MockClock::new();
     hooks(&supervisor, clock.clone(), |_| {
         panic!("expired restore activated")
@@ -591,7 +597,7 @@ async fn writer_watchdog_fences_blocked_commissioning_and_keeps_driver_custody()
     use armd::rt_core::executor::STARTUP_RESTORE_BUDGET;
 
     let barrier = Arc::new(Barrier::default());
-    let (supervisor, counts) = restore_fixture(Restore::Block(barrier.clone()), true);
+    let (supervisor, counts) = restore_fixture(Restore::BlockEnergized(barrier.clone()));
     let caller = {
         let supervisor = supervisor.clone();
         tokio::spawn(async move {
@@ -972,6 +978,7 @@ mod daemon_socket_tests {
 
         let fixture_pose = mock_startup_driver::MockStartupDriver::open(&disables, config.dof)
             .unwrap()
+            .with_energized_start()
             .read_joint_states()
             .unwrap();
         let rest = config.resting_positions()[0];

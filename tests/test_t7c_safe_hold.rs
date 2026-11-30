@@ -92,7 +92,16 @@ impl ArmDriver for Driver {
     }
 
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        Ok(vec![JointState::default(); 6])
+        let mut states = Vec::with_capacity(6);
+        self.read_cached_joint_states_into(&mut states);
+        Ok(states)
+    }
+
+    fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+        out.clear();
+        out.resize(6, JointState::default());
+        out[0].position = f32::from_bits(self.shared.position.load(Ordering::Acquire));
+        Some(())
     }
 
     fn read_joint_states_budgeted(
@@ -124,6 +133,10 @@ impl ArmDriver for Driver {
     fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) {
         out.resize(6, Some(Duration::ZERO));
         out.fill(Some(Duration::ZERO));
+    }
+
+    fn feedback_all_within(&self, dof: usize, _: Duration) -> bool {
+        dof == 6
     }
 
     fn write_joint_targets(&mut self, _: &[JointTarget]) -> Result<(), ArmDriverError> {
@@ -198,7 +211,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
     .expect("SAFE-HOLD fixture did not progress");
 }
 
-fn fixture_driver() -> (Arc<ArmSupervisor>, Arc<Feedback>) {
+fn fixture_driver(energized: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>) {
     let shared = Arc::new(Feedback {
         position: AtomicU32::new(0.25f32.to_bits()),
         paused: AtomicBool::new(false),
@@ -218,14 +231,15 @@ fn fixture_driver() -> (Arc<ArmSupervisor>, Arc<Feedback>) {
         ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(Driver {
             shared: shared.clone(),
             transport: ScriptedTransport::open(shared.clone()),
-            enabled: true,
+            enabled: energized,
         })),
     );
     (supervisor, shared)
 }
 
 async fn fixture(startup: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>, Option<RtExecutorHandle>) {
-    let (supervisor, shared) = fixture_driver();
+    let (supervisor, shared) = fixture_driver(startup);
+    supervisor.set_lease_enabled(false).await;
     let tail_panic = Arc::new(AtomicBool::new(false));
     let mut config = ExecutorConfig::for_tests(Duration::from_millis(20));
     config.panic_policy = PanicPolicy::StopExecutor;
@@ -244,6 +258,7 @@ async fn fixture(startup: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>, Option<Rt
         None
     } else {
         let handle = handle.unwrap();
+        armd::driver::rt_contract::testing::arm_executor(&handle).await;
         tail_panic.store(true, Ordering::Release);
         Some(handle)
     };
@@ -464,11 +479,13 @@ async fn safe_hold_writer_watchdog_fences_a_blocked_tick_and_keeps_original_writ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer() {
-    let (supervisor, shared) = fixture_driver();
+    let (supervisor, shared) = fixture_driver(false);
+    supervisor.set_lease_enabled(false).await;
     let handle = supervisor.start_executor_with_hooks(
         ExecutorConfig::for_tests(Duration::from_millis(20)),
         PersistTestHooks::default(),
     ).await.unwrap();
+    armd::driver::rt_contract::testing::arm_executor(&handle).await;
     let control = handle.safe_hold_control();
     shared.paused.store(true, Ordering::Release);
     until(|| shared.entered.load(Ordering::Acquire)).await;
@@ -514,7 +531,7 @@ async fn safe_hold_writer_watchdog_late_release_return_detaches_the_same_writer(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn safe_hold_writer_watchdog_reports_a_startup_stall_before_readiness_timeout() {
     use std::sync::{Condvar, Mutex};
-    let (supervisor, shared) = fixture_driver();
+    let (supervisor, shared) = fixture_driver(true);
     let pause = Arc::new((AtomicBool::new(false), Mutex::new(false), Condvar::new()));
     let startup = {
         let supervisor = supervisor.clone();
