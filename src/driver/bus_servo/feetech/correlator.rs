@@ -91,7 +91,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let mut discard_buf = [0u8; 64];
         let mut saw_bytes = false;
         for _ in 0..8 {
-            match self.transport.read(&mut discard_buf) {
+            match self.line.transport_mut().read(&mut discard_buf) {
                 Ok(n) if n > 0 => {
                     saw_bytes = true;
                     self.line_poison_quiet_since = Some(self.clock_now());
@@ -107,7 +107,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if self.elapsed_since(quiet_since) >= Self::LINE_IDLE_QUIET {
             self.line_poisoned = false;
             self.line_poison_quiet_since = None;
-            self.transport.clear_input_buffer();
+            self.line.transport_mut().clear_input_buffer();
             self.clear_rx();
             true
         } else {
@@ -120,14 +120,14 @@ impl<T: Transport> FeetechArmDriver<T> {
     /// never subsides within [`Self::LINE_IDLE_MAX_WAIT`].
     pub(in crate::driver::bus_servo) fn discard_until_idle(&mut self) -> Result<(), ArmDriverError> {
         self.assert_clock_matches_transport();
-        self.transport.clear_input_buffer();
+        self.line.transport_mut().clear_input_buffer();
         self.clear_rx();
         let start = self.clock_now();
         let mut quiet_since = self.line_poison_quiet_since.unwrap_or(start);
         let mut discard_buf = [0u8; 64];
         loop {
             let before_read = self.clock_now();
-            match self.transport.read(&mut discard_buf) {
+            match self.line.transport_mut().read(&mut discard_buf) {
                 Ok(n) if n > 0 => {
                     let now = self.clock_now();
                     quiet_since = now;
@@ -140,7 +140,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     if self.elapsed_since(quiet_since) >= Self::LINE_IDLE_QUIET {
                         self.line_poisoned = false;
                         self.line_poison_quiet_since = None;
-                        self.transport.clear_input_buffer();
+                        self.line.transport_mut().clear_input_buffer();
                         self.clear_rx();
                         return Ok(());
                     }
@@ -160,7 +160,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     /// Rule E3 pre-request boundary: discard all pending RX bytes before every request; if a
     /// prior request timed out (`line_poisoned`), actively discard until the serial line is idle.
     pub(in crate::driver::bus_servo) fn discard_pending_rx_for_request(&mut self) -> Result<(), ArmDriverError> {
-        self.transport.clear_input_buffer();
+        self.line.transport_mut().clear_input_buffer();
         self.clear_rx();
         if self.line_poisoned {
             self.discard_until_idle()?;
@@ -390,7 +390,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             && self.clock_now() < drain_deadline
             && self.rx_buffer.len() < tx.len() + 64
         {
-            match self.transport.read(&mut temp) {
+            match self.line.transport_mut().read(&mut temp) {
                 Ok(n) if n > 0 => {
                     let rx_at = self.clock_now();
                     self.push_rx(&temp[..n], rx_at);

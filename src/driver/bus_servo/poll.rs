@@ -142,7 +142,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     && frames_decoded < max_rx_frames
                     && self.clock_now() < reasm_deadline
                 {
-                    match self.transport.read(&mut drain_buf) {
+                    match self.line.transport_mut().read(&mut drain_buf) {
                         Ok(n) if n > 0 => {
                             let byte_rx_at = self.clock_now();
                             if byte_rx_at >= inc_ttl_deadline {
@@ -224,7 +224,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.poll_cursor = chunk_idx;
                 break 'chunk_loop;
             }
-            self.transport.clear_input_buffer();
+            self.line.transport_mut().clear_input_buffer();
             self.clear_rx();
             if self.clock_now() >= read_deadline {
                 self.poll_cursor = chunk_idx;
@@ -246,8 +246,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             )
             .map_err(ArmDriverError::ProtocolStatic)?;
 
-            self.transport.write_all(&sync_read_buf[..pkt_len])?;
-            self.transport.flush()?;
+            self.line.legacy_write_all(&sync_read_buf[..pkt_len])?;
+            self.line.transport_mut().flush()?;
             let req_written_at = self.clock_now();
             self.drain_tx_echo_until(&sync_read_buf[..pkt_len], Some(read_deadline))?;
 
@@ -269,7 +269,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if replied_mask == all_mask || frames_decoded >= max_rx_frames {
                     break;
                 }
-                match self.transport.read(&mut temp_chunk) {
+                match self.line.transport_mut().read(&mut temp_chunk) {
                     Ok(n) if n > 0 => {
                         let byte_rx_at = self.clock_now();
                         if byte_rx_at < req_written_at || byte_rx_at >= chunk_deadline {
@@ -384,7 +384,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     && self.elapsed_since(start_time) < MAX_READ_DURATION
                     && self.elapsed_since(inc_ts) < INCOMPLETE_FRAME_TTL
                 {
-                    match self.transport.read(&mut drain_buf) {
+                    match self.line.transport_mut().read(&mut drain_buf) {
                         Ok(n) if n > 0 => {
                             let byte_rx_at = self.clock_now();
                             if byte_rx_at.saturating_duration_since(inc_ts) >= INCOMPLETE_FRAME_TTL {
@@ -442,10 +442,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             if !self.poll_poisoned_line_idle() {
                 self.reported_enable.fill(None);
             } else if let Ok(sync_read) = feetech::build_sync_read(&self.servo_ids, feetech::REG_TORQUE_ENABLE, 1) {
-                self.transport.clear_input_buffer();
+                self.line.transport_mut().clear_input_buffer();
                 self.clear_rx();
-                let _ = self.transport.write_all(&sync_read);
-                let _ = self.transport.flush();
+                let _ = self.line.legacy_write_all(&sync_read);
+                let _ = self.line.transport_mut().flush();
                 let req_written_at = self.clock_now();
                 let _ = self.drain_tx_echo(&sync_read);
 
@@ -458,7 +458,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     && self.elapsed_since(req_written_at) < ENABLE_POLL_TIMEOUT
                     && self.elapsed_since(start_time) < Duration::from_millis(10)
                 {
-                    if let Ok(n) = self.transport.read(&mut temp_en) {
+                    if let Ok(n) = self.line.transport_mut().read(&mut temp_en) {
                         if n > 0 {
                             let rx_at = self.clock_now();
                             if rx_at < req_written_at
@@ -564,7 +564,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.poll_cursor = chunk_idx;
                 break 'chunk_loop;
             }
-            self.transport.clear_input_buffer();
+            self.line.transport_mut().clear_input_buffer();
             self.clear_rx();
             if self.elapsed_since(start_time) >= MAX_READ_DURATION {
                 self.poll_cursor = chunk_idx;
@@ -573,8 +573,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             let sync_read = feetech::build_sync_read(chunk, feetech::REG_PRESENT_POSITION_L, 8)
                 .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
 
-            self.transport.write_all(&sync_read)?;
-            self.transport.flush()?;
+            self.line.legacy_write_all(&sync_read)?;
+            self.line.transport_mut().flush()?;
             let req_written_at = self.clock_now();
             self.drain_tx_echo(&sync_read)?;
 
@@ -591,7 +591,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     break;
                 }
 
-                match self.transport.read(&mut temp_chunk) {
+                match self.line.transport_mut().read(&mut temp_chunk) {
                     Ok(n) if n > 0 => {
                         let byte_rx_at = self.clock_now();
                         if byte_rx_at < req_written_at

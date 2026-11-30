@@ -61,7 +61,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         //    and decode complete 8-byte position replies into `rest_pose_window` FIRST whenever
         //    `clear_input_buffer()` would discard queued bytes. Never discard unread bytes when
         //    `rx_budget == 0` or `deadline` prevents draining.
-        if self.transport.clears_input_buffer() {
+        if self.line.transport_mut().clears_input_buffer() {
             if *rx_budget == 0 || deadline.is_some_and(|dl| self.clock_now() >= dl) {
                 return Ok((total_decoded, false));
             }
@@ -71,7 +71,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if *rx_budget == 0 || deadline.is_some_and(|dl| self.clock_now() >= dl) {
                     break;
                 }
-                match self.transport.read(&mut buf) {
+                match self.line.transport_mut().read(&mut buf) {
                     Ok(n) if n > 0 => {
                         let rx_at = self.clock_now();
                         self.push_rx(&buf[..n], rx_at);
@@ -94,7 +94,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.decode_queued_position_replies_in_rx_budgeted(decode_ts, rx_budget),
         );
         // 3. Clear remaining non-position / partial noise from RX.
-        self.transport.clear_input_buffer();
+        self.line.transport_mut().clear_input_buffer();
         self.clear_rx();
         // 4. If line was poisoned, drain until continuous 20 ms idle while decoding any arriving
         //    position replies and strictly honouring `deadline` and `rx_budget`.
@@ -108,7 +108,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     return Ok((total_decoded, false));
                 }
                 let before_read = self.clock_now();
-                match self.transport.read(&mut idle_buf) {
+                match self.line.transport_mut().read(&mut idle_buf) {
                     Ok(n) if n > 0 => {
                         let rx_at = self.clock_now();
                         quiet_since = rx_at;
@@ -126,7 +126,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         if self.elapsed_since(quiet_since) >= Self::LINE_IDLE_QUIET {
                             self.line_poisoned = false;
                             self.line_poison_quiet_since = None;
-                            self.transport.clear_input_buffer();
+                            self.line.transport_mut().clear_input_buffer();
                             self.clear_rx();
                             return Ok((total_decoded, true));
                         }
@@ -246,7 +246,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             DisableKind::DisableProtective { .. } => {
                 if *rx_budget == 0 || deadline.is_some() {
-                    self.transport.clear_input_buffer();
+                    self.line.transport_mut().clear_input_buffer();
                     self.clear_rx();
                 } else {
                     let _ = self.discard_pending_rx_for_request();
@@ -295,7 +295,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.torque_enable_commanded = false;
         let pkt = feetech::build_set_torque_array(servo_id, false);
-        if let Err(e) = self.transport.write_all(&pkt) {
+        if let Err(e) = self.line.legacy_write_all(&pkt) {
             if matches!(e, TransportError::WouldBlock) {
                 if let Some(idx) = servo_idx {
                     self.reported_enable[idx] = prev_reported;
@@ -305,7 +305,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             return Err(e.into());
         }
-        let flush_res = self.transport.flush();
+        let flush_res = self.line.transport_mut().flush();
         let flush_ok = flush_res.is_ok();
         let _ = flush_res;
         if *rx_budget > 0 && eff_deadline.is_none_or(|dl| self.clock_now() < dl) {
@@ -421,14 +421,14 @@ impl<T: Transport> FeetechArmDriver<T> {
             if !self.poll_poisoned_line_idle() {
                 return Err(ArmDriverError::ProtocolStatic("FEETECH_LINE_BUSY"));
             }
-            self.transport.clear_input_buffer();
+            self.line.transport_mut().clear_input_buffer();
             self.clear_rx();
         } else {
             self.discard_pending_rx_for_request()?;
         }
         let req = feetech::build_ping_array(id);
-        self.transport.write_all(&req)?;
-        self.transport.flush()?;
+        self.line.legacy_write_all(&req)?;
+        self.line.transport_mut().flush()?;
         let req_written_at = self.clock_now();
         let echo_drained = self.drain_tx_echo_until(&req, deadline)?;
 
@@ -486,7 +486,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if *rx_budget == 0 || self.clock_now() >= ping_deadline {
                 break;
             }
-            match self.transport.read(&mut temp) {
+            match self.line.transport_mut().read(&mut temp) {
                 Ok(n) if n > 0 => {
                     let rx_at = self.clock_now();
                     if rx_at < req_written_at || rx_at >= ping_deadline {

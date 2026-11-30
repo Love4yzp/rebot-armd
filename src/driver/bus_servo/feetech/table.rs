@@ -181,6 +181,24 @@ impl FeetechJointCalib {
                 rad, self.id
             )));
         }
+        let target = self.target_steps(rad);
+        let (min, max) = range;
+        checked_target_steps(target, range).ok_or_else(|| {
+            FeetechError::ParameterError(format!(
+                "Joint target step {} (from rad = {}) outside range [{}, {}] for servo ID {}",
+                target, rad, min, max, self.id
+            ))
+        })
+    }
+
+    pub(super) fn try_rt_target_steps(&self, rad: f32, range: (u16, u16)) -> Option<u16> {
+        if !rad.is_finite() {
+            return None;
+        }
+        checked_target_steps(self.target_steps(rad), range)
+    }
+
+    fn target_steps(&self, rad: f32) -> i32 {
         let delta = rad * STEPS_PER_REVOLUTION / (2.0 * PI);
         let effective_zero = if self.homing_applied_in_hw {
             self.zero_step as f32
@@ -192,22 +210,19 @@ impl FeetechJointCalib {
         } else {
             effective_zero + delta
         };
-        let target = raw_f.round() as i32;
-        let (min, max) = range;
-        const STEP_TOLERANCE: i32 = 2;
-        if target < (min as i32 - STEP_TOLERANCE) || target > (max as i32 + STEP_TOLERANCE) {
-            return Err(FeetechError::ParameterError(format!(
-                "Joint target step {} (from rad = {}) outside range [{}, {}] for servo ID {}",
-                target, rad, min, max, self.id
-            )));
-        }
-        let clamped = target.clamp(min as i32, max as i32);
-        Ok(clamped as u16)
+        raw_f.round() as i32
     }
 
     pub fn checked_rad_to_steps(&self, rad: f32) -> Result<u16, FeetechError> {
         self.checked_rad_to_steps_in_range(rad, self.effective_range_steps())
     }
+}
+
+fn checked_target_steps(target: i32, range: (u16, u16)) -> Option<u16> {
+    const STEP_TOLERANCE: i32 = 2;
+    let (min, max) = (i32::from(range.0), i32::from(range.1));
+    (min <= max && (min - STEP_TOLERANCE..=max + STEP_TOLERANCE).contains(&target))
+        .then(|| target.clamp(min, max) as u16)
 }
 
 /// Global Feetech bus configuration and default servo parameters

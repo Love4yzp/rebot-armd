@@ -58,8 +58,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.discard_pending_rx_for_request()?;
                 let sync_pkt = feetech::build_sync_write_positions(&positions_to_write)
                     .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
-                self.transport.write_all(&sync_pkt)?;
-                self.transport.flush()?;
+                self.line.legacy_write_all(&sync_pkt)?;
+                self.line.transport_mut().flush()?;
                 self.drain_tx_echo(&sync_pkt)?;
             }
 
@@ -80,7 +80,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     break;
                 }
                 let pkt = feetech::build_set_torque(id, true);
-                if let Err(e) = self.transport.write_all(&pkt) {
+                if let Err(e) = self.line.legacy_write_all(&pkt) {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
                         let now = self.clock_now();
@@ -135,7 +135,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     write_err = Some(e);
                     break;
                 }
-                if let Err(e) = self.transport.flush() {
+                if let Err(e) = self.line.transport_mut().flush() {
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
                         let now = self.clock_now();
