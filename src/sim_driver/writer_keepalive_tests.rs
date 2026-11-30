@@ -1,6 +1,8 @@
 use super::{super::*, Peer};
 
-use crate::rt_core::executor::ExecutorClock;
+use crate::ArmSupervisor;
+use crate::rt_core::broker::{ClientId, Submit, TransitionOp};
+use crate::rt_core::executor::{ExecutorClock, ExecutorConfig, PersistTestHooks, RtExecutorHandle};
 
 struct WriterClock {
     origin: Instant,
@@ -53,16 +55,67 @@ impl ExecutorClock for WriterClock {
     }
 }
 
+async fn start_disarmed(
+    mut peer: Peer,
+    sup: &ArmSupervisor,
+    cfg: ExecutorConfig,
+    hooks: PersistTestHooks,
+) -> (Peer, RtExecutorHandle, u64) {
+    // Commissioning requires telemetry received after its startup watermark.
+    let ready = Arc::new(AtomicBool::new(false));
+    let writer_ready = ready.clone();
+    let telemetry = std::thread::spawn(move || {
+        let mut seq = 1;
+        while !writer_ready.load(Ordering::Acquire) {
+            peer.send_state(7, seq, 0, false, 0.0);
+            seq += 1;
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+        (peer, seq)
+    });
+    let handle = sup.start_executor_with_hooks(cfg, hooks).await;
+    ready.store(true, Ordering::Release);
+    telemetry.thread().unpark();
+    let (peer, seq) = telemetry.join().unwrap();
+    (peer, handle.unwrap(), seq)
+}
+
+async fn wait_release(handle: &RtExecutorHandle, count: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while handle.stats().completed_releases.load(Ordering::Acquire) < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn submit_enable(sup: &ArmSupervisor, handle: &RtExecutorHandle) {
+    let authority = sup.hub().latest().unwrap().rt.owner.authority;
+    handle
+        .broker()
+        .lock()
+        .unwrap()
+        .submit(
+            ClientId(1),
+            1,
+            authority,
+            Instant::now() + Duration::from_secs(2),
+            Submit::Transition(TransitionOp::TorqueOn),
+        )
+        .unwrap();
+}
+
 async fn check_keepalive_in_writer(expired_cutoff: bool) {
     use crate::model::ArmConfig;
-    use crate::rt_core::executor::{ExecutorConfig, PersistTestHooks};
     use crate::rt_core::urgent::StopRequests;
-    use crate::ArmSupervisor;
     use std::sync::{Mutex, OnceLock};
 
     let config = ArmConfig::rebot_dm();
     let mut peer = Peer::with_dof(config.dof);
     let mut drv = peer.connect(7);
+    let clock = Arc::new(WriterClock::new(Duration::from_millis(20)));
+    drv.test_clock = Some(clock.clone());
     let rx_writer = drv.test_hold_rx_keepalive();
     drv.set_rt_mode(true);
     drop(rx_writer);
@@ -82,43 +135,39 @@ async fn check_keepalive_in_writer(expired_cutoff: bool) {
     let stop_requests_hook = stop_requests.clone();
     let attempts = send_attempts.clone();
     let sup = ArmSupervisor::new(config).with_driver(Box::new(drv));
-    let handle = sup
-        .start_executor_with_hooks(
-            ExecutorConfig::for_tests(Duration::from_millis(20)),
-            PersistTestHooks {
-                clock: Some(Arc::new(WriterClock::new(Duration::from_millis(20)))),
-                release_delay_once: expired_cutoff
-                    .then(|| Arc::new(Mutex::new(Some(Duration::from_millis(19))))),
-                after_release_ledger: Some(Arc::new(move |_, ledger| {
-                    observed_tx.store(u64::from(ledger.tx_used()), Ordering::Relaxed);
-                })),
-                before_publish: Some(Arc::new(move || {
-                    if before_wake_hook.load(Ordering::Relaxed) != u64::MAX {
-                        return;
-                    }
-                    before_wake_hook.store(attempts.load(Ordering::Relaxed), Ordering::Relaxed);
-                    if expired_cutoff {
-                        return;
-                    }
-                    let timeout = Instant::now() + Duration::from_secs(2);
-                    while stop_requests_hook.get().is_none() && Instant::now() < timeout {
-                        std::thread::yield_now();
-                    }
-                    if let Some(stops) = stop_requests_hook.get() {
-                        stops.request();
-                    }
-                })),
-                ..PersistTestHooks::default()
-            },
-        )
-        .await
-        .unwrap();
+    let (mut peer, handle, _) = start_disarmed(
+        peer,
+        &sup,
+        ExecutorConfig::for_tests(Duration::from_millis(20)),
+        PersistTestHooks {
+            clock: Some(clock),
+            release_delay_once: expired_cutoff
+                .then(|| Arc::new(Mutex::new(Some(Duration::from_millis(19))))),
+            after_release_ledger: Some(Arc::new(move |_, ledger| {
+                observed_tx.store(u64::from(ledger.tx_used()), Ordering::Relaxed);
+            })),
+            before_publish: Some(Arc::new(move || {
+                if before_wake_hook.load(Ordering::Relaxed) != u64::MAX {
+                    return;
+                }
+                before_wake_hook.store(attempts.load(Ordering::Relaxed), Ordering::Relaxed);
+                if expired_cutoff {
+                    return;
+                }
+                let timeout = Instant::now() + Duration::from_secs(2);
+                while stop_requests_hook.get().is_none() && Instant::now() < timeout {
+                    std::thread::yield_now();
+                }
+                if let Some(stops) = stop_requests_hook.get() {
+                    stops.request();
+                }
+            })),
+            ..PersistTestHooks::default()
+        },
+    )
+    .await;
     stop_requests.set(handle.stop_requests().clone()).unwrap();
-    let timeout = Instant::now() + Duration::from_secs(2);
-    while handle.stats().completed_releases.load(Ordering::Acquire) == 0 && Instant::now() < timeout
-    {
-        tokio::task::yield_now().await;
-    }
+    wait_release(&handle, 1).await;
     let applied = handle.stop_requests().applied();
     let wakes = handle.stats().wakes.load(Ordering::Acquire);
     let completed = handle.stats().completed_releases.load(Ordering::Acquire);
@@ -150,9 +199,7 @@ async fn due_keepalive_is_charged_after_step2_cutoff_expires() {
 
 #[tokio::test]
 async fn writer_charges_window_one_tx_and_the_torque_wake_keepalive() {
-    use crate::rt_core::broker::{ClientId, Submit, TransitionOp};
-    use crate::rt_core::executor::{ExecutorConfig, PersistTestHooks};
-    use crate::{ArmConfig, ArmSupervisor};
+    use crate::ArmConfig;
 
     // The unacknowledged Sim enable asks to wake at its 80 ms ACK deadline.
     const PERIOD: Duration = Duration::from_millis(50);
@@ -182,63 +229,38 @@ async fn writer_charges_window_one_tx_and_the_torque_wake_keepalive() {
     let sup = ArmSupervisor::new(config).with_driver(Box::new(drv));
     sup.set_lease_enabled(false).await;
     sup.register_ws_connection(1).await.unwrap();
-    let handle = sup
-        .start_executor_with_hooks(
-            ExecutorConfig::for_tests(PERIOD),
-            PersistTestHooks {
-                clock: Some(clock.clone()),
-                before_publish: Some(Arc::new(move || {
-                    match publishes.fetch_add(1, Ordering::Relaxed) {
-                        // Make the poll due for Window 1 of the next release.
-                        1 => last_send.store(0, Ordering::Relaxed),
-                        2 => {
-                            before_wake_hook
-                                .store(attempts.load(Ordering::Relaxed), Ordering::Relaxed);
-                            // Make the next poll due at the wake, without a wall-clock sleep.
-                            last_send.store(0, Ordering::Relaxed);
-                        }
-                        _ => {}
+    let (mut peer, handle, state_seq) = start_disarmed(
+        peer,
+        &sup,
+        ExecutorConfig::for_tests(PERIOD),
+        PersistTestHooks {
+            clock: Some(clock.clone()),
+            before_publish: Some(Arc::new(move || {
+                match publishes.fetch_add(1, Ordering::Relaxed) {
+                    // Make the poll due for Window 1 of the next release.
+                    1 => last_send.store(0, Ordering::Relaxed),
+                    2 => {
+                        before_wake_hook.store(attempts.load(Ordering::Relaxed), Ordering::Relaxed);
+                        // Make the next poll due at the wake, without a wall-clock sleep.
+                        last_send.store(0, Ordering::Relaxed);
                     }
-                })),
-                after_release_ledger: Some(Arc::new(move |before_tail, _| {
-                    metered_tx_hook.store(u64::from(before_tail.tx_used()), Ordering::Relaxed);
-                })),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let wait_release = |count| {
-        let handle = &handle;
-        async move {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while handle.stats().completed_releases.load(Ordering::Acquire) < count {
-                    tokio::task::yield_now().await;
+                    _ => {}
                 }
-            })
-            .await
-            .unwrap();
-        }
-    };
-    wait_release(1).await;
-    let authority = sup.hub().latest().unwrap().rt.owner.authority;
-    handle
-        .broker()
-        .lock()
-        .unwrap()
-        .submit(
-            ClientId(1),
-            1,
-            authority,
-            Instant::now() + Duration::from_secs(2),
-            Submit::Transition(TransitionOp::TorqueOn),
-        )
-        .unwrap();
+            })),
+            after_release_ledger: Some(Arc::new(move |before_tail, _| {
+                metered_tx_hook.store(u64::from(before_tail.tx_used()), Ordering::Relaxed);
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_release(&handle, 1).await;
+    submit_enable(&sup, &handle);
     clock.allowed_ns.store(
         (PERIOD * 4 - Duration::from_millis(1)).as_nanos() as u64,
         Ordering::Release,
     );
-    wait_release(3).await;
+    wait_release(&handle, 3).await;
     let wakes = handle.stats().wakes.load(Ordering::Acquire);
     let sends = sends.load(Ordering::Relaxed);
     let enable = peer.recv_kind("cmd");
@@ -250,7 +272,7 @@ async fn writer_charges_window_one_tx_and_the_torque_wake_keepalive() {
     let cleanup = tokio::task::spawn_blocking(move || handle.emergency_disable_and_join());
     let disable = peer.recv_kind("cmd");
     assert_eq!(disable.enable, Some(false));
-    peer.send_state(7, 1, disable.seq, false, 0.0);
+    peer.send_state(7, state_seq, disable.seq, false, 0.0);
     assert!(matches!(
         cleanup.await.unwrap(),
         crate::supervisor::PanicDisableOutcome::Confirmed
@@ -303,71 +325,101 @@ fn expired_step2_feedback_checks_owner_tx_allowance_without_adapter_entry() {
 
 #[tokio::test]
 async fn process_exit_sends_protective_disable_without_keepalives_during_delayed_ack() {
-    use crate::rt_core::executor::{ExecutorConfig, PersistTestHooks};
-    use crate::{ArmConfig, ArmSupervisor};
+    use crate::ArmConfig;
 
     const PERIOD: Duration = Duration::from_millis(20);
     let config = ArmConfig::rebot_dm();
     let mut peer = Peer::with_dof(config.dof);
     let mut drv = peer.connect(7);
     let rx_writer = drv.test_hold_rx_keepalive();
-    peer.send_state(7, 1, 0, true, 0.0);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while drv.enable_state() != EnableState::Enabled {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
     drv.set_rt_mode(true);
     drop(rx_writer);
     drv.last_send_ms.store(u64::MAX, Ordering::Relaxed);
 
+    let clock = Arc::new(WriterClock::new(PERIOD));
     let driver_clock = Arc::new(WriterClock::new(PERIOD));
+    driver_clock.realtime.store(true, Ordering::Release);
     drv.test_clock = Some(driver_clock.clone());
+    let feedback = drv.shared.clone();
     let sends = Arc::new(AtomicU64::new(0));
     let count_send = sends.clone();
+    let cleanup_clock = driver_clock.clone();
     drv.at_socket_send_hook = Some(Arc::new(move || {
         count_send.fetch_add(1, Ordering::Relaxed);
+        if cleanup_clock.realtime.load(Ordering::Acquire) {
+            return;
+        }
         // Keep the ACK window open during a real-time delay beyond the 20 ms
         // keepalive interval, without racing the driver's 25 ms ACK timeout.
-        driver_clock.now_ns.store(
-            (driver_clock.origin.elapsed() + Duration::from_secs(1)).as_nanos() as u64,
+        cleanup_clock.now_ns.store(
+            (cleanup_clock.origin.elapsed() + Duration::from_secs(1)).as_nanos() as u64,
             Ordering::Relaxed,
         );
     }));
 
     let sup = ArmSupervisor::new(config).with_driver(Box::new(drv));
-    let handle = sup
-        .start_executor_with_hooks(
-            ExecutorConfig::for_tests(PERIOD),
-            PersistTestHooks {
-                clock: Some(Arc::new(WriterClock::new(PERIOD))),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    sup.set_lease_enabled(false).await;
+    sup.register_ws_connection(1).await.unwrap();
+    let (mut peer, handle, state_seq) = start_disarmed(
+        peer,
+        &sup,
+        ExecutorConfig::for_tests(PERIOD),
+        PersistTestHooks {
+            clock: Some(clock.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    wait_release(&handle, 1).await;
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    submit_enable(&sup, &handle);
+    clock
+        .allowed_ns
+        .store((PERIOD * 2).as_nanos() as u64, Ordering::Release);
+    let enable = peer.recv();
+    assert_eq!(enable.enable, Some(true));
+    peer.send_state(7, state_seq, enable.seq, true, 0.0);
     tokio::time::timeout(Duration::from_secs(2), async {
-        while handle.stats().completed_releases.load(Ordering::Acquire) == 0 {
+        while !feedback
+            .lock()
+            .unwrap()
+            .latest
+            .as_ref()
+            .is_some_and(|state| state.seq == state_seq)
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(sends.load(Ordering::Relaxed), 0);
+    wait_release(&handle, 2).await;
+    clock
+        .allowed_ns
+        .store((PERIOD * 3).as_nanos() as u64, Ordering::Release);
+    wait_release(&handle, 3).await;
+    assert!(sup.get_observation().await.is_torqued);
+    let before_cleanup = sends.load(Ordering::Relaxed);
+    // Retire setup datagrams before inspecting the first process-exit packet.
+    for _ in 1..before_cleanup {
+        assert_eq!(peer.recv().enable, None);
+    }
+    driver_clock.realtime.store(false, Ordering::Release);
 
     let cleanup = tokio::task::spawn_blocking(move || handle.emergency_disable_and_join());
     let disable = peer.recv();
     assert_eq!(disable.kind, "cmd");
     assert_eq!(disable.enable, Some(false));
     tokio::time::sleep(KEEPALIVE * 2).await;
-    peer.send_state(7, 2, disable.seq, false, 0.0);
+    peer.send_state(7, state_seq + 1, disable.seq, false, 0.0);
     assert!(matches!(
         cleanup.await.unwrap(),
         crate::supervisor::PanicDisableOutcome::Confirmed
     ));
-    assert_eq!(sends.load(Ordering::Relaxed), 1, "only protective disable was sent");
+    assert_eq!(
+        sends.load(Ordering::Relaxed) - before_cleanup,
+        1,
+        "only protective disable was sent"
+    );
 }
 
 #[test]

@@ -471,7 +471,7 @@ impl LiveRig {
                 }));
             }
         }
-        if pre_arm {
+        if pre_arm && kind == OwnerKind::Legacy {
             bus.with(|s| {
                 s.immediate_replies = true;
                 s.push_all_feedback();
@@ -495,6 +495,16 @@ impl LiveRig {
                 while sup.hub().latest().is_none() {
                     assert!(Instant::now() < dl, "timed out waiting for StateHub snapshot");
                     tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if pre_arm {
+                    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome};
+
+                    let connection = ConnectionHandle::try_new(u64::MAX - 1, "fixture startup").unwrap();
+                    handle.open_connection_async(connection.id()).await.unwrap().unwrap();
+                    let lease = sup.acquire_lease_ws(connection, "fixture startup", 1).await.unwrap();
+                    assert!(matches!(lease, LeaseOutcome::Granted { .. }), "{lease:?}");
+                    armd::driver::rt_contract::testing::arm_executor_as(&handle, connection.id()).await;
+                    handle.disconnect_connection_async(connection).await.unwrap();
                 }
                 (Some(handle), None, None)
             }

@@ -928,7 +928,7 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
     let mut cfg = b601dm_config();
     cfg.lease_timeout_ms = 600_000;
     let lims = b601_limits();
-    let (bus, _clock) = FakeBus::new(&lims);
+    let (bus, clock) = FakeBus::new(&lims);
     bus.with(|s| {
         s.motors[3].q = -1.612;
         s.motors[3].tau = 0.0;
@@ -940,9 +940,6 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
     sup.set_driver(Box::new(drv)).await;
     bus.push_all_fb();
     let _ = sup.tick(DT).await;
-    // Arm with zero load BEFORE handoff so the detached Legacy shell has trips_total == 0.
-    let stamp = sup.capture_admission_stamp();
-    sup.enable_torque(stamp).await.expect("initial enable before RT handoff");
     assert_eq!(sup.inner().read().await.torque_guard.backoff_history.trips_total, 0);
 
     // Hand off ownership to the synchronous RT executor; detached Legacy shell keeps trips_total == 0.
@@ -953,18 +950,20 @@ async fn m13_rt_executor_diagnostics_power_reads_live_state_hub() {
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    // Now inject J4 torque spike exclusively under RT executor ownership!
-    bus.with(|s| {
-        s.motors[3].tau = -9.46;
-    });
     let feeder = tokio::spawn({
         let bus = bus.clone();
         async move {
-            for _ in 0..60 {
+            loop {
+                clock.advance(Duration::from_millis(10));
                 bus.push_all_fb();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
+    });
+    armd::driver::rt_contract::testing::arm_executor(&handle).await;
+    // Inject the J4 torque spike while the RT executor owns the armed driver.
+    bus.with(|s| {
+        s.motors[3].tau = -9.46;
     });
     tokio::time::sleep(Duration::from_millis(350)).await;
 
