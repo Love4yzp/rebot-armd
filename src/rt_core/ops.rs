@@ -2255,7 +2255,6 @@ impl CoreOps for SupervisorInner {
     }
 
     fn publish(&mut self, timestamp: f64, generation: u64) {
-        super::requests::park_continuation::mark_ready_sample(self);
         drop(self.publish_at(timestamp, generation, false));
     }
 

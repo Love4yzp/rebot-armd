@@ -6,6 +6,8 @@ use armd::rt_core::requests::lease::{
 #[derive(Clone, Copy, Debug)]
 enum ContinuationCase {
     Complete,
+    Driverless,
+    CachedFeedback { with_sequences: bool },
     PlannerFailed,
     Revoked,
     StopOvertakes,
@@ -20,6 +22,7 @@ enum ContinuationCase {
 async fn managed_park_continuation_uses_post_rearm_snapshot_and_one_terminal() {
     for case in [
         ContinuationCase::Complete,
+        ContinuationCase::Driverless,
         ContinuationCase::PlannerFailed,
         ContinuationCase::Revoked,
         ContinuationCase::StopOvertakes,
@@ -41,17 +44,29 @@ async fn managed_park_continuation_rejects_queued_work_and_reclaims_capacity() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_park_continuation_waits_for_new_feedback_on_each_axis() {
+    for with_sequences in [true, false] {
+        managed_park_case(ContinuationCase::CachedFeedback { with_sequences }).await;
+    }
+}
+
 async fn managed_park_case(case: ContinuationCase) {
     let period = Duration::from_millis(5);
     let period_ns = period.as_nanos() as u64;
     let clock = ScriptedClock::new();
-    let (driver, knobs) = MotionTestDriver::new(
+    let (mut driver, knobs) = MotionTestDriver::new(
         vec![0.4, 0.2],
         Duration::from_millis(12),
         Duration::from_millis(4),
         Some(clock.clone()),
     );
-    let sup = Arc::new(ArmSupervisor::new(parkable_2dof_config()).with_driver(Box::new(driver)));
+    if let ContinuationCase::CachedFeedback { with_sequences } = case {
+        driver.report_feedback_sequences = with_sequences;
+    }
+    let driverless = matches!(case, ContinuationCase::Driverless);
+    let sup = ArmSupervisor::new(parkable_2dof_config());
+    let sup = Arc::new(if driverless { sup } else { sup.with_driver(Box::new(driver)) });
     let with_lease = matches!(case, ContinuationCase::LeaseReleased);
     let handle = if with_lease {
         sup.set_lease_enabled(true).await;
@@ -108,7 +123,14 @@ async fn managed_park_case(case: ContinuationCase) {
     clear.unwrap().expect("clear fault");
     clock.run_steps(period_ns, 2);
 
-    *knobs.nudge_q0_on_enable.lock().unwrap() = Some(0.55);
+    let expected_q0 = if driverless {
+        0.0
+    } else if matches!(case, ContinuationCase::CachedFeedback { .. }) {
+        0.4
+    } else {
+        *knobs.nudge_q0_on_enable.lock().unwrap() = Some(0.55);
+        0.55
+    };
     let hub = sup.hub();
     let held = hub.latest().unwrap();
     let config = hub.motion_config().unwrap();
@@ -149,9 +171,41 @@ async fn managed_park_case(case: ContinuationCase) {
         .unwrap_or_else(|| panic!("{case:?}: expected parent ACK, got {parent_replies:?}"));
     let waiting = hub.latest().unwrap().rt.owner.park_continuation.unwrap();
     assert_eq!(waiting.action_id, action.0);
-    assert_eq!(waiting.phase, ParkContinuationPhase::WaitingRearm);
+    if driverless {
+        assert_eq!(waiting.phase, ParkContinuationPhase::WaitingFeedback);
+    } else {
+        assert_eq!(waiting.phase, ParkContinuationPhase::WaitingRearm);
+    }
     assert_eq!(waiting.broker.unwrap().ready_snapshot_seq, None);
     assert_eq!(waiting.deadline, deadline);
+
+    if matches!(case, ContinuationCase::CachedFeedback { .. }) {
+        // Freeze the driver cache before rearm completes. Step 2 can run in
+        // the completion release, so freezing after publication can keep a
+        // sample that was already collected after the watermark.
+        knobs.cached_feedback_mask.store(0b11, Ordering::Relaxed);
+        let completed = (0..12).find_map(|_| {
+            clock.run_steps(period_ns, 1);
+            let snap = hub.latest().unwrap();
+            snap.rt.owner.park_continuation
+                .filter(|c| c.phase == ParkContinuationPhase::WaitingFeedback)
+                .map(|_| snap)
+        }).expect("rearm completed");
+        assert!(completed.rt.owner.feedback_valid);
+        let mut release = completed.rt.owner.control_release_seq;
+        for cached in [0b11, 0b10] {
+            knobs.cached_feedback_mask.store(cached, Ordering::Relaxed);
+            clock.run_steps(period_ns, 1);
+            let later = hub.latest().unwrap();
+            assert!(later.rt.owner.control_release_seq > release);
+            assert!(later.rt.owner.feedback_valid, "cached sample must still be valid");
+            let continuation = later.rt.owner.park_continuation.unwrap();
+            assert_eq!(continuation.phase, ParkContinuationPhase::WaitingFeedback);
+            assert_eq!(continuation.broker.unwrap().ready_snapshot_seq, None);
+            release = later.rt.owner.control_release_seq;
+        }
+        knobs.cached_feedback_mask.store(0, Ordering::Relaxed);
+    }
 
     let ready = (0..12)
         .find_map(|_| {
@@ -168,12 +222,12 @@ async fn managed_park_case(case: ContinuationCase) {
     let binding = cont.broker.unwrap();
     assert_eq!(cont.phase, ParkContinuationPhase::ReadyForPlan);
     assert_eq!(binding.ready_snapshot_seq, Some(ready.meta.seq));
-    assert!((ready.obs.positions[0] - 0.55).abs() < 1e-4);
+    assert!((ready.obs.positions[0] - expected_q0).abs() < 1e-4);
     let snapshot = MotionPlanSnapshot::from_published(&ready, config)
         .unwrap()
         .with_deadline(deadline);
     let planned = req::prepare_motion(&snapshot, &MotionRequest::park()).unwrap();
-    assert!((planned.slot.measured_start[0] - 0.55).abs() < 1e-4);
+    assert!((planned.slot.measured_start[0] - expected_q0).abs() < 1e-4);
     let write = |slot: &mut PlanSlot| req::stage_park_continuation(slot, action.0, &planned.slot);
     let install = || ParkContinuationSubmission::Install {
         measured_snapshot_seq: ready.meta.seq,
@@ -185,7 +239,7 @@ async fn managed_park_case(case: ContinuationCase) {
     let mut lease_release = None;
     let mut steps = 0;
     match case {
-        ContinuationCase::Complete => {
+        ContinuationCase::Complete | ContinuationCase::Driverless | ContinuationCase::CachedFeedback { .. } => {
             clock.run_steps(period_ns, 1);
             let repeated = hub.latest().unwrap().rt.owner.park_continuation.unwrap();
             assert_eq!(repeated.broker.unwrap(), binding);
@@ -328,7 +382,7 @@ async fn managed_park_case(case: ContinuationCase) {
         assert_eq!(hub.latest().unwrap().rt.lease_generation, 0);
     }
     let expected = match case {
-        ContinuationCase::Complete => Outcome::Completed,
+        ContinuationCase::Complete | ContinuationCase::Driverless | ContinuationCase::CachedFeedback { .. } => Outcome::Completed,
         ContinuationCase::PlannerFailed => Outcome::Failed("UNLOAD_FAILED"),
         ContinuationCase::Revoked => Outcome::Failed("DISCONNECTED"),
         ContinuationCase::StopOvertakes => Outcome::Stopped,
@@ -351,7 +405,7 @@ async fn managed_park_case(case: ContinuationCase) {
     );
     let last = hub.latest().unwrap();
     assert!(last.rt.owner.park_continuation.is_none(), "{case:?}");
-    if matches!(case, ContinuationCase::Complete) {
+    if matches!(case, ContinuationCase::Complete | ContinuationCase::Driverless | ContinuationCase::CachedFeedback { .. }) {
         assert!(!last.obs.is_torqued);
     } else {
         assert_eq!(last.obs.commanded_positions, before, "{case:?}");

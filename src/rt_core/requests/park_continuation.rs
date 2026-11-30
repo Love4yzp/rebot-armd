@@ -9,28 +9,78 @@ use crate::supervisor::{
     ParkContinuation, ParkContinuationBinding, ParkContinuationPhase, SupervisorInner,
 };
 
-pub(crate) fn mark_ready_sample(core: &mut SupervisorInner) {
-    if !core.park_continuation.is_some_and(|c| {
-        c.phase == ParkContinuationPhase::ReadyForPlan
-            && c.broker.is_some_and(|b| b.ready_snapshot_seq.is_none())
-    }) {
+const MAX_DOF: usize = crate::model::MAX_MOTION_DOF;
+
+#[derive(Debug)]
+pub(crate) enum FeedbackWatermark {
+    Sequence([u64; MAX_DOF]),
+    ReceiveTime(std::time::Instant),
+}
+
+impl SupervisorInner {
+    pub(crate) fn park_wait_for_feedback(&mut self) {
+        let Some(cont) = self.park_continuation.as_mut() else {
+            return;
+        };
+        let Some(binding) = cont.broker.as_mut() else {
+            cont.phase = ParkContinuationPhase::ReadyForPlan;
+            return;
+        };
+        cont.phase = ParkContinuationPhase::WaitingFeedback;
+        binding.rearm_release = Some(self.control_release_seq);
+        self.scratch.park_feedback_watermark = None;
+        if let Some(driver) = self.driver.as_ref() {
+            driver.try_with_ref_recover(|driver| {
+                let seqs = &mut self.scratch.fb.seqs;
+                driver.feedback_seqs_into(seqs);
+                self.scratch.park_feedback_watermark = if seqs.is_empty() {
+                    // Sim's receive thread can already have a packet the owner
+                    // has not copied. Compare against completion, not the cache.
+                    Some(FeedbackWatermark::ReceiveTime(driver.clock_now()))
+                } else if seqs.len() == self.config.dof && seqs.len() <= MAX_DOF {
+                    let mut watermark = [0; MAX_DOF];
+                    watermark[..seqs.len()].copy_from_slice(seqs);
+                    Some(FeedbackWatermark::Sequence(watermark))
+                } else {
+                    None
+                };
+            });
+        } else {
+            self.scratch.park_feedback_watermark = Some(FeedbackWatermark::ReceiveTime(std::time::Instant::now()));
+        }
+    }
+}
+
+pub(crate) fn qualify_feedback(
+    continuation: &mut Option<ParkContinuation>,
+    release: u64,
+    next_publish_seq: u64,
+    dof: usize,
+    seqs: &[u64],
+    received: &[Option<std::time::Instant>],
+    watermark: Option<&FeedbackWatermark>,
+) {
+    let Some(cont) = continuation.as_mut().filter(|c| c.phase == ParkContinuationPhase::WaitingFeedback) else {
+        return;
+    };
+    let (Some(binding), Some(watermark)) = (cont.broker.as_mut(), watermark) else {
+        return;
+    };
+    if binding.rearm_release.is_none_or(|completed| release <= completed) {
         return;
     }
-    let feedback_valid = core.commit_feedback_valid();
-    let release = core.control_release_seq;
-    let seq = core.core.next_publish_seq();
-    if let Some(binding) = core
-        .park_continuation
-        .as_mut()
-        .filter(|c| c.phase == ParkContinuationPhase::ReadyForPlan)
-        .and_then(|c| c.broker.as_mut())
-    {
-        // Handback can finish in a sub-release wake without a measured
-        // feedback poll. Allow the next full Step 2 to collect feedback.
-        let rearm_release = *binding.rearm_release.get_or_insert(release);
-        if feedback_valid && release > rearm_release {
-            binding.ready_snapshot_seq.get_or_insert(seq);
-        }
+    // Use the native counters or receive instants paired with the copied states.
+    let all_new = match watermark {
+        FeedbackWatermark::Sequence(axes) => seqs.len() == dof
+            && axes.get(..dof).is_some_and(|axes| {
+                seqs.iter().zip(axes).all(|(sample, completed)| sample > completed)
+            }),
+        FeedbackWatermark::ReceiveTime(completed) => received.len() == dof
+            && received.iter().all(|sample| sample.is_some_and(|at| at > *completed)),
+    };
+    if all_new {
+        binding.ready_snapshot_seq = Some(next_publish_seq);
+        cont.phase = ParkContinuationPhase::ReadyForPlan;
     }
 }
 

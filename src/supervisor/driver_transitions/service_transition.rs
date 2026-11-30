@@ -596,12 +596,10 @@ impl SupervisorInner {
                     EnableStepOutcome::Armed(_) => {
                         match origin {
                             EnableOrigin::ParkRearm { action_id, stop_gen } => {
-                                if let Some(c) = self
-                                    .park_continuation
-                                    .as_mut()
-                                    .filter(|c| c.action_id == action_id && c.stop_gen == stop_gen)
-                                {
-                                    c.phase = super::ParkContinuationPhase::ReadyForPlan;
+                                if self.park_continuation.is_some_and(|c| {
+                                    c.action_id == action_id && c.stop_gen == stop_gen
+                                }) {
+                                    self.park_wait_for_feedback();
                                 }
                                 self.notify_park_continuation();
                             }

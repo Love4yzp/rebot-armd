@@ -1094,7 +1094,7 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
     if this.mit_active() {
         // Never invoke blocking `mit_hand_back` / `set_joint_modes_confirmed` under the WS write
         // lock: defer immediately to the control tick, which brakes/hands back off the WS lock
-        // and advances `park_continuation` to `ReadyForPlan`.
+        // and starts the feedback wait for a managed continuation.
         this.replace_active_trajectory(None);
         this.release_servo_target();
         this.servo_stream_active = false;
@@ -1344,6 +1344,9 @@ pub(crate) fn commit_park(inner: &mut SupervisorInner, d: &Descriptor, slot: &Pr
                 ready_snapshot_seq: None,
                 rearm_release: None,
             });
+            if cont.phase == ParkContinuationPhase::ReadyForPlan {
+                inner.park_wait_for_feedback();
+            }
         }
     }
     Ok(Committed::authorized(d, Some(ActionId(installed.action_id()))))
