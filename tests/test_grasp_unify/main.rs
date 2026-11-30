@@ -838,3 +838,30 @@ async fn live_legacy_pre_open_respects_admission_min_opening_floor() {
     // Raw w + 0.002 would be ~0.0335 m; admission min_opening_m floor raises it by > 20 mm.
     assert!(pre_w >= meas_w + 0.024, "pre_open {pre_w} narrowed below jaw reserve floor for w={meas_w}");
 }
+
+#[tokio::test]
+async fn t8a_executor_dry_run_validates_before_not_armed() {
+    use armd::rt_core::executor::ExecutorConfig;
+
+    let (config, setup) = mounted();
+    let supervisor = Arc::new(ArmSupervisor::new(config));
+    supervisor.inner().write().await.set_grasp_setup(setup);
+    let _handle = supervisor
+        .start_executor(ExecutorConfig::for_tests(std::time::Duration::from_millis(5)))
+        .await
+        .unwrap();
+    let hub = supervisor.hub();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while hub.latest().is_none_or(|snapshot| snapshot.rt.owner.boot.is_zero()) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("executor publishes its initial observation");
+    let mut body = json!({"label": "", "box_norm": [0.45, 0.70, 0.55, 0.80], "dry_run": true});
+    let invalid = grasp::dry_run_task(&supervisor, &NoSource, &body).await.fields();
+    assert_eq!(invalid["code"], "INVALID_COMMAND", "{invalid:?}");
+    body["label"] = json!("cup");
+    let disarmed = grasp::dry_run_task(&supervisor, &NoSource, &body).await.fields();
+    assert_eq!(disarmed["code"], "NOT_ARMED", "{disarmed:?}");
+}

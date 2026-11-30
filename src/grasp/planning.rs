@@ -287,7 +287,7 @@ fn shared_env(
 fn prepare_from_env_parts(
     env: &crate::rt_core::requests::actions::ActionPrepEnv,
     commanded_positions: &[f32],
-    input: PlanInput,
+    plan_input: impl FnOnce() -> Result<PlanInput, ArmError>,
     body: &Value,
     strategy: crate::grasp_select::Strategy,
 ) -> Result<PendingGrasp, ArmError> {
@@ -327,7 +327,7 @@ fn prepare_from_env_parts(
     };
     let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
     let mut pending = PendingGrasp {
-        input,
+        input: plan_input()?,
         request: Box::new(request),
         open_rad: policy.open_rad,
         physical_contact_end_m: env.config.effective_physical_contact_end_m(),
@@ -363,7 +363,7 @@ pub fn prepare_from_snapshot(
         .into());
     }
     let input = snap.plan_input_in(GoalFrame::EndLink)?;
-    prepare_from_env_parts(&snap.env, &snap.commanded_positions, input, body, strategy)
+    prepare_from_env_parts(&snap.env, &snap.commanded_positions, || Ok(input), body, strategy)
 }
 
 /// Lease-free read-only preparation from a [`crate::rt_core::requests::actions::ReadOnlySnapshot`]
@@ -373,8 +373,13 @@ fn prepare_from_read_only(
     body: &Value,
     strategy: crate::grasp_select::Strategy,
 ) -> Result<PendingGrasp, ArmError> {
-    let input = ro.plan_input_in(GoalFrame::EndLink)?;
-    prepare_from_env_parts(&ro.env, &ro.commanded_positions, input, body, strategy)
+    prepare_from_env_parts(
+        &ro.env,
+        &ro.commanded_positions,
+        || ro.plan_input_in(GoalFrame::EndLink),
+        body,
+        strategy,
+    )
 }
 
 /// TCP height of the grasp plane (where box centres are assumed to lie).
