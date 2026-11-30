@@ -1,0 +1,47 @@
+/* Feetech position latch: L1 banner in the safety card (#pi-banner) and the on-site drawer (#pid).
+   Same components and look as the motor-settings banner (feat/msr-cockpit motor_settings.css), own class prefix. */
+.pi-banner { gap: 6px; }
+.pi-banner.is-ok { border-color: #86efac; border-left-color: var(--sc-status-success-fg, #15803d); background: var(--sc-status-success-bg, #f0fdf4); color: var(--sc-status-success-fg, #15803d); }
+.pi-banner .pi-safety { font-weight: 600; }
+.pi-banner .pi-flash { justify-self: start; padding: 2px 10px; border-radius: 999px; background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); border: 1px solid #f59e0b; font-weight: 600; }
+.pi-causes { margin: 0; padding-left: 18px; font-size: 12px; }
+.pi-causes[hidden], .pi-reqs[hidden], .pi-acts[hidden] { display: none; }
+.pi-iso { color: var(--sc-color-text-primary, #1f2937); }
+.pi-refusal { display: grid; gap: 2px; padding: 8px; border-radius: var(--sc-radius-sm, 6px); background: var(--sc-color-bg-elevated, #fff); color: var(--sc-color-text-primary, #1f2937); font-size: 12px; }
+.pi-refusal[hidden] { display: none; }
+.pi-reqs { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.pi-reqs li { padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; opacity: .95; }
+.pi-reqs li::before { content: '○ '; }
+.pi-reqs li.ok { color: var(--sc-status-success-fg, #15803d); }
+.pi-reqs li.ok::before { content: '✓ '; }
+.pi-reqs li[hidden] { display: none; }
+.pi-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.pi-acts .btn { min-height: 36px; white-space: nowrap; }
+.pi-enable { position: relative; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+.pi-enable.holding::after { content: ''; position: absolute; inset: auto 0 0 0; height: 3px; background: currentColor; animation: pihold .6s linear forwards; transform-origin: left; }
+@keyframes pihold { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+.pi-banner .pi-why { color: var(--sc-color-text-primary, #1f2937); font-weight: 500; }
+.pi-banner .pi-why.is-pending::before { content: ''; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -1px; animation: pispin .8s linear infinite; }
+@keyframes pispin { to { transform: rotate(360deg); } }
+.pi-details summary { cursor: pointer; font-size: 12px; }
+.pi-details[hidden] { display: none; }
+.pi-details pre { max-height: 40vh; overflow: auto; margin: 6px 0; padding: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sc-color-bg-elevated, #fff); color: var(--sc-color-text-primary, #1f2937); border-radius: 4px; user-select: text; }
+.pi-about-txt { margin: 6px 0 0; color: var(--sc-color-text-primary, #1f2937); }
+.pid-mask { z-index: 1045; }
+.pid-body { display: grid; gap: 12px; overflow-y: auto; font-size: 14px; line-height: 1.5; }
+.pid-preface { margin: 0; padding: 10px 12px; border-radius: var(--sc-radius-md, 8px); background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); font-weight: 600; }
+.pid-steps { display: grid; gap: 8px; margin: 0; padding-left: 22px; }
+.pid-steps li.is-current { font-weight: 600; }
+.pid-steps label { display: flex; gap: 8px; align-items: flex-start; min-height: 32px; cursor: pointer; }
+.pid-steps input { width: 20px; height: 20px; margin-top: 2px; flex: none; }
+.pid-joints { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; margin: 4px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.pid-j.ok::before { content: '✓ '; color: var(--sc-status-success-fg, #15803d); }
+.pid-j.bad::before { content: '→ '; color: var(--sc-status-danger-fg); }
+.pid-final { margin: 0; font-weight: 600; }
+.pid-final.ok { color: var(--sc-status-success-fg, #15803d); }
+.pi-support { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--sc-radius-md, 8px); border: 1px solid #f87171; background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); }
+.pi-support[hidden] { display: none; }
+@media (max-width: 720px) {
+  .pid-mask { align-items: stretch; }
+  .pid-mask .calib-drawer { height: 100dvh; max-height: 100dvh; border-radius: 0; }
+}

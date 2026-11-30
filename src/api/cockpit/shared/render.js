@@ -71,6 +71,7 @@ function frame(ts) {
   if (ts - lastUi < 60) return; // DOM updates at ~16 Hz
   lastUi = ts;
   renderGrasp();
+  renderPositionInhibit();
 
   const body = document.body;
   body.classList.toggle('offline', !live);
@@ -271,7 +272,9 @@ function frame(ts) {
   for (const sp of $('fsm').querySelectorAll('span[data-s]')) sp.classList.toggle('on', live && sp.dataset.s === S.state);
   const fm = $('fault-msg');
   const showFault = live && (isStopped() || carriedErrs);
-  fm.classList.toggle('show', showFault);
+  const piMsg = live && !showFault ? piShortText() : ''; // Feetech position latch: short form of the L1 banner
+  fm.classList.toggle('show', showFault || !!piMsg);
+  if (piMsg) setText(fm, piMsg);
   if (showFault) {
     if (isStopped()) {
       const ft = S.state === 'Fault' && faultText();

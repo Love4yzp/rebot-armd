@@ -10,6 +10,7 @@
 <!-- @include cockpit/styles/base.css -->
 <!-- @include cockpit/styles/panels.css -->
 <!-- @include cockpit/styles/responsive.css -->
+<!-- @include cockpit/styles/position_inhibit.css -->
 </style>
 </head>
 <body class="ui-simple offline locked controls-unavailable">
@@ -481,6 +482,35 @@
         <div class="owner-banner" id="owner-adapter-notice" role="status" hidden>
           <small data-i18n="owner.notice.doc_based">电机适配器尚未经过实机测试，无法确认扭矩状态。</small>
         </div>
+        <div class="owner-banner is-danger pi-banner" id="pi-banner" role="alert" aria-live="polite" hidden>
+          <small class="pi-flash" id="pi-flash" role="status" data-i18n="pi.not_run_flash" hidden>使能没有执行。</small>
+          <b class="pi-title" id="pi-title"></b>
+          <ul class="pi-causes" id="pi-causes"></ul>
+          <small class="pi-safety" id="pi-safety"></small>
+          <small class="pi-iso" id="pi-iso" hidden></small>
+          <div class="pi-refusal" id="pi-refusal" role="status" hidden>
+            <b id="pi-refusal-h"></b>
+            <span id="pi-refusal-txt"></span>
+          </div>
+          <ul class="pi-reqs" id="pi-reqs">
+            <li id="pi-req-rest"></li><li id="pi-req-torque"></li><li id="pi-req-pin"></li><li id="pi-req-lease"></li><li id="pi-req-fresh"></li>
+          </ul>
+          <div class="pi-acts" id="pi-acts">
+            <button class="btn btn-primary pi-enable" id="pi-enable" type="button"><span id="pi-enable-txt"></span></button>
+            <button class="btn" id="pi-gate-act" type="button" hidden></button>
+            <button class="btn" id="pi-onsite" type="button"></button>
+          </div>
+          <small class="pi-why pi-why" id="pi-why" aria-live="polite"></small>
+          <details class="pi-details" id="pi-about">
+            <summary data-i18n="pi.about">关于此限制（剩余风险）</summary>
+            <p class="pi-about-txt" data-i18n="pi.about.txt"></p>
+          </details>
+          <details class="pi-details" id="pi-details">
+            <summary data-i18n="pi.details">技术详情</summary>
+            <pre class="mono" id="pi-details-pre"></pre>
+            <button class="btn" id="pi-copy" type="button"></button>
+          </details>
+        </div>
         <div class="tool-comm-banner" id="tool-comm-banner" role="status" aria-live="polite" hidden>
           <b id="tool-comm-title"></b>
           <small id="tool-comm-sub" data-i18n="tool.comm.hint">需先完成工具调试/标定后再执行常规运动。</small>
@@ -886,6 +916,35 @@
   <b id="col-title"></b><span id="col-sub"></span>
   <button class="btn" id="col-clear" type="button" data-i18n="en.clear_fault" hidden>⚠️ 点击清除故障</button>
 </div>
+<div class="calib-mask pid-mask" id="pid" hidden>
+  <aside class="calib-drawer pid-panel" role="dialog" aria-modal="false" aria-labelledby="pid-h">
+    <div class="calib-head">
+      <h3 id="pid-h" data-i18n="pid.title">现场恢复</h3>
+      <div class="cwiz-head-acts">
+        <button class="btn calib-x" id="pid-close" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+      </div>
+    </div>
+    <div class="pid-body">
+      <p class="pid-preface" data-i18n="pid.preface">先扶住机械臂。断电后电机不再出力，抬起的机械臂会下落。</p>
+      <ol class="pid-steps" id="pid-steps"></ol>
+      <div>
+        <b data-i18n="pid.verify">自动验证</b>
+        <ul class="pid-joints pid-verify">
+          <li id="pid-v-fresh" data-i18n="pid.v.fresh">电机反馈已恢复</li>
+          <li id="pid-v-rest" data-i18n="pid.v.rest">所有关节在收纳位</li>
+          <li id="pid-v-torque" data-i18n="pid.v.torque">力矩已关闭</li>
+          <li id="pid-v-clear" data-i18n="pid.v.clear">电机不再报告故障</li>
+        </ul>
+      </div>
+      <p class="pid-final" id="pid-final" role="status" aria-live="polite" hidden></p>
+      <div class="pi-support" id="pid-support" hidden>
+        <span data-i18n="pid.support">把技术详情和发生前做了什么发给支持。机械臂保持断电或扶住状态，不要再次长按「使能」。</span>
+        <button class="btn" id="pid-copy" type="button" data-i18n="pi.copy_details">复制技术详情</button>
+      </div>
+      <button class="btn btn-primary" id="pid-done" type="button" data-i18n="op.close">关闭</button>
+    </div>
+  </aside>
+</div>
 <div class="calib-mask cwiz-mask" id="mzero" hidden>
   <aside class="calib-drawer cwiz" id="mzero-panel" role="dialog" aria-modal="false" aria-labelledby="mzero-h">
     <div class="calib-head">
@@ -1022,6 +1081,7 @@
 <!-- @include cockpit/panels/motion/input.js -->
 <!-- @include cockpit/panels/motion/teleop.js -->
 <!-- @include cockpit/panels/motion/safety.js -->
+<!-- @include cockpit/panels/motion/position_inhibit.js -->
 <!-- @include cockpit/panels/motion/simple.js -->
 <!-- @include cockpit/panels/teaching/record.js -->
 <!-- @include cockpit/panels/vision/video.js -->

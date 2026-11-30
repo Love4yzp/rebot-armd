@@ -173,6 +173,7 @@ async function disableTorque({ fallback = true } = {}) {
           .then(() => toast(t('toast.enabled'), 'ok'))
           .catch((err) => {
             if (isCancelledErr(err)) return;
+            if (piNoteRefusal(err)) return; // the position-latch banner shows the reason and the next step
             const opts = err.code === 'MOTOR_TIMEOUT_UNSET' ? { ms: 10000 } : null;
             toast(t('toast.enable_fail') + (err.message || t('toast.enable_fail_def')), 'err', err.code, opts);
           });

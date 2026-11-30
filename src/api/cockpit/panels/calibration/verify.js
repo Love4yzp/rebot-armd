@@ -1176,6 +1176,8 @@ async function loadSchema() {
       S.home = Array.isArray(sc.home_positions) ? sc.home_positions : null;
       if (JSON.stringify(S.home) !== homeKey) { camMountNow(); V3.key = ''; }
       S.rest = Array.isArray(sc.resting_pose?.positions) ? sc.resting_pose.positions : S.home;
+      S.restTol = Array.isArray(sc.resting_pose?.position_tolerances) ? sc.resting_pose.position_tolerances : null;
+      S.restMaxDev = Number.isFinite(sc.resting_pose?.max_total_deviation) ? sc.resting_pose.max_total_deviation : null;
       if (sc.gripper_policy && Number.isFinite(sc.gripper_policy.closed_rad) && Number.isFinite(sc.gripper_policy.open_rad)) {
         CFG.gripClosed = sc.gripper_policy.closed_rad;
         CFG.gripOpen = sc.gripper_policy.open_rad;
