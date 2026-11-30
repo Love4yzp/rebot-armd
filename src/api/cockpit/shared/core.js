@@ -604,7 +604,7 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     if (err.code === 'ENABLE_FAILED' && data) msNoteEnableFailed(data);
     err.reply = data;
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (err.code === 'MOTOR_TIMEOUT_UNSET' && !quiet) toast(t('ms.enable_not_run'), 'warn');
+    else if (err.code === 'MOTOR_TIMEOUT_UNSET') { if (!quiet) msFlashNotRun(); }
     else if (!quiet) toast(err.message, 'err', err.code);
     throw err;
   }

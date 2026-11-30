@@ -34,6 +34,10 @@ const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PAGE = assemble(path.join(ROOT, 'src', 'api'));
 const EN = { l1: 'Motor settings prevent enabling', ready: 'Motor settings restored. Ready to enable.', notRun: 'Enable did not run.' };
 const ZH = { l1: '电机设置异常，机械臂无法使能' };
+const COPY = {
+  en: { next: 'Tap “Restore motor settings”.', nextLock: 'Tap “🔒 Unlock and restore”.', rest: 'At rest', torque: 'Torque off', lease: 'In control', offRest: 'Unavailable: The arm is away from rest. Tap “Start recovery”.', start: 'Start recovery', partial: 'J3, J4, J5, J6 unconfirmed.', ready: 'Motor settings restored. Ready to enable.' },
+  zh: { next: '点「恢复电机设置」。', nextLock: '点「🔒 解锁并恢复」。', rest: '已在收纳位', torque: '力矩已关闭', lease: '已获取控制权', offRest: '不可用：机械臂不在收纳位。点「开始处理」。', start: '开始处理', partial: 'J3, J4, J5, J6 未确认。', ready: '电机设置已恢复，可以使能' },
+};
 
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -147,13 +151,66 @@ const toasts = (page) => page.evaluate(() => [...document.querySelectorAll('#toa
 async function shot(page, name) { const f = path.join(SHOT_DIR, name + '.png'); await page.screenshot({ path: f, fullPage: false }); log('screenshot', f); }
 const showBanner = (page) => page.evaluate(() => document.getElementById('ms-banner').scrollIntoView({ block: 'center' }));
 
+// The banner and its "Enable did not run." line cover no status line or control.
+async function assertNoCover(page) {
+  const hits = await page.evaluate(() => {
+    const box = (id) => { const e = document.getElementById(id); return e && !e.hidden && e.getClientRects().length ? e.getBoundingClientRect() : null; };
+    const over = (a, b) => a && b && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    const toastsR = [...document.querySelectorAll('#toasts .toast')].map((x) => x.getBoundingClientRect());
+    const out = [];
+    for (const id of ['lease-status', 'btn-stop', 'btn-estop', 'btn-enable']) {
+      const r = box(id);
+      if (over(r, box('ms-banner'))) out.push('banner/' + id);
+      toastsR.forEach((tr, i) => { if (over(r, tr)) out.push(`toast "${document.querySelectorAll('#toasts .toast')[i].textContent}"/${id}`); });
+    }
+    return out;
+  });
+  const own = hits.filter((h) => h.startsWith('banner/') || /did not run|本次未使能/.test(h));
+  assert.deepEqual(own, [], `overlaps: ${own}`);
+  for (const h of hits) if (!own.includes(h)) console.log(`NOTE existing toast overlap: ${h}`);
+}
 async function refuseAndShowBanner(page, link, lang) {
   link.hook = (c) => (isEnable(c) ? refusal() : null);
   await holdEnable(page);
   await waitTxt(page, '#ms-title', lang === 'zh' ? ZH.l1 : EN.l1);
+  await waitTxt(page, '#ms-flash', lang === 'zh' ? '本次未使能。' : EN.notRun);
   const ts = await toasts(page);
-  assert(ts.some((x) => x.includes(lang === 'zh' ? '本次未使能。' : EN.notRun)), `L3 toast: ${JSON.stringify(ts)}`);
-  assert(!ts.some((x) => x.includes('MOTOR_TIMEOUT_UNSET') || x.includes('TIMEOUT readback')), `no raw toast: ${JSON.stringify(ts)}`);
+  assert(!ts.some((x) => x.includes('MOTOR_TIMEOUT_UNSET') || x.includes('TIMEOUT readback') || x.includes(EN.notRun) || x.includes('本次未使能')), `no floating refusal toast: ${JSON.stringify(ts)}`);
+  await assertNoCover(page);
+}
+
+// Screenshot series per language and width: locked, ready-to-restore, off-rest, partial, restored.
+async function shotSeries(browser, port, lang, width) {
+  const c = COPY[lang], tag = `${lang}-${width}`;
+  const { page, link, errors, context } = await openCockpit(browser, port, { width, lang });
+  try {
+    await refuseAndShowBanner(page, link, lang);
+    await waitTxt(page, '#ms-next', c.nextLock);
+    await waitTxt(page, '#ms-req-rest', c.rest); await waitTxt(page, '#ms-req-torque', c.torque); await waitTxt(page, '#ms-req-lease', c.lease);
+    assert.equal(await page.evaluate(() => document.getElementById('ms-drawer-open').hidden), true, 'at rest, torque off: one primary action');
+    await showBanner(page); await shot(page, `${tag}-1-locked`);
+    await page.click('#ms-restore'); await page.fill('#op-pin', '123456'); await page.click('#op-unlock');
+    await waitTxt(page, '#ms-confirm', lang === 'zh' ? '此操作不会开启力矩' : 'Torque stays off');
+    await page.click('#ms-confirm-cancel');
+    await waitTxt(page, '#ms-next', c.next);
+    await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-2-ready-to-restore`);
+    link.patch = link.atRest({ 1: 0.4 }, false);
+    await waitTxt(page, '#ms-why', c.offRest); await waitTxt(page, '#ms-gate-act', c.start);
+    assert.equal(await page.evaluate(() => [document.getElementById('ms-next').hidden, document.getElementById('ms-drawer-open').hidden].join()), 'true,true');
+    await showBanner(page); await shot(page, `${tag}-3-off-rest`);
+    link.patch = link.atRest();
+    await waitTxt(page, '#ms-next', c.next);
+    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'partial', applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
+    await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
+    await waitTxt(page, '#ms-result-sub', c.partial);
+    await showBanner(page); await shot(page, `${tag}-4-partial`);
+    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
+    await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
+    await waitTxt(page, '#ms-title', c.ready);
+    await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-5-restored`);
+    assert.deepEqual(errors, []);
+    pass(`screenshot series ${tag}: locked, ready-to-restore, off-rest, partial, restored; chips show state; no cover`);
+  } finally { await context.close(); await sleep(3000); }
 }
 
 async function main() {
@@ -203,6 +260,7 @@ async function main() {
       await page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
       pass('held Enable arms after Restore; banner gone');
       assert.deepEqual(errors, []);
+      await context.close(); pages.pop(); await sleep(3000); // frees the lease for the screenshot series
     }
     // 2. zh 390, no PIN, field absent: refusal, partial terminal, disabled reasons, drawer variants, reload, new tab.
     {
@@ -323,6 +381,7 @@ async function main() {
       pass('field present: server gate wins over the browser estimate; a newer all-match sweep retires the refusal');
       assert.deepEqual([...holder.errors, ...obsr.errors], []);
     }
+    for (const [lang, width] of [['en', 390], ['en', 1024], ['zh', 390], ['zh', 1024]]) await shotSeries(browser, portPin, lang, width);
   } finally {
     for (const c of pages) await c.close().catch(() => {});
     await browser.close();
