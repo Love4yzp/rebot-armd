@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::ext::RequestedDisableContext;
 use crate::driver::rt_contract::{
-    ExemptTxBound, ExemptTxClass, IoUnit, RecoveryPreseedAuthorization, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
+    AxisIsolationState, AxisPositionInhibit, ExemptTxBound, ExemptTxClass, IoUnit, RtAdmissionMetrics, RecoveryPreseedAuthorization, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
     RtIoBounds, StopOutput, TorqueEvidence, TorqueReg, RECOVERY_DISARM_REQUIRED,
     RECOVERY_REST_REQUIRED, RECOVERY_UNCONFIRMED,
 };
@@ -25,8 +25,9 @@ mod disable_write;
 const MAX_TX: u16 = 3;
 const MAX_RX: u16 = 64;
 const UNIT: Duration = Duration::from_micros(3500);
-const STALL: Duration = Duration::from_millis(100);
+pub(super) const STALL: Duration = Duration::from_millis(100);
 const TORQUE_POLL: Duration = Duration::from_millis(40);
+pub(super) const SCHEDULED_TORQUE_POLL: Duration = Duration::from_millis(80);
 const TORQUE_FRESH: Duration = Duration::from_millis(100);
 const FIRST_PROOF_WINDOW: Duration = Duration::from_millis(40);
 const TORQUE_WINDOW: Duration = Duration::from_millis(500);
@@ -67,20 +68,21 @@ impl Transition {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PositionAuthority {
+pub(super) enum LegacyGoalProof {
     Unverified,
     Ready,
     AwaitingReadback { deadline: Instant },
 }
 
 pub(in crate::driver::bus_servo) struct FeetechRt {
-    pub(super) position_authority: [PositionAuthority; MAX_DOF],
+    pub(super) legacy_goal_proof: [LegacyGoalProof; MAX_DOF],
+    pub(super) authority: super::authority::Authority,
     pub(super) torque_status: [u8; MAX_DOF],
     pub(in crate::driver::bus_servo) active: bool,
     pub(super) sequence: TorqueSequence,
     pub(super) schedule: super::schedule::Schedule,
     read_active: bool,
-    next_torque_poll: Option<Instant>,
+    pub(super) next_torque_poll: Option<Instant>,
     pub(super) relock_written: Option<usize>,
     pose_owed: bool,
     pub(in crate::driver::bus_servo) enable_dispatched: bool,
@@ -88,13 +90,13 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     #[cfg(test)]
     recovery_test_inhibit_mask: u64,
     finished: Option<TorqueOutcome>,
-    release_stamp: (u64, u64),
+    pub(super) release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
     pub(super) disable_authority: Option<(Option<Instant>, Option<u64>)>,
     pub(super) disable_keys: RequestedDisableKeyState,
-    output_lease: Option<u64>,
-    target_sent: u64,
+    pub(super) output_lease: Option<u64>,
+    pub(super) target_sent: u64,
     last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
@@ -103,7 +105,8 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
 impl FeetechRt {
     pub(in crate::driver::bus_servo) fn new() -> Self {
         Self {
-            position_authority: [PositionAuthority::Unverified; MAX_DOF],
+            legacy_goal_proof: [LegacyGoalProof::Unverified; MAX_DOF],
+            authority: super::authority::Authority::default(),
             torque_status: [0; MAX_DOF],
             active: false,
             sequence: TorqueSequence::new(),
@@ -153,7 +156,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.line.finish_exchange(false);
         self.line.set_hold_owed(false);
         self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
+        let authority = std::mem::take(&mut self.rt.authority);
         self.rt = FeetechRt::new();
+        self.rt.authority = authority;
         self.rt.active = active;
         if active {
             self.reported_enable.fill(None);
@@ -162,7 +167,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt.sequence.reset(self.clock_now());
     }
 
-    fn axis_mask(&self) -> u64 {
+    pub(super) fn rt_expects_on(&self, axis: usize) -> bool {
+        self.torque_enable_commanded && self.disable_dispatched_mask & (1 << axis) == 0
+            && self.rt.transition.is_none_or(|job| job.disable.is_none())
+    }
+
+    pub(super) fn axis_mask(&self) -> u64 {
         (1_u64 << self.servo_ids.len().min(MAX_DOF)) - 1
     }
 
@@ -261,7 +271,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         result.map(|out| out.saw_empty).map_err(serial_io)
     }
 
-    fn rt_publish_torque(&mut self) {
+    pub(super) fn rt_publish_torque(&mut self) {
         let now = self.clock_now();
         if self.rt.transition.is_some_and(|job| now >= job.expires) {
             return;
@@ -278,25 +288,25 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 continue;
             }
-            if e.state != TorqueReg::On {
+            if e.state != TorqueReg::On || self.rt.schedule.enabled() {
                 continue;
             }
-            let authority = &mut self.rt.position_authority[axis];
+            let authority = &mut self.rt.legacy_goal_proof[axis];
             let deadline = match *authority {
-                PositionAuthority::AwaitingReadback { deadline } => Some(deadline),
-                PositionAuthority::Ready => {
+                LegacyGoalProof::AwaitingReadback { deadline } => Some(deadline),
+                LegacyGoalProof::Ready => {
                     if self.last_enable_confirmed[axis] == Some(at) {
                         continue;
                     }
                     self.last_enable_confirmed[axis].map(|at| at + TORQUE_FRESH)
                 }
-                PositionAuthority::Unverified => continue,
+                LegacyGoalProof::Unverified => continue,
             };
             if deadline.is_none_or(|deadline| at >= deadline) || now >= at + TORQUE_FRESH {
-                *authority = PositionAuthority::Unverified;
+                *authority = LegacyGoalProof::Unverified;
                 continue;
             }
-            *authority = PositionAuthority::Ready;
+            *authority = LegacyGoalProof::Ready;
             self.record_reported_enable(axis, 1, at);
         }
     }
@@ -412,6 +422,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         } else if protective {
             Phase::Actuate
         } else {
+            if recovery.is_none() && self.position_inhibit_mask() != 0 {
+                return Err(ArmDriverError::ProtocolStatic(crate::model::FEETECH_POSITION_INHIBITED_CODE));
+            }
             if !self.config.calibrated || !self.is_feedback_valid() || self.has_hardware_fault() {
                 return Err(ArmDriverError::ProtocolStatic(
                     "FEETECH_ENABLE_POSE_UNVERIFIED",
@@ -516,14 +529,27 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok(TorqueProgress::Pending { wake })
     }
 
+    fn rt_job_fence_is_live(&self, job: Transition, now: Instant) -> bool {
+        FenceSources {
+            abort_flag: self.abort_flag.as_deref(),
+            estop_state: self.estop_state.as_deref(),
+            estop_gate: self.estop_gate.as_ref(),
+            client_park_gens: job.park,
+            current_lease_gen: None,
+        }.check(TxClass::TorqueRead, &job.fence, now, false)
+    }
+
     fn rt_finalize(&mut self) {
         let Some(job) = self.rt.transition else {
             return;
         };
         let now = self.clock_now();
-        let expired = now >= job.expires;
+        let expired = now >= job.expires
+            || (self.rt.schedule.enabled() && !job.protective()
+                && !self.rt_job_fence_is_live(job, now));
         let confirmed = !expired
             && matches!(job.phase, Phase::Verify)
+            && (!self.rt.schedule.enabled() || job.disable.is_some() || !self.has_hardware_fault())
             && (0..self.servo_ids.len())
                 .all(|axis| self.rt_torque_verified(axis, job.target(), now));
         if confirmed || expired {
@@ -544,17 +570,22 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.rt.enable_dispatched = job.disable.is_none();
                 self.disable_dispatched_mask = 0;
                 if job.disable.is_none() {
+                    if let Some(recovery) = job.recovery {
+                        if self.position_inhibit_mask() == recovery.inhibit_mask {
+                            self.rt.authority.clear_inhibits(recovery.inhibit_mask);
+                        }
+                    }
                     for axis in 0..self.servo_ids.len() {
                         let at = self.rt.sequence.latest_at(axis);
                         if let Some(at) = at {
                             self.record_reported_enable(axis, 1, at);
-                            self.rt.position_authority[axis] = PositionAuthority::Ready;
+                            self.rt.legacy_goal_proof[axis] = LegacyGoalProof::Ready;
                         }
                     }
                 } else {
                     self.rt
-                        .position_authority
-                        .fill(PositionAuthority::Unverified);
+                        .legacy_goal_proof
+                        .fill(LegacyGoalProof::Unverified);
                 }
             }
         }
@@ -629,7 +660,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
-    fn rt_relock_step(&mut self) -> Result<(), ArmDriverError> {
+    pub(super) fn rt_relock_step(&mut self) -> Result<(), ArmDriverError> {
         let count = self.servo_ids.len();
         let Some(axis) = self.rt.relock_written.or_else(|| {
             (0..count)
@@ -692,11 +723,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(());
         }
         let now = self.clock_now();
-        let awaiting = self.rt.position_authority[..self.servo_ids.len()]
+        let awaiting = self.rt.legacy_goal_proof[..self.servo_ids.len()]
             .iter()
             .enumerate()
             .fold(0, |mask, (axis, authority)| {
-                if matches!(authority, PositionAuthority::AwaitingReadback { deadline } if now < *deadline) {
+                if matches!(authority, LegacyGoalProof::AwaitingReadback { deadline } if now < *deadline) {
                     mask | (1 << axis)
                 } else {
                     mask
@@ -774,7 +805,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_DISARM_REQUIRED))?;
         let gate = self.stopped_disable_gate.as_ref()
             .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
-        gate.arm_joint_indices().iter().try_fold(off_deadline, |deadline, &axis| {
+        let deadline = self.rt_cap_rest_ancillary_deadline(off_deadline, 0..self.servo_ids.len())
+            .filter(|&deadline| self.clock_now() < deadline)
+            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
+        gate.arm_joint_indices().iter().try_fold(deadline, |deadline, &axis| {
             let window = &self.rest_pose_window[axis];
             let last = window.last_rx()
                 .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
@@ -830,8 +864,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.reported_enable.fill(None);
                 self.last_enable_confirmed.fill(None);
                 self.rt
-                    .position_authority
-                    .fill(PositionAuthority::Unverified);
+                    .legacy_goal_proof
+                    .fill(LegacyGoalProof::Unverified);
                 self.rt.enable_dispatched = true;
                 self.torque_enable_commanded = true;
                 self.disable_dispatched_mask = 0;
@@ -847,7 +881,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
-    fn rt_position(&self, axis: usize, position: f32) -> Result<u16, ArmDriverError> {
+    pub(super) fn rt_position(&self, axis: usize, position: f32) -> Result<u16, ArmDriverError> {
         let calibration = self
             .config
             .joints
@@ -880,32 +914,37 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         self.hold_sync_pkt_buf = packet;
         if let Ok(Tx::Proven { at } | Tx::Unproven { at }) = tx.as_ref() {
-            self.rt.sequence.invalidate(mask);
-            for &(id, raw) in positions {
-                let Some(axis) = self.servo_ids.iter().position(|&servo| servo == id) else {
-                    continue;
-                };
-                let proven = matches!(tx, Ok(Tx::Proven { .. }));
-                if matches!(class, TxClass::Hold | TxClass::Motion) {
-                    self.rt.position_authority[axis] = PositionAuthority::AwaitingReadback {
-                        deadline: *at + TORQUE_FRESH,
-                    };
-                }
-                let repeated_rest_hold = proven
-                    && class == TxClass::Hold
-                    && self.rt.last_goal_steps[axis] == Some(raw)
-                    && self.cached_raw_steps[axis] == i32::from(raw)
-                    && self.last_feedback_instant[axis].is_some_and(|sample| {
-                        at.saturating_duration_since(sample) < STOPPED_DISABLE_FEEDBACK_MAX_AGE
-                    });
-                self.rt.last_goal_steps[axis] = proven.then_some(raw);
-                if !repeated_rest_hold {
-                    self.last_motion_write_at[axis] = Some(*at);
-                    self.rest_pose_window[axis].reset();
-                }
-            }
+            self.rt_record_goal_write(class, positions, mask, *at, matches!(tx, Ok(Tx::Proven { .. })));
         }
         tx
+    }
+
+    pub(super) fn rt_record_goal_write(
+        &mut self,
+        class: TxClass,
+        positions: &[(u8, u16)],
+        mask: u64,
+        at: Instant,
+        proven: bool,
+    ) {
+        self.rt.sequence.invalidate(mask);
+        for &(id, raw) in positions {
+            let Some(axis) = self.servo_ids.iter().position(|&servo| servo == id) else { continue };
+            if !self.rt.schedule.enabled() && matches!(class, TxClass::Hold | TxClass::Motion) {
+                self.rt.legacy_goal_proof[axis] = LegacyGoalProof::AwaitingReadback { deadline: at + TORQUE_FRESH };
+            }
+            let repeated_rest_hold = proven && class == TxClass::Hold
+                && self.rt.last_goal_steps[axis] == Some(raw)
+                && self.cached_raw_steps[axis] == i32::from(raw)
+                && self.last_feedback_instant[axis].is_some_and(|sample| {
+                    at.saturating_duration_since(sample) < STOPPED_DISABLE_FEEDBACK_MAX_AGE
+                });
+            self.rt.last_goal_steps[axis] = proven.then_some(raw);
+            if !repeated_rest_hold {
+                self.last_motion_write_at[axis] = Some(at);
+                self.rest_pose_window[axis].reset();
+            }
+        }
     }
 
     pub(in crate::driver::bus_servo) fn rt_output(
@@ -919,6 +958,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 expected: self.servo_ids.len(),
                 actual: targets.len(),
             });
+        }
+        if self.rt.schedule.enabled() {
+            return self.rt_scheduled_output(requested, targets, hold);
         }
         let mut report = HoldPassReport::empty(self.servo_ids.len());
         let excluded = self
@@ -935,7 +977,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             .enumerate()
             .fold(0, |mask, (axis, state)| {
                 let fresh_on = *state == Some(1)
-                    && self.rt.position_authority[axis] == PositionAuthority::Ready
+                    && self.rt.legacy_goal_proof[axis] == LegacyGoalProof::Ready
                     && self.last_enable_confirmed[axis]
                         .is_some_and(|at| now.saturating_duration_since(at) < TORQUE_FRESH);
                 mask | if self.torque_enable_commanded && fresh_on {
@@ -1094,6 +1136,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         let before = self.line.usage().0;
         let drained = if max_rx == 0 {
             false
+        } else if self.rt.schedule.enabled() && self.torque_enable_commanded && !self.rt.pending() {
+            self.rt_scheduled_ancillary();
+            self.rt_expire_authority();
+            !self.line.has_exchange() && !self.line.is_quarantined()
         } else {
             self.rt_intake()?
         };
@@ -1169,7 +1215,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             unit: IoUnit::SerialTransaction,
             max_tx_per_release: MAX_TX,
             max_rx_per_release: MAX_RX,
-            worst_unit_time: UNIT,
+            worst_unit_time: if self.rt.schedule.enabled() { super::schedule::READ_WINDOW } else { UNIT },
             axis_watchdog: None,
             stall_limit: STALL,
             evidence_reads_required: 2,
@@ -1179,6 +1225,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
 
     fn begin_release(&mut self, mut io: ReleaseIo) {
         self.rt_set_mode(true);
+        self.rt_expire_authority();
         self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
         self.rt.release_stamp = self.current_stop_stamp();
         self.rt.torque_status.fill(0);
@@ -1200,6 +1247,11 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             self.rt_check_disable_or_retire(ctx)?;
         }
         self.rt_finalize();
+        if self.rt.schedule.enabled() && self.rt.transition.is_none()
+            && self.torque_enable_commanded && self.relock_mask == 0
+        {
+            return self.rt_scheduled_background();
+        }
         if !self.rt_pump(true)? || self.line.has_exchange() {
             return Ok(());
         }
@@ -1237,6 +1289,13 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                     }
                 }
                 Phase::Verify => {
+                    if self.rt.schedule.enabled() {
+                        let mut fence = job.fence;
+                        fence.authority_deadline = Some(fence.authority_deadline.map_or(job.expires, |at| at.min(job.expires)));
+                        self.rt_scheduled_verify(job.mask, fence, job.park)?;
+                        self.rt_finalize();
+                        return Ok(());
+                    }
                     let now = self.clock_now();
                     if let Some(len) = self.rt.sequence.next_len(now) {
                         let mut mask = job.mask;
@@ -1259,7 +1318,11 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                 Phase::Actuate => {}
             }
         }
-        self.rt_background()
+        if self.rt.schedule.enabled() {
+            self.rt_scheduled_background()
+        } else {
+            self.rt_background()
+        }
     }
 
     fn read_executor_step2_feedback(
@@ -1271,7 +1334,12 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
     }
 
     fn set_release_schedule(&mut self, schedule: Option<ReleaseSchedule>) {
+        if schedule.is_some() && !self.rt.schedule.enabled() {
+            self.line.set_hold_owed(false);
+            self.rt_seed_ancillary_ages();
+        }
         self.rt.schedule.stage(schedule);
+        self.rt_expire_authority();
     }
 
     fn end_release(&mut self) -> ReleaseIoUsed {
@@ -1290,9 +1358,27 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         true
     }
 
-    #[cfg(test)]
     fn position_inhibit_mask(&self) -> u64 {
-        self.rt.recovery_test_inhibit_mask
+        let mask = self.rt.authority.inhibit_mask();
+        #[cfg(test)]
+        let mask = mask | self.rt.recovery_test_inhibit_mask;
+        mask
+    }
+
+    fn position_inhibits_into(&self, out: &mut [Option<AxisPositionInhibit>]) -> usize {
+        self.rt.authority.inhibits(&self.motor_status, out)
+    }
+
+    fn isolated_axis_mask(&self) -> u64 {
+        self.rt.authority.isolation_mask()
+    }
+
+    fn isolated_axes_into(&self, out: &mut [Option<AxisIsolationState>]) -> usize {
+        self.rt.authority.isolations(&self.servo_ids, out)
+    }
+
+    fn rt_admission_metrics(&self) -> Option<RtAdmissionMetrics> {
+        self.rt.schedule.enabled().then(|| self.rt.authority.metrics())
     }
 
     fn position_status_into(&self, out: &mut [u8]) -> usize {
@@ -1330,7 +1416,10 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         );
         Ok(match report.outcome {
             TxBatchOutcome::Expired { .. } => StopOutput::Stalled {
-                axis: unsent.trailing_zeros() as u8,
+                axis: report.joint_status[..report.dof].iter()
+                    .position(|&status| status == JointHoldStatus::UnheldTxFailed)
+                    .or_else(|| report.joint_status[..report.dof].iter().position(|&status| status == JointHoldStatus::Queued))
+                    .map_or(unsent.trailing_zeros() as u8, |axis| axis as u8),
             },
             _ if unsent != 0 => StopOutput::Deferred {
                 unsent_mask: unsent,

@@ -56,8 +56,8 @@ impl Transport for CountGoalTransport {
 }
 
 #[test]
-fn deferred_feetech_preseed_uses_current_rest_evidence_at_wire_egress() {
-    for moved in [false, true] {
+fn deferred_feetech_preseed_rechecks_rest_and_native_telemetry_at_wire_egress() {
+    for (moved, native_stale) in [(false, false), (true, false), (false, true)] {
         let wire = CountGoalTransport::default();
         let clock = wire.clock.clone();
         let mut driver = FeetechArmDriver::new(wire, vec![1]);
@@ -103,6 +103,16 @@ fn deferred_feetech_preseed_uses_current_rest_evidence_at_wire_egress() {
             rx_remaining: 64,
             tx_remaining: 0,
         });
+        let max_native_age = Duration::from_millis(90);
+        if native_stale {
+            driver.last_feedback_instant[0] = Some(start - Duration::from_millis(60));
+            driver.set_release_schedule(Some(ReleaseSchedule {
+                index: 0, scheduled_at: clock.now(), cutoff: clock.now() + Duration::from_millis(10),
+            }));
+            // A fresh position-only sample cannot renew native telemetry.
+            driver.last_feedback_instant[0] = Some(clock.now());
+            assert!(driver.fresh_joint_states_into(&[0], max_native_age, &mut [JointState::default()]));
+        }
         let result = driver.begin_recovery_preseed(RecoveryPreseedAuthorization {
             inhibit_mask: 1,
             stop_generation: 0,
@@ -120,13 +130,21 @@ fn deferred_feetech_preseed_uses_current_rest_evidence_at_wire_egress() {
             rx_remaining: 64,
             tx_remaining: 3,
         });
+        if native_stale {
+            driver.set_release_schedule(Some(ReleaseSchedule {
+                index: 1, scheduled_at: clock.now(), cutoff: clock.now() + Duration::from_millis(10),
+            }));
+            driver.last_feedback_instant[0] = Some(clock.now());
+            assert!(driver.fresh_joint_positions_into(&[0], max_native_age, &mut [0.0]));
+            assert!(!driver.fresh_joint_states_into(&[0], max_native_age, &mut [JointState::default()]));
+        }
         if moved {
             driver.cached_states[0].position = 0.2;
             driver.last_feedback_instant[0] = Some(clock.now());
             driver.rest_pose_window[0].reset();
         }
         let result = driver.service_post_output();
-        if moved {
+        if moved || native_stale {
             assert!(matches!(result, Err(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))));
             assert_eq!(driver.transport().goals, 0);
             assert!(!driver.rt.pending());

@@ -8,7 +8,8 @@ use crate::transport::Transport;
 
 use super::line_shapes::ExchangeKind;
 use super::line_types::{RxFrame, TxClass};
-use super::rt::PositionAuthority;
+use super::rt::LegacyGoalProof;
+use crate::model::TorqueSampleSource;
 use super::torque_sequence::LENGTHS;
 
 pub(super) fn query_tx_class(register: u8, len: u8) -> TxClass {
@@ -35,8 +36,17 @@ impl<T: Transport> FeetechArmDriver<T> {
         if !frame.attributed || frame.target_index.is_none() { return; }
         let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) else { return };
         self.motor_status[axis] |= frame.error;
-        if !usable || frame.late { return; }
         let shape = (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len);
+        match shape {
+            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
+                self.rt_observe_negative(axis, frame, TorqueSampleSource::PoseRead);
+            }
+            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
+                self.rt_observe_negative(axis, frame, TorqueSampleSource::AncillaryRead);
+            }
+            _ => {}
+        }
+        if !usable || frame.late { return; }
         match shape {
             (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
                 self.rt_apply_pose2_reply(axis, frame.error, [frame.params[0], frame.params[1]], frame.rx_at, Some(at));
@@ -64,7 +74,15 @@ impl<T: Transport> FeetechArmDriver<T> {
     pub(super) fn rt_apply_attributed_frame(&mut self, frame: &RxFrame) {
         if !frame.attributed || frame.target_index.is_none() { return; }
         let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) else { return; };
-        match (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len) {
+        let shape = (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len);
+        let source = match shape {
+            (Some(TxClass::TorqueRead), Some(ExchangeKind::TorqueRead), Some(feetech::REG_TORQUE_ENABLE), len) if LENGTHS.contains(&len) => TorqueSampleSource::TransitionVerify,
+            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => TorqueSampleSource::PoseRead,
+            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead | ExchangeKind::BaselinePositionRead), Some(feetech::REG_PRESENT_POSITION), 8) => TorqueSampleSource::AncillaryRead,
+            _ => TorqueSampleSource::Unknown,
+        };
+        self.rt_observe_negative(axis, frame, source);
+        match shape {
             (Some(TxClass::TorqueRead), Some(ExchangeKind::TorqueRead), Some(feetech::REG_TORQUE_ENABLE), len) if LENGTHS.contains(&len) => {
                 self.rt.torque_status[axis] = frame.error;
                 self.motor_status[axis] = frame.error;
@@ -100,7 +118,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
-    fn rt_apply_ancillary_telemetry(&mut self, axis: usize, frame: &RxFrame) {
+    pub(super) fn rt_apply_ancillary_telemetry(&mut self, axis: usize, frame: &RxFrame) {
         let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
         self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
         self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
@@ -108,8 +126,8 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     fn rt_apply_torque_withdrawal(&mut self, axis: usize, raw: u8) {
-        if raw == 0 { self.rt.position_authority[axis] = PositionAuthority::Unverified; }
-        if raw == 0 && self.reported_enable[axis] == Some(1) {
+        if raw == 0 { self.rt.legacy_goal_proof[axis] = LegacyGoalProof::Unverified; }
+        if raw == 0 && self.reported_enable[axis] == Some(1) && !self.rt.schedule.enabled() {
             self.reported_torque_loss_sample_seq = self.reported_torque_loss_sample_seq.wrapping_add(1).max(1);
         }
         if raw <= 1 && self.reported_enable[axis] == Some(1 - raw) {
@@ -118,7 +136,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
-    fn rt_apply_pose2_reply(&mut self, axis: usize, error: u8, bytes: [u8; 2], rx_at: Instant, req_started_at: Option<Instant>) {
+    pub(super) fn rt_apply_pose2_reply(&mut self, axis: usize, error: u8, bytes: [u8; 2], rx_at: Instant, req_started_at: Option<Instant>) {
         let raw_pos = feetech::decode_present_position(u16::from_le_bytes(bytes));
         let default_calib = feetech::FeetechJointCalib::default();
         let pos_rad = self.config.joints.get(axis).unwrap_or(&default_calib).steps_to_rad(raw_pos);

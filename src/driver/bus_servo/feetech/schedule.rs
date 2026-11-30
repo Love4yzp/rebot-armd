@@ -1,4 +1,4 @@
-//! Dormant Feetech release allocation. A2b will supply authority and trajectory policy.
+//! Feetech release allocation and bounded Line exchanges.
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,9 @@ use super::line_shapes::{
     ClosureOutcome, ExchangeClosure, LineTxOutcome, PumpBudget, TxRequest, WriteClosure,
 };
 use super::line_types::{FenceSources, RxSinkBuf, Tx, TxClass, TxFence};
-use super::table::{INST_SYNC_WRITE, REG_GOAL_POSITION, REG_PRESENT_POSITION, REG_TORQUE_ENABLE};
+use super::table::{INST_SYNC_WRITE, REG_PRESENT_POSITION, REG_TORQUE_ENABLE};
+#[cfg(test)]
+use super::table::REG_GOAL_POSITION;
 
 // Fixed odd groups revisit every 80 ms: nominal oldest ancillary ages at closure
 // are 95.5 ms, 175.5 ms after one omission and 255.5 ms after two (late-goal quarantine).
@@ -22,7 +24,7 @@ const INTAKE_TIME: Duration = Duration::from_micros(500);
 const INTAKE_PROBES: u16 = 4;
 const READ_PROBES: u16 = 17;
 const WRITE_PROBES: u16 = 3;
-const READ_WINDOW: Duration = Duration::from_millis(15);
+pub(super) const READ_WINDOW: Duration = Duration::from_millis(15);
 const AUTH_POSITIVE: Duration = Duration::from_micros(9500);
 const AUTH_CLEAN: Duration = Duration::from_millis(10);
 const GOAL_FROM_QUERY: Duration = Duration::from_micros(14500);
@@ -48,10 +50,12 @@ pub(super) struct Schedule {
     release: Option<ReleaseSchedule>,
     staged: bool,
     last_claim: Option<u64>,
+    enabled: bool,
 }
 
 impl Schedule {
     pub(super) fn stage(&mut self, release: Option<ReleaseSchedule>) {
+        self.enabled |= release.is_some();
         self.staged =
             release.is_some_and(|next| self.release.is_none_or(|prior| next.index >= prior.index));
         self.release = match (self.release, release) {
@@ -63,6 +67,14 @@ impl Schedule {
             (_, Some(next)) if self.staged => Some(next),
             (prior, _) => prior,
         };
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn staged_index(&self) -> Option<u64> {
+        self.release.filter(|_| self.staged).map(|release| release.index)
     }
 
     pub(super) fn claim(&mut self, now: Instant, lane: Lane) -> Option<Slot> {
@@ -92,7 +104,7 @@ impl Schedule {
 
 #[must_use]
 pub(super) struct Slot {
-    index: u64,
+    pub(super) index: u64,
     scheduled_at: Instant,
     cutoff: Instant,
     lane: Lane,
@@ -147,6 +159,7 @@ pub(super) struct WriteResult {
     pub(super) error: Option<BoundedIoError>,
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(super) struct OrdinaryResult {
     pub(super) authority: Option<ReadResult>,
@@ -264,7 +277,7 @@ impl Slot {
         })
     }
 
-    fn write<T: Transport>(
+    pub(super) fn write<T: Transport>(
         &self,
         line: &mut Line<T>,
         goal: Goal<'_>,
@@ -312,6 +325,44 @@ impl Slot {
         Some(WriteResult { tx, closure, error })
     }
 
+    pub(super) fn authority<T: Transport>(
+        &self,
+        line: &mut Line<T>,
+        ids: &[u8],
+        sources: &FenceSources<'_>,
+        fence: &TxFence,
+    ) -> Option<ReadResult> {
+        if self.lane != Lane::Ordinary || fence.expected_stop_stamp.is_none()
+            || !fence.check_estop_pending || !self.intake(line, sources, fence)
+        {
+            return None;
+        }
+        self.read(line, AUTH, ids, self.cutoff, sources, fence)
+    }
+
+    pub(super) fn pose<T: Transport>(
+        &self,
+        line: &mut Line<T>,
+        ids: &[u8],
+        goal_start: Option<Instant>,
+        sources: &FenceSources<'_>,
+        fence: &TxFence,
+    ) -> Option<ReadResult> {
+        self.read(line, POSE, ids, goal_start.unwrap_or(self.cutoff), sources, fence)
+    }
+
+    pub(super) fn goal_start(&self, authority: &ReadResult) -> Option<Instant> {
+        let closure = authority.closure.filter(|_| authority.complete())?;
+        let query_started = authority.tx.started_at;
+        if closure.closed_at > query_started + AUTH_CLEAN {
+            return None;
+        }
+        Some((query_started + GOAL_FROM_QUERY)
+            .min(self.scheduled_at + GOAL_FROM_TICK)
+            .min(self.cutoff - (WRITE_SYSCALL + WRITE_TAIL)))
+    }
+
+    #[cfg(test)]
     /// A positive decision is local to one consumed slot. A2b owns evidence and safety policy.
     pub(super) fn ordinary<'a, T: Transport>(
         self,
@@ -323,10 +374,7 @@ impl Slot {
         decide_goal: impl FnOnce(&ReadResult) -> Option<Goal<'a>>,
     ) -> OrdinaryResult {
         let mut result = OrdinaryResult::default();
-        if self.lane != Lane::Ordinary || fence.expected_stop_stamp.is_none() || !fence.check_estop_pending || !self.intake(line, sources, fence) {
-            return result;
-        }
-        result.authority = self.read(line, AUTH, ids, self.cutoff, sources, fence);
+        result.authority = self.authority(line, ids, sources, fence);
         let Some(authority) = &result.authority else {
             return result;
         };
@@ -353,7 +401,7 @@ impl Slot {
         if line.clock_now() + CLOSE_RESERVE >= pose_start {
             return result;
         }
-        result.pose = self.read(line, POSE, ids, pose_start, sources, fence);
+        result.pose = self.pose(line, ids, grant.then_some(goal_start), sources, fence);
         if let Some(pose) = &result.pose {
             let decision = decide_goal(pose);
             if let Some(mut goal) = decision.filter(|goal| {
@@ -368,6 +416,21 @@ impl Slot {
         result
     }
 
+    pub(super) fn maintenance_read<T: Transport>(
+        &self,
+        line: &mut Line<T>,
+        ids: &[u8],
+        torque_length: Option<u8>,
+        sources: &FenceSources<'_>,
+        fence: &TxFence,
+    ) -> Option<ReadResult> {
+        if self.lane != Lane::Transition || !self.intake(line, sources, fence) {
+            return None;
+        }
+        let spec = torque_length.map_or(POSE, |len| ReadSpec::new(TxClass::TorqueRead, REG_TORQUE_ENABLE, len));
+        self.read(line, spec, ids, self.cutoff, sources, fence)
+    }
+
     pub(super) fn ancillary<T: Transport>(
         self,
         line: &mut Line<T>,
@@ -375,7 +438,7 @@ impl Slot {
         sources: &FenceSources<'_>,
         fence: &TxFence,
     ) -> Option<ReadResult> {
-        if self.lane != Lane::Ancillary || !self.intake(line, sources, fence) {
+        if !matches!(self.lane, Lane::Ancillary | Lane::Transition) || !self.intake(line, sources, fence) {
             return None;
         }
         let group = ((self.index / 2) % 2) as usize;
@@ -400,6 +463,7 @@ fn with_deadline(mut fence: TxFence, deadline: Instant) -> TxFence {
     fence
 }
 
+#[cfg(test)]
 fn combine_fences(read: TxFence, write: TxFence) -> Option<TxFence> {
     fn merge<T: Copy + Eq>(a: Option<T>, b: Option<T>) -> Option<Option<T>> {
         match (a, b) {
@@ -420,6 +484,7 @@ fn combine_fences(read: TxFence, write: TxFence) -> Option<TxFence> {
     })
 }
 
+#[cfg(test)]
 fn goal_matches(goal: &Goal<'_>, ids: &[u8]) -> bool {
     if !matches!(goal.class, TxClass::Motion | TxClass::Hold) {
         return false;

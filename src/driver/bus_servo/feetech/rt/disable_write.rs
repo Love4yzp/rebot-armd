@@ -166,6 +166,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             let Some(gate) = &self.stopped_disable_gate else {
                 return Err(ArmDriverError::TorqueOffWouldDrop);
             };
+            let Some(ancillary_cap) = self.rt_cap_rest_ancillary_deadline(
+                deadline, gate.arm_joint_indices().iter().copied(),
+            ).filter(|&at| self.clock_now() < at) else {
+                return Ok(());
+            };
+            deadline = ancillary_cap;
             for &axis in gate.arm_joint_indices() {
                 let window = &self.rest_pose_window[axis];
                 let mut expire = self.last_feedback_instant[axis]
@@ -232,7 +238,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if mask & (1 << axis) != 0 {
                 self.reported_enable[axis] = None;
                 self.last_enable_confirmed[axis] = None;
-                self.rt.position_authority[axis] = PositionAuthority::Unverified;
+                self.rt.legacy_goal_proof[axis] = LegacyGoalProof::Unverified;
             }
         }
         self.disable_dispatched_mask |= mask;

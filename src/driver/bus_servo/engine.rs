@@ -627,17 +627,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             .collect()
     }
 
-    fn feedback_instants(&self) -> Vec<Option<Instant>> {
-        self.last_feedback_instant.clone()
-    }
+    fn feedback_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
 
-    fn feedback_seqs(&self) -> Vec<u64> {
-        self.feedback_seq.clone()
-    }
+    fn feedback_seqs(&self) -> Vec<u64> { self.feedback_seq.clone() }
 
-    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
-        self.last_feedback_instant.clone()
-    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
 
     fn fresh_joint_positions_into(
         &self,
@@ -671,6 +665,12 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             *slot = s.position;
         }
         true
+    }
+
+    fn fresh_joint_states_with_scratch(
+        &self, joints: &[usize], max_age: Duration, _: &mut Vec<JointState>, out: &mut [JointState],
+    ) -> bool {
+        self.rt_fresh_full_joint_states(joints, max_age, out)
     }
 
     fn is_feedback_valid(&self) -> bool {

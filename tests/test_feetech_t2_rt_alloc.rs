@@ -128,9 +128,15 @@ struct RegisterBus {
     torque_lengths: [u8; 2],
     torque_length_count: usize,
     torque_error: [u8; AXES],
+    position_error: [u8; AXES],
     short_register: Option<u8>,
+    omit_goal_echo: bool,
+    delay_goal_return: Option<Duration>,
     delay_next_torque: Option<Duration>,
     rx_ready_at: Option<Instant>,
+    read_chunk: Option<usize>,
+    scheduled_trace: [(u8, u8, u8, usize); 4],
+    scheduled_trace_len: Option<usize>,
 }
 
 impl RegisterBus {
@@ -161,9 +167,15 @@ impl RegisterBus {
             torque_lengths: [0; 2],
             torque_length_count: 0,
             torque_error: [0; AXES],
+            position_error: [0; AXES],
             short_register: None,
+            omit_goal_echo: false,
+            delay_goal_return: None,
             delay_next_torque: None,
             rx_ready_at: None,
+            read_chunk: None,
+            scheduled_trace: [(0, 0, 0, 0); 4],
+            scheduled_trace_len: None,
         };
         for regs in &mut bus.regs {
             regs[usize::from(REG_PRESENT_POSITION_L)..][..2]
@@ -180,7 +192,11 @@ impl RegisterBus {
     }
 
     fn pull(&mut self, out: &mut [u8]) -> usize {
-        let count = self.used.min(out.len());
+        let read_exchange = self.scheduled_trace_len.is_some_and(|len| {
+            len != 0 && self.scheduled_trace[len - 1].0 == INST_SYNC_READ
+        });
+        let chunk = if read_exchange { self.read_chunk } else { None };
+        let count = self.used.min(out.len()).min(chunk.unwrap_or(usize::MAX));
         out[..count].copy_from_slice(&self.bytes[..count]);
         self.bytes.copy_within(count..self.used, 0);
         self.used -= count;
@@ -225,6 +241,8 @@ impl RegisterBus {
         data[..count].copy_from_slice(&self.regs[axis][usize::from(reg)..][..count]);
         let error = if reg == REG_TORQUE_ENABLE {
             self.torque_error[axis]
+        } else if reg == REG_PRESENT_POSITION {
+            self.position_error[axis]
         } else {
             0
         };
@@ -266,7 +284,9 @@ impl RegisterBus {
 
     fn receive(&mut self, packet: &[u8]) {
         self.sent += 1;
-        if self.echo {
+        let omit_echo = self.omit_goal_echo
+            && packet.get(4..6) == Some(&[INST_SYNC_WRITE, REG_GOAL_POSITION]);
+        if self.echo && !omit_echo {
             self.push(packet);
         }
         let [0xff, 0xff, id, length, op, ..] = *packet else {
@@ -274,6 +294,10 @@ impl RegisterBus {
         };
         assert_eq!(usize::from(length) + 4, packet.len());
         let params = &packet[5..packet.len() - 1];
+        if let Some(next) = self.scheduled_trace_len.as_mut() {
+            self.scheduled_trace[*next] = (op, params[0], params[1], packet.len());
+            *next += 1;
+        }
         assert_eq!(
             calculate_checksum(id, length, op, params),
             packet[packet.len() - 1]
@@ -386,6 +410,11 @@ impl Transport for Bus {
             }
         }
         bus.receive(packet);
+        if packet.get(4..6) == Some(&[INST_SYNC_WRITE, REG_GOAL_POSITION]) {
+            if let Some(delay) = bus.delay_goal_return.take() {
+                self.clock.inner.advance(delay);
+            }
+        }
         Ok(())
     }
 
@@ -429,7 +458,11 @@ impl Transport for Bus {
             return Ok(0);
         }
         wire.rx_ready_at = None;
-        Ok(wire.pull(out))
+        let count = wire.pull(out);
+        if wire.scheduled_trace_len.is_some() && count != 0 {
+            self.clock.inner.advance(Duration::from_micros(count as u64 * 10));
+        }
+        Ok(count)
     }
 
     fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {

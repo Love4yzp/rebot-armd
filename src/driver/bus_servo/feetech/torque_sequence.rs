@@ -124,7 +124,24 @@ impl TorqueSequence {
         };
     }
 
+    pub(super) fn next_grouped_len(&mut self, now: Instant) -> Option<u8> {
+        // Length 10 has a two-axis ceiling. The six-axis transition grid uses
+        // the other shapes, each of which accommodates one complete group.
+        if self.next == LENGTHS.len() - 1 && self.active.is_none() {
+            self.next = 0;
+        }
+        self.next_len(now)
+    }
+
     pub(in crate::driver::bus_servo) fn finish(&mut self) {
+        self.finish_read(false);
+    }
+
+    pub(super) fn finish_grouped(&mut self) {
+        self.finish_read(true);
+    }
+
+    fn finish_read(&mut self, grouped: bool) {
         let Some(read) = self.active.take() else {
             return;
         };
@@ -135,7 +152,7 @@ impl TorqueSequence {
             }
             if let Reply::Matched { state, received_at } = read.replies[axis] {
                 let consecutive = evidence.reads != 0
-                    && evidence.request_seq == self.last_read_seq
+                    && (grouped || evidence.request_seq == self.last_read_seq)
                     && evidence.state == state
                     && self.last_len[axis] != read.len;
                 evidence.state = state;
