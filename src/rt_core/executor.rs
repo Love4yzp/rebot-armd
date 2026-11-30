@@ -325,6 +325,7 @@ fn control_thread_main(
     stop_requests_init: super::urgent::StopRequests,
     closed_bitset_init: Arc<super::requests::actions::ClosedBitset>,
     startup_gate: StartupGate,
+    startup_buffers: startup::StartupBuffers,
     control_stop: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     control_exited_cv: Arc<(Mutex<ControlExitState>, Condvar)>,
@@ -366,6 +367,7 @@ fn control_thread_main(
     // activation, main loop, release tail, and post-loop cleanup) so no unexpected unwind can
     // ever drop an energized or unconfirmed driver (Blocker 3).
     let mut core_slot: Option<Box<SupervisorInner>> = Some(core);
+    let mut startup_buffers = Some(startup_buffers);
     let mut safe_hold_bufs_slot: Option<super::safe_hold::SafeHoldBuffers> = None;
     let mut abort_guard = StartupAbortGuard {
         settled: false,
@@ -399,6 +401,7 @@ fn control_thread_main(
             stop_requests_init,
             closed_bitset_init,
             startup_gate,
+            &mut startup_buffers,
             control_stop,
             exited,
             control_exited_cv,
@@ -536,6 +539,7 @@ fn control_thread_main_inner(
     stop_requests_init: super::urgent::StopRequests,
     closed_bitset_init: Arc<super::requests::actions::ClosedBitset>,
     startup_gate: StartupGate,
+    startup_buffers: &mut Option<startup::StartupBuffers>,
     control_stop: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     control_exited_cv: Arc<(Mutex<ControlExitState>, Condvar)>,
@@ -596,6 +600,7 @@ fn control_thread_main_inner(
     enum StartupStepOutcome {
         Ready {
             payload: Box<StartupReadyPayload>,
+            notices: [String; 3],
             back_obs: ArmObservation,
             mid_obs: ArmObservation,
         },
@@ -757,8 +762,10 @@ fn control_thread_main_inner(
             crate::diagnostics::alloc::time_this_thread();
             stats.alloc_timing_enabled.store(true, Ordering::Release);
         }
+        let startup::StartupBuffers { ready, notices } =
+            startup_buffers.take().expect("reserved startup buffers");
         StartupStepOutcome::Ready {
-            payload: Box::new(StartupReadyPayload {
+            payload: Box::write(ready, StartupReadyPayload {
                 tid: thread::current().id(),
                 staged_motion_cfg,
                 staged_prep_env,
@@ -768,6 +775,7 @@ fn control_thread_main_inner(
                 staged_sched,
                 staged_readiness,
             }),
+            notices,
             back_obs,
             mid_obs,
         }
@@ -811,12 +819,20 @@ fn control_thread_main_inner(
             }
         };
 
-    let (ready_payload, back_obs, mid_obs) = match init_res {
+    if let Some(unused) = startup_buffers.take() {
+        push_offload_no_rt_free(&mut offload_reclaim_tx, OffloadReclaim::Probe(unused.ready));
+        for notice in unused.notices {
+            push_offload_no_rt_free(&mut offload_reclaim_tx, OffloadReclaim::Buf(notice));
+        }
+    }
+
+    let (ready_payload, notices, back_obs, mid_obs) = match init_res {
         Ok(StartupStepOutcome::Ready {
             payload,
+            notices,
             back_obs,
             mid_obs,
-        }) => (payload, back_obs, mid_obs),
+        }) => (payload, notices, back_obs, mid_obs),
         Ok(StartupStepOutcome::Recoverable {
             unsupported_reason,
             msg,
@@ -971,9 +987,17 @@ fn control_thread_main_inner(
         }
     };
 
-    let activated = startup_gate.try_settle_ready(ready_payload).is_ok()
-        && startup_gate.wait_activation();
+    let activated = match startup_gate.try_settle_ready(ready_payload) {
+        Ok(()) => startup_gate.wait_activation(),
+        Err(payload) => {
+            push_offload_no_rt_free(&mut offload_reclaim_tx, OffloadReclaim::Probe(payload));
+            false
+        }
+    };
     if !activated || progress.tripped() {
+        for notice in notices {
+            push_offload_no_rt_free(&mut offload_reclaim_tx, OffloadReclaim::Buf(notice));
+        }
         *startup_settled = true;
         // Caller timed out or failed activation before `OWNER_EXECUTOR` was published:
         // retire warmed observations off-thread (0 RT frees) and keep energized/unknown driver in SAFE-HOLD.
@@ -1004,6 +1028,7 @@ fn control_thread_main_inner(
     }
 
     let stop_requests = engine.stop_requests().clone();
+    let [disconnect_code, disconnect_msg, saturation_msg] = notices;
     let state = ControlState {
         shutdown_committed: false,
         control_stop: Arc::clone(&control_stop),
@@ -1038,9 +1063,9 @@ fn control_thread_main_inner(
         persist_official_untouched,
         publish_timed_out_action,
         next_persist_req: 0,
-        disconnect_code_buf: Some(String::with_capacity(64)),
-        disconnect_msg_buf: Some(String::with_capacity(160)),
-        sat_msg_buf: Some(String::with_capacity(160)),
+        disconnect_code_buf: Some(disconnect_code),
+        disconnect_msg_buf: Some(disconnect_msg),
+        sat_msg_buf: Some(saturation_msg),
         hooks,
     };
 

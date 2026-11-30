@@ -239,6 +239,7 @@ impl ControlState {
                 returned_pending: None,
                 returned_samples: Some(std::mem::take(&mut core.move_samples_spares)),
                 returned_baseline: None,
+                returned_planning: None,
             });
         }
         self.emit_estop_ack_if_advanced(core);
@@ -552,7 +553,8 @@ impl ControlState {
             }
             MaintenanceOp::ShutdownReady => MaintenanceResult::ShutdownReady(core.shutdown_ready()),
             MaintenanceOp::PlanningSnapshot => {
-                MaintenanceResult::PlanningSnapshot(core.planning_snapshot(ctx))
+                let storage = req.planning_storage.expect("reserved planning snapshot storage");
+                MaintenanceResult::PlanningSnapshot(core.planning_snapshot_in(ctx, storage))
             }
             MaintenanceOp::Observation => MaintenanceResult::Observation(Box::new(core.current_observation())),
             MaintenanceOp::ClearFault { expected_epoch } => {
@@ -792,6 +794,7 @@ impl ControlState {
             returned_pending,
             returned_samples,
             returned_baseline,
+            returned_planning: None,
         });
     }
 
@@ -808,13 +811,18 @@ impl ControlState {
 
     pub(super) fn push_maint_reply_or_offload(&mut self, reply: MaintReply) {
         if let Err(rtrb::PushError::Full(reply)) = self.maint_rep_tx.push(reply) {
-            let _ = self.offload_reclaim_tx.push(OffloadReclaim::MaintReply(reply));
+            push_offload_no_rt_free(&mut self.offload_reclaim_tx, OffloadReclaim::MaintReply(reply));
         }
     }
 
     pub(super) fn drain_maintenance_stopped(&mut self) {
         if let Some(reply) = self.pending_maint_reply.take() {
+            let mut returned_planning = reply.returned_planning;
             let (result, returned_pending) = match reply.result {
+                MaintenanceResult::PlanningSnapshot(snapshot) => {
+                    returned_planning = Some(snapshot);
+                    (MaintenanceResult::Stopped, reply.returned_pending)
+                }
                 MaintenanceResult::BaselineTaken(taken) if !taken.moves.is_empty() => {
                     (MaintenanceResult::Stopped, Some(taken.moves))
                 }
@@ -835,6 +843,7 @@ impl ControlState {
                 returned_pending,
                 returned_samples: reply.returned_samples,
                 returned_baseline: reply.returned_baseline,
+                returned_planning,
             });
         }
         while let Ok(req) = self.maint_req_rx.pop() {
@@ -871,6 +880,7 @@ impl ControlState {
                 returned_pending,
                 returned_samples,
                 returned_baseline,
+                returned_planning: req.planning_storage,
             });
         }
     }

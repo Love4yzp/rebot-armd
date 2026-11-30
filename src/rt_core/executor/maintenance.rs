@@ -154,6 +154,17 @@ pub enum MaintenanceResult {
 pub(super) struct MaintRequest {
     pub(super) id: u64,
     pub(super) op: MaintenanceOp,
+    pub(super) planning_storage: Option<PlanningSnapshot>,
+}
+
+impl MaintRequest {
+    pub(super) fn new(id: u64, op: MaintenanceOp) -> Self {
+        // Executor admission bounds DOF to MAX_DOF and topology is fixed while it owns the arm.
+        let planning_storage = matches!(op, MaintenanceOp::PlanningSnapshot).then(|| {
+            PlanningSnapshot::with_joint_capacity(Instant::now(), super::mailbox::MAX_DOF)
+        });
+        Self { id, op, planning_storage }
+    }
 }
 
 pub(super) struct MaintReply {
@@ -165,6 +176,7 @@ pub(super) struct MaintReply {
     pub(super) returned_pending: Option<Vec<crate::gripper_baseline::MoveRecord>>,
     pub(super) returned_samples: Option<Vec<crate::gripper_baseline::MoveSamples>>,
     pub(super) returned_baseline: Option<crate::gripper_baseline::FreeTorqueBaseline>,
+    pub(super) returned_planning: Option<PlanningSnapshot>,
 }
 
 pub(super) enum MaintWaiter {
@@ -205,6 +217,7 @@ impl MaintClientInner {
             drop(reply.returned_pending);
             drop(reply.returned_samples);
             drop(reply.returned_baseline);
+            drop(reply.returned_planning);
             if let Some(waiter) = self.waiters.remove(&reply.id) {
                 let res = match reply.result {
                     MaintenanceResult::Stopped | MaintenanceResult::StoppedWithConfig(_)
@@ -328,7 +341,7 @@ impl MaintClient {
             }
             let id = g.next_id;
             g.next_id += 1;
-            if g.req_tx.push(MaintRequest { id, op }).is_err() {
+            if g.req_tx.push(MaintRequest::new(id, op)).is_err() {
                 return Err(OwnerError::QueueFull);
             }
             g.in_flight += 1;
@@ -397,7 +410,7 @@ impl MaintClient {
             }
             let id = g.next_id;
             g.next_id += 1;
-            if g.req_tx.push(MaintRequest { id, op }).is_err() {
+            if g.req_tx.push(MaintRequest::new(id, op)).is_err() {
                 return Err(OwnerError::QueueFull);
             }
             g.in_flight += 1;
@@ -445,7 +458,7 @@ impl MaintClient {
             }
             let id = g.next_id;
             g.next_id += 1;
-            if let Err(rtrb::PushError::Full(req)) = g.req_tx.push(MaintRequest { id, op }) {
+            if let Err(rtrb::PushError::Full(req)) = g.req_tx.push(MaintRequest::new(id, op)) {
                 return Err((req.op, OwnerError::QueueFull));
             }
             g.in_flight += 1;

@@ -16,6 +16,12 @@ pub(crate) struct StartupReadyPayload {
     pub(crate) staged_readiness: Option<sched::RtReadiness>,
 }
 
+/// Allocated by the spawner before transferring ownership to the control thread.
+pub(super) struct StartupBuffers {
+    pub(super) ready: Box<std::mem::MaybeUninit<StartupReadyPayload>>,
+    pub(super) notices: [String; 3],
+}
+
 /// Typed startup error preserving `503 UNSUPPORTED_RT_DRIVER` and untouched Legacy core rollback
 /// vs fatal `OWNER_FAILED` / detached SAFE-HOLD transitions.
 pub(crate) enum SpawnExecutorError {
@@ -281,6 +287,14 @@ pub(crate) fn spawn_executor(
         let spawn_res = if hooks.fail_control_spawn {
             Err(std::io::Error::other("simulated armd-control spawn failure"))
         } else {
+            let startup_buffers = StartupBuffers {
+                ready: Box::new_uninit(),
+                notices: [
+                    String::with_capacity(64),
+                    String::with_capacity(160),
+                    String::with_capacity(160),
+                ],
+            };
             thread::Builder::new().name("armd-control".into()).spawn(move || {
                 let _control_thread_guard = ControlThreadGuard::enter();
                 let _lock_counter_guard =
@@ -303,6 +317,7 @@ pub(crate) fn spawn_executor(
                     stop_requests_ctrl,
                     closed_bitset_ctrl,
                     startup_gate_ctrl,
+                    startup_buffers,
                     control_stop,
                     exited,
                     control_exited_cv,
@@ -366,9 +381,15 @@ pub(crate) fn spawn_executor(
         let hold = safe_hold_ctrl.clone();
         let estop = estop_state_caller.clone();
         let fence = internal_fault_lane.clone();
+        // Startup can detach before installing the dispatcher, and the dispatcher can
+        // close before the writer exits. Keep the entire off-thread endpoint bundle alive
+        // through WriterExit so the writer cannot drop the last side of any of these rings.
+        // A detached SAFE-HOLD retains the bounded ring contents until writer exit.
+        let mut writer_endpoints = Some(Arc::clone(&sinks));
         let mut hung_since = None;
         stats.spawn_monitor_with(move || {
             if hold.progress.finished.load(Ordering::Acquire) {
+                drop(writer_endpoints.take());
                 return true;
             }
             if hold.progress.poll(&estop, &fence) {

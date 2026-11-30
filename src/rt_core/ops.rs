@@ -36,6 +36,7 @@ use crate::supervisor::{ArmError, SupervisorInner};
 
 mod release_accounting;
 mod outcome;
+mod planning_snapshot;
 pub use outcome::{outcome_of, TERMINAL_CODES};
 
 /// Proof that an authorized core operation committed the command of one request; required
@@ -1454,20 +1455,7 @@ impl CoreOps for SupervisorInner {
     }
 
     fn planning_snapshot(&self, ctx: &CommitCtx) -> PlanningSnapshot {
-        PlanningSnapshot {
-            arm: self.core.id(),
-            published_seq: self.core.published_seq(),
-            authority: self.authority(ctx),
-            measured: self.measured_positions.clone(),
-            commanded: self.commanded_positions.clone(),
-            feedback_instants: self.core.feedback().instants().to_vec(),
-            feedback_seqs: self.core.feedback().seqs().to_vec(),
-            feedback_queue_bounds: self.joint_feedback_queue_bounds.clone(),
-            residual_torques: self.residual_torques,
-            motion_active: self.active_trajectory.is_some(),
-            config_inhibited: self.core.motion_inhibited_by_config(),
-            taken_at: ctx.now,
-        }
+        self.planning_snapshot_in(ctx, PlanningSnapshot::with_joint_capacity(ctx.now, self.config.dof))
     }
 
     fn commit_primitive(&mut self, d: &Descriptor, primitive: &Primitive, ctx: &CommitCtx) -> Result<Committed, &'static str> {
