@@ -107,7 +107,7 @@ fn init_parses_armd_owner_and_omits_when_unset() {
         .find(|i| i["key"] == "armd_owner")
         .expect("rebot-teleop.json arm group must declare armd_owner");
     assert_eq!(item["default"], "auto");
-    assert_eq!(item["options"], serde_json::json!(["auto", "legacy", "executor"]));
+    assert_eq!(item["options"], serde_json::json!(["auto", "executor"]));
 }
 
 #[cfg(unix)]
