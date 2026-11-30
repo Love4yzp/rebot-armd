@@ -52,6 +52,7 @@ use writer::Writer;
 
 use crate::driver::RtWriterState;
 
+mod connect;
 mod protocol;
 pub use protocol::{SimCommand, SimMode, SimState, SimTarget, parse_state};
 use protocol::{connect_state, PROTOCOL_VERSION, StateError, StateStamp, UPDATE_PEER, decode_state};
@@ -245,134 +246,6 @@ pub struct SimArmDriver {
 }
 
 impl SimArmDriver {
-    /// Connect to the simulator at `addr` (`udp://host:port` or `host:port`).
-    pub fn connect(addr: &str, dof: usize) -> std::io::Result<Self> {
-        Self::connect_inner(resolve(addr)?, dof, None)
-    }
-
-    /// Acquire custody of the resolved peer before opening the UDP socket.
-    pub fn connect_locked(
-        addr: &str,
-        dof: usize,
-        lock_peer: impl FnOnce(SocketAddr) -> std::io::Result<std::fs::File>,
-    ) -> std::io::Result<Self> {
-        let peer = resolve(addr)?;
-        Self::connect_inner(peer, dof, Some(lock_peer(peer)?))
-    }
-
-    fn connect_inner(
-        peer: SocketAddr,
-        dof: usize,
-        lock: Option<std::fs::File>,
-    ) -> std::io::Result<Self> {
-        let bind: SocketAddr = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }.parse().expect("literal");
-        let socket = UdpSocket::bind(bind)?;
-        socket.connect(peer)?;
-        let bootstrap = connect_state(&socket, dof)?;
-        let writer_session = bootstrap.session;
-        let writer_id = bootstrap.writer_id;
-        socket.set_read_timeout(Some(Duration::from_millis(10)))?;
-        let shared = Arc::new(Mutex::new(Shared {
-            latest: Some(bootstrap),
-            received_at: Some(Instant::now()),
-            enable_ack_at: None,
-            continuity_epoch: 1,
-            incompatible: false,
-        }));
-        let rejected = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = Arc::new(Writer::default());
-        let rx_keepalives_sent = Arc::new(AtomicU64::new(0));
-        let last_send_ms = Arc::new(AtomicU64::new(0));
-        let epoch = Instant::now();
-        let keepalive_bytes = serde_json::to_vec(&SimCommand {
-            v: PROTOCOL_VERSION,
-            kind: "poll".into(),
-            seq: 0,
-            session: None,
-            writer_id: None,
-            enable: None,
-            targets: None,
-        })
-        .expect("serialisable");
-        let thread = {
-            let (socket, shared, rejected, stop, writer, rx_keepalives_sent, last_send_ms, keepalive) = (
-                socket.try_clone()?,
-                shared.clone(),
-                rejected.clone(),
-                stop.clone(),
-                writer.clone(),
-                rx_keepalives_sent.clone(),
-                last_send_ms.clone(),
-                keepalive_bytes.clone(),
-            );
-            std::thread::Builder::new().name("armd-sim-rx".into()).spawn(move || {
-                receiver_loop(
-                    socket,
-                    dof,
-                    shared,
-                    rejected,
-                    stop,
-                    writer,
-                    rx_keepalives_sent,
-                    last_send_ms,
-                    epoch,
-                    keepalive,
-                )
-            })?
-        };
-        Ok(Self {
-            socket, dof, shared, rejected, stop, writer, rx_keepalives_sent,
-            owner_keepalives_sent: 0, last_send_ms, epoch, thread: Some(thread),
-            seq: 0, enable_requested: false, enable_seq: 0, writer_session, writer_id,
-            modes: vec![JointMode::Position; dof],
-            modes_uncertain: false,
-            cached: vec![JointState::default(); dof],
-            cached_loads: vec![0.0; dof],
-            cached_torques: vec![0.0; dof],
-            cached_ack: 0,
-            cached_enabled: false,
-            cached_received_at: None,
-            cached_continuity_epoch: 0,
-            cached_stamp: None,
-            cached_incompatible: false,
-            cmd_targets: Vec::with_capacity(dof),
-            cmd_hold_targets: Vec::with_capacity(dof),
-            tx_buf: Vec::with_capacity(1024),
-            keepalive_bytes,
-            load_only_feedback: false,
-            zero_offsets: Some(vec![0.0; dof]),
-            torque_hs: None,
-            abort_flag: None,
-            estop_state: None,
-            estop_gate: None,
-            stopped_disable_gate: None,
-            tx_release_deadline: None,
-            release: None,
-            safe_hold_release_affected: 0,
-            startup_hold_modes: [None; crate::rt_core::mailbox::MAX_DOF],
-            startup_hold_tx: None,
-            startup_hold_tracking: false,
-            control_release_seq: None,
-            release_tx_attempts: 0,
-            release_tx_limit: None,
-            stop_unsent_since: [None; crate::rt_core::mailbox::MAX_DOF],
-            #[cfg(any(test, feature = "testing"))]
-            test_next_datagram_outcome: None,
-            #[cfg(feature = "testing")]
-            test_owner_send_attempts: 0,
-            before_send_hook: None,
-            #[cfg(test)]
-            test_clock: None,
-            #[cfg(test)]
-            at_socket_send_hook: None,
-            last_shadow_sample: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            shadow_staging: crate::torque::shadow::ShadowDriverStaging::new(false),
-            _startup_lock: lock,
-        })
-    }
-
     pub fn with_load_only_feedback(mut self, enabled: bool) -> Self {
         self.load_only_feedback = enabled;
         self
