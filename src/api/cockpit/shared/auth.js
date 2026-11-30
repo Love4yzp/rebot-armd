@@ -160,6 +160,7 @@ function opSyncSocket(token) {
 // minutes left in the operator session, null when unknown or locked
 const opLeftMin = () => (S.auth.role === 'operator' && S.auth.expiresAt ? Math.max(0, Math.ceil((S.auth.expiresAt - Date.now()) / 60000)) : null);
 function renderOpBadge() {
+  if (typeof renderSafeHoldRelease === 'function') renderSafeHoldRelease();
   const b = $('btn-op');
   document.body.classList.toggle('op-locked', opLocked());
   if (!b) return;

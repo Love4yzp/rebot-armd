@@ -250,6 +250,9 @@ impl Drop for ArmSupervisor {
                             std::mem::forget(drv);
                         } else {
                             drop(drv);
+                            if sh_thread.operator_release_confirmed() {
+                                sh_thread.mark_operator_release_closed();
+                            }
                         }
                     })
             };
@@ -274,6 +277,9 @@ impl Drop for ArmSupervisor {
                         std::mem::forget(drv);
                     } else {
                         drop(drv);
+                        if sh_ctrl.operator_release_confirmed() {
+                            sh_ctrl.mark_operator_release_closed();
+                        }
                     }
                 }
             }

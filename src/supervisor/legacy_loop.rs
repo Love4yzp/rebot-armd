@@ -129,6 +129,10 @@ impl ArmSupervisor {
                 Instant::now,
                 std::thread::sleep,
             );
+            drop(drv);
+            if safe_hold_ctrl.operator_release_confirmed() {
+                safe_hold_ctrl.mark_operator_release_closed();
+            }
             return;
         }
         {
@@ -268,6 +272,9 @@ impl ArmSupervisor {
                     std::thread::sleep,
                 );
                 drop(drv);
+                if safe_hold_ctrl.operator_release_confirmed() {
+                    safe_hold_ctrl.mark_operator_release_closed();
+                }
             } else if panicked {
                 safe_hold_ctrl.mark_exited();
             }

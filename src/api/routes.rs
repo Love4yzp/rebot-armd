@@ -428,6 +428,7 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(GET    "/api/v1/safety/describe",           rest::get_safety_describe,          ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/poses",                     rest::get_poses,                    ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   "/api/v1/safety/e_stop",             rest::safety_e_stop,                ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/safety/safe_hold_release",  rest::safety_safe_hold_release,     OwnerAgnostic,   Required,  None,              Allowed, Allowed),
     rr!(POST   "/api/v1/safety/clear_fault",        rest::safety_clear_fault,           ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),
     rr!(POST   "/api/v1/dataset/record/start",      rest::dataset_record_start,         ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(POST   "/api/v1/dataset/record/save",       rest::dataset_record_save,          ExecutorRequest, Required,  None,              Fenced, Fenced),
@@ -826,7 +827,7 @@ mod tests {
             let expected = if route.spec.fault == FaultAvailability::Allowed
                 && (route.method == RestMethod::Get
                     || route.template.starts_with("/api/v1/auth/")
-                    || route.template == "/api/v1/safety/e_stop")
+                    || matches!(route.template, "/api/v1/safety/e_stop" | "/api/v1/safety/safe_hold_release"))
             {
                 SafeHoldAvailability::Allowed
             } else {
@@ -844,6 +845,46 @@ mod tests {
             assert_eq!(route.route_spec().safe_hold, expected, "{:?}", route.key);
         }
         assert!(resolve_rest(&Method::POST, "/api/v1/motion/stop").is_none());
+    }
+
+    #[tokio::test]
+    async fn safe_hold_release_requires_a_pin_session_without_a_lease() {
+        use tower::ServiceExt;
+
+        let path = "/api/v1/safety/safe_hold_release";
+        let spec = lookup(RouteKey::rest(RestMethod::Post, path)).unwrap();
+        assert_eq!(spec.operator, OperatorPolicy::Required);
+        assert_eq!(spec.lease, LeasePolicy::None);
+        let supervisor = Arc::new(ArmSupervisor::new(crate::model::ArmConfig::rebot_dm()));
+        let detector = proxy::DetectorUpstream::parse("http://127.0.0.1:1").unwrap();
+        let auth = crate::auth::OperatorAuth::enforced("123456", 1800);
+        let (token, _) = auth.unlock("123456").unwrap();
+        let request = |token: Option<&str>| {
+            let mut request = Request::post(path);
+            if let Some(token) = token {
+                request = request.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            request.body(Body::empty()).unwrap()
+        };
+
+        let enforced = super::super::create_router_with_detector(supervisor.clone(), detector.clone(), auth);
+        let disabled = super::super::create_router_with_detector(
+            supervisor,
+            detector,
+            crate::auth::OperatorAuth::disabled(),
+        );
+        for router in [enforced.clone(), disabled] {
+            let response = router.oneshot(request(None)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], "OPERATOR_REQUIRED");
+        }
+
+        let response = enforced.oneshot(request(Some(&token))).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "unavailable");
     }
 
     use super::*;

@@ -938,6 +938,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok::<_, String>(started)
     }));
     let mut shutdown_during_startup = false;
+    let (release_server_stop, mut release_server_shutdown) = tokio::sync::oneshot::channel();
     let start_server = || {
         info!("armd API server listening on http://{}", listener.local_addr()?);
         let router = create_router_with_auth(supervisor.clone(), operator_auth);
@@ -946,6 +947,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(async move {
+                let _ = (&mut release_server_shutdown).await;
+            })
             .await
         }))
     };
@@ -989,11 +993,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut detached_safe_hold_sig_seen = false;
     let late_startup_close = supervisor.wait_for_late_startup_close();
     tokio::pin!(late_startup_close);
+    let release_close = supervisor.wait_for_safe_hold_release_close();
+    tokio::pin!(release_close);
     loop {
         if shutdown_during_startup {
             shutdown_during_startup = false;
         } else {
             tokio::select! {
+                _ = &mut release_close => {
+                    info!("released from SAFE-HOLD at verified rest by operator");
+                    let _ = release_server_stop.send(());
+                    if !server_finished {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut server_handle).await;
+                    }
+                    return Ok(());
+                }
                 _ = &mut late_startup_close => {
                     server_handle.abort();
                     info!("Startup writer closed the confirmed-disarmed transport; exiting");

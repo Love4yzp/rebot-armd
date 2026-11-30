@@ -1,5 +1,6 @@
 use super::*;
 use crate::driver::rt_contract::{TorqueEvidence, TorqueReg};
+use crate::driver::RestPoseGateStatus;
 use std::cell::UnsafeCell;
 use std::sync::atomic::AtomicUsize;
 
@@ -23,6 +24,10 @@ pub(crate) struct SafeHoldSample {
     pub stop_applied: u64,
     pub estop_applied: u64,
     pub hold_tail_max: Duration,
+    pub allow_position_only_rest: bool,
+    pub rest_pose_gate: Option<RestPoseGateStatus>,
+    pub release_refusal: Option<OperatorReleaseStatus>,
+    pub rest_valid_until: Option<Instant>,
 }
 
 impl SafeHoldSample {
@@ -217,6 +222,15 @@ impl SafeHoldBuffers {
             stop_applied: 0,
             estop_applied: 0,
             hold_tail_max: Duration::ZERO,
+            allow_position_only_rest: !capabilities.velocity_feedback
+                && drv.rt_ext().is_some_and(|ext| ext.doc_based_unqualified()),
+            rest_pose_gate: (!self
+                .estop_state
+                .as_ref()
+                .is_some_and(|estop| estop.release_dispatching()))
+            .then(|| drv.rest_pose_gate_status()),
+            release_refusal: Some(OperatorReleaseStatus::StaleFeedback),
+            rest_valid_until: None,
         }
     }
 }

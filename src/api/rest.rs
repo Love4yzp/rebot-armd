@@ -527,6 +527,9 @@ pub struct OwnerStatusResponse {
     pub startup_notice: Option<&'static str>,
     pub safe_hold_state: &'static str,
     pub safe_hold_reason: Option<&'static str>,
+    /// "available" or the current refusal code while SAFE-HOLD owns the driver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safe_hold_release: Option<&'static str>,
     pub hold_unconfirmed: bool,
     pub bus_loss_latched: bool,
     pub thermal_state: &'static str,
@@ -602,6 +605,9 @@ pub async fn get_owner_status(
             "inactive"
         },
         safe_hold_reason: if writer_hung { Some("writer_hung") } else { hold_reason },
+        safe_hold_release: detached.then(|| {
+            supervisor.safe_hold_release_unavailable().unwrap_or("available")
+        }),
         hold_unconfirmed: writer_hung || hold.holding_unconfirmed()
             || starting_writer.as_ref().is_some_and(|progress| progress.hold_unconfirmed()),
         bus_loss_latched: hold.bus_loss_latched(),
@@ -821,6 +827,21 @@ pub async fn safety_e_stop(
         epoch_id: ack.epoch,
     })
     .into_response())
+}
+
+/// POST /api/v1/safety/safe_hold_release
+pub async fn safety_safe_hold_release(
+    State(supervisor): State<Arc<ArmSupervisor>>,
+    axum::Extension(auth): axum::Extension<crate::auth::OperatorAuth>,
+    headers: axum::http::HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    let token = crate::auth::OperatorAuth::extract_token(&headers);
+    let grant = auth.operator_grant(token.as_deref());
+    if !grant.is_valid_at(std::time::Instant::now(), true) {
+        return Err(ApiError::operator_required("/api/v1/safety/safe_hold_release"));
+    }
+    supervisor.safe_hold_release(grant).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /api/v1/safety/clear_fault

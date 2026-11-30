@@ -938,6 +938,56 @@ function syncLegacyOnlyControls() {
 }
 let ownerDiagRetryTimer = null;
 let ownerDiagInflight = false;
+let safeHoldReleasePending = false;
+const safeHoldReleasePath = '/api/v1/safety/safe_hold_release';
+
+function safeHoldReleaseState() {
+  const diag = S.ownerDiag;
+  if (diag?.effective_owner !== effectiveOwnerState().owner) return null;
+  return diag?.safe_hold_release || null;
+}
+
+function safeHoldReleaseMessage(status) {
+  const key = 'owner.release.' + status;
+  const message = t(key);
+  return message === key ? t('owner.release.unavailable') : message;
+}
+
+function renderSafeHoldRelease() {
+  const button = $('owner-release');
+  const hint = $('owner-release-status');
+  if (!button || !hint) return;
+  let status = safeHoldReleaseState();
+  if (status && safeHoldReleasePending) status = 'pending';
+  if (status === 'available') {
+    if (!S.auth.enforced) status = 'auth_unconfigured';
+    else if (S.auth.role !== 'operator' || (S.auth.expiresAt && Date.now() >= S.auth.expiresAt)) status = 'auth_required';
+  }
+  button.hidden = status !== 'available';
+  hint.hidden = status === null;
+  setText(hint, status ? safeHoldReleaseMessage(status) + ' ' + t('owner.release.other_exits') : '');
+}
+
+async function requestSafeHoldRelease() {
+  const button = $('owner-release');
+  if (!button || button.hidden || safeHoldReleasePending) return;
+  safeHoldReleasePending = true;
+  renderSafeHoldRelease();
+  try {
+    await api(safeHoldReleasePath, undefined, { quiet: true });
+    if (safeHoldReleaseState()) S.ownerDiag.safe_hold_release = 'released';
+  } catch (err) {
+    const code = err.code === 'OPERATOR_REQUIRED' ? 'auth_required' : err.code || 'delivery_unknown';
+    toast(safeHoldReleaseMessage(code), 'warn');
+    if (safeHoldReleaseState()) S.ownerDiag.safe_hold_release = code;
+    if (code === 'auth_required' && typeof opRefused === 'function') opRefused();
+    loadOwnerDiagnostics();
+  } finally {
+    safeHoldReleasePending = false;
+    renderSafeHoldRelease();
+  }
+}
+
 function scheduleOwnerDiagRetry(delayMs = 3000) {
   if (typeof setTimeout !== 'function' || ownerDiagRetryTimer) return;
   ownerDiagRetryTimer = setTimeout(() => { ownerDiagRetryTimer = null; loadOwnerDiagnostics(); }, delayMs);
@@ -966,6 +1016,7 @@ async function loadOwnerDiagnostics() {
         detached_safe_hold: !!d.detached_safe_hold,
         writer_hung: !!d.writer_hung,
         writer_exited: d.safe_hold_state === 'exited',
+        safe_hold_release: typeof d.safe_hold_release === 'string' ? d.safe_hold_release : null,
         legacy_only_routes: nextRoutes,
       };
       renderOwnerStatus();
@@ -977,10 +1028,14 @@ async function loadOwnerDiagnostics() {
         if (typeof gtRender === 'function' && $('gtool') && !$('gtool').hidden) gtRender();
         if (typeof cwRender === 'function' && typeof CWZ !== 'undefined' && CWZ.open) cwRender();
       }
-      if (S.ownerDiag.effective_owner !== 'legacy') {
+      if (S.ownerDiag.effective_owner !== 'legacy' || S.ownerDiag.safe_hold_release) {
         scheduleOwnerDiagRetry(2000);
       }
     } else {
+      if (safeHoldReleaseState() === 'available') {
+        S.ownerDiag.safe_hold_release = 'unavailable';
+        renderSafeHoldRelease();
+      }
       scheduleOwnerDiagRetry(2000);
     }
   } finally {
@@ -1023,7 +1078,14 @@ function renderOwnerStatus() {
       banner.setAttribute('role', 'alert');
       setText($('owner-banner-title'), t('owner.banner.failed.title'));
       const subKey = (detachedSafeHold || reason === 'startup_failed_detached_safe_hold') ? 'owner.banner.failed.sub' : 'owner.banner.failed.sub_generic';
-      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }) + ' ' + t('owner.shutdown.warning'));
+      const shutdown = safeHoldReleaseState() ? '' : ' ' + t('owner.shutdown.warning');
+      setText($('owner-banner-sub'), t(subKey, { reason: reasonTxt }) + shutdown);
+    } else if (safeHoldReleaseState()) {
+      banner.hidden = false;
+      setCls(banner, 'owner-banner is-danger');
+      banner.setAttribute('role', 'alert');
+      setText($('owner-banner-title'), t('owner.release.title'));
+      setText($('owner-banner-sub'), '');
     } else if (transferring) {
       banner.hidden = false;
       setCls(banner, 'owner-banner');
@@ -1041,8 +1103,10 @@ function renderOwnerStatus() {
       banner.hidden = true;
     }
   }
+  renderSafeHoldRelease();
   syncLegacyOnlyControls();
 }
+if ($('owner-release')) $('owner-release').addEventListener('click', requestSafeHoldRelease);
 if ($('owner-badge')) $('owner-badge').addEventListener('click', () => {
   const badge = $('owner-badge');
   if (badge && badge.title) toast(badge.title, badge.classList.contains('is-warn') ? 'warn' : 'info');

@@ -30,6 +30,8 @@ struct Feedback {
     held_position: AtomicU32,
     held_mask: AtomicU32,
     hold_connection: AtomicU32,
+    disable_frames: AtomicU32,
+    pause_release_confirmation: AtomicBool,
 }
 
 struct ScriptedTransport {
@@ -71,6 +73,7 @@ impl ArmDriver for Driver {
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             enable_feedback: true,
+            velocity_feedback: true,
             ..Default::default()
         }
     }
@@ -171,6 +174,31 @@ impl ArmDriver for Driver {
         Ok(())
     }
 
+    fn safe_hold_release_affected_mask(&self) -> u64 {
+        (1u64 << self.shared.disable_frames.load(Ordering::Relaxed)) - 1
+    }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &armd::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        _: Instant,
+        _: Instant,
+    ) -> Result<armd::driver::TorqueProgress, ArmDriverError> {
+        // Exercise the actual authorization and submission boundary through the same
+        // transport helper used by the production adapters.
+        armd::driver::rt_contract::testing::submit_release_for_testing(estop, || {
+            for _ in 0..6 {
+                self.transport.record_write();
+                self.shared.disable_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            while self.shared.pause_release_confirmation.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.enabled = false;
+            armd::driver::TorqueProgress::Done(armd::driver::TorqueOutcome::Confirmed)
+        })
+    }
+
     fn probe_hardware_disarmed_until(&mut self, _: Instant) -> bool {
         self.shared.disarm_probes.fetch_add(1, Ordering::Relaxed);
         false
@@ -212,6 +240,10 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 }
 
 fn fixture_driver(energized: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>) {
+    fixture_driver_with_config(energized, ArmConfig::default())
+}
+
+fn fixture_driver_with_config(energized: bool, config: ArmConfig) -> (Arc<ArmSupervisor>, Arc<Feedback>) {
     let shared = Arc::new(Feedback {
         position: AtomicU32::new(0.25f32.to_bits()),
         paused: AtomicBool::new(false),
@@ -226,9 +258,11 @@ fn fixture_driver(energized: bool) -> (Arc<ArmSupervisor>, Arc<Feedback>) {
         held_position: AtomicU32::new(0),
         held_mask: AtomicU32::new(0),
         hold_connection: AtomicU32::new(0),
+        disable_frames: AtomicU32::new(0),
+        pause_release_confirmation: AtomicBool::new(false),
     });
     let supervisor = Arc::new(
-        ArmSupervisor::new(ArmConfig::default()).with_driver(Box::new(Driver {
+        ArmSupervisor::new(config).with_driver(Box::new(Driver {
             shared: shared.clone(),
             transport: ScriptedTransport::open(shared.clone()),
             enabled: energized,
@@ -574,4 +608,56 @@ async fn safe_hold_writer_watchdog_reports_a_startup_stall_before_readiness_time
     assert!(supervisor.test_estop_latched());
     assert_eq!(shared.foreign_writes.load(Ordering::Acquire), 0);
     shutdown(&supervisor, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_hold_release_post_confirms_then_closes_the_original_transport() {
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    let mut profile = ArmConfig::default();
+    profile.home_positions[0] = 0.25;
+    let mut rest = armd::model::RestingPosePolicy::rebot_dm();
+    rest.support_torque_limits.clear();
+    rest.joint_max_velocities.truncate(profile.dof);
+    profile.resting_pose = Some(rest);
+    let (supervisor, trace) = fixture_driver_with_config(true, profile);
+    let mut config = ExecutorConfig::for_tests(Duration::from_millis(10));
+    config.panic_policy = PanicPolicy::StopExecutor;
+    let startup = supervisor.start_executor_with_hooks(
+        config, PersistTestHooks { panic_in_startup_setup: true, ..Default::default() },
+    ).await;
+    assert!(startup.is_err());
+    until(|| supervisor.is_detached_safe_hold_active() && supervisor.active_safe_hold_control().ticks() >= 2).await;
+    assert_eq!(trace.transport_closes.load(Ordering::Acquire), 0);
+
+    let auth = armd::auth::OperatorAuth::enforced("123456", 60);
+    let (token, _) = auth.unlock("123456").unwrap();
+    let router = armd::api::create_router_with_auth(supervisor.clone(), auth);
+    let request = Request::post("/api/v1/safety/safe_hold_release")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty()).unwrap();
+    trace.pause_release_confirmation.store(true, Ordering::Release);
+    let mut response = tokio::spawn(router.oneshot(request));
+    let control = supervisor.active_safe_hold_control();
+    until(|| trace.disable_frames.load(Ordering::Acquire) == 6 && control.writer_hung()).await;
+    let while_hung = tokio::time::timeout(Duration::from_millis(20), &mut response).await;
+    trace.pause_release_confirmation.store(false, Ordering::Release);
+    assert!(while_hung.is_err(), "Release must await confirmation after submitted disable");
+    let response = tokio::time::timeout(Duration::from_secs(2), response)
+        .await.unwrap().unwrap().unwrap();
+    if response.status() != StatusCode::NO_CONTENT {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        panic!("Release response {status}: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(trace.disable_frames.load(Ordering::Acquire), 6);
+    assert_eq!(trace.transport_opens.load(Ordering::Acquire), 1);
+    assert_eq!(trace.transport_closes.load(Ordering::Acquire), 1);
+    assert_eq!(trace.foreign_writes.load(Ordering::Acquire), 0);
+    assert!(supervisor.estop_state.is_latched());
+    tokio::time::timeout(Duration::from_secs(1), supervisor.wait_for_safe_hold_release_close()).await.unwrap();
+    let writes_at_close = trace.writes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    assert_eq!(trace.writes.load(Ordering::Acquire), writes_at_close);
 }

@@ -33,6 +33,9 @@ use crate::supervisor::{
 };
 
 mod endpoint;
+mod operator_release;
+pub(crate) use operator_release::OperatorReleaseStatus;
+use operator_release::{OperatorRelease, OperatorReleaseMailbox};
 pub(crate) use endpoint::SafeHoldSample;
 
 struct SafeHoldDriverRelease<'a> {
@@ -80,6 +83,7 @@ pub struct SafeHoldControl {
     pub(crate) progress: std::sync::Arc<super::writer_monitor::WriterProgress>,
     pub(crate) starting_writer: arc_swap::ArcSwapOption<super::writer_monitor::WriterProgress>,
     pub(crate) endpoint: endpoint::SafeHoldEndpoint,
+    operator_release: OperatorReleaseMailbox,
     epoch: Instant,
     active: AtomicBool,
     reason: AtomicU8,
@@ -129,6 +133,7 @@ impl SafeHoldControl {
             progress: std::sync::Arc::new(super::writer_monitor::WriterProgress::new()),
             starting_writer: arc_swap::ArcSwapOption::empty(),
             endpoint: endpoint::SafeHoldEndpoint::new(),
+            operator_release: OperatorReleaseMailbox::new(),
             epoch: Instant::now(),
             active: AtomicBool::new(false),
             reason: AtomicU8::new(SafeHoldReason::None as u8),
@@ -406,6 +411,7 @@ pub struct SafeHoldBuffers {
     estop_state: Option<std::sync::Arc<EstopState>>,
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
     stop_requests: Option<StopRequests>,
+    operator_release: OperatorRelease,
 }
 
 impl SafeHoldBuffers {
@@ -448,6 +454,7 @@ impl SafeHoldBuffers {
             estop_state: None,
             estop_applied: None,
             stop_requests: None,
+            operator_release: OperatorRelease::from_config(config),
         }
     }
 
@@ -760,6 +767,7 @@ impl SafeHoldBuffers {
         }
 
         if ctrl.thermal_tripped.load(Ordering::Acquire) {
+            self.abort_operator_release_for_thermal(ctrl);
             if !ctrl.thermal_disable_confirmed.load(Ordering::Acquire) {
                 let kind = DisableKind::DisableProtective {
                     reason: DisableProtectiveReason::Thermal,
@@ -864,6 +872,28 @@ impl SafeHoldBuffers {
             }
         }
 
+        let release_status = ctrl.operator_release_status();
+        let all_axes = (1u64 << dof) - 1;
+        let mut release_affected = 0;
+        if matches!(release_status, OperatorReleaseStatus::Pending | OperatorReleaseStatus::DisableUnconfirmed) {
+            let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok && !ledger.rx_exhausted());
+            if release_status == OperatorReleaseStatus::Pending {
+                let before = drv.release_budget_consumed();
+                self.service_operator_release(drv, ctrl, &sample, drv_cap, now_fn());
+                let after = drv.release_budget_consumed();
+                ledger.charge_rx(after.0.saturating_sub(before.0), false);
+                ledger.charge_tx(after.1.saturating_sub(before.1));
+            }
+            release_affected = drv.safe_hold_release_affected_mask() & all_axes;
+            if ctrl.operator_release_confirmed() || release_affected == all_axes {
+                ctrl.unheld_axis_mask.store(all_axes, Ordering::Release);
+                drop(release);
+                self.publish_sample(ctrl, sample, stop_request);
+                ctrl.ticks.fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
+
         // 6. Masked measured-position hold TX (zero planner calls; only joints with captured
         // fresh measured positions; never invents targets). When `gripper_is_pos_force`, the
         // driver's standalone single emitter (`set_external_pos_force_emitter(false)`) runs
@@ -877,6 +907,9 @@ impl SafeHoldBuffers {
                 }
             }
         }
+        // Preserve measured hold on every untouched axis. An axis whose disable may
+        // have reached the bus must never receive hold again in this owner session.
+        hold_mask &= !release_affected;
         let mut startup_pending_rx = 0;
         let mut startup_protected = 0;
         let mut startup_waiting_for_position = 0;
@@ -891,8 +924,8 @@ impl SafeHoldBuffers {
             };
             // An axis with pending post-TX evidence cannot transmit in this
             // release. One final RX intake can keep it eligible for the next.
-            startup_pending_rx = allowed & !live;
-            startup_protected = allowed & live;
+            startup_pending_rx = allowed & !live & !release_affected;
+            startup_protected = allowed & live & !release_affected;
             hold_mask &= allowed & live;
         }
         let j7_bit = self
@@ -911,7 +944,7 @@ impl SafeHoldBuffers {
         let mut hold_outcome_incomplete = false;
         let mut estop_hold_sent = false;
         let mut stopped_this_release = false;
-        if hold_mask != 0 || (self.gripper_is_pos_force && self.startup_hold_mask.is_none()) {
+        if hold_mask != 0 || (release_affected == 0 && self.gripper_is_pos_force && self.startup_hold_mask.is_none()) {
             let before_hold = drv.release_budget_consumed();
             // Retire normal-owner requests. Detached E-stop receipts are published
             // only after the captured generation has a confirmed hold output.
@@ -1059,7 +1092,10 @@ impl SafeHoldBuffers {
             sh.flush_deferred_steps();
         }
 
-        let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+        let mut sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+        if !ledger.rx_exhausted() {
+            self.capture_operator_release_rest(&mut sample);
+        }
         if let Some(allowed) = self.startup_hold_mask.as_mut() {
             let mut next = hold_mask & sent_hold_mask & !stale_hold_mask;
             let mut late_on = 0;
@@ -1083,7 +1119,7 @@ impl SafeHoldBuffers {
             // Late On belongs to the preceding request until the next hold.
             // Only aged survey positions can seed a new hold-authorizing poll.
             let protected = (startup_protected | late_on) & !startup_waiting_for_position;
-            let poll_mask = ((1u64 << dof) - 1) & !sent_hold_mask & !protected;
+            let poll_mask = all_axes & !sent_hold_mask & !protected & !release_affected;
             next |= late_on;
             if !startup_first_release {
                 // A refusal without a TX leaves its valid witness available.
@@ -1120,7 +1156,7 @@ impl SafeHoldBuffers {
         reason: SafeHoldReason,
         now_fn: FNow,
         sleep_dur: FSleep,
-    ) -> Instant
+    ) -> Option<Instant>
     where
         FNow: FnMut() -> Instant,
         FSleep: FnMut(Duration),
@@ -1138,7 +1174,7 @@ impl SafeHoldBuffers {
         mut now_fn: FNow,
         mut sleep_dur: FSleep,
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
-    ) -> Instant
+    ) -> Option<Instant>
     where
         FNow: FnMut() -> Instant,
         FSleep: FnMut(Duration),
@@ -1149,8 +1185,11 @@ impl SafeHoldBuffers {
         ctrl.mark_active(reason);
         let period = self.period.max(Duration::from_millis(1));
         loop {
+            if ctrl.operator_release_confirmed() {
+                return None;
+            }
             if ctrl.process_exit_requested.load(Ordering::Acquire) {
-                return ctrl.process_exit_deadline();
+                return Some(ctrl.process_exit_deadline());
             }
             let tick_start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut now_fn))
                 .unwrap_or_else(|_| Instant::now());
@@ -1258,14 +1297,16 @@ impl SafeHoldBuffers {
         FNow: FnMut() -> Instant,
         FSleep: FnMut(Duration),
     {
-        let hard_deadline = self.run_loop_until_process_exit_with_shadow(
+        let Some(hard_deadline) = self.run_loop_until_process_exit_with_shadow(
             drv,
             ctrl,
             reason,
             &mut now_fn,
             &mut sleep_dur,
             shadow.as_deref_mut(),
-        );
+        ) else {
+            return PanicDisableOutcome::Confirmed;
+        };
         let origin = Instant::now();
         let remaining = hard_deadline.saturating_duration_since(origin);
         let (coop_deadline, _) = panic_disable_deadlines(origin, remaining);
