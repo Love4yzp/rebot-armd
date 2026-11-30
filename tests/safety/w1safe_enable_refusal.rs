@@ -814,7 +814,6 @@ const fs = require('fs');
 const vm = require('vm');
 const coreSrc = fs.readFileSync({core:?}, 'utf8');
 const safetySrc = fs.readFileSync({safety:?}, 'utf8');
-const notedRefusals = [];
 const ctx = {{
   location: {{ search: '', hostname: '127.0.0.1' }},
   window: {{ addEventListener() {{}} }},
@@ -826,13 +825,11 @@ const ctx = {{
   msRefusals: [],
   msNoteRefusal: (reply) => ctx.msRefusals.push(reply),
   opRefused: () => {{}},
-  msNoteRefusal: (r) => {{ notedRefusals.push(r); }},
   msNoteEnableFailed: () => {{}},
   formatWorkspaceViolation: () => '',
   wsEdgeAndDir: () => ({{ edge: '' }}),
   formatWsDist: () => '',
   performance: {{ now: () => 0 }},
-  window: {{ addEventListener() {{}} }},
   setTimeout, clearTimeout,
 }};
 vm.runInNewContext(coreSrc, ctx);
