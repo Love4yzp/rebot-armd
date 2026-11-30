@@ -22,6 +22,46 @@ pub(super) fn query_tx_class(register: u8, len: u8) -> TxClass {
 }
 
 impl<T: Transport> FeetechArmDriver<T> {
+    /// Apply a scheduled read after inspecting its Line closure, preserving attributable faults.
+    pub(super) fn rt_apply_scheduled_frame(
+        &mut self,
+        frame: &RxFrame,
+        usable: bool,
+        ancillary_at: &mut [Option<Instant>],
+        release: u64,
+        envelope: &crate::driver::RestPoseEnvelope,
+    ) {
+        let Some(at) = frame.req_started_at.filter(|&at| at <= frame.rx_at) else { return };
+        if !frame.attributed || frame.target_index.is_none() { return; }
+        let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) else { return };
+        self.motor_status[axis] |= frame.error;
+        if !usable || frame.late { return; }
+        let shape = (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len);
+        match shape {
+            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
+                self.rt_apply_pose2_reply(axis, frame.error, [frame.params[0], frame.params[1]], frame.rx_at, Some(at));
+                if frame.error == 0
+                    && self.stopped_disable_gate.as_ref().is_some_and(|gate| gate.joint_at_rest(axis, self.cached_states[axis].position))
+                    && self.last_feedback_instant[axis] == Some(at)
+                    && self.last_motion_write_at[axis].is_none_or(|motion| at >= motion)
+                    && (self.cached_states[axis].position - envelope.rest_positions[axis]).abs() <= envelope.position_tolerances[axis]
+                {
+                    self.rest_pose_window[axis].record_agree(at, release, envelope.feedback_max_age, None);
+                } else {
+                    self.rest_pose_window[axis].reset();
+                }
+            }
+            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
+                let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
+                self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
+                self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
+                self.cached_states[axis].temperature = feetech::raw_to_temperature(frame.params[7]);
+                ancillary_at[axis] = (frame.error == 0).then_some(at);
+            }
+            _ => {}
+        }
+    }
+
     /// Dispatch an attributed frame only on exact `(tx_class, exchange_kind, request_register,
     /// params_len)` and requested ID membership; never falls through to register-only dispatch.
     pub(super) fn rt_apply_attributed_frame(&mut self, frame: &RxFrame) {

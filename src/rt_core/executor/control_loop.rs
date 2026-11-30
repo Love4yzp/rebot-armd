@@ -63,6 +63,7 @@ pub(super) fn run(
     let _loop_active = LoopActiveGuard(&stats);
 
     let mut releases = Releases::start_at(now_ns_fn(), cfg.period);
+    let first_release_ns = releases.next_ns();
     let mut last_release_start = now_inst();
     let mut publish_gen = initial_generation;
     let mut panicked = false;
@@ -76,8 +77,7 @@ pub(super) fn run(
         let mut ran_any_release = false;
         let mut stopped_cleanly = true;
 
-        // Compile-time check: only `Copy` state crosses from Window 1 (whole release) into Window 2
-        // (sub-release wakes) and the single release-completion point, ensuring zero uncounted destruction.
+        // Only Copy state crosses release windows.
         const _: () = {
             const fn assert_copy<T: Copy>() {}
             assert_copy::<(TickSample, u64, (super::ops::ReleaseReport, Instant, u64, SubReleaseBudget))>();
@@ -106,11 +106,9 @@ pub(super) fn run(
         }
         ran_any_release = true;
 
-        // Sample actual wake time FIRST — right after sleep returns and stop check,
-        // strictly before allocation bookkeeping (`WholeReleaseAllocGuard`) and `UsageMark::now()`
-        // (matching `run_periodic_with_clock`).
         let actual_ns = now_ns_fn();
         let release_start = now_inst();
+        let schedule_lateness_ns = now_ns_fn().saturating_sub(scheduled_ns);
         let wake_lateness_ns = actual_ns.saturating_sub(scheduled_ns);
         let wake_lateness_us = crate::diagnostics::tick::ns_to_us_u32(wake_lateness_ns);
         stats.mark_release_started();
@@ -198,6 +196,10 @@ pub(super) fn run(
                     core.begin_tick_phases(body_start);
                     core.service_internal_fault_lane();
 
+                    engine.next_release_schedule = driver_release::scheduled_release(
+                        first_release_ns, scheduled_ns, releases.period_ns, release_start,
+                        schedule_lateness_ns,
+                    );
                     let report = engine.step_with_pre_commit_budget(
                         &mut *core,
                         now_inst,
@@ -516,8 +518,6 @@ pub(super) fn run(
                     let post_t0 = now_inst();
                     let step_return_ns = now_ns_fn();
                     let post_cpu_start_ns = usage_done.cpu_ns();
-                    // Wake dispatcher immediately after Window 1 publication/drain work (preserving
-                    // pre-Window-2 service latency for observations, acks, and safety logs).
                     let _ = core.flush_published_session_terminals();
                     hub.wake();
                     let release_period_ns = next_release_ns.saturating_sub(scheduled_ns).max(1);

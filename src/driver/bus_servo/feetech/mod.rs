@@ -9,5 +9,7 @@ mod line_shapes;
 mod line_types;
 pub(super) mod rt;
 mod rt_dispatch;
+#[allow(dead_code)] // A2a stays dormant until A2b wires authority and trajectory.
+mod schedule;
 mod torque_sequence;
 pub(crate) mod table;

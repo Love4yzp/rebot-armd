@@ -10,6 +10,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::driver::rt_contract::ReleaseSchedule;
+
 use super::ops::{ServiceBudget, RX_FRAME_BUDGET, RX_TIME_BUDGET};
 
 /// Default per-release TX attempt allowance matching [`crate::driver::DAMIAO_TX_MAX_FRAMES`].
@@ -22,6 +24,7 @@ pub const DEFAULT_TX_ATTEMPT_BUDGET: u16 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseBudget {
     release_seq: u64,
+    pub(crate) schedule: Option<ReleaseSchedule>,
     started_at: Instant,
     deadline: Instant,
     rx_limit: u16,
@@ -44,6 +47,7 @@ impl ReleaseBudget {
     ) -> Self {
         Self {
             release_seq,
+            schedule: None,
             started_at,
             deadline,
             rx_limit,

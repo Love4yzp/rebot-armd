@@ -50,6 +50,14 @@ pub struct RtIoBounds {
     pub exempt_tx: [ExemptTxBound; ExemptTxClass::COUNT],
 }
 
+/// Original 50 Hz owner grid point in the receiving clock domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseSchedule {
+    pub index: u64,
+    pub scheduled_at: Instant,
+    pub cutoff: Instant,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ReleaseIo {
     pub release_seq: u64,
@@ -188,6 +196,9 @@ pub trait RtDriverExt {
     /// RX unit processed or discarded consumes an allowance. A zero allowance
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
+
+    /// Supplies the fixed owner grid point after opening the release.
+    fn set_release_schedule(&mut self, _schedule: Option<ReleaseSchedule>) {}
 
     /// Services adapter work after the owner's last output call and before
     /// end_release, including an idle release. The owner stages a cutoff no

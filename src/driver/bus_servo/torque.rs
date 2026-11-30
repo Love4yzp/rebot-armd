@@ -8,6 +8,47 @@ use crate::transport::Transport;
 use super::engine::PendingFeetechDisable;
 
 impl<T: Transport> FeetechArmDriver<T> {
+    /// Return the earliest expiry of the causal pose window and required ancillary data.
+    #[allow(dead_code)] // The scheduled lane stays dormant.
+    pub(super) fn feetech_rest_gate_expiry(
+        &self,
+        envelope: &RestPoseEnvelope,
+        ancillary_started_at: &[Option<Instant>],
+        now: Instant,
+    ) -> Option<Instant> {
+        let joints = envelope.arm_joint_indices();
+        let owner_gate = self.stopped_disable_gate.as_ref()?;
+        if joints != owner_gate.arm_joint_indices() { return None; }
+        let max_age = envelope.feedback_max_age;
+        let mut states = [crate::model::JointState::default(); crate::rt_core::mailbox::MAX_DOF];
+        let mut loads = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        let mut expiry = now + max_age;
+        for (slot, &axis) in joints.iter().enumerate() {
+            let ancillary_at = ancillary_started_at.get(axis).copied().flatten()?;
+            let window = self.rest_pose_window.get(axis)?;
+            if ancillary_at > now || now - ancillary_at > max_age
+                || self.motor_status.get(axis).copied()? != 0
+                || window.last_rx() != self.last_feedback_instant.get(axis).copied().flatten()
+                || !window.is_confirmed(now, max_age)
+            {
+                return None;
+            }
+            let position_at = window.samples.iter().flatten().copied()
+                .find(|&at| now.saturating_duration_since(at) <= max_age)?;
+            if self.last_motion_write_at[axis].is_some_and(|motion| position_at.min(ancillary_at) < motion) {
+                return None;
+            }
+            expiry = expiry.min(position_at.min(ancillary_at) + max_age);
+            states[slot] = *self.cached_states.get(axis)?;
+            if !owner_gate.joint_at_rest(axis, states[slot].position) { return None; }
+            loads[slot] = *self.cached_loads.get(axis)?;
+        }
+        envelope
+            .check_arm_sample(&states[..joints.len()], self.capabilities(), Some(&loads[..joints.len()]))
+            .ok()?;
+        Some(expiry)
+    }
+
     /// R12 M1/M3: Drain and decode any queued position replies from `partial_pos_rx`, `rx_buffer`,
     /// and the transport BEFORE clearing the input buffer, honouring `deadline` and `rx_budget`
     /// with zero heap allocations. Returns `(decoded_frames, drain_complete)`: when `rx_budget`

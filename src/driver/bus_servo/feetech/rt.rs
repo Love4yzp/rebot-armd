@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use crate::driver::rt_contract::{
-    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
-    StopOutput, TorqueEvidence, TorqueReg,
+    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
+    RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
 };
 use crate::driver::*;
 use crate::model::JointState;
@@ -70,6 +70,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) torque_status: [u8; MAX_DOF],
     pub(in crate::driver::bus_servo) active: bool,
     pub(super) sequence: TorqueSequence,
+    pub(super) schedule: super::schedule::Schedule,
     read_active: bool,
     next_torque_poll: Option<Instant>,
     pub(super) relock_written: Option<usize>,
@@ -94,6 +95,7 @@ impl FeetechRt {
             torque_status: [0; MAX_DOF],
             active: false,
             sequence: TorqueSequence::new(),
+            schedule: super::schedule::Schedule::default(),
             read_active: false,
             next_torque_poll: None,
             relock_written: None,
@@ -183,7 +185,6 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt.finished = None;
         }
     }
-
     pub(in crate::driver::bus_servo) fn rt_disarmed(&self) -> bool {
         let now = self.clock_now();
         self.rt.transition.is_none()
@@ -483,27 +484,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 "FEETECH_DISABLE_KIND_MISSING",
             ));
         };
-        let value = 0;
-        let mut packet = [0; 8 + MAX_DOF * 2];
-        let mut end = 7;
-        packet[..7].copy_from_slice(&[
-            0xff,
-            0xff,
-            feetech::BROADCAST_ID,
-            0,
-            feetech::INST_SYNC_WRITE,
-            feetech::REG_TORQUE_ENABLE,
-            1,
-        ]);
-        for (axis, &id) in self.servo_ids.iter().enumerate() {
-            if mask & (1 << axis) != 0 {
-                packet[end] = id;
-                packet[end + 1] = value;
-                end += 2;
-            }
-        }
-        packet[3] = (end - 3) as u8;
-        packet[end] = feetech::calculate_checksum(packet[2], packet[3], packet[4], &packet[5..end]);
+        let (packet, len) = super::schedule::disable_packet(&self.servo_ids, mask);
         let mut deadline = deadline.map_or(job.expires, |d| d.min(job.expires));
         if !job.protective() {
             let Some(gate) = &self.stopped_disable_gate else {
@@ -538,7 +519,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         match self.rt_submit(
             class,
-            &packet[..=end],
+            &packet[..len],
             job.fence,
             job.park,
             Some(deadline),
@@ -1194,7 +1175,12 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         Some(self.rt_receive_until(out, deadline, MAX_RX))
     }
 
+    fn set_release_schedule(&mut self, schedule: Option<ReleaseSchedule>) {
+        self.rt.schedule.stage(schedule);
+    }
+
     fn end_release(&mut self) -> ReleaseIoUsed {
+        self.rt.schedule.stage(None);
         self.tx_release_deadline = None;
         self.line.end_release()
     }

@@ -56,6 +56,7 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) estop_gate: Option<crate::rt_core::urgent::EstopGate>,
     pub(super) estop_state: Option<Arc<crate::rt_core::urgent::EstopState>>,
     pub(super) stopped_disable_gate: Option<StoppedDisableGate>,
+    pub(super) scheduled_rest_envelope: Option<RestPoseEnvelope>,
     pub(super) tx_release_deadline: Option<Instant>,
     pub last_enable_poll: Option<Instant>,
     pub(super) gripper_index: Option<usize>,
@@ -156,6 +157,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             estop_gate: None,
             estop_state: None,
             stopped_disable_gate: None,
+            scheduled_rest_envelope: None,
             tx_release_deadline: None,
             last_enable_poll: None,
             gripper_index: None,
@@ -508,7 +510,6 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
 }
-
 impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
@@ -913,12 +914,10 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn has_any_joint_enabled(&self) -> bool {
         self.reported_enable.contains(&Some(1))
     }
-
     fn set_abort_flag(&mut self, flag: Arc<AtomicBool>) {
         self.assert_clock_matches_transport();
         self.abort_flag = Some(flag);
     }
-
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) {
         self.assert_clock_matches_transport();
         self.estop_gate = Some(gate);
@@ -974,11 +973,12 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.assert_clock_matches_transport();
         self.estop_state = Some(state);
     }
-
     fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
         self.stopped_disable_gate = Some(gate);
     }
-
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        self.scheduled_rest_envelope = Some(envelope);
+    }
     fn refresh_enable_state(&mut self) -> Result<EnableState, ArmDriverError> {
         if self.rt.active {
             return Ok(self.enable_state());
