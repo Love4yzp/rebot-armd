@@ -385,7 +385,7 @@ async function main() {
       // a joint still moving at folded rest: wait and retry, no drawer and no "Start recovery"
       const primaryDisabled = () => page.evaluate(() => ($('ms-restore').hidden ? $('ms-retry').disabled : $('ms-restore').disabled));
       link.fail = { check: 'velocity', joint: 2 }; link.patch = link.atRest({}, false);
-      await waitTxt(page, '#ms-why', '请稍候：J2 仍在停稳。');
+      await waitTxt(page, '#ms-why', 'J2 还在动。等它停下；如果一直在动，检查是否有东西在推机械臂。');
       assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, $('ms-drawer-open').hidden].join()), 'true,true');
       assert.equal(await primaryDisabled(), true, 'settling disables the primary action');
       await showBanner(page); await shot(page, 'zh-390-settling');
@@ -677,10 +677,10 @@ async function main() {
       pass('rest refusal without a watermark is a no-write refusal with the Start recovery action');
       // the pending rest refusal (op.nextGate off_rest) yields to live settling samples: wait, no action, no drawer
       link.fail = { check: 'velocity', joint: 1 }; link.patch = link.atRest();
-      await waitTxt(page, '#ms-why', 'Wait: J1 is still settling.');
+      await waitTxt(page, '#ms-why', 'J1 is moving. Wait until it stops; if it keeps moving, check that nothing is pushing the arm.');
       assert.equal(await page.evaluate(() => MSR.op && MSR.op.nextGate), 'off_rest', 'the rest refusal is still pending');
       assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, $('ms-drawer-open').hidden].join()), 'true,true');
-      assert.equal(await txt(page, '#ms-result-h'), 'Wait: J1 is still settling.');
+      assert.equal(await txt(page, '#ms-result-h'), 'J1 is moving. Wait until it stops; if it keeps moving, check that nothing is pushing the arm.');
       await page.evaluate(() => msdOpen());
       assert.equal(await page.evaluate(() => $('msd').hidden), true, 'no manual placement drawer while settling');
       await showBanner(page); await shot(page, 'en-390-settling-after-rest-refusal');
