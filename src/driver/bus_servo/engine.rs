@@ -9,6 +9,9 @@ use crate::model::JointState;
 use crate::protocol::feetech;
 use crate::transport::{Transport, TransportError};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod shadow;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingFeetechDisable {
     pub(super) kind: DisableKind,
@@ -1480,30 +1483,4 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
-    fn shadow_vendor_kind(&self) -> crate::torque::VendorKind {
-        crate::torque::VendorKind::Feetech
-    }
-
-    fn set_shadow_enabled(&mut self, enabled: bool) {
-        self.shadow_staging.set_enabled(enabled);
-    }
-
-    fn drain_shadow_observations(
-        &mut self,
-        out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
-        if self.pending_disable_shadow.is_some() {
-            let now = self.clock_now();
-            PendingDisableShadowBatch::flush_into(
-                &mut self.pending_disable_shadow,
-                &mut self.shadow_staging,
-                now,
-            );
-        }
-        self.shadow_staging.drain_into(out)
-    }
 }
