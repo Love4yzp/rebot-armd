@@ -208,7 +208,7 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let p0 = armd::motion::start_pose(&snap.plan_input_in(GoalFrame::Tcp).unwrap()).p;
     let prep = prepare_move_to(
         &snap,
-        &json!({"position": [p0[0] + 0.025, p0[1], p0[2]]}),
+        &json!({"position": [p0[0] + 0.025, p0[1], p0[2]], "tag": "linear-é"}),
     )
     .unwrap();
     assert!(matches!(prep, PreparedMoveAction::Cartesian(_)));
@@ -230,7 +230,9 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let rep = fx.step();
     assert!(matches!(rep.command, Some((r, Ok(_))) if r == req), "{rep:?}");
     let act = fx.active().unwrap();
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("linear-é"));
     assert_eq!(step_until_ended(&mut fx, 400), (act, Outcome::Completed));
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("linear-é"));
     let replies = drain_all(&mut b);
     assert!(replies.iter().any(|(_, r)| matches!(r, Reply::Ack { request, .. } if *request == req)));
     assert!(replies.iter().any(|(_, r)| matches!(r, Reply::Terminal { request, outcome: Outcome::Completed, .. } if *request == req)));
@@ -240,7 +242,7 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let snap = snap_of(&fx);
     let prep = prepare_move_relative(
         &snap,
-        &json!({"delta": [-0.015, 0.0, 0.0], "frame": "base", "path": "joint", "speed_scale": 0.5}),
+        &json!({"delta": [-0.015, 0.0, 0.0], "frame": "base", "path": "joint", "speed_scale": 0.5, "tag": ""}),
     )
     .unwrap();
     assert!(matches!(prep, PreparedMoveAction::Joint(_)));
@@ -261,13 +263,15 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     .unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     let act = fx.active().unwrap();
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some(""));
     assert_eq!(step_until_ended(&mut fx, 400), (act, Outcome::Completed));
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some(""));
     let _ = drain_all(&mut b);
     assert_eq!(b.stats().retired, 2);
 
     // 3) move_to_pose (saved pose)
     let snap = snap_of(&fx);
-    let prep = prepare_saved_pose(&snap, &json!({"name": "p_rt", "speed_scale": 0.8})).unwrap();
+    let prep = prepare_saved_pose(&snap, &json!({"name": "p_rt", "speed_scale": 0.8, "tag": "pose"})).unwrap();
     let slot = prep.to_plan_slot(None).unwrap();
     let _req = submit_slot_prepared(
         &mut b,
@@ -285,7 +289,9 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     .unwrap();
     assert!(fx.step().command.unwrap().1.is_ok());
     let act = fx.active().unwrap();
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("pose"));
     assert_eq!(step_until_ended(&mut fx, 400), (act, Outcome::Completed));
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("pose"));
     assert!(
         (fx.core.commanded_positions[0] - target_pose[0]).abs() < 2e-3,
         "expected J1 near {}, got {}",
@@ -299,7 +305,7 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let snap = snap_of(&fx);
     let prep = prepare_gripper(
         &snap,
-        &json!({"command": "move", "fraction": 0.5, "speed": 1.0}),
+        &json!({"command": "move", "fraction": 0.5, "speed": 1.0, "tag": "jaw"}),
         GripperBaselineCmd::None,
     )
     .unwrap();
@@ -321,14 +327,19 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let rep = fx.step();
     assert!(matches!(rep.command, Some((r, Ok(_))) if r == req), "{rep:?}");
     let act = fx.active().unwrap();
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("jaw"));
     assert_eq!(step_until_ended(&mut fx, 400), (act, Outcome::Completed));
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("jaw"));
     let _ = drain_all(&mut b);
     assert_eq!(b.stats().retired, 4);
 
     // 5) replay (staged samples directly in PlanSlot)
     let start = fx.core.commanded_positions.clone();
     let replay_target_j1 = start[0] - 0.06;
-    let mut replay_slot = PlanSlot::default();
+    let mut replay_slot = PlanSlot {
+        action_tag: Some(armd::model::HolderLabel::new("replay")),
+        ..PlanSlot::default()
+    };
     for k in 0..=40 {
         let mut q = start.clone();
         q[0] = start[0] - 0.06 * (k as f32 / 40.0);
@@ -374,7 +385,9 @@ fn a6_prepared_actions_commit_and_complete_on_rt_executor() {
     let rep = fx.step();
     assert!(matches!(rep.command, Some((r, Ok(_))) if r == req), "{rep:?}");
     let act = fx.active().unwrap();
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("replay"));
     assert_eq!(step_until_ended(&mut fx, 400), (act, Outcome::Completed));
+    assert_eq!(fx.core.last_action.as_ref().unwrap().tag.as_deref(), Some("replay"));
     assert!((fx.core.commanded_positions[0] - replay_target_j1).abs() < 2e-3);
     let _ = drain_all(&mut b);
     assert_eq!(b.stats().retired, 5);

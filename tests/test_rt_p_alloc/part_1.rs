@@ -1132,7 +1132,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let prep = armd::rt_core::requests::actions::prepare_replay(
         &snap,
-        &json!({"episode": "ep_displaced", "speed": 1.0, "gripper": false}),
+        &json!({"episode": "ep_displaced", "speed": 1.0, "gripper": false, "tag": "prepared-replay"}),
     )
     .expect("off-thread prepare_replay must succeed");
     assert!(
@@ -1143,6 +1143,7 @@ async fn b2_r2_m4_prepared_replay_approach_planned_off_thread_is_zero_alloc_on_r
 
     // 2) Start-drift refusal on RT -> PLAN_STALE, 0 alloc!
     let mut drifted_slot = prep.to_plan_slot(None).unwrap();
+    assert_eq!(drifted_slot.action_tag.as_deref(), Some("prepared-replay"));
     if let Primitive::Action(StagedAction::Replay { ref mut start, .. }) = drifted_slot.primitive {
         start[0] += 0.05;
     }

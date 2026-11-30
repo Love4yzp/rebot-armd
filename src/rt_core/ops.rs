@@ -227,6 +227,7 @@ pub struct PlanSlot {
     pub measured_start: Option<[f32; MAX_DOF]>,
     pub approach_cert: Option<crate::chain::ApproachCertBinding>,
     pub static_restricted: bool,
+    pub action_tag: Option<crate::model::HolderLabel>,
 }
 
 impl Default for PlanSlot {
@@ -239,29 +240,33 @@ impl PlanSlot {
             primitive: Primitive::None, path: PreparedPath::with_capacity(n), motion: None,
             #[cfg(not(target_arch = "wasm32"))]
             replay_approach: None,
-            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false,
+            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false, action_tag: None,
         }
+    }
+
+    pub(crate) fn with_action_tag(mut self, tag: Option<&str>) -> Self {
+        self.action_tag = tag.map(crate::model::HolderLabel::new);
+        self
     }
 
     pub fn payload_bytes(&self) -> usize { self.path.payload_bytes() }
 
     pub fn set(&mut self, p: Primitive) {
-        self.primitive = p;
         self.path.clear();
-        self.motion = None;
+        self.reset_metadata(p);
+    }
+
+    fn reset_metadata(&mut self, p: Primitive) {
+        (self.primitive, self.motion, self.action_tag) = (p, None, None);
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = None; }
         (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
     }
 
     pub fn copy_from(&mut self, other: &PlanSlot) -> Result<(), &'static str> {
-        self.primitive = Primitive::None;
-        self.motion = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        { self.replay_approach = None; }
-        (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
+        self.reset_metadata(Primitive::None);
         self.path.copy_from(&other.path)?;
-        (self.primitive, self.motion) = (other.primitive, other.motion);
+        (self.primitive, self.motion, self.action_tag) = (other.primitive, other.motion, other.action_tag);
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = other.replay_approach; }
         (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) =
