@@ -48,15 +48,16 @@ function renderMsDrawer() {
   if (!MSD.open || !s) return;
   // Hand placement is permitted only while current, positive torque-off evidence exists. A saved
   // acknowledgement is not physical evidence; fail over to the support/power-off sequence immediately.
+  // Evidence older than armd's 250 ms positive-evidence limit counts as lost, also while the socket stays open.
   if (s.variant === 'manual' && msEvidence().torque !== 'off') {
     s.variant = 'power';
     delete s.checks.place;
-    s.evidenceLost = true;
+    s.evidenceLost = msEvStalled() ? 'stalled' : 'lost';
     msdSave();
   }
   const steps = MSD_STEPS[s.variant];
   $('msd-preface').hidden = s.variant !== 'power';
-  if (s.variant === 'power') setText($('msd-preface'), t(s.evidenceLost ? 'msd.evidence_lost' : 'msd.preface'));
+  if (s.variant === 'power') setText($('msd-preface'), t(s.evidenceLost === 'stalled' ? 'msd.evidence_stalled' : s.evidenceLost ? 'msd.evidence_lost' : 'msd.preface'));
   const list = $('msd-steps');
   if (list.dataset.variant !== s.variant) {
     list.dataset.variant = s.variant;
@@ -87,7 +88,7 @@ function renderMsDrawer() {
   const allDone = firstOpen < 0;
   const ev = msEvidence();
   const placing = allDone || steps[firstOpen] === 'place' || steps[firstOpen] === 'fold';
-  const passed = ev.rest === 'in_envelope' && ev.torque === 'off' && obsFresh() && !isStopped()
+  const passed = ev.stillAtRest && !isStopped()
     && msField()?.restore_gate === 'ready';
   $('msd-place').hidden = !placing || passed;
   if (placing && !passed) {
@@ -99,9 +100,10 @@ function renderMsDrawer() {
       li.className = 'msd-j ' + (k === 'msd.j.ok' ? 'ok' : k === 'msd.j.move' ? 'bad' : '');
       setText(li, t(k, { j: i + 1 }));
     }
+    // armd's failing rest check (for example support torque on J2) is named; else the combined-envelope hint.
     const comb = ev.joints.length === 6 && ev.joints.every((x) => x.valid && x.ok) && ev.combined === false;
-    $('msd-combined').hidden = !comb;
-    setText($('msd-combined'), t('msd.combined'));
+    $('msd-combined').hidden = !ev.fail && !comb;
+    setText($('msd-combined'), ev.fail || t('msd.combined'));
   }
   const fin = $('msd-final');
   fin.hidden = !allDone;

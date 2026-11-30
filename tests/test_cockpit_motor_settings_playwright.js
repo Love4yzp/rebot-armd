@@ -35,8 +35,8 @@ const PAGE = assemble(path.join(ROOT, 'src', 'api'));
 const EN = { l1: 'Motor settings prevent enabling', ready: 'Motor settings restored. Ready to enable.', notRun: 'Enable did not run.' };
 const ZH = { l1: '电机设置异常，机械臂无法使能' };
 const COPY = {
-  en: { next: 'Tap “Restore motor settings”.', nextLock: 'Tap “🔒 Unlock and restore”.', rest: 'At rest', torque: 'Torque off', lease: 'In control', offRest: 'Unavailable: The arm is away from rest. Tap “Start recovery”.', start: 'Start recovery', partial: 'J3, J4, J5, J6 unconfirmed.', ready: 'Motor settings restored. Ready to enable.' },
-  zh: { next: '点「恢复电机设置」。', nextLock: '点「🔒 解锁并恢复」。', rest: '已在收纳位', torque: '力矩已关闭', lease: '已获取控制权', offRest: '不可用：机械臂不在收纳位。点「开始处理」。', start: '开始处理', partial: 'J3, J4, J5, J6 未确认。', ready: '电机设置已恢复，可以使能' },
+  en: { next: 'Tap “Restore motor settings”.', nextLock: 'Tap “🔒 Unlock and restore”.', rest: 'At rest', torque: 'Torque off', lease: 'In control', offRest: 'Unavailable: J2 is pushing against something (support torque above the rest limit). Tap “Start recovery”.', offTorque: 'Torque is off.', start: 'Start recovery', partial: 'J3, J4, J5, J6 unconfirmed.', ready: 'Motor settings restored. Ready to enable.' },
+  zh: { next: '点「恢复电机设置」。', nextLock: '点「🔒 解锁并恢复」。', rest: '已在收纳位', torque: '力矩已关闭', lease: '已获取控制权', offRest: '不可用：J2 正顶住某处（支撑力矩超过收纳位上限）。点「开始处理」。', offTorque: '机械臂未上力。', start: '开始处理', partial: 'J3, J4, J5, J6 未确认。', ready: '电机设置已恢复，可以使能' },
 };
 
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -133,7 +133,7 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
   link.rest = rest;
   // armd's TIMEOUT evidence model (fill_motor_settings): rows come only from Enable refusals (observed 0) and Restore
   // readbacks (observed 2000), stamped with armd uptime; a match row ages out after 6 s; a new epoch drops all rows.
-  link.rows = [null, null, null, null, null, null]; link.rowsEpoch = null;
+  link.rows = [null, null, null, null, null, null]; link.rowsEpoch = null; link.fail = null;
   link.detect = (joints, observed) => {
     const at = link.ts + 1;
     if (link.rowsEpoch !== link.epoch) { link.rows = link.rows.map(() => null); link.rowsEpoch = link.epoch; }
@@ -162,12 +162,17 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
     if (latest != null) watermark.clock_synchronised = false;
     let inRange = 0;
     for (let i = 0; i < 6; i++) if (Math.abs(dq[i] || 0) <= 0.08) inRange |= 1 << i;
-    const offRest = Object.entries(dq).some(([i, d]) => Math.abs(d) > (Number(i) === 0 ? 0.15 : 0.08));
+    // armd's canonical rest predicate names the first failing check: a position outside its envelope, or link.fail
+    // (for example {check: 'support_torque', joint: 2}) with every position at rest.
+    const posOff = Object.entries(dq).find(([i, d]) => Math.abs(d) > (Number(i) === 0 ? 0.15 : 0.08));
+    const failing = posOff ? { check: 'position', joint: Number(posOff[0]) + 1 } : link.fail;
+    const offRest = !!failing;
     const stopped = o.fault != null || (o.safety_state && typeof o.safety_state === 'object') || /Stop|Fault/.test(String(o.safety_state));
     const torque = o.is_torqued ? 'on' : 'off';
     const gate = stopped ? 'stopped' : o.safety_state === 'Moving' ? 'busy' : offRest ? 'off_rest' : torque === 'on' ? 'torque_on' : 'ready';
     const ms = { state, restore_gate: gate, torque_evidence: torque, rest_evidence: offRest ? 'off_rest' : 'in_envelope', last_sample_at_ms: null,
-      restore_target: { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }, rest_placement: { in_range_mask: inRange, feedback_valid_mask: 63, combined_in_envelope: !offRest } };
+      restore_target: { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }, rest_placement: { in_range_mask: inRange, feedback_valid_mask: 63, combined_in_envelope: !posOff } };
+    if (failing) ms.rest_placement.failing_check = failing;
     if (rows.length && state !== 'ready_to_enable') ms.rows = rows;
     ms.watermark = watermark;
     return ms;
@@ -258,11 +263,12 @@ async function shotSeries(browser, port, lang, width) {
     await page.click('#ms-confirm-cancel');
     await waitTxt(page, '#ms-next', c.next);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-2-ready-to-restore`);
-    link.patch = link.atRest({ 1: 0.4 }, false);
+    link.fail = { check: 'support_torque', joint: 2 }; link.patch = link.atRest({}, false); // positions at rest, J2 pushing
     await waitTxt(page, '#ms-why', c.offRest); await waitTxt(page, '#ms-gate-act', c.start);
+    assert.equal(await txt(page, '#ms-safety'), c.offTorque, 'no "will not move" while armd reports off_rest');
     assert.equal(await page.evaluate(() => [document.getElementById('ms-next').hidden, document.getElementById('ms-drawer-open').hidden].join()), 'true,true');
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-3-off-rest`);
-    link.patch = link.atRest();
+    link.fail = null; link.patch = link.atRest();
     await waitTxt(page, '#ms-next', c.next);
     link.hook = (cmd) => (isRestore(cmd) ? restorePartial(link, cmd) : null);
     await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
@@ -367,7 +373,7 @@ async function main() {
       link.hook = null;
       // disabled reasons, no hover needed
       link.patch = link.atRest({ 1: 0.4 }, false);
-      await waitTxt(page, '#ms-why', '不可用：机械臂不在收纳位。点「开始处理」。');
+      await waitTxt(page, '#ms-why', '不可用：J2 不在收纳位。点「开始处理」。');
       await waitTxt(page, '#ms-gate-act', '开始处理');
       await waitTxt(page, '#ms-safety', '机械臂未上力。');
       assert.equal(await page.evaluate(() => document.getElementById('ms-restore').disabled), true);
@@ -389,16 +395,21 @@ async function main() {
       link.patch = link.atRest({ 1: 0.4 }, true); await seedSavedManual();
       await waitTxt(page, '#msd-preface', '已失去力矩关闭证据。');
       assert.equal((await txt(page, '#msd-steps')).includes('用手将机械臂'), false); await clearSavedDrawer();
-      link.patch = link.atRest({ 1: 0.4 }, false); await seedSavedManual(); link.silent = true;
-      await waitTxt(page, '#msd-preface', '已失去力矩关闭证据。', 20000);
+      link.patch = link.atRest({ 1: 0.4 }, false);
+      await page.waitForFunction(() => msEvidence().torque === 'off', null, { timeout: 3000 }); // the torque-on frames above have passed
+      await seedSavedManual(); link.silent = true;
+      // armd's positive evidence lasts 250 ms: the stall is reported while the socket and the controls are still live.
+      await page.waitForFunction(() => $('msd-preface').textContent.includes('电机反馈已中断，无法再确认力矩已关闭。') && obsFresh(), null, { timeout: 1500 }).catch(async (e) => { console.error('stall dbg', await page.evaluate(() => JSON.stringify({ pre: $('msd-preface').textContent, hid: $('msd-preface').hidden, fresh: obsFresh(), ev: msEvFresh(), age: Date.now() - MSR.evRx, saved: MSD.saved, open: MSD.open, torque: msEvidence().torque }))); throw e; });
       assert.equal((await txt(page, '#msd-steps')).includes('用手将机械臂'), false);
-      link.silent = false; await page.waitForFunction(() => obsFresh(), null, { timeout: 20000 }); await clearSavedDrawer();
-      link.patch = link.atRest({ 1: 0.4 }, false); await seedSavedManual();
+      link.silent = false; await clearSavedDrawer();
+      link.patch = link.atRest({ 1: 0.4 }, false);
+      await page.waitForFunction(() => msEvidence().torque === 'off', null, { timeout: 3000 }); // fresh evidence again
+      await seedSavedManual();
       link.patch = link.atRest({ 1: 0.4 }, false, false); await page.reload();
       await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh(), null, { timeout: 15000 });
       await waitTxt(page, '#msd-preface', '已失去力矩关闭证据。');
       assert.equal((await txt(page, '#msd-steps')).includes('用手将机械臂'), false); await clearSavedDrawer();
-      pass('manual drawer switches to power-off guidance after torque-on, link loss, and reload without hardware evidence');
+      pass('manual drawer switches to power-off guidance after torque-on, a telemetry stall on an open socket (says why), and reload without hardware evidence');
       // The reload dropped the inline result (a receipt, not incident state); armd's detector still reports the
       // J3..J6 mismatch left by the partial Restore, which reopens L1 from observation.
       const stillMismatch = (dq, torqued) => link.atRest(dq, torqued); // J3..J6 rows still read 0
@@ -413,8 +424,13 @@ async function main() {
       await waitTxt(page, '#msd-joints', '将 J2 向收纳位移动');
       await waitTxt(page, '#msd-joints', 'J1 已在收纳范围内');
       await shot(page, 'zh-390-drawer-manual');
-      link.patch = stillMismatch({ 0: 0.12 }, false); // inside the J1 envelope (0.15 rad), outside 0.08
+      link.fail = { check: 'support_torque', joint: 2 }; link.patch = stillMismatch({ 0: 0.12 }, false); // inside the J1 envelope (0.15 rad), outside 0.08
       await page.click('#msd-steps li:nth-child(2) input');
+      await waitTxt(page, '#msd-combined', 'J2 正顶住某处（支撑力矩超过收纳位上限）。');
+      await waitTxt(page, '#msd-final', '正在');
+      assert.equal(await page.evaluate(() => $('msd-finish').hidden), true, 'support torque on J2 keeps the final check open');
+      await shot(page, 'zh-390-drawer-support-torque');
+      link.fail = null;
       await waitTxt(page, '#msd-final', '机械臂已在收纳位，力矩已关闭。');
       await page.click('#msd-finish');
       await waitTxt(page, '#ms-restore', '恢复电机设置'); // the reload discarded the partial result: Restore is the primary action
@@ -661,13 +677,65 @@ async function main() {
       await waitTxt(obsr.page, '#ms-gate-act', 'Take control');
       pass('field present: mismatch opens L1 without a refusal; observer sees the no-control reason');
       obsr.link.patch = obsr.link.atRest({ 1: 0.4 });
-      await waitTxt(obsr.page, '#ms-why', 'Unavailable: The arm is away from rest. Tap “Start recovery”.');
+      await waitTxt(obsr.page, '#ms-why', 'Unavailable: J2 is away from rest. Tap “Start recovery”.');
       obsr.link.patch = obsr.link.atRest(); obsr.link.detect([1, 2, 3, 4, 5, 6], 2000); // another client's Restore readbacks
       await obsr.page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
       holder.link.patch = obsr.link.patch;
       await holder.page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
       pass('field present: server gate wins over the browser estimate; newer ready_to_enable readbacks retire the refusal');
       assert.deepEqual([...holder.errors, ...obsr.errors], []);
+    }
+    {
+      // M3: the action button's label and its click come from one computation. Reported state: successful Restore,
+      // another client takes control and moves the arm off rest, arm disarmed. #3: REST refusals from an older epoch.
+      for (const c of [pages.pop(), pages.pop()]) await c.close();
+      await sleep(3000);
+      const { page, link, errors, context } = await openCockpit(browser, portOpen, { width: 1024, lang: 'en' }); pages.push(context);
+      const restEpoch = await page.evaluate(() => S.epoch);
+      let restReply = null;
+      await page.route('**/api/v1/msr_probe', (r) => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify(restReply) }));
+      const probe = (reply) => { restReply = reply; return page.evaluate(async () => { msResetScope(); try { await api('/api/v1/msr_probe', {}, { quiet: true }); } catch (_) {} return !!MSR.refusal; }); };
+      assert.equal(await probe({ ...refusal(), epoch_id: restEpoch - 1 }), false, 'older-epoch REST refusal dropped');
+      assert.equal(await probe(refusal()), false, 'REST refusal without epoch_id dropped');
+      assert.equal(await probe({ ...refusal(), epoch_id: restEpoch }), true, 'current-epoch REST refusal recorded');
+      await page.evaluate(() => msResetScope());
+      pass('REST refusals older than the current epoch (or without one) are dropped');
+      await refuseAndShowBanner(page, link, 'en');
+      link.patch = link.atRest({}, null, true, (o) => { o.safety_state = 'Moving'; });
+      await waitTxt(page, '#ms-why', 'Unavailable: Wait for the current operation to finish.');
+      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, MSR.gateAction === null, $('ms-restore').disabled].join()), 'true,true,true', 'busy: no action button, no click action');
+      pass('busy gate: no secondary action and a disabled Restore, with the reason shown');
+      link.patch = link.atRest();
+      await waitTxt(page, '#ms-next', COPY.en.next);
+      link.hook = (cmd) => (isRestore(cmd) ? restoreOk(link, cmd) : null);
+      await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-title', EN.ready);
+      link.hook = null;
+      // Another client force-takes the lease (armd's WS lease protocol) while the arm sits off rest, disarmed.
+      const other = new WebSocket(`ws://127.0.0.1:${portOpen}/api/v1/ws`);
+      const granted = new Promise((res, rej) => {
+        other.addEventListener('message', (ev) => { const m = JSON.parse(String(ev.data)); if (m.type === 'lease_granted') res(m); else if (m.type === 'lease_rejected') rej(new Error(JSON.stringify(m))); });
+        other.addEventListener('error', () => rej(new Error('other client WS failed')));
+      });
+      await new Promise((res) => other.addEventListener('open', res, { once: true }));
+      other.send(JSON.stringify({ type: 'acquire_lease', seq: 1, client_id: 'rebot-other-client', force: true }));
+      const gen = (await granted).generation;
+      const hb = setInterval(() => other.send(JSON.stringify({ type: 'heartbeat', client_id: 'rebot-other-client', generation: gen, epoch_id: link.epoch })), 150);
+      link.patch = link.atRest({ 1: 0.4 }, false);
+      await waitTxt(page, '#ms-title', 'Motor settings restored.');
+      await waitTxt(page, '#ms-gate-act', 'Take control');
+      await waitTxt(page, '#ms-result-sub', 'Unavailable: Control is required.');
+      assert.equal(await page.evaluate(() => MSR.gateAction && MSR.gateAction.key), 'lease');
+      await showBanner(page); await assertNoCover(page); await shot(page, 'en-1024-lease-blocked');
+      await page.click('#ms-gate-act');
+      await page.waitForSelector('#preempt-modal:not([hidden])', { timeout: 3000 });
+      assert.equal(await page.evaluate(() => $('msd').hidden), true, '"Take control" never opens the recovery drawer');
+      await page.click('#preempt-cancel');
+      clearInterval(hb); other.close();
+      pass('restored, another client holds control off rest, disarmed: "Take control" opens the takeover dialog, not the drawer');
+      link.patch = link.atRest();
+      assert.deepEqual(errors, []);
+      await context.close(); pages.pop(); await sleep(3000);
     }
     for (const [lang, width] of [['en', 390], ['en', 1024], ['zh', 390], ['zh', 1024]]) await shotSeries(browser, portPin, lang, width);
   } finally {

@@ -656,7 +656,8 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     const current = S.ws === reqWs && !(data && Number.isSafeInteger(data.epoch_id) && S.epoch != null && data.epoch_id < S.epoch);
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
       err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
-      if (current) msNoteRefusal(data);
+      // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
+      if (current && Number.isSafeInteger(data.epoch_id)) msNoteRefusal(data);
     }
     if (err.code === 'ENABLE_FAILED' && data && current) msNoteEnableFailed(data);
     err.reply = data;

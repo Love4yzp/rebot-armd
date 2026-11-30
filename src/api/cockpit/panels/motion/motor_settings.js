@@ -40,6 +40,8 @@ function msSyncScope(scope = msScope()) {
 function msNoteRefusal(reply) {
   const d = msFlat(reply);
   const scope = msScope();
+  // A refusal stamped with an epoch older than the current scope belongs to evidence armd already reset.
+  if (Number.isSafeInteger(d.epoch_id) && Number.isSafeInteger(scope.epoch) && d.epoch_id < scope.epoch) return;
   msSyncScope(scope);
   MSR.refusal = {
     id: ++MSR.seq, scope, at: new Date().toISOString(), resolved: false,
@@ -87,18 +89,38 @@ function msTarget() {
   return Number.isSafeInteger(tg.timeout_counts) && tg.timeout_counts > 0 ? { joints: tg.joints.slice(), counts: tg.timeout_counts } : null;
 }
 
-// Advisory rest/torque evidence: server projection when present, else the schema's resting_pose tolerances.
+// armd's positive-evidence limit (src/supervisor/motor_settings.rs motor_settings_telemetry_is_current): torque and
+// rest evidence older than this, counted from this tab's receipt of the observation that carried it, is unknown.
+const MS_EVIDENCE_MS = 250;
+function msEvFresh() {
+  if (!obsFresh() || !S.obs) return false;
+  if (S.obs.timestamp !== MSR.evTs) { MSR.evTs = S.obs.timestamp; MSR.evRx = S.obsAt; }
+  return Date.now() - MSR.evRx <= MS_EVIDENCE_MS;
+}
+// The socket is open and observations are not yet stale for the controls, but none arrived within the evidence limit.
+const msEvStalled = () => obsFresh() && !msEvFresh();
+// rest_placement.failing_check (armd's canonical rest predicate): which check failed, on which joint.
+const MS_FAIL_JOINT = new Set(['position', 'velocity', 'support_torque', 'support_load']);
+function msRestFailText(fc) {
+  if (!fc || typeof fc.check !== 'string') return '';
+  if (MS_FAIL_JOINT.has(fc.check)) return Number.isSafeInteger(fc.joint) && fc.joint >= 1 && fc.joint <= 7 ? t('ms.fail.' + fc.check, { j: fc.joint }) : t('ms.fail.other');
+  return fc.check === 'total_deviation' || fc.check === 'feedback_unavailable' ? t('ms.fail.' + fc.check) : t('ms.fail.other');
+}
+
+// Advisory rest/torque evidence. With observation.motor_settings, rest and torque come only from armd's projection
+// (no browser estimate that could disagree); without it (older armd), the schema's resting_pose tolerances.
 function msEvidence() {
-  const f = msField(), fresh = obsFresh();
+  const f = msField(), fresh = msEvFresh();
   // `is_torqued=false` is a software command/state projection, not positive hardware-disabled evidence.
   // Manual placement requires the detector's fresh, explicit torque_evidence="off".
   const torque = !fresh ? 'unknown' : f && f.torque_evidence === 'off' ? 'off' : (f && f.torque_evidence === 'on') || (S.obs && S.obs.is_torqued) ? 'on' : 'unknown';
   const joints = [];
-  let rest = 'unknown', combined = null;
-  if (f && f.rest_placement) {
-    const p = f.rest_placement;
-    for (let i = 0; i < 6; i++) joints.push({ j: i + 1, valid: fresh && !!(p.feedback_valid_mask & (1 << i)), ok: !!(p.in_range_mask & (1 << i)) });
-    combined = !!p.combined_in_envelope;
+  let rest = 'unknown', combined = null, fail = '';
+  if (f) {
+    const p = msObj(f.rest_placement);
+    if (f.rest_placement) for (let i = 0; i < 6; i++) joints.push({ j: i + 1, valid: fresh && !!(p.feedback_valid_mask & (1 << i)), ok: !!(p.in_range_mask & (1 << i)) });
+    combined = f.rest_placement ? !!p.combined_in_envelope : null;
+    if (fresh) { rest = f.rest_evidence === 'in_envelope' || f.rest_evidence === 'off_rest' ? f.rest_evidence : 'unknown'; fail = rest === 'in_envelope' ? '' : msRestFailText(p.failing_check); }
   } else if (S.obs && Array.isArray(S.rest) && Array.isArray(S.restTol)) {
     const age = S.obs.feedback_age_ms;
     let dev = 0;
@@ -109,10 +131,11 @@ function msEvidence() {
       dev += d;
     }
     combined = Number.isFinite(S.restMaxDev) ? dev <= S.restMaxDev : true;
+    if (joints.length === 6 && joints.every((x) => x.valid)) rest = joints.every((x) => x.ok) && combined ? 'in_envelope' : 'off_rest';
   }
-  if (f) rest = fresh ? f.rest_evidence : 'unknown';
-  else if (joints.length === 6 && joints.every((x) => x.valid)) rest = joints.every((x) => x.ok) && combined ? 'in_envelope' : 'off_rest';
-  return { torque, rest, joints, combined };
+  // "The arm will not move" only on armd's own fresh evidence: rest_evidence in_envelope and torque_evidence off.
+  const stillAtRest = !!(f && fresh && f.rest_evidence === 'in_envelope' && f.torque_evidence === 'off');
+  return { torque, rest, joints, combined, fail, fresh, stillAtRest };
 }
 
 // Gate priority (first applicable): no_field (older armd), unsupported, stopped, busy, feedback_stale, off_rest,
@@ -162,15 +185,16 @@ function msIncident() {
 }
 
 function msSafetyLine(ev) {
-  if (!obsFresh()) return t(ev.rest === 'in_envelope' || (MSR.lastRest === 'in_envelope') ? 'ms.safe.stale' : 'ms.safe.unconfirmed');
+  if (!ev.fresh) return t(ev.rest === 'in_envelope' || (MSR.lastRest === 'in_envelope') ? 'ms.safe.stale' : 'ms.safe.unconfirmed');
   if (ev.torque === 'on') return t('ms.safe.holding');
-  if (ev.torque === 'off') return t(ev.rest === 'in_envelope' ? 'ms.safe.off_rest' : 'ms.safe.off');
+  if (ev.torque === 'off') return t(ev.stillAtRest ? 'ms.safe.off_rest' : 'ms.safe.off');
   return t('ms.safe.unconfirmed');
 }
 const MS_WHY = { no_field: 'ms.why.no_field', unsupported: 'ms.why.unsupported', busy: 'ms.why.busy', feedback_stale: 'ms.why.stale', off_rest: 'ms.why.off_rest', torque_on: 'ms.why.torque_on', lease: 'ms.why.lease' };
 function msWhy(a) {
   if (a === 'stopped') return msJ7Fault() && leaseOther() == null ? t('ms.j7.fault') : t(leaseOther() == null ? 'ms.why.stopped' : 'ms.why.stopped_na');
   if (a === 'pin') return t('ms.locked_hint');
+  if (a === 'off_rest') { const fx = msEvidence().fail; if (fx) return t('ms.why.off_rest_check', { why: fx }); }
   return MS_WHY[a] ? t(MS_WHY[a]) : '';
 }
 const msAxes = (list) => list.map((j) => 'J' + j).join(', ');
@@ -279,28 +303,31 @@ function msRefusalText(code, message) {
   if (/BUSY/.test(code)) return t('ms.why.busy');
   if (/MOVING|SETTL/.test(code)) return t('ms.why.moving');
   if (/ARMED|TORQUE/.test(code)) return t('ms.why.torque_on');
-  if (code === 'ARM_NOT_AT_RESTING_POSE') return t(msEvidence().rest === 'off_rest' ? 'ms.why.off_rest' : 'ms.why.stale');
+  if (code === 'ARM_NOT_AT_RESTING_POSE') return msEvidence().rest === 'off_rest' ? msWhy('off_rest') : t('ms.why.stale');
   if (/REST/.test(code)) return t('ms.why.off_rest');
   if (/STALE|FEEDBACK|PROBE/.test(code)) return t('ms.why.stale');
   if (/FAULT|ESTOP|STOPPED/.test(code)) return t('ms.why.stopped');
   return message || code;
 }
-function msOnGateAct() {
-  const a = MSR.op && MSR.op.phase === 'done' && MSR.op.nextGate ? MSR.op.nextGate : (isStopped() ? 'stopped' : msAccess());
-  if (a === 'lease' || (a === 'stopped' && leaseOther() != null)) promptTakeControl();
-  else if (a === 'torque_on') disableTorque({ fallback: false });
-  else if (a === 'off_rest') msdOpen();
-  else if (a === 'stopped' && leaseOther() == null) {
-    if (opLocked() && clearNeedsOperator()) opRequire('/api/v1/safety/clear_fault', undefined, { retry: true }).then((ok) => { if (ok) clearFault({ directLease: true }); });
-    else clearFault({ directLease: true });
+// The banner's secondary action: label, enabled state and click handler come from this one computation, made once
+// per render (the click runs the action the operator saw).
+function msGateAction(gate) {
+  if (gate === 'lease' || (gate === 'stopped' && leaseOther() != null)) {
+    const other = leaseOther() != null; // another client holds control: the cockpit's confirmed takeover
+    return { key: 'lease', label: t('ms.act.lease'), disabled: !!leaseModalOrPending() || !obsFresh(), run: other ? openPreemptModal : promptTakeControl };
   }
+  if (gate === 'torque_on') return { key: 'torque_on', label: t('ms.act.torque_off'), disabled: !!torqueOffInflight, run: () => disableTorque({ fallback: false }) };
+  if (gate === 'off_rest') return { key: 'off_rest', label: t(msdSaved() ? 'ms.act.continue' : 'ms.act.start'), disabled: false, run: () => msdOpen() };
+  if (gate === 'stopped') {
+    const locked = opLocked() && clearNeedsOperator();
+    return { key: 'stopped', label: t(locked ? 'ms.act.clear_locked' : 'ms.act.clear'), disabled: false,
+      run: locked ? () => opRequire('/api/v1/safety/clear_fault', undefined, { retry: true }).then((ok) => { if (ok) clearFault({ directLease: true }); }) : () => clearFault({ directLease: true }) };
+  }
+  return null;
 }
-function msGateActLabel(a) {
-  if (a === 'lease' || (a === 'stopped' && leaseOther() != null)) return t('ms.act.lease');
-  if (a === 'torque_on') return t('ms.act.torque_off');
-  if (a === 'off_rest') return t(msdSaved() ? 'ms.act.continue' : 'ms.act.start');
-  if (a === 'stopped' && leaseOther() == null) return t(opLocked() && clearNeedsOperator() ? 'ms.act.clear_locked' : 'ms.act.clear');
-  return '';
+function msOnGateAct(e) {
+  const act = MSR.gateAction;
+  if (act && !(e && e.currentTarget && e.currentTarget.disabled)) act.run();
 }
 
 const msFreshDisagreement = (op, f) => {
@@ -365,14 +392,15 @@ function renderMotorSettings() {
   setText(rb, t(noRestore ? 'ms.copy_details' : a === 'pin' ? 'ms.act.unlock' : 'ms.act.restore'));
   rb.disabled = !noRestore && (pending || MSR.confirm || !(a === 'ready' || a === 'pin'));
   rb.hidden = opRan; // one primary action: Retry replaces Restore
-  const gl = msGateActLabel(actionGate), ga = $('ms-gate-act');
-  ga.hidden = !gl; if (gl) setText(ga, gl);
-  ga.disabled = actionGate === 'lease' ? !!leaseModalOrPending() : actionGate === 'torque_on' ? torqueOffInflight : false;
+  const act = msGateAction(actionGate), ga = $('ms-gate-act');
+  MSR.gateAction = act;
+  ga.hidden = !act; if (act) { setText(ga, act.label); ga.disabled = act.disabled; }
   const dr = $('ms-drawer-open');
   dr.hidden = showReady || noRestore || a === 'off_rest' || !(ev.torque === 'unknown' || msdSaved());
   setText(dr, t(msdSaved() ? 'ms.act.continue' : 'ms.act.start'));
   const why = $('ms-why');
-  setText(why, showReady && !actionGate ? '' : pending ? t('ms.pending') : msWhy(actionGate));
+  // With a receipt, the result panel states the blocking reason once (#ms-result-sub).
+  setText(why, showReady ? '' : pending ? t('ms.pending') : msWhy(actionGate));
   why.classList.toggle('is-pending', pending);
   $('ms-pin-help').hidden = showReady || !(a === 'pin' || (gate !== 'unsupported' && opLocked()));
   $('ms-confirm').hidden = !MSR.confirm;
