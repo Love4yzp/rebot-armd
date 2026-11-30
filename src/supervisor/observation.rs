@@ -844,12 +844,9 @@ impl SupervisorInner {
         { out.policy = None; }
         out.watchdog_park_blocked_reason = self.watchdog_park_blocked_reason;
         out.safety_log_dropped = self.safety.log_dropped().saturating_add(self.safety_log_ring_dropped);
-        out.effective_owner = if self.rt_executor_owned {
-            crate::model::EffectiveOwner::Executor
-        } else {
-            crate::model::EffectiveOwner::Legacy
-        };
+        out.effective_owner = if self.rt_executor_owned { crate::model::EffectiveOwner::Executor } else { crate::model::EffectiveOwner::Legacy };
         out.owner_reason = self.owner_reason;
+        self.fill_position_inhibit_observation(out);
     }
 }
 

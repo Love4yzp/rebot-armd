@@ -738,8 +738,7 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
                 admission_request_id: 0,
                 stop_gen: 0,
             }),
-            budgeted: true,
-            mit_qualified: false,
+            budgeted: true, mit_qualified: false, recovery_inhibit_mask: 0,
         },
     ));
 

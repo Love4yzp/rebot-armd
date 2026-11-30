@@ -836,11 +836,10 @@ pub fn map_torque_code_to_api_error(
         }
         "STAMP_REUSED" => ArmError::Safety(SafetyError::StampAlreadyConsumed).into(),
         "OWNER_TRANSFERRED" => ArmError::Safety(SafetyError::OwnerTransferred).into(),
-        other => ApiError(
-            StatusCode::CONFLICT,
-            format!("Torque command refused: {other}"),
-            other.to_string(),
-        ),
+        c if crate::supervisor::position_inhibit::is_position_inhibit_code(c) => {
+            crate::supervisor::position_inhibit::build_position_inhibit_api_error(c, None, safety_state_hint)
+        }
+        other => ApiError(StatusCode::CONFLICT, format!("Torque command refused: {other}"), other.to_string()),
     }
 }
 

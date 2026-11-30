@@ -543,6 +543,7 @@ impl SupervisorInner {
                                 shadow_hm.insert(j as u8);
                                 shadow_stale_hm.insert(j as u8);
                             }
+                            JointHoldStatus::Inhibited => {}
                             _ => {}
                         }
                     }

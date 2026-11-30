@@ -7,6 +7,8 @@ pub use motion_limit::{MotionLimit, MotionLimitReason};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
+mod position_inhibit;
+pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};
 
 /// Hardware enable state confirmed by fresh telemetry, not by a successful write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4099,26 +4101,22 @@ pub struct ArmObservation {
     /// Active or most recent policy-runtime run; omitted when none has run or feature disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyObservation>,
-    /// Reason the lease watchdog held position instead of starting a park (for example
-    /// `"configuration reconciliation active"` or `"configuration hold active"`),
-    /// cleared on fault clear or subsequent park; omitted when null.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchdog_park_blocked_reason: Option<HolderLabel>,
-    /// Monotonic count of deferred safety log events dropped on overflow (never reset); omitted while zero.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub safety_log_dropped: u64,
-    /// Effective control-loop owner currently driving the arm (`"legacy"` or `"executor"`).
     #[serde(default)]
     pub effective_owner: EffectiveOwner,
-    /// Why the daemon is running under `effective_owner` (explicit override, auto-qualified, or fallback).
     #[serde(default)]
     pub owner_reason: OwnerReason,
-    /// Preallocated string buffer moved into/out of `safety_state` (`FaultReason::Other` /
-    /// `JointLimitExceeded`) so RT `fill_observation` transitions perform 0 heap allocations or drops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_inhibits: Option<PositionInhibitsObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_axes: Option<Vec<IsolatedAxisRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rt_admission_metrics: Option<GoalWriteOverrunMetrics>,
     #[serde(skip)]
     pub(crate) safety_text_spare: SafetyTextSpare,
-    /// Preallocated [`crate::kinematics::WorkspaceViolationDetail`] moved into/out of
-    /// `workspace_violation` so RT `fill_observation` transitions perform 0 heap ops.
     #[serde(skip)]
     pub(crate) workspace_violation_spare: WorkspaceViolationSpare,
 }
@@ -4129,8 +4127,7 @@ impl ArmObservation {
     /// An observation with every field empty (filled by `SupervisorInner::fill_observation`).
     pub fn blank() -> Self {
         Self {
-            safe_hold: None,
-            timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
+            safe_hold: None, timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
             feedback_age_ms: Vec::new(), disable_pending: false, feedback_valid: false, commanded_positions: Vec::new(),
@@ -4138,10 +4135,9 @@ impl ArmObservation {
             driver_range_check: None, lease_holder: None, motion_limit: None, workspace_violation: None, motor_errors: Vec::new(),
             fault: None, residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
             loads: None, policy: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
-            effective_owner: EffectiveOwner::Legacy,
-            owner_reason: OwnerReason::Default,
-            safety_text_spare: SafetyTextSpare(String::new()),
-            workspace_violation_spare: WorkspaceViolationSpare(None),
+            effective_owner: EffectiveOwner::Legacy, owner_reason: OwnerReason::Default,
+            position_inhibits: None, isolated_axes: None, rt_admission_metrics: None,
+            safety_text_spare: SafetyTextSpare(String::new()), workspace_violation_spare: WorkspaceViolationSpare(None),
         }
     }
 
@@ -4280,7 +4276,7 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
 
 /// Policy runtime execution state published in `observation.policy`.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]

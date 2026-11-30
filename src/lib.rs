@@ -72,8 +72,11 @@ pub use gravity::{compute_gravity_torques, GravityError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use gravity::verify_urdf_sha256;
 pub use model::{
-    ArmConfig, ArmObservation, EffectiveOwner, JointLimit, JointState, ObservationSchema,
-    OwnerReason, ARM_PROFILE_VERSION,
+    ArmConfig, ArmObservation, BlockingLiveJointDetail, EffectiveOwner, GoalWriteOverrunMetrics,
+    IsolatedAxisRecord, JointLimit, JointState, ObservationSchema, OwnerReason,
+    PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails,
+    PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryPrerequisites,
+    TorqueSampleSource, ARM_PROFILE_VERSION, FEETECH_POSITION_INHIBITED_CODE,
 };
 pub use motor_mode::{
     ControlMode, ImpedanceLimits, JointControlModeConfig, ModeLimits, PositionForceLimits,

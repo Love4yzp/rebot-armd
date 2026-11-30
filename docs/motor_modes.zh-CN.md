@@ -127,6 +127,7 @@ Profile 可声明可选顶层字段 `control_mode`（长度为 `dof` 的数组�
 - 将 `FeetechArmDriver` 的目标与保持写入迁入统一逐周期 emitter，保留调用方固定缓冲区内的单包 `INST_SYNC_WRITE` 串口合批（零堆分配）。
 - **删除的特判代码：** `FeetechArmDriver` 内独立拼装位置写包的路径。
 - **保留：** `configure_servos` 上线配置（`REG_OPERATING_MODE = 0x21` 在 `REG_LOCK` 下的读/写/核验）、串口 TX 回显过滤与分块 `SYNC_READ` 轮询。
+- **实时位置授权、恢复与上报契约：** 见 [feetech_position_authority.zh-CN.md](feetech_position_authority.zh-CN.md)（中文）/ [feetech_position_authority.md](feetech_position_authority.md)（EN）。
 
 ### 第 4 步：RobStride 迁移
 

@@ -548,10 +548,19 @@ impl ArmSupervisor {
                             error: ArmError::Safety(SafetyError::EStopActive).into(),
                             epoch_id,
                         },
-                        LegacyTorqueFailure::StaticCode(code) => TorqueWsOutcome::Rejected {
-                            error: map_torque_code_to_api_error(code, Some(safety_state)),
-                            epoch_id,
-                        },
+                        LegacyTorqueFailure::StaticCode(code) => {
+                            let obs = self.hub.latest();
+                            let error = if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
+                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                    code,
+                                    obs.as_ref().and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    Some(safety_state),
+                                )
+                            } else {
+                                map_torque_code_to_api_error(code, Some(safety_state))
+                            };
+                            TorqueWsOutcome::Rejected { error, epoch_id }
+                        }
                     }
                 };
 
@@ -1117,6 +1126,12 @@ impl ArmSupervisor {
                             } else if code == "MOTOR_FAULT" {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
+                            } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
+                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                    code,
+                                    post.as_ref().or(Some(&snap)).and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    st,
+                                )
                             } else {
                                 map_torque_code_to_api_error(code, st)
                             };
@@ -1173,6 +1188,12 @@ impl ArmSupervisor {
                             } else if code == "MOTOR_FAULT" {
                                 self.startup_motor_fault_api_error()
                                     .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
+                            } else if crate::supervisor::position_inhibit::is_position_inhibit_code(code) {
+                                crate::supervisor::position_inhibit::build_position_inhibit_api_error(
+                                    code,
+                                    post.as_ref().or(Some(&snap)).and_then(|s| s.obs.position_inhibits.as_ref()),
+                                    st,
+                                )
                             } else {
                                 map_torque_code_to_api_error(code, st)
                             };

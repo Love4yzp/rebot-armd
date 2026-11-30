@@ -246,6 +246,8 @@ pub enum JointHoldStatus {
     UnheldNoVerifiedMode,
     /// Motor hold frame failed or expired at the transport boundary.
     UnheldTxFailed,
+    /// Motor position output is durably inhibited by a per-axis latch until explicit recovery Enable.
+    Inhibited,
 }
 
 impl JointHoldStatus {
@@ -259,6 +261,7 @@ impl JointHoldStatus {
             Self::UnheldNoFreshFeedback => "unheld(no_fresh_fb)",
             Self::UnheldNoVerifiedMode => "unheld(no_mode)",
             Self::UnheldTxFailed => "unheld(tx_err)",
+            Self::Inhibited => "unheld(inhibited)",
         }
     }
 }

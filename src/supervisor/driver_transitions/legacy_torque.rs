@@ -179,6 +179,18 @@ impl SupervisorInner {
             ));
         }
         this.gravity_comp_servo_busy()?;
+        let recovery_inhibit_mask = match this
+            .check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition)
+        {
+            Ok(mask) => mask,
+            Err(code) => {
+                return Ok(LegacyTorqueStart::ImmediateRejected {
+                    failure: LegacyTorqueFailure::StaticCode(code),
+                    epoch_id: this.safety.epoch_id(),
+                    safety_state: this.safety.state().clone(),
+                });
+            }
+        };
         let (was_torqued, prev_gripper_cmd) = this.enable_prepare_inner(false, true, true)?;
         let mit_qualified = this.config.joint_tracking.as_ref().is_some_and(|jt| jt.mit_requested());
         let Some((token, slot_idx, slot)) = this.reserve_legacy_torque_slot() else {
@@ -211,6 +223,7 @@ impl SupervisorInner {
             budgeted,
             budgeted,
             mit_qualified,
+            recovery_inhibit_mask,
         ) {
             EnableStepOutcome::Armed(state) => {
                 slot.release_unstarted(token);
