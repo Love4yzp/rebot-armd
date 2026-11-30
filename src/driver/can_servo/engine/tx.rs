@@ -499,9 +499,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let tx_seq_mark = self.rx_seq;
             let tx_started_mark = self.now();
             self.last_tx_mark = None;
+            // Buffered transports cannot purge a hold if the release aborts.
             if startup_hold_axis.is_some_and(|axis| {
-                self.fresh_measured_position_at(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE, tx_started_mark)
-                    .is_none()
+                !self.can.flush_is_noop()
+                    || self.startup_status_pending(axis)
+                    || self.fresh_measured_position_at(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE, tx_started_mark)
+                        .is_none()
             }) {
                 break 'send_body Err(TxRefusal::BuildRefused);
             }
@@ -626,6 +629,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 // ambiguous wire delivery: record attempt energization and invalidate any cached
                 // disarm proof on that axis fail-closed.
                 if !e.is_tx_backpressure() {
+                    if let Some(axis) = startup_hold_axis {
+                        self.startup_hold[axis] = None;
+                    }
                     if let Some(idx) = enable_motor_idx.or(pre_enable_pf_hold_idx) {
                         self.enable_frames_sent_any = true;
                         self.motor_last_enable_tx[idx] = Some((tx_seq_mark, tx_started_mark));

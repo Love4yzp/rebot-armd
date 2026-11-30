@@ -487,10 +487,18 @@ impl Drop for WakeOnDrop {
 async fn silent_start_powers_on(recovery: SilentRecovery) {
     let (sup, bus) = mount(false, false).await;
     let _wake = WakeOnDrop(bus.clone());
+    let survey_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let owner_weak = Arc::downgrade(&sup);
     bus.with(|state| {
         for motor in &mut state.motors {
             motor.silent = true;
         }
+        let attempts = survey_attempts.clone();
+        state.on_tx = Some(Arc::new(move || {
+            if owner_weak.upgrade().is_some_and(|owner| !owner.test_estop_latched()) {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }));
     });
     bus.clear_log();
     let owner = sup.clone();
@@ -533,12 +541,9 @@ async fn silent_start_powers_on(recovery: SilentRecovery) {
         state.motors[0].silent = false;
         state.motors[0].enabled = matches!(recovery, SilentRecovery::PartialOn);
     });
-    let survey_txs = || {
-        bus.tx_log()
-            .iter()
-            .filter(|frame| frame.id == 0x7ff && frame.data[2] == 0xcc)
-            .count()
-    };
+    // Commissioning transmits only survey queries before the startup SAFE-HOLD
+    // latch. Status polling after that latch belongs to the periodic writer.
+    let survey_txs = || survey_attempts.load(std::sync::atomic::Ordering::Relaxed);
     // The second whole survey only gets J1. Wait until all seven queries have
     // been sent before waking the other motors for the third survey.
     if !matches!(recovery, SilentRecovery::PartialOn) {
@@ -709,6 +714,84 @@ async fn faulted_start_refuses_enable_with_joint_cause_and_fix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_safe_hold_refreshes_stale_on_axes_before_holding() {
+    let (sup, bus) = mount(false, true).await;
+    const SILENT: usize = 1;
+    bus.with(|state| {
+        state.motors[SILENT].silent = true;
+        state.status_reply_delay = Duration::from_micros(270);
+        state.position_reply_delay = Duration::from_micros(270);
+    });
+    bus.clear_log();
+    assert!(sup.start_executor(ExecutorConfig::for_tests(PERIOD)).await.is_err());
+    wait_for(|| bus.with(|state| state.motors.iter().enumerate()
+        .all(|(axis, motor)| axis == SILENT || motor.commands >= 2))).await;
+    let frames = bus.tx_log();
+    let survey = (1..=7).map(damiao::build_refresh_frame).collect::<Vec<_>>();
+    // First release only polls. The silent-axis poll is the final TX in each
+    // subsequent release, after measured holds to the six responding axes.
+    assert_eq!(&frames[..7], survey.as_slice());
+    assert_eq!(&frames[7..14], survey.as_slice());
+    let next_poll = frames[14..].iter().position(|frame| *frame == survey[SILENT]).unwrap();
+    assert_eq!(next_poll, 6);
+    assert!(frames[14..20].iter().all(|frame| frame.id != 0x7ff));
+    assert_eq!(owner_status(&sup).await.unheld_axis_mask, 1 << SILENT);
+    assert_eq!(bus.with(|state| state.motors[SILENT].commands), 0);
+    bus.with(|state| state.motors[SILENT].silent = false);
+    shutdown_detached(&sup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_safe_hold_confirms_estop_after_polls_restore_full_hold() {
+    let (sup, bus) = mount(false, true).await;
+    bus.with(|state| {
+        state.motors[6].additional_status_delay = Duration::from_millis(140);
+        state.status_reply_delay = Duration::from_micros(270);
+        state.position_reply_delay = Duration::from_micros(270);
+    });
+    bus.clear_log();
+    assert!(sup.start_executor(ExecutorConfig::for_tests(PERIOD)).await.is_err());
+    let poll = damiao::build_refresh_frame(1);
+    wait_for(|| bus.with(|state| state.motors.iter().all(|motor| motor.commands >= 2))).await;
+    assert!(bus.tx_log().iter().filter(|&&frame| frame == poll).count() >= 2);
+    let (state, _) = sup.trigger_e_stop_checked().await.unwrap();
+    assert_eq!(state, armd::SafetyState::EStop);
+    assert_eq!(owner_status(&sup).await.unheld_axis_mask, 0);
+    shutdown_detached(&sup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_safe_hold_polls_an_unheld_axis_and_detects_its_loss() {
+    let (sup, bus) = mount(false, true).await;
+    const UNHELD: usize = 1;
+    bus.with(|state| {
+        state.motors[UNHELD].state_override = Some(2);
+        state.status_reply_delay = Duration::from_micros(270);
+        state.position_reply_delay = Duration::from_micros(270);
+    });
+    bus.clear_log();
+    assert!(sup.start_executor(ExecutorConfig::for_tests(PERIOD)).await.is_err());
+    let poll = damiao::build_refresh_frame((UNHELD + 1) as u16);
+    wait_for(|| bus.tx_log().iter().filter(|&&frame| frame == poll).count() >= 28).await;
+    assert!(!owner_status(&sup).await.bus_loss_latched);
+    let polls_before_on = bus.tx_log().iter().filter(|&&frame| frame == poll).count();
+    bus.with(|state| state.motors[UNHELD].state_override = Some(1));
+    wait_for(|| bus.tx_log().iter().filter(|&&frame| frame == poll).count() >= polls_before_on + 3).await;
+    assert_eq!(bus.with(|state| state.motors[UNHELD].commands), 0);
+    bus.with(|state| state.motors[UNHELD].silent = true);
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    while !owner_status(&sup).await.bus_loss_latched {
+        assert!(Instant::now() < deadline, "loss of the polled axis did not latch");
+        tokio::time::sleep(PERIOD).await;
+    }
+    bus.with(|state| {
+        state.motors[UNHELD].silent = false;
+        state.motors[UNHELD].state_override = None;
+    });
+    shutdown_detached(&sup).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_safe_hold_drops_off_axis_and_never_holds_unknown_axis() {
     let (sup, bus) = mount(false, true).await;
     const UNKNOWN: usize = 1;
@@ -716,6 +799,7 @@ async fn startup_safe_hold_drops_off_axis_and_never_holds_unknown_axis() {
     const J7: usize = 6;
     bus.with(|state| {
         state.motors[UNKNOWN].state_override = Some(2);
+        state.status_reply_delay = Duration::from_micros(270);
         state.position_reply_delay = Duration::from_micros(270);
     });
     bus.clear_log();

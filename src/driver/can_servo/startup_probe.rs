@@ -11,10 +11,17 @@ use crate::driver::{
 use crate::protocol::damiao;
 use crate::transport::{CanTransport, TransportError};
 
-use super::{DamiaoArmDriver, DamiaoControlMode, TxKind, TxRefusal, MAX_MODE_JOINTS};
+use super::startup_hold::{HoldFence, HoldTx};
+use super::{ContinuityBypass, DamiaoArmDriver, DamiaoControlMode, TxKind, TxRefusal, MAX_MODE_JOINTS};
 
 type QueryMark = (u64, Instant);
 const RX_BATCH: usize = 64;
+
+#[derive(Clone, Copy)]
+struct SurveyMark {
+    query: QueryMark,
+    witness: Option<HoldTx>,
+}
 
 pub(super) fn fresh_reply(
     mark: QueryMark,
@@ -33,6 +40,7 @@ pub(super) struct StartupProbeState {
     attempts: u16,
     pub(super) readback_modes: [Option<(DamiaoControlMode, Instant)>; MAX_MODE_JOINTS],
     epoch: [Option<QueryMark>; MAX_MODE_JOINTS],
+    pub(super) hold_on_mask: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +62,7 @@ struct Survey {
     drained: bool,
     axis_rx: bool,
     status_tx_failed: bool,
-    marks: [Option<QueryMark>; MAX_MODE_JOINTS],
+    marks: [Option<SurveyMark>; MAX_MODE_JOINTS],
     answers: [AxisProbe; MAX_MODE_JOINTS],
     report: ProbeReport,
 }
@@ -108,6 +116,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         axis: usize,
         at: Instant,
         now: Instant,
+        decode_offset_ns: Option<i128>,
         status: u8,
         position: f32,
     ) {
@@ -129,17 +138,21 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let Some(survey) = self.startup_probe.survey.as_mut() else {
             return;
         };
+        let Some(mark) = survey.marks[axis].as_mut() else {
+            return;
+        };
         if self.awaiting_rx_boundary
             || now >= survey.deadline
             || at >= survey.deadline
             || Instant::now() >= survey.wall_deadline
-            || !survey.marks[axis].is_some_and(|mark| {
-                fresh_reply(mark, self.rx_seq, at, now, DAMIAO_FEEDBACK_VALID_WINDOW)
-            })
+            || !fresh_reply(mark.query, self.rx_seq, at, now, DAMIAO_FEEDBACK_VALID_WINDOW)
         {
             return;
         }
         let torque = startup_torque(status);
+        if let Some(witness) = &mut mark.witness {
+            witness.observe(self.rx_seq, at, decode_offset_ns, status);
+        }
         // Preserve affirmative On observed anywhere in the survey. An adverse
         // reply must not hide the other axes, or be erased by later Off.
         let replace = match survey.answers[axis] {
@@ -202,6 +215,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         out: &mut [AxisProbe],
     ) -> ProbeReport {
         out.fill(AxisProbe::Silent);
+        self.startup_probe.hold_on_mask = 0;
         if self.in_active_control_release() || self.tx_release_deadline.is_some() {
             return failed_probe(ProbeFailure::Incomplete);
         }
@@ -368,14 +382,22 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 continue;
             }
             let id = self.motor_ids[i];
-            match self.send_plain(
+            match self.send(
                 TxKind::DisableProbe,
                 None,
                 Some(Deadline { at: limit }),
                 false,
+                ContinuityBypass::None,
+                None,
+                &mut None,
                 |_| Some(damiao::build_refresh_frame(id)),
             ) {
-                Ok(_) => *mark = self.last_tx_mark,
+                Ok((_, seq, at, offset_ns)) => {
+                    let witness = self.can.flush_is_noop().then(|| {
+                        HoldTx::new(seq, HoldFence { at, offset_ns })
+                    });
+                    *mark = Some(SurveyMark { query: (seq, at), witness });
+                }
                 Err(TxRefusal::DeadlinePassed) => {
                     failure = Some(ProbeFailure::Deadline);
                     break;
@@ -427,6 +449,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             .survey
             .take()
             .expect("active startup survey");
+        self.startup_probe.hold_on_mask = survey.marks.iter().enumerate()
+            .filter(|(_, mark)| mark.and_then(|mark| mark.witness).and_then(|witness| witness.on_at()).is_some())
+            .fold(0, |mask, (axis, _)| mask | (1 << axis));
         let count = self.motor_ids.len().min(out.len());
         out[..count].copy_from_slice(&survey.answers[..count]);
         let mut report = survey.report;
@@ -465,7 +490,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         ..
                     }
                 ) {
-                    self.startup_probe.epoch[axis] = survey.marks[axis];
+                    self.startup_probe.epoch[axis] = survey.marks[axis].map(|mark| mark.query);
                 }
             }
             let all_off = out[..count].iter().enumerate().all(|(axis, answer)| {

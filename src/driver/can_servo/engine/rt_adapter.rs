@@ -162,6 +162,14 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
         self.run_startup_survey(deadline, out)
     }
 
+    fn startup_survey_hold_mask(&self) -> u64 {
+        self.startup_probe.hold_on_mask
+    }
+
+    fn poll_startup_hold(&mut self, unheld: u64, eligible: u64, cutoff: Instant) -> u64 {
+        self.poll_startup_hold_axes(unheld, eligible, cutoff)
+    }
+
     fn startup_hold_on_mask(&self) -> u64 {
         self.startup_hold_live_on_mask()
     }

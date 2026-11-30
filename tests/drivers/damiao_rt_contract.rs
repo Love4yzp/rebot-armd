@@ -530,6 +530,94 @@ fn damiao_startup_survey_rejects_prefence_and_post_deadline_frames() {
 }
 
 #[test]
+fn damiao_startup_survey_hold_witness_requires_fifty_microseconds() {
+    use armd::driver::rt_contract::AxisProbe;
+
+    for (delay_ns, expected_mask) in [(49_999, 0), (50_000, 0b01)] {
+        let (mut bus, _) = ForwardingTestBus::new();
+        bus.set_states(1, 0);
+        bus.status_rx_delay = Duration::from_nanos(delay_ns);
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut axes = [AxisProbe::Unknown; 2];
+        assert!(adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes).complete);
+        assert!(matches!(axes[0], AxisProbe::Answered { torque: TorqueReg::On, .. }));
+        assert_eq!(adapter.startup_survey_hold_mask(), expected_mask);
+    }
+}
+
+#[test]
+fn damiao_survey_keeps_unsafe_classification_but_revokes_adverse_hold_witness() {
+    use armd::driver::rt_contract::AxisProbe;
+
+    for adverse in [0, 2, 0xD] {
+        let (mut bus, _) = ForwardingTestBus::new();
+        bus.set_states(1, 1);
+        bus.status_rx_delay = Duration::from_micros(270);
+        bus.following_status = [Some(adverse), Some(1)];
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut axes = [AxisProbe::Unknown; 2];
+        assert!(adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes).complete);
+        assert!(axes.iter().all(|axis| matches!(axis, AxisProbe::Answered { torque: TorqueReg::On, .. })));
+        assert_eq!(adapter.startup_survey_hold_mask(), 0);
+    }
+}
+
+#[test]
+fn damiao_startup_hold_poll_flushes_buffered_telemetry_without_authorizing_holds() {
+    for fail in [false, true] {
+        let mut rig = DamiaoRig::enabled();
+        rig.driver.read_joint_states().unwrap();
+        rig.bus.clear_tx();
+        rig.adapter().begin_startup_hold_tracking();
+        let bus = rig.driver.can_mut();
+        bus.buffer_status = true;
+        bus.fail_flush = fail;
+        bus.status_rx_delay = Duration::from_micros(270);
+        let cutoff = rig.now() + Duration::from_millis(10);
+        assert_eq!(rig.adapter().poll_startup_hold(1, 1, cutoff), 0);
+        if fail {
+            assert!(rig.bus.take_tx().is_empty());
+            assert_eq!(rig.driver.can_mut().buffered_status_tx.len(), 1);
+            // A later flush may produce feedback but cannot revive eligibility.
+            rig.driver.can_mut().fail_flush = false;
+            rig.driver.can_mut().flush().unwrap();
+        }
+        assert_eq!(rig.bus.take_tx(), vec![damiao::build_refresh_frame(1)]);
+        rig.driver.read_joint_states_budgeted(&mut Vec::new(), cutoff, 64).unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), 0);
+        let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+        assert!(!rig.driver.write_measured_hold_masked(1, &hold).unwrap().sent_any);
+        assert!(rig.bus.take_tx().is_empty());
+    }
+}
+
+#[test]
+fn damiao_startup_hold_cannot_send_over_an_outstanding_status_poll() {
+    let mut rig = DamiaoRig::enabled();
+    rig.driver.can_mut().status_reply_mask = 0;
+    rig.driver.read_joint_states().unwrap();
+    rig.adapter().begin_startup_hold_tracking();
+    let cutoff = rig.now() + Duration::from_millis(10);
+    assert_eq!(rig.adapter().poll_startup_hold(0b01, 0b01, cutoff), 0b01);
+    assert_eq!(rig.bus.take_tx().last(), Some(&damiao::build_refresh_frame(1)));
+    let hold = [JointTarget::position(0.0), JointTarget::position(0.0)];
+    assert!(!rig.driver.write_measured_hold_masked(0b01, &hold).unwrap().sent_any);
+    assert!(rig.bus.take_tx().is_empty());
+
+    rig.clock.advance(Duration::from_micros(270));
+    rig.sample(1, 1, rig.now());
+    rig.driver.read_joint_states_budgeted(&mut Vec::new(), cutoff, 64).unwrap();
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    // A cutoff-refused poll never reached CAN and cannot replace the On witness.
+    let expired = rig.now();
+    assert_eq!(rig.adapter().poll_startup_hold(0b01, 0b01, expired), 0);
+    assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
+    assert!(rig.driver.write_measured_hold_masked(0b01, &hold).unwrap().sent_any);
+}
+
+#[test]
 fn damiao_startup_status_tx_error_is_silent_only_without_axis_rx() {
     use armd::driver::rt_contract::{AxisProbe, ProbeFailure};
 

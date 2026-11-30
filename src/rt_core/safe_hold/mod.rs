@@ -393,6 +393,7 @@ pub struct SafeHoldBuffers {
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
     startup_hold_mask: Option<u64>,
+    startup_first_release: bool,
     feedback_sequences: Vec<u64>,
     feedback_loads: Vec<f32>,
     rx_states: Vec<JointState>,
@@ -429,6 +430,7 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             startup_hold_mask: None,
+            startup_first_release: true,
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
             feedback_sequences: Vec::with_capacity(MAX_DOF),
             feedback_loads: Vec::with_capacity(MAX_DOF),
@@ -876,8 +878,13 @@ impl SafeHoldBuffers {
             }
         }
         let mut startup_pending_rx = 0;
+        let mut startup_protected = 0;
+        let mut startup_waiting_for_position = 0;
+        let startup_first_release = self.startup_hold_mask.is_some()
+            && std::mem::take(&mut self.startup_first_release);
         if let Some(allowed) = self.startup_hold_mask {
-            let live = if ctrl.ticks() == 0 {
+            let live = if startup_first_release {
+                startup_waiting_for_position = allowed & !hold_mask;
                 allowed
             } else {
                 drv.rt_ext().map_or(0, |adapter| adapter.startup_hold_on_mask())
@@ -885,6 +892,7 @@ impl SafeHoldBuffers {
             // An axis with pending post-TX evidence cannot transmit in this
             // release. One final RX intake can keep it eligible for the next.
             startup_pending_rx = allowed & !live;
+            startup_protected = allowed & live;
             hold_mask &= allowed & live;
         }
         let j7_bit = self
@@ -922,6 +930,11 @@ impl SafeHoldBuffers {
                 }
                 for j in 0..dof.min(report.dof) {
                     let is_j7 = self.gripper_index == Some(j);
+                    if startup_first_release
+                        && report.joint_status[j] == crate::driver::JointHoldStatus::UnheldNoFreshFeedback
+                    {
+                        startup_waiting_for_position |= hold_mask & (1u64 << j);
+                    }
                     match report.joint_status[j] {
                         crate::driver::JointHoldStatus::Held => {
                             sent_hold_mask |= 1u64 << j;
@@ -1049,6 +1062,7 @@ impl SafeHoldBuffers {
         let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
         if let Some(allowed) = self.startup_hold_mask.as_mut() {
             let mut next = hold_mask & sent_hold_mask & !stale_hold_mask;
+            let mut late_on = 0;
             if startup_pending_rx != 0 {
                 let before_rx = drv.release_budget_consumed();
                 if ledger.rx_remaining() != 0 && drv.clock_now() < drv_cap {
@@ -1064,7 +1078,23 @@ impl SafeHoldBuffers {
                         Err(_) => ledger.charge_rx(drv.release_budget_consumed().0.saturating_sub(before_rx.0), true),
                     }
                 }
-                next |= startup_pending_rx & drv.rt_ext().map_or(0, |ext| ext.startup_hold_on_mask());
+                late_on = startup_pending_rx & drv.rt_ext().map_or(0, |ext| ext.startup_hold_on_mask());
+            }
+            // Late On belongs to the preceding request until the next hold.
+            // Only aged survey positions can seed a new hold-authorizing poll.
+            let protected = (startup_protected | late_on) & !startup_waiting_for_position;
+            let poll_mask = ((1u64 << dof) - 1) & !sent_hold_mask & !protected;
+            next |= late_on;
+            if !startup_first_release {
+                // A refusal without a TX leaves its valid witness available.
+                // A potentially delivered frame replaces or invalidates it at the driver.
+                let still_live = drv.rt_ext().map_or(0, |adapter| adapter.startup_hold_on_mask());
+                next |= startup_protected & !sent_hold_mask & still_live;
+            }
+            if poll_mask != 0 {
+                if let Some(adapter) = drv.rt_ext_mut() {
+                    next |= adapter.poll_startup_hold(poll_mask, startup_waiting_for_position, drv_cap);
+                }
             }
             *allowed &= next;
         }

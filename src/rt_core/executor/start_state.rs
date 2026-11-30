@@ -83,7 +83,6 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
                 torque,
                 fault,
                 mode,
-                position_fresh,
                 ..
             } => {
                 answered += 1;
@@ -94,7 +93,9 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
                     TorqueReg::Off => off += 1,
                     TorqueReg::On => {
                         on += 1;
-                        if !unqualified && fault.is_none() && mode.is_some() && position_fresh {
+                        // Eligibility survives an aged survey position. The release
+                        // requires a fresh position and can poll to obtain one.
+                        if !unqualified && fault.is_none() && mode.is_some() {
                             survey.hold_mask |= 1 << joint;
                         }
                     }
@@ -170,6 +171,9 @@ pub(super) fn commission(
             None => (ProbeReport::PASSIVE, false),
         };
         let mut survey = classify(&axes[..dof], report, unqualified);
+        if let Some(adapter) = driver.rt_ext() {
+            survey.hold_mask &= adapter.startup_survey_hold_mask();
+        }
         if previously_torqued && survey.state == StartState::Silent {
             survey.state = StartState::Contradictory;
         }

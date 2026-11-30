@@ -29,6 +29,10 @@ struct ForwardingTestBus {
     status_reply_mask: u8,
     fail_status_tx: bool,
     status_rx_delay: Duration,
+    following_status: [Option<u8>; 2],
+    buffer_status: bool,
+    fail_flush: bool,
+    buffered_status_tx: VecDeque<CanFrame>,
     motor_pos: Arc<Mutex<[f32; 2]>>,
     clock_origin: Instant,
     kernel_rx_offset_ns: Arc<Mutex<Option<i128>>>,
@@ -49,6 +53,10 @@ impl ForwardingTestBus {
             status_reply_mask: 0b11,
             fail_status_tx: false,
             status_rx_delay: Duration::ZERO,
+            following_status: [None; 2],
+            buffer_status: false,
+            fail_flush: false,
+            buffered_status_tx: VecDeque::new(),
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -95,10 +103,7 @@ impl ForwardingTestBus {
             CanRxTime::KernelRealtimeNs(offset_ns + at.duration_since(self.clock_origin).as_nanos() as i128)
         })
     }
-}
-
-impl CanTransport for ForwardingTestBus {
-    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+    fn deliver_frame(&self, frame: &CanFrame) -> Result<(), TransportError> {
         self.tx.lock().unwrap().push(*frame);
         let now = self.clock.now();
         let mut rx = self.rx.lock().unwrap();
@@ -113,7 +118,16 @@ impl CanTransport for ForwardingTestBus {
                 if self.status_reply_mask & (1 << idx) != 0 {
                     let st = self.motor_states.lock().unwrap()[idx];
                     let pos = self.motor_pos.lock().unwrap()[idx];
-                    rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(now + self.status_rx_delay)));
+                    let at = now + self.status_rx_delay;
+                    rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(at)));
+                    for (i, status) in self.following_status.iter().enumerate() {
+                        if let Some(status) = status {
+                            rx.push_back((
+                                Self::feedback_frame(mid as u8, *status, pos),
+                                Some(at + Duration::from_nanos(i as u64 + 1)),
+                            ));
+                        }
+                    }
                 }
             } else if op == REG_READ && frame.data[3] == RID_CTRL_MODE && (mid == 1 || mid == 2) {
                 rx.push_back((Self::reg_read_reply(mid, RID_CTRL_MODE, CTRL_MODE_POS_VEL), Some(now)));
@@ -150,6 +164,17 @@ impl CanTransport for ForwardingTestBus {
         Ok(())
     }
 
+}
+
+impl CanTransport for ForwardingTestBus {
+    fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
+        if self.buffer_status && frame.id == 0x7ff && frame.dlc == 8 && frame.data[2] == 0xcc {
+            self.buffered_status_tx.push_back(*frame);
+            return Ok(());
+        }
+        self.deliver_frame(frame)
+    }
+
     fn receive(&mut self) -> Result<CanFrame, TransportError> {
         if let Some((f, _)) = self.rx.lock().unwrap().pop_front() {
             Ok(f)
@@ -171,6 +196,12 @@ impl CanTransport for ForwardingTestBus {
     }
 
     fn flush(&mut self) -> Result<(), TransportError> {
+        if self.fail_flush {
+            return Err(TransportError::Timeout);
+        }
+        while let Some(frame) = self.buffered_status_tx.pop_front() {
+            self.deliver_frame(&frame)?;
+        }
         Ok(())
     }
 
@@ -186,8 +217,12 @@ impl CanTransport for ForwardingTestBus {
         })
     }
 
-    fn flush_is_noop(&self) -> bool {
+    fn supports_bounded_flush(&self) -> bool {
         true
+    }
+
+    fn flush_is_noop(&self) -> bool {
+        !self.buffer_status
     }
 
     fn supports_nonblocking_rt(&self) -> bool {

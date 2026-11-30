@@ -652,7 +652,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     self.last_nondisarm_evidence_seq[idx] = self.rx_seq;
                 } else {
                     self.observe_startup_status(
-                        idx, rx_at, decode_now, feedback.state_or_error, feedback.position,
+                        idx, rx_at, decode_now, decode_offset_ns, feedback.state_or_error, feedback.position,
                     );
                 }
                 if self.awaiting_rx_boundary {

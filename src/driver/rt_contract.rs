@@ -229,10 +229,22 @@ pub trait RtDriverExt {
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
 
+    /// Axes that meet any adapter-specific survey witness requirements for hold.
+    fn startup_survey_hold_mask(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Enters detached startup SAFE-HOLD after the read-only survey.
     fn begin_startup_hold_tracking(&mut self) {}
 
-    /// Axes with fresh On evidence after their last measured hold transmission.
+    /// Polls axes without hold output or a protected live witness this release.
+    /// Only the eligible stale-survey subset may seed new hold evidence.
+    /// Returns the mask of successfully dispatched polls in that subset.
+    fn poll_startup_hold(&mut self, _unheld: u64, _eligible: u64, _cutoff: Instant) -> u64 {
+        0
+    }
+
+    /// Axes with fresh On evidence after measured hold or an initial status poll.
     /// Never uses the startup survey or the normal torque request evidence.
     fn startup_hold_on_mask(&self) -> u64 {
         0

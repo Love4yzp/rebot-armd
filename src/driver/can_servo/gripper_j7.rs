@@ -1111,6 +1111,11 @@ pub(in crate::driver) mod pos_force_emitter {
                 driver.pf_deferred_intent = Some(intent);
             }
             let pf_status = driver.take_last_pos_force_tx_status();
+            if driver.startup_hold_tracking
+                && driver.fresh_measured_position(pf_j, crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE).is_none()
+            {
+                return Ok(PosForceEmitOutcome::AwaitingFirstFresh { joint: pf_j, pf_status });
+            }
             return Ok(PosForceEmitOutcome::Deferred { joint: pf_j, pf_status });
         };
 
