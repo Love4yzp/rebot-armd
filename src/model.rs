@@ -8,7 +8,7 @@ pub use motion_limit::{MotionLimit, MotionLimitReason};
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
 mod position_inhibit;
-pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};
+pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryNotReadyReason, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};
 
 /// Hardware enable state confirmed by fresh telemetry, not by a successful write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

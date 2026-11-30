@@ -29,6 +29,26 @@ pub struct PositionInhibitRecord {
     pub triggering_release: u64,
 }
 
+/// First unmet recovery prerequisite while `recovery_ready` is false (owner evaluation order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryNotReadyReason {
+    /// Whole-arm torque Off is not confirmed (commanded, intent or hardware evidence).
+    NotDisarmed,
+    /// E-stop pending or the safety state is stopped (fault / E-stop).
+    Stopped,
+    /// A trajectory, servo target, torque transition or disable is in progress.
+    Busy,
+    /// A live blocking motor status, an unreadable status set, or a driver hardware fault.
+    Status,
+    /// Feedback invalid or older than the stopped-disable freshness bound.
+    FeedbackStale,
+    /// At or near rest but still moving faster than the rest-pose velocity limit, or the rest window is accumulating.
+    Settling,
+    /// A real non-rest pose was observed.
+    OffRest,
+}
+
 /// Additive optional owner observation payload when any axis has an active position inhibit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PositionInhibitsObservation {
@@ -36,11 +56,17 @@ pub struct PositionInhibitsObservation {
     pub entries: Vec<PositionInhibitRecord>,
     pub recovery_ready: bool,
     pub blocking_live_status_mask: u64,
+    /// Why `recovery_ready` is false; omitted when ready or not evaluated (SAFE-HOLD projection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_ready_reason: Option<RecoveryNotReadyReason>,
+    /// Arm joint (0-based) above its rest-pose velocity limit when `not_ready_reason` is `settling`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling_joint: Option<usize>,
 }
 
 impl PositionInhibitsObservation {
     pub fn empty() -> Self {
-        Self { code: HolderLabel::new(FEETECH_POSITION_INHIBITED_CODE), entries: Vec::new(), recovery_ready: false, blocking_live_status_mask: 0 }
+        Self { code: HolderLabel::new(FEETECH_POSITION_INHIBITED_CODE), entries: Vec::new(), recovery_ready: false, blocking_live_status_mask: 0, not_ready_reason: None, settling_joint: None }
     }
 }
 

@@ -16,7 +16,7 @@ use armd::driver::{
 use armd::model::{
     ArmConfig, IsolatedAxisRecord, JointState, PositionInhibitReason,
     PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation,
-    GoalWriteOverrunMetrics, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE,
+    GoalWriteOverrunMetrics, RecoveryNotReadyReason, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE,
 };
 use armd::rt_core::mailbox::MAX_DOF;
 use armd::rt_core::requests::lease::{
@@ -712,4 +712,47 @@ async fn park_rearm_install_refuses_inhibited_axis_without_preseed() {
     assert!(inner.active_trajectory.is_none());
     let s = state.lock().unwrap();
     assert_eq!((s.begin_torque_calls, s.inhibit_mask()), (0, 1 << 1));
+}
+
+#[test]
+fn recovery_readiness_publishes_why_not_ready_including_the_settling_joint() {
+    let (drv, state, clock) = TestLatchProducer::new(6);
+    {
+        let mut s = state.lock().unwrap();
+        s.set_disarmed(RestPoseGateStatus::RefusedNonRest);
+        s.latch(1, PositionInhibitReason::TorqueOff, 0x00, 0x00, TorqueReg::Off, clock.now(), 7);
+    }
+    let mut inner = SupervisorInner::new(six_dof_config()).with_driver(Box::new(drv));
+    inner.is_torqued = false;
+    inner.torque_intent = TorqueIntent::Off;
+    let read = |inner: &SupervisorInner| {
+        let pi = inner.current_observation().position_inhibits.expect("latch published");
+        let json = serde_json::to_value(&pi).unwrap();
+        (pi.recovery_ready, pi.not_ready_reason, pi.settling_joint, json)
+    };
+    // Rest gate refused and J3 above its 0.05 rad/s rest-pose limit: settling, not off rest.
+    inner.measured_velocities[2] = 0.2;
+    inner.publish_at(0.1, 1, false);
+    let (ready, reason, joint, json) = read(&inner);
+    assert_eq!((ready, reason, joint), (false, Some(RecoveryNotReadyReason::Settling), Some(2)));
+    assert_eq!((json["not_ready_reason"].as_str(), json["settling_joint"].as_u64()), (Some("settling"), Some(2)));
+    // Still: a real non-rest pose.
+    inner.measured_velocities[2] = 0.0;
+    inner.publish_at(0.2, 2, false);
+    assert_eq!(read(&inner).1, Some(RecoveryNotReadyReason::OffRest));
+    assert!(read(&inner).3.get("settling_joint").is_none());
+    // Rest window still accumulating samples: settling without a joint.
+    state.lock().unwrap().rest_status = RestPoseGateStatus::PendingDrainOrWindow;
+    inner.publish_at(0.3, 3, false);
+    assert_eq!(read(&inner).1, Some(RecoveryNotReadyReason::Settling));
+    // Torque intent on: not disarmed comes first.
+    inner.torque_intent = TorqueIntent::On;
+    inner.publish_at(0.4, 4, false);
+    assert_eq!(read(&inner).1, Some(RecoveryNotReadyReason::NotDisarmed));
+    // All prerequisites: ready, reason omitted on the wire.
+    inner.torque_intent = TorqueIntent::Off;
+    state.lock().unwrap().rest_status = RestPoseGateStatus::Confirmed;
+    inner.publish_at(0.5, 5, false);
+    let (ready, reason, _, json) = read(&inner);
+    assert!(ready && reason.is_none() && json.get("not_ready_reason").is_none());
 }
