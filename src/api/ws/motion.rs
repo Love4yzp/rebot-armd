@@ -784,6 +784,18 @@ enum ExecutorMotionSubmitOutcome {
     },
 }
 
+fn executor_motion_retry_refusal(
+    snapshot: &crate::rt_core::publish::Snapshot,
+    original: &crate::rt_core::broker::Authority,
+    deadline: Instant,
+) -> Option<&'static str> {
+    let now = Instant::now();
+    if now > deadline {
+        return Some("DEADLINE_EXPIRED");
+    }
+    original.admits(&snapshot.owner.authority_at(now))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_prepared_motion_executor_ws(
     sup: &Arc<ArmSupervisor>,
@@ -793,7 +805,7 @@ async fn submit_prepared_motion_executor_ws(
     plan: &req::PreparedMotionPlan,
     authority: crate::rt_core::broker::Authority,
     deadline: Instant,
-    retrying_bridge: bool,
+    retrying: bool,
     wire_tracker: Arc<crate::rt_core::reply_router::WsWireAckTracker>,
 ) -> ExecutorMotionSubmitOutcome {
     use crate::rt_core::broker::{AdmitError, ClientId, CommandRefusalDetail, Reply, Submit};
@@ -818,7 +830,7 @@ async fn submit_prepared_motion_executor_ws(
     };
 
     let client = ClientId(conn_id);
-    let submit_deadline = if retrying_bridge || kind == req::MotionKind::Park {
+    let submit_deadline = if retrying || kind == req::MotionKind::Park {
         deadline
     } else {
         deadline.max(Instant::now() + Duration::from_millis(50))
@@ -826,6 +838,24 @@ async fn submit_prepared_motion_executor_ws(
     let retry_until = Instant::now() + Duration::from_millis(50);
 
     let (request, mut rx, ack_guard) = loop {
+        if retrying {
+            let Some(snapshot) = sup.hub().latest() else {
+                return ExecutorMotionSubmitOutcome::Reject {
+                    epoch: authority.epoch,
+                    error: ArmError::Rejected {
+                        status: 503,
+                        code: "EXECUTOR_UNAVAILABLE".into(),
+                        message: "RT executor has not published an observation snapshot yet".into(),
+                    },
+                };
+            };
+            if let Some(code) = executor_motion_retry_refusal(&snapshot, &authority, deadline) {
+                return ExecutorMotionSubmitOutcome::Reject {
+                    epoch: snapshot.obs.epoch_id,
+                    error: ActionRefusal::new(code).into_arm_error_with_epoch(snapshot.obs.epoch_id),
+                };
+            }
+        }
         let mut slot = plan.slot;
         slot.retry_live_bridge = true;
         let write = |dst: &mut PlanSlot| match kind {
@@ -1137,7 +1167,16 @@ pub(super) async fn handle_executor_ws_motion(
 
     let deadline = Instant::now() + req::DEFAULT_MOTION_PLAN_DEADLINE;
     let mut bridge_attempts = 0;
-    let mut original_plan_identity = None;
+    let mut original_plan = None;
+    let reject_retry = |code, epoch| {
+        immediate(format_motion_reject_at(
+            epoch,
+            &reply_kind,
+            crate::rt_core::requests::actions::ActionRefusal::new(code)
+                .into_arm_error_with_epoch(epoch)
+                .into(),
+        ))
+    };
     for attempt in 0..MAX_START_DRIFT_RETRIES {
         if bridge_attempts > 0 {
             // A refusal is delivered after its release publishes. Wait for the next
@@ -1149,9 +1188,6 @@ pub(super) async fn handle_executor_ws_motion(
                 }
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            if Instant::now() >= deadline {
-                break;
-            }
         }
         let Some(latest) = recv_supervisor.hub().latest() else {
             return immediate(format_status_reject(
@@ -1162,6 +1198,11 @@ pub(super) async fn handle_executor_ws_motion(
                 Some(epoch),
             ));
         };
+        if let Some((_, authority)) = original_plan.as_ref() {
+            if let Some(code) = executor_motion_retry_refusal(&latest, authority, deadline) {
+                return reject_retry(code, latest.obs.epoch_id);
+            }
+        }
         let Some(motion_cfg) = recv_supervisor.hub().motion_config() else {
             return immediate(format_status_reject(
                 &reply_kind,
@@ -1197,7 +1238,17 @@ pub(super) async fn handle_executor_ws_motion(
         plan_snap.authority.deadline = deadline;
 
         let identity = (plan_snap.authority.boot, plan_snap.workspace_revision, plan_snap.motion_config_revision);
-        if *original_plan_identity.get_or_insert(identity) != identity {
+        let (original_identity, broker_auth) = *original_plan.get_or_insert((
+            identity,
+            crate::rt_core::broker::Authority {
+                lease_generation: local_generation,
+                epoch,
+                stop_generation: stamp.stop_gen,
+                config_revision: plan_snap.workspace_revision,
+                parent_generation: 0,
+            },
+        ));
+        if original_identity != identity {
             return immediate(format_motion_reject_at(
                 latest.obs.epoch_id,
                 &reply_kind,
@@ -1207,7 +1258,6 @@ pub(super) async fn handle_executor_ws_motion(
                 .into(),
             ));
         }
-        let config_revision = plan_snap.workspace_revision;
         let req_for_plan = request.clone();
         let cancel = Arc::clone(worker_closing);
         #[cfg(any(test, feature = "testing"))]
@@ -1229,10 +1279,8 @@ pub(super) async fn handle_executor_ws_motion(
         if worker_closing.load(Ordering::SeqCst) {
             return Some(actions::ExecutorActionDispatch::Closed);
         }
-        let cur_epoch = recv_supervisor
-            .hub()
-            .latest()
-            .map_or(epoch, |s| s.obs.epoch_id);
+        let published = recv_supervisor.hub().latest();
+        let cur_epoch = published.as_ref().map_or(epoch, |s| s.obs.epoch_id);
         if recv_supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
             return immediate(format_status_reject(
                 &reply_kind,
@@ -1261,6 +1309,11 @@ pub(super) async fn handle_executor_ws_motion(
                 "This connection lost the lease while planning",
                 Some(cur_epoch),
             ));
+        }
+        if let Some(published) = published.filter(|_| attempt > 0) {
+            if let Some(code) = executor_motion_retry_refusal(&published, &broker_auth, deadline) {
+                return reject_retry(code, cur_epoch);
+            }
         }
         let plan = match prepared {
             Ok(p) => p,
@@ -1317,13 +1370,6 @@ pub(super) async fn handle_executor_ws_motion(
             }
         }
 
-        let broker_auth = crate::rt_core::broker::Authority {
-            lease_generation: local_generation,
-            epoch: plan_auth.epoch,
-            stop_generation: stamp.stop_gen,
-            config_revision,
-            parent_generation: 0,
-        };
         let gate = CommandReplyGateGuard::enter_with_tracker(
             command_reply_pending,
             recv_supervisor.hub(),
@@ -1337,7 +1383,7 @@ pub(super) async fn handle_executor_ws_motion(
             &plan,
             broker_auth,
             deadline,
-            bridge_attempts > 0,
+            attempt > 0,
             Arc::clone(wire_ack_tracker),
         )
         .await
@@ -1393,17 +1439,20 @@ pub(super) async fn handle_executor_ws_motion(
             }
             ExecutorMotionSubmitOutcome::LiveBridgeStale => {
                 drop(gate);
+                #[cfg(any(test, feature = "testing"))]
+                maybe_pause_worker_before_lock(&format!("{recv_connection}:motion_retry")).await;
                 bridge_attempts += 1;
-                if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS || Instant::now() >= deadline {
+                if bridge_attempts == MAX_LIVE_BRIDGE_ATTEMPTS {
                     break;
                 }
             }
             ExecutorMotionSubmitOutcome::StartDrifted
                 if bridge_attempts == 0
-                    && attempt + 1 < MAX_START_DRIFT_RETRIES
-                    && Instant::now() <= deadline =>
+                    && attempt + 1 < MAX_START_DRIFT_RETRIES =>
             {
                 drop(gate);
+                #[cfg(any(test, feature = "testing"))]
+                maybe_pause_worker_before_lock(&format!("{recv_connection}:motion_retry")).await;
                 continue;
             }
             ExecutorMotionSubmitOutcome::StartDrifted => {

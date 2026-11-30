@@ -319,6 +319,7 @@ pub struct PreparedMotionSlot {
     pub tcp_offset: [f64; 3],
     pub checked_workspace: bool,
     pub(crate) retry_live_bridge: bool,
+    broker_staged: bool,
     pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub workspace_revision: u64,
     pub motion_config_revision: u64,
@@ -522,7 +523,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
                 has_speed_scale: false, speed_scale: 1.0, polynomials: [zero_poly(); INLINE_POLYS],
                 duration: PARK_DURATION_S, power_scale: None, power_budget_hash: cfg.power_budget_hash,
                 static_restricted: snap.static_restricted,
-                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, return_cert: None,
+                tcp_offset: arm_cfg.tcp_offset, checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, broker_staged: false, return_cert: None,
                 workspace_revision: snap.workspace_revision, motion_config_revision: snap.motion_config_revision,
                 authority: snap.authority,
                 for_holding_after_clear: snap.holding_after_clear,
@@ -656,7 +657,7 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
             has_speed_scale: req.speed_scale.is_some(), speed_scale: req.speed_scale.unwrap_or(1.0),
             polynomials: p_arr, duration: traj.duration, power_scale,
             power_budget_hash: cfg.power_budget_hash, static_restricted: snap.static_restricted, tcp_offset: arm_cfg.tcp_offset,
-            checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, return_cert, workspace_revision: snap.workspace_revision,
+            checked_workspace: cfg.workspace.is_some(), retry_live_bridge: false, broker_staged: false, return_cert, workspace_revision: snap.workspace_revision,
             motion_config_revision: snap.motion_config_revision, authority: snap.authority,
             for_holding_after_clear: false,
             for_mit_deferral: false, continuation_action: None,
@@ -920,7 +921,13 @@ pub fn verify_motion_freshness(inner: &SupervisorInner, slot: &PreparedMotionSlo
         }
     };
     let clamp = slot.kind == MotionKind::Park;
-    if inner.commanded_positions.len() != dof || inner.commanded_velocities.len() != dof { return Err(MotionInstallError::PlanStale); }
+    if inner.commanded_positions.len() != dof || inner.commanded_velocities.len() != dof {
+        return Err(if slot.broker_staged {
+            MotionInstallError::PlanStale
+        } else {
+            MotionInstallError::StartDrifted
+        });
+    }
     let mut eff_pos = [0.0f32; MAX_DOF];
     let (eff_dof, quiesce_macro_gripper) = if !clamp && dof <= MAX_DOF {
         inner.post_quiesce_commanded_positions(&mut eff_pos)
@@ -1291,6 +1298,7 @@ fn install_park_trajectory(this: &mut SupervisorInner, mode: ParkActionMode, slo
 fn stage_slot(slot: &mut PlanSlot, prepared: &PreparedMotionSlot, kind: MotionKind, continuation_action: Option<u64>) {
     let mut s = *prepared;
     s.kind = kind;
+    s.broker_staged = true;
     s.continuation_action = continuation_action;
     let n = usize::from(s.dof).min(MAX_DOF);
     let (mut p_start, mut p_q) = ([0.0f32; MAX_DOF], [0.0f32; MAX_DOF]);
