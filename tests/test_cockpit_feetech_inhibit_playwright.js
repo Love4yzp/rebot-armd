@@ -455,6 +455,44 @@ async function runPinCase(browser, port) {
   } finally { await ctx.close(); }
 }
 
+// Both L1 banners at once (Feetech position latch + motor-settings mismatch): each is visible, they do not overlap each
+// other, and neither covers Stop, E-stop, Enable or the status line (#fault-msg).
+async function runBothBannersCase(browser, port, width, lang) {
+  const T_SHORT = { zh: T.zh.short, en: T.en.short }, MS_L1 = { zh: '电机设置异常，机械臂无法使能', en: 'Motor settings prevent enabling' };
+  const tag = `${lang}-${width}-both`;
+  const { ctx, page, link, pageErrors } = await openCockpit(browser, port, { width, lang });
+  try {
+    link.obs = (o) => {
+      o.positions = AWAY.slice(); o.is_torqued = true; o.position_inhibits = inhibits([entry()]);
+      const at = Math.floor(o.timestamp * 1000);
+      o.motor_settings = { state: 'mismatch', restore_gate: 'ready',
+        rows: [{ joint: 2, register: 'TIMEOUT', expected: 2000, observed: 0, status: 'mismatch' }],
+        watermark: { driver_generation: 1, oldest_sample_uptime_ms: at, last_sample_uptime_ms: at, last_mismatch_uptime_ms: at, first_seen_uptime_ms: at } };
+    };
+    // Required on screen: both banners and the three controls. The status line and lease line only exist in some layouts;
+    // when they are displayed they are checked too.
+    const need = ['pi-banner', 'ms-banner', 'btn-stop', 'btn-estop', 'btn-enable'], opt = ['fault-msg', 'lease-status'];
+    const rects = await waitFor(() => page.evaluate(([need, opt]) => {
+      const box = (id) => { const e = document.getElementById(id); if (!e || e.hidden || !e.getClientRects().length) return null; const b = e.getBoundingClientRect(); return { x: b.left + scrollX, y: b.top + scrollY, w: b.width, h: b.height }; };
+      const r = {};
+      for (const id of need) { r[id] = box(id); if (!r[id]) return null; }
+      for (const id of opt) { const b = box(id); if (b) r[id] = b; }
+      return r;
+    }, [need, opt]), { label: `${tag} both banners visible` });
+    const hit = (a, b) => a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
+    for (const ban of ['pi-banner', 'ms-banner']) {
+      assert(rects[ban].h > 0 && rects[ban].w > 0, `${tag}: #${ban} has a size`);
+      for (const other of Object.keys(rects)) if (other !== ban) assert(!hit(rects[ban], rects[other]), `${tag}: #${ban} overlaps #${other}: ${JSON.stringify([rects[ban], rects[other]])}`);
+    }
+    // The status line carries both short texts (shown or not in this layout).
+    const fm = await page.evaluate(() => { const e = document.getElementById('fault-msg'); return { show: e.classList.contains('show'), text: e.textContent }; });
+    assert(fm.show && fm.text.includes(T_SHORT[lang]) && fm.text.includes(MS_L1[lang]), `${tag}: status line has both short texts: ${JSON.stringify(fm)}`);
+    await shot(page, `${tag}`);
+    assert.deepEqual(pageErrors, []);
+    log(`PASS ${tag}`);
+  } finally { await ctx.close(); }
+}
+
 (async () => {
   const port = await freePort(), pinPort = await freePort();
   const armd = await startArmd(port), armdPin = await startArmd(pinPort, ['--operator-pin', '123456']);
@@ -463,6 +501,9 @@ async function runPinCase(browser, port) {
   try {
     for (const [width, lang] of [[390, 'zh'], [1024, 'en'], [390, 'en'], [1024, 'zh']]) {
       try { await runCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}: ${e.stack || e}`); }
+    }
+    for (const [width, lang] of [[390, 'zh'], [1024, 'en']]) {
+      try { await runBothBannersCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}-both: ${e.stack || e}`); }
     }
     try { await runLeaseRaceCase(browser, port); } catch (e) { failed = true; log(`FAIL zh-390-lease-race: ${e.stack || e}`); }
     try { await runPinCase(browser, pinPort); } catch (e) { failed = true; log(`FAIL zh-390-pin: ${e.stack || e}`); }
