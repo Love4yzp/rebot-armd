@@ -4,6 +4,19 @@
 use super::*;
 
 impl ArmSupervisor {
+    pub(crate) fn startup_motor_fault_api_error(&self) -> Option<crate::api::rest::ApiError> {
+        let (joint, code) = self.legacy_safe_hold.startup_fault()?;
+        let name = self.hub.prep_env()
+            .and_then(|env| env.config.joint_names.get(joint).cloned())
+            .unwrap_or_else(|| format!("J{}", joint + 1));
+        let fault = crate::driver::damiao_fault_name(code).unwrap_or("Motor hardware fault");
+        Some(crate::api::rest::ApiError(
+            axum::http::StatusCode::CONFLICT,
+            format!("{name} reports {fault}. To enable torque, clear the fault in the cockpit."),
+            "MOTOR_FAULT".into(),
+        ))
+    }
+
     /// Unified owner-routed WS `/api/v1/torque` and `/api/v1/arm` across legacy and RT executor.
     ///
     /// Legacy runs off-lock snapshot + short write lock using `install_torque_on_legacy` (consuming
@@ -652,6 +665,13 @@ impl ArmSupervisor {
                             &[],
                         ));
                     }
+                    if enabled {
+                        if let Some(error) = self.startup_motor_fault_api_error() {
+                            let epoch_id = inner.safety.epoch_id();
+                            inner.set_io_timing(io_scope.finish());
+                            return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
+                        }
+                    }
                     let joint_names = inner.config.joint_names.clone();
                     let tick_seq_counter = Arc::clone(&inner.control_release_seq_atomic);
                     let last_tick_seq = tick_seq_counter.load(Ordering::Acquire);
@@ -945,7 +965,10 @@ impl ArmSupervisor {
                 // Malformed requests or rows carrying an owner auth policy evaluate LIVE owner
                 // authority through the single shared `check_torque_owner_preflight` (never stale
                 // snapshot-only checks), preserving exact legacy/executor precedence parity.
-                if prep_ws.broker.is_none() || prep_ws.auth_policy != OwnerAuthPolicy::None {
+                if prep_ws.broker.is_none()
+                    || prep_ws.auth_policy != OwnerAuthPolicy::None
+                    || (prep_ws.enable == Some(true) && self.legacy_safe_hold.startup_fault().is_some())
+                {
                     let preflight = handle
                         .lease_torque_preflight_async(
                             prep_ws.connection,
@@ -963,6 +986,12 @@ impl ArmSupervisor {
                     }
                 }
                 let enabled = prep_ws.enable.expect("checked above");
+                if enabled {
+                    if let Some(error) = self.startup_motor_fault_api_error() {
+                        let epoch_id = self.hub.latest().map_or(snap.obs.epoch_id, |s| s.obs.epoch_id);
+                        return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
+                    }
+                }
                 let op = if enabled {
                     TransitionOp::TorqueOn
                 } else {
@@ -1078,6 +1107,9 @@ impl ArmSupervisor {
                                     witness,
                                     &joint_names,
                                 )
+                            } else if code == "MOTOR_FAULT" {
+                                self.startup_motor_fault_api_error()
+                                    .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
                             } else {
                                 map_torque_code_to_api_error(code, st)
                             };
@@ -1131,6 +1163,9 @@ impl ArmSupervisor {
                                     witness,
                                     &joint_names,
                                 )
+                            } else if code == "MOTOR_FAULT" {
+                                self.startup_motor_fault_api_error()
+                                    .unwrap_or_else(|| map_torque_code_to_api_error(code, st))
                             } else {
                                 map_torque_code_to_api_error(code, st)
                             };

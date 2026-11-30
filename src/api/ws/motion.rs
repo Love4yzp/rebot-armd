@@ -1231,6 +1231,9 @@ pub(super) async fn handle_executor_ws_motion(
 
         let mut client_seq = 0u64;
         if request.kind == req::MotionKind::Park && plan.slot.for_holding_after_clear {
+            if let Some(error) = recv_supervisor.startup_motor_fault_api_error() {
+                return immediate(format_motion_reject_at(cur_epoch, &reply_kind, error));
+            }
             let pub_cfg = match recv_supervisor.published_config().await {
                 Ok(cfg) => cfg,
                 Err(e) => {

@@ -111,6 +111,11 @@ impl SupervisorInner {
         if self.internal_fault_lane.is_fenced() || self.shutdown_committed {
             return Err(SafetyError::EStopActive);
         }
+        if self.has_startup_motor_fault() {
+            return Err(SafetyError::MotionForbiddenInFaultState(
+                "Startup motor fault. To enable torque, clear the fault in the cockpit.".into(),
+            ));
+        }
         if self.core.motion_inhibited_by_config() {
             return Err(SafetyError::ClearFaultRejected(
                 "CONFIG_BUSY: configuration or hardware commissioning reconciliation is active; rearm is blocked".into(),
@@ -371,6 +376,9 @@ impl SupervisorInner {
         }
         if self.shutdown_committed {
             return Err("ESTOP_ACTIVE");
+        }
+        if self.has_startup_motor_fault() {
+            return Err("MOTOR_FAULT");
         }
         if self.driver_config_error.is_some() {
             return Err("MOTION_FORBIDDEN_IN_FAULT_STATE");

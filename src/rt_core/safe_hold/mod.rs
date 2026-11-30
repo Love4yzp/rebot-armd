@@ -94,6 +94,7 @@ pub struct SafeHoldControl {
     unheld_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
+    startup_fault: AtomicU64,
     #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
     #[doc(hidden)]
     pub startup_race_hooks: std::sync::OnceLock<crate::rt_core::executor::StartupRaceHooks>,
@@ -140,6 +141,7 @@ impl SafeHoldControl {
             unheld_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
+            startup_fault: AtomicU64::new(0),
             #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
             startup_race_hooks: std::sync::OnceLock::new(),
             startup_timeout_restore: std::sync::OnceLock::new(),
@@ -149,6 +151,15 @@ impl SafeHoldControl {
             process_exit_outcome_code: AtomicU8::new(OUTCOME_NONE),
             process_exit_outcome: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn startup_fault(&self) -> Option<(usize, u8)> {
+        let value = self.startup_fault.load(Ordering::Acquire);
+        (value != 0).then(|| (((value >> 8) - 1) as usize, value as u8))
+    }
+
+    pub(crate) fn clear_startup_fault(&self) {
+        self.startup_fault.store(0, Ordering::Release);
     }
 
     #[inline]

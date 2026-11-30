@@ -355,6 +355,7 @@ impl SupervisorInner {
             mock_gripper_stall_torque: false,
             mock_gripper_object: None,
             driver_config_error: None,
+            startup_fault_status: None,
             retired_driver_config_error: None,
             config_reconcile_fault: None,
             thermal_cooldown_duration: Duration::ZERO,

@@ -706,6 +706,9 @@ impl SupervisorInner {
             CarryoverAttempt::Authority(e) => Err(ClearFaultWithAuthError::Authority(e)),
         };
         self.scratch.status = scratch_status;
+        if result.is_ok() {
+            self.clear_startup_motor_fault();
+        }
         result
     }
 
