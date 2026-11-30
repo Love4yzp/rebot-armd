@@ -155,6 +155,7 @@ pub(super) fn commission(
         gate.publish_start_state(survey.state, None);
         return Commissioning::Classified(survey);
     };
+    let unqualified = driver.rt_ext().is_some_and(|adapter| adapter.doc_based_unqualified());
     let dof = core.config.dof.min(MAX_DOF);
     let mut axes = [AxisProbe::Unknown; MAX_DOF];
     let mut after_silent = false;
@@ -163,12 +164,9 @@ pub(super) fn commission(
         progress.enter(Phase::SilentWait);
         let started = Instant::now();
         let deadline = started + SURVEY_BUDGET;
-        let (report, unqualified) = match driver.rt_ext_mut() {
-            Some(adapter) => {
-                let report = adapter.startup_probe(deadline, &mut axes[..dof]);
-                (report, adapter.doc_based_unqualified())
-            }
-            None => (ProbeReport::PASSIVE, false),
+        let report = match driver.rt_ext_mut() {
+            Some(adapter) => adapter.startup_probe(deadline, &mut axes[..dof]),
+            None => ProbeReport::PASSIVE,
         };
         let mut survey = classify(&axes[..dof], report, unqualified);
         if let Some(adapter) = driver.rt_ext() {
@@ -202,9 +200,6 @@ pub(super) fn commission(
                 return Commissioning::TimedOut;
             }
             gate.publish_start_state(survey.state, survey.fault);
-            if survey.state == StartState::UncertainQualified {
-                tracing::warn!("{UNQUALIFIED_NOTICE}");
-            }
             return Commissioning::Classified(survey);
         }
         after_silent = survey.state == StartState::Silent;
@@ -230,6 +225,32 @@ pub(super) fn commission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn owner_status_keeps_unqualified_notice_through_every_start_state() {
+        use crate::api::rest::get_owner_status;
+        use axum::extract::State;
+        use std::sync::Arc;
+
+        let supervisor = Arc::new(crate::ArmSupervisor::new(crate::model::ArmConfig::default()));
+        let startup = supervisor.legacy_safe_hold_control();
+        assert_eq!(get_owner_status(State(supervisor.clone())).await.0.startup_notice, None);
+        startup.set_startup_unqualified();
+        for state in [
+            StartState::Unclassified,
+            StartState::Disarmed,
+            StartState::Silent,
+            StartState::Faulted,
+            StartState::UncertainQualified,
+            StartState::Energized,
+            StartState::Contradictory,
+        ] {
+            startup.publish_start_state(state, None);
+            let status = get_owner_status(State(supervisor.clone())).await.0;
+            assert_eq!(status.start_state, state.as_str());
+            assert_eq!(status.startup_notice, Some(UNQUALIFIED_NOTICE), "{state:?}");
+        }
+    }
 
     #[test]
     fn partial_survey_with_on_is_never_deferred() {

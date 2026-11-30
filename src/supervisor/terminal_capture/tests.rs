@@ -936,3 +936,46 @@ use super::*;
         assert!(!inner.last_poll_feedback_valid);
         assert!(inner.last_poll_oldest_age.is_none());
     }
+
+#[test]
+fn captured_pose_approach_survives_cancellation_without_ack() {
+    use crate::backlash::Outcome;
+    use crate::motion::InlinePoseApproach;
+
+    let inner = SupervisorInner::new(ArmConfig::rebot_dm());
+    let (_, hub) = crate::rt_core::publish::state_channel(7);
+    hub.set_action_diag_consumer_paused_for_tests(true);
+
+    let signs = [1, -1, 0, 1, 0, 1, -1, 0];
+    let direct_reason = format!("{}é", "a".repeat(255));
+    for outcome in [
+        Outcome::same_side(&signs, signs.len(), Vec::new()),
+        Outcome::same_side(&signs, 3, Vec::new()),
+        Outcome::direct(&direct_reason),
+        Outcome::default(),
+    ] {
+        let mut terminal = ActionStatus::blank();
+        terminal.id = 1;
+        terminal.kind = HolderLabel::new("move_to_pose");
+        terminal.state = HolderLabel::new("cancelled");
+        terminal.code = Some(HolderLabel::new("STOPPED"));
+        terminal.rt_pose_approach = InlinePoseApproach::from_outcome(&outcome);
+        let record = TerminalCaptureRecord::capture_from(&inner, &terminal, 1, 0.01);
+        let reconstructed = record.build_action_status();
+        let mut overlay = ActionStatus::blank();
+        overlay.id = terminal.id;
+        overlay.kind = terminal.kind;
+        record.apply_terminal_overlay(&mut overlay);
+        for mut action in [reconstructed, overlay] {
+            hub.seal_and_attach_action_diag_to_action(&mut action);
+            assert_eq!(action.code.as_deref(), Some("STOPPED"));
+            assert_eq!(action.approach, outcome.approach);
+            assert_eq!(action.approach_signs, outcome.signs);
+            if outcome.reason.is_some() {
+                assert_eq!(action.approach_reason, Some(format!("{}…", "a".repeat(255))));
+            } else {
+                assert!(action.approach_reason.is_none());
+            }
+        }
+    }
+}

@@ -50,6 +50,16 @@ pub struct PlanAuthority {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MotionKind { Jog, Home, Park }
 
+impl MotionKind {
+    /// Expected time reported to clients, including the Park settling allowance.
+    pub(crate) fn expected_duration(self, trajectory_duration_s: f64) -> f64 {
+        match self {
+            Self::Park => trajectory_duration_s + PARK_EXTRA_DURATION_S,
+            Self::Jog | Self::Home => trajectory_duration_s,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MotionRequest {
     pub kind: MotionKind,
@@ -1088,7 +1098,7 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
         let phase = match rearm { ParkRearmStart::ConfirmedNow => ParkContinuationPhase::ReadyForPlan, ParkRearmStart::Pending => ParkContinuationPhase::WaitingRearm };
         this.park_continuation = Some(ParkContinuation { action_id: id, phase, broker: None, epoch: this.safety.epoch_id(), stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
         if phase == ParkContinuationPhase::ReadyForPlan { this.notify_park_continuation(); }
-        return Ok(MotionInstalled::DeferredContinuation { epoch: this.safety.epoch_id(), action_id: id, expected_duration_s: PARK_DURATION_S + PARK_EXTRA_DURATION_S });
+        return Ok(MotionInstalled::DeferredContinuation { epoch: this.safety.epoch_id(), action_id: id, expected_duration_s: MotionKind::Park.expected_duration(PARK_DURATION_S) });
     }
 
     if this.mit_active() {
@@ -1102,7 +1112,7 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
         this.mit.deferred_park_off_owner = true;
         let id = this.begin_action_rt("park");
         this.park_continuation = Some(ParkContinuation { action_id: id, phase: ParkContinuationPhase::WaitingMitHandback, broker: None, epoch, stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
-        return Ok(MotionInstalled::DeferredContinuation { epoch, action_id: id, expected_duration_s: PARK_DURATION_S + PARK_EXTRA_DURATION_S });
+        return Ok(MotionInstalled::DeferredContinuation { epoch, action_id: id, expected_duration_s: MotionKind::Park.expected_duration(PARK_DURATION_S) });
     }
     install_park_trajectory(this, ParkActionMode::New, slot, heap_traj)
 }
@@ -1276,7 +1286,7 @@ fn install_park_trajectory(this: &mut SupervisorInner, mode: ParkActionMode, slo
     let now = Instant::now();
     this.last_heartbeat = now;
     this.last_motion_frame = now;
-    Ok(MotionInstalled::Started { epoch: this.safety.epoch_id(), action_id: action_id.unwrap_or(0), expected_duration_s: slot.duration + PARK_EXTRA_DURATION_S })
+    Ok(MotionInstalled::Started { epoch: this.safety.epoch_id(), action_id: action_id.unwrap_or(0), expected_duration_s: MotionKind::Park.expected_duration(slot.duration) })
 }
 
 fn stage_slot(slot: &mut PlanSlot, prepared: &PreparedMotionSlot, kind: MotionKind, continuation_action: Option<u64>) {

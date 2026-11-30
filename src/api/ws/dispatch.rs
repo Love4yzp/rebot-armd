@@ -424,14 +424,11 @@ impl OwnerReply {
                     })
                 } else if raw_kind == "release_lease" {
                     serde_json::json!({"type": "lease_released", "success": false})
-                } else if local_generation == 0 {
-                    serde_json::json!({"type": "lease_lost", "generation": 0})
                 } else {
-                    serde_json::json!({
-                        "type": "lease_lost",
-                        "generation": local_generation,
-                        "reason": reason.unwrap_or("expired"),
-                    })
+                    lease::format_frame_lease_lost(
+                        local_generation,
+                        (local_generation != 0).then_some(reason.unwrap_or("expired")),
+                    )
                 }
             }
             Self::EpochMismatch {
@@ -862,6 +859,44 @@ pub(super) fn normalize_frame_kind(value: &Value) -> FrameKind {
             }
         }
     }
+}
+
+pub(super) fn unknown_command_error(path: Option<&str>, body: &Value) -> ApiError {
+    let message = if path.is_some_and(|path| path.starts_with("/api/v1/action/")) {
+        if body.is_object() {
+            "Unknown action"
+        } else {
+            "Command body must be an object"
+        }
+    } else {
+        super::validate_command_body_common(body).err().unwrap_or("Unknown actuator command")
+    };
+    super::invalid_command(message)
+}
+
+/// Match legacy replies for unknown commands and unknown frames without a generation.
+pub(super) fn executor_unrecognized_reply(
+    value: &Value,
+    supervisor: &ArmSupervisor,
+    connection: &str,
+    generation: u64,
+) -> Option<Value> {
+    let (kind, entry) = classify(value);
+    if kind == FrameKind::Command && entry.is_none() {
+        let error = unknown_command_error(value.get("path").and_then(Value::as_str), &value["body"]);
+        return Some(super::command_reject_at(supervisor.estop_epoch(), &value["request_id"], error));
+    }
+    if kind != FrameKind::Unknown
+        || value.get("generation").and_then(Value::as_u64).unwrap_or(0) != 0
+    {
+        return None;
+    }
+    let reason = (generation != 0).then(|| {
+        supervisor.hub().latest().map_or("expired", |snapshot| {
+            snapshot.owner.lease_loss_reason(connection, generation)
+        })
+    });
+    Some(lease::format_frame_lease_lost(generation, reason))
 }
 
 /// Look up an entry by normalized [`FrameKind`] and exact command path (when `kind == Command`).

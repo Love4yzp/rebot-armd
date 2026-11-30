@@ -20,7 +20,7 @@
   "events": [
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ctrl","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"f86bc6837c5168b1","client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"boxes":[{"max_m":[0.4,-0.2,0.1],"min_m":[0.3,-0.3,0.0],"name":"box1"}],"expected_revision":1},"epoch_id":1,"generation":1,"path":"/api/v1/workspace/keepout","request_id":1,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"boxes":[{"max_m":[0.4000000059604645,-0.20000000298023224,0.10000000149011612],"min_m":[0.30000001192092896,-0.30000001192092896,0.0],"name":"box1","source":"runtime"}],"control_mode":"position","durability_confirmed":true,"epoch_id":1,"is_torqued":false,"persisted":true,"request_id":1,"revision":2,"safety_state":"Idle","source":"runtime","status":"accepted","type":"command_ack"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"boxes":[],"expected_revision":1},"epoch_id":1,"generation":1,"path":"/api/v1/workspace/keepout","request_id":2,"type":"command"}},

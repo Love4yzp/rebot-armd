@@ -30,12 +30,13 @@ fn init_parses_armd_owner_and_omits_when_unset() {
         (r#"{}"#, "", "executor", "auto_qualified"),
         (r#"{"arm":{"armd_owner":"auto"}}"#, "", "executor", "auto_qualified"),
         (r#"{"arm":{"armd_owner":"executor"}}"#, "", "executor", "explicit_config"),
-        (r#"{"arm":{"armd_owner":"legacy"}}"#, "", "legacy", "explicit_config"),
+        (r#"{"arm":{"armd_owner":"legacy"}}"#, "", "executor", "explicit_config"),
         (r#"{"armd_owner":"executor"}"#, "", "executor", "explicit_config"),
-        (r#"{"armd_owner":"executor","arm":{"armd_owner":"legacy"}}"#, "", "legacy", "explicit_config"),
-        (r#"{"arm":{"armd_owner":"executor"}}"#, "legacy", "legacy", "explicit_env"),
+        (r#"{"armd_owner":"executor","arm":{"armd_owner":"legacy"}}"#, "", "executor", "explicit_config"),
+        (r#"{"arm":{"armd_owner":"executor"}}"#, "legacy", "", ""),
         (r#"{"arm":{"armd_owner":"executor"}}"#, "   ", "executor", "explicit_config"),
         (r#"{"arm":{"armd_owner":"legcay"}}"#, "", "", ""),
+        (r#"{"arm":{"armd_owner":"Legacy"}}"#, "", "", ""),
     ];
     for (json_body, env_owner, effective, reason) in cases {
         std::fs::write(&cfg, json_body).unwrap();
@@ -75,8 +76,13 @@ fn init_parses_armd_owner_and_omits_when_unset() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        if effective.is_empty() {
-            assert!(log.contains("legcay"), "{log}");
+        if env_owner == "legacy" {
+            assert!(log.contains("Remove `--owner legacy` / unset `ARMD_RT_OWNER`"), "{log}");
+            assert!(!log.contains("Invalid ARMD_BIND_HOST"), "{log}");
+        } else if effective.is_empty() {
+            let value: serde_json::Value = serde_json::from_str(json_body).unwrap();
+            let owner = value["arm"]["armd_owner"].as_str().unwrap();
+            assert!(log.contains(owner), "{log}");
         } else {
             assert!(log.contains(&format!("effective={effective} reason={reason}")), "{log}");
             assert!(log.contains("Invalid ARMD_BIND_HOST"), "{log}");
@@ -101,7 +107,7 @@ fn init_parses_armd_owner_and_omits_when_unset() {
         .find(|i| i["key"] == "armd_owner")
         .expect("rebot-teleop.json arm group must declare armd_owner");
     assert_eq!(item["default"], "auto");
-    assert_eq!(item["options"], serde_json::json!(["auto", "legacy", "executor"]));
+    assert_eq!(item["options"], serde_json::json!(["auto", "executor"]));
 }
 
 #[cfg(unix)]

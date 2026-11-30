@@ -386,6 +386,7 @@ pub(crate) struct ActionDiagEntry {
     pub(crate) action_id: u64,
     pub(crate) sealed: bool,
     current_phase: Option<(String, Instant)>,
+    first_phase_at: Option<Instant>,
     phase: Option<crate::model::HolderLabel>,
     progress: Option<f32>,
     iteration: Option<u32>,
@@ -446,6 +447,7 @@ impl ActionDiagEntry {
             action_id,
             sealed: false,
             current_phase: None,
+            first_phase_at: None,
             phase: None,
             progress: None,
             iteration: None,
@@ -511,6 +513,29 @@ impl ActionDiagEntry {
         }
     }
 
+    fn seed_sequence_start(
+        &mut self,
+        action: &ActionStatus,
+        boot: Instant,
+        terminal_at: Option<Instant>,
+    ) {
+        if action.kind != "sequence"
+            || !action.phase_ms.is_empty()
+            || self.phase_ms.contains_key("start")
+        {
+            return;
+        }
+        let idle_start_end = terminal_at.filter(|_| action.phase.as_deref() == Some("start"));
+        let Some(phase_end) = self.first_phase_at.or(idle_start_end) else {
+            return;
+        };
+        // The owner opens the start phase before the worker can emit its first step.
+        let start = boot + Duration::from_secs_f64(action.started_at);
+        let end = terminal_at.map_or(phase_end, |terminal| phase_end.min(terminal));
+        let ms = end.saturating_duration_since(start).as_millis() as u32;
+        self.phase_ms.insert("start".to_owned(), ms);
+    }
+
     fn seal(&mut self, terminal_at: Instant, mark_done_phase: bool) {
         if self.sealed {
             return;
@@ -538,6 +563,7 @@ impl ActionDiagEntry {
                 error_px,
                 at,
             } => {
+                self.first_phase_at.get_or_insert(at);
                 let phase_str = phase.as_str();
                 let changed = self
                     .current_phase
@@ -954,10 +980,6 @@ impl ActionDiagStore {
         self.entries.back_mut().expect("just pushed")
     }
 
-    fn entry(&self, action_id: u64) -> Option<&ActionDiagEntry> {
-        self.entries.iter().find(|e| e.action_id == action_id)
-    }
-
     pub(crate) fn intern_str(&mut self, action_id: u64, s: &str) -> DiagStr {
         if let Some(inline) = ShortLabel::<48>::try_new(s) {
             return DiagStr::Inline(inline);
@@ -1038,16 +1060,29 @@ impl ActionDiagStore {
         boot_instant: Instant,
     ) {
         self.drain(cutoff);
+        self.attach_one(action, force_seal, cutoff, boot_instant);
+    }
+
+    fn attach_one(
+        &mut self,
+        action: &mut ActionStatus,
+        force_seal: bool,
+        cutoff: &ActionDiagTerminalCutoff,
+        boot: Instant,
+    ) {
         if action.id == 0 {
             return;
         }
         if force_seal || !action.is_running() {
-            let terminal_at = Self::resolve_terminal_instant(action, cutoff, boot_instant);
+            let terminal_at = Self::resolve_terminal_instant(action, cutoff, boot);
             let mark_done = action.state.as_str() == "done";
+            let owner_terminal = cutoff.get(action.id).map(|_| terminal_at);
             let entry = self.entry_mut(action.id);
+            entry.seed_sequence_start(action, boot, owner_terminal);
             entry.seal(terminal_at, mark_done);
             entry.apply_to_action(action);
-        } else if let Some(entry) = self.entry(action.id) {
+        } else if let Some(entry) = self.entries.iter_mut().find(|e| e.action_id == action.id) {
+            entry.seed_sequence_start(action, boot, None);
             entry.apply_to_action(action);
         }
     }
@@ -1062,26 +1097,10 @@ impl ActionDiagStore {
     ) {
         self.drain(cutoff);
         if let Some(a) = obs.action.as_mut() {
-            if a.id != 0 {
-                if !a.is_running() {
-                    let terminal_at = Self::resolve_terminal_instant(a, cutoff, boot_instant);
-                    let mark_done = a.state.as_str() == "done";
-                    let entry = self.entry_mut(a.id);
-                    entry.seal(terminal_at, mark_done);
-                    entry.apply_to_action(a);
-                } else if let Some(entry) = self.entry(a.id) {
-                    entry.apply_to_action(a);
-                }
-            }
+            self.attach_one(a, false, cutoff, boot_instant);
         }
         if let Some(a) = obs.previous_action.as_mut() {
-            if a.id != 0 {
-                let terminal_at = Self::resolve_terminal_instant(a, cutoff, boot_instant);
-                let mark_done = a.state.as_str() == "done";
-                let entry = self.entry_mut(a.id);
-                entry.seal(terminal_at, mark_done);
-                entry.apply_to_action(a);
-            }
+            self.attach_one(a, true, cutoff, boot_instant);
         }
     }
 }

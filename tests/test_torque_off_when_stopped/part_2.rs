@@ -661,5 +661,5 @@ async fn real_sigterm_to_armd_subprocess_refuses_while_raised_and_exits_once_dis
         let _ = stdout_drain.join();
     }
 
-    run_sigterm_for_owner("legacy").await;
+    run_sigterm_for_owner("executor").await;
 }

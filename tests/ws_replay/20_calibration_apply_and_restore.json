@@ -20,7 +20,7 @@
   "events": [
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ctrl","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"70d7cc3da2762747","client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"camera_mount":{"offset_m":[0.0,0.0,0.05],"q_end_cam":[0.0,0.0,0.0,1.0]},"dry_run":true,"intrinsics":{"cx":320.0,"cy":240.0,"fx":600.0,"fy":600.0,"height":480,"width":640},"table_z_m":0.0},"epoch_id":1,"generation":1,"path":"/api/v1/calibration/apply","request_id":1,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"code":"INVALID_COMMAND","error":"INVALID_COMMAND","message":"intrinsics.k1 must be a finite number","request_id":1,"status":400,"type":"command_reject"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"bogus":1},"epoch_id":1,"generation":1,"path":"/api/v1/calibration/apply","request_id":2,"type":"command"}},

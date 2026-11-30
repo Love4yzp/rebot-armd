@@ -57,10 +57,15 @@ fn flag_is_refused_for_followers_other_than_rebot_dm() {
 }
 
 #[test]
-fn flag_is_refused_when_the_resolved_owner_is_legacy() {
+fn flag_does_not_bypass_explicit_legacy_owner_refusal() {
     let o = run_armd(&["--follower", "rebot-dm", "--follower-port", "can_missing0", "--owner", "legacy", "--test-fail-executor-startup"]);
-    assert!(!o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("needs the RT executor as owner (resolved owner: legacy)"), "{}", text(&o));
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(
+        out.contains("`--owner legacy` is not available: armd 1.6.3 runs every arm on the real-time executor. Remove `--owner legacy` / unset `ARMD_RT_OWNER`. Nothing was opened or sent to the arm."),
+        "{out}"
+    );
+    assert!(!out.contains("can_missing0") && !out.contains("ARMED"), "{out}");
 }
 
 fn assert_expected_can_open_error(out: &str, iface: &str) {
@@ -120,15 +125,47 @@ fn invalid_sub_release_margin_exits_before_hardware_open() {
 }
 
 #[test]
+fn pending_followers_refuse_before_transport_open() {
+    const MISSING_DEVICE: &str = "/nonexistent/armd-c8-serial";
+    const FASHIONSTAR: &str = "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device.";
+    for follower in ["so-arm100", "so-arm101", "fashionstar", "star-arm102"] {
+        let output = run_armd(&["--follower", follower, "--follower-port", MISSING_DEVICE]);
+        let out = text(&output);
+        let expected = if follower.starts_with("so-") {
+            format!(
+                "Follower `{follower}` cannot start: this armd build has no real-time adapter for its driver, and the legacy control loop is not available in 1.6.3. Nothing was opened or sent to the arm. Fix: install an armd build that supports `{follower}`, or keep rebot-armd 1.6.2 on this device."
+            )
+        } else {
+            FASHIONSTAR.into()
+        };
+        assert_eq!(output.status.code(), Some(2), "{follower}: {out}");
+        assert!(out.contains(&expected), "{follower}: {out}");
+        assert!(!out.contains(MISSING_DEVICE), "{follower}: {out}");
+    }
+}
+
+#[test]
 fn driver_independent_preflight_precedes_mount_and_writer_transfer() {
     let source = include_str!("../../src/main.rs");
-    let (_, cli_startup) = source.split_once("let cell_context = resolve_cell_context(").unwrap();
+    let (_, cli_startup) = source.split_once("async fn main()").unwrap();
     let (preflight, coordinator) = cli_startup.split_once(".name(\"armd-startup\".into())").unwrap();
+    let (before_admission, _) = preflight.split_once("follower_admission(").unwrap();
+    assert!(
+        !before_admission.contains("StartupDeviceLock::")
+            && !before_admission.contains("TcpListener::bind(")
+            && !before_admission.contains("PrespawnedExecutor::prespawn("),
+        "pending followers must exit before listener bind, device lock, or pre-spawn",
+    );
+    assert!(
+        !cli_startup.contains("SerialTransport::open_default")
+            && !cli_startup.contains("StartupDeviceLock::serial"),
+        "pending serial followers must have no production transport opener",
+    );
     for operation in [
         "startup_sub_release_margin(",
-        "mailbox::MAX_DOF",
-        "prespawn_control_owner(",
-        "prespawn_legacy_control_loop(",
+        "resolve_startup_owner(",
+        "follower_admission(",
+        "PrespawnedExecutor::prespawn(",
         "torque_shadow_hub().start_worker()",
         "listener.local_addr()",
         "SignalKind::terminate()",
@@ -138,7 +175,7 @@ fn driver_independent_preflight_precedes_mount_and_writer_transfer() {
     }
     let (_, mount) = coordinator.split_once("match follower {").unwrap();
     let (_, after_mount) = mount.split_once("if !pending_calib_commit {").unwrap();
-    let (before_writer, _) = after_mount.split_once("let started = match mock_owner_test_mode").unwrap();
+    let (before_writer, _) = after_mount.split_once("let started = if mock_owner_test_mode").unwrap();
     assert!(
         !before_writer.contains('?') && !before_writer.contains("return "),
         "mounted driver must reach writer startup before any error can exit main"
@@ -150,8 +187,8 @@ fn driver_independent_preflight_precedes_mount_and_writer_transfer() {
     }
     assert!(!accepted.contains('?'), "an accepted simulator session must reach mount");
     let (_, transfer) = source.split_once("async fn transfer_control_owner(").unwrap();
-    let (_, executor) = transfer.split_once("RtOwner::Executor => {").unwrap();
-    let (before_transfer, _) = executor.split_once("supervisor.transfer_to_executor(").unwrap();
+    let (_, transfer) = transfer.split_once('{').unwrap();
+    let (before_transfer, _) = transfer.split_once("supervisor.transfer_to_executor(").unwrap();
     assert!(
         !before_transfer.contains('?') && !before_transfer.contains("return "),
         "executor transfer must accept custody before any startup error can escape"

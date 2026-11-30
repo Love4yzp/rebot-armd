@@ -19,6 +19,7 @@ struct Bus {
     attempts: Vec<CanFrame>,
     count: Arc<AtomicUsize>,
     block: bool,
+    flush_is_noop: bool,
     abort_on_write: Option<Arc<AtomicBool>>,
     verify_wire: std::collections::VecDeque<CanFrame>,
 }
@@ -51,7 +52,7 @@ impl CanTransport for Bus {
         panic!("RT flush")
     }
     fn flush_is_noop(&self) -> bool {
-        true
+        self.flush_is_noop
     }
     fn supports_bounded_flush(&self) -> bool {
         true
@@ -73,6 +74,7 @@ fn rig() -> (Driver, MockClock) {
                 attempts: Vec::new(),
                 count: Arc::new(AtomicUsize::new(0)),
                 block: false,
+                flush_is_noop: true,
                 abort_on_write: None,
                 verify_wire: Default::default(),
             },
@@ -80,6 +82,23 @@ fn rig() -> (Driver, MockClock) {
         ),
         clock,
     )
+}
+
+#[test]
+fn robstride_admission_requires_bounded_socketcan_style_transport() {
+    use armd::rt_core::executor::{executor_admission, AdmissionRefusal};
+
+    let (driver, _) = rig();
+    let mut driver = ZeroOffsetDriver::new(Box::new(driver), &[]);
+    assert!(driver.supports_rt_executor().is_err(), "legacy torque path stays on the legacy driver calls");
+    assert_eq!(executor_admission(&driver), Ok(()));
+    assert!(driver.rt_ext_mut().unwrap().doc_based_unqualified());
+
+    let (mut driver, _) = rig();
+    driver.can_mut().flush_is_noop = false;
+    assert!(driver.qualify_rt_executor().is_err());
+    assert_eq!(executor_admission(&driver), Err(AdmissionRefusal::MissingAdapter));
+    assert!(driver.can_mut().attempts.is_empty());
 }
 
 struct CanRig(Driver, MockClock, Arc<AtomicUsize>);

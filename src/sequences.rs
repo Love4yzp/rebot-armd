@@ -935,9 +935,8 @@ fn expected_duration_from_snapshot(
         (once + if record { 1.0 } else { 0.0 }, q)
     };
     let (first, end) = pass(Some(snap.commanded_positions.clone()));
-    if repeats <= 1 { return first; }
-    let (next, _) = pass(end);
-    first + next * f64::from(repeats - 1)
+    let next = if repeats > 1 { pass(end).0 } else { 0.0 };
+    first + next * f64::from(repeats.saturating_sub(1)) + 1.0
 }
 
 /// Upper bound of a run (s): per pose step the quintic from the previous target (from the
@@ -1325,7 +1324,6 @@ async fn begin_executor_inner(
         if let Some((first_idx, first_step)) = plan.steps.first() {
             a.step_index = Some(*first_idx);
             a.step_type = Some(first_step.kind().into());
-            a.phase = Some(crate::model::HolderLabel::new(first_step.kind()));
         }
     });
     tracing::info!(
@@ -1475,9 +1473,8 @@ async fn run(
                     a.step_index = Some(*index);
                     a.step_type = Some(step.kind().into());
                     a.repeat_index = Some(r);
-                    a.phase = Some(crate::model::HolderLabel::new(step.kind()));
-                    a.progress = progress;
                 });
+                ctx.publish_executor_phase(step.kind(), progress);
             }
             current = Some(*index);
             if let Err(stop) = run_step(&ctx, &plan, step).await { return end(&ctx, Err(stop), current).await; }

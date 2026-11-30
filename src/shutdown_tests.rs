@@ -488,7 +488,7 @@ fn cli_owner_flag_and_follower_gate() {
     assert!(parse_cli_args_from(["--owner"]).is_err());
     assert!(parse_cli_args_from(["--owner", ""]).is_err());
 
-    // Omitted owner defaults to Auto: executor for rebot-dm and mock, legacy for others.
+    // Omitted owner defaults to Auto: admit eligible followers to the executor.
     let default_cli = parse_cli_args_from(["--follower", "rebot-dm"]).unwrap();
     let auto_dm = armd::rt_core::executor::resolve_startup_owner(
         default_cli.owner.as_deref(),
@@ -508,10 +508,10 @@ fn cli_owner_flag_and_follower_gate() {
         "so-arm101",
         &ArmConfig::default(),
     )
-    .unwrap();
-    assert_eq!(auto_so101.effective, armd::rt_core::executor::RtOwner::Legacy);
-    assert_eq!(auto_so101.reason, armd::OwnerReason::AutoFallbackUnqualifiedFollower);
-    assert!(auto_so101.fallback_detail.as_deref().unwrap().contains("so-arm101"));
+    .unwrap_err();
+    assert!(auto_so101.contains("Follower `so-arm101` cannot start"));
+    assert!(auto_so101.contains("Nothing was opened or sent to the arm."));
+    assert!(auto_so101.contains("Fix:"));
 
     // Explicit --owner auto overrides env/config.
     let cli_auto = parse_cli_args_from(["--follower", "rebot-dm", "--owner", "auto"]).unwrap();
@@ -591,7 +591,6 @@ async fn real_follower_executor_startup_failure_retains_writer_without_torque_of
     let started = start_control_owner_with_hooks(
         &sup,
         "rebot-dm",
-        armd::rt_core::executor::RtOwner::Executor,
         Duration::from_millis(10),
         armd::rt_core::sched::RtSchedConfig::default(),
         armd::rt_core::sched::MemoryLock::Skipped("test".into()),
@@ -603,9 +602,7 @@ async fn real_follower_executor_startup_failure_retains_writer_without_torque_of
     .await
     .expect("daemon must retain the detached SAFE-HOLD writer");
 
-    assert!(!started.fell_back_to_legacy);
-    assert!(started.executor_handle.is_none());
-    assert!(started.legacy_control_stop.is_none());
+    assert!(started.is_none());
     assert_eq!(sup.owner_mode(), armd::supervisor::OWNER_FAILED);
     assert_eq!(sup.owner_reason(), armd::OwnerReason::StartupFailedDetachedSafeHold);
     assert!(sup.inner().read().await.driver.is_none());
@@ -650,7 +647,6 @@ async fn real_follower_executor_startup_failure_retains_writer_without_torque_of
     let started_mit = start_control_owner_with_hooks(
         &sup_mit,
         "rebot-dm",
-        armd::rt_core::executor::RtOwner::Executor,
         Duration::from_millis(10),
         armd::rt_core::sched::RtSchedConfig::default(),
         armd::rt_core::sched::MemoryLock::Skipped("test".into()),
@@ -661,10 +657,9 @@ async fn real_follower_executor_startup_failure_retains_writer_without_torque_of
     )
     .await
     .expect("MIT-configured rebot-dm must start on executor (Adapter 4)");
-    assert!(!started_mit.fell_back_to_legacy);
     assert_eq!(sup_mit.owner_mode(), armd::supervisor::OWNER_EXECUTOR);
     assert_eq!(disable_mit.load(Ordering::SeqCst), 0);
-    if let Some(exec_handle) = started_mit.executor_handle {
+    if let Some(exec_handle) = started_mit {
         let _ = tokio::task::spawn_blocking(move || exec_handle.stop_and_join()).await;
     }
 
@@ -674,7 +669,6 @@ async fn real_follower_executor_startup_failure_retains_writer_without_torque_of
     let mock_err = start_control_owner_with_hooks(
         &sup_mock,
         "mock",
-        armd::rt_core::executor::RtOwner::Executor,
         Duration::from_millis(10),
         armd::rt_core::sched::RtSchedConfig::default(),
         armd::rt_core::sched::MemoryLock::Skipped("test".into()),
@@ -724,11 +718,10 @@ async fn wait_for_releases(sup: &ArmSupervisor, min: u64) {
 async fn start_dm_for_cli(
     sup: &Arc<ArmSupervisor>,
     cli: &CliArgs,
-) -> Result<StartedControlOwner, String> {
+) -> Result<Option<armd::rt_core::executor::RtExecutorHandle>, String> {
     start_control_owner_for_cli(
         sup,
         "rebot-dm",
-        armd::rt_core::executor::RtOwner::Executor,
         Duration::from_millis(10),
         armd::rt_core::sched::RtSchedConfig::default(),
         armd::rt_core::sched::MemoryLock::Skipped("test".into()),
@@ -750,9 +743,7 @@ async fn start_control_owner_for_cli_wires_test_fail_executor_startup_both_ways(
     let started_off = start_dm_for_cli(&sup_off, &cli_off)
         .await
         .expect("rebot-dm without D2 flag must start on executor");
-    assert!(!started_off.fell_back_to_legacy);
-    assert!(started_off.legacy_control_stop.is_none());
-    let exec_handle = started_off.executor_handle.expect("executor_handle must be present");
+    let exec_handle = started_off.expect("executor_handle must be present");
     armd::driver::rt_contract::testing::arm_executor(&exec_handle).await;
     assert_eq!(sup_off.owner_mode(), armd::supervisor::OWNER_EXECUTOR);
     wait_for_releases(&sup_off, 3).await;

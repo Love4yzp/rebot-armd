@@ -239,12 +239,13 @@ async fn damiao_fakebus_executor_e2e_enable_j1_motion_and_rest_pose_torque_off()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn damiao_fakebus_executor_keeps_driver_admission_mit_refusal_and_qualification_checks() {
-    // 1. Startup gate: rebot-dm and mock allowed; Feetech / other followers refused.
-    assert!(validate_startup_owner(RtOwner::Executor, "rebot-dm").is_ok());
-    assert!(validate_startup_owner(RtOwner::Executor, "mock").is_ok());
-    for other in ["so-arm101", "so-arm100", "rebot-rs", "fashionstar", "star-arm102", "sim"] {
+    // 1. Startup gate: the admitted adapters pass; pending adapters are refused.
+    for ready in ["rebot-dm", "mock", "sim", "rebot-rs"] {
+        assert!(validate_startup_owner(RtOwner::Executor, ready).is_ok(), "{ready}");
+    }
+    for other in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
         let err = validate_startup_owner(RtOwner::Executor, other).unwrap_err();
-        assert!(err.contains(other), "error must name follower {other}: {err}");
+        assert!(err.contains("Nothing was opened or sent to the arm"), "{other}: {err}");
     }
 
     // 2. Driver admission (`supports_rt_executor`): the writer refuses and closes a disarmed non-RT driver.

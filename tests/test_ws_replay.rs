@@ -27,7 +27,7 @@ use ws_replay_harness::runner::{
     execute_binary_session, quantize_positions_mrad, run_steps_against,
 };
 
-const EXPECTED_BASELINE_COMMIT: &str = "0afeb1d";
+const EXPECTED_BASELINE_COMMIT: &str = "ee3e1041";
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ws_replay")
@@ -79,6 +79,140 @@ fn sample_terminal(
         is_torqued: true,
         control_mode: "position".into(),
     }
+}
+
+#[test]
+fn comparator_matches_policy_stop_ack_and_terminal_in_either_order() {
+    let baseline: SessionTranscript = serde_json::from_str(include_str!(
+        "ws_replay/16_policy_shadow_start_stop.json"
+    ))
+    .unwrap();
+    let stop = baseline
+        .events
+        .iter()
+        .position(|event| matches!(event, RecordedEvent::ClientFrame { frame, .. }
+            if frame["path"] == "/api/v1/action/policy/stop"))
+        .unwrap();
+    let mut reversed = baseline.clone();
+    reversed.events.swap(stop + 1, stop + 2);
+    assert!(raw_compare_transcripts(&baseline, &reversed).is_empty());
+    assert!(raw_compare_transcripts(&reversed, &baseline).is_empty());
+
+    let RecordedEvent::ActionTerminal { action, .. } = &mut reversed.events[stop + 1] else {
+        unreachable!();
+    };
+    action["id"] = json!(989);
+    assert!(!raw_compare_transcripts(&baseline, &reversed).is_empty());
+
+    let mut wrong_request = baseline.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut wrong_request.events[stop + 1] else {
+        unreachable!();
+    };
+    frame["request_id"] = json!(989);
+    wrong_request.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &wrong_request).is_empty());
+
+    let mut wrong_client = baseline.clone();
+    let RecordedEvent::ActionTerminal { client, .. } = &mut wrong_client.events[stop + 2] else {
+        unreachable!();
+    };
+    *client = "c1".into();
+    wrong_client.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &wrong_client).is_empty());
+
+    let mut altered = baseline.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut altered.events[stop + 2] else {
+        unreachable!();
+    };
+    action["message"] = json!("different policy terminal");
+    altered.events.swap(stop + 1, stop + 2);
+    let diffs = raw_compare_transcripts(&baseline, &altered);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "action.message");
+
+    let mut missing = baseline.clone();
+    missing.events.remove(stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &missing).is_empty());
+
+    let mut crossed_step = baseline.clone();
+    crossed_step.events.swap(stop, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &crossed_step).is_empty());
+}
+
+#[test]
+fn comparator_matches_motion_stop_ack_and_terminal_in_either_order() {
+    let baseline: SessionTranscript = serde_json::from_str(include_str!(
+        "ws_replay/25_stop_cancels_motion_and_errors.json"
+    ))
+    .unwrap();
+    let stop = baseline
+        .events
+        .iter()
+        .position(|event| matches!(event, RecordedEvent::ClientFrame { frame, .. }
+            if frame["path"] == "/api/v1/motion/stop" && frame["request_id"] == 4))
+        .unwrap();
+
+    let mut reversed = baseline.clone();
+    reversed.events.swap(stop + 1, stop + 2);
+    assert!(raw_compare_transcripts(&baseline, &reversed).is_empty());
+    assert!(raw_compare_transcripts(&reversed, &baseline).is_empty());
+
+    let mut two_terminals = baseline.clone();
+    let mut second_terminal = two_terminals.events[stop + 2].clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut second_terminal else {
+        unreachable!();
+    };
+    action["id"] = json!(2);
+    two_terminals.events.insert(stop + 3, second_terminal);
+    let mut ack_after_terminals = two_terminals.clone();
+    ack_after_terminals
+        .events
+        .get_mut(stop + 1..=stop + 3)
+        .unwrap()
+        .rotate_left(1);
+    assert!(raw_compare_transcripts(&two_terminals, &ack_after_terminals).is_empty());
+
+    let mut changed_payload = reversed.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut changed_payload.events[stop + 1] else {
+        unreachable!();
+    };
+    action["message"] = json!("changed terminal payload");
+    let diffs = raw_compare_transcripts(&baseline, &changed_payload);
+    assert_eq!(diffs.len(), 1);
+    assert_eq!(diffs[0].path, "action.message");
+
+    let mut changed_ack = reversed.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut changed_ack.events[stop + 2] else {
+        unreachable!();
+    };
+    frame["is_torqued"] = json!(false);
+    assert!(!raw_compare_transcripts(&baseline, &changed_ack).is_empty());
+
+    let mut missing = baseline.clone();
+    missing.events.remove(stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &missing).is_empty());
+
+    let mut wrong_request = baseline.clone();
+    let RecordedEvent::ServerFrame { frame, .. } = &mut wrong_request.events[stop + 1] else {
+        unreachable!();
+    };
+    frame["request_id"] = json!(989);
+    let mut wrong_request_order = wrong_request.clone();
+    wrong_request_order.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&wrong_request, &wrong_request_order).is_empty());
+
+    let mut unrelated_terminal = baseline.clone();
+    let RecordedEvent::ActionTerminal { action, .. } = &mut unrelated_terminal.events[stop + 2] else {
+        unreachable!();
+    };
+    action["code"] = json!("OTHER");
+    let mut unrelated_terminal_order = unrelated_terminal.clone();
+    unrelated_terminal_order.events.swap(stop + 1, stop + 2);
+    assert!(!raw_compare_transcripts(&unrelated_terminal, &unrelated_terminal_order).is_empty());
+
+    let mut crossed_step = baseline.clone();
+    crossed_step.events.swap(stop, stop + 2);
+    assert!(!raw_compare_transcripts(&baseline, &crossed_step).is_empty());
 }
 
 #[test]
@@ -1234,4 +1368,34 @@ async fn replay_corpus_matches_baseline_zero_diff() {
         "all {EXPECTED_SESSION_COUNT} corpus sessions must complete and be compared"
     );
     assert_eq!(total_diffs, 0, "WS replay corpus had {total_diffs} diff(s)");
+}
+
+#[tokio::test]
+async fn calibration_replay_seed_starts_mock_executor() {
+    use armd::rt_core::executor::ExecutorConfig;
+    let transcript: SessionTranscript =
+        serde_json::from_str(include_str!("ws_replay/20_calibration_apply_and_restore.json"))
+            .unwrap();
+    let seed = ws_replay_harness::seed::materialize_seed(&transcript.setup).await;
+    let profile = armd::ArmConfig::from_profile_file(&seed.profile_path).unwrap();
+    let period = Duration::from_secs_f64(1.0 / f64::from(profile.control_frequency_hz));
+    let sup = armd::ArmSupervisor::new(profile);
+    sup.set_follower("mock").await;
+    armd::calibration::load_into(
+        &sup,
+        seed.env["ARMD_CALIBRATION"].as_ref(),
+        Some(seed.env["ARMD_GRASP_SETUP"].as_ref()),
+    )
+    .await
+    .unwrap();
+    assert!(sup.inner().read().await.camera_calibrated());
+
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(period))
+        .await
+        .unwrap();
+    assert_eq!(sup.owner_mode_name(), "executor");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    assert!(sup.request_shutdown_until(deadline).await.unwrap());
+    handle.shutdown_and_join_until(deadline).unwrap();
 }

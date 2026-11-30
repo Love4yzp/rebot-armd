@@ -33,9 +33,10 @@ where
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("armd - Robotic arm daemon\n\nUSAGE: armd [OPTIONS]\n\n\
-                --follower <MODEL>           rebot-rs, rebot-dm, so-arm101, fashionstar, star-arm102, sim, mock (default)\n\
+                --follower <MODEL>           rebot-rs, rebot-dm, sim, mock (default)\n\
+                                             Pending: so-arm100, so-arm101, fashionstar, star-arm102\n\
                 --follower-port <PORT>       CAN interface, serial device, or udp://HOST:PORT for sim (default udp://127.0.0.1:47600)\n\
-                --owner <OWNER>              control-loop owner: auto (default: executor for rebot-dm and mock, legacy otherwise), legacy, or executor (precedence: CLI > ARMD_RT_OWNER > arm.armd_owner > auto)\n\
+                --owner <OWNER>              auto (default) or executor (precedence: CLI > ARMD_RT_OWNER > arm.armd_owner > auto)\n\
                 --config <JSON>              ArmConfig profile (must match follower joint count)\n\
                 --cell <JSON>                Multi-arm cell topology file (rebot-cell/v1; or ARMD_CELL; off by default)\n\
                 --cell-host <ID>             Local host ID inside --cell hosts map (or ARMD_CELL_HOST; default auto-identify)\n\
@@ -155,13 +156,11 @@ where
 }
 
 /// `--test-fail-executor-startup` makes the RT executor's control-thread spawn fail once so the
-/// daemon exits before locking or opening the hardware device. It requires follower `rebot-dm`
-/// with the executor selected,
+/// daemon exits before locking or opening the hardware device. It requires follower `rebot-dm`,
 /// and it logs an ERROR when armed.
 fn validate_test_fail_executor_startup(
     armed: bool,
     follower: &str,
-    owner: armd::rt_core::executor::RtOwner,
 ) -> Result<(), String> {
     if !armed {
         return Ok(());
@@ -169,12 +168,6 @@ fn validate_test_fail_executor_startup(
     if follower != "rebot-dm" {
         return Err(format!(
             "--test-fail-executor-startup is only permitted with '--follower rebot-dm' (got '--follower {follower}')"
-        ));
-    }
-    if owner != armd::rt_core::executor::RtOwner::Executor {
-        return Err(format!(
-            "--test-fail-executor-startup needs the RT executor as owner (resolved owner: {}); use '--owner executor' or '--owner auto'",
-            owner.as_str()
         ));
     }
     error!(
@@ -265,7 +258,7 @@ fn read_env_rt_owner_os(raw: Option<&std::ffi::OsStr>) -> Result<Option<String>,
     };
     let Some(s) = os.to_str() else {
         return Err(
-            "ARMD_RT_OWNER must be valid UTF-8 ('auto', 'legacy', or 'executor')".into(),
+            "ARMD_RT_OWNER must be valid UTF-8 ('auto' or 'executor')".into(),
         );
     };
     let trimmed = s.trim();

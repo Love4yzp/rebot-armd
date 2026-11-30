@@ -975,9 +975,76 @@ fn diff_values(
     }
 }
 
+fn stop_comparison_order(events: &[RecordedEvent]) -> Vec<&RecordedEvent> {
+    use RecordedEvent::{ActionTerminal, ClientFrame, ServerFrame};
+
+    let mut ordered: Vec<_> = events.iter().collect();
+    let mut active = HashMap::new();
+    for (i, window) in events.windows(3).enumerate() {
+        if let ActionTerminal { client, action, .. } = &window[0] {
+            if action["kind"] == "policy" && active.get(client) == action["id"].as_u64().as_ref() {
+                active.remove(client);
+            }
+        }
+        let ClientFrame { client, frame } = &window[0] else {
+            continue;
+        };
+        if frame["type"] != "command" {
+            continue;
+        }
+        let Some(request_id) = frame["request_id"].as_u64() else {
+            continue;
+        };
+        let ack = |offset: usize| match events.get(i + offset)? {
+            ServerFrame { client: sender, frame }
+                if sender == client
+                    && frame["type"] == "command_ack"
+                    && frame["request_id"].as_u64() == Some(request_id) => Some(frame),
+            _ => None,
+        };
+        match frame["path"].as_str() {
+            Some("/api/v1/action/policy/start") => {
+                if let Some(action_id) = ack(1).and_then(|f| f["action_id"].as_u64()) {
+                    active.insert(client, action_id);
+                }
+            }
+            Some("/api/v1/action/policy/stop") => {
+                // ExpectControl can record the terminal before the ACK, while ExpectTerminal
+                // records it after the ACK. Only the adjacent pair following this stop may
+                // commute. A new request or any other event ends that window.
+                if let ActionTerminal { client: observer, action, .. } = &window[1] {
+                    if observer == client
+                        && action["kind"] == "policy"
+                        && action["id"].as_u64().is_some_and(|id| active.get(client) == Some(&id))
+                        && ack(2).is_some_and(|f| f["stopped"] == true)
+                    {
+                        ordered.swap(i + 1, i + 2);
+                    }
+                }
+            }
+            Some("/api/v1/motion/stop") => {
+                // Move the matching ACK ahead of consecutive cancellation observations,
+                // preserving the terminals' order. Any unrelated event ends this window.
+                let cancelled = events[i + 1..]
+                    .iter()
+                    .take_while(|event| matches!(event, ActionTerminal { client: observer, action, .. }
+                        if observer == client && action["state"] == "cancelled"
+                            && action["code"] == "STOPPED"))
+                    .count();
+                if cancelled > 0 && ack(cancelled + 1).is_some_and(|f| f["status"] == "accepted") {
+                    ordered[i + 1..=i + cancelled + 1].rotate_right(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    ordered
+}
+
 /// Equivalence-preserving comparison of two transcripts.
 /// Returns an empty `Vec` iff every event kind, payload, error code, ordering, close outcome,
 /// bijective ID relation, and total numeric order relation across epochs/generations/actions/stops match.
+/// A matching stop ACK can arrive before or after its cancellation observations within the stop step.
 pub fn compare_transcripts(
     expected: &SessionTranscript,
     actual: &SessionTranscript,
@@ -986,10 +1053,12 @@ pub fn compare_transcripts(
     let mut norm_a = Normalizer::default();
     let mut diffs = Vec::new();
 
-    let common = expected.events.len().min(actual.events.len());
-    for i in 0..common {
-        let ve = norm_e.normalize_event(&expected.events[i]);
-        let va = norm_a.normalize_event(&actual.events[i]);
+    let expected_order = stop_comparison_order(&expected.events);
+    let actual_order = stop_comparison_order(&actual.events);
+    let common = expected_order.len().min(actual_order.len());
+    for (i, (expected, actual)) in expected_order.into_iter().zip(actual_order).enumerate() {
+        let ve = norm_e.normalize_event(expected);
+        let va = norm_a.normalize_event(actual);
         diff_values(i, "", &ve, &va, &mut diffs);
     }
     if expected.events.len() != actual.events.len() {

@@ -211,7 +211,7 @@ async fn rest_and_ws_estop_and_urgent_stop_with_ordinary_queues_full() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_and_foreign_callers_rest_restrictions_and_legacy_semantics() {
     assert!(validate_startup_owner(RtOwner::Executor, "mock").is_ok());
-    assert!(validate_startup_owner(RtOwner::Executor, "sim").is_err());
+    assert!(validate_startup_owner(RtOwner::Executor, "sim").is_ok());
     assert!(validate_startup_owner(RtOwner::Executor, "damiao").is_err());
     assert!(validate_startup_owner(RtOwner::Legacy, "damiao").is_ok());
 

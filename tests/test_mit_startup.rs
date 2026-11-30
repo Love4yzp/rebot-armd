@@ -61,12 +61,12 @@ fn mit_profile_uses_the_startup_owner_resolution_gate() {
     let profile = mit_profile();
     assert_eq!(mit::mit_joint_mask(&profile), 1 << J4);
     let auto = resolve_startup_owner(None, None, None, "rebot-dm", &profile).unwrap();
-    // T7 changes this expectation when it removes the MIT eligibility gate.
-    assert_eq!(auto.effective, RtOwner::Legacy);
-    assert_eq!(auto.reason, OwnerReason::AutoFallbackMitProfile);
+    assert_eq!(auto.effective, RtOwner::Executor);
+    assert_eq!(auto.reason, OwnerReason::AutoQualified);
     let explicit =
-        resolve_startup_owner(Some("executor"), None, None, "rebot-dm", &profile).unwrap_err();
-    assert!(explicit.contains("MIT-configured profile"), "{explicit}");
+        resolve_startup_owner(Some("executor"), None, None, "rebot-dm", &profile).unwrap();
+    assert_eq!(explicit.effective, RtOwner::Executor);
+    assert_eq!(explicit.reason, OwnerReason::ExplicitCli);
 }
 
 async fn mount(initial_mit: bool, enabled: bool) -> (Arc<ArmSupervisor>, FakeBus) {

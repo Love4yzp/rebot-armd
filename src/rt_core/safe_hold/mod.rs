@@ -98,6 +98,7 @@ pub struct SafeHoldControl {
     unheld_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
+    startup_unqualified: AtomicBool,
     start_state: AtomicU8,
     startup_fault: AtomicU64,
     startup_cancel: AtomicU8,
@@ -148,6 +149,7 @@ impl SafeHoldControl {
             unheld_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
+            startup_unqualified: AtomicBool::new(false),
             start_state: AtomicU8::new(0),
             startup_fault: AtomicU64::new(0),
             startup_cancel: AtomicU8::new(0),
@@ -160,6 +162,15 @@ impl SafeHoldControl {
             process_exit_outcome_code: AtomicU8::new(OUTCOME_NONE),
             process_exit_outcome: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_startup_unqualified(&self) {
+        self.startup_unqualified.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn startup_notice(&self) -> Option<&'static str> {
+        self.startup_unqualified.load(Ordering::Acquire)
+            .then_some(crate::rt_core::executor::start_state::UNQUALIFIED_NOTICE)
     }
 
     pub(crate) fn publish_start_state(

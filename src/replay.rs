@@ -935,10 +935,17 @@ impl SupervisorInner {
     fn install_replay_motion_inner(&mut self, proof: &crate::supervisor::AdmittedProof, motion: ReplayMotion, first: &[f32], scales: [Option<f64>; 2], log_start: bool) -> Result<(u64, f64), ArmError> {
         self.check_terminal_fifo_for_new_action()?;
         let expected = motion.expected_duration();
-        let tag = motion.tag.clone();
         let drives_gripper = motion.gripper && motion.gripper_idx.is_some();
         self.start_replay_motion_inner(proof, first, drives_gripper)?;
-        let id = if log_start { self.begin_action("replay", tag) } else { self.begin_action_rt("replay") };
+        let id = if log_start {
+            self.begin_action("replay", motion.tag.clone())
+        } else {
+            let tag = match &motion.samples {
+                ReplaySamples::Slot { slot, .. } => slot.action_tag,
+                ReplaySamples::Owned(_) => None,
+            };
+            self.begin_action_rt_tagged("replay", tag)
+        };
         for s in scales.into_iter().flatten() { self.note_action_power_scale(id, s); }
         if let Some(a) = self.last_action.as_mut() {
             a.episode = Some(motion.episode_str().into());

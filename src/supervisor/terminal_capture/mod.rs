@@ -214,6 +214,7 @@ pub(crate) struct TerminalCaptureRecord {
     pub(crate) has_message: bool,
     pub(crate) message: BoundedText<256>,
     pub(crate) tag: Option<HolderLabel>,
+    pub(crate) rt_pose_approach: Option<crate::motion::InlinePoseApproach>,
     pub(crate) task: Option<HolderLabel>,
     pub(crate) sequence_id: Option<HolderLabel>,
     pub(crate) step_type: Option<HolderLabel>,
@@ -529,6 +530,7 @@ impl TerminalCaptureRecord {
             has_message,
             message,
             tag,
+            rt_pose_approach: action.rt_pose_approach,
             task,
             sequence_id,
             step_type,
@@ -608,6 +610,7 @@ impl TerminalCaptureRecord {
         a.id = self.action_id;
         a.kind = self.kind;
         a.tag = self.tag.map(crate::ActionTag::Inline);
+        a.rt_pose_approach = self.rt_pose_approach;
         a.state = self.state;
         a.code = self.code;
         a.message = self.has_message.then(|| self.message.as_str().to_owned());
@@ -655,6 +658,7 @@ impl TerminalCaptureRecord {
     /// (preserving `episodes`, `motions`, `height_estimates`, `measurement`, grasp diagnostics, and
     /// full untruncated strings while updating terminal state, phase, and timing fields).
     pub(crate) fn apply_terminal_overlay(&self, dst: &mut ActionStatus) {
+        dst.rt_pose_approach = self.rt_pose_approach;
         dst.state = self.state;
         dst.code = self.code;
         if self.has_message {

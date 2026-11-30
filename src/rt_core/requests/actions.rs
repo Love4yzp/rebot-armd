@@ -1935,7 +1935,7 @@ impl PreparedCartesianAction {
             })
         });
         slot.static_restricted = self.input.static_restricted;
-        Ok(slot)
+        Ok(slot.with_action_tag(self.tag.as_deref()))
     }
 }
 
@@ -2006,7 +2006,7 @@ impl PreparedJointAction {
                 )
             })
         });
-        Ok(slot)
+        Ok(slot.with_action_tag(self.tag.as_deref()).with_pose_approach(self.approach_outcome.as_ref().filter(|_| child.is_none() && self.kind == PreparedActionKind::MoveToPose)))
     }
 }
 
@@ -2049,7 +2049,7 @@ impl PreparedGripperAction {
             extend_pos_force_close_timeout: self.extend_pos_force_close_timeout,
             speed_scale: self.speed_scale,
         }));
-        Ok(slot)
+        Ok(slot.with_action_tag(self.request.tag.as_deref()))
     }
 }
 
@@ -2093,7 +2093,7 @@ impl PreparedReplayAction {
             tool_digest: self.tool_digest,
         });
         slot.static_restricted = self.plan.input.static_restricted;
-        Ok(slot)
+        Ok(slot.with_action_tag(self.plan.input.request.tag.as_deref()))
     }
 }
 
@@ -3535,7 +3535,7 @@ fn install_move_cartesian_slot_rt(
     let duration = this
         .start_path_motion_slice_inner(&proof, stamp.admission.estop_epoch, &last_buf[..dof], duration_s)
         .map_err(|e| CommitRefusal::code(static_code(e)))?;
-    let id = this.begin_action_rt(kind.action_kind_str());
+    let id = this.begin_action_rt_tagged(kind.action_kind_str(), slot.action_tag);
     if let Some(s) = power_scale {
         this.note_action_power_scale(id, s);
     }
@@ -3792,11 +3792,10 @@ fn install_move_joint_rt(
     duration_s: f64,
     max_velocity: [f32; MAX_DOF],
     power_scale: Option<f64>,
-    settle: bool,
+    _settle: bool,
     approach_then: Option<StagedQuinticLeg>,
     checked_joints: Option<u16>,
-    return_cert: Option<&crate::chain::ReturnCertificate>,
-    approach_cert: Option<crate::chain::ApproachCertBinding>,
+    slot: &PlanSlot,
 ) -> Result<InstalledAction, CommitRefusal> {
     if dof == 0 || dof > MAX_DOF || !duration_s.is_finite() || duration_s <= 0.0 {
         return Err(CommitRefusal::code("INVALID_COMMAND"));
@@ -3872,11 +3871,11 @@ fn install_move_joint_rt(
     }
     inner.verify_rt_quintic_cert(
         dof, &start[..dof], &post_q[..dof], &staged_v0[..dof], &start_vel[..dof],
-        &target[..dof], &tgt[..dof], duration_s, measured_start, return_cert, None,
+        &target[..dof], &tgt[..dof], duration_s, measured_start, slot.return_cert.as_ref(), None,
     ).map_err(bridge_refusal)?;
     let then_traj = match approach_then {
         Some(leg) => Some(validate_approach_leg_rt(
-            inner, stamp.admission.estop_epoch, dof, &tgt[..dof], leg, scope, approach_cert, None,
+            inner, stamp.admission.estop_epoch, dof, &tgt[..dof], leg, scope, slot.approach_cert, None,
         )?),
         None => None,
     };
@@ -3907,7 +3906,8 @@ fn install_move_joint_rt(
         .mark_motion_started()
         .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
     this.last_heartbeat = ctx.now;
-    let id = this.begin_action_rt(kind.action_kind_str());
+    let id = this.begin_action_rt_tagged(kind.action_kind_str(), slot.action_tag);
+    this.last_action.as_mut().expect("just began action").rt_pose_approach = slot.pose_approach;
     if let Some(s) = power_scale {
         this.note_action_power_scale(id, s);
     }
@@ -3915,7 +3915,6 @@ fn install_move_joint_rt(
     for i in 0..dof {
         caps[i] = limits_buf[i].max_velocity;
     }
-    let _ = settle;
     let total_dur = if let Some((seg, leg)) = then_traj {
         let d2 = seg.duration;
         if let Some(s) = leg.power_scale {
@@ -3989,7 +3988,7 @@ pub fn install_gripper(
             grasp,
             speed,
             timeout_s,
-            speed_scale,
+            speed_scale, None,
         )
         .map_err(|code| ActionRefusal::new(code).into_arm_error(inner)),
     }
@@ -4023,6 +4022,7 @@ fn install_gripper_rt(
     speed: f64,
     timeout_s: Option<f64>,
     speed_scale: Option<f64>,
+    tag: Option<HolderLabel>,
 ) -> Result<InstalledAction, &'static str> {
     if dof == 0 || dof > MAX_DOF || !speed.is_finite() || speed <= 0.0 {
         return Err("INVALID_COMMAND");
@@ -4110,7 +4110,7 @@ fn install_gripper_rt(
         this.target_positions[gripper_idx] = target_g;
     }
     this.last_heartbeat = ctx.now;
-    let id = this.begin_action_rt("gripper");
+    let id = this.begin_action_rt_tagged("gripper", tag);
     let boxed = this.box_gripper_motion_rt(motion);
     this.replace_active_trajectory(Some(ActiveTrajectory::new(
         Some(id),
@@ -5738,7 +5738,7 @@ pub fn commit_action(
                     inner, &stamp, &owner_ctx, kind, usize::from(dof), &start,
                     slot.measured_start.as_ref(), &v0, &target, &requested_target, duration_s, max_velocity,
                     power_scale, settle, approach_then, checked_joints,
-                    slot.return_cert.as_ref(), slot.approach_cert,
+                    &slot,
                 )?,
                 StagedAction::Gripper {
                     learn: StagedLearn::Opening,
@@ -5762,7 +5762,7 @@ pub fn commit_action(
                     grasp,
                     speed,
                     timeout_s,
-                    speed_scale,
+                    speed_scale, slot.action_tag,
                 )?,
                 StagedAction::Gripper { .. } => return Err(CommitRefusal::code("INVALID_COMMAND")),
                 StagedAction::GripperZeroCheck {

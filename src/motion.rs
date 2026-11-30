@@ -3373,6 +3373,9 @@ pub struct ActionStatus {
     /// same_side, grasp / place: joints whose sign the from-above rule flipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approach_flipped: Option<Vec<String>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub rt_pose_approach: Option<InlinePoseApproach>,
     /// Accumulated runtime per macro phase (ms).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phase_ms: BTreeMap<String, u32>,
@@ -3402,43 +3405,12 @@ pub struct ActionStatus {
     pub measurement: Option<serde_json::Value>,
 }
 
-crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
+crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
 
-/// `ActionStatus::policy_stats`: inferences done (`steps`), steps whose inference + commit
-/// took longer than the period (`overruns`), periods without a committed target because the
-/// previous inference had not finished (`skipped`), inference time over the last 256 steps,
-/// and the run's period.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct PolicyStats {
-    pub steps: u64,
-    pub overruns: u64,
-    pub skipped: u64,
-    pub infer_us: PolicyInferUs,
-    pub period_us: u64,
-}
-
-/// Inference time percentiles in microseconds.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct PolicyInferUs {
-    pub p50: u64,
-    pub p99: u64,
-    pub max: u64,
-}
-
-/// Execution diagnostics for one sub-motion in a macro action (grasp, place).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MacroMotionDiag {
-    pub phase: String,
-    pub ms: u32,
-    pub track_mm: f32,
-    pub track_deg: f32,
-    pub goal_mm: f32,
-    pub goal_deg: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contact: Option<bool>,
-}
+mod action_metadata;
+pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
+#[doc(hidden)]
+pub use action_metadata::InlinePoseApproach;
 
 impl ActionStatus {
     pub fn is_running(&self) -> bool { self.state == "running" }
@@ -3458,7 +3430,7 @@ impl ActionStatus {
             descend_contact: None, descend_contact_height_m: None, post_lift: None,
             pre_open: None, pre_open_m: None, held_width_m: None,
             stop_rad: None, offset_rad: None, pass: None,
-            approach: None, approach_reason: None, approach_signs: None, approach_flipped: None,
+            approach: None, approach_reason: None, approach_signs: None, approach_flipped: None, rt_pose_approach: None,
             phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
             constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
             durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,
@@ -3536,6 +3508,7 @@ impl ActionStatus {
         self.approach_reason.clone_from(&src.approach_reason);
         self.approach_signs.clone_from(&src.approach_signs);
         self.approach_flipped.clone_from(&src.approach_flipped);
+        self.rt_pose_approach = src.rt_pose_approach;
         self.phase_ms.clone_from(&src.phase_ms);
         self.motions.clone_from(&src.motions);
         self.constraint_id.clone_from(&src.constraint_id);

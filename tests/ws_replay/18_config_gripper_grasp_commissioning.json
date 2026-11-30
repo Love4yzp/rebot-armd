@@ -20,7 +20,7 @@
   "events": [
     {"ev":"upgrade_status","client":"c0","status":101},
     {"ev":"client_frame","client":"c0","frame":{"client_id":"ctrl","seq":1,"type":"acquire_lease"}},
-    {"ev":"server_frame","client":"c0","frame":{"client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
+    {"ev":"server_frame","client":"c0","frame":{"boot_id":"8adef89ea4d3392a","client_id":"ctrl","generation":1,"seq":1,"type":"lease_granted"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"jaw_opening":{"closed_m":0.0,"open_m":0.065},"offset_rad":0.0},"epoch_id":1,"generation":1,"path":"/api/v1/gripper/calibration","request_id":1,"type":"command"}},
     {"ev":"server_frame","client":"c0","frame":{"code":"INVALID_COMMAND","epoch_id":1,"error":"INVALID_COMMAND","message":"gripper calibration body must have jaw_opening and optional offset_rad: missing field `points`","request_id":1,"safety_state":null,"status":400,"type":"command_reject"}},
     {"ev":"client_frame","client":"c0","frame":{"body":{"table_z_m":0.02},"epoch_id":1,"generation":1,"path":"/api/v1/grasp/setup","request_id":2,"type":"command"}},

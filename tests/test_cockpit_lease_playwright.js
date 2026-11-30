@@ -691,7 +691,7 @@ async function runScenario9OwnerHonesty(browserInst) {
                     supported: false,
                     blocker: {
                       code: 'EXECUTOR_CAPABILITY_UNSUPPORTED',
-                      message: 'Gravity compensation hardware MIT mode-switch is not supported on the RT executor; set arm.armd_owner to legacy and restart armd',
+                      message: 'Gravity compensation hardware MIT mode-switch is not supported on the RT executor; check armd logs and restart armd',
                     },
                   },
                 };
@@ -718,7 +718,7 @@ async function runScenario9OwnerHonesty(browserInst) {
             assert.equal(gcInfo.hidden, false, `${tag}: #btn-gc must stay visible when gated by EXECUTOR_CAPABILITY_UNSUPPORTED`);
             assert.equal(gcInfo.blocked, true, `${tag}: #btn-gc must have .blocked`);
             assert.equal(gcInfo.ariaDisabled, 'true', `${tag}: #btn-gc must have aria-disabled=true`);
-            assert(gcInfo.subText.includes('arm.armd_owner') && /legacy/i.test(gcInfo.subText), `${tag}: #gc-sub missing fix: ${gcInfo.subText}`);
+            assert((lang.code === 'zh' ? /日志/.test(gcInfo.subText) : /logs/i.test(gcInfo.subText)), `${tag}: #gc-sub missing fix: ${gcInfo.subText}`);
             assert(gcInfo.sw <= gcInfo.iw, `${tag}: horizontal overflow on gravity gated (${gcInfo.sw} > ${gcInfo.iw})`);
 
             // Tapping #btn-gc (aria-disabled) shows toast with cause+fix and never submits /api/v1/mode/gravity_comp.
@@ -728,7 +728,7 @@ async function runScenario9OwnerHonesty(browserInst) {
             await page.locator('#btn-gc').click({ force: true });
             await page.waitForTimeout(200);
             const gcToasts = await getToasts(page);
-            assert(gcToasts.all.includes('arm.armd_owner') && /legacy/i.test(gcToasts.all), `${tag}: tapping gated #btn-gc must toast cause+fix, got: ${gcToasts.all}`);
+            assert((lang.code === 'zh' ? /日志/.test(gcToasts.all) : /logs/i.test(gcToasts.all)), `${tag}: tapping gated #btn-gc must toast cause+fix, got: ${gcToasts.all}`);
             assert.equal(rec.commands('/api/v1/mode/gravity_comp', markGc).length, 0, `${tag}: gated #btn-gc must not send gravity_comp command`);
 
             const gcShot = path.join(SHOT_DIR, `owner_executor_gravity_gated_${lang.code}_${vp.tag}.png`);
@@ -746,7 +746,7 @@ async function runScenario9OwnerHonesty(browserInst) {
               return { disabled: btn?.disabled, title: btn?.title || '', whys };
             });
             assert.equal(wizInfo.disabled, true, `${tag}: #cwiz-find-hand must be disabled when EXECUTOR_CAPABILITY_UNSUPPORTED`);
-            assert(wizInfo.whys.includes('arm.armd_owner') && /legacy/i.test(wizInfo.whys), `${tag}: wizard why missing fix: ${wizInfo.whys}`);
+            assert((lang.code === 'zh' ? /日志/.test(wizInfo.whys) : /logs/i.test(wizInfo.whys)), `${tag}: wizard why missing fix: ${wizInfo.whys}`);
             const wizShot = path.join(SHOT_DIR, `owner_executor_wizard_hand_gated_${lang.code}_${vp.tag}.png`);
             await page.screenshot({ path: wizShot });
             log(`Saved screenshot: ${wizShot}`);
@@ -825,10 +825,11 @@ async function runScenario9OwnerHonesty(browserInst) {
             });
             assert.equal(info.obs, null, `${tag}: observation must be null under OWNER_FAILED`);
             assert.equal(info.badgeVisible, true, `${tag}: #owner-badge must be visible on fresh OWNER_FAILED load`);
+            assert(info.badgeCls.includes('is-fallback') && info.badgeCls.includes('is-warn'), `${tag}: detached SAFE-HOLD badge classes: ${info.badgeCls}`);
             assert.equal(info.bannerVisible, true, `${tag}: #owner-banner must be visible on fresh OWNER_FAILED load`);
             assert.equal(info.bannerInViewport, true, `${tag}: #owner-banner must fit inside viewport without clipping`);
             assert(info.bannerCls.includes('is-danger') && info.bannerRole === 'alert', `${tag}: failed banner class/role: ${info.bannerCls} ${info.bannerRole}`);
-            assert(info.subText.includes('arm.armd_owner') && /legacy/i.test(info.subText), `${tag}: failed banner must state next step: ${info.subText}`);
+            assert(/armd/.test(info.subText) && (lang.code === 'zh' ? /日志/.test(info.subText) : /logs/i.test(info.subText)), `${tag}: failed banner must state next step: ${info.subText}`);
             assert(lang.code === 'zh' ? /实时执行器启动失败/.test(info.titleText) : /RT executor failed to start/i.test(info.titleText), `${tag}: failed title mismatch: ${info.titleText}`);
             assert(info.sw <= info.iw, `${tag}: horizontal overflow (${info.sw} > ${info.iw})`);
 
@@ -846,122 +847,76 @@ async function runScenario9OwnerHonesty(browserInst) {
     }
   }
 
-  // --- 9C. Forced startup_fallback: fresh load shows startup fallback banner + badge in zh and en ---
+  // --- 9C. Saved legacy aliases to executor and displays a localized notice ---
   {
     const port = await allocFreePort();
+    const configPath = path.join(tempStateDir, 'saved_legacy.json');
+    const settings = JSON.stringify({ arm: { armd_owner: 'legacy' } });
+    fs.writeFileSync(configPath, settings);
     const proc = await spawnArmd(port, ['--config', B601_CONFIG, '--no-operator-auth'], {
-      extraEnv: { ARMD_MOCK_TEST_OWNER_MODE: 'startup_fallback' },
+      extraEnv: { ARMD_APP_CONFIG: configPath, ARMD_RT_OWNER: '' },
     });
     try {
-      for (const lang of langs) {
-        for (const vp of viewports) {
-          const tag = `fallback_${lang.code}_${vp.tag}`;
-          const { ctx, page, guards } = await newCockpit(browserInst, port, { width: vp.width, height: vp.height, locale: lang.locale });
-          try {
-            await ctx.addInitScript((l) => { try { localStorage.setItem('lang', l); } catch (_) {} }, lang.code);
-            await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
-            await waitForCockpitLive(page);
-            await waitShown(page, '#owner-banner', 5000);
-            await waitShown(page, '#owner-badge', 5000);
-
-            const info = await page.evaluate(() => {
-              const badge = document.getElementById('owner-badge');
-              const banner = document.getElementById('owner-banner');
-              const title = document.getElementById('owner-banner-title');
-              const sub = document.getElementById('owner-banner-sub');
-              const br = banner.getBoundingClientRect();
-              return {
-                badgeCls: badge.className,
-                bannerInViewport: br.left >= 0 && br.right <= window.innerWidth + 1,
-                titleText: title.textContent.trim(),
-                subText: sub.textContent.trim(),
-                sw: document.documentElement.scrollWidth,
-                iw: window.innerWidth,
-              };
-            });
-            assert.equal(info.bannerInViewport, true, `${tag}: startup fallback banner must fit inside viewport without clipping`);
-            assert(info.badgeCls.includes('is-fallback') && info.badgeCls.includes('is-warn'), `${tag}: fallback badge classes: ${info.badgeCls}`);
-            assert(
-              lang.code === 'zh'
-                ? /执行器启动失败，已回退到 legacy 保持状态/.test(info.titleText)
-                : /RT executor failed to start; fell back to legacy holding/i.test(info.titleText),
-              `${tag}: startup fallback title mismatch: ${info.titleText}`,
-            );
-            assert(info.subText.includes('arm.armd_owner'), `${tag}: startup fallback banner must explain next step: ${info.subText}`);
-            assert(info.sw <= info.iw, `${tag}: horizontal overflow (${info.sw} > ${info.iw})`);
-
-            const shot = path.join(SHOT_DIR, `owner_startup_fallback_banner_${lang.code}_${vp.tag}.png`);
-            await page.screenshot({ path: shot });
-            log(`Saved screenshot: ${shot}`);
-            guards.assertClean(`${tag}`);
-          } finally {
-            await ctx.close();
-          }
-        }
-      }
-    } finally {
-      await killArmd(proc);
-    }
-  }
-
-  // --- 9D. Legacy owner (--owner legacy): stroke & gravity controls remain enabled as before ---
-  {
-    const port = await allocFreePort();
-    const proc = await spawnArmd(port, ['--config', B601_CONFIG, '--owner', 'legacy', '--no-operator-auth']);
-    try {
       const st = await (await fetch(`http://127.0.0.1:${port}/api/v1/owner/status`, { cache: 'no-store' })).json();
-      assert.equal(st.effective_owner, 'legacy');
-      assert.equal(st.owner_reason, 'explicit_cli');
+      assert.equal(st.effective_owner, 'executor');
+      assert.equal(st.owner_reason, 'explicit_config');
+      assert.equal(st.alias_reason, 'saved_legacy');
+      assert.equal(fs.readFileSync(configPath, 'utf8'), settings);
       assert.equal(st.is_fallback, false);
 
       for (const lang of langs) {
         for (const vp of viewports) {
-          const tag = `legacy_${lang.code}_${vp.tag}`;
+          const tag = `saved_legacy_${lang.code}_${vp.tag}`;
           const { ctx, page, guards } = await newCockpit(browserInst, port, { width: vp.width, height: vp.height, locale: lang.locale });
           try {
             await ctx.addInitScript((l) => { try { localStorage.setItem('lang', l); } catch (_) {} }, lang.code);
             await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' });
             await waitForCockpitLive(page);
-            await waitFn(page, () => S.ownerDiag && S.ownerDiag.effective_owner === 'legacy', null, 5000);
+            await waitFn(page, () => S.ownerDiag && S.ownerDiag.alias_reason === 'saved_legacy', null, 5000);
 
-            assert.equal(await page.evaluate(() => document.getElementById('owner-banner').hidden), true, `${tag}: explicit legacy must hide owner banner`);
+            await waitShown(page, '#owner-alias-notice', 5000);
+            const notice = await page.locator('#owner-alias-notice').textContent();
+            assert(
+              lang.code === 'zh' ? /legacy.*实时执行器/.test(notice) : /Saved owner setting `legacy` is deprecated/.test(notice),
+              `${tag}: saved owner notice mismatch: ${notice}`,
+            );
 
             await ensureArmedUnleased(port, page);
 
             // Gravity switch is visible and enabled (not blocked).
-            const gcLeg = await page.evaluate(() => {
+            const gravity = await page.evaluate(() => {
               const sw = document.getElementById('btn-gc');
               return { hidden: sw?.hidden, blocked: sw?.classList.contains('blocked'), ariaDisabled: sw?.getAttribute('aria-disabled') };
             });
-            assert.equal(gcLeg.hidden, false, `${tag}: #btn-gc must be visible on legacy`);
-            assert.equal(gcLeg.blocked, false, `${tag}: #btn-gc must not be blocked on legacy`);
-            assert.equal(gcLeg.ariaDisabled, 'false', `${tag}: #btn-gc aria-disabled must be false on legacy`);
+            assert.equal(gravity.hidden, false, `${tag}: #btn-gc must be visible on the saved-alias executor`);
+            assert.equal(gravity.blocked, false, `${tag}: #btn-gc must not be blocked on the saved-alias executor`);
+            assert.equal(gravity.ariaDisabled, 'false', `${tag}: #btn-gc aria-disabled must be false on the saved-alias executor`);
 
-            // Wizard hand-guide button is enabled on legacy.
+            // Wizard hand-guide button is enabled on the saved-alias executor.
             await page.evaluate(async () => { cwOpen(true); await cwLoad(); CWZ.step = 'place'; cwRender(); });
             await waitShown(page, '#cwiz', 3000);
             await waitFn(page, () => !!document.getElementById('cwiz-find-hand'), null, 4000);
-            assert.equal(await page.evaluate(() => document.getElementById('cwiz-find-hand')?.disabled), false, `${tag}: #cwiz-find-hand must be enabled on legacy`);
+            assert.equal(await page.evaluate(() => document.getElementById('cwiz-find-hand')?.disabled), false, `${tag}: #cwiz-find-hand must be enabled on the saved-alias executor`);
             await page.evaluate(() => cwOpen(false));
 
-            // Gripper stroke calibration button is enabled on legacy when torqued.
+            // Gripper stroke calibration button is enabled on the saved-alias executor when torqued.
             await page.click('#btn-sset');
             await waitShown(page, '#sset', 3000);
             await page.click('#tool-gripper');
             await waitShown(page, '#gtool', 3000);
             await waitFn(page, () => !!document.getElementById('gb-run'), null, 3000);
 
-            const gbLeg = await page.evaluate(() => ({
+            const gripper = await page.evaluate(() => ({
               disabled: document.getElementById('gb-run')?.disabled,
               hasOwnerWhy: !!document.getElementById('gb-owner-why'),
               sw: document.documentElement.scrollWidth,
               iw: window.innerWidth,
             }));
-            assert.equal(gbLeg.disabled, false, `${tag}: #gb-run must be enabled on legacy when torqued`);
-            assert.equal(gbLeg.hasOwnerWhy, false, `${tag}: #gb-owner-why must not appear on legacy`);
-            assert(gbLeg.sw <= gbLeg.iw, `${tag}: horizontal overflow on legacy gtool (${gbLeg.sw} > ${gbLeg.iw})`);
+            assert.equal(gripper.disabled, false, `${tag}: #gb-run must be enabled on the saved-alias executor when torqued`);
+            assert.equal(gripper.hasOwnerWhy, false, `${tag}: #gb-owner-why must not appear on the saved-alias executor`);
+            assert(gripper.sw <= gripper.iw, `${tag}: horizontal overflow on the saved-alias executor gtool (${gripper.sw} > ${gripper.iw})`);
 
-            const shot = path.join(SHOT_DIR, `owner_legacy_enabled_${lang.code}_${vp.tag}.png`);
+            const shot = path.join(SHOT_DIR, `owner_saved_alias_enabled_${lang.code}_${vp.tag}.png`);
             await page.screenshot({ path: shot });
             log(`Saved screenshot: ${shot}`);
             await page.click('#gtool-close');
@@ -977,7 +932,7 @@ async function runScenario9OwnerHonesty(browserInst) {
     }
   }
 
-  // --- 9E. Same-page lifecycle: hardware-gated executor -> restart into OWNER_FAILED -> restart into legacy (no reload) ---
+  // --- 9D. Same-page lifecycle: hardware-gated executor -> detached SAFE-HOLD -> healthy executor ---
   {
     const port = await allocFreePort();
     let proc = await spawnArmd(port, ['--config', B601_CONFIG, '--no-operator-auth']);
@@ -1000,7 +955,7 @@ async function runScenario9OwnerHonesty(browserInst) {
             supported: false,
             blocker: {
               code: 'EXECUTOR_CAPABILITY_UNSUPPORTED',
-              message: 'Gravity compensation hardware MIT mode-switch is not supported on the RT executor; set arm.armd_owner to legacy and restart armd',
+              message: 'Gravity compensation hardware MIT mode-switch is not supported on the RT executor; check armd logs and restart armd',
             },
           },
         });
@@ -1039,15 +994,15 @@ async function runScenario9OwnerHonesty(browserInst) {
         10000,
       );
 
-      // Restart daemon into legacy on the same port without reloading the page:
+      // Restart daemon into a healthy executor on the same port without reloading the page:
       // failed banner clears, schema reloads (S.caps.gravity_comp=true), stroke calibration and BOTH
       // gravity controls (#btn-gc + wizard hand-guide) are restored without a manual page reload.
       await killArmd(proc);
-      proc = await spawnArmd(port, ['--config', B601_CONFIG, '--owner', 'legacy', '--no-operator-auth']);
+      proc = await spawnArmd(port, ['--config', B601_CONFIG, '--owner', 'executor', '--no-operator-auth']);
       await waitForCockpitLive(page, 15000);
       await waitFn(
         page,
-        () => S.ownerDiag?.effective_owner === 'legacy'
+        () => S.ownerDiag?.effective_owner === 'executor'
           && S.caps?.gravity_comp === true
           && document.getElementById('owner-banner').hidden === true
           && document.getElementById('btn-gc').hidden === false
@@ -1069,14 +1024,14 @@ async function runScenario9OwnerHonesty(browserInst) {
       await waitFn(page, () => document.getElementById('cwiz-find-hand')?.disabled === false, null, 4000);
       await page.evaluate(() => cwOpen(false));
 
-      guards.assertClean('9E same-page lifecycle');
-      log('PASS Scenario 9E: same-page hw-gated executor -> OWNER_FAILED -> recovered legacy reloaded schema and restored banner, stroke, and gravity controls without reload.');
+      guards.assertClean('9D same-page lifecycle');
+      log('PASS Scenario 9D: same-page hw-gated executor -> OWNER_FAILED -> recovered executor reloaded schema and restored banner, stroke, and gravity controls without reload.');
     } finally {
       await ctx.close();
       await killArmd(proc);
     }
   }
-  log('PASS Scenario 9: owner status, OWNER_FAILED/startup_fallback banners, and executor/legacy feature gating verified (zh/en, 390/1024).');
+  log('PASS Scenario 9: owner status, detached SAFE-HOLD and saved-owner notices, and executor feature gating verified (zh/en, 390/1024).');
 }
 
 async function testExecutorStrokeConfirmation(browserInst) {

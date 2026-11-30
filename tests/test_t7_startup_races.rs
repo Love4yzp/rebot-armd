@@ -791,7 +791,7 @@ launch_armd --follower rebot-dm --port 0 --log-dir off --blackbox-dir off --epis
     assert!(!status.success());
     let log = std::fs::read_to_string(log).unwrap();
     assert!(
-        log.contains("effective=legacy reason=explicit_config"),
+        log.contains("effective=executor reason=explicit_config"),
         "{log}"
     );
     assert!(log.contains("Invalid ARMD_BIND_HOST"), "{log}");

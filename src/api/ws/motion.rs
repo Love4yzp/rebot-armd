@@ -736,6 +736,39 @@ pub(super) fn gravity_comp_request(body: &Value) -> Result<crate::gravity_comp::
     Ok(crate::gravity_comp::GravityCompRequest { scale, damping_kd })
 }
 
+// A broker install ACK can arrive before the corresponding state publication. Match the
+// committed action on the same owner boot before reading its state for the wire response.
+async fn motion_ack_snapshot(
+    hub: &crate::rt_core::publish::StateHub,
+    mut latest: Arc<crate::rt_core::publish::Snapshot>,
+    boot: crate::rt_core::broker::BootId,
+    action_id: u64,
+    closing: &AtomicBool,
+    wait_until: Instant,
+) -> Arc<crate::rt_core::publish::Snapshot> {
+    loop {
+        if let crate::rt_core::publish::Poll::Ready(Some(snapshot)) = hub.try_latest() {
+            if snapshot.rt.owner.boot != boot {
+                return latest;
+            }
+            latest = snapshot;
+            if [&latest.obs.action, &latest.obs.previous_action]
+                .into_iter()
+                .flatten()
+                .any(|action| action.id >= action_id)
+            {
+                return latest;
+            }
+        }
+        let remaining = wait_until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || closing.load(Ordering::Acquire) {
+            // A committed install still receives its ACK if publication stalls.
+            return latest;
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(2))).await;
+    }
+}
+
 enum ExecutorMotionSubmitOutcome {
     Ack {
         request: crate::rt_core::broker::RequestId,
@@ -902,7 +935,7 @@ async fn submit_prepared_motion_executor_ws(
                 return ExecutorMotionSubmitOutcome::Ack {
                     request,
                     action_id: id.0,
-                    expected_duration_s: plan.slot.duration,
+                    expected_duration_s: kind.expected_duration(plan.slot.duration),
                     ack_guard,
                 };
             }
@@ -1318,25 +1351,33 @@ pub(super) async fn handle_executor_ws_motion(
                         deadline,
                     ));
                 }
-                let ack_epoch = recv_supervisor
-                    .hub()
-                    .latest()
-                    .map_or(cur_epoch, |s| s.obs.epoch_id);
-                let reply = match &reply_kind {
-                    MotionReplyKind::Command { request_id } => json!({
-                        "type": "command_ack",
-                        "request_id": request_id,
-                        "epoch_id": ack_epoch,
-                        "action_id": action_id,
-                        "expected_duration_s": expected_duration_s,
-                    }),
-                    MotionReplyKind::Preset { name } => json!({
-                        "type": "preset_ack",
-                        "name": name,
-                        "epoch_id": ack_epoch,
-                        "action_id": action_id,
-                    }),
+                let snapshot = motion_ack_snapshot(
+                    recv_supervisor.hub(),
+                    latest,
+                    plan_auth.boot,
+                    action_id,
+                    worker_closing,
+                    Instant::now() + Duration::from_millis(250),
+                )
+                .await;
+                if worker_closing.load(Ordering::Acquire) {
+                    return Some(actions::ExecutorActionDispatch::Closed);
+                }
+                let obs = &snapshot.obs;
+                let snap = AckSnapshot {
+                    epoch_id: obs.epoch_id,
+                    safety_state: obs.safety_state.clone(),
+                    is_torqued: obs.is_torqued,
+                    control_mode: match obs.control_mode {
+                        crate::model::ControlMode::Position => "position",
+                        crate::model::ControlMode::GravityComp => "gravity_comp",
+                    },
                 };
+                let reply = format_motion_ack_from_snap(
+                    &snap,
+                    &reply_kind,
+                    Some((action_id, expected_duration_s)),
+                );
                 return Some(actions::ExecutorActionDispatch::Reply {
                     reply,
                     gate: Some(gate),
@@ -1398,3 +1439,6 @@ pub(super) async fn handle_executor_ws_motion(
         .into(),
     ))
 }
+
+#[cfg(test)]
+mod parity_tests;

@@ -211,7 +211,7 @@ impl SupervisorInner {
             descend_contact: None, descend_contact_height_m: None, post_lift: None,
             pre_open: None, pre_open_m: None, held_width_m: None,
             stop_rad: None, offset_rad: None, pass: None,
-            approach: None, approach_reason: None, approach_signs: None, approach_flipped: None,
+            approach: None, approach_reason: None, approach_signs: None, approach_flipped: None, rt_pose_approach: None,
             phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
             constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
             durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,

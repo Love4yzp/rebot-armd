@@ -6,6 +6,7 @@ use std::process::Command;
 fn packaged_saved_owner_resolves_before_any_socket_is_opened() {
     let k92 = include_str!("../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
     assert!(!k92.contains("--owner"));
+    assert!(k92.contains("ARMD_APP_CONFIG=\"$CONFIG_JSON\" start-stop-daemon"));
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("rebot-teleop.config.json");
     let cases = [
@@ -14,7 +15,7 @@ fn packaged_saved_owner_resolves_before_any_socket_is_opened() {
             "",
             None,
             false,
-            "legacy",
+            "executor",
             "explicit_config",
         ),
         (
@@ -22,7 +23,7 @@ fn packaged_saved_owner_resolves_before_any_socket_is_opened() {
             "",
             None,
             false,
-            "legacy",
+            "executor",
             "explicit_config",
         ),
         (
@@ -59,7 +60,7 @@ fn packaged_saved_owner_resolves_before_any_socket_is_opened() {
             .env(
                 "ARMD_APP_CONFIG",
                 if off {
-                    std::path::Path::new("off")
+                    std::path::Path::new(" OfF ")
                 } else {
                     &config
                 },
@@ -92,6 +93,14 @@ fn packaged_saved_owner_resolves_before_any_socket_is_opened() {
             "{log}"
         );
         assert!(log.contains("Invalid ARMD_BIND_HOST"), "{log}");
+        if reason == "explicit_config" {
+            let warning = log.lines().find(|line| line.contains("Saved owner setting `legacy`")).unwrap();
+            assert!(warning.contains(config.to_str().unwrap()), "{warning}");
+            let key = if data.contains("null") { "(armd_owner)" } else { "(arm.armd_owner)" };
+            assert!(warning.contains(key), "{warning}");
+        } else {
+            assert!(!log.contains("Saved owner setting `legacy`"), "{log}");
+        }
         if data == "{malformed" {
             assert!(
                 log.contains(&format!("Malformed app config {}", config.display())),
