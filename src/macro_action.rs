@@ -293,22 +293,27 @@ impl MacroCtx {
     pub async fn phase(&self, phase: &str, progress: f32) -> Result<(), Stop> {
         self.check().await?;
         if self.is_executor() {
-            let _ = self.sup.hub().push_action_diag(
-                crate::rt_core::action_diag::ActionDiagPatch {
-                    action_id: self.id,
-                    kind: crate::rt_core::action_diag::ActionDiagKind::Phase {
-                        phase: crate::rt_core::action_diag::ShortLabel::new_truncated(phase),
-                        progress,
-                        iteration: None,
-                        error_px: None,
-                        at: Instant::now(),
-                    },
-                },
-            );
+            self.publish_executor_phase(phase, progress);
         } else {
             self.sup.inner().write().await.set_action_phase(self.id, phase, progress, None, None);
         }
         Ok(())
+    }
+
+    /// Report a phase after the caller's executor liveness or deadline check.
+    pub(crate) fn publish_executor_phase(&self, phase: &str, progress: f32) {
+        let _ = self.sup.hub().push_action_diag(
+            crate::rt_core::action_diag::ActionDiagPatch {
+                action_id: self.id,
+                kind: crate::rt_core::action_diag::ActionDiagKind::Phase {
+                    phase: crate::rt_core::action_diag::ShortLabel::new_truncated(phase),
+                    progress,
+                    iteration: None,
+                    error_px: None,
+                    at: Instant::now(),
+                },
+            },
+        );
     }
 
     /// FK of the commanded J1..J6 in `end_link` frame (0 lock on `OWNER_EXECUTOR`).

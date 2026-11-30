@@ -1378,3 +1378,116 @@ impl RecordingHoldDriver {
             .expect("driver must have recorded at least one write")
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_sequence_terminal_reports_phase_ms() {
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig {
+        collision: None,
+        ..ArmConfig::rebot_dm()
+    }));
+    sup.set_lease_enabled(false).await;
+    let sequence_id = {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions = INSPECT.to_vec();
+        inner.measured_positions = INSPECT.to_vec();
+        inner.target_positions = INSPECT.to_vec();
+        let stamp = inner.current_admission_stamp();
+        SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
+        inner.tick(DT);
+        armd::sequences::save(
+            &mut inner,
+            &json!({"name": "phase_ms", "steps": [{"type": "wait", "s": 0.04}]}),
+        )
+        .unwrap()
+        .0
+        .id
+    };
+    sup.start_dispatcher().unwrap();
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
+        .await
+        .unwrap();
+    handle.attach_external_reply_sink(Arc::new(|_, _| DeliveryDecision::Delivered));
+    let (terminal_tx, mut terminal_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = sup.test_subscribe_action_terminals(move |obs| {
+        if let Some(action) = &obs.action {
+            let _ = terminal_tx.send(action.clone());
+        }
+        true
+    });
+    sup.register_ws_connection(1).await.unwrap();
+    let mut stamp = sup.capture_admission_stamp();
+    stamp.connection_id = 1;
+    let snapshot = ActionSnapshot::capture(&sup, stamp, Instant::now() + DEFAULT_ACTION_DEADLINE)
+        .await
+        .unwrap();
+    let plan = armd::sequences::prepare_run_from_snapshot(
+        &snapshot,
+        &json!({"id": sequence_id, "repeat": 2}),
+        snapshot.owner.authority.epoch,
+        true,
+    )
+    .unwrap();
+    let (id, _) = armd::sequences::begin_executor(&sup, stamp, plan).await.unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(3), terminal_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.id, id);
+    assert_eq!(terminal.state, "done");
+    assert_eq!(
+        terminal.phase_ms.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["done", "start", "wait"],
+    );
+    assert_eq!(terminal.phase_ms["done"], 0);
+    assert!(terminal.phase_ms["wait"] >= 80, "{:?}", terminal.phase_ms);
+    handle.stop_and_join();
+}
+
+#[test]
+fn executor_sequence_phase_ms_closes_at_owner_cancellation() {
+    use armd::rt_core::action_diag::{ActionDiagKind, ActionDiagPatch, ShortLabel};
+
+    let (_publish, hub) = armd::rt_core::publish::state_channel(7);
+    let boot = Instant::now();
+    hub.set_boot_instant(boot);
+    let phase = |name, ms| {
+        hub.push_action_diag(ActionDiagPatch {
+            action_id: 1,
+            kind: ActionDiagKind::Phase {
+                phase: ShortLabel::new_truncated(name),
+                progress: 0.0,
+                iteration: None,
+                error_px: None,
+                at: boot + Duration::from_millis(ms),
+            },
+        })
+        .unwrap();
+    };
+    phase("wait", 12);
+    phase("wait", 16);
+    phase("pose", 22);
+    hub.record_action_terminal_cutoff_rt(1, Duration::from_millis(38));
+    phase("replay", 42);
+
+    let mut cancelled = serde_json::from_value::<armd::motion::ActionStatus>(json!({
+        "id": 1, "kind": "sequence", "state": "cancelled", "phase": "start",
+        "progress": 0.0, "started_at": 0.005, "finished_at": 0.038,
+    }))
+    .unwrap();
+    hub.seal_and_attach_action_diag_to_action(&mut cancelled);
+    assert_eq!(cancelled.phase.as_deref(), Some("pose"));
+    assert_eq!(
+        cancelled.phase_ms,
+        [("pose".into(), 16), ("start".into(), 7), ("wait".into(), 10)].into(),
+    );
+
+    hub.record_action_terminal_cutoff_rt(2, Duration::from_millis(20));
+    let mut before_first_step = serde_json::from_value::<armd::motion::ActionStatus>(json!({
+        "id": 2, "kind": "sequence", "state": "cancelled", "phase": "start",
+        "progress": 0.0, "started_at": 0.005, "finished_at": 0.020,
+    }))
+    .unwrap();
+    hub.seal_and_attach_action_diag_to_action(&mut before_first_step);
+    assert_eq!(before_first_step.phase_ms, [("start".into(), 15)].into());
+}

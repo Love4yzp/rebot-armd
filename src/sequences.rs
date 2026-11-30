@@ -1324,7 +1324,6 @@ async fn begin_executor_inner(
         if let Some((first_idx, first_step)) = plan.steps.first() {
             a.step_index = Some(*first_idx);
             a.step_type = Some(first_step.kind().into());
-            a.phase = Some(crate::model::HolderLabel::new(first_step.kind()));
         }
     });
     tracing::info!(
@@ -1474,9 +1473,8 @@ async fn run(
                     a.step_index = Some(*index);
                     a.step_type = Some(step.kind().into());
                     a.repeat_index = Some(r);
-                    a.phase = Some(crate::model::HolderLabel::new(step.kind()));
-                    a.progress = progress;
                 });
+                ctx.publish_executor_phase(step.kind(), progress);
             }
             current = Some(*index);
             if let Err(stop) = run_step(&ctx, &plan, step).await { return end(&ctx, Err(stop), current).await; }

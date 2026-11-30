@@ -118,14 +118,6 @@ fn merge_sequence_rich_fields(dst: &mut ActionStatus, src: &ActionStatus) {
     if src.step_type.is_some() {
         dst.step_type = src.step_type.clone();
     }
-    if dst.is_running() {
-        if src.phase.is_some() {
-            dst.phase = src.phase;
-        }
-        if src.progress > dst.progress {
-            dst.progress = src.progress;
-        }
-    }
     if dst.episodes.len() < src.episodes.len() {
         dst.episodes = src.episodes.clone();
     }
