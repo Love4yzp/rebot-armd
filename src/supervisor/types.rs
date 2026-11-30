@@ -172,8 +172,8 @@ pub struct UnloadSettle {
 /// (rad) over `following_error.persistence_ms` is blocked.
 pub const SERVO_BLOCKED_PROGRESS_RAD: f32 = 0.01;
 
-/// Shared workspace sweep FK allowance per control release.
-pub const MAX_KEEPOUT_EVALS_PER_TICK: usize = crate::chain::workspace_certificate::RELEASE_SWEEP_FK_CAP;
+/// Shared sweep ceiling when the active interval has an unresolved keep-out slot.
+pub const MAX_KEEPOUT_EVALS_PER_TICK: usize = crate::chain::KEEPOUT_SWEEP_FK_CAP;
 
 /// Most FK evaluations the keep-out sweep check may add for one joint-space trajectory;
 /// a path that needs more is WORKSPACE_VIOLATION.

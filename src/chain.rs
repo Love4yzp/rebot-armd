@@ -23,11 +23,14 @@ mod halfspace;
 mod reach;
 mod recovery;
 mod sweep;
+mod sweep_budget;
 pub use geometry::{ChainGeometry, JointGeometry};
 pub use recovery::{
     workspace_geometry_part, write_gc_exit_outside_workspace_message, write_workspace_depth,
     WorkspaceOutsideInfo, WorkspaceRecoveryDir,
 };
+pub(crate) use sweep_budget::SweepBudget;
+pub use sweep_budget::{BASE_SWEEP_FK_CAP, KEEPOUT_SWEEP_FK_CAP};
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     ApproachCertBinding, BridgeVerifyErr, CertCurveKind, CertIdentity, ReturnAdvice,

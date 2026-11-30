@@ -329,7 +329,8 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
         cfg.joint_tracking = Some(jt);
         cfg.limits[1].max_acceleration = 25.0;
 
-        // Subcase A: cand 0 enters the ceiling keep-out. Cand 1 escapes the floor only if the shared budget suffices.
+        // Subcase A: cand 0 enters the ceiling keep-out. The shared sweep must
+        // still have enough budget to admit the zero-lead floor retreat.
         {
             let mut cfg_a = cfg.clone();
             let ws = cfg_a.workspace.as_mut().unwrap();
@@ -371,30 +372,23 @@ fn t2_outside_start_two_cands_fresh_feedback_lead_and_fallback_no_return_unverif
             inner.end_release_cert_budget();
             assert_eq!(inner.release_cert_cells_used(), 0, "T2({case}/A): lead uses legacy sweep");
             assert_eq!(inner.release_raw_cert_cells_used(), 0, "T2({case}/A): evaluated cells");
-            let caps = inner.rt_workspace_caps();
-            if case == "110x7" {
-                assert!(
-                    !matches!(obs.safety_state, SafetyState::Fault(_)),
-                    "T2({case}/A): cand 1 must be admitted without fault, got {:?} ({:?})",
-                    obs.safety_state,
-                    obs.fault
-                );
-                assert_ne!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake), "T2({case}/A): {:?}", obs.fault);
-                assert!(!obs.fault.as_ref().is_some_and(|f| f.message.contains("return_unverified")), "T2({case}/A): {:?}", obs.fault);
-                let frames = written.lock().unwrap();
-                let issued = frames.chunks_exact(q0.len()).last().expect("tracking frame")[1].position;
-                assert!((issued - q_nom_next[1]).abs() < 1e-3,
-                    "T2({case}/A): zero-lead candidate expected {}, issued {issued}", q_nom_next[1]);
-                assert!((issued - q_lead_est[1]).abs() > 5e-3,
-                    "T2({case}/A): unsafe lead candidate was issued");
-            } else {
-                let fault = obs.fault.expect("tracking must refuse after spending the shared budget");
-                assert_eq!(fault.message, "Joint tracking output rejected: sweep_budget (tracking_lead)");
-                assert!(matches!(obs.safety_state, SafetyState::Fault(_)));
-                assert!((caps.parity_sweep_fks..=caps.parity_sweep_fks + caps.fallback_sweep_fks)
-                    .contains(&inner.tracking.last_tick_sweep_evals));
-                assert_eq!(inner.commanded_positions.as_slice(), &q0);
-            }
+            assert!(
+                !matches!(obs.safety_state, SafetyState::Fault(_)),
+                "T2({case}/A): cand 1 must be admitted without fault, got {:?} ({:?})",
+                obs.safety_state,
+                obs.fault
+            );
+            assert_ne!(obs.fault.as_ref().map(|f| f.code), Some(FaultCode::ServoNoBrake), "T2({case}/A): {:?}", obs.fault);
+            assert!(!obs.fault.as_ref().is_some_and(|f| f.message.contains("return_unverified")), "T2({case}/A): {:?}", obs.fault);
+            let frames = written.lock().unwrap();
+            let issued = frames.chunks_exact(q0.len()).last().expect("tracking frame")[1].position;
+            assert!((issued - q_nom_next[1]).abs() < 1e-3,
+                "T2({case}/A): zero-lead candidate expected {}, issued {issued}", q_nom_next[1]);
+            assert!((issued - q_lead_est[1]).abs() > 5e-3,
+                "T2({case}/A): unsafe lead candidate was issued");
+            let bisections = inner.tracking.last_tick_sweep_evals;
+            assert!(bisections <= armd::chain::KEEPOUT_SWEEP_FK_CAP);
+            eprintln!("T2({case}/A): admitted zero-lead candidate after {bisections} bisections");
         }
 
         // Subcase B: both lead candidates blocked -> same-tick braking fallback MUST succeed without ServoNoBrake.

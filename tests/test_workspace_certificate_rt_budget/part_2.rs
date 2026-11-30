@@ -72,6 +72,12 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         inner.target_positions = q0.to_vec();
         inner.prewarm_rt_buffers();
         let caps = inner.rt_workspace_caps();
+        let shared_ceiling = if k_boxes == 0 {
+            caps.parity_sweep_fks
+        } else {
+            armd::chain::KEEPOUT_SWEEP_FK_CAP
+        };
+        let combined_ceiling = shared_ceiling + caps.fallback_sweep_fks;
 
         let mut samples_inside = Vec::new();
         let mut samples_outside = Vec::new();
@@ -88,7 +94,7 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
             let obs = inner.tick(0.02);
             inner.end_release_cert_budget();
             samples_inside.push(inner.tracking.last_tick_sweep_evals);
-            assert!(inner.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks + caps.fallback_sweep_fks);
+            assert!(inner.tracking.last_tick_sweep_evals <= combined_ceiling);
             if matches!(obs.safety_state, SafetyState::Fault(_)) {
                 eprintln!("V3({label}) inside fault at tick {}: {:?}", samples_inside.len(), obs.fault);
                 break;
@@ -122,7 +128,7 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
             let obs = inner2.tick(0.02);
             inner2.end_release_cert_budget();
             samples_outside.push(inner2.tracking.last_tick_sweep_evals);
-            assert!(inner2.tracking.last_tick_sweep_evals <= caps.parity_sweep_fks + caps.fallback_sweep_fks);
+            assert!(inner2.tracking.last_tick_sweep_evals <= combined_ceiling);
             if matches!(obs.safety_state, SafetyState::Fault(_)) {
                 let fault = obs.fault.expect("outside replay fault detail");
                 assert!(fault.message.contains("sweep_budget"), "V3({label}): {fault:?}");
@@ -150,7 +156,7 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         let b24_plus = samples.iter().filter(|&&v| v > 23).count();
         println!(
             "V3_SWEEP_HIST ({label}, cap={}): ticks={n} (in={}, out={}) min={min_v} p50={p50} p95={p95} p99={p99} max={max_v} (max_in={max_in}, max_out={max_out}) | buckets [0]={b0} [1..4]={b1_4} [5..10]={b5_10} [11..16]={b11_16} [17..23]={b17_23} [24+]={b24_plus}",
-            caps.parity_sweep_fks,
+            shared_ceiling,
             samples_inside.len(),
             samples_outside.len(),
         );
@@ -173,9 +179,8 @@ fn v3_near_boundary_sim_replay_last_tick_sweep_evals_histogram() {
         }
         assert!(max_out > 0, "V3({label}): outside recovery exercises legacy bisection");
         assert!(
-            p99 <= caps.parity_sweep_fks + caps.fallback_sweep_fks,
-            "V3({label}): p99={p99} exceeded combined bisection cap {}",
-            caps.parity_sweep_fks + caps.fallback_sweep_fks
+            p99 <= combined_ceiling,
+            "V3({label}): p99={p99} exceeded combined bisection cap {combined_ceiling}"
         );
     }
 }

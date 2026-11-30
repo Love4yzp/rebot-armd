@@ -344,8 +344,8 @@ impl RtCertBudget {
     }
 }
 
-/// Shared bisection FK cap per release, for both control owners.
-pub const RELEASE_SWEEP_FK_CAP: usize = 16;
+/// Shared bisection FK cap per release when no active interval needs a keep-out check.
+pub const RELEASE_SWEEP_FK_CAP: usize = super::BASE_SWEEP_FK_CAP;
 
 /// Per-revision RT workspace caps derived from `(total_slots, arm_dof)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,9 +358,9 @@ pub struct RtWorkspaceCaps {
     pub lead_cert_cells: usize,
     /// Zero certificate cells for braking fallback, which uses the legacy sweep.
     pub fallback_cert_cells: usize,
-    /// Shared bisection FK cap per release.
+    /// Shared bisection FK cap without an unresolved keep-out slot.
     pub parity_sweep_fks: usize,
-    /// The full parity budget available to servo or lead before braking.
+    /// The parity budget available to servo or lead without an unresolved keep-out slot.
     pub lead_sweep_fks: usize,
     /// Additional bisections reserved for braking when lead uses the shared pool.
     pub fallback_sweep_fks: usize,
@@ -403,6 +403,7 @@ pub struct RtReleaseWsBudget {
     pub lead: RtCertBudget,
     pub fallback: RtCertBudget,
     pub parity_sweep_fks: u16,
+    /// Remaining shared bisections at the keep-out ceiling. The active interval may impose a lower cap.
     pub shared_sweep_rem: u16,
     pub fallback_reserve_rem: u16,
     pub sweep_used: u16,
@@ -424,7 +425,7 @@ impl RtReleaseWsBudget {
             lead: RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof),
             fallback: RtCertBudget::for_cells(caps.fallback_cert_cells, caps.total_slots, caps.arm_dof),
             parity_sweep_fks: cap_u16(caps.parity_sweep_fks),
-            shared_sweep_rem: cap_u16(caps.parity_sweep_fks),
+            shared_sweep_rem: super::KEEPOUT_SWEEP_FK_CAP as u16,
             fallback_reserve_rem: cap_u16(caps.fallback_sweep_fks),
             sweep_used: 0,
         }
@@ -435,8 +436,7 @@ impl RtReleaseWsBudget {
     pub(crate) fn tighten_sweep_caps(&mut self, caps: RtWorkspaceCaps) {
         let reduction = self.parity_sweep_fks.saturating_sub(caps.parity_sweep_fks as u16);
         self.parity_sweep_fks -= reduction;
-        self.shared_sweep_rem = self.shared_sweep_rem.saturating_sub(reduction);
-        let shared_used = self.parity_sweep_fks - self.shared_sweep_rem;
+        let shared_used = super::KEEPOUT_SWEEP_FK_CAP as u16 - self.shared_sweep_rem;
         let reserve_used = self.sweep_used.saturating_sub(shared_used);
         let reserve_available = (caps.fallback_sweep_fks as u16).saturating_sub(reserve_used);
         self.fallback_reserve_rem = self.fallback_reserve_rem.min(reserve_available);

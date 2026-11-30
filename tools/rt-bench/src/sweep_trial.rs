@@ -1,7 +1,6 @@
 use super::{counted, pace_next, summarize, Cli, Fixture, ReleasePriority, StatsUs};
 use armd::chain::{
-    EvalBufs, RtCertBudget, RtReleaseWsBudget, RtWorkspaceCaps, WorkspaceEvaluator,
-    WorkspaceFailureKindRt,
+    EvalBufs, RtCertBudget, RtWorkspaceCaps, WorkspaceEvaluator, WorkspaceFailureKindRt,
 };
 use armd::SupervisorInner;
 use serde::Serialize;
@@ -49,13 +48,9 @@ impl Grazing<'_> {
         bufs: &mut EvalBufs,
         min_depths: &mut [f64],
     ) -> [f64; 2] {
-        let budget = RtReleaseWsBudget::for_caps(caps);
-        let cap = usize::from(budget.parity_sweep_fks);
+        let cap = caps.parity_sweep_fks;
         let mut times = [0.0; 2];
-        for (available, elapsed) in [budget.shared_sweep_rem, budget.fallback_reserve_rem]
-            .into_iter()
-            .zip(&mut times)
-        {
+        for (available, elapsed) in [cap, caps.fallback_sweep_fks].into_iter().zip(&mut times) {
             let started = Instant::now();
             let eval = WorkspaceEvaluator::new_with_tcp_in(
                 &model.model,
@@ -65,7 +60,7 @@ impl Grazing<'_> {
                 bufs,
             );
             min_depths.copy_from_slice(self.depths);
-            let mut remaining = usize::from(available);
+            let mut remaining = available;
             let before = EvalBufs::rt_fk_eval_count();
             let result = SupervisorInner::test_rt_step_cert_or_sweep(
                 &eval,
@@ -92,10 +87,7 @@ impl Grazing<'_> {
                 model.name
             );
             assert_eq!(remaining, 0);
-            assert_eq!(
-                EvalBufs::rt_fk_eval_count() - before,
-                1 + usize::from(available)
-            );
+            assert_eq!(EvalBufs::rt_fk_eval_count() - before, 1 + available);
             assert_eq!(
                 min_depths, self.depths,
                 "refusal must preserve caller depths"

@@ -1333,10 +1333,12 @@ fn tracking_park_keepout_ramp_and_fallback_persist_escape_depths() {
 
         let limits = inner.active_tracking_limits(DT, 1.0);
         // Step outward over 6 ticks (escaping > 5 mm while still inside the 30 mm deep keep-out).
+        let mut max_bisections = 0;
         for _ in 0..6 {
             let out = inner
                 .compute_lead_ramp_out(DT, &limits, true)
                 .expect("park keep-out escape step must succeed");
+            max_bisections = max_bisections.max(out.sweep_evals_used);
             assert!(
                 out.ws_keepout_min_depths.is_some(),
                 "park keep-out ramp must produce revision-tagged ws_keepout_min_depths"
@@ -1349,6 +1351,8 @@ fn tracking_park_keepout_ramp_and_fallback_persist_escape_depths() {
                 out.ws_keepout_min_depths,
             );
         }
+        assert!((17..=64).contains(&max_bisections));
+        eprintln!("Park keep-out ramp: max bisections={max_bisections}");
         assert!(inner.tracking.ws_keepout_min_depths.is_some());
 
         // Reverse back toward the keep-out (deeper than `last_pos`, still shallower than tick 0).

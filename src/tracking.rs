@@ -4,6 +4,8 @@
 //! and physical driver output (`q_out`) distinct. Tracking applies once at the
 //! ordinary driver output boundary, before joint-zero conversion.
 
+mod ramp_out;
+
 use serde::{Deserialize, Serialize};
 
 /// Maximum allowed position-lead lag constant (s).
@@ -1628,8 +1630,8 @@ impl crate::supervisor::SupervisorInner {
         jt: &JointTrackingConfig,
         active_limits: &[crate::model::JointLimit],
     ) -> Result<TrackingOutput, TrackingReject> {
-        let mut budget = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
-        self.compute_position_lead_output_with_limits_and_budget(dt, jt, active_limits, &mut budget)
+        let mut budget = crate::chain::SweepBudget::release(0, 0, crate::chain::BASE_SWEEP_FK_CAP);
+        self.compute_position_lead_output_budgeted(dt, jt, active_limits, &mut budget)
     }
 
     fn tracking_reject_rt_to_alloc(
@@ -1673,11 +1675,21 @@ impl crate::supervisor::SupervisorInner {
         active_limits: &[crate::model::JointLimit],
         budget: &mut usize,
     ) -> Result<TrackingOutput, TrackingReject> {
+        let mut sweep = crate::chain::SweepBudget::fixed(*budget, crate::chain::BASE_SWEEP_FK_CAP);
+        let result = self.compute_position_lead_output_budgeted(dt, jt, active_limits, &mut sweep);
+        *budget -= sweep.charged();
+        result
+    }
+
+    fn compute_position_lead_output_budgeted(
+        &self, dt: f64, jt: &JointTrackingConfig, active_limits: &[crate::model::JointLimit],
+        budget: &mut crate::chain::SweepBudget,
+    ) -> Result<TrackingOutput, TrackingReject> {
         let mut bufs = crate::chain::EvalBufs::default();
         let caps = self.rt_workspace_caps();
         let mut cert_budget = crate::chain::RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof);
         let out = match self.compute_position_lead_output_inline_with_bufs(
-            dt, jt, false, active_limits, budget, crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK, &mut cert_budget, &mut bufs,
+            dt, jt, false, active_limits, budget, &mut cert_budget, &mut bufs,
         ) {
             Ok(out) => out,
             Err(err) => return Err(self.tracking_reject_rt_to_alloc(err, &mut bufs)),
@@ -1711,24 +1723,20 @@ impl crate::supervisor::SupervisorInner {
         dt: f64,
         zero_lead: bool,
         active_limits: &[crate::model::JointLimit],
-        budget: &mut usize,
     ) -> Result<TrackingOutputInline, TrackingRejectRt> {
         if self.config.joint_tracking.is_none() {
             return Err(TrackingRejectRt::joint_limit_str("joint tracking config missing"));
         }
         let mut cert_budget = self.take_lead_cert_budget();
-        let (lead_sweep_start, max_sweep) = self.take_lead_sweep_budget(*budget);
-        let mut lead_sweep_rem = lead_sweep_start;
+        let mut lead_sweep = self.take_sweep_budget(false);
         let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
         let jt = self.config.joint_tracking.as_ref().unwrap();
         let res = self.compute_position_lead_output_inline_with_bufs(
-            dt, jt, zero_lead, active_limits, &mut lead_sweep_rem, max_sweep, &mut cert_budget, &mut bufs,
+            dt, jt, zero_lead, active_limits, &mut lead_sweep, &mut cert_budget, &mut bufs,
         );
         self.ws_eval_bufs = bufs;
         self.put_lead_cert_budget(cert_budget);
-        let used = lead_sweep_start.saturating_sub(lead_sweep_rem);
-        self.record_sweep_bisections(used);
-        *budget = budget.saturating_sub(used);
+        self.record_sweep_bisections(&lead_sweep, false);
         res
     }
 
@@ -1739,8 +1747,7 @@ impl crate::supervisor::SupervisorInner {
         jt: &JointTrackingConfig,
         zero_lead: bool,
         active_limits: &[crate::model::JointLimit],
-        budget: &mut usize,
-        max_sweep_budget: usize,
+        budget: &mut crate::chain::SweepBudget,
         cert_budget: &mut crate::chain::RtCertBudget,
         bufs: &mut crate::chain::EvalBufs,
     ) -> Result<TrackingOutputInline, TrackingRejectRt> {
@@ -2030,7 +2037,7 @@ impl crate::supervisor::SupervisorInner {
         candidates[cand_len] = (0.0, shaped(&zero_target[..dof]));
         cand_len += 1;
         let mut last_err: Option<TrackingRejectRt> = None;
-        let budget_start = *budget;
+        let budget_start = budget.charged();
         let lead_tried = cand_len > 1;
 
         // 5. Evaluate candidates reusing caller's `bufs` (`self.ws_eval_bufs`, 0 heap allocs on RT).
@@ -2180,7 +2187,7 @@ impl crate::supervisor::SupervisorInner {
                         _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
                     }
                     if let Err(f) = Self::rt_step_cert_or_sweep(
-                        eval, prev_q, &q_cand[..dof], budget, max_sweep_budget, cert_budget, "tracking_lead", bufs,
+                        eval, prev_q, &q_cand[..dof], budget, cert_budget, "tracking_lead", bufs,
                     ) {
                         if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
                         continue 'cand;
@@ -2197,7 +2204,7 @@ impl crate::supervisor::SupervisorInner {
                         bufs.scratch_c0.copy_within(2 * n..3 * n, 0);
                         eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                         if let Err(f) = Self::rt_step_cert_or_sweep(
-                            eval, &self.measured_positions, &q_cand[..dof], budget, max_sweep_budget, cert_budget, "tracking_lead", bufs,
+                            eval, &self.measured_positions, &q_cand[..dof], budget, cert_budget, "tracking_lead", bufs,
                         ) {
                             if is_final_cand { last_err = Some(TrackingRejectRt::Workspace(f)); }
                             continue 'cand;
@@ -2216,7 +2223,7 @@ impl crate::supervisor::SupervisorInner {
                     dof,
                     multiplier: m,
                     withdrawn: lead_tried && m == 0.0,
-                    sweep_evals_used: budget_start.saturating_sub(*budget),
+                    sweep_evals_used: budget.charged() - budget_start,
                     ws_min_depths_rev: committed_ws_min_d,
                     ws_keepout_min_depths_rev: None,
                 });
@@ -2238,7 +2245,6 @@ impl crate::supervisor::SupervisorInner {
         dt: f64,
         active_limits: &[crate::model::JointLimit],
         keepout_only: bool,
-        budget: &mut usize,
     ) -> Result<TrackingOutputInline, TrackingRejectRt> {
         use std::time::Duration;
         use crate::chain::WorkspaceEvaluator;
@@ -2352,8 +2358,7 @@ impl crate::supervisor::SupervisorInner {
             q_next[j] = q_final;
         }
 
-        let (lead_sweep_start, max_sweep) = self.take_lead_sweep_budget(*budget);
-        let mut lead_sweep_rem = lead_sweep_start;
+        let mut lead_sweep = self.take_sweep_budget(false);
         let mut cert_budget = self.take_lead_cert_budget();
         let mut committed_ws_min_d = None;
         let mut committed_keepout_min_d = None;
@@ -2400,7 +2405,7 @@ impl crate::supervisor::SupervisorInner {
                     _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
                 }
                 Self::rt_step_cert_or_sweep(
-                    &eval, prev_q, &q_next[..dof], &mut lead_sweep_rem, max_sweep, &mut cert_budget, "tracking_ramp_out", &mut bufs,
+                    &eval, prev_q, &q_next[..dof], &mut lead_sweep, &mut cert_budget, "tracking_ramp_out", &mut bufs,
                 )
                 .map_err(TrackingRejectRt::Workspace)?;
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
@@ -2409,7 +2414,7 @@ impl crate::supervisor::SupervisorInner {
                         .map_err(TrackingRejectRt::Workspace)?;
                     eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
                     Self::rt_step_cert_or_sweep(
-                        &eval, &self.measured_positions, &q_next[..dof], &mut lead_sweep_rem, max_sweep, &mut cert_budget, "tracking_ramp_out", &mut bufs,
+                        &eval, &self.measured_positions, &q_next[..dof], &mut lead_sweep, &mut cert_budget, "tracking_ramp_out", &mut bufs,
                     )
                     .map_err(TrackingRejectRt::Workspace)?;
                 }
@@ -2425,9 +2430,7 @@ impl crate::supervisor::SupervisorInner {
         })();
         self.ws_eval_bufs = bufs;
         self.put_lead_cert_budget(cert_budget);
-        let used = lead_sweep_start.saturating_sub(lead_sweep_rem);
-        self.record_sweep_bisections(used);
-        *budget = budget.saturating_sub(used);
+        self.record_sweep_bisections(&lead_sweep, false);
         ws_res?;
         let mut v_out = [0.0_f32; MAX_DOF];
         for i in 0..dof {
@@ -2439,196 +2442,9 @@ impl crate::supervisor::SupervisorInner {
             dof,
             multiplier: 0.0,
             withdrawn: false,
-            sweep_evals_used: used,
+            sweep_evals_used: lead_sweep.charged(),
             ws_min_depths_rev: committed_ws_min_d,
             ws_keepout_min_depths_rev: committed_keepout_min_d,
-        })
-    }
-
-    /// Ramp residual tracking lead smoothly from `last_issued_positions` to nominal
-    /// `commanded_positions` during an ownership handover (park, torque hold, or moving
-    /// lease handover) so active lead is never dropped in a single 20 ms step.
-    ///
-    /// Standalone validation retains the legacy 64-split allowance. The release
-    /// paths call the budgeted variants with their shared per-release cap.
-    pub fn compute_lead_ramp_out(
-        &self,
-        dt: f64,
-        active_limits: &[crate::model::JointLimit],
-        keepout_only: bool,
-    ) -> Result<TrackingOutput, TrackingReject> {
-        let mut budget = 64;
-        self.compute_lead_ramp_out_with_budget(dt, active_limits, keepout_only, &mut budget)
-    }
-
-    pub fn compute_lead_ramp_out_with_budget(
-        &self,
-        dt: f64,
-        active_limits: &[crate::model::JointLimit],
-        keepout_only: bool,
-        budget: &mut usize,
-    ) -> Result<TrackingOutput, TrackingReject> {
-        use std::time::Duration;
-        use crate::chain::WorkspaceEvaluator;
-        use crate::safety::SafetyError;
-        let max_sweep = (*budget).max(crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK);
-
-        let dof = self.config.dof;
-        if !dt.is_finite()
-            || dt <= 0.0
-            || active_limits.len() != dof
-            || self.commanded_positions.len() != dof
-            || !self.commanded_positions.iter().all(|q| q.is_finite())
-        {
-            return Err(TrackingReject::JointLimit("invalid nominal state or dt for lead ramp-out".into()));
-        }
-
-        let arm_indices = self.config.arm_joints();
-        let fresh_meas = self.hardware_feedback_fresh(Duration::from_millis(100))
-            && self.measured_positions.len() == dof
-            && self.measured_positions.iter().all(|q| q.is_finite());
-
-        let Some(prev_q) = self.tracking.last_issued_positions.as_deref().filter(|v| v.len() == dof) else {
-            return Err(TrackingReject::JointLimit("cannot ramp lead out without prior issued output".into()));
-        };
-        let prev_v = self.tracking.last_issued_velocities.as_deref().filter(|v| v.len() == dof);
-
-        let mut q_next = self.commanded_positions.clone();
-        for &j in arm_indices.iter() {
-            let lim = &active_limits[j];
-            let pq = prev_q[j];
-            let pv = prev_v.map_or(0.0, |v| v[j]);
-            let qd = self.commanded_positions[j].clamp(lim.min_position, lim.max_position);
-            let stepped = if (qd - pq).abs() <= 1e-6 && pv.abs() <= lim.max_acceleration * dt as f32 {
-                qd
-            } else {
-                let Some((q_s, _, _)) = Self::bounded_servo_step(pq, qd, pv, dt, lim) else {
-                    return Err(TrackingReject::JointLimit(format!(
-                        "joint {} lead ramp-out infeasible from {pq:.4} toward {qd:.4}",
-                        j + 1
-                    )));
-                };
-                q_s
-            };
-            let mut q_final = stepped;
-            if let Some(h) = self.torque_guard.hold {
-                if h.joint == j {
-                    // Never advance farther into the torque-held direction while ramping out.
-                    if (q_final - pq) * h.sign > 1e-6 {
-                        q_final = pq;
-                    }
-                    if (pq - h.hold_q) * h.sign <= 1e-6 && (q_final - h.hold_q) * h.sign > 1e-5 {
-                        q_final = h.hold_q;
-                    }
-                    // Recheck both velocity and acceleration after torque-hold clamping.
-                    let v_final = (f64::from(q_final) - f64::from(pq)) / dt;
-                    let v_prev_j = prev_v.map_or(0.0, |pv| f64::from(pv[j]));
-                    let a_final = (v_final - v_prev_j) / dt;
-                    if !v_final.is_finite()
-                        || v_final.abs() > f64::from(lim.max_velocity) + 1e-4
-                        || !a_final.is_finite()
-                        || a_final.abs() > f64::from(lim.max_acceleration) + 1e-3
-                    {
-                        return Err(TrackingReject::JointLimit(format!(
-                            "joint {} torque-hold ramp-out dynamics exceeded (v={v_final:.3}/{:.3}, a={a_final:.3}/{:.3})",
-                            j + 1,
-                            lim.max_velocity,
-                            lim.max_acceleration
-                        )));
-                    }
-                }
-            }
-            let in_streaming = self.servo_target.is_some() || self.servo_stream_active;
-            if in_streaming && fresh_meas {
-                let stream_lead = self.config.servo_max_lead_rad;
-                let meas = self.measured_positions[j];
-                let advancing_pos = q_final > pq + 1e-6;
-                let advancing_neg = q_final < pq - 1e-6;
-                if (advancing_pos && q_final > meas + stream_lead + 1e-5)
-                    || (advancing_neg && q_final < meas - stream_lead - 1e-5)
-                {
-                    return Err(TrackingReject::JointLimit(format!(
-                        "joint {} ramp-out candidate {q_final:.4} rad exceeds streaming measured-lead allowance around {meas:.4}",
-                        j + 1
-                    )));
-                }
-            }
-            q_next[j] = q_final;
-        }
-
-        let budget_start = *budget;
-        let mut committed_ws_min_d = None;
-        let mut committed_keepout_min_d = None;
-        if let Some((ws, cam)) = self.workspace_policy() {
-            let mut tmp_bufs = crate::chain::EvalBufs::default();
-            let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
-                &self.config.arm_model, ws, cam, self.config.tcp_offset, &mut tmp_bufs, keepout_only,
-            );
-            let mut c_prev = eval.alloc_buf();
-            eval.eval_into(prev_q, &mut c_prev, "tracking_ramp_out")
-                .map_err(|f| TrackingReject::Workspace(SafetyError::from_workspace(f)))?;
-            let cached_depths = if keepout_only {
-                &self.tracking.ws_keepout_min_depths
-            } else {
-                &self.tracking.ws_min_depths
-            };
-            let mut local_min_d = match cached_depths {
-                Some((rev, md))
-                    if *rev == self.workspace_revision
-                        && md.as_slice().len() == eval.total_slots =>
-                {
-                    md.clone()
-                }
-                _ => eval.init_min_depths(&c_prev),
-            };
-            if let Err((_, f)) = eval.sweep_linear_step(
-                prev_q,
-                &q_next,
-                &c_prev,
-                &mut local_min_d,
-                budget,
-                max_sweep,
-                "tracking_ramp_out",
-                "tracking_ramp_out",
-            ) {
-                return Err(TrackingReject::Workspace(SafetyError::from_workspace(f)));
-            }
-            if fresh_meas {
-                let mut c_meas = eval.alloc_buf();
-                eval.eval_into(&self.measured_positions, &mut c_meas, "tracking_ramp_out")
-                    .map_err(|f| TrackingReject::Workspace(SafetyError::from_workspace(f)))?;
-                let mut local_meas_min_d = eval.init_min_depths(&c_meas);
-                if let Err((_, f)) = eval.sweep_linear_step(
-                    &self.measured_positions,
-                    &q_next,
-                    &c_meas,
-                    &mut local_meas_min_d,
-                    budget,
-                    max_sweep,
-                    "tracking_ramp_out",
-                    "tracking_ramp_out",
-                ) {
-                    return Err(TrackingReject::Workspace(SafetyError::from_workspace(f)));
-                }
-            }
-            if keepout_only {
-                committed_keepout_min_d = Some((self.workspace_revision, local_min_d));
-            } else {
-                committed_ws_min_d = Some((self.workspace_revision, local_min_d));
-            }
-        }
-
-        let v_out: Vec<f32> = (0..dof)
-            .map(|i| ((f64::from(q_next[i]) - f64::from(prev_q[i])) / dt) as f32)
-            .collect();
-        Ok(TrackingOutput {
-            positions: q_next,
-            velocities: v_out,
-            multiplier: 0.0,
-            withdrawn: false,
-            sweep_evals_used: budget_start.saturating_sub(*budget),
-            ws_min_depths: committed_ws_min_d,
-            ws_keepout_min_depths: committed_keepout_min_d,
         })
     }
 
@@ -2650,7 +2466,7 @@ impl crate::supervisor::SupervisorInner {
         budget: &mut usize,
     ) -> Option<Option<(u64, crate::kinematics::SlotBuf)>> {
         use crate::chain::WorkspaceEvaluator;
-        use crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+        use crate::chain::BASE_SWEEP_FK_CAP as MAX_KEEPOUT_EVALS_PER_TICK;
 
         let dof = self.config.dof;
         if !fresh_meas
@@ -2901,7 +2717,6 @@ impl crate::supervisor::SupervisorInner {
         &mut self,
         ramp: FallbackRamp,
         dt: f64,
-        budget: &mut usize,
     ) -> PendingFallbackInline {
         use crate::model::MAX_MOTION_DOF as MAX_DOF;
 
@@ -2918,8 +2733,7 @@ impl crate::supervisor::SupervisorInner {
             && self.measured_positions.iter().all(|q| q.is_finite());
 
         let mut cert_budget = self.take_fallback_cert_budget();
-        let (fb_sweep_start, max_sweep) = self.take_fallback_sweep_budget(*budget);
-        let mut fb_sweep_rem = fb_sweep_start;
+        let mut fallback_sweep = self.take_sweep_budget(true);
         let (depths, other_depths) = if ramp.keepout_only {
             (&self.tracking.ws_keepout_min_depths, &self.tracking.ws_min_depths)
         } else {
@@ -2952,13 +2766,11 @@ impl crate::supervisor::SupervisorInner {
         let step = self.tracking_fallback_step_inline_with_bufs(
             has_prev_q.then(|| &prev_q_arr[..dof]), &prev_v_arr[..dof], depths.as_ref(),
             &ramp.hold, ramp.keepout_only, dt, ramp.limits.as_slice(), fresh_meas,
-            &mut fb_sweep_rem, max_sweep, &mut cert_budget, &mut bufs,
+            &mut fallback_sweep, &mut cert_budget, &mut bufs,
         );
         self.ws_eval_bufs = bufs;
         self.put_fallback_cert_budget(cert_budget);
-        let used = fb_sweep_start.saturating_sub(fb_sweep_rem);
-        self.record_sweep_bisections(used);
-        *budget = budget.saturating_sub(used);
+        self.record_sweep_bisections(&fallback_sweep, true);
         PendingFallbackInline { step, ramp, other_depths_rev }
     }
 
@@ -2973,8 +2785,7 @@ impl crate::supervisor::SupervisorInner {
         dt: f64,
         active_limits: &[crate::model::JointLimit],
         fresh_meas: bool,
-        budget: &mut usize,
-        max_sweep_budget: usize,
+        budget: &mut crate::chain::SweepBudget,
         cert_budget: &mut crate::chain::RtCertBudget,
         bufs: &mut crate::chain::EvalBufs,
     ) -> Result<ValidatedFallbackInline, FallbackStepErr> {
@@ -3004,7 +2815,7 @@ impl crate::supervisor::SupervisorInner {
             }
             let ws = self.fallback_workspace_check_inline_cert(
                 None, prev_ws_min_depths, q_hold, keepout_only, true,
-                budget, max_sweep_budget, cert_budget, bufs, &mut prev_eval_done, &mut meas_eval_done,
+                budget, cert_budget, bufs, &mut prev_eval_done, &mut meas_eval_done,
             )?;
             let mut positions = [0.0_f32; MAX_DOF];
             positions[..dof].copy_from_slice(q_hold);
@@ -3054,7 +2865,7 @@ impl crate::supervisor::SupervisorInner {
             let check_meas = fresh_meas && (moves || !brake_only);
             match self.fallback_workspace_check_inline_cert(
                 Some(pq), prev_ws_min_depths, &q_c[..dof], keepout_only, check_meas,
-                budget, max_sweep_budget, cert_budget, bufs, &mut prev_eval_done, &mut meas_eval_done,
+                budget, cert_budget, bufs, &mut prev_eval_done, &mut meas_eval_done,
             ) {
                 Ok(ws) => {
                     let mut velocities = [0.0_f32; MAX_DOF];
@@ -3107,7 +2918,7 @@ impl crate::supervisor::SupervisorInner {
     #[allow(clippy::too_many_arguments)]
     fn fallback_workspace_check_inline_cert(
         &self, prev: Option<&[f32]>, prev_depths: Option<&(u64, crate::kinematics::SlotBuf)>,
-        q: &[f32], keepout_only: bool, fresh_meas: bool, budget: &mut usize, max_sweep_budget: usize,
+        q: &[f32], keepout_only: bool, fresh_meas: bool, budget: &mut crate::chain::SweepBudget,
         cert_budget: &mut crate::chain::RtCertBudget, bufs: &mut crate::chain::EvalBufs,
         prev_eval_done: &mut bool, meas_eval_done: &mut bool,
     ) -> Result<Option<(u64, usize)>, FallbackStepErr> {
@@ -3146,7 +2957,7 @@ impl crate::supervisor::SupervisorInner {
                     Some((rev, md)) if *rev == self.workspace_revision && md.as_slice().len() == n => bufs.scratch_cand_min_d[..n].copy_from_slice(md.as_slice()),
                     _ => eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d),
                 }
-                Self::rt_step_cert_or_sweep(&eval, pq, q, budget, max_sweep_budget, cert_budget, "tracking_fallback", bufs)
+                Self::rt_step_cert_or_sweep(&eval, pq, q, budget, cert_budget, "tracking_fallback", bufs)
                     .map_err(FallbackStepErr::WorkspaceStepViolation)?;
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
                 committed = Some((self.workspace_revision, n));
@@ -3159,7 +2970,7 @@ impl crate::supervisor::SupervisorInner {
             }
             bufs.scratch_c0.copy_within(2 * n..3 * n, 0);
             eval.init_min_depths_slice(&bufs.scratch_c0, &mut bufs.scratch_cand_min_d);
-            Self::rt_step_cert_or_sweep(&eval, &self.measured_positions, q, budget, max_sweep_budget, cert_budget, "tracking_fallback", bufs)
+            Self::rt_step_cert_or_sweep(&eval, &self.measured_positions, q, budget, cert_budget, "tracking_fallback", bufs)
                 .map_err(FallbackStepErr::WorkspaceMeasuredSweepViolation)?;
             if committed.is_none() {
                 bufs.tracking_staged_ws[..n].copy_from_slice(&bufs.scratch_cand_min_d[..n]);
@@ -3215,7 +3026,7 @@ impl crate::supervisor::SupervisorInner {
         budget: &mut usize,
     ) -> Result<Option<(u64, crate::kinematics::SlotBuf)>, String> {
         use crate::chain::WorkspaceEvaluator;
-        use crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+        use crate::chain::BASE_SWEEP_FK_CAP as MAX_KEEPOUT_EVALS_PER_TICK;
         let Some((ws_full, cam)) = self.workspace_policy() else { return Ok(None) };
         let mut tmp_bufs = crate::chain::EvalBufs::default();
         let eval = WorkspaceEvaluator::new_with_tcp_in_mode(
@@ -3254,7 +3065,7 @@ impl crate::supervisor::SupervisorInner {
         q_hold: &[f32],
         fresh_meas: bool,
     ) -> bool {
-        let mut budget = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+        let mut budget = crate::chain::BASE_SWEEP_FK_CAP;
         self.validate_fallback_hold_with_budget(prev_confirmed, q_hold, fresh_meas, &mut budget)
     }
 

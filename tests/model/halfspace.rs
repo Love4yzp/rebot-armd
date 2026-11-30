@@ -107,6 +107,49 @@ fn directional_bound_contains_dense_fk_samples() {
 }
 
 #[test]
+fn planar_two_joint_bound_matches_outstretched_curvature() {
+    let xml = r#"<robot name="planar-two-link">
+        <link name="base"/><link name="first"/><link name="second"/><link name="tip"/>
+        <joint name="shoulder" type="continuous"><parent link="base"/><child link="first"/><axis xyz="0 0 1"/></joint>
+        <joint name="elbow" type="continuous"><parent link="first"/><child link="second"/><origin xyz="0.5 0 0"/><axis xyz="0 0 1"/></joint>
+        <joint name="tool" type="fixed"><parent link="second"/><child link="tip"/><origin xyz="0.25 0 0"/></joint>
+        </robot>"#;
+    let spec = ChainSpec {
+        base_link: "base".into(),
+        tip_link: "tip".into(),
+        tip_rpy_rad: [0.0; 3],
+        canonical_end_frame: false,
+        joints: ["shoulder", "elbow"].map(|name| ChainJointSpec {
+            urdf_joint: name.into(),
+            sign: 1.0,
+            offset_rad: 0.0,
+        }).into(),
+    };
+    let model = ArmModel::Chain(KinematicChain::from_urdf_str(xml, &spec).unwrap().into());
+    let mut ws = policy();
+    ws.check_points_end_m.clear();
+    let cam = CameraMount::default();
+    let eval = WorkspaceEvaluator::new(&model, &ws, &cam);
+    let a = [-0.015_f32, -0.01];
+    let b = a.map(|angle| -angle);
+    let bound = LinearStep::new(&a, &b, 2).geometry_bound(&eval, 0, 1.0).unwrap();
+    let [d1, d2] = std::array::from_fn(|j| f64::from(b[j]) - f64::from(a[j]));
+    let exact = 0.5 * d1.powi(2) + 0.25 * (d1 + d2).powi(2);
+    assert!((exact..exact + 1e-10).contains(&bound.curvature), "{exact} vs {}", bound.curvature);
+
+    let face = 4;
+    let peak = bound.peak(-clearances(&eval, &a).as_slice()[face], -clearances(&eval, &b).as_slice()[face]);
+    let mut maximum = f64::NEG_INFINITY;
+    for i in 0..=256 {
+        let u = i as f32 / 256.0;
+        let q = std::array::from_fn::<_, 2, _>(|j| a[j] + u * (b[j] - a[j]));
+        maximum = maximum.max(-clearances(&eval, &q).as_slice()[face] - peak);
+    }
+    assert!((-1e-5..=0.0).contains(&maximum), "max(true depth - bound)={maximum:e}");
+    eprintln!("planar 2R: 257 samples, max(true depth - bound)={maximum:e} m");
+}
+
+#[test]
 fn distal_reach_and_proximal_travel_include_both_gains() {
     let model = corrected_model();
     let a = [0.0; 6];
@@ -213,6 +256,7 @@ fn keepout_retreat_budget_16_versus_64() {
         assert!(low.0.as_ref().is_err_and(|e| e.contains(if rt { "BudgetExceeded" } else { "sweep_budget" })));
         assert_eq!(low.1, 16);
         assert!(high.0.is_ok());
+        assert_eq!(high.1, 37);
     }
 }
 

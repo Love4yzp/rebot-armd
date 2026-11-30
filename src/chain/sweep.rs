@@ -1,6 +1,13 @@
 use super::*;
 use super::halfspace::LinearStep;
 
+struct SplitWitness {
+    slot: usize,
+    depth: f64,
+    min_depth: f64,
+    keepout_unresolved: bool,
+}
+
 impl WorkspaceEvaluator<'_> {
     #[allow(clippy::too_many_arguments)]
     fn interval_needs_split_slice_rt(
@@ -13,7 +20,8 @@ impl WorkspaceEvaluator<'_> {
         geom_bounds: &mut [f64],
         phase: &'static str,
         linear: Option<(&LinearStep<'_>, f64)>,
-    ) -> Result<Option<(usize, f64, f64)>, WorkspaceFailureRt> {
+        seek_keepout: bool,
+    ) -> Result<Option<SplitWitness>, WorkspaceFailureRt> {
         if geom_bounds.len() < self.num_geoms {
             return Err(WorkspaceFailureRt {
                 kind: WorkspaceFailureKindRt::Invalid("geom_bounds scratch undersized"),
@@ -33,7 +41,20 @@ impl WorkspaceEvaluator<'_> {
         }
         let mut last_geom = None;
         let mut halfspace = None;
+        let mut first_failure = None;
+        let geom_slots = self.num_geoms * self.slots_per_geom;
+        let seek_keepout = seek_keepout && self.slots_per_geom > 7;
         for slot in 0..self.total_slots {
+            // Once the first obstruction is known, only a later keep-out
+            // slot can change this interval's budget.
+            if first_failure.is_some() {
+                if slot >= geom_slots {
+                    break;
+                }
+                if slot % self.slots_per_geom < 7 {
+                    continue;
+                }
+            }
             let l_g = if slot >= self.self_collision_slot_start {
                 let pi = slot - self.self_collision_slot_start;
                 let Some((_, _, reach)) = &self.self_pairs[pi] else {
@@ -87,10 +108,17 @@ impl WorkspaceEvaluator<'_> {
                 }
             }
             if d_max > allowed {
-                return Ok(Some((slot, d_max, min_d)));
+                let keepout = slot < geom_slots && slot % self.slots_per_geom >= 7;
+                let witness = first_failure.get_or_insert(SplitWitness {
+                    slot, depth: d_max, min_depth: min_d, keepout_unresolved: keepout,
+                });
+                if !seek_keepout || keepout || slot >= geom_slots {
+                    witness.keepout_unresolved = keepout;
+                    return Ok(first_failure);
+                }
             }
         }
-        Ok(None)
+        Ok(first_failure)
     }
 
     /// Zero-allocation adaptive linear-step sweep for `armd-control` using pre-sized scratch
@@ -110,17 +138,20 @@ impl WorkspaceEvaluator<'_> {
                 phase: endpoint_phase,
             });
         }
-        *remaining_budget -= 1;
-        self.sweep_linear_step_rt_with_c1(
-            a, b, c_a, min_depths, remaining_budget, max_budget, endpoint_phase, sweep_phase, false,
+        let mut budget = SweepBudget::fixed(*remaining_budget, max_budget);
+        budget.charge(false);
+        let result = self.sweep_linear_step_rt_with_c1(
+            a, b, c_a, min_depths, &mut budget, endpoint_phase, sweep_phase, false,
             scratch_c1, scratch_cm, sweep_slab, sweep_stack, sweep_free, geom_bounds, world_caps,
-        )
+        );
+        *remaining_budget -= budget.charged();
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sweep_linear_step_rt_with_c1(
         &self, a: &[f32], b: &[f32], c_a: &[f64], min_depths: &mut [f64],
-        remaining_budget: &mut usize, max_budget: usize, endpoint_phase: &'static str, sweep_phase: &'static str,
+        budget: &mut SweepBudget, endpoint_phase: &'static str, sweep_phase: &'static str,
         reuse_c1: bool, scratch_c1: &mut [f64], scratch_cm: &mut [f64], sweep_slab: &mut [f64],
         sweep_stack: &mut Vec<(f64, usize, f64, usize)>, sweep_free: &mut Vec<usize>,
         geom_bounds: &mut [f64], world_caps: &mut Vec<([f64; 3], [f64; 3], f64)>,
@@ -137,7 +168,7 @@ impl WorkspaceEvaluator<'_> {
         let linear = LinearStep::new(a, b, arm_dof);
         let mut full_tr = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof { full_tr[j] = f64::from((b[j] - a[j]).abs()); }
-        let Some((first_slot, _, _)) = self.interval_needs_split_slice_rt(c_a, scratch_c1, min_depths, &full_tr[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, 1.0)))? else {
+        let Some(SplitWitness { slot: first_slot, keepout_unresolved: keepout, .. }) = self.interval_needs_split_slice_rt(c_a, scratch_c1, min_depths, &full_tr[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, 1.0)), budget.needs_keepout_witness())? else {
             self.check_and_advance_slice_rt_ctx(scratch_c1, min_depths, endpoint_phase, start_outside)?;
             return Ok(());
         };
@@ -145,7 +176,7 @@ impl WorkspaceEvaluator<'_> {
         let _sweep_timing = super::bench_timing::begin_sweep();
         let pool_slots = sweep_slab.len().checked_div(n).unwrap_or(0).min(sweep_free.capacity());
         if pool_slots < 2 || sweep_stack.capacity() == 0 {
-            return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot: Some(first_slot), start_outside }, phase: sweep_phase });
+            return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget: budget.cap(keepout), slot: Some(first_slot), start_outside }, phase: sweep_phase });
         }
         sweep_stack.clear();
         sweep_free.clear();
@@ -160,9 +191,9 @@ impl WorkspaceEvaluator<'_> {
             for j in 0..arm_dof { tr_buf[j] = full_tr[j] * dt; }
             let failing = {
                 let (s0, s1) = (&sweep_slab[i0 * n..(i0 + 1) * n], &sweep_slab[i1 * n..(i1 + 1) * n]);
-                self.interval_needs_split_slice_rt(s0, s1, min_depths, &tr_buf[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, dt)))?
+                self.interval_needs_split_slice_rt(s0, s1, min_depths, &tr_buf[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, dt)), budget.needs_keepout_witness())?
             };
-            let Some((slot, d_max, min_d)) = failing else {
+            let Some(SplitWitness { slot, depth: d_max, min_depth: min_d, keepout_unresolved: keepout }) = failing else {
                 let ph = if (t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
                 self.check_and_advance_slice_rt_ctx(&sweep_slab[i1 * n..(i1 + 1) * n], min_depths, ph, start_outside)?;
                 sweep_free.push(i0);
@@ -172,10 +203,9 @@ impl WorkspaceEvaluator<'_> {
             if dt <= 1e-9 {
                 return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::Constraint { slot, clr: -d_max, depth: d_max, min_d, start_outside, conservative_bound: true }, phase: sweep_phase });
             }
-            if *remaining_budget == 0 || sweep_free.len() < 2 || sweep_stack.len() + 2 > sweep_stack.capacity() {
-                return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot: Some(slot), start_outside }, phase: sweep_phase });
+            if sweep_free.len() < 2 || sweep_stack.len() + 2 > sweep_stack.capacity() || !budget.charge(keepout) {
+                return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget: budget.cap(keepout), slot: Some(slot), start_outside }, phase: sweep_phase });
             }
-            *remaining_budget -= 1;
             let tm = 0.5 * (t0 + t1);
             let tm32 = tm as f32;
             for j in 0..dof { qm_buf[j] = a[j] + tm32 * (b[j] - a[j]); }
@@ -270,7 +300,7 @@ impl WorkspaceEvaluator<'_> {
 
     /// Conservative check of whether interval `[0, 1]` with endpoint clearances `c0, c1` and
     /// per-joint travel `tr` can exceed `min_depths` on any slot.
-    /// Returns `Ok(Some((slot, d_max, min_d)))` for the first slot that cannot be proven safe.
+    /// Returns the first slot that cannot be proven safe, optionally seeking a keep-out witness.
     fn interval_needs_split(
         &self,
         c0: &k::SlotBuf,
@@ -279,7 +309,8 @@ impl WorkspaceEvaluator<'_> {
         tr: &[f64],
         arm_dof: usize,
         linear: Option<(&LinearStep<'_>, f64)>,
-    ) -> Result<Option<(usize, f64, f64)>, WorkspaceFailure> {
+        seek_keepout: bool,
+    ) -> Result<Option<SplitWitness>, WorkspaceFailure> {
         let mut geom_bounds = [0.0f64; 48];
         let mut heap_bounds = Vec::new();
         let bounds: &mut [f64] = if self.num_geoms <= geom_bounds.len() {
@@ -290,7 +321,7 @@ impl WorkspaceEvaluator<'_> {
         };
         self.interval_needs_split_slice_rt(
             c0.as_slice(), c1.as_slice(), min_depths.as_slice(), tr, arm_dof, bounds,
-            "sweep", linear,
+            "sweep", linear, seek_keepout,
         ).map_err(|e| match e.kind {
             WorkspaceFailureKindRt::InvalidSelfPair(_) => WorkspaceFailure::invalid("sweep", "invalid self-collision pair"),
             WorkspaceFailureKindRt::Invalid(reason) => WorkspaceFailure::invalid("sweep", reason),
@@ -344,6 +375,20 @@ impl WorkspaceEvaluator<'_> {
         sweep_phase: &str,
         start_outside: bool,
     ) -> Result<k::SlotBuf, (f64, WorkspaceFailure)> {
+        let mut budget = SweepBudget::fixed(*remaining_budget, max_budget);
+        let result = self.sweep_linear_step_budgeted(
+            a, b, c_a, min_depths, &mut budget, endpoint_phase, sweep_phase, Some(start_outside),
+        );
+        *remaining_budget -= budget.charged();
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sweep_linear_step_budgeted(
+        &self, a: &[f32], b: &[f32], c_a: &k::SlotBuf, min_depths: &mut k::SlotBuf,
+        budget: &mut SweepBudget, endpoint_phase: &str, sweep_phase: &str, start_outside: Option<bool>,
+    ) -> Result<k::SlotBuf, (f64, WorkspaceFailure)> {
+        let start_outside = start_outside.unwrap_or_else(|| Self::any_outside(min_depths.as_slice()));
         let mut c_b = self.alloc_buf();
         self.eval_into(b, &mut c_b, endpoint_phase).map_err(|e| (1.0, e))?;
         self.check_readonly_with_start_outside(&c_b, min_depths, endpoint_phase, start_outside).map_err(|e| (1.0, e))?;
@@ -356,7 +401,7 @@ impl WorkspaceEvaluator<'_> {
             full_tr[j] = f64::from((b[j] - a[j]).abs());
         }
         if self
-            .interval_needs_split(c_a, &c_b, min_depths, &full_tr[..arm_dof], arm_dof, Some((&linear, 1.0)))
+            .interval_needs_split(c_a, &c_b, min_depths, &full_tr[..arm_dof], arm_dof, Some((&linear, 1.0)), false)
             .map_err(|e| (1.0, e.with_phase(sweep_phase)))?
             .is_none()
         {
@@ -374,9 +419,9 @@ impl WorkspaceEvaluator<'_> {
                 tr_buf[j] = full_tr[j] * dt;
             }
             let failing = self
-                .interval_needs_split(&c0, &c1, min_depths, &tr_buf[..arm_dof], arm_dof, Some((&linear, dt)))
+                .interval_needs_split(&c0, &c1, min_depths, &tr_buf[..arm_dof], arm_dof, Some((&linear, dt)), budget.needs_keepout_witness())
                 .map_err(|e| (t0, e.with_phase(sweep_phase)))?;
-            let Some((slot, d_max, min_d)) = failing else {
+            let Some(SplitWitness { slot, depth: d_max, min_depth: min_d, keepout_unresolved: keepout }) = failing else {
                 let ph = if (t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
                 self.check_and_advance_with_start_outside(&c1, min_depths, ph, start_outside).map_err(|e| (t1, e))?;
                 continue;
@@ -384,10 +429,9 @@ impl WorkspaceEvaluator<'_> {
             if dt <= 1e-9 {
                 return Err((t0, self.describe_failure_inner(slot, -d_max, d_max, min_d, sweep_phase, start_outside, true)));
             }
-            if *remaining_budget == 0 {
-                return Err((t0, self.budget_failure(max_budget, sweep_phase, Some(slot), start_outside)));
+            if !budget.charge(keepout) {
+                return Err((t0, self.budget_failure(budget.cap(keepout), sweep_phase, Some(slot), start_outside)));
             }
-            *remaining_budget -= 1;
             let tm = 0.5 * (t0 + t1);
             let tm32 = tm as f32;
             for j in 0..dof {
@@ -454,7 +498,7 @@ impl WorkspaceEvaluator<'_> {
         let mut full_tr = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof { full_tr[j] = f64::from((b[j] - a[j]).abs()); }
         let mut geom_bounds = [0.0f64; MAX_INLINE_GEOMS];
-        if self.interval_needs_split_slice_rt(c_a.as_slice(), c_b.as_slice(), min_depths.as_slice(), &full_tr[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, 1.0))).map_err(|e| (1.0, e))?.is_none() {
+        if self.interval_needs_split_slice_rt(c_a.as_slice(), c_b.as_slice(), min_depths.as_slice(), &full_tr[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, 1.0)), false).map_err(|e| (1.0, e))?.is_none() {
             self.check_and_advance_slice_rt_ctx(c_b.as_slice(), min_depths.as_mut_slice(), endpoint_phase, start_outside).map_err(|e| (1.0, e))?;
             return Ok(c_b);
         }
@@ -464,8 +508,8 @@ impl WorkspaceEvaluator<'_> {
         loop {
             let dt = cur_t1 - cur_t0;
             for j in 0..arm_dof { tr_buf[j] = full_tr[j] * dt; }
-            let failing = self.interval_needs_split_slice_rt(c_prev.as_slice(), c_next.as_slice(), min_depths.as_slice(), &tr_buf[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, dt))).map_err(|e| (cur_t0, e))?;
-            let Some((slot, d_max, min_d)) = failing else {
+            let failing = self.interval_needs_split_slice_rt(c_prev.as_slice(), c_next.as_slice(), min_depths.as_slice(), &tr_buf[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, dt)), false).map_err(|e| (cur_t0, e))?;
+            let Some(SplitWitness { slot, depth: d_max, min_depth: min_d, .. }) = failing else {
                 let ph = if (cur_t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
                 self.check_and_advance_slice_rt_ctx(c_next.as_slice(), min_depths.as_mut_slice(), ph, start_outside).map_err(|e| (cur_t1, e))?;
                 if sp == 0 { break; }
@@ -559,7 +603,7 @@ impl WorkspaceEvaluator<'_> {
             while let Some((t0, c0, t1, c1, q1_opt)) = stack.pop() {
                 let tr = travel(t0, t1);
                 if tr.len() < arm_dof { return Err(WorkspaceFailure::invalid(phase, "short travel bound")); }
-                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c0, &c1, &min_depths, &tr, arm_dof, None)? else {
+                let Some(SplitWitness { slot, depth: d_max, min_depth: min_d, .. }) = self.interval_needs_split(&c0, &c1, &min_depths, &tr, arm_dof, None, false)? else {
                     self.check_and_advance_with_start_outside(&c1, &mut min_depths, phase, start_outside)?;
                     if let Some(q1) = q1_opt { samples.push(q1); }
                     continue;
@@ -648,7 +692,7 @@ impl WorkspaceEvaluator<'_> {
             self.check_readonly_with_start_outside(&c_next, &min_depths, phase, start_outside)?;
             loop {
                 traj.travel_bound_into(cur_t0, cur_t1, &mut tr_buf[..arm_dof]);
-                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c_prev, &c_next, &min_depths, &tr_buf[..arm_dof], arm_dof, None)? else {
+                let Some(SplitWitness { slot, depth: d_max, min_depth: min_d, .. }) = self.interval_needs_split(&c_prev, &c_next, &min_depths, &tr_buf[..arm_dof], arm_dof, None, false)? else {
                     self.check_and_advance_with_start_outside(&c_next, &mut min_depths, phase, start_outside)?;
                     std::mem::swap(&mut c_prev, &mut c_next);
                     if sp == 0 { break; }
@@ -678,4 +722,58 @@ impl WorkspaceEvaluator<'_> {
         self.check_terminal_progress(start_depths.as_slice(), c_prev.as_slice(), phase)
     }
 
+}
+
+#[cfg(test)]
+mod split_witness_tests {
+    use super::*;
+    use crate::model::{ArmConfig, KeepoutBox, LinkCapsule};
+
+    #[test]
+    fn later_point_or_capsule_keepout_can_extend_the_current_interval_budget() {
+        let mut config = ArmConfig::rebot_dm();
+        let ws = config.workspace.as_mut().unwrap();
+        ws.check_points_end_m.clear();
+        ws.link_capsules = vec![LinkCapsule {
+            id: "tip_capsule".into(),
+            frame: "end_link".into(),
+            a_m: [0.0; 3],
+            b_m: [0.01, 0.0, 0.0],
+            radius_m: 0.01,
+        }];
+        ws.self_collision_enabled = false;
+        ws.keepout_boxes = vec![KeepoutBox {
+            name: "probe".into(),
+            min_m: [1.0; 3],
+            max_m: [2.0; 3],
+        }];
+        config.camera_mount.offset_m = None;
+        let eval = WorkspaceEvaluator::new(&config.arm_model, ws, &config.camera_mount);
+        assert_eq!(eval.num_geoms, 2);
+        assert_eq!(eval.slots_per_geom, 8);
+        let mut clr = vec![1.0; eval.total_slots];
+        let min_depths = vec![0.0; eval.total_slots];
+        let mut bounds = [0.0; 2];
+        let tr = [0.1, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut classify = |clr: &[f64], seek| {
+            eval.interval_needs_split_slice_rt(
+                clr, clr, &min_depths, &tr, 6, &mut bounds, "test", None, seek,
+            ).unwrap().unwrap()
+        };
+
+        clr[0] = 0.0; // An earlier floor slot requires a split.
+        let floor_only = classify(&clr, true);
+        assert_eq!(floor_only.slot, 0);
+        assert!(!floor_only.keepout_unresolved);
+        for keepout_slot in [7, 15] {
+            clr[keepout_slot] = 0.0;
+            let ordinary_scan = classify(&clr, false);
+            assert_eq!(ordinary_scan.slot, 0);
+            assert!(!ordinary_scan.keepout_unresolved);
+            let extended_scan = classify(&clr, true);
+            assert_eq!(extended_scan.slot, 0, "retain the original failure witness");
+            assert!(extended_scan.keepout_unresolved);
+            clr[keepout_slot] = 1.0;
+        }
+    }
 }

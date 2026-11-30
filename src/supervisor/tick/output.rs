@@ -117,19 +117,15 @@ impl SupervisorInner {
                     l.max_acceleration = l.max_acceleration.min(g.max_acceleration);
                 }
                 self.scratch.fallback_limits = governed;
-                let mut tick_sweep_budget = MAX_KEEPOUT_EVALS_PER_TICK;
-                let mut pending = self.tracking_fallback_compute_inline(ramp, servo_dt, &mut tick_sweep_budget);
+                let mut pending = self.tracking_fallback_compute_inline(ramp, servo_dt);
                 for (l, &(v, a)) in pending.ramp.limits[..n_lim].iter_mut().zip(&orig_va[..n_lim]) {
                     l.max_velocity = v;
                     l.max_acceleration = a;
                 }
                 *tick_output = self.apply_tracking_fallback_step_inline(pending, gravity_output_enabled);
-                self.tracking.last_tick_sweep_evals =
-                    MAX_KEEPOUT_EVALS_PER_TICK.saturating_sub(tick_sweep_budget);
             } else if ramp_out_handover || tracking_owned {
                 let mut active_limits = std::mem::take(&mut self.scratch.fallback_limits);
                 self.active_tracking_limits_into(servo_dt, time_scale, &mut active_limits);
-                let mut tick_sweep_budget = MAX_KEEPOUT_EVALS_PER_TICK;
                 let use_inline = !ramp_out_handover
                     && self.handover_settling_since.is_none()
                     && self.config.dof <= crate::model::MAX_MOTION_DOF;
@@ -138,21 +134,18 @@ impl SupervisorInner {
                         servo_dt,
                         false,
                         &active_limits,
-                        &mut tick_sweep_budget,
                     )
                 } else if ramp_out_handover && self.config.dof <= crate::model::MAX_MOTION_DOF {
                     self.compute_lead_ramp_out_inline(
                         servo_dt,
                         &active_limits,
                         self.pending_normal_unload,
-                        &mut tick_sweep_budget,
                     )
                 } else if ramp_out_handover {
-                    self.compute_lead_ramp_out_with_budget(
+                    self.compute_lead_ramp_out_release(
                         servo_dt,
                         &active_limits,
                         self.pending_normal_unload,
-                        &mut tick_sweep_budget,
                     )
                     .map(|o| {
                         let dof = o.positions.len().min(crate::model::MAX_MOTION_DOF);
@@ -193,7 +186,6 @@ impl SupervisorInner {
                         servo_dt,
                         true,
                         &active_limits,
-                        &mut tick_sweep_budget,
                     )
                 };
                 match eval_res {
@@ -362,7 +354,7 @@ impl SupervisorInner {
                             &active_limits,
                         );
                         self.scratch.fallback_limits = active_limits;
-                        let pending = self.tracking_fallback_compute_inline(ramp, servo_dt, &mut tick_sweep_budget);
+                        let pending = self.tracking_fallback_compute_inline(ramp, servo_dt);
                         match reject {
                             crate::tracking::TrackingRejectRt::Workspace(f) if was_streaming => {
                                 self.enter_servo_keepout_hold_rt(f);
@@ -408,8 +400,6 @@ impl SupervisorInner {
                         *tick_output = self.apply_tracking_fallback_step_inline(pending, gravity_output_enabled);
                     }
                 }
-                self.tracking.last_tick_sweep_evals =
-                    MAX_KEEPOUT_EVALS_PER_TICK.saturating_sub(tick_sweep_budget);
             } else {
                 if tracking_active {
                     let keep_fallback = self.tracking.holding_fallback_pose

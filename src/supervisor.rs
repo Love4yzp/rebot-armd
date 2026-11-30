@@ -949,9 +949,8 @@ impl SupervisorInner {
         now_fn: &mut dyn FnMut() -> Instant,
         fenced_before_intake: bool,
     ) -> f64 {
-        if release_deadline.is_some() {
-            self.last_clock_now = Some(now_fn());
-        }
+        if !self.tracking.release_cert_active { self.tracking.last_tick_sweep_evals = 0; }
+        if release_deadline.is_some() { self.last_clock_now = Some(now_fn()); }
         // Legacy callers without a preceding Step-2 `poll_hardware_for_release` run `poll_hardware_rx`
         // below; bound any stale-joint recovery TX during RX intake to the control-release cap
         // using conservative driver-first, live-owner-second translation.
