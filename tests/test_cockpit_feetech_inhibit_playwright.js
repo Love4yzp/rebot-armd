@@ -95,7 +95,7 @@ const REST_REFUSAL = (req) => reject(req, {}, 'ARM_NOT_AT_RESTING_POSE', 'ArmNot
 // SafeHoldObservation (src/model/safe_hold.rs) with every joint but J2 held.
 const SAFE_HOLD = { reason: 'none', writer_sequence: 7, sample_age_ms: 10, sample_valid: true, feedback_sequences: [1, 1, 1, 1, 1, 1], held_axis_mask: 0b111101,
   unheld_axis_mask: 0b000010, torque_evidence: [], thermal_tripped: false, thermal_disable_confirmed: false, bus_loss: false, stop_requested: 0, stop_applied: 0,
-  estop_requested: 0, estop_applied: 0, inhibited_axis_mask: 0b10 };
+  estop_requested: 0, estop_applied: 0, inhibited_axis_mask: 0b10, holding_unconfirmed: true }; // endpoint.rs: set whenever an axis is inhibited or isolated
 
 async function openCockpit(browser, port, { width, lang }) {
   const ctx = await browser.newContext({ viewport: { width, height: width < 600 ? 844 : 900 }, locale: lang === 'zh' ? 'zh-CN' : 'en-US', hasTouch: width < 600 });
@@ -112,7 +112,8 @@ async function openCockpit(browser, port, { width, lang }) {
   });
   // link.obs(o) edits each armd observation frame; link.onEnable(req) returns a reply frame (or null to forward).
   // link.silent drops armd's observation frames (telemetry loss); link.onDisable answers {enable: false}.
-  const link = { obs: null, onEnable: null, onDisable: null, enables: [], torque: [], silent: false };
+  // fn returning 'drop' swallows the command (no reply: command timeout); link.delayGrant holds lease_granted back (ms).
+  const link = { obs: null, onEnable: null, onDisable: null, enables: [], torque: [], silent: false, delayGrant: 0 };
   await page.routeWebSocket(/.*/, (ws) => {
     const server = ws.connectToServer();
     ws.onMessage((raw) => {
@@ -122,11 +123,13 @@ async function openCockpit(browser, port, { width, lang }) {
         if (j.body.enable === true) link.enables.push(j);
         const fn = j.body.enable === true ? link.onEnable : link.onDisable;
         const reply = fn && fn(j);
+        if (reply === 'drop') return;
         if (reply) { ws.send(JSON.stringify(reply)); return; }
       }
       server.send(raw);
     });
     server.onMessage((raw) => {
+      if (link.delayGrant && String(raw).includes('"lease_granted"')) { const d = link.delayGrant; setTimeout(() => ws.send(raw), d); return; }
       if (link.silent) { let j = null; try { j = JSON.parse(String(raw)); } catch (_) {} if (j && !j.type && Array.isArray(j.positions)) return; }
       if (link.obs) {
         let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
@@ -136,7 +139,8 @@ async function openCockpit(browser, port, { width, lang }) {
     });
   });
   await page.goto(`http://127.0.0.1:${port}/`);
-  await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && S.dof > 0 && Array.isArray(S.restTol), null, { timeout: 15000 });
+  await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && S.dof > 0 && Array.isArray(S.restTol), null, { timeout: 15000 })
+    .catch((e) => { throw new Error(`${e.message}; page errors: ${pageErrors.join(' | ')}`); });
   return { ctx, page, link, pageErrors };
 }
 
@@ -177,7 +181,7 @@ const T = {
     blocking: 'J2 仍报告电机故障。请开始现场恢复。', armBlocking: '机械臂 仍报告电机故障。请开始现场恢复。', rawRow: 'J2（电机 ID 2）报告状态 0x04：过热。', notRun: '使能没有执行。', busy: '电机总线忙，未做任何更改。',
     stuck: '断电重启后 J2 仍报告电机故障。', preface: '先扶住机械臂。断电后电机不再出力，抬起的机械臂会下落。', restored: 'J2 已恢复接收位置指令',
     risk: '发目标前先检查力矩状态，窗口通常在 ~18 毫秒以内（调度预算 17.5 毫秒），开启视觉时实测最差 ~28 毫秒，始终短于单个 40 毫秒控制周期。若在此期间无告警掉力，该位置指令可能使关节重新上力，且若舵机未保留迹象可能反复发生且无法检测。收到可归因的掉力或阻断电机状态后会锁存该关节，直到在界面显式执行「使能」恢复。夹爪单独报告过载时不会暂停输出。同格式旧回复可能顶替丢失的当次回复。',
-    short: 'J2 已暂停接收位置指令，见上方横幅。', torqueOff: '关闭力矩', torqueRest: '力矩保持开启：机械臂未确认在收纳位。', unlock: '🔒 解锁' },
+    short: 'J2 已暂停接收位置指令，见上方横幅。', settling: '请稍候：J3 仍在停稳。', unkH: '结果未知。', unkOff: '机械臂没有回复：不知道力矩是否已关闭。', retry: '机械臂再次报告就绪。长按「使能」重试。', torqueOff: '关闭力矩', torqueRest: '力矩保持开启：机械臂未确认在收纳位。', unlock: '🔒 解锁' },
   en: { l1: 'Position commands paused for J2', heat: 'J2: the motor reported overheating.', held: 'J1, J3, J4, J5, J6 hold the arm where it is. Not held: J2.', heldIso: 'J1, J3, J5, J6 hold the arm where it is. Not held: J2, J4.',
     unconfirmed: 'Cannot confirm the arm is held: support the arm and switch off its power.', restOff: 'The arm reports its rest pose with torque off.', onsite: 'Start on-site recovery', offRest: 'Unavailable: the arm is not at its rest pose',
     notReady: 'Unavailable: the arm has not confirmed its rest pose with torque off.', stale: 'Unavailable: no current motor readings (older than 250 ms).', dStale: 'No current motor readings. Keep the arm supported, or switch off its power and wait for readings.',
@@ -185,7 +189,7 @@ const T = {
     blocking: 'J2 still reports a motor fault. Start on-site recovery.', armBlocking: 'The arm still reports a motor fault. Start on-site recovery.', rawRow: 'J2 (motor ID 2) reports status 0x04: overheating.', notRun: 'Enable did not run.', busy: 'The motor bus was busy and nothing changed.',
     stuck: 'J2 still reports a motor fault after the power cycle.', preface: 'Support the arm first. The motors stop producing torque when power is cut, and a raised arm can fall.', restored: 'Position commands restored for J2',
     risk: 'Check-before-goal window is normally up to ~18 ms (17.5 ms scheduled allocation), measured worst ~28 ms with vision on, always shorter than one 40 ms control period. A silent drop during that window may be re-energized by that goal and can repeat undetectably. An attributable torque-off or blocking motor status latches the joint until explicit Enable from the UI. The gripper’s overload flag alone does not pause output. A matching late reply can replace a lost current reply.',
-    short: 'Position commands paused for J2. See the banner above.', torqueOff: 'Turn torque off', torqueRest: 'Torque stays on: the arm did not confirm its rest pose.', unlock: '🔒 Unlock' },
+    short: 'Position commands paused for J2. See the banner above.', settling: 'Wait: J3 is still settling.', unkH: 'Result unknown.', unkOff: 'No reply from the arm: it is not known whether torque is off.', retry: 'The arm reports ready again. Hold “Enable” to try again.', torqueOff: 'Turn torque off', torqueRest: 'Torque stays on: the arm did not confirm its rest pose.', unlock: '🔒 Unlock' },
 };
 
 async function hold(page, sel, mid = null) {
@@ -193,6 +197,11 @@ async function hold(page, sel, mid = null) {
   await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
   await page.mouse.down(); if (mid) await mid(); await sleep(800); await page.mouse.up();
 }
+// SOFT=1 (old-code runs, ARMD_BIN=<armd built from the old cockpit>): review-fix assertions log FAIL-ASSERT and continue instead of stopping the case.
+const SOFT = !!process.env.SOFT;
+let softFails = 0;
+function check(c, m) { if (c) return; if (!SOFT) assert.fail(m); softFails++; log('FAIL-ASSERT ' + m); }
+const softUntil = (page, pred, label) => until(page, pred, label).catch(async (e) => { if (!SOFT) throw e; softFails++; log('FAIL-ASSERT ' + e.message); return banner(page); });
 const until = (page, pred, label) => waitFor(async () => { const v = await banner(page); return pred(v) ? v : null; }, { label });
 const noPiToast = (s, L, tag) => assert(!s.toasts.some((x) => /FEETECH|ARM_NOT_AT/.test(x) || x.includes(L.blocking) || x.includes(L.torqueRest)), `${tag}: refusal must not be toast-only: ${s.toasts}`);
 const READY = (o) => { o.positions = REST.slice(); o.is_torqued = false; o.position_inhibits = inhibits([entry()], { recovery_ready: true }); };
@@ -206,7 +215,7 @@ async function runCase(browser, port, width, lang) {
     link.obs = (o) => { o.positions = AWAY.slice(); o.is_torqued = true; o.position_inhibits = inhibits([entry()]); o.rt_admission_metrics = METRICS; o.safe_hold = SAFE_HOLD; };
     let s = await until(page, (v) => !v.hidden && v.title === L.l1 && v.why.includes(L.offRest), `${tag} path1`);
     assert(s.text.includes(L.heat), `${tag}: cause line`);
-    assert(s.text.includes(L.held), `${tag}: held line names the held joints: ${s.text}`);
+    check(s.text.includes(L.unconfirmed) && !s.text.includes(L.held), `${tag}: production SAFE-HOLD (holding_unconfirmed) is not a holding claim: ${s.text}`);
     assert.equal(s.enableDisabled, true); assert.equal(s.onsite, L.onsite); assert.equal(s.fault, L.short);
     assert(!s.text.includes('27700'), `${tag}: overrun counter only in technical details`);
     await page.click('#pi-about summary');
@@ -221,7 +230,7 @@ async function runCase(browser, port, width, lang) {
     link.obs = (o) => { o.positions = AWAY.slice(); o.is_torqued = true; o.position_inhibits = inhibits([entry()]); };
     await until(page, (v) => v.text.includes(L.unconfirmed), `${tag} no safe_hold -> unconfirmed`);
     link.obs = (o) => { o.positions = AWAY.slice(); o.is_torqued = true; o.position_inhibits = inhibits([entry()]); o.isolated_axes = ISOLATED; o.safe_hold = { ...SAFE_HOLD, isolated_axis_mask: 0b1000 }; };
-    s = await until(page, (v) => v.text.includes(L.heldIso), `${tag} isolated excluded from held`);
+    s = await softUntil(page, (v) => v.text.includes(L.isoFix) && v.text.includes(L.unconfirmed) && !v.text.includes(L.heldIso), `${tag} isolated never counted as held`);
     assert(s.text.includes(L.isoFix), `${tag}: isolated line next to the latch`);
     await shot(page, `${tag}-1-latched-isolated`);
 
@@ -241,7 +250,23 @@ async function runCase(browser, port, width, lang) {
     assert(s.text.includes(L.unconfirmed), `${tag}: disarmed without owner evidence is not "will not move"`);
     await page.click('#pi-onsite');
     for (let i = 0; i < 5; i++) await page.locator(`#pid-steps input[data-i="${i}"]`).check();
+    check(await page.locator('#pid-final').isVisible(), `${tag}: drawer verification result is visible`);
     assert(!(await drawerFinal()).includes(L.dReady), `${tag}: drawer must not claim ready without recovery_ready`);
+    // M2: settling joint published by the owner -> wait text, no on-site guidance.
+    link.obs = (o) => { o.positions = REST.slice(); o.is_torqued = false; o.position_inhibits = inhibits([entry()], { not_ready_reason: 'settling', settling_joint: 2 }); };
+    s = await softUntil(page, (v) => v.why === L.settling, `${tag} settling wait`).catch(async (e) => { throw new Error(e.message + ' :: ' + JSON.stringify(await banner(page))); });
+    check((s.onsite) === (''), `${tag}: no on-site recovery while settling`);
+    check((await drawerFinal()) === (L.settling), `${tag}: drawer waits while settling`);
+    // B2: 200 ms sample age plus 150 ms without frames is older than 250 ms; missing sample ages are unknown.
+    link.obs = (o) => { READY(o); o.feedback_age_ms = o.positions.map(() => 200); };
+    await until(page, (v) => !v.enableDisabled, `${tag} 200 ms samples fresh`);
+    link.silent = true; await sleep(150);
+    s = await banner(page); link.silent = false;
+    check(s.why.includes(L.stale), `${tag}: frame age + sample age must be summed: ${s.why}`);
+    link.obs = (o) => { READY(o); delete o.feedback_age_ms; };
+    await sleep(400);
+    s = await banner(page);
+    check(s.why.includes(L.stale) && s.enableDisabled, `${tag}: missing sample ages are unknown: ${s.why}`);
     // B2: motor samples older than 250 ms in a recent frame, then telemetry loss: stale guidance, drawer re-rendered.
     link.obs = (o) => { READY(o); o.feedback_age_ms = o.positions.map(() => 400); };
     s = await until(page, (v) => v.why.includes(L.stale) && v.text.includes(L.unconfirmed), `${tag} stale samples`);
@@ -249,6 +274,7 @@ async function runCase(browser, port, width, lang) {
     await waitFor(async () => (await drawerFinal()) === L.dStale, { label: `${tag} drawer stale` });
     link.obs = READY;
     await waitFor(async () => (await drawerFinal()).includes(L.dReady), { label: `${tag} drawer ready on owner evidence` });
+    assert(await page.locator('#pid-final').isVisible());
     link.silent = true;
     await sleep(2600);
     s = await banner(page);
@@ -276,6 +302,13 @@ async function runCase(browser, port, width, lang) {
     s = await until(page, (v) => v.refusal.includes(L.rawRow), `${tag} refusal`);
     assert(s.refusal.includes(L.notRun)); noPiToast(s, L, tag); await assertToastsClear(page, tag);
     await shot(page, `${tag}-3-refused`);
+    // M4: mask stays 0; owner reports not-ready (power off) then ready again -> retry offered.
+    link.obs = (o) => { o.positions = REST.slice(); o.is_torqued = false; o.position_inhibits = inhibits([entry()], { not_ready_reason: 'feedback_stale' }); };
+    await page.waitForFunction(() => S.obs && S.obs.position_inhibits && S.obs.position_inhibits.not_ready_reason === 'feedback_stale', null, { timeout: 5000 });
+    await sleep(200);
+    assert((await banner(page)).enableDisabled, `${tag}: not ready during power cycle`);
+    link.obs = READY;
+    s = await softUntil(page, (v) => !v.enableDisabled && v.why.includes(L.retry), `${tag} retry after later recovery_ready`).catch(async (e) => { throw new Error(e.message + " :: " + JSON.stringify(await banner(page)) + JSON.stringify(await page.evaluate(() => PIX.refusal && { stale: PIX.refusal.stale, saw: PIX.refusal.sawNotReady, kind: PIX.refusal.kind }))); });
     // Sticky bit in the observation -> on-site drawer with power-cycle steps and support details.
     link.obs = (o) => { o.positions = REST.slice(); o.is_torqued = false; o.position_inhibits = inhibits([entry({ live_status_bits: 0x04 })], { blocking_live_status_mask: 2 }); };
     await until(page, (v) => v.title === L.blocking && v.enableDisabled, `${tag} blocking title`);
@@ -321,6 +354,12 @@ async function runCase(browser, port, width, lang) {
     // Turn torque off refused (ARM_NOT_AT_RESTING_POSE) -> banner, not a toast.
     link.obs = (o) => { o.positions = REST.slice(); o.is_torqued = true; o.position_inhibits = inhibits([entry()]); };
     await until(page, (v) => v.gate === L.torqueOff, `${tag} torque-off label again`);
+    link.onDisable = () => 'drop';
+    await page.click('#pi-gate-act');
+    s = await softUntil(page, (v) => v.refusal.includes(L.unkH) && v.refusal.includes(L.unkOff), `${tag} torque-off timeout outcome unknown`);
+    check(!s.refusal.includes(L.torqueRest) && !s.refusal.includes(L.notRun), `${tag}: timeout is not a refusal: ${s.refusal}`);
+    await shot(page, `${tag}-5-torque-off-timeout`);
+    await until(page, (v) => v.gate === L.torqueOff, `${tag} torque-off label after timeout`);
     link.onDisable = REST_REFUSAL;
     await page.click('#pi-gate-act');
     s = await until(page, (v) => v.refusal.includes(L.torqueRest) && v.onsite === L.onsite && !v.gate && v.why.includes(L.notReady), `${tag} torque-off refusal in banner`);
@@ -337,7 +376,28 @@ async function runCase(browser, port, width, lang) {
     noPiToast(s, L, tag);
     await shot(page, `${tag}-5-refused-before-obs`);
     link.onEnable = null;
+    // M3: a refusal from another epoch / latch never governs a new latch.
+    link.obs = (o) => { READY(o); o.position_inhibits.entries[0].triggering_release = 43; o.epoch_id += 1; };
+    s = await softUntil(page, (v) => !v.hidden && !v.refusal && !v.enableDisabled, `${tag} refusal dropped for new epoch/latch`);
     assert.deepEqual(pageErrors, [], `${tag}: page errors`);
+    log(`PASS ${tag}`);
+  } finally { await ctx.close(); }
+}
+
+// M7: the latch clears while the lease is being acquired after the hold -> no Enable is sent.
+async function runLeaseRaceCase(browser, port) {
+  const tag = 'zh-390-lease-race';
+  const { ctx, page, link, pageErrors } = await openCockpit(browser, port, { width: 390, lang: 'zh' });
+  try {
+    link.obs = READY;
+    await until(page, (v) => !v.hidden && !v.enableDisabled, `${tag} ready`);
+    assert.equal(await page.evaluate(() => S.leaseGeneration), null, `${tag}: starts without control`);
+    link.delayGrant = 700; link.onEnable = BLOCKING_REFUSAL;
+    await hold(page, '#pi-enable');
+    link.obs = (o) => { o.positions = REST.slice(); o.is_torqued = false; };
+    await sleep(1500);
+    check((link.enables.length) === (0), `${tag}: Enable sent after the latch cleared during lease acquisition`);
+    assert.deepEqual(pageErrors, []);
     log(`PASS ${tag}`);
   } finally { await ctx.close(); }
 }
@@ -382,9 +442,11 @@ async function runPinCase(browser, port) {
     for (const [width, lang] of [[390, 'zh'], [1024, 'en'], [390, 'en'], [1024, 'zh']]) {
       try { await runCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}: ${e.stack || e}`); }
     }
+    try { await runLeaseRaceCase(browser, port); } catch (e) { failed = true; log(`FAIL zh-390-lease-race: ${e.stack || e}`); }
     try { await runPinCase(browser, pinPort); } catch (e) { failed = true; log(`FAIL zh-390-pin: ${e.stack || e}`); }
   } finally { await browser.close(); await armd.stop(); await armdPin.stop(); }
   log(`screenshots: ${SHOT_DIR}`);
-  if (failed) { log('FAIL test_cockpit_feetech_inhibit_playwright'); process.exit(1); }
+  if (softFails) log(`FAIL-ASSERT count: ${softFails}`);
+  if (failed || softFails) { log('FAIL test_cockpit_feetech_inhibit_playwright'); process.exit(1); }
   log('PASS test_cockpit_feetech_inhibit_playwright');
 })();
