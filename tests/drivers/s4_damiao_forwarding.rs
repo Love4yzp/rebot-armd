@@ -27,6 +27,7 @@ struct ForwardingTestBus {
     disable_tx_delay: Duration,
     enqueue_disable_only: bool,
     status_reply_mask: u8,
+    fail_status_tx: bool,
     status_rx_delay: Duration,
     motor_pos: Arc<Mutex<[f32; 2]>>,
     clock_origin: Instant,
@@ -46,6 +47,7 @@ impl ForwardingTestBus {
             disable_tx_delay: Duration::ZERO,
             enqueue_disable_only: false,
             status_reply_mask: 0b11,
+            fail_status_tx: false,
             status_rx_delay: Duration::ZERO,
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
@@ -104,6 +106,9 @@ impl CanTransport for ForwardingTestBus {
             let mid = u16::from_le_bytes([frame.data[0], frame.data[1]]);
             let op = frame.data[2];
             if op == 0xCC && (mid == 1 || mid == 2) {
+                if self.fail_status_tx {
+                    return Err(TransportError::WouldBlock);
+                }
                 let idx = (mid - 1) as usize;
                 if self.status_reply_mask & (1 << idx) != 0 {
                     let st = self.motor_states.lock().unwrap()[idx];

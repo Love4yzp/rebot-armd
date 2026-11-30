@@ -52,12 +52,26 @@ struct Survey {
     wall_deadline: Instant,
     dispatched: bool,
     drained: bool,
+    axis_rx: bool,
+    status_tx_failed: bool,
     marks: [Option<QueryMark>; MAX_MODE_JOINTS],
     answers: [AxisProbe; MAX_MODE_JOINTS],
     report: ProbeReport,
 }
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
+    pub(super) fn startup_status_pending(&self, axis: usize) -> bool {
+        self.startup_probe.pending_status[axis].is_some_and(|pending| {
+            self.since(pending.mark.1) < SHUTDOWN_DISARM_PROOF_WINDOW
+        })
+    }
+
+    pub(super) fn note_startup_axis_rx(&mut self) {
+        if let Some(survey) = self.startup_probe.survey.as_mut() {
+            survey.axis_rx = true;
+        }
+    }
+
     pub(super) fn record_status_query_attempt(
         &mut self,
         motor: u16,
@@ -244,6 +258,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             wall_deadline,
             dispatched: false,
             drained: false,
+            axis_rx: false,
+            status_tx_failed: false,
             marks: [None; MAX_MODE_JOINTS],
             answers: [AxisProbe::Silent; MAX_MODE_JOINTS],
             report: ProbeReport::PASSIVE,
@@ -286,6 +302,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     survey.drained = drained;
                     if drained
                         && survey.dispatched
+                        && (!survey.status_tx_failed || survey.axis_rx)
                         && survey.answers[..self.motor_ids.len()]
                             .iter()
                             .all(|a| *a != AxisProbe::Silent)
@@ -342,11 +359,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let mut marks = [None; MAX_MODE_JOINTS];
         let attempts = self.startup_probe.attempts;
         let mut failure = None;
+        let mut status_tx_failed = false;
         for (i, mark) in marks.iter_mut().enumerate().take(self.motor_ids.len()) {
             if self.rt_torque_tx_seq[i].is_some()
-                || self.startup_probe.pending_status[i].is_some_and(|pending| {
-                    self.since(pending.mark.1) < SHUTDOWN_DISARM_PROOF_WINDOW
-                })
+                || self.startup_status_pending(i)
             {
                 failure = Some(ProbeFailure::Incomplete);
                 continue;
@@ -364,7 +380,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     failure = Some(ProbeFailure::Deadline);
                     break;
                 }
-                Err(TxRefusal::Transport(_)) => failure = Some(ProbeFailure::Transport),
+                Err(TxRefusal::Transport(_)) => status_tx_failed = true,
                 Err(_) => failure = Some(ProbeFailure::Incomplete),
             }
         }
@@ -377,6 +393,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         survey.report.tx = tx;
         survey.report.queried = tx != 0;
         survey.report.failure = failure;
+        survey.status_tx_failed = status_tx_failed;
         for (answer, mark) in survey.answers.iter_mut().zip(&marks).take(self.motor_ids.len()) {
             if mark.is_none() {
                 *answer = AxisProbe::Unknown;
@@ -416,6 +433,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         report.failure = failure.or(report.failure);
         if count < self.motor_ids.len() {
             report.failure = Some(ProbeFailure::Incomplete);
+        }
+        if survey.status_tx_failed && report.failure.is_none() {
+            if survey.axis_rx {
+                report.failure = Some(ProbeFailure::Transport);
+            } else {
+                // A drained survey with only submission errors and no axis
+                // traffic is the unpowered-bus case.
+                out[..count].fill(AxisProbe::Silent);
+            }
         }
         report.complete = report.failure.is_none();
         for answer in &mut out[..count] {

@@ -7,7 +7,7 @@ fn driver() -> DamiaoArmDriver<MockCanTransport> {
 }
 
 #[test]
-fn damiao_survey_counts_failed_transport_submission() {
+fn damiao_survey_counts_failed_transport_submission_on_silent_bus() {
     let mut driver = driver();
     driver
         .can_mut()
@@ -22,11 +22,11 @@ fn damiao_survey_counts_failed_transport_submission() {
             queried: true,
             tx: 1,
             rx: 0,
-            complete: false,
-            failure: Some(ProbeFailure::Transport),
+            complete: true,
+            failure: None,
         }
     );
-    assert_eq!(axes, [AxisProbe::Unknown]);
+    assert_eq!(axes, [AxisProbe::Silent]);
     assert!(driver.can_mut().peek_tx_frames().is_empty());
 }
 

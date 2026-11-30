@@ -90,7 +90,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             (None, None) => true,
             _ => false,
         };
-        if same_clock && status == 1 {
+        if !same_clock {
+            return;
+        }
+        if status == 1 {
             tx.on_at = Some(at);
         } else {
             tx.adverse = true;

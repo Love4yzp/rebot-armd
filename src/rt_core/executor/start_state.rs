@@ -94,7 +94,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
                     TorqueReg::Off => off += 1,
                     TorqueReg::On => {
                         on += 1;
-                        if fault.is_none() && mode.is_some() && position_fresh {
+                        if !unqualified && fault.is_none() && mode.is_some() && position_fresh {
                             survey.hold_mask |= 1 << joint;
                         }
                     }
@@ -123,8 +123,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         StartState::Disarmed
     } else if unqualified
         && survey.fault.is_none()
-        && answered == count
-        && (unknown == count || !report.queried)
+        && (unknown == count || (!report.queried && answered + silent == count))
     {
         StartState::UncertainQualified
     } else {
@@ -160,6 +159,7 @@ pub(super) fn commission(
     let mut after_silent = false;
     let mut waiting = false;
     loop {
+        progress.enter(Phase::SilentWait);
         let started = Instant::now();
         let deadline = started + SURVEY_BUDGET;
         let (report, unqualified) = match driver.rt_ext_mut() {
@@ -220,7 +220,6 @@ pub(super) fn commission(
             }
             std::thread::park_timeout(remaining.min(Duration::from_millis(20)));
         }
-        progress.enter(Phase::SilentWait);
     }
 }
 
@@ -250,6 +249,15 @@ mod tests {
         assert!(!on.partial);
         assert_eq!(on.state, StartState::Contradictory);
         assert_eq!(on.hold_mask, 0);
+    }
+
+    #[test]
+    fn quiet_passive_bus_requires_documentation_based_qualification() {
+        let axes = [AxisProbe::Silent; 2];
+        assert_eq!(classify(&axes, ProbeReport::PASSIVE, true).state,
+            StartState::UncertainQualified);
+        assert_eq!(classify(&axes, ProbeReport::PASSIVE, false).state,
+            StartState::Contradictory);
     }
 
     #[test]

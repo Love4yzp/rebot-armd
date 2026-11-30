@@ -435,6 +435,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if let Some(reply) = damiao::parse_register_reply(frame)
             .filter(|r| self.motor_ids.contains(&r.motor_id))
         {
+            self.note_startup_axis_rx();
             if self.awaiting_rx_boundary {
                 return;
             }
@@ -547,6 +548,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 return;
             }
             if let Ok(feedback) = damiao::unpack_feedback_frame(frame, &self.limits[idx]) {
+                self.note_startup_axis_rx();
                 if feedback.state_or_error != 0 || rx_time.is_none() {
                     self.last_nondisarm_evidence_seq[idx] = self.rx_seq;
                 }

@@ -454,6 +454,13 @@ fn damiao_hold_rejects_realtime_clock_step_after_tx() {
         rig.sample(1, 1, rig.now());
         rig.driver.read_joint_states().unwrap();
         assert_eq!(rig.adapter().startup_hold_on_mask(), accepted_mask);
+
+        // A correctly witnessed reply to the same TX still qualifies.
+        *rig.bus.kernel_rx_offset_ns.lock().unwrap() = Some(OFFSET_NS);
+        rig.clock.advance(Duration::from_millis(1));
+        rig.sample(1, 1, rig.now());
+        rig.driver.read_joint_states().unwrap();
+        assert_eq!(rig.adapter().startup_hold_on_mask(), 0b01);
     }
 }
 
@@ -520,6 +527,33 @@ fn damiao_startup_survey_rejects_prefence_and_post_deadline_frames() {
     assert_eq!(report.failure, Some(armd::driver::rt_contract::ProbeFailure::Deadline));
     assert_eq!(axes, [AxisProbe::Silent; 2]);
     assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+}
+
+#[test]
+fn damiao_startup_status_tx_error_is_silent_only_without_axis_rx() {
+    use armd::driver::rt_contract::{AxisProbe, ProbeFailure};
+
+    for with_rx in [false, true] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.fail_status_tx = true;
+        if with_rx {
+            bus.rx.lock().unwrap().push_back((
+                ForwardingTestBus::feedback_frame(2, 1, 0.0),
+                Some(clock.now()),
+            ));
+        }
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus, vec![1, 2]);
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = driver.rt_ext_mut().unwrap().startup_probe(
+            Instant::now() + Duration::from_millis(10), &mut axes,
+        );
+
+        assert!(report.queried);
+        assert_eq!((report.tx, report.rx), (2, u16::from(with_rx)));
+        assert_eq!(report.complete, !with_rx);
+        assert_eq!(report.failure, with_rx.then_some(ProbeFailure::Transport));
+        assert_eq!(axes, [if with_rx { AxisProbe::Unknown } else { AxisProbe::Silent }; 2]);
+    }
 }
 
 #[test]
