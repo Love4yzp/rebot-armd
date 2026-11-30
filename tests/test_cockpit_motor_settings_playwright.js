@@ -1,0 +1,334 @@
+// Cockpit motor settings recovery (MOTOR_TIMEOUT_UNSET, p0-spec-r3 milestone 3b), Playwright against a mock armd.
+//
+// The page comes from the node assembler (cockpit sources of this checkout) and talks to `armd --follower mock`
+// through a routed WebSocket proxy that can patch observations (positions, is_torqued, motor_settings) and answer
+// selected commands with live-contract replies (Enable refusals, the mit_timeout commissioning terminal).
+// Checks:
+// - Enable refusal -> L1 banner (en/zh, 1024 and 390 px), L3 "Enable did not run", old raw toast gone;
+// - PIN enforced: "Unlock and restore" -> unlock -> confirmation -> per-axis results -> ready -> held Enable arms;
+// - partial terminal: per-axis verified / unconfirmed / not attempted and Retry text;
+// - disabled reasons shown without hover: off rest, torque on, no PIN ("PIN not required"), no control, stale;
+// - at-arm drawer: manual variant with live placement hints, power-cycle variant restored after a same-tab reload,
+//   a new tab after the power cycle shows no banner and no drawer;
+// - J7 typed failure copy (ctrl_mode_readback_mismatch) and the generic copy without it;
+// - observation.motor_settings absent vs present (mismatch opens L1 without a refusal, ok shows nothing,
+//   the server gate wins over the browser's rest estimate).
+// Screenshots go to SHOT_DIR (default: a temp dir). Run: cargo build --bin armd && node tests/test_cockpit_motor_settings_playwright.js
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+let chromium;
+try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = require('/usr/local/lib/node_modules/@playwright/cli/node_modules/playwright')); }
+const { assemble } = require('../src/api/cockpit/assembler/assemble.cjs');
+
+const ROOT = path.resolve(__dirname, '..');
+const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
+const B601_CONFIG = path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json');
+const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-cockpit-msr-'));
+const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
+const PAGE = assemble(path.join(ROOT, 'src', 'api'));
+const EN = { l1: 'Motor settings prevent enabling', ready: 'Motor settings restored. Ready to enable.', notRun: 'Enable did not run.' };
+const ZH = { l1: '电机设置异常，机械臂无法使能' };
+
+const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let passed = 0;
+const pass = (name) => { passed++; console.log(`PASS ${name}`); };
+
+async function freePort() {
+  for (let i = 0; i < 16; i++) {
+    const port = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => { const p = srv.address().port; srv.close(() => resolve(p)); });
+    });
+    if (!FORBIDDEN_PORTS.has(port)) return port;
+  }
+  throw new Error('no free port');
+}
+
+async function startArmd(port, extra = []) {
+  assert(fs.existsSync(ARMD_BIN), `armd binary not found at ${ARMD_BIN} (cargo build --bin armd)`);
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'armd-msr-state-'));
+  const args = ['--follower', 'mock', '--config', B601_CONFIG, '--port', String(port), '--log-dir', 'off', '--blackbox-dir', 'off', '--episodes-dir', 'off', ...extra];
+  const logs = [];
+  const child = spawn(ARMD_BIN, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RUST_LOG: 'warn', ARMD_APP_CONFIG: 'off', ARMD_POSES: path.join(state, 'poses.json'), ARMD_SEQUENCES: path.join(state, 'sequences.json') } });
+  child.stdout.on('data', (c) => logs.push(String(c)));
+  child.stderr.on('data', (c) => logs.push(String(c)));
+  const stop = () => new Promise((resolve) => {
+    const done = () => { fs.rmSync(state, { recursive: true, force: true }); resolve(); };
+    if (child.exitCode !== null || child.signalCode !== null) { done(); return; }
+    const kt = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, 3000);
+    child.once('exit', () => { clearTimeout(kt); done(); });
+    child.kill('SIGTERM');
+  });
+  const end = Date.now() + 15000;
+  for (;;) {
+    if (child.exitCode !== null) { await stop(); throw new Error(`armd exited early:\n${logs.join('')}`); }
+    try { const o = await (await fetch(`http://127.0.0.1:${port}/api/v1/observation`)).json(); if (Array.isArray(o.positions) && o.positions.length) break; } catch (_) {}
+    if (Date.now() > end) { await stop(); throw new Error('armd not ready'); }
+    await sleep(100);
+  }
+  return { stop };
+}
+
+// link.patch(o): edit each observation; link.hook(cmd): a reply object answers the command instead of armd.
+async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = null } = {}) {
+  const context = ctx || await browser.newContext({ viewport: { width, height: width < 600 ? 844 : 800 }, locale: lang === 'zh' ? 'zh-CN' : 'en-US', hasTouch: width < 600 });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message || String(e)));
+  if (process.env.MSR_DEBUG) page.on('console', (m) => console.log('console', m.type(), m.text()));
+  await page.route('**/*', (route) => {
+    const u = new URL(route.request().url());
+    if (u.protocol === 'data:' || u.protocol === 'blob:') return route.continue();
+    if (u.hostname !== '127.0.0.1' || Number(u.port) !== port) return route.abort('blockedbyclient');
+    if (u.pathname === '/' || u.pathname === '/index.html') return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: PAGE });
+    if (u.pathname.startsWith('/api/v1/detection/') || u.pathname.startsWith('/api/v1/vision/')) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false, mode: 'off', available: {} }) });
+    return route.continue();
+  });
+  const link = { patch: null, hook: null, silent: false, epoch: null, sent: [] };
+  await page.routeWebSocket(/.*/, (ws) => {
+    const u = new URL(ws.url());
+    if (u.hostname !== '127.0.0.1' || Number(u.port) !== port || u.pathname !== '/api/v1/ws') { ws.close(); return; }
+    const server = ws.connectToServer();
+    ws.onMessage((raw) => {
+      let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
+      if (j && j.type === 'command') link.sent.push(j);
+      const r = j && j.type === 'command' && link.hook ? link.hook(j) : null;
+      if (r) { ws.send(JSON.stringify({ request_id: j.request_id, epoch_id: link.epoch, ...r })); return; }
+      server.send(raw);
+    });
+    server.onMessage((raw) => {
+      if (link.silent) return;
+      let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
+      if (j && !j.type && Array.isArray(j.positions)) { link.epoch = j.epoch_id; if (link.patch) { link.patch(j); ws.send(JSON.stringify(j)); return; } }
+      ws.send(raw);
+    });
+  });
+  if (!ctx) await page.addInitScript((l) => { try { localStorage.setItem('lang', l); } catch (_) {} }, lang);
+  await page.goto(`http://127.0.0.1:${port}/`);
+  await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && S.dof > 0 && S.epoch != null && Array.isArray(S.rest), null, { timeout: 15000 }).catch(async (e) => { console.error('page errors', errors, await page.evaluate(() => ({ f: typeof obsFresh === 'function' && obsFresh(), dof: S.dof, ep: S.epoch, rest: S.rest, conn: S.connLost, ws: S.ws && S.ws.url, rs: S.ws && S.ws.readyState, seen: S.wsObsSeen, obs: !!S.obs, live: isLive() })).catch((x) => String(x))); throw e; });
+  const rest = await page.evaluate(() => S.rest.slice());
+  link.rest = rest;
+  link.atRest = (dq = {}, torqued = null) => (o) => { for (let i = 0; i < 6; i++) o.positions[i] = rest[i] + (dq[i] || 0); if (torqued != null) o.is_torqued = torqued; };
+  link.patch = link.atRest();
+  return { context, page, link, errors };
+}
+
+const refusal = (joints = ['joint_2', 'joint_6']) => ({
+  type: 'command_reject', status: 409, code: 'MOTOR_TIMEOUT_UNSET', error: 'MOTOR_TIMEOUT_UNSET', safety_state: 'Idle',
+  message: 'joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts (joint_2=0, joint_6=0)',
+  recovery_action: 'restore_motor_settings', repair: 'Restore motor settings from the cockpit banner with the arm at rest, or restart the service.',
+  joints, expected: Object.fromEntries(joints.map((j) => [j, 2000])), observed: Object.fromEntries(joints.map((j) => [j, 0])),
+});
+const ident = (j, timeout) => ({ joint: j, motor_id: j, reply_id: 0x10 + j, esc_id: j, mst_id: 0x10 + j, sw_ver: 1, ctrl_mode: 1, pmax: 12.5, vmax: 30, tmax: 10, timeout_raw: timeout });
+const commissionRow = (j) => ({ before: ident(j, 0), written_raw: 2000, ack_raw: 2000, readback: ident(j, 2000), unit_us: 50, unit_verified: false });
+const isEnable = (c) => c.path === '/api/v1/torque' && c.body && c.body.enable === true;
+const isRestore = (c) => c.path === '/api/v1/calibration/mit_timeout';
+
+async function holdEnable(page) {
+  await sleep(400); // the enable handler ignores presses for 300 ms after a send
+  await page.locator('#btn-enable').scrollIntoViewIfNeeded();
+  const b = await page.locator('#btn-enable').boundingBox();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.mouse.down(); await sleep(750); await page.mouse.up();
+}
+const txt = (page, sel) => page.evaluate((s) => { const e = document.querySelector(s); return e && !e.hidden && e.getClientRects().length ? e.textContent.trim() : null; }, sel);
+const waitTxt = (page, sel, want, timeout = 5000) => page.waitForFunction(([s, w]) => {
+  const e = document.querySelector(s); return !!e && !e.hidden && e.getClientRects().length > 0 && e.textContent.includes(w);
+}, [sel, want], { timeout }).catch(async () => { throw new Error(`${sel}: want "${want}", got "${await txt(page, sel)}"`); });
+const toasts = (page) => page.evaluate(() => [...document.querySelectorAll('#toasts .toast')].map((x) => x.textContent));
+async function shot(page, name) { const f = path.join(SHOT_DIR, name + '.png'); await page.screenshot({ path: f, fullPage: false }); log('screenshot', f); }
+const showBanner = (page) => page.evaluate(() => document.getElementById('ms-banner').scrollIntoView({ block: 'center' }));
+
+async function refuseAndShowBanner(page, link, lang) {
+  link.hook = (c) => (isEnable(c) ? refusal() : null);
+  await holdEnable(page);
+  await waitTxt(page, '#ms-title', lang === 'zh' ? ZH.l1 : EN.l1);
+  const ts = await toasts(page);
+  assert(ts.some((x) => x.includes(lang === 'zh' ? '本次未使能。' : EN.notRun)), `L3 toast: ${JSON.stringify(ts)}`);
+  assert(!ts.some((x) => x.includes('MOTOR_TIMEOUT_UNSET') || x.includes('TIMEOUT readback')), `no raw toast: ${JSON.stringify(ts)}`);
+}
+
+async function main() {
+  // The page is fulfilled from the assembler; Chromium would treat it as a public origin and block its loopback WebSocket.
+  const browser = await chromium.launch({ args: ['--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests'] });
+  const portPin = await freePort(), portOpen = await freePort();
+  const armdPin = await startArmd(portPin, ['--operator-pin', '123456']);
+  const armdOpen = await startArmd(portOpen);
+  const pages = [];
+  try {
+    // 1. en 1024, PIN enforced, field absent: refusal -> locked -> unlock -> confirm -> results -> ready -> Enable.
+    {
+      const { page, link, errors, context } = await openCockpit(browser, portPin, { width: 1024, lang: 'en' }); pages.push(context);
+      await refuseAndShowBanner(page, link, 'en');
+      await waitTxt(page, '#ms-safety', 'Torque is off. The arm will not move.');
+      await waitTxt(page, '#ms-restore', '🔒 Unlock and restore');
+      await waitTxt(page, '#ms-why', 'Operator PIN required.');
+      await waitTxt(page, '#ms-pin-help', 'Need the PIN? Go to reCamera console → rebot-teleop settings → Operator Access to find the setting or set a new PIN.');
+      assert.equal(await page.evaluate(() => document.getElementById('ms-req-pin').classList.contains('ok')), false);
+      await showBanner(page); await shot(page, 'en-1024-locked');
+      pass('refusal opens L1 (en 1024), locked action with PIN help, L3 toast only');
+      await page.click('#ms-restore');
+      await page.waitForSelector('#op-modal:not([hidden])');
+      await waitTxt(page, '#op-why', 'Restoring motor settings needs the operator PIN');
+      await page.fill('#op-pin', '123456');
+      await page.click('#op-unlock');
+      await waitTxt(page, '#ms-confirm', 'This writes the motor settings configured for this arm. Torque stays off.');
+      assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'ms-confirm-ok');
+      assert.equal(link.sent.filter(isRestore).length, 0, 'no write before confirmation');
+      await shot(page, 'en-1024-confirm');
+      link.hook = (c) => (isRestore(c) ? { type: 'command_ack', dry_run: false, timeout_counts: 2000, commissioning: [1, 2, 3, 4, 5, 6].map(commissionRow) } : null);
+      await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-title', EN.ready);
+      const req = link.sent.filter(isRestore);
+      assert.equal(req.length, 1);
+      assert.deepEqual(req[0].body, { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000, dry_run: false });
+      const axes = await page.evaluate(() => [...document.querySelectorAll('#ms-axes li')].map((x) => x.textContent));
+      assert.deepEqual(axes, [1, 2, 3, 4, 5, 6].map((j) => `J${j} verified`));
+      await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.');
+      await waitTxt(page, '#ms-result-sub', 'Hold “Enable” to continue.');
+      await waitTxt(page, '#ms-banner', EN.ready);
+      await shot(page, 'en-1024-ready');
+      pass('unlock -> confirmation -> one mit_timeout write from backend targets -> per-axis verified -> ready');
+      link.hook = null;
+      await holdEnable(page);
+      await page.waitForFunction(() => S.state === 'Armed' && S.obs?.is_torqued === true, null, { timeout: 6000 });
+      await page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
+      pass('held Enable arms after Restore; banner gone');
+      assert.deepEqual(errors, []);
+    }
+    // 2. zh 390, no PIN, field absent: refusal, partial terminal, disabled reasons, drawer variants, reload, new tab.
+    {
+      const { page, link, errors, context } = await openCockpit(browser, portOpen, { width: 390, lang: 'zh' }); pages.push(context);
+      await refuseAndShowBanner(page, link, 'zh');
+      await waitTxt(page, '#ms-req-pin', '无需 PIN');
+      await waitTxt(page, '#ms-restore', '恢复电机设置');
+      assert.equal(await page.evaluate(() => document.getElementById('ms-restore').disabled), false);
+      await showBanner(page); await shot(page, 'zh-390-banner');
+      pass('refusal opens L1 (zh 390), PIN not required');
+      link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 502, code: 'MIT_TIMEOUT_FAILED', error: 'MIT_TIMEOUT_FAILED', message: 'write not confirmed; applied [1, 2], uncertain [3] (write sent, not confirmed), not attempted [4, 5, 6]', applied: [1, 2], commissioning: [1, 2].map(commissionRow), uncertain: [3], not_attempted: [4, 5, 6] } : null);
+      await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-result-sub', 'J3, J4, J5, J6 未确认。确认机械臂电源已接通后重试。');
+      const axes = await page.evaluate(() => [...document.querySelectorAll('#ms-axes li')].map((x) => x.textContent));
+      assert.deepEqual(axes, ['J1 已验证', 'J2 已验证', 'J3 未确认', 'J4 未尝试', 'J5 未尝试', 'J6 未尝试']);
+      await waitTxt(page, '#ms-retry', '重试');
+      await page.click('#ms-retry'); await page.click('#ms-confirm-ok');
+      await waitTxt(page, '#ms-result-sub', '保持机械臂在收纳位。复制技术详情发给支持。');
+      await waitTxt(page, '#ms-copy-inline', '复制技术详情');
+      await shot(page, 'zh-390-partial');
+      pass('partial terminal: per-axis verified/unconfirmed/not attempted, Retry, repeated-failure support copy');
+      link.hook = null;
+      // disabled reasons, no hover needed
+      link.patch = link.atRest({ 1: 0.4 }, false);
+      await waitTxt(page, '#ms-why', '不可用：机械臂不在收纳位。点「开始处理」。');
+      await waitTxt(page, '#ms-gate-act', '开始处理');
+      await waitTxt(page, '#ms-safety', '机械臂未上力。');
+      assert.equal(await page.evaluate(() => document.getElementById('ms-restore').disabled), true);
+      link.patch = link.atRest({}, true);
+      await waitTxt(page, '#ms-why', '不可用：点「关闭力矩」，然后继续。');
+      await waitTxt(page, '#ms-gate-act', '关闭力矩');
+      await waitTxt(page, '#ms-safety', '电机正把机械臂保持在当前位置。');
+      link.patch = link.atRest();
+      link.silent = true;
+      await waitTxt(page, '#ms-why', '不可用：等待新的电机反馈。');
+      await waitTxt(page, '#ms-safety', '正在等待新的电机反馈，力矩状态尚未确认。');
+      link.silent = false;
+      await page.waitForFunction(() => obsFresh(), null, { timeout: 20000 });
+      pass('disabled reasons: off rest, torque on, stale (zh)');
+      // drawer, manual variant (torque positively off)
+      link.patch = link.atRest({ 1: 0.4 }, false);
+      await waitTxt(page, '#ms-gate-act', '开始处理');
+      await page.click('#ms-gate-act');
+      await page.waitForSelector('#msd:not([hidden])');
+      assert.equal(await page.evaluate(() => document.getElementById('msd-preface').hidden), true);
+      await page.click('#msd-steps li:nth-child(1) input');
+      await waitTxt(page, '#msd-steps', '用手将机械臂放回折叠的收纳位。');
+      await waitTxt(page, '#msd-joints', '将 J2 向收纳位移动');
+      await waitTxt(page, '#msd-joints', 'J1 已在收纳范围内');
+      await shot(page, 'zh-390-drawer-manual');
+      link.patch = link.atRest({ 0: 0.12 }, false); // inside the J1 envelope (0.15 rad), outside 0.08
+      await page.click('#msd-steps li:nth-child(2) input');
+      await waitTxt(page, '#msd-final', '机械臂已在收纳位，力矩已关闭。');
+      await page.click('#msd-finish');
+      await waitTxt(page, '#ms-restore', '恢复电机设置');
+      pass('drawer manual variant: live placement hints, J1 uses its 0.15 rad envelope, automatic final check');
+      // power-cycle variant (torque on away from rest), saved across a same-tab reload
+      link.patch = link.atRest({ 1: 0.4 }, true);
+      await waitTxt(page, '#ms-gate-act', '开始处理');
+      await page.click('#ms-gate-act');
+      await waitTxt(page, '#msd-preface', '先扶住机械臂。断电后电机不再出力，抬起的机械臂可能下落。');
+      for (const n of [1, 2, 3]) await page.click(`#msd-steps li:nth-child(${n}) input`);
+      await waitTxt(page, '#msd-steps', '此页面可能断开，机械臂重新通电后会重新连接。若未自动恢复，请刷新此页面。');
+      await shot(page, 'zh-390-drawer-power');
+      await page.reload();
+      await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && Array.isArray(S.rest), null, { timeout: 15000 });
+      await page.waitForSelector('#msd:not([hidden])');
+      const checks = await page.evaluate(() => [...document.querySelectorAll('#msd-steps input')].map((x) => x.checked));
+      assert.deepEqual(checks, [true, true, true, false, false]);
+      pass('power-cycle drawer: preface, reconnect note, progress restored after a same-tab reload');
+      const tab2 = await context.newPage();
+      await tab2.route('**/*', (route) => { const u = new URL(route.request().url()); return u.pathname === '/' ? route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: PAGE }) : route.continue(); });
+      await tab2.goto(`http://127.0.0.1:${portOpen}/`);
+      await tab2.waitForFunction(() => typeof obsFresh === 'function' && obsFresh(), null, { timeout: 15000 });
+      await sleep(500);
+      assert.equal(await tab2.evaluate(() => [document.getElementById('ms-banner').hidden, document.getElementById('msd').hidden].join()), 'true,true');
+      await waitTxt(tab2, '#enable-txt', '使能');
+      pass('new tab after the power cycle: no banner, no drawer, normal Enable');
+      await tab2.close();
+      assert.deepEqual(errors, []);
+      await context.close(); pages.pop();
+    }
+    // 3. en 390 + zh 1024 banner screenshots; J7 typed copy; field present vs absent; no-control reason.
+    {
+      const { page, link, errors, context } = await openCockpit(browser, portOpen, { width: 390, lang: 'en' }); pages.push(context);
+      await refuseAndShowBanner(page, link, 'en');
+      await showBanner(page); await shot(page, 'en-390-banner');
+      link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
+      await holdEnable(page);
+      await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.')), null, { timeout: 5000 }).catch(async (e) => { console.error('toasts', await toasts(page), link.sent.slice(-3).map((c) => c.path + JSON.stringify(c.body))); throw e; });
+      link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'motor 3 did not confirm enable' } : null);
+      await holdEnable(page);
+      await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('motor 3 did not confirm enable') && !x.textContent.includes('Gripper')), null, { timeout: 5000 });
+      pass('J7 typed failure copy with ctrl_mode_readback_mismatch, generic copy without');
+      link.hook = null;
+      await context.close(); pages.pop();
+    }
+    {
+      const holder = await openCockpit(browser, portOpen, { width: 1024, lang: 'zh' }); pages.push(holder.context);
+      holder.link.hook = (c) => (isEnable(c) ? refusal() : null);
+      await refuseAndShowBanner(holder.page, holder.link, 'zh');
+      await showBanner(holder.page); await shot(holder.page, 'zh-1024-banner');
+      const ms = (state, gate, extra = {}) => ({ state, restore_gate: gate, torque_evidence: 'off', rest_evidence: gate === 'off_rest' ? 'off_rest' : 'in_envelope', last_sample_at_ms: 1000, restore_target: { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000 }, ...extra });
+      const obsr = await openCockpit(browser, portOpen, { width: 1024, lang: 'en' }); pages.push(obsr.context);
+      assert.equal(await obsr.page.evaluate(() => document.getElementById('ms-banner').hidden), true, 'field absent, no refusal: no banner');
+      const base = obsr.link.atRest();
+      obsr.link.patch = (o) => { base(o); o.motor_settings = ms('mismatch', 'ready', { rows: [{ joint: 2, register: 'TIMEOUT', expected: 2000, observed: 0, status: 'mismatch' }], watermark: { driver_generation: 1, sweep_start_uptime_ms: 5000 } }); };
+      await waitTxt(obsr.page, '#ms-title', EN.l1);
+      await waitTxt(obsr.page, '#ms-why', 'Unavailable: Control is required. Tap “Take control”.');
+      await waitTxt(obsr.page, '#ms-gate-act', 'Take control');
+      pass('field present: mismatch opens L1 without a refusal; observer sees the no-control reason');
+      obsr.link.patch = (o) => { base(o); o.motor_settings = ms('mismatch', 'off_rest', { watermark: { driver_generation: 1, sweep_start_uptime_ms: 6000 } }); };
+      await waitTxt(obsr.page, '#ms-why', 'Unavailable: The arm is away from rest. Tap “Start recovery”.');
+      obsr.link.patch = (o) => { base(o); o.motor_settings = ms('ok', 'ready', { watermark: { driver_generation: 1, sweep_start_uptime_ms: 11000 } }); };
+      await obsr.page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
+      holder.link.patch = obsr.link.patch;
+      await holder.page.waitForFunction(() => document.getElementById('ms-banner').hidden, null, { timeout: 3000 });
+      pass('field present: server gate wins over the browser estimate; a newer all-match sweep retires the refusal');
+      assert.deepEqual([...holder.errors, ...obsr.errors], []);
+    }
+  } finally {
+    for (const c of pages) await c.close().catch(() => {});
+    await browser.close();
+    await armdPin.stop(); await armdOpen.stop();
+  }
+  console.log(`ALL PASS (${passed}) screenshots: ${SHOT_DIR}`);
+}
+
+main().catch((e) => { console.error('FAIL', e && e.stack ? e.stack : e); process.exit(1); });
