@@ -13,6 +13,9 @@
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
 //! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
+#[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod bench_timing;
 #[cfg(not(target_arch = "wasm32"))]
 mod content_hash;
 mod geometry;

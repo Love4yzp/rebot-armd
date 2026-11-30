@@ -1,5 +1,6 @@
 //! In-process driver feedback for a release through the actual supervisor tracking path.
 use super::{counted, Fixture};
+use armd::chain::bench_timing::measure_release;
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
 use armd::model::{ArmConfig, JointState};
 use armd::rt_core::broker::{BootId, Broker, Capacities, ClientId, RequestId, Submit};
@@ -154,6 +155,7 @@ pub(super) struct Sample {
     pub sweeps: usize,
     pub stop: bool,
     pub elapsed_us: f64,
+    pub non_sweep_us: f64,
     pub phase_us: [f64; 3],
     pub allocs: usize,
     pub frees: usize,
@@ -260,19 +262,21 @@ impl Prepared {
 
     pub(super) fn sample(&mut self) -> Sample {
         let clock = self.release.clock().clone();
-        let start = Instant::now();
         let mut at = [None; 3];
-        let ((report, end), allocs, frees) = counted(|| {
-            let report = self.release.step_with_clock(|| {
-                let phase = self.checkpoint.swap(0, Ordering::Relaxed);
-                if phase > 0 {
-                    at[usize::from(phase - 1)] = Some(Instant::now());
-                }
-                clock.now()
-            });
-            (report, Instant::now())
+        let ((report, timing), allocs, frees) = counted(|| {
+            measure_release(|| {
+                self.release.step_with_clock(|| {
+                    let phase = self.checkpoint.swap(0, Ordering::Relaxed);
+                    if phase > 0 {
+                        at[usize::from(phase - 1)] = Some(Instant::now());
+                    }
+                    clock.now()
+                })
+            })
         });
         let micros = |begin: Instant, end: Instant| (end - begin).as_secs_f64() * 1e6;
+        assert_eq!(timing.non_sweep + timing.sweep, timing.end - timing.start);
+        assert!(!timing.sweep.is_zero(), "adaptive sweep was timed");
         let core = &mut self.release.core;
         let mut primary_refused_budget = false;
         while let Some(event) = core.safety.pop_log_event() {
@@ -302,11 +306,12 @@ impl Prepared {
             cells: core.release_cert_cells_used(),
             sweeps: core.tracking.last_tick_sweep_evals,
             stop: core.tracking.holding_fallback_pose,
-            elapsed_us: micros(start, end),
+            elapsed_us: micros(timing.start, timing.end),
+            non_sweep_us: timing.non_sweep.as_secs_f64() * 1e6,
             phase_us: [
                 micros(at[0], at[1]),
                 micros(at[1], at[2]),
-                micros(at[2], end),
+                micros(at[2], timing.end),
             ],
             allocs,
             frees,

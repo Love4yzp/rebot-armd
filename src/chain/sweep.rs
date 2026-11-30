@@ -141,6 +141,8 @@ impl WorkspaceEvaluator<'_> {
             self.check_and_advance_slice_rt_ctx(scratch_c1, min_depths, endpoint_phase, start_outside)?;
             return Ok(());
         };
+        #[cfg(all(feature = "testing", not(target_arch = "wasm32")))]
+        let _sweep_timing = super::bench_timing::begin_sweep();
         let pool_slots = sweep_slab.len().checked_div(n).unwrap_or(0).min(sweep_free.capacity());
         if pool_slots < 2 || sweep_stack.capacity() == 0 {
             return Err(WorkspaceFailureRt { kind: WorkspaceFailureKindRt::BudgetExceeded { max_budget, slot: Some(first_slot), start_outside }, phase: sweep_phase });

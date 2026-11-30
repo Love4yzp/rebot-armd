@@ -8,7 +8,8 @@
 //!   `K=1 (135×6)`, `K=4 (183×6)`, and `256×8`, reporting both total and non-sweep percentiles
 //!   plus per-component `p50`/`p99` and wake lateness when paced (`--period-ms 20`).
 //! - `production_release` on the three shipped sizes drives one supervisor install and
-//!   tracking/braking release with in-process feedback. Component timings use release checkpoints.
+//!   tracking/braking release with in-process feedback. Component timings use release checkpoints,
+//!   and non-sweep timing accumulates the intervals outside adaptive sweep traversal.
 //! - `sweep_cap_trial` is opt-in and measures the production sweep kernel with lower, bench-only
 //!   caps. For 12 shared bisections with shipped 7/6/6 reserves, use
 //!   `--case sweep_cap_trial --shared-sweep-cap 12`.

@@ -25,9 +25,7 @@ struct Record<'a> {
     commit_to_target: StatsUs,
     target_to_output: StatsUs,
     output_through_release_end: StatsUs,
-    // All bisections occur in the output window. Pre-output time bounds non-sweep
-    // work from below, while full-release time bounds it from above.
-    non_sweep_lower_bound: StatsUs,
+    non_sweep: StatsUs,
     #[serde(skip_serializing_if = "Option::is_none")]
     wake_late: Option<StatsUs>,
 }
@@ -69,7 +67,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
     }
     let mut total = Vec::with_capacity(cli.iters);
     let mut phases: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(cli.iters));
-    let mut pre_output = Vec::with_capacity(cli.iters);
+    let mut non_sweep = Vec::with_capacity(cli.iters);
     let mut wake = Vec::with_capacity(cli.iters);
     let (mut allocs, mut frees) = (0, 0);
     let period = Duration::from_millis(cli.period_ms);
@@ -89,7 +87,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
             allocs += sample.allocs;
             frees += sample.frees;
             total.push(sample.elapsed_us);
-            pre_output.push(sample.elapsed_us - sample.phase_us[2]);
+            non_sweep.push(sample.non_sweep_us);
             phases[0].push((sample.elapsed_us - sample.phase_us.iter().sum::<f64>()).max(0.0));
             for (values, elapsed) in phases[1..].iter_mut().zip(sample.phase_us) {
                 values.push(elapsed);
@@ -118,7 +116,7 @@ pub(super) fn run(cli: &Cli, fx: &Fixture, caps: RtWorkspaceCaps, case: &str) ->
         commit_to_target,
         target_to_output,
         output_through_release_end,
-        non_sweep_lower_bound: summarize(&mut pre_output),
+        non_sweep: summarize(&mut non_sweep),
         wake_late: (!wake.is_empty()).then(|| summarize(&mut wake)),
     };
     println!(
