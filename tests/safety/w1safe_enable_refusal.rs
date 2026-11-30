@@ -390,10 +390,21 @@ async fn w1safe_legacy_ws_zero_frame_timeout_unset_stays_idle_disarmed_and_allow
     assert_eq!(details["expected"]["joint_6"], json!(2000));
     assert_eq!(details["observed"]["joint_2"], json!(0));
     assert_eq!(details["observed"]["joint_6"], json!(0));
+    assert_eq!(
+        details["recovery_action"],
+        json!("restore_motor_settings"),
+        "MOTOR_TIMEOUT_UNSET must expose recovery_action: {details}"
+    );
     let repair = details["repair"].as_str().expect("details.repair string");
+    assert_eq!(
+        repair,
+        armd::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
+        "repair hint must use the neutral compatibility label: {repair}"
+    );
     assert!(
-        repair.contains("mit_timeout") && repair.contains("restart"),
-        "repair hint must explain WS mit_timeout and restart: {repair}"
+        !error.message.contains(repair) && !error.message.contains("Calibration page"),
+        "MOTOR_TIMEOUT_UNSET message must not embed the English workflow: {}",
+        error.message
     );
 
     assert_eq!(bus.enable_tx_count(), 0, "must transmit zero CMD_ENABLE frames");
@@ -530,11 +541,21 @@ async fn w1safe_executor_ws_zero_frame_timeout_unset_request_bound_and_allows_sh
     );
     assert_eq!(rej1["expected"]["joint_2"], json!(2000));
     assert_eq!(rej1["observed"]["joint_2"], json!(0));
+    assert_eq!(
+        rej1["recovery_action"],
+        json!("restore_motor_settings"),
+        "missing recovery_action: {rej1}"
+    );
+    assert_eq!(
+        rej1["repair"],
+        json!(armd::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT),
+        "unexpected repair hint: {rej1}"
+    );
     assert!(
-        rej1["repair"]
+        rej1["message"]
             .as_str()
-            .is_some_and(|r| r.contains("mit_timeout")),
-        "missing repair hint: {rej1}"
+            .is_some_and(|m| !m.contains("Calibration page") && !m.contains("cockpit banner")),
+        "message must not embed English workflow: {rej1}"
     );
     assert_eq!(bus.enable_tx_count(), 0, "0 CMD_ENABLE frames on refusal");
 
@@ -726,7 +747,10 @@ fn w1safe_m5_timeout_unset_message_and_cockpit_display_include_repair_hint() {
     info.record(5, 2000, 500);
     let details = info.into_details(&cfg.joint_names);
 
-    // 1. Wire `message` must directly contain joints, observed values, and the repair sentence.
+    // 1. Wire `message` keeps joint diagnostic details and omits the embedded English workflow,
+    // while `recovery_action` and compatibility `repair` carry the machine-readable and neutral labels.
+    assert_eq!(details.recovery_action, "restore_motor_settings");
+    assert_eq!(details.repair, armd::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT);
     let msg_lower = details.message.to_ascii_lowercase();
     assert!(
         details.message.contains("joint_2=0") && details.message.contains("joint_6=500"),
@@ -734,22 +758,28 @@ fn w1safe_m5_timeout_unset_message_and_cockpit_display_include_repair_hint() {
         details.message
     );
     assert!(
-        msg_lower.contains("at the rest pose")
-            && details.message.contains("TIMEOUT write in the cockpit Calibration page")
-            && msg_lower.contains("restart the service"),
-        "MOTOR_TIMEOUT_UNSET message must include the actionable repair sentence, got: {}",
+        !msg_lower.contains("cockpit banner")
+            && !details.message.contains("TIMEOUT write in the cockpit Calibration page")
+            && !msg_lower.contains("restart the service"),
+        "MOTOR_TIMEOUT_UNSET message must not embed the English workflow, got: {}",
         details.message
     );
     // Keep compatibility with existing substring checks ("joint N TIMEOUT readback mismatch: ...").
     assert!(details.message.contains("joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts"));
 
-    // Fallback ApiError::motor_timeout_unset(None, &[]) must also carry the repair sentence in message.
+    // Fallback ApiError::motor_timeout_unset(None, &[]) uses the same recovery_action/repair and workflow-free message.
     let fallback = armd::api::rest::ApiError::motor_timeout_unset(None, &[]);
+    let fb_details = fallback
+        .details
+        .as_deref()
+        .expect("fallback MOTOR_TIMEOUT_UNSET must include details");
+    assert_eq!(fb_details["recovery_action"], json!("restore_motor_settings"));
+    assert_eq!(fb_details["repair"], json!(armd::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT));
     assert!(
-        fallback.message.to_ascii_lowercase().contains("at the rest pose")
-            && fallback.message.contains("TIMEOUT write in the cockpit Calibration page")
-            && fallback.message.to_ascii_lowercase().contains("restart the service"),
-        "fallback MOTOR_TIMEOUT_UNSET message must include repair hint, got: {}",
+        !fallback.message.to_ascii_lowercase().contains("cockpit banner")
+            && !fallback.message.contains("TIMEOUT write in the cockpit Calibration page")
+            && !fallback.message.to_ascii_lowercase().contains("restart the service"),
+        "fallback MOTOR_TIMEOUT_UNSET message must not embed the English workflow, got: {}",
         fallback.message
     );
 
@@ -761,6 +791,7 @@ fn w1safe_m5_timeout_unset_message_and_cockpit_display_include_repair_hint() {
         "code": "MOTOR_TIMEOUT_UNSET",
         "status": 409,
         "message": details.message,
+        "recovery_action": details.recovery_action,
         "joints": details.joints,
         "expected": details.expected,
         "observed": details.observed,
@@ -771,10 +802,11 @@ fn w1safe_m5_timeout_unset_message_and_cockpit_display_include_repair_hint() {
         "code": "MOTOR_TIMEOUT_UNSET",
         "status": 409,
         "message": "joint 2 TIMEOUT readback mismatch",
+        "recovery_action": "restore_motor_settings",
         "joints": ["joint_2"],
         "expected": {"joint_2": 2000},
         "observed": {"joint_2": 0},
-        "repair": "At the rest pose, run the TIMEOUT write in the cockpit Calibration page or restart the service.",
+        "repair": armd::driver::MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
     });
     let script = format!(
         r#"
@@ -784,12 +816,16 @@ const coreSrc = fs.readFileSync({core:?}, 'utf8');
 const safetySrc = fs.readFileSync({safety:?}, 'utf8');
 const ctx = {{
   location: {{ search: '', hostname: '127.0.0.1' }},
+  window: {{ addEventListener() {{}} }},
   URLSearchParams,
   document: {{ getElementById: () => null, querySelectorAll: () => [], body: {{ classList: {{ toggle() {{}} }} }} }},
   t: (k) => k,
   LANG: 'en',
   S: {{}},
+  msRefusals: [],
+  msNoteRefusal: (reply) => ctx.msRefusals.push(reply),
   opRefused: () => {{}},
+  msNoteEnableFailed: () => {{}},
   formatWorkspaceViolation: () => '',
   wsEdgeAndDir: () => ({{ edge: '' }}),
   formatWsDist: () => '',
@@ -798,16 +834,19 @@ const ctx = {{
 }};
 vm.runInNewContext(coreSrc, ctx);
 const r1 = ctx.rpcError({full});
-if (!r1.message.includes('joint_2=0') || !r1.message.includes('cockpit Calibration page') || !r1.message.includes('restart the service')) {{
-  throw new Error('rpcError dropped repair hint on full reply: ' + r1.message);
+if (!r1.message.includes('joint_2=0') || !r1.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
+  throw new Error('rpcError dropped new repair hint on full reply: ' + r1.message);
 }}
-const dupCount = r1.message.split('cockpit Calibration page').length - 1;
+const dupCount = r1.message.split('Restore motor settings from the cockpit banner').length - 1;
 if (dupCount !== 1) {{
   throw new Error('rpcError duplicated repair hint (' + dupCount + 'x): ' + r1.message);
 }}
 const r2 = ctx.rpcError({sep});
-if (!r2.message.includes('cockpit Calibration page') || !r2.message.includes('restart the service')) {{
+if (!r2.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
   throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
+}}
+if (ctx.msRefusals.length !== 2 || ctx.msRefusals[0].code !== 'MOTOR_TIMEOUT_UNSET' || ctx.msRefusals[1].joints[0] !== 'joint_2') {{
+  throw new Error('rpcError did not forward both refusal inputs to msNoteRefusal: ' + JSON.stringify(ctx.msRefusals));
 }}
 if (!safetySrc.includes('MOTOR_TIMEOUT_UNSET')) {{
   throw new Error('safety.js must explicitly handle MOTOR_TIMEOUT_UNSET enable failure toast');

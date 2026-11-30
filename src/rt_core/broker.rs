@@ -407,9 +407,7 @@ impl WorkspaceViolationRtWitness {
     }
 }
 
-/// Fixed-size zero-allocation RT `MOTOR_TIMEOUT_UNSET` witness bound to a single [`RequestId`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeoutUnsetRtWitness(pub crate::driver::MotorTimeoutUnsetInfo);
+pub use super::enable_witness::{EnableWitness, TimeoutUnsetRtWitness};
 
 /// Fixed-size detail attached to a refused command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,8 +834,7 @@ pub struct Broker<P> {
     replies: rtrb::Consumer<Reply>,
     ws_witnesses_rx: rtrb::Consumer<(RequestId, WorkspaceViolationRtWitness)>,
     ws_witnesses_by_req: VecDeque<(RequestId, WorkspaceViolationRtWitness)>,
-    timeout_unset_rx: rtrb::Consumer<(RequestId, TimeoutUnsetRtWitness)>,
-    timeout_unset_by_req: VecDeque<(RequestId, TimeoutUnsetRtWitness)>,
+    enable_witnesses: super::enable_witness::EnableWitnessRx,
     stashed_reply: Option<Reply>,
     plans: PlanWriter<P>,
     reply_capacity: usize,
@@ -861,7 +858,7 @@ pub struct RtIntake<P> {
     commands: rtrb::Consumer<Descriptor>,
     replies: rtrb::Producer<Reply>,
     ws_witnesses: rtrb::Producer<(RequestId, WorkspaceViolationRtWitness)>,
-    timeout_unset: rtrb::Producer<(RequestId, TimeoutUnsetRtWitness)>,
+    enable_witnesses: super::enable_witness::EnableWitnessTx,
     plans: PlanReader<P>,
     commit_seq: u64,
     /// The current release (0: none started).
@@ -914,7 +911,7 @@ pub fn channel<P: Send>(arm: ArmId, boot: BootId, caps: Capacities, make: impl F
     let (rtx, rrx) = rtrb::RingBuffer::new(caps.replies);
     let ws_cap = caps.replies.max(1);
     let (wtx, wrx) = rtrb::RingBuffer::new(ws_cap);
-    let (ttx, trx) = rtrb::RingBuffer::new(ws_cap);
+    let (ew_tx, ew_rx) = super::enable_witness::channel(ws_cap);
     let (pw, pr) = plan_slots(caps.plans, make);
     (
         Broker {
@@ -925,8 +922,7 @@ pub fn channel<P: Send>(arm: ArmId, boot: BootId, caps: Capacities, make: impl F
             replies: rrx,
             ws_witnesses_rx: wrx,
             ws_witnesses_by_req: VecDeque::with_capacity(ws_cap * 2),
-            timeout_unset_rx: trx,
-            timeout_unset_by_req: VecDeque::with_capacity(ws_cap * 2),
+            enable_witnesses: ew_rx,
             stashed_reply: None,
             plans: pw,
             reply_capacity: caps.replies,
@@ -937,7 +933,7 @@ pub fn channel<P: Send>(arm: ArmId, boot: BootId, caps: Capacities, make: impl F
             closed_bitset: Arc::new(super::requests::actions::ClosedBitset::new()),
             stats: BrokerStats::default(),
         },
-        RtIntake { arm, boot, commands: crx, replies: rtx, ws_witnesses: wtx, timeout_unset: ttx, plans: pr, commit_seq: 0, release: 0, taken_in: 0, installed: 0, reply_overflow: 0 },
+        RtIntake { arm, boot, commands: crx, replies: rtx, ws_witnesses: wtx, enable_witnesses: ew_tx, plans: pr, commit_seq: 0, release: 0, taken_in: 0, installed: 0, reply_overflow: 0 },
     )
 }
 
@@ -1175,8 +1171,7 @@ impl<P> Broker<P> {
         while self.replies.pop().is_ok() {}
         while self.ws_witnesses_rx.pop().is_ok() {}
         self.ws_witnesses_by_req.clear();
-        while self.timeout_unset_rx.pop().is_ok() {}
-        self.timeout_unset_by_req.clear();
+        self.enable_witnesses.clear();
         self.pending.clear();
         self.disconnected.clear();
         self.reserved = 0;
@@ -1191,23 +1186,12 @@ impl<P> Broker<P> {
             }
             self.ws_witnesses_by_req.push_back(entry);
         }
-        while let Ok(entry) = self.timeout_unset_rx.pop() {
-            if self.timeout_unset_by_req.len() >= cap {
-                self.timeout_unset_by_req.pop_front();
-            }
-            self.timeout_unset_by_req.push_back(entry);
-        }
+        self.enable_witnesses.drain();
     }
 
     fn drop_workspace_witness(&mut self, request: RequestId) {
         if let Some(pos) = self.ws_witnesses_by_req.iter().position(|(r, _)| *r == request) {
             self.ws_witnesses_by_req.remove(pos);
-        }
-    }
-
-    fn drop_timeout_unset_witness(&mut self, request: RequestId) {
-        if let Some(pos) = self.timeout_unset_by_req.iter().position(|(r, _)| *r == request) {
-            self.timeout_unset_by_req.remove(pos);
         }
     }
 
@@ -1220,13 +1204,15 @@ impl<P> Broker<P> {
         self.ws_witnesses_by_req.remove(pos).map(|(_, w)| w)
     }
 
-    /// Consumes the request-bound `MOTOR_TIMEOUT_UNSET` witness recorded for `request` when the RT
-    /// owner refused enable with zero enable frames, or `None` if that request produced no witness
-    /// (never returns another request's witness).
+    /// Consumes the request-bound enable witness (`MOTOR_TIMEOUT_UNSET` or `ENABLE_FAILED`
+    /// `CTRL_MODE` readback mismatch) recorded for `request`, or `None` if absent.
+    pub fn take_enable_witness(&mut self, request: RequestId) -> Option<EnableWitness> {
+        self.enable_witnesses.take(request)
+    }
+
+    /// Consumes the request-bound `MOTOR_TIMEOUT_UNSET` witness recorded for `request`, or `None`.
     pub fn take_timeout_unset_witness(&mut self, request: RequestId) -> Option<TimeoutUnsetRtWitness> {
-        self.drain_workspace_witnesses();
-        let pos = self.timeout_unset_by_req.iter().position(|(r, _)| *r == request)?;
-        self.timeout_unset_by_req.remove(pos).map(|(_, w)| w)
+        self.enable_witnesses.take_timeout_unset(request)
     }
 
     /// Drains the RT's replies in exact global FIFO order with bounded backpressure: when
@@ -1259,7 +1245,7 @@ impl<P> Broker<P> {
                     self.drop_workspace_witness(request);
                 }
                 if matches!(reply, Reply::Refused { .. } | Reply::Terminal { .. }) {
-                    self.drop_timeout_unset_witness(request);
+                    self.enable_witnesses.drop_for(request);
                 }
                 continue;
             };
@@ -1270,7 +1256,7 @@ impl<P> Broker<P> {
                     self.drop_workspace_witness(request);
                 }
                 if matches!(reply, Reply::Refused { .. } | Reply::Terminal { .. }) {
-                    self.drop_timeout_unset_witness(request);
+                    self.enable_witnesses.drop_for(request);
                 }
                 // Early terminal before ACK: recover both broker and router credits cleanly by
                 // removing the broken pending entry and notifying the router with PROTOCOL_ERROR.
@@ -1346,7 +1332,7 @@ impl<P> Broker<P> {
                     self.drop_workspace_witness(request);
                 }
                 if matches!(reply, Reply::Refused { .. } | Reply::Terminal { .. }) {
-                    self.drop_timeout_unset_witness(request);
+                    self.enable_witnesses.drop_for(request);
                 }
             }
             if done && self.disconnected.contains(&client) && !self.pending.values().any(|p| p.client == client) {
@@ -1426,10 +1412,10 @@ impl<P> RtIntake<P> {
     /// Retires a standalone or macro-child plan slot handle directly (zero alloc/free).
     pub fn retire_plan(&mut self, plan: PlanHandle) -> bool { self.plans.retire(plan) }
 
-    /// Binds a zero-allocation `MOTOR_TIMEOUT_UNSET` witness strictly to `request` on the RT side
-    /// before emitting its `Reply::Refused` or `Reply::Terminal`.
-    pub fn push_timeout_unset_witness(&mut self, request: RequestId, w: TimeoutUnsetRtWitness) {
-        let _ = self.timeout_unset.push((request, w));
+    /// Binds a zero-allocation enable witness strictly to `request` on the RT side before
+    /// emitting its `Reply::Refused` or `Reply::Terminal`.
+    pub fn push_enable_witness(&mut self, request: RequestId, w: EnableWitness) {
+        self.enable_witnesses.push(request, w);
     }
 
     /// Emits a deferred reply previously built by [`Taken::ack_deferred`] (used by

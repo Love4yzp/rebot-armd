@@ -1204,6 +1204,8 @@ async function loadSchema() {
       S.home = Array.isArray(sc.home_positions) ? sc.home_positions : null;
       if (JSON.stringify(S.home) !== homeKey) { camMountNow(); V3.key = ''; }
       S.rest = Array.isArray(sc.resting_pose?.positions) ? sc.resting_pose.positions : S.home;
+      S.restTol = Array.isArray(sc.resting_pose?.position_tolerances) ? sc.resting_pose.position_tolerances : null;
+      S.restMaxDev = Number.isFinite(sc.resting_pose?.max_total_deviation) ? sc.resting_pose.max_total_deviation : null;
       if (sc.gripper_policy && Number.isFinite(sc.gripper_policy.closed_rad) && Number.isFinite(sc.gripper_policy.open_rad)) {
         CFG.gripClosed = sc.gripper_policy.closed_rad;
         CFG.gripOpen = sc.gripper_policy.open_rad;
@@ -1267,7 +1269,9 @@ function faultText() {
   let title = t('fc.' + c, { d: S.fault || t('unknown') });
   // joint limit / over-temperature / failed-enable details name per-joint status
   if ((c === 'JOINT_LIMIT' || c === 'THERMAL_TRIP' || c === 'ENABLE_FAILED') && S.fault && !/^[A-Z][A-Za-z]+$/.test(S.fault)) title += (LANG === 'zh' ? '（' + S.fault + '）' : ' (' + S.fault + ')');
-  return { title, todo: t('fc.' + c + '.do') };
+  const j7 = c === 'ENABLE_FAILED' && msJ7Fault();
+  if (j7) title += LANG === 'zh' ? `（J${j7.joint} CTRL_MODE ${j7.observed}，应为 ${j7.expected}）` : ` (J${j7.joint} CTRL_MODE ${j7.observed}, expected ${j7.expected})`;
+  return { title, todo: t('fc.' + c + '.do'), j7: !!j7 };
 }
 function reportedMotorErrors() {
   const errs = S.obs && Array.isArray(S.obs.motor_errors) ? S.obs.motor_errors : [];

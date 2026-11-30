@@ -1,0 +1,47 @@
+/* Toast container moved off the safety controls by placeToasts() (core.js). */
+html body .toasts.at-bottom { top: auto; bottom: calc(max(16px, env(safe-area-inset-bottom)) + 8px); flex-direction: column-reverse; }
+/* Motor settings recovery: L1 banner in the safety card (#ms-banner) and the at-arm drawer (#msd). */
+.ms-banner { border-color: #f87171; border-left-color: var(--sc-status-danger-fg); background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); gap: 8px; }
+.ms-banner.is-ok { border-color: #86efac; border-left-color: var(--sc-status-success-fg, #15803d); background: var(--sc-status-success-bg, #f0fdf4); color: var(--sc-status-success-fg, #15803d); }
+.ms-banner .ms-safety { font-weight: 600; }
+.ms-banner .ms-next { color: var(--sc-color-text-primary, #1f2937); font-weight: 600; }
+.ms-banner .ms-flash { justify-self: start; padding: 2px 10px; border-radius: 999px; background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); border: 1px solid #f59e0b; font-weight: 600; }
+.ms-reqs { display: flex; flex-wrap: wrap; gap: 4px 6px; margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.ms-reqs[hidden], .ms-acts[hidden] { display: none; }
+.ms-reqs li { padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; opacity: .95; }
+.ms-reqs li::before { content: '○ '; }
+.ms-reqs li.ok { color: var(--sc-status-success-fg, #15803d); border-color: currentColor; }
+.ms-reqs li.ok::before { content: '✓ '; }
+.ms-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.ms-acts .btn { min-height: 36px; white-space: nowrap; }
+.ms-banner .ms-why { color: var(--sc-color-text-primary, #1f2937); font-weight: 500; }
+.ms-banner .ms-why.is-pending::before { content: ''; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -1px; animation: msspin .8s linear infinite; }
+@keyframes msspin { to { transform: rotate(360deg); } }
+.ms-banner .ms-pin-help { color: var(--sc-color-text-secondary, #4b5563); }
+.ms-confirm, .ms-result { display: grid; gap: 6px; padding: 8px; border-radius: var(--sc-radius-sm, 6px); background: var(--sc-color-bg-elevated, #fff); color: var(--sc-color-text-primary, #1f2937); font-size: 12px; }
+.ms-confirm[hidden], .ms-result[hidden] { display: none; }
+.ms-banner.is-ok .ms-result { background: transparent; padding: 0; color: inherit; }
+.ms-axes { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 0; padding: 0; list-style: none; }
+.ms-axis.is-verified::before { content: '✓ '; color: var(--sc-status-success-fg, #15803d); }
+.ms-axis.is-unconfirmed::before { content: '? '; color: var(--sc-status-warning-fg, #b45309); }
+.ms-axis.is-not_attempted::before { content: '– '; }
+.ms-details summary { cursor: pointer; font-size: 12px; }
+.ms-details pre { max-height: 40vh; overflow: auto; margin: 6px 0; padding: 6px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sc-color-bg-elevated, #fff); color: var(--sc-color-text-primary, #1f2937); border-radius: 4px; user-select: text; }
+.msd-mask { z-index: 1045; }
+.msd-body { display: grid; gap: 12px; overflow-y: auto; font-size: 14px; line-height: 1.5; }
+.msd-preface { margin: 0; padding: 10px 12px; border-radius: var(--sc-radius-md, 8px); background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); font-weight: 600; }
+.msd-steps { display: grid; gap: 8px; margin: 0; padding-left: 22px; }
+.msd-steps li.is-current { font-weight: 600; }
+.msd-steps label { display: flex; gap: 8px; align-items: flex-start; min-height: 32px; cursor: pointer; }
+.msd-steps input { width: 20px; height: 20px; margin-top: 2px; flex: none; }
+.msd-note { display: block; margin-left: 28px; color: var(--sc-color-text-secondary, #4b5563); font-weight: 400; }
+.msd-joints { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.msd-j.ok::before { content: '✓ '; color: var(--sc-status-success-fg, #15803d); }
+.msd-j.bad::before { content: '→ '; color: var(--sc-status-danger-fg); }
+.msd-combined { color: var(--sc-status-danger-fg); }
+.msd-final { margin: 0; font-weight: 600; }
+.msd-final.ok { color: var(--sc-status-success-fg, #15803d); }
+@media (max-width: 720px) {
+  .msd-mask { align-items: stretch; }
+  .msd-mask .calib-drawer { height: 100dvh; max-height: 100dvh; border-radius: 0; }
+}

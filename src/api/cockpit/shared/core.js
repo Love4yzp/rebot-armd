@@ -312,9 +312,60 @@ function toast(msg, kind = '', code = '', opts = null) {
     el.classList.add('has-act'); el.appendChild(btn);
   }
   box.appendChild(el);
+  placeToasts();
   el._toastTimer = setTimeout(() => el.remove(), ms);
   while (box.children.length > 3) { clearTimeout(box.firstChild._toastTimer); box.firstChild.remove(); }
   return el;
+}
+// Toasts never cover Stop, E-stop, Enable or the lease/status line: when the default (top) placement would,
+// the container moves to the bottom centre (.at-bottom). Re-checked on each toast, resize and scroll.
+const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg'];
+let toastPlaceRaf = 0;
+function placeToasts() {
+  const box = $('toasts');
+  if (!box || !box.children.length) return;
+  box.style.top = ''; box.style.bottom = ''; box.style.maxHeight = ''; box.style.overflowY = '';
+  box.classList.remove('at-bottom');
+  const protectedRects = TOAST_KEEP_CLEAR.map((id) => $(id)).filter((e) => e && !e.hidden && e.getClientRects().length).map((e) => e.getBoundingClientRect());
+  const overlaps = (tr) => protectedRects.some((r) => tr.left < r.right && r.left < tr.right && tr.top < r.bottom && r.top < tr.bottom);
+  const hit = overlaps(box.getBoundingClientRect());
+  box.classList.toggle('at-bottom', hit);
+  if (hit && overlaps(box.getBoundingClientRect())) {
+    const horizontal = box.getBoundingClientRect();
+    const spans = protectedRects
+      .filter((r) => horizontal.left < r.right && r.left < horizontal.right)
+      .map((r) => ({ start: Math.max(8, r.top - 4), end: Math.min(window.innerHeight - 8, r.bottom + 4) }))
+      .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const span of spans) {
+      const last = merged[merged.length - 1];
+      if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+      else merged.push({ ...span });
+    }
+    let cursor = 8, best = { start: 8, end: 8 };
+    for (const span of merged) {
+      if (span.start - cursor > best.end - best.start) best = { start: cursor, end: span.start };
+      cursor = Math.max(cursor, span.end);
+    }
+    if (window.innerHeight - 8 - cursor > best.end - best.start) best = { start: cursor, end: window.innerHeight - 8 };
+    box.classList.remove('at-bottom');
+    box.style.top = best.start + 'px'; box.style.bottom = 'auto';
+    box.style.maxHeight = Math.max(1, best.end - best.start) + 'px'; box.style.overflowY = 'auto';
+    // The constrained rectangle is the final authority; retain an explicit marker for browser regression checks.
+    box.dataset.keepClear = overlaps(box.getBoundingClientRect()) ? 'failed' : 'ok';
+  } else {
+    box.dataset.keepClear = 'ok';
+  }
+}
+const queuePlaceToasts = () => { if (!toastPlaceRaf) toastPlaceRaf = requestAnimationFrame(() => { toastPlaceRaf = 0; placeToasts(); }); };
+window.addEventListener('resize', queuePlaceToasts);
+window.addEventListener('scroll', queuePlaceToasts, { capture: true, passive: true });
+if (typeof MutationObserver !== 'undefined') {
+  const toastGuardObserver = new MutationObserver(queuePlaceToasts);
+  for (const id of TOAST_KEEP_CLEAR) {
+    const e = $(id);
+    if (e) toastGuardObserver.observe(e, { subtree: true, childList: true, attributes: true, characterData: true });
+  }
 }
 // Removes the toasts showing `msg` (a toast whose statement no longer holds).
 function dismissToast(msg) {
@@ -328,15 +379,19 @@ function store(k, v) { try { if (v === undefined) return localStorage.getItem(k)
 const actuatorPaths = new Set(['/api/v1/mode/gravity_comp', '/api/v1/torque', '/api/v1/arm', '/api/v1/motion/home', '/api/v1/motion/jog', '/api/v1/motion/servo', '/api/v1/motion/unload', '/api/v1/motion/stop', '/api/v1/safety/clear_fault']);
 const pendingCommands = new Map();
 let nextRequestId = 0;
-function rejectPendingCommands(message) {
-  for (const pending of pendingCommands.values()) { clearTimeout(pending.timer); pending.reject(new Error(message)); }
-  pendingCommands.clear();
+// An epoch change rejects pending commands except those sent with opts.keepAcrossEpoch: their own terminal may
+// latch a fault (a partial Restore) and still arrives on the same socket under the same request id.
+function rejectPendingCommands(message, epochChange = false) {
+  for (const [id, pending] of pendingCommands) {
+    if (epochChange && pending.keepAcrossEpoch) continue;
+    clearTimeout(pending.timer); pending.reject(new Error(message)); pendingCommands.delete(id);
+  }
 }
 function syncEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 0) return;
   if (S.epoch != null && epoch < S.epoch) return;
   if (S.epoch != null && S.epoch !== epoch) {
-    rejectPendingCommands(t('err.epoch'));
+    rejectPendingCommands(t('err.epoch'), true);
     invalidateControlIntents();
   }
   S.epoch = epoch;
@@ -485,6 +540,10 @@ function rpcError(response) {
     message = formatGcExitOutsideError(response);
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
+    msNoteRefusal(response);
+  } else if (response.code === 'ENABLE_FAILED' || response.code === 'CLEAR_FAULT_REJECTED') {
+    msNoteEnableFailed(response);
+    message = response.message || response.error || t('err.rejected');
   } else {
     message = response.message || response.error || t('err.rejected');
   }
@@ -526,7 +585,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     const request_id = ++nextRequestId, ws = S.ws;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { pendingCommands.delete(request_id); reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' })); }, timeoutMs);
-      pendingCommands.set(request_id, { resolve, reject, timer, ws });
+      pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch });
       const payload = { type: 'command', request_id, path, body: body || {}, client_id: CLIENT_ID };
       if (S.leaseGeneration != null) payload.generation = S.leaseGeneration;
       if (S.epoch != null) payload.epoch_id = S.epoch;
@@ -559,7 +618,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
       pendingCommands.delete(request_id);
       reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' }));
     }, timeoutMs);
-    pendingCommands.set(request_id, { resolve, reject, timer, ws });
+    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
     catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); reject(error); }
   });
@@ -593,11 +652,18 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     const err = new Error((data && (data.message || data.error)) || ('HTTP ' + res.status));
     err.code = (data && data.code) || String(res.status);
     err.status = res.status;
+    // Same rule as WS terminals: a reply from a replaced socket or an older safety epoch is not current evidence.
+    const current = S.ws === reqWs && !(data && Number.isSafeInteger(data.epoch_id) && S.epoch != null && data.epoch_id < S.epoch);
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) {
       err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
+      // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
+      if (current && Number.isSafeInteger(data.epoch_id)) msNoteRefusal(data);
     }
+    if (err.code === 'ENABLE_FAILED' && data && current) msNoteEnableFailed(data);
+    err.reply = data;
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (!quiet) toast(err.message, 'err', err.code, err.code === 'MOTOR_TIMEOUT_UNSET' ? { ms: 10000 } : null);
+    else if (err.code === 'MOTOR_TIMEOUT_UNSET') { if (!quiet) msFlashNotRun(); }
+    else if (!quiet) toast(err.message, 'err', err.code);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);

@@ -1933,33 +1933,29 @@ impl ExecutorTxnGuard {
         self.txn_id
     }
 
-    pub(crate) async fn release(mut self) {
-        if let Some(sup) = self.sup.as_ref().cloned() {
-            let tid = self.txn_id;
-            let force_reconcile = self.remote_mutated;
-            let cleared = matches!(
-                sup.dispatch_config_request_reliable(|| {
-                    crate::rt_core::requests::config::ConfigRequest::EndCalibrationTxn {
-                        txn_id: tid,
-                        force_reconcile,
-                    }
-                })
-                .await,
-                Ok(crate::rt_core::requests::config::ConfigReply::CalibrationTxnEnded(true))
-            );
-            // Disarm ONLY after EndCalibrationTxn completes so cancellation during queue backoff
-            // still runs reliable cleanup in Drop.
-            self.sup = None;
-            self.remote_mutated = false;
-            if cleared {
-                sup.published_config_hub().update(|cfg| {
-                    if cfg.calibration_txn_id == Some(tid) {
-                        cfg.calibration_busy = false;
-                        cfg.calibration_txn_id = None;
-                    }
-                });
-            }
+    pub(crate) async fn release(mut self) -> Option<crate::model::MotorSettingsRestoreWatermark> {
+        use crate::rt_core::requests::config::{ConfigReply, ConfigRequest};
+        let sup = self.sup.as_ref()?.clone();
+        let tid = self.txn_id;
+        let force_reconcile = self.remote_mutated;
+        let reply = sup.dispatch_config_request_reliable(|| {
+            ConfigRequest::EndCalibrationTxn { txn_id: tid, force_reconcile }
+        }).await;
+        // Keep Drop armed while the reliable request is pending.
+        self.sup = None;
+        self.remote_mutated = false;
+        let Ok(ConfigReply::CalibrationTxnEnded(watermark)) = reply else {
+            return None;
+        };
+        if watermark.is_some() {
+            sup.published_config_hub().update(|cfg| {
+                if cfg.calibration_txn_id == Some(tid) {
+                    cfg.calibration_busy = false;
+                    cfg.calibration_txn_id = None;
+                }
+            });
         }
+        watermark
     }
 }
 
@@ -1979,7 +1975,7 @@ impl Drop for ExecutorTxnGuard {
                             }
                         })
                         .await,
-                        Ok(crate::rt_core::requests::config::ConfigReply::CalibrationTxnEnded(true))
+                        Ok(crate::rt_core::requests::config::ConfigReply::CalibrationTxnEnded(Some(_)))
                     );
                     if cleared {
                         sup.published_config_hub().update(|cfg| {
@@ -2000,7 +1996,7 @@ impl Drop for ExecutorTxnGuard {
                                 force_reconcile,
                             },
                         ),
-                        Ok(crate::rt_core::requests::config::ConfigReply::CalibrationTxnEnded(true))
+                        Ok(crate::rt_core::requests::config::ConfigReply::CalibrationTxnEnded(Some(_)))
                     );
                     if cleared {
                         sup.published_config_hub().update(|cfg| {

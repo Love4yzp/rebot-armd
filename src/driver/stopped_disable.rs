@@ -69,6 +69,15 @@ pub enum RestEnvelopeViolation {
     },
 }
 
+/// Advisory sample from the same driver cache and coordinate frame as the rest envelope.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RestPoseSample {
+    pub(crate) envelope: RestPoseEnvelope,
+    pub(crate) capabilities: DriverCapabilities,
+    /// Compact arm-joint order, with no entry when the current state lacks a fresh pose witness.
+    pub(crate) states: [Option<JointState>; crate::rt_core::mailbox::MAX_DOF],
+}
+
 /// Canonical zero-allocation rest-pose envelope derived from `ArmConfig::resting_pose`
 /// (per-joint `position_tolerances`, aggregate `max_total_deviation`, per-joint `max_velocity`,
 /// `support_torque_limits`, `support_load_limits`, and capability fail-closed checks).

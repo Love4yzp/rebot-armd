@@ -488,7 +488,8 @@ impl SupervisorInner {
         let mut obs = self.core.take_observation_buffer();
         {
             let (obs_ref, spares) = obs.split_mut();
-            self.fill_observation_with_spare(timestamp, obs_ref, Some(spares));
+            let hardware_disarmed = self.fill_observation_with_spare(timestamp, obs_ref, Some(spares));
+            self.fill_published_motor_settings(obs_ref, hardware_disarmed);
         }
         self.tick_phase(4);
         let body_end = self.tick_phase_mark.take();
@@ -717,7 +718,8 @@ impl SupervisorInner {
     /// control tick fills its published sample this way, without allocating while no value
     /// changes its shape (armd 1.6 RT core). Every field is overwritten.
     pub fn fill_observation(&self, timestamp: f64, out: &mut ArmObservation) {
-        self.fill_observation_with_spare(timestamp, out, None);
+        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None);
+        self.fill_motor_settings(out, hardware_disarmed);
     }
 
     pub(super) fn fill_observation_with_spare(
@@ -725,7 +727,7 @@ impl SupervisorInner {
         timestamp: f64,
         out: &mut ArmObservation,
         mut spares: Option<&mut crate::rt_core::publish::ObservationSpares>,
-    ) {
+    ) -> bool {
         use crate::rt_core::scratch::{fill_n, set_opt, set_opt_eq};
         let tcp = if self.config.kinematics.is_some() {
             self.config.tcp_pose_f32(&self.measured_positions).map(|pose| {
@@ -791,10 +793,14 @@ impl SupervisorInner {
         } else {
             self.read_driver_for_tick().map_or(EnableState::Unknown, |drv| drv.enable_state())
         };
-        match self.read_driver_for_tick() {
-            Some(drv) => drv.feedback_age_ms_into(&mut out.feedback_age_ms),
-            None => fill_n(&mut out.feedback_age_ms, Some(0), self.config.dof),
-        }
+        let hardware_disarmed = match self.read_driver_for_tick() {
+            Some(drv) => {
+                drv.feedback_age_ms_into(&mut out.feedback_age_ms);
+                self.config.expected_timeout_counts.is_some()
+                    && out.enable_state == EnableState::Disabled && drv.is_hardware_disarmed_confirmed()
+            }
+            None => { fill_n(&mut out.feedback_age_ms, Some(0), self.config.dof); false }
+        };
         out.disable_pending = self.disable_pending;
         out.feedback_valid = self.hardware_feedback_fresh(Duration::from_millis(250));
         out.commanded_positions.clone_from(&self.commanded_positions);
@@ -850,6 +856,7 @@ impl SupervisorInner {
             crate::model::EffectiveOwner::Legacy
         };
         out.owner_reason = self.owner_reason;
+        hardware_disarmed
     }
 }
 
@@ -929,13 +936,14 @@ impl ArmSupervisor {
             .update_rich_action_off_rt(action_id, "sequence", f);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn apply_sequence_overlay_off_rt(&self, obs: &mut ArmObservation) {
+    pub(super) fn apply_observation_overlays_off_rt(&self, obs: &mut ArmObservation) {
         if let Some(a) = obs.action.as_mut() {
-            self.terminal_capture_channel.apply_sequence_overlay_off_rt(a);
+            self.terminal_capture_channel
+                .apply_sequence_overlay_off_rt(a);
         }
         if let Some(a) = obs.previous_action.as_mut() {
-            self.terminal_capture_channel.apply_sequence_overlay_off_rt(a);
+            self.terminal_capture_channel
+                .apply_sequence_overlay_off_rt(a);
         }
     }
 
@@ -946,7 +954,7 @@ impl ArmSupervisor {
             Fresh::Sample(s) => s.obs.clone(),
             Fresh::Locked(inner) => inner.current_observation(),
         };
-        self.apply_sequence_overlay_off_rt(&mut obs);
+        self.apply_observation_overlays_off_rt(&mut obs);
         Ok(obs)
     }
 
@@ -961,33 +969,36 @@ impl ArmSupervisor {
                     if let Some(h) = self.executor_handle() {
                         if let Ok(mut obs) = h.observation_async().await {
                             self.hub.attach_action_measurement(&mut obs);
-                            self.apply_sequence_overlay_off_rt(&mut obs);
+                            self.apply_observation_overlays_off_rt(&mut obs);
                             self.hub.attach_action_diag(&mut obs);
                             return obs;
                         }
                     }
                     if let Some(s) = self.hub.latest() {
                         let mut obs = s.obs.clone();
-                        self.apply_sequence_overlay_off_rt(&mut obs);
+                        self.apply_observation_overlays_off_rt(&mut obs);
                         return obs;
                     }
                     return ArmObservation::blank();
                 }
                 let inner = self.inner.read().await;
                 if self.check_legacy_under_guard(&inner).is_ok() {
-                    return inner.current_observation();
+                    let mut obs = inner.current_observation();
+                    drop(inner);
+                    self.apply_observation_overlays_off_rt(&mut obs);
+                    return obs;
                 }
                 drop(inner);
                 if let Some(h) = self.executor_handle() {
                     if let Ok(mut obs) = h.observation_async().await {
                         self.hub.attach_action_measurement(&mut obs);
-                        self.apply_sequence_overlay_off_rt(&mut obs);
+                        self.apply_observation_overlays_off_rt(&mut obs);
                         self.hub.attach_action_diag(&mut obs);
                         return obs;
                     }
                 }
                 let mut obs = self.hub.latest().map_or_else(ArmObservation::blank, |s| s.obs.clone());
-                self.apply_sequence_overlay_off_rt(&mut obs);
+                self.apply_observation_overlays_off_rt(&mut obs);
                 obs
             }
         }

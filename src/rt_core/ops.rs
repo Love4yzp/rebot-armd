@@ -1020,9 +1020,8 @@ pub trait CoreOps {
         _prev: Option<super::broker::WorkspaceViolationRtWitness>,
         _code: Option<&'static str>,
     ) -> Option<super::broker::WorkspaceViolationRtWitness> { None }
-    /// Takes any zero-allocation `MOTOR_TIMEOUT_UNSET` witness recorded on the owner core during
-    /// a zero-frame enable refusal so `ReleaseEngine` can bind it to the failing `RequestId`.
-    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> { None }
+    /// Takes any zero-allocation enable witness (`MOTOR_TIMEOUT_UNSET` or `ENABLE_FAILED` mismatch).
+    fn take_enable_witness(&mut self) -> Option<super::enable_witness::EnableWitness> { None }
     /// Commits one policy lifecycle broker command (`ReserveLoad`, `BeginPolicy`, `EndPolicy`).
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
     fn commit_policy(
@@ -2219,8 +2218,8 @@ impl CoreOps for SupervisorInner {
         }
         fresh
     }
-    fn take_timeout_unset_witness(&mut self) -> Option<super::broker::TimeoutUnsetRtWitness> {
-        self.safety.take_timeout_unset().map(super::broker::TimeoutUnsetRtWitness)
+    fn take_enable_witness(&mut self) -> Option<super::enable_witness::EnableWitness> {
+        self.take_pending_enable_witness()
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
@@ -2867,7 +2866,7 @@ impl ReleaseEngine {
         let ctx = self.checkpoint(core, Checkpoint::BeforeCommit, &mut now_fn, &mut report);
         let mut superseded_and_ack: Option<(Installed, Outcome, u32, super::broker::Reply)> = None;
         let mut deferred_step3_reply: Option<super::broker::Reply> = None;
-        let mut deferred_timeout_unset: Option<(RequestId, super::broker::TimeoutUnsetRtWitness)> = None;
+        let mut deferred_enable_witness: Option<(RequestId, super::enable_witness::EnableWitness)> = None;
         let mut deferred_eviction: Option<(super::requests::lease::ConnectionHandle, u64)> = None;
         let mut retire_after_take: Option<super::broker::PlanHandle> = None;
         let mut transition_installed_this_release = false;
@@ -3052,10 +3051,8 @@ impl ReleaseEngine {
                             }
                         }
                         Err(refusal) => {
-                            if refusal.code == "MOTOR_TIMEOUT_UNSET" {
-                                if let Some(w) = core.take_timeout_unset_witness() {
-                                    deferred_timeout_unset = Some((d.stamp.request, w));
-                                }
+                            if let Some(w) = super::enable_witness::take_for_code(refusal.code, || core.take_enable_witness()) {
+                                deferred_enable_witness = Some((d.stamp.request, w));
                             }
                             deferred_step3_reply = Some(t.refuse_deferred_with_ws(refusal.code, refusal.detail, ws_witness));
                             Err(refusal.code)
@@ -3064,9 +3061,7 @@ impl ReleaseEngine {
                 }
             }
         }
-        if let Some((req, w)) = deferred_timeout_unset {
-            self.intake.push_timeout_unset_witness(req, w);
-        }
+        if let Some((req, w)) = deferred_enable_witness { self.intake.push_enable_witness(req, w); }
         if let Some(cp) = retire_after_take {
             self.intake.retire_plan(cp);
         }
@@ -3163,8 +3158,8 @@ impl ReleaseEngine {
     }
 
     fn emit_terminal_with_witness<O: CoreOps>(&mut self, core: &mut O, i: Installed, outcome: Outcome, children: Option<u32>) {
-        if outcome == Outcome::Failed("MOTOR_TIMEOUT_UNSET") {
-            if let Some(w) = core.take_timeout_unset_witness() { self.intake.push_timeout_unset_witness(i.request(), w); }
+        if let Outcome::Failed(code) = outcome {
+            if let Some(w) = super::enable_witness::take_for_code(code, || core.take_enable_witness()) { self.intake.push_enable_witness(i.request(), w); }
         }
         match children {
             Some(c) => self.intake.terminal_with_children(i, outcome, c),
