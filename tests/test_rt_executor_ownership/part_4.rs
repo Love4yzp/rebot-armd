@@ -6,7 +6,8 @@ async fn rt_capability_gates_legacy_slcan_preservation_zero_offset_no_sleep_and_
     // (a) Blocking CAN transport (`supports_rt = false`, `supports_flush = false`, like SlcanTransport):
     //   - Legacy `set_torque(true)` and `set_torque(false)` STILL SUCCEED!
     //   - Budgeted RT entry points fail closed with UNSUPPORTED!
-    //   - `start_executor` fails closed with `503 UNSUPPORTED_RT_DRIVER` leaving `OWNER_LEGACY` intact!
+    //   - `start_executor` rejects the unsupported driver and the writer keeps custody
+    //     until it closes after confirmed disarm or enters SAFE-HOLD.
     let raw_blk = FakeBus::with_clock(&dm_limits(), clock.clone());
     raw_blk.with(|s| {
         s.immediate_replies = true;
@@ -59,7 +60,8 @@ async fn rt_capability_gates_legacy_slcan_preservation_zero_offset_no_sleep_and_
         "expected 503 UNSUPPORTED_RT_DRIVER, got {:?}",
         err_blk.as_ref().err()
     );
-    assert_eq!(sup_blk.owner_mode(), OWNER_LEGACY, "rejected handoff must keep OWNER_LEGACY intact");
+    assert_eq!(sup_blk.owner_mode(), OWNER_FAILED);
+    assert!(sup_blk.inner().read().await.driver.is_none());
 
     // (b1) MIT-configured profile hands over cleanly to OWNER_EXECUTOR (Adapter 4) and stops cleanly.
     let mut mit_cfg = ArmConfig::rebot_dm();

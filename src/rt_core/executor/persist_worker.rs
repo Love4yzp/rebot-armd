@@ -133,7 +133,8 @@ pub(super) enum PersistReply {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_persist_worker(
+pub(super) fn start_persist_worker(
+    worker: super::prespawn::ParkedWorker,
     mut job_rx: Consumer<PendingZeroCheckPersist>,
     mut zero_check_stream_rx: super::stream::StreamConsumer<crate::supervisor::ZeroCheckStreamEvent>,
     zero_check_contexts: Arc<Mutex<ZeroCheckContextStore>>,
@@ -190,7 +191,7 @@ pub(super) fn spawn_persist_worker(
         }
     }
 
-    thread::Builder::new().name("armd-persist".into()).spawn(move || {
+    worker.start(move || {
         let hub_watch = Arc::clone(&hub);
         let hub_for_refresh = Arc::clone(&hub);
         let zero_check_contexts_worker = Arc::clone(&zero_check_contexts);

@@ -471,6 +471,13 @@ pub enum CarryoverMotorClearOutcome {
 pub trait ArmDriver: Send {
     fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
 
+    /// One-time read-only commissioning on the executor writer before the startup survey.
+    /// Return false when the startup deadline expires before commissioning completes.
+    fn startup_pre_owner_io(&mut self, _deadline: Instant) -> bool { true }
+
+    /// Legacy commissioning before its first control release.
+    fn legacy_startup_pre_owner_io(&mut self) {}
+
     /// Reported enable state from motor feedback (TELEMETRY ONLY for observation and UI;
     /// never an input to hold, disable, rollback, or recovery decisions).
     fn enable_state(&self) -> EnableState { EnableState::Unknown }

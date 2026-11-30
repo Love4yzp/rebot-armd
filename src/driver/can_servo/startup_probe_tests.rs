@@ -1,5 +1,56 @@
 use super::*;
-use crate::transport::{MockCanTransport, MockClock};
+use crate::transport::{CanFrame, MockCanTransport, MockClock};
+
+#[test]
+fn damiao_constructors_and_profile_builders_do_not_touch_the_bus() {
+    struct NoBusIo;
+    impl crate::transport::CanTransport for NoBusIo {
+        fn transmit(&mut self, _: &CanFrame) -> Result<(), TransportError> {
+            panic!("constructor attempted CAN TX")
+        }
+
+        fn receive(&mut self) -> Result<CanFrame, TransportError> {
+            panic!("constructor attempted CAN RX")
+        }
+
+        fn flush(&mut self) -> Result<(), TransportError> {
+            panic!("constructor attempted CAN flush")
+        }
+    }
+
+    let config = crate::model::ArmConfig::rebot_dm();
+    let ranges = config.damiao_ranges.as_ref().unwrap()
+        .iter().map(|range| range.limits()).collect();
+    let damiao = DamiaoArmDriver::new(
+        NoBusIo,
+        (1..=7).collect(),
+        config.expected_timeout_counts.clone().unwrap(),
+    )
+    .unwrap()
+    .with_joint_limits(ranges)
+    .unwrap()
+    .with_gripper_drive(crate::driver::gripper_drive_from_profile(&config).unwrap())
+    .unwrap()
+    .with_tx_budget(config.damiao_tx_budget());
+    assert!(damiao.range_check().is_none());
+    let unchecked = DamiaoArmDriver::new_without_timeout_check(NoBusIo, vec![1]);
+    assert!(unchecked.range_check().is_none());
+}
+
+#[test]
+fn damiao_invalid_startup_config_does_not_acquire_the_transport() {
+    let result = DamiaoArmDriver::<MockCanTransport>::open_with_startup_config::<crate::driver::ArmDriverError>(
+        vec![1],
+        Some(vec![Some(0)]),
+        Some(Vec::new()),
+        None,
+        || panic!("invalid startup configuration attempted to open the transport"),
+    );
+    assert!(matches!(
+        result,
+        Err(crate::driver::ArmDriverError::JointCountMismatch { expected: 1, actual: 0 }),
+    ));
+}
 
 fn driver() -> DamiaoArmDriver<MockCanTransport> {
     let can = MockCanTransport::new().with_clock(MockClock::new());

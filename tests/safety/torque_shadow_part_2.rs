@@ -191,8 +191,8 @@ async fn kill_switch_matrix_profile_env_handoff_and_rollback() {
     assert!(sup_on.torque_shadow_hub().has_worker());
     assert_eq!(sup_on.torque_shadow_diagnostics().owner, ShadowOwner::Legacy);
 
-    // 7e. Failed start_executor rollback: driver rejecting RT executor keeps owner=Legacy
-    //     and preserves continuous session state without spawning an orphaned worker.
+    // 7e. Refused executor admission keeps the driver and shadow session on the startup
+    //     writer when hardware could not confirm disarm.
     let clock_rb = Arc::new(MockClock::new());
     let drv_rb = FeetechArmDriver::new(DummySerial { clock: clock_rb }, (1..=6).collect());
     let sup_rb = Arc::new(ArmSupervisor::new(build_dm_config(true)));
@@ -211,9 +211,12 @@ async fn kill_switch_matrix_profile_env_handoff_and_rollback() {
             PersistTestHooks::default(),
         )
         .await;
-    assert!(rb_res.is_err(), "Feetech driver must reject RT executor start and roll back");
+    assert!(rb_res.is_err(), "Feetech driver must reject RT executor start");
+    assert_eq!(sup_rb.owner_mode(), armd::supervisor::OWNER_FAILED);
+    assert!(sup_rb.inner().read().await.driver.is_none());
+    assert!(sup_rb.has_detached_safe_hold());
     let post_rb = sup_rb.torque_shadow_diagnostics();
-    assert_eq!(post_rb.owner, ShadowOwner::Legacy);
+    assert_eq!(post_rb.owner, ShadowOwner::Executor);
     assert!(post_rb.events_processed >= pre_rb.events_processed);
 
     // 7f. Normal handoff flips owner to Executor cleanly without losing prior processed count:

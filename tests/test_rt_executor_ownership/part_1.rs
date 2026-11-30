@@ -631,21 +631,27 @@ async fn queued_legacy_callers_cancel_rollback_and_init_failures() {
     }
     assert_eq!(sup.owner_mode(), OWNER_LEGACY);
 
-    // (b) Recoverable init failure (`fail_init: Some(true)`) restores `OWNER_LEGACY` and real state.
+    // (b) A driverless recoverable init failure settles terminally without a retained writer.
+    let sup_rec = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let hooks_rec = PersistTestHooks { fail_init: Some(true), ..Default::default() };
+    let err = sup_rec
+        .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks_rec)
+        .await
+        .err()
+        .expect("recoverable initialization must fail");
+    assert!(matches!(err, ArmError::Internal(_)));
+    assert!(err.to_string().contains("simulated executor init failure (recoverable)"), "{err}");
+    assert_eq!(sup_rec.owner_mode(), OWNER_FAILED);
+    assert!(sup_rec.inner().read().await.driver.is_none());
+    assert!(!sup_rec.has_detached_safe_hold());
+    assert!(sup_rec.observation().await.is_err());
+
     {
         let mut inner = sup.inner().write().await;
         inner.measured_positions[0] = 0.42;
         inner.commanded_positions[0] = 0.42;
         inner.target_positions[0] = 0.42;
     }
-    let hooks_rec = PersistTestHooks { fail_init: Some(true), ..Default::default() };
-    let err = sup
-        .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks_rec)
-        .await;
-    assert!(matches!(err, Err(ArmError::Internal(_))));
-    assert_eq!(sup.owner_mode(), OWNER_LEGACY);
-    assert!((sup.inner().read().await.measured_positions[0] - 0.42).abs() < 1e-6);
-
     // (c) Queued legacy callers waiting on `inner.write()` while `start_executor` transfers.
     let guard = sup.inner().write().await;
     let sup_t = sup.clone();

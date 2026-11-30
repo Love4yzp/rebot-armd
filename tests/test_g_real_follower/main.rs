@@ -247,7 +247,7 @@ async fn damiao_fakebus_executor_keeps_driver_admission_mit_refusal_and_qualific
         assert!(err.contains(other), "error must name follower {other}: {err}");
     }
 
-    // 2. Driver admission (`supports_rt_executor`): non-RT driver is refused and stays Legacy.
+    // 2. Driver admission (`supports_rt_executor`): the writer refuses and closes a disarmed non-RT driver.
     let sup_nonrt = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(NonRtDriver)));
     sup_nonrt.start_dispatcher().unwrap();
     let err = sup_nonrt
@@ -259,7 +259,9 @@ async fn damiao_fakebus_executor_keeps_driver_admission_mit_refusal_and_qualific
         matches!(err, ArmError::Rejected { status: 503, ref code, .. } if code == "UNSUPPORTED_RT_DRIVER"),
         "unexpected driver admission err: {err:?}"
     );
-    assert_eq!(sup_nonrt.owner_mode(), armd::supervisor::OWNER_LEGACY);
+    assert_eq!(sup_nonrt.owner_mode(), armd::supervisor::OWNER_FAILED);
+    assert!(sup_nonrt.inner().read().await.driver.is_none());
+    assert!(!sup_nonrt.has_detached_safe_hold());
 
     // 3. MIT-configured Damiao profile hands over cleanly to OWNER_EXECUTOR (Adapter 4),
     //    while qualification record checks remain enforced before arming.

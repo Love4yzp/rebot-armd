@@ -20,6 +20,7 @@ impl OwnershipAuditDriver {
             block_disable_gate: None,
             block_drop_gate: None,
             release_reads: Arc::new(AtomicUsize::new(0)),
+            startup_threads: None,
             enabled,
             disable_calls,
             drop_thread,
@@ -125,6 +126,17 @@ impl ArmDriver for OwnershipAuditDriver {
         );
         Some(())
     }
+    fn read_joint_states_safe_hold(
+        &mut self,
+        out: &mut Vec<JointState>,
+        deadline: Instant,
+        max_rx_frames: u16,
+    ) -> Result<(u16, bool), ArmDriverError> {
+        if let Some(audit) = &self.startup_threads {
+            let _ = audit.safe_hold_read.set(thread::current().id());
+        }
+        self.read_joint_states_budgeted(out, deadline, max_rx_frames)
+    }
     fn write_joint_targets(&mut self, _targets: &[JointTarget]) -> Result<(), ArmDriverError> {
         Ok(())
     }
@@ -174,6 +186,9 @@ impl ArmDriver for OwnershipAuditDriver {
         self.enabled.load(Ordering::SeqCst)
     }
     fn enable_state(&self) -> EnableState {
+        if let Some(audit) = self.startup_threads.as_ref().filter(|_| on_rt_control_thread()) {
+            let _ = audit.disarm_probe.set(thread::current().id());
+        }
         if self.panic_on_enable_state.load(Ordering::Acquire) {
             panic!("injected enable_state probe panic");
         }
@@ -275,47 +290,62 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                 assert_eq!(sup.driver_lock_attempts(), 0);
             }
 
-            // 2. Recoverable init failure (`fail_init: Some(true)`): restores OWNER_LEGACY,
-            //    driver returns to DriverSlot::Legacy with shared counter, executor routing is NOT
-            //    leaked (`!rt_executor_owned`), and legacy stop + tick work cleanly.
-            {
+            // 2. The writer closes a confirmed disarmed driver after recoverable init failure.
+            //    If hardware is energized away from rest, the same writer takes live SAFE-HOLD
+            //    reads until deliberate ProcessExit, without issuing automatic disables.
+            for energized in [false, true] {
                 let drop_t = Arc::new(Mutex::new(None));
-                let drv = OwnershipAuditDriver::new(
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicUsize::new(0)),
+                let enabled = Arc::new(AtomicBool::new(energized));
+                let disables = Arc::new(AtomicUsize::new(0));
+                let audit = Arc::new(StartupThreads::default());
+                let mut drv = OwnershipAuditDriver::new(
+                    Arc::clone(&enabled),
+                    Arc::clone(&disables),
                     Arc::clone(&drop_t),
                 );
-                let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
-                sup.register_ws_connection(1).await.unwrap();
-                let lease_gen = sup.acquire_lease("client-1").await.unwrap();
+                drv.startup_threads = Some(Arc::clone(&audit));
+                let mut config = ArmConfig::rebot_dm();
+                // The fixture reports all-zero joint positions. The first joint is outside
+                // the configured rest envelope.
+                config.resting_pose.as_mut().unwrap().positions =
+                    Some(vec![0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                let sup = Arc::new(ArmSupervisor::new(config).with_driver(Box::new(drv)));
                 let hooks = PersistTestHooks { fail_init: Some(true), ..Default::default() };
-                assert!(sup
+                let err = sup
                     .start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(5)), hooks)
                     .await
-                    .is_err());
-                assert_eq!(sup.owner_mode(), OWNER_LEGACY);
-                assert!(drop_t.lock().unwrap().is_none(), "driver must not drop on recoverable init rollback");
-                {
-                    let mut inner = sup.inner().write().await;
-                    assert!(!inner.rt_executor_owned, "recoverable init rollback must not leak RT owner routing");
-                    assert!(inner.driver.as_ref().is_some_and(DriverSlot::is_legacy));
-                    let obs = inner.tick(0.02);
-                    assert!(obs.driver_capabilities.enable_feedback);
+                    .err()
+                    .expect("injected recoverable init must fail");
+                let message = err.to_string();
+                assert!(message.contains("simulated executor init failure (recoverable)"), "{message}");
+                assert!(message.contains("resolve the startup error and restart armd"), "{message}");
+                assert_eq!(sup.owner_mode(), OWNER_FAILED);
+                assert!(sup.inner().read().await.driver.is_none());
+                assert!(sup.executor_handle().is_none());
+                let writer = *audit.disarm_probe.get().expect("writer must query physical disarm");
+                assert_ne!(writer, main_tid);
+                if energized {
+                    wait_until_deadline(deadline, "recoverable startup SAFE-HOLD read", || {
+                        sup.is_detached_safe_hold_active() && audit.safe_hold_read.get().is_some()
+                    });
+                    assert_eq!(audit.safe_hold_read.get(), Some(&writer));
+                    assert!(drop_t.lock().unwrap().is_none());
+                    assert!(enabled.load(Ordering::SeqCst));
+                    assert_eq!(disables.load(Ordering::SeqCst), 0);
+                    let outcome = sup
+                        .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(2))
+                        .await;
+                    assert_eq!(outcome, PanicDisableOutcome::Confirmed);
+                    assert!(!enabled.load(Ordering::SeqCst));
+                } else {
+                    assert!(!sup.has_detached_safe_hold());
+                    assert!(audit.safe_hold_read.get().is_none());
+                    assert_eq!(disables.load(Ordering::SeqCst), 0);
                 }
-                let stop_before = sup.stop_generation();
-                let stop_out = sup
-                    .urgent_stop(armd::rt_core::urgent::UrgentStop {
-                        connection: armd::model::HolderLabel::new("client-1"),
-                        lease_generation: lease_gen,
-                        epoch: Some(sup.estop_epoch()),
-                        request_id: 1,
-                        request_id_valid: true,
-                        body_error: None,
-                    })
-                    .await
-                    .expect("legacy urgent_stop must succeed after recoverable init rollback");
-                assert!(matches!(stop_out, armd::rt_core::urgent::UrgentStopOutcome::Applied { .. }), "{stop_out:?}");
-                assert!(sup.stop_generation() > stop_before, "legacy stop must advance stop_generation after rollback");
+                wait_until_deadline(deadline, "recoverable startup driver closed", || {
+                    drop_t.lock().unwrap().is_some()
+                });
+                assert_eq!(*drop_t.lock().unwrap(), Some((writer, true)));
                 assert_eq!(sup.driver_lock_attempts(), 0);
             }
 
@@ -613,16 +643,19 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
             }
 
             // 4g. On-time preflight `supports_rt_executor()` explicit refusal:
-            //     returns `503 UNSUPPORTED_RT_DRIVER`, NO E-stop latch, restores `OWNER_LEGACY`,
-            //     and returns driver to `DriverSlot::Legacy` with shared counter.
-            {
+            //     returns `503 UNSUPPORTED_RT_DRIVER`, closes the disarmed transport
+            //     on the writer, and settles `OWNER_FAILED` without latching E-stop.
+            for energized in [false, true] {
                 let drop_t = Arc::new(Mutex::new(None));
+                let audit = Arc::new(StartupThreads::default());
+                let disables = Arc::new(AtomicUsize::new(0));
                 let mut drv = OwnershipAuditDriver::new(
-                    Arc::new(AtomicBool::new(false)),
-                    Arc::new(AtomicUsize::new(0)),
+                    Arc::new(AtomicBool::new(energized)),
+                    Arc::clone(&disables),
                     Arc::clone(&drop_t),
                 );
                 drv.unsupported_reason = Some("mock unsupported driver");
+                drv.startup_threads = Some(Arc::clone(&audit));
                 let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()).with_driver(Box::new(drv)));
                 let err = sup
                     .start_executor(ExecutorConfig::for_tests(Duration::from_millis(5)))
@@ -633,10 +666,32 @@ fn single_writer_ownership_across_start_failures_and_shutdown_paths() {
                     matches!(err, armd::ArmError::Rejected { status: 503, ref code, .. } if code == "UNSUPPORTED_RT_DRIVER"),
                     "expected 503 UNSUPPORTED_RT_DRIVER, got {err:?}"
                 );
-                assert_eq!(sup.owner_mode(), OWNER_LEGACY);
-                assert!(!sup.inner().read().await.e_stop_latched.load(Ordering::SeqCst));
-                assert!(drop_t.lock().unwrap().is_none());
-                assert!(sup.inner().read().await.driver.as_ref().is_some_and(DriverSlot::is_legacy));
+                assert_eq!(sup.owner_mode(), OWNER_FAILED);
+                assert!(sup.inner().read().await.driver.is_none());
+                assert_eq!(sup.test_estop_latched(), energized);
+                if energized {
+                    let hold = sup.active_safe_hold_control();
+                    wait_until_deadline(deadline, "unsupported writer retained without periodic I/O", || {
+                        hold.ticks() >= 2
+                    });
+                    assert!(hold.holding_unconfirmed());
+                    assert_eq!(hold.unheld_axis_mask(), 0x7f);
+                    assert!(audit.safe_hold_read.get().is_none());
+                    assert!(drop_t.lock().unwrap().is_none());
+                    assert_eq!(disables.load(Ordering::SeqCst), 0);
+                    assert_eq!(
+                        sup.emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(2)).await,
+                        PanicDisableOutcome::Confirmed
+                    );
+                    wait_until_deadline(deadline, "unsupported writer closed after explicit ProcessExit", || {
+                        drop_t.lock().unwrap().is_some()
+                    });
+                }
+                let (drop_tid, on_control) = drop_t.lock().unwrap().expect("writer must close the disarmed driver");
+                assert_ne!(drop_tid, main_tid);
+                assert_eq!(audit.disarm_probe.get(), Some(&drop_tid));
+                assert!(on_control);
+                assert!(!sup.has_detached_safe_hold());
             }
 
             // 4h. Preflight stalls in BOTH `position_limits()` AND `supports_rt_executor()` (including
@@ -1279,4 +1334,31 @@ fn l3_stopped_hold_never_blocks_on_driver_mutex_and_empty_mask_takes_no_lock() {
             });
         }
     });
+}
+
+#[tokio::test]
+async fn pre_transfer_cold_mount_drop_never_polls_unadmitted_driver() {
+    let supervisor = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let mut workers = armd::rt_core::executor::PrespawnedExecutor::prespawn(&Default::default()).unwrap();
+    supervisor.reserve_executor_drop_worker(&mut workers);
+    let audit = Arc::new(StartupThreads::default());
+    let disables = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(Mutex::new(None));
+    let mut driver = OwnershipAuditDriver::new(
+        Arc::new(AtomicBool::new(true)), disables.clone(), dropped.clone(),
+    );
+    driver.startup_threads = Some(audit.clone());
+    supervisor.try_mount_startup_driver(Box::new(driver)).await.unwrap();
+    let hold = supervisor.legacy_safe_hold_control();
+    drop(supervisor);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    wait_until_deadline(deadline, "parked Drop writer owns the cold mount", || hold.ticks() >= 2);
+    assert!(hold.holding_unconfirmed());
+    assert_eq!(hold.unheld_axis_mask(), 0x7f);
+    assert!(audit.safe_hold_read.get().is_none());
+    assert_eq!(disables.load(Ordering::SeqCst), 0);
+    hold.request_process_exit_disable(deadline);
+    assert_eq!(hold.wait_process_exit_until(deadline), PanicDisableOutcome::Confirmed);
+    wait_until_deadline(deadline, "explicit ProcessExit drops the cold mount", || dropped.lock().unwrap().is_some());
 }

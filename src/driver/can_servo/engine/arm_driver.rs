@@ -671,6 +671,14 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         }
     }
 
+    fn startup_pre_owner_io(&mut self, deadline: Instant) -> bool {
+        self.range_check.is_some() || self.check_mapping_ranges_until(Some(deadline)).is_some()
+    }
+
+    fn legacy_startup_pre_owner_io(&mut self) {
+        self.check_mapping_ranges();
+    }
+
     fn set_rt_mode(&mut self, rt: bool) {
         self.rt_no_sleep = rt;
     }

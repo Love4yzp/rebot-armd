@@ -115,6 +115,10 @@ mod lifecycle;
 mod servo_dispatch;
 mod handle;
 mod startup;
+mod prespawn;
+pub use prespawn::PrespawnedExecutor;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use prespawn::ParkedWorker;
 pub(crate) mod start_state;
 pub(crate) mod startup_restore;
 pub use startup_restore::STARTUP_RESTORE_BUDGET;
@@ -146,7 +150,7 @@ pub(crate) use servo_dispatch::{
 pub use servo_dispatch::{TargetWriterGuard, TargetWriterHandle};
 use servo_dispatch::ServoStreamReplySink;
 pub use handle::RtExecutorHandle;
-pub(crate) use startup::{spawn_executor, SpawnExecutorError, StartupReadyPayload};
+pub(crate) use startup::{transfer, SpawnExecutorError, StartupReadyPayload};
 pub(crate) use startup::StartupGate;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -159,7 +163,7 @@ use teardown::{
 };
 pub use control_state::forward_deferred_safety_logs;
 use control_state::{ControlState, WatchdogParkPlan, WholeReleaseAllocGuard};
-use persist_worker::{spawn_persist_worker, PersistCmd, PersistPublishOutcome, PersistReply};
+use persist_worker::{start_persist_worker, PersistCmd, PersistPublishOutcome, PersistReply};
 pub use periodic::{
     account_periodic_overrun_on_panic_exit, run_periodic, run_periodic_with_clock,
     run_periodic_with_deadline, run_periodic_with_deadline_and_clock, Releases,
@@ -367,6 +371,7 @@ fn control_thread_main(
     // activation, main loop, release tail, and post-loop cleanup) so no unexpected unwind can
     // ever drop an energized or unconfirmed driver (Blocker 3).
     let mut core_slot: Option<Box<SupervisorInner>> = Some(core);
+    let cold_mount = startup_buffers.seed_mounted_feedback;
     let mut startup_buffers = Some(startup_buffers);
     let mut safe_hold_bufs_slot: Option<super::safe_hold::SafeHoldBuffers> = None;
     let mut abort_guard = StartupAbortGuard {
@@ -445,14 +450,15 @@ fn control_thread_main(
         outer_internal_fault_lane.latch_control_safe_hold_fence();
         tracing::error!("RT executor thread hit outer unwind boundary; retaining driver ownership");
         if let Some(core) = core_slot.take() {
+            let cold_mount_unsettled = cold_mount && !abort_guard.settled;
             let disarmed = core_is_confirmed_disarmed(&core);
             if !abort_guard.settled {
                 if disarmed {
-                    let _ = outer_startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
+                    outer_startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
                         "RT executor panicked during startup setup".into(),
                     ));
                 } else {
-                    let _ = outer_startup_gate.try_settle_failed(
+                    outer_startup_gate.try_settle_failed(
                         SpawnExecutorError::FatalDetachedSafeHold {
                             msg: "RT executor panicked during startup setup (driver held in SAFE-HOLD)"
                                 .into(),
@@ -484,6 +490,9 @@ fn control_thread_main(
                             core.stop_requests.clone(),
                         );
                         b.mirror_from_core(&core);
+                        if cold_mount_unsettled {
+                            b.fence_uncommissioned_mount();
+                        }
                         b
                     }))
                     .ok()
@@ -576,6 +585,7 @@ fn control_thread_main_inner(
     hub: Arc<StateHub>,
     hooks: PersistTestHooks,
 ) {
+    let cold_mount = startup_buffers.as_ref().is_some_and(|buffers| buffers.seed_mounted_feedback);
     if hooks.panic_in_startup_setup {
         panic!("injected panic in executor startup setup");
     }
@@ -592,6 +602,9 @@ fn control_thread_main_inner(
             Some(stop_requests_init.clone()),
         );
         safe_hold_bufs.mirror_from_core(core_ref);
+        if cold_mount {
+            safe_hold_bufs.fence_uncommissioned_mount();
+        }
         *safe_hold_bufs_slot = Some(safe_hold_bufs);
     }
     let clock_hook_top = hooks.clock.clone();
@@ -604,13 +617,7 @@ fn control_thread_main_inner(
             back_obs: ArmObservation,
             mid_obs: ArmObservation,
         },
-        Recoverable {
-            unsupported_reason: Option<&'static str>,
-            msg: String,
-        },
-        NonRecoverable {
-            msg: String,
-        },
+        Failed(startup::StartupFailure),
         TimedOut,
         CancelledSilent,
         StartupHold(u64),
@@ -640,16 +647,12 @@ fn control_thread_main_inner(
             "RT executor must exclusively own driver without mutex"
         );
         if let Some(return_core) = hooks.fail_init {
-            return if return_core {
-                StartupStepOutcome::Recoverable {
-                    unsupported_reason: None,
-                    msg: "simulated executor init failure (recoverable)".into(),
-                }
+            let msg = if return_core {
+                "simulated executor init failure (recoverable); resolve the startup error and restart armd"
             } else {
-                StartupStepOutcome::NonRecoverable {
-                    msg: "simulated executor init failure (core lost)".into(),
-                }
+                "simulated executor init failure (core lost)"
             };
+            return StartupStepOutcome::Failed(msg.into());
         }
         let mut cached_pos = [None; crate::rt_core::mailbox::MAX_DOF];
         if let Some(ref d) = core.driver {
@@ -669,25 +672,42 @@ fn control_thread_main_inner(
                 })
                 .unwrap_or((Err("driver unavailable"), None, None));
             progress.set_driver_bounds(bounds);
+            let safe_hold = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
+            if cap_res.is_err() || cold_mount {
+                safe_hold.set_periodic_driver_io_allowed(cap_res.is_ok() && bounds.is_some());
+            }
             if progress.tripped() {
                 return StartupStepOutcome::TimedOut;
             }
             if let Err(reason) = cap_res {
-                return StartupStepOutcome::Recoverable {
-                    unsupported_reason: Some(reason),
-                    msg: format!("Cannot transfer ownership: {reason}"),
-                };
+                return StartupStepOutcome::Failed(startup::StartupFailure::UnsupportedDriver(reason));
             }
             if let Some(Err(owner::AdmissionRefusal::InsufficientTxGrant { granted, required })) = grant_check {
-                return StartupStepOutcome::NonRecoverable {
-                    msg: format!(
-                        "RT executor configuration grants {granted} TX attempts per release, but the driver requires {required}. Set the per-release TX frame limit to at least {required}."
-                    ),
-                };
+                return StartupStepOutcome::Failed(format!(
+                    "RT executor configuration grants {granted} TX attempts per release, but the driver requires {required}. Set the per-release TX frame limit to at least {required}."
+                ).into());
             }
         }
         if startup_gate.is_timed_out() {
             return StartupStepOutcome::TimedOut;
+        }
+        if let Some(slot) = core.driver.as_mut() {
+            progress.enter(Phase::Probe);
+            let deadline = startup_gate.probe_deadline();
+            let safe_hold = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
+            safe_hold.require_startup_hold_proof();
+            let completed = slot.with_mut(|drv| drv.startup_pre_owner_io(deadline)).unwrap_or(false);
+            if progress.tripped() || startup_gate.is_timed_out() {
+                return StartupStepOutcome::TimedOut;
+            }
+            if !completed {
+                return StartupStepOutcome::Failed(
+                    "Pre-owner motor register reads timed out. Check motor power and bus communication before restarting armd.".into(),
+                );
+            }
+            if !cold_mount {
+                safe_hold.allow_regular_hold();
+            }
         }
         use start_state::{Commissioning, StartState};
         match start_state::commission(core, &startup_gate, progress, || {
@@ -709,6 +729,9 @@ fn control_thread_main_inner(
             return StartupStepOutcome::TimedOut;
         }
         progress.enter(Phase::Staging);
+        if cold_mount {
+            core.seed_startup_feedback_from_cache();
+        }
         core.cached_driver_pos_limits = cached_pos;
         let staged_motion_cfg = Arc::new(
             super::requests::motion::MotionConfigSnapshot::from_supervisor(core),
@@ -762,7 +785,7 @@ fn control_thread_main_inner(
             crate::diagnostics::alloc::time_this_thread();
             stats.alloc_timing_enabled.store(true, Ordering::Release);
         }
-        let startup::StartupBuffers { ready, notices } =
+        let startup::StartupBuffers { ready, notices, .. } =
             startup_buffers.take().expect("reserved startup buffers");
         StartupStepOutcome::Ready {
             payload: Box::write(ready, StartupReadyPayload {
@@ -833,33 +856,6 @@ fn control_thread_main_inner(
             back_obs,
             mid_obs,
         }) => (payload, notices, back_obs, mid_obs),
-        Ok(StartupStepOutcome::Recoverable {
-            unsupported_reason,
-            msg,
-        }) => {
-            let mut taken = core_slot.take().expect("core owned for recoverable return");
-            taken.zero_check_stream_tx = None;
-            if let Some(rejected_core) = startup_gate.try_settle_failed(
-                SpawnExecutorError::Recoverable {
-                    core: taken,
-                    unsupported_reason,
-                    msg,
-                },
-            ) {
-                *core_slot = Some(rejected_core);
-                *startup_settled = true;
-                teardown_timeout_loser(
-                    core_slot,
-                    safe_hold_bufs_slot,
-                    super::safe_hold::SafeHoldReason::StartupTimeoutLoser,
-                );
-            } else {
-                *startup_settled = true;
-                lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-                mark_control_exited(&exited, &control_exited_cv, &hub);
-            }
-            return;
-        }
         Ok(StartupStepOutcome::CancelledSilent) => {
             lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
             if let Some(mut core) = core_slot.take() {
@@ -868,7 +864,7 @@ fn control_thread_main_inner(
             }
             lifecycle.safe_hold.mark_exited();
             startup_gate.startup_status().complete_silent_startup_cancel();
-            let _ = startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
+            startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
                 "Startup cancelled while the motor bus was silent".into(),
             ));
             *startup_settled = true;
@@ -882,7 +878,7 @@ fn control_thread_main_inner(
             estop_state.latch_safe_hold_entry();
             internal_fault_lane.latch_control_safe_hold_fence();
             lifecycle.safe_hold.mark_active(reason);
-            let _ = startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
+            startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
                 msg: "Startup torque state requires SAFE-HOLD".into(),
                 safe_hold: lifecycle.safe_hold.clone(),
                 control_stop: control_stop.clone(),
@@ -907,7 +903,7 @@ fn control_thread_main_inner(
         }
         Ok(StartupStepOutcome::TimedOut) => {
             if progress.tripped() {
-                let _ = startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
+                startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
                     msg: "RT executor startup writer stalled".into(),
                     safe_hold: lifecycle.safe_hold.clone(),
                     control_stop: control_stop.clone(),
@@ -921,29 +917,41 @@ fn control_thread_main_inner(
             );
             return;
         }
-        Ok(StartupStepOutcome::NonRecoverable { msg }) => {
+        Ok(StartupStepOutcome::Failed(msg)) => {
             if core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
-                let _ = startup_gate.try_settle_failed(SpawnExecutorError::Fatal(msg));
-                *startup_settled = true;
                 lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-                if let Some(mut c) = core_slot.take() {
-                    c.shutdown_committed = true;
-                    drop(c);
-                }
+                let mut core = core_slot.take().expect("confirmed disarmed");
+                core.shutdown_committed = true;
+                drop(core);
+                lifecycle.safe_hold.mark_exited();
+                startup_gate.try_settle_failed(SpawnExecutorError::Fatal(msg));
+                *startup_settled = true;
                 mark_control_exited(&exited, &control_exited_cv, &hub);
             } else {
-                let _ = startup_gate.try_settle_failed(
-                    SpawnExecutorError::FatalDetachedSafeHold {
-                        msg,
-                        safe_hold: Arc::clone(&lifecycle.safe_hold),
-                        control_stop: Arc::clone(&control_stop),
-                    },
-                );
+                let reason = super::safe_hold::SafeHoldReason::TeardownWhileEnergized;
+                estop_state.latch_safe_hold_entry();
+                internal_fault_lane.latch_control_safe_hold_fence();
+                lifecycle.safe_hold.mark_active(reason);
+                startup_gate.try_settle_failed(SpawnExecutorError::FatalDetachedSafeHold {
+                    msg,
+                    safe_hold: Arc::clone(&lifecycle.safe_hold),
+                    control_stop: Arc::clone(&control_stop),
+                });
                 *startup_settled = true;
-                teardown_timeout_loser(
+                run_executor_safe_hold(
                     core_slot,
-                    safe_hold_bufs_slot,
-                    super::safe_hold::SafeHoldReason::StartupTimeoutLoser,
+                    safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized"),
+                    &lifecycle,
+                    &teardown_disable,
+                    &hooks,
+                    &estop_state,
+                    &internal_fault_lane,
+                    &exited,
+                    &control_exited_cv,
+                    &hub,
+                    &clock_hook_top,
+                    &control_stop,
+                    reason,
                 );
             }
             return;
@@ -954,7 +962,7 @@ fn control_thread_main_inner(
             internal_fault_lane.latch_control_safe_hold_fence();
             tracing::error!("RT executor thread panicked during startup initialization");
             if core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
-                let _ = startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
+                startup_gate.try_settle_failed(SpawnExecutorError::Fatal(
                     "RT executor panicked during startup initialization".into(),
                 ));
                 *startup_settled = true;
@@ -969,7 +977,7 @@ fn control_thread_main_inner(
                     std::process::exit(1);
                 }
             } else {
-                let _ = startup_gate.try_settle_failed(
+                startup_gate.try_settle_failed(
                     SpawnExecutorError::FatalDetachedSafeHold {
                         msg: "RT executor panicked during startup initialization (driver held in SAFE-HOLD)".into(),
                         safe_hold: Arc::clone(&lifecycle.safe_hold),
@@ -1012,6 +1020,9 @@ fn control_thread_main_inner(
     }
     progress.enter(Phase::Staging);
     *startup_settled = true;
+    let safe_hold = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
+    safe_hold.allow_regular_hold();
+    safe_hold.set_periodic_driver_io_allowed(true);
 
     // Activation succeeded: install private producer observation slots without allocating/freeing
     // on `armd-control` (retiring any already-warmed unused slots off-thread).
