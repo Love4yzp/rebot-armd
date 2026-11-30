@@ -4,6 +4,7 @@
 //! and physical driver output (`q_out`) distinct. Tracking applies once at the
 //! ordinary driver output boundary, before joint-zero conversion.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod ramp_out;
 
 use serde::{Deserialize, Serialize};
