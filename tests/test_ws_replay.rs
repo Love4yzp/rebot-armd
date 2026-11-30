@@ -1235,3 +1235,33 @@ async fn replay_corpus_matches_baseline_zero_diff() {
     );
     assert_eq!(total_diffs, 0, "WS replay corpus had {total_diffs} diff(s)");
 }
+
+#[tokio::test]
+async fn calibration_replay_seed_starts_mock_executor() {
+    use armd::rt_core::executor::ExecutorConfig;
+    let transcript: SessionTranscript =
+        serde_json::from_str(include_str!("ws_replay/20_calibration_apply_and_restore.json"))
+            .unwrap();
+    let seed = ws_replay_harness::seed::materialize_seed(&transcript.setup).await;
+    let profile = armd::ArmConfig::from_profile_file(&seed.profile_path).unwrap();
+    let period = Duration::from_secs_f64(1.0 / f64::from(profile.control_frequency_hz));
+    let sup = armd::ArmSupervisor::new(profile);
+    sup.set_follower("mock").await;
+    armd::calibration::load_into(
+        &sup,
+        seed.env["ARMD_CALIBRATION"].as_ref(),
+        Some(seed.env["ARMD_GRASP_SETUP"].as_ref()),
+    )
+    .await
+    .unwrap();
+    assert!(sup.inner().read().await.camera_calibrated());
+
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(period))
+        .await
+        .unwrap();
+    assert_eq!(sup.owner_mode_name(), "executor");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    assert!(sup.request_shutdown_until(deadline).await.unwrap());
+    handle.shutdown_and_join_until(deadline).unwrap();
+}

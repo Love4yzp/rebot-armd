@@ -253,6 +253,11 @@ pub async fn materialize_seed(setup: &SessionSetup) -> MaterializedSeed {
     }
 
     if setup.seed_calibration {
+        // Preserve the profile's valid optical axis when adding a calibrated mount.
+        let mount = &cfg.camera_mount;
+        let q_end_cam = armd::kinematics::r_to_quat(
+            &cfg.arm_model.r_end_cam(mount, f64::from(mount.tilt_deg)),
+        );
         let calib = json!({
             "version": 1,
             "intrinsics": {
@@ -265,7 +270,7 @@ pub async fn materialize_seed(setup: &SessionSetup) -> MaterializedSeed {
             },
             "camera_mount": {
                 "offset_m": [0.0, 0.0, 0.05],
-                "q_end_cam": [0.0, 0.0, 0.0, 1.0]
+                "q_end_cam": q_end_cam
             },
             "table_z_m": 0.0
         });

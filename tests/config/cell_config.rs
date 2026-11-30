@@ -554,11 +554,17 @@ async fn armd_cli_cell_flag_and_config_key_and_rejections() {
     assert!(!out_orphan.status.success(), "--cell-host without cell config must fail startup");
     assert!(stderr_orphan.contains("requires a cell config"), "unexpected stderr: {stderr_orphan}");
 
-    // 6. Hardware follower mismatch (so-arm100 vs so-arm101 cell arm) fails before mounting hardware
+    // 6. An admitted RobStride follower mismatches the SO-ARM101 cell arm before mounting.
+    // Keep the SO-ARM101 geometry and profile ID, omitting its Feetech driver settings.
+    let mismatch_profile_path = dir.path().join("so101_without_driver.json");
+    let mut mismatch_profile: Value = serde_json::from_str(include_str!("../../profiles/so_arm101.json")).unwrap();
+    mismatch_profile.as_object_mut().unwrap().remove("feetech");
+    mismatch_profile["urdf"] = json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/so101_new_calib.urdf"));
+    std::fs::write(&mismatch_profile_path, serde_json::to_vec(&mismatch_profile).unwrap()).unwrap();
     let out_hw_mismatch = clean_cmd()
         .args([
-            "--follower", "so-arm100", "--follower-port", "/dev/ttySC0", "--port", &free_port().to_string(),
-            "--config", so101_path, "--cell", cell_path.to_str().unwrap(),
+            "--follower", "rebot-rs", "--follower-port", "c8-no-hardware", "--port", "0",
+            "--config", mismatch_profile_path.to_str().unwrap(), "--cell", cell_path.to_str().unwrap(),
             "--cell-host", "recamera_left", "--log-dir", "off", "--blackbox-dir", "off", "--episodes-dir", "off",
         ])
         .output()
@@ -570,8 +576,8 @@ async fn armd_cli_cell_flag_and_config_key_and_rejections() {
     // 7. Coordinator-only host refuses real hardware follower
     let out_coord_hw = clean_cmd()
         .args([
-            "--follower", "so-arm101", "--follower-port", "/dev/ttySC0", "--port", &free_port().to_string(),
-            "--config", so101_path, "--cell", cell_path.to_str().unwrap(),
+            "--follower", "rebot-dm", "--follower-port", "c8-no-hardware", "--port", "0",
+            "--cell", cell_path.to_str().unwrap(),
             "--cell-host", "pc_coord", "--log-dir", "off", "--blackbox-dir", "off", "--episodes-dir", "off",
         ])
         .output()
