@@ -170,7 +170,7 @@ async function disableTorque({ fallback = true } = {}) {
       } else {
         if (S.obs?.positions?.length > GRIP && S.grip == null) S.grip = gripFrac(S.obs.positions[GRIP]);
         api('/api/v1/torque', { enable: true }, { quiet: true, directLease: true })
-          .then(() => toast(t('toast.enabled'), 'ok'))
+          .then(() => { piEnableOk(); toast(t('toast.enabled'), 'ok'); })
           .catch((err) => {
             if (isCancelledErr(err)) return;
             if (piNoteRefusal(err)) return; // the position-latch banner shows the reason and the next step

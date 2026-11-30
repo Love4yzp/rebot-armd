@@ -493,7 +493,7 @@
             <span id="pi-refusal-txt"></span>
           </div>
           <ul class="pi-reqs" id="pi-reqs">
-            <li id="pi-req-rest"></li><li id="pi-req-torque"></li><li id="pi-req-pin"></li><li id="pi-req-lease"></li><li id="pi-req-fresh"></li>
+            <li id="pi-req-owner"></li><li id="pi-req-rest"></li><li id="pi-req-pin"></li><li id="pi-req-lease"></li><li id="pi-req-fresh"></li>
           </ul>
           <div class="pi-acts" id="pi-acts">
             <button class="btn btn-primary pi-enable" id="pi-enable" type="button"><span id="pi-enable-txt"></span></button>
@@ -930,11 +930,11 @@
       <div>
         <b data-i18n="pid.verify">自动验证</b>
         <ul class="pid-joints pid-verify">
-          <li id="pid-v-fresh" data-i18n="pid.v.fresh">电机反馈已恢复</li>
-          <li id="pid-v-rest" data-i18n="pid.v.rest">所有关节在收纳位</li>
-          <li id="pid-v-torque" data-i18n="pid.v.torque">力矩已关闭</li>
+          <li id="pid-v-fresh" data-i18n="pid.v.fresh">电机反馈为最新（250 毫秒内）</li>
+          <li id="pid-v-owner" data-i18n="pid.v.owner">机械臂确认：在收纳位且力矩已关闭</li>
           <li id="pid-v-clear" data-i18n="pid.v.clear">电机不再报告故障</li>
         </ul>
+        <small class="pid-hint" id="pid-v-hint" hidden></small>
       </div>
       <p class="pid-final" id="pid-final" role="status" aria-live="polite" hidden></p>
       <div class="pi-support" id="pid-support" hidden>

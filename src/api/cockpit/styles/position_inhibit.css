@@ -37,6 +37,9 @@
 .pid-joints { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 12px; margin: 4px 0 0; padding: 0; list-style: none; font-size: 13px; }
 .pid-j.ok::before { content: '✓ '; color: var(--sc-status-success-fg, #15803d); }
 .pid-j.bad::before { content: '→ '; color: var(--sc-status-danger-fg); }
+.pid-j.unk::before { content: '? '; color: var(--sc-status-warning-fg, #b45309); }
+.pid-hint { display: block; margin-top: 4px; color: var(--sc-color-text-secondary, #4b5563); }
+.pid-hint[hidden] { display: none; }
 .pid-final { margin: 0; font-weight: 600; }
 .pid-final.ok { color: var(--sc-status-success-fg, #15803d); }
 .pi-support { display: grid; gap: 6px; padding: 10px 12px; border-radius: var(--sc-radius-md, 8px); border: 1px solid #f87171; background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); }
