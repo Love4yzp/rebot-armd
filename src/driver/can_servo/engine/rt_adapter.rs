@@ -9,7 +9,7 @@ use crate::driver::{
 use crate::protocol::damiao;
 use crate::rt_core::ops::RX_FRAME_BUDGET;
 use crate::transport::CanTransport;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::DamiaoArmDriver;
 
@@ -55,7 +55,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         // empty read cannot retroactively qualify a status queued during TX.
         let mut evidence = TorqueEvidence::UNKNOWN;
         let Some(tx_seq) = self.rt_torque_tx_seq[axis] else {
-            return evidence;
+            return self.startup_torque_observation(axis);
         };
         evidence.last_torque_tx_seq = tx_seq;
         let Some(at) = self.last_feedback_instant[axis] else {
@@ -156,6 +156,14 @@ impl<C: CanTransport> RtDriverExt for DamiaoArmDriver<C> {
             *slot = self.torque_observation(axis);
         }
         count
+    }
+
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        self.run_startup_survey(deadline, out)
+    }
+
+    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
+        self.step_startup_survey(out)
     }
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {

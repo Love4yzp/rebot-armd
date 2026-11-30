@@ -648,6 +648,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 if boundary_check == RestBoundaryCheck::OffsetDrifted {
                     self.last_nondisarm_evidence_seq[idx] = self.rx_seq;
+                } else {
+                    self.observe_startup_status(
+                        idx, rx_at, decode_now, feedback.state_or_error, feedback.position,
+                    );
                 }
                 if self.awaiting_rx_boundary {
                     return;
@@ -771,7 +775,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         };
                         let mit_recovery_active = self.mit_expiry_recovery_active
                             || self.mit_expiry_budgeted_boundary.is_some();
-                        if after_enable && !self.disarm_probe_active && !mit_recovery_active {
+                        if after_enable
+                            && !self.disarm_probe_active
+                            && !self.startup_probe.is_active()
+                            && !mit_recovery_active
+                        {
                             self.motor_disarmed_after_enable[idx] = true;
                             if idx < MAX_MODE_JOINTS && !self.is_enabling {
                                 self.motor_energized_mask &= !(1u32 << idx);

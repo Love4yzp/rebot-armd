@@ -44,6 +44,7 @@ const POS_VEL_VLIM: f32 = 2.0;
 mod rt_adapter;
 mod joint_modes;
 mod commissioning;
+mod startup_probe;
 mod writer;
 use rt_adapter::Release;
 use crate::torque::MotorWriteOutcome;
@@ -217,6 +218,7 @@ pub struct SimArmDriver {
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
+    startup_reprobe_since: Option<Instant>,
     control_release_seq: Option<u64>,
     release_tx_attempts: u16,
     release_tx_limit: Option<u16>,
@@ -344,6 +346,7 @@ impl SimArmDriver {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             release: None,
+            startup_reprobe_since: None,
             control_release_seq: None,
             release_tx_attempts: 0,
             release_tx_limit: None,

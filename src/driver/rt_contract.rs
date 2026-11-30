@@ -74,6 +74,62 @@ pub enum TorqueReg {
     Unknown,
 }
 
+/// A per-axis result from the pre-ready startup survey.
+///
+/// `Silent` is deliberately distinct from an answered query whose torque state
+/// is unknown: the former has no attributable reply, while the latter has a
+/// matched reply or identified passive observation with unknown torque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisProbe {
+    /// This adapter cannot survey the axis.
+    Unknown,
+    Silent,
+    Answered {
+        torque: TorqueReg,
+        fault: Option<u8>,
+        /// Driver-verified control mode, when the adapter has one.
+        mode: Option<VerifiedMode>,
+        position_fresh: bool,
+        at: Instant,
+    },
+}
+
+/// The mode value is adapter-defined, but must only be populated after a
+/// verified mode readback. Keeping the wire value opaque avoids duplicating
+/// mode tables across adapters.
+pub type VerifiedMode = u8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    Deadline,
+    Transport,
+    Incomplete,
+}
+
+/// Bounded accounting for one startup survey. `complete == false` and
+/// `failure.is_some()` describe probe failure/incomplete coverage; they are not
+/// represented as per-axis silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// True if the survey attempted active status queries.
+    pub queried: bool,
+    /// Status transmission attempts, including failed submissions.
+    pub tx: u16,
+    pub rx: u16,
+    pub complete: bool,
+    pub failure: Option<ProbeFailure>,
+}
+
+impl ProbeReport {
+    pub const PASSIVE: Self = Self {
+        queried: false,
+        tx: 0,
+        rx: 0,
+        complete: true,
+        failure: None,
+    };
+}
+
 /// Attributable post-TX torque-state observation. Sequence numbers share a
 /// driver-local ordering. For requestless feedback, `request_seq` identifies
 /// the causal observation or the acknowledged state transition. Equality with
@@ -166,6 +222,26 @@ pub trait RtDriverExt {
     /// Copies evidence for the axes that fit in the caller's buffer.
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
+
+    /// Performs a bounded, pre-ready startup survey into caller-owned storage.
+    ///
+    /// Call on the writer before readiness, outside an owner release and
+    /// without a concurrent survey. Supply one output slot per configured axis.
+    /// The default has no fresh startup evidence and performs no I/O.
+    fn startup_probe(&mut self, _deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        out.fill(AxisProbe::Unknown);
+        ProbeReport::PASSIVE
+    }
+
+    /// Advances a survey within the current release without waiting for I/O.
+    ///
+    /// Use the owner release allowance and keep one survey in flight.
+    /// Returns `None` while the survey is pending. The completed result
+    /// describes probe coverage independently from per-axis silence.
+    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
+        out.fill(AxisProbe::Unknown);
+        Some(ProbeReport::PASSIVE)
+    }
 
     /// Services stop output subject to the release allowance and the final
     /// transport authorization check.

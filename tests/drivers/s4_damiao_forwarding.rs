@@ -26,6 +26,8 @@ struct ForwardingTestBus {
     motor_states: Arc<Mutex<[u8; 2]>>,
     disable_tx_delay: Duration,
     enqueue_disable_only: bool,
+    status_reply_mask: u8,
+    status_rx_delay: Duration,
     motor_pos: Arc<Mutex<[f32; 2]>>,
 }
 
@@ -39,6 +41,8 @@ impl ForwardingTestBus {
             motor_states: Arc::new(Mutex::new([0, 0])),
             disable_tx_delay: Duration::ZERO,
             enqueue_disable_only: false,
+            status_reply_mask: 0b11,
+            status_rx_delay: Duration::ZERO,
             motor_pos: Arc::new(Mutex::new([0.0, 0.0])),
         };
         (bus, clock)
@@ -91,9 +95,11 @@ impl CanTransport for ForwardingTestBus {
             let op = frame.data[2];
             if op == 0xCC && (mid == 1 || mid == 2) {
                 let idx = (mid - 1) as usize;
-                let st = self.motor_states.lock().unwrap()[idx];
-                let pos = self.motor_pos.lock().unwrap()[idx];
-                rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(now)));
+                if self.status_reply_mask & (1 << idx) != 0 {
+                    let st = self.motor_states.lock().unwrap()[idx];
+                    let pos = self.motor_pos.lock().unwrap()[idx];
+                    rx.push_back((Self::feedback_frame(mid as u8, st, pos), Some(now + self.status_rx_delay)));
+                }
             } else if op == REG_READ && frame.data[3] == RID_CTRL_MODE && (mid == 1 || mid == 2) {
                 rx.push_back((Self::reg_read_reply(mid, RID_CTRL_MODE, CTRL_MODE_POS_VEL), Some(now)));
             }
@@ -139,6 +145,9 @@ impl CanTransport for ForwardingTestBus {
 
     fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
         if let Some((f, ts)) = self.rx.lock().unwrap().pop_front() {
+            if let Some(at) = ts.filter(|_| !self.status_rx_delay.is_zero()) {
+                self.clock.advance(at.saturating_duration_since(self.clock.now()));
+            }
             Ok((f, ts.map(CanRxTime::Monotonic)))
         } else {
             Err(TransportError::Timeout)

@@ -505,6 +505,25 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 self.record_tx_pass_attempt();
             }
             let res = self.can.transmit(&frame);
+            if frame.id == 0x7FF && frame.dlc == 8 && frame.data[2] == 0xCC {
+                let motor = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+                self.record_status_query_attempt(motor, (tx_seq_mark, tx_started_mark),
+                    !res.as_ref().is_err_and(|err| err.is_tx_backpressure()));
+            } else if self.startup_probe.is_active()
+                && !res.as_ref().is_err_and(|err| err.is_tx_backpressure())
+            {
+                if let Some(axis) = enable_motor_idx.or(disable_motor_idx).or(motion_idx)
+                    .or(mode_write_idx).or_else(|| self.damiao_command_motor_index(&frame))
+                    .filter(|&axis| axis < MAX_MODE_JOINTS)
+                {
+                    self.invalidate_startup_query(axis);
+                }
+            }
+            if let Some(axis) = mode_write_idx {
+                if let Some(mode) = self.startup_probe.readback_modes.get_mut(axis) {
+                    *mode = None;
+                }
+            }
             if !res.as_ref().is_err_and(|err| err.is_tx_backpressure()) {
                 if let Some(axis) = enable_motor_idx.or(disable_motor_idx)
                     .or(pre_enable_pf_hold_idx).or(mode_write_idx)

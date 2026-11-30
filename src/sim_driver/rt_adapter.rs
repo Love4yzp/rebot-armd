@@ -1,7 +1,7 @@
 use super::{KEEPALIVE, SendGate, SimArmDriver, send_nonblocking};
 use crate::driver::rt_contract::{
-    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
-    StopOutput, TorqueEvidence, TorqueReg,
+    AxisProbe, ExemptTxBound, ExemptTxClass, IoUnit, ProbeReport, ReleaseIo, ReleaseIoUsed,
+    RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
 };
 use crate::driver::{ArmDriver, ArmDriverError, JointTarget};
 use crate::rt_core::mailbox::MAX_DOF;
@@ -270,6 +270,14 @@ impl RtDriverExt for SimArmDriver {
             });
         out[..n].fill(evidence);
         n
+    }
+
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [AxisProbe]) -> ProbeReport {
+        self.sim_startup_probe(deadline, out)
+    }
+
+    fn startup_reprobe_step(&mut self, out: &mut [AxisProbe]) -> Option<ProbeReport> {
+        self.sim_startup_reprobe_step(out)
     }
 
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {

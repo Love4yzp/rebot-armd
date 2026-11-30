@@ -358,3 +358,97 @@ fn damiao_rt_begin_reopens_a_matching_release_pass() {
         }
     }
 }
+
+#[test]
+fn damiao_startup_survey_reports_every_axis_and_mints_separate_evidence() {
+    use armd::driver::rt_contract::{AxisProbe, ProbeReport};
+    for (states, expected) in [
+        ([1, 0], [(TorqueReg::On, None), (TorqueReg::Off, None)]),
+        ([0xD, 2], [(TorqueReg::Unknown, Some(0xD)), (TorqueReg::Unknown, None)]),
+    ] {
+        let (bus, clock) = ForwardingTestBus::new();
+        bus.set_states(states[0], states[1]);
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+        let adapter = driver.rt_ext_mut().unwrap();
+        let mut evidence = [TorqueEvidence::UNKNOWN; 2];
+        adapter.torque_evidence_into(&mut evidence);
+        assert!(evidence.iter().all(|sample| sample.state == TorqueReg::Unknown));
+
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes);
+        assert_eq!(report, ProbeReport { queried: true, tx: 2, rx: 2, complete: true, failure: None });
+        for (axis, (torque, fault)) in expected.into_iter().enumerate() {
+            assert_eq!(axes[axis], AxisProbe::Answered {
+                torque, fault, mode: None, position_fresh: true, at: clock.now(),
+            });
+        }
+        adapter.torque_evidence_into(&mut evidence);
+        for (sample, (torque, _)) in evidence.into_iter().zip(expected) {
+            assert_eq!(sample.state, torque);
+            assert_eq!(sample.last_torque_tx_seq, 0);
+        }
+        assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+    }
+}
+
+#[test]
+fn damiao_startup_survey_rejects_prefence_and_post_deadline_frames() {
+    use armd::driver::rt_contract::AxisProbe;
+    for mask in [0, 0b01] {
+        let (mut bus, clock) = ForwardingTestBus::new();
+        bus.status_reply_mask = mask;
+        bus.rx.lock().unwrap().push_back((
+            ForwardingTestBus::feedback_frame(2, 1, 0.0),
+            Some(clock.now()),
+        ));
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+        let mut axes = [AxisProbe::Unknown; 2];
+        let report = driver.rt_ext_mut().unwrap().startup_probe(
+            Instant::now() + Duration::from_millis(10), &mut axes,
+        );
+        assert!(report.complete && report.queried);
+        assert_eq!((report.tx, report.rx), (2, 1 + u16::from(mask != 0)));
+        assert_eq!(axes[1], AxisProbe::Silent);
+        assert_eq!(axes[0] == AxisProbe::Silent, mask == 0);
+        assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+    }
+
+    let (mut bus, _) = ForwardingTestBus::new();
+    bus.status_reply_mask = 0b10;
+    bus.status_rx_delay = Duration::from_millis(25);
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+    let mut axes = [AxisProbe::Unknown; 2];
+    let report = driver.rt_ext_mut().unwrap().startup_probe(
+        Instant::now() + Duration::from_millis(10), &mut axes,
+    );
+    assert_eq!(report.tx, 2);
+    assert_eq!(report.rx, 1);
+    assert_eq!(axes, [AxisProbe::Silent; 2]);
+    assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+}
+
+#[test]
+fn damiao_startup_reprobe_uses_existing_exemption_and_shared_rx() {
+    use armd::driver::rt_contract::AxisProbe;
+    let (bus, clock) = ForwardingTestBus::new();
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2]);
+    let adapter = driver.rt_ext_mut().unwrap();
+    let mut axes = [AxisProbe::Unknown; 2];
+    for (release_seq, rx_remaining) in [(1, 1), (2, 2)] {
+        adapter.begin_release(ReleaseIo {
+            release_seq,
+            tx_cutoff: clock.now() + Duration::from_millis(5),
+            rx_remaining,
+            tx_remaining: 0,
+        });
+        let result = adapter.startup_reprobe_step(&mut axes);
+        let used = adapter.end_release();
+        assert_eq!((used.tx, used.rx), (0, 1));
+        assert_eq!(result.is_some(), release_seq == 2);
+        if let Some(report) = result {
+            assert_eq!((report.tx, report.rx, report.complete), (2, 2, true));
+        }
+    }
+    assert!(axes.iter().all(|a| matches!(a, AxisProbe::Answered { torque: TorqueReg::Off, .. })));
+    assert_eq!(bus.take_tx(), vec![damiao::build_refresh_frame(1), damiao::build_refresh_frame(2)]);
+}
