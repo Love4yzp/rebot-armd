@@ -110,8 +110,24 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// (RAM) is written at the next enable with torque off and confirmed by its register reply
     /// and a readback; until then no command frame reaches that joint.
     pub fn with_gripper_pos_force(mut self, cfg: GripperPosForce) -> Result<Self, ArmDriverError> {
-        if cfg.joint >= self.motor_ids.len() {
-            return Err(ArmDriverError::Protocol(format!("pos-force gripper joint {} outside {} joints", cfg.joint + 1, self.motor_ids.len())));
+        Self::validate_gripper_pos_force(&cfg, self.motor_ids.len())?;
+        self.apply_startup_gripper(Some(GripperDrive::PosForce(cfg)));
+        Ok(self)
+    }
+
+    pub(super) fn validate_startup_gripper(
+        drive: Option<&GripperDrive>,
+        dof: usize,
+    ) -> Result<(), ArmDriverError> {
+        match drive {
+            Some(GripperDrive::PosForce(cfg)) => Self::validate_gripper_pos_force(cfg, dof),
+            _ => Ok(()),
+        }
+    }
+
+    fn validate_gripper_pos_force(cfg: &GripperPosForce, dof: usize) -> Result<(), ArmDriverError> {
+        if cfg.joint >= dof {
+            return Err(ArmDriverError::Protocol(format!("pos-force gripper joint {} outside {} joints", cfg.joint + 1, dof)));
         }
         if cfg.current_raw == 0 || cfg.current_raw > damiao::POS_FORCE_I_DES_FULL
             || !(cfg.close_speed_rad_s.is_finite() && cfg.close_speed_rad_s > 0.0)
@@ -119,18 +135,25 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             || !(cfg.closed_rad.is_finite() && cfg.open_rad.is_finite()) || cfg.closed_rad == cfg.open_rad {
             return Err(ArmDriverError::Protocol("pos-force gripper: current_raw 1..=10000, close_speed quantizing >= 0.01 rad/s, closed_rad != open_rad".into()));
         }
-        self.base_modes[cfg.joint] = DamiaoControlMode::PosForce;
-        self.pos_force = Some(cfg);
-        Ok(self)
+        Ok(())
+    }
+
+    pub(super) fn apply_startup_gripper(&mut self, drive: Option<GripperDrive>) {
+        match drive {
+            Some(GripperDrive::PosVel(joint)) => self.legacy_gripper = Some(joint),
+            Some(GripperDrive::PosForce(cfg)) => {
+                self.base_modes[cfg.joint] = DamiaoControlMode::PosForce;
+                self.pos_force = Some(cfg);
+            }
+            None => {}
+        }
     }
 
     /// Apply the profile's gripper drive (`gripper_drive_from_profile`).
-    pub fn with_gripper_drive(self, drive: Option<GripperDrive>) -> Result<Self, ArmDriverError> {
-        match drive {
-            None => Ok(self),
-            Some(GripperDrive::PosVel(j)) => Ok(self.with_gripper_pos_vel(j)),
-            Some(GripperDrive::PosForce(cfg)) => self.with_gripper_pos_force(cfg),
-        }
+    pub fn with_gripper_drive(mut self, drive: Option<GripperDrive>) -> Result<Self, ArmDriverError> {
+        Self::validate_startup_gripper(drive.as_ref(), self.motor_ids.len())?;
+        self.apply_startup_gripper(drive);
+        Ok(self)
     }
 
     /// Legacy profile: `joint` is the gripper, driven in POS_VEL; reported as "no motor current cap".

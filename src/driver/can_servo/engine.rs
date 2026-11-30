@@ -22,6 +22,33 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         Self::new_inner(can, motor_ids).with_timeout_verification(Some(expected_timeout_counts))
     }
 
+    /// Validate the CLI startup profile before acquiring the CAN transport.
+    #[doc(hidden)]
+    pub fn open_with_startup_config<E: From<ArmDriverError>>(
+        motor_ids: Vec<u16>,
+        expected_timeout_counts: Option<Vec<Option<u32>>>,
+        limits: Option<Vec<DamiaoLimits>>,
+        drive: Option<GripperDrive>,
+        open: impl FnOnce() -> Result<C, E>,
+    ) -> Result<Self, E> {
+        let dof = motor_ids.len();
+        validate_damiao_timeout_counts(expected_timeout_counts.as_deref(), dof)
+            .map_err(ArmDriverError::Protocol)?;
+        let expected = expected_timeout_counts.into_iter().flatten().flatten().collect();
+        if let Some(limits) = limits.as_ref() {
+            Self::validate_joint_limits(limits, dof)?;
+        }
+        Self::validate_startup_gripper(drive.as_ref(), dof)?;
+
+        let mut driver = Self::new_inner(open()?, motor_ids);
+        driver.apply_timeout_verification(expected);
+        if let Some(limits) = limits {
+            driver.apply_joint_limits(limits);
+        }
+        driver.apply_startup_gripper(drive);
+        Ok(driver)
+    }
+
     /// Constructor WITHOUT the enable-time TIMEOUT check: a motor that lost power (TIMEOUT 0)
     /// can be enabled. For tests and benches only; production code uses [`Self::new`].
     #[doc(hidden)]
@@ -820,13 +847,22 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
 
     /// Per-joint mapping ranges, one per motor ID in order.
     pub fn with_joint_limits(mut self, limits: Vec<DamiaoLimits>) -> Result<Self, ArmDriverError> {
-        if limits.len() != self.motor_ids.len() {
-            return Err(ArmDriverError::JointCountMismatch { expected: self.motor_ids.len(), actual: limits.len() });
+        Self::validate_joint_limits(&limits, self.motor_ids.len())?;
+        self.apply_joint_limits(limits);
+        Ok(self)
+    }
+
+    fn validate_joint_limits(limits: &[DamiaoLimits], dof: usize) -> Result<(), ArmDriverError> {
+        if limits.len() != dof {
+            return Err(ArmDriverError::JointCountMismatch { expected: dof, actual: limits.len() });
         }
+        Ok(())
+    }
+
+    fn apply_joint_limits(&mut self, limits: Vec<DamiaoLimits>) {
         self.limits = limits;
         self.mit_limits_verified.fill(false);
         self.range_check = None;
-        Ok(self)
     }
 
     /// Mapping range used for each joint.

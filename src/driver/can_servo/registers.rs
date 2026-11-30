@@ -48,11 +48,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     ) -> Result<Self, ArmDriverError> {
         validate_damiao_timeout_counts(expected.as_deref(), self.motor_ids.len())
             .map_err(ArmDriverError::Protocol)?;
-        self.expected_timeout_counts = expected.into_iter().flatten().flatten().collect();
+        self.apply_timeout_verification(expected.into_iter().flatten().flatten().collect());
+        Ok(self)
+    }
+
+    pub(super) fn apply_timeout_verification(&mut self, expected: Vec<u32>) {
+        self.expected_timeout_counts = expected;
         self.timeout_check_enabled = true;
         self.timeout_verified.fill(false);
         self.startup_register_check_pending = true;
-        Ok(self)
     }
 
     /// Enable verification with an explicit expected Damiao `RID_TIMEOUT` raw count per axis.
@@ -68,31 +72,62 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     /// and gravity compensation stays refused. A joint whose CTRL_MODE is not the base
     /// mode is marked unconfirmed, so the enable handshake writes the base mode first.
     pub fn check_mapping_ranges(&mut self) -> &DriverRangeCheck {
+        self.check_mapping_ranges_until(None)
+            .expect("legacy mapping has no aggregate deadline")
+    }
+
+    /// A wall deadline selects the writer's receive-only pump. The legacy pump can
+    /// refresh status or send watchdog holds before the startup survey classifies torque.
+    pub(in crate::driver::can_servo) fn check_mapping_ranges_until(
+        &mut self,
+        wall_deadline: Option<Instant>,
+    ) -> Option<&DriverRangeCheck> {
         const RIDS: [u8; 4] = [damiao::RID_CTRL_MODE, damiao::RID_PMAX, damiao::RID_VMAX, damiao::RID_TMAX];
         let start = self.now();
         let mut joints = Vec::with_capacity(self.motor_ids.len());
         for i in 0..self.motor_ids.len() {
+            if Self::mapping_expired(wall_deadline) {
+                return None;
+            }
             let id = self.motor_ids[i];
             let base_mode = self.base_mode(i);
             let base = Self::mode_value(base_mode);
-            let pre_seq = self.rx_boundary().ok();
+            let pre_seq = match wall_deadline {
+                Some(deadline) => self.startup_mapping_rx_boundary(deadline),
+                None => self.rx_boundary().ok(),
+            };
             self.register_replies.clear();
             self.register_reply_log.clear();
             let start_stamp = self.current_stop_stamp();
             let mut ctrl_mode_mark = None;
             let sent = RIDS.iter().all(|&rid| {
-                let sent = self.send_with_retry(TxKind::Refresh, Some(start_stamp), None, false, |_| {
-                    Some(damiao::build_read_register_frame(id, rid))
-                })
-                .is_ok();
+                let deadline = wall_deadline.map(|wall| {
+                    Deadline::after(self.now(), wall.saturating_duration_since(Instant::now()))
+                });
+                let sent = self
+                    .send_with_retry(TxKind::Refresh, Some(start_stamp), deadline, false, |_| {
+                        (!Self::mapping_expired(wall_deadline))
+                            .then(|| damiao::build_read_register_frame(id, rid))
+                    })
+                    .is_ok();
                 if sent && rid == damiao::RID_CTRL_MODE {
                     ctrl_mode_mark = self.last_tx_mark;
                 }
                 sent
             });
+            if Self::mapping_expired(wall_deadline) {
+                return None;
+            }
             let flushed = self.flush_can_and_commit().is_ok();
             let expected: Vec<(usize, bool, u8)> = RIDS.iter().map(|&rid| (i, false, rid)).collect();
-            let replies = if sent { self.await_register_replies_for(&expected, RANGE_CHECK_REPLY_TIMEOUT) } else { vec![None; RIDS.len()] };
+            let replies = if sent {
+                self.await_register_replies_until(&expected, RANGE_CHECK_REPLY_TIMEOUT, wall_deadline)
+            } else {
+                vec![None; RIDS.len()]
+            };
+            if Self::mapping_expired(wall_deadline) {
+                return None;
+            }
             let l = self.limits[i];
             let configured = [l.p_max, l.v_max, l.t_max];
             let ctrl_mode = replies[0].map(|r| r.as_u32());
@@ -183,7 +218,29 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             tracing::info!("{m} ({duration_ms} ms)");
             (RangeCheckStatus::Passed, m)
         };
-        self.range_check.insert(DriverRangeCheck { status, message, joints, duration_ms })
+        Some(self.range_check.insert(DriverRangeCheck {
+            status,
+            message,
+            joints,
+            duration_ms,
+        }))
+    }
+
+    fn mapping_expired(wall_deadline: Option<Instant>) -> bool {
+        wall_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    fn startup_mapping_rx_boundary(&mut self, wall_deadline: Instant) -> Option<u64> {
+        self.ensure_release_tx_tick();
+        for _ in 0..8 {
+            if Self::mapping_expired(Some(wall_deadline)) {
+                break;
+            }
+            if self.drain_rx_only_record_registers().ok()? {
+                return Some(self.rx_empty_seq);
+            }
+        }
+        None
     }
 
     pub(in crate::driver::can_servo) fn range_value_matches(got: f32, want: f32) -> bool {
@@ -228,16 +285,32 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn await_register_replies_for(&mut self, expected: &[(usize, bool, u8)], timeout: Duration) -> Vec<Option<damiao::RegisterReply>> {
+        self.await_register_replies_until(expected, timeout, None)
+    }
+
+    fn await_register_replies_until(
+        &mut self,
+        expected: &[(usize, bool, u8)],
+        timeout: Duration,
+        wall_deadline: Option<Instant>,
+    ) -> Vec<Option<damiao::RegisterReply>> {
         let start = self.now();
         loop {
-            let _ = self.read_joint_states();
-            if self.motor_energized_mask != 0 {
-                let _ = self.service_energized_watchdog_holds(
-                    WATCHDOG_HOLD_PROACTIVE_INTERVAL,
-                    None,
-                    0,
-                    false,
-                );
+            if Self::mapping_expired(wall_deadline) {
+                return vec![None; expected.len()];
+            }
+            if wall_deadline.is_some() {
+                let _ = self.drain_rx_only_record_registers();
+            } else {
+                let _ = self.read_joint_states();
+                if self.motor_energized_mask != 0 {
+                    let _ = self.service_energized_watchdog_holds(
+                        WATCHDOG_HOLD_PROACTIVE_INTERVAL,
+                        None,
+                        0,
+                        false,
+                    );
+                }
             }
             let found: Vec<Option<damiao::RegisterReply>> = expected.iter().map(|&(i, write, rid)| {
                 let id = self.motor_ids[i];
