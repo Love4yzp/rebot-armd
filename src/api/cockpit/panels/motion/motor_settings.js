@@ -43,7 +43,7 @@ function msNoteRefusal(reply) {
     message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
     action: typeof d.recovery_action === 'string' ? d.recovery_action : '',
     joints: Array.isArray(d.joints) ? d.joints.map(String) : [], expected: msObj(d.expected), observed: msObj(d.observed),
-    sweepAt: msSweepAt(msField()),
+    sweepAt: msSweepAt(msField()), evidenceAt: null,
   };
   msFetchVersion();
 }
@@ -133,7 +133,6 @@ function msGate() {
   if (isStopped()) return 'stopped';
   if ((MSR.op && MSR.op.phase === 'pending') || S.state === 'Moving' || (S.obs && (S.obs.disable_pending || (S.obs.action && S.obs.action.state === 'running')))) return 'busy';
   if (!obsFresh()) return 'feedback_stale';
-  if (msSweepAt(f) == null) return 'feedback_stale';
   if (f) return f.restore_gate;
   const ev = msEvidence();
   return ev.rest === 'unknown' || ev.torque === 'unknown' ? 'feedback_stale' : ev.rest === 'off_rest' ? 'off_rest' : ev.torque === 'on' ? 'torque_on' : 'ready';
@@ -156,10 +155,23 @@ function msIncident() {
     op.retiredBySweep = true; op.receiptReady = true; op.displayPersistent = false;
     if (MSR.refusal) MSR.refusal.resolved = true;
   }
-  if (f && f.state === 'mismatch') return true;
-  const r = MSR.refusal;
+  const r = MSR.refusal, watermark = f?.watermark;
+  if (f && f.state === 'mismatch') {
+    const mismatchAt = msMismatchAt(f);
+    if (at == null && op?.receiptReady && op.retiredAt != null && msSameScope(op.scope, scope)
+      && mismatchAt != null && mismatchAt <= op.retiredAt) return false;
+    if (r && at == null && msSameScope(r.scope, scope) && Number.isSafeInteger(mismatchAt)) {
+      if (r.resolved && r.evidenceAt != null && mismatchAt <= r.evidenceAt) return false;
+      if (!r.resolved) r.evidenceAt = Math.max(r.evidenceAt ?? 0, mismatchAt);
+    }
+    return true;
+  }
   if (!r || r.resolved) return false;
-  if (msHealthy(f) && at != null && (r.sweepAt == null || at > r.sweepAt)) { r.resolved = true; return false; }
+  const newerSweep = at != null && (r.sweepAt == null || at > r.sweepAt);
+  // A scan-free all-match proof must follow the same-scope, observed incident on all axes.
+  const newerReadbacks = at == null && r.evidenceAt != null && msSameScope(r.scope, scope)
+    && Number.isSafeInteger(watermark?.oldest_sample_uptime_ms) && watermark.oldest_sample_uptime_ms > r.evidenceAt;
+  if (msHealthy(f) && (newerSweep || newerReadbacks)) { r.resolved = true; return false; }
   return true;
 }
 
@@ -214,11 +226,12 @@ function msOnRestore() {
 }
 async function msRun() {
   MSR.confirm = false;
-  const tg = msTarget(), requestSweepAt = msSweepAt(msField());
-  if (msAccess() !== 'ready' || !tg || requestSweepAt == null) { renderMotorSettings(); return; }
+  const tg = msTarget();
+  const requestUptime = msSweepAt(msField()) ?? Math.floor(S.obs?.timestamp * 1000);
+  if (msAccess() !== 'ready' || !tg || !Number.isSafeInteger(requestUptime) || requestUptime < 0) { renderMotorSettings(); return; }
   const op = {
     id: ++MSR.seq, scope: msScope(), phase: 'pending', joints: tg.joints, counts: tg.counts, res: {}, code: '', message: '', refused: '', nextGate: '', doneAt: 0,
-    requestSweepAt, retiredAt: null, terminalVerified: false, terminalFailure: false, rowsVerified: false,
+    requestUptime, retiredAt: null, terminalVerified: false, terminalFailure: false, rowsVerified: false,
     receiptReady: false, displayPersistent: false, retiredBySweep: false,
   };
   MSR.op = op;
@@ -230,16 +243,19 @@ async function msRun() {
   if (MSR.op !== op || !msSameRun(op.scope, msScope())) return;
   const rw = reply && reply.restore_watermark;
   const validWatermark = rw && Number.isSafeInteger(rw.epoch_id) && Number.isSafeInteger(rw.driver_generation)
-    && Number.isSafeInteger(rw.retired_uptime_ms) && rw.retired_uptime_ms >= op.requestSweepAt
+    && Number.isSafeInteger(rw.retired_uptime_ms) && rw.retired_uptime_ms >= op.requestUptime
     && rw.epoch_id === op.scope.epoch && op.scope.driverGeneration != null && rw.driver_generation === op.scope.driverGeneration;
-  if (!validWatermark) {
+  // A request-correlated rest denial without per-axis results is a no-write refusal.
+  const restDenied = err?.code === 'ARM_NOT_AT_RESTING_POSE' && !rw && !reply?.commissioning
+    && msSameScope(op.scope, msScope());
+  if (!validWatermark && !restDenied) {
     op.phase = 'done'; op.doneAt = Date.now(); op.code = 'RESTORE_WATERMARK_UNVERIFIED';
     op.message = t('ms.watermark_unverified'); op.refused = op.message; op.displayPersistent = true;
     for (const j of op.joints) op.res[j] = 'unconfirmed';
     renderMotorSettings();
     return;
   }
-  op.terminalVerified = true; op.retiredAt = rw.retired_uptime_ms; op.terminalFailure = !!err;
+  op.terminalVerified = !!validWatermark; op.retiredAt = rw?.retired_uptime_ms ?? null; op.terminalFailure = !!err;
   op.phase = 'done'; op.doneAt = Date.now();
   for (const j of op.joints) op.res[j] = 'unconfirmed';
   const rows = reply && Array.isArray(reply.commissioning) ? reply.commissioning : null;
@@ -258,7 +274,7 @@ async function msRun() {
     if (perAxis) { for (const j of reply.not_attempted || []) if (op.res[j] !== 'verified') op.res[j] = 'not_attempted'; }
     else if (reply && !/TIMEOUT|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
       for (const j of op.joints) op.res[j] = 'not_attempted';
-      op.nextGate = /REST/.test(op.code) ? 'off_rest' : '';
+      op.nextGate = /REST/.test(op.code) && msEvidence().rest === 'off_rest' ? 'off_rest' : '';
       op.refused = msRefusalText(op.code, op.message);
     }
   }
@@ -274,6 +290,7 @@ function msRefusalText(code, message) {
   if (/BUSY/.test(code)) return t('ms.why.busy');
   if (/MOVING|SETTL/.test(code)) return t('ms.why.moving');
   if (/ARMED|TORQUE/.test(code)) return t('ms.why.torque_on');
+  if (code === 'ARM_NOT_AT_RESTING_POSE') return t(msEvidence().rest === 'off_rest' ? 'ms.why.off_rest' : 'ms.why.stale');
   if (/REST/.test(code)) return t('ms.why.off_rest');
   if (/STALE|FEEDBACK|PROBE/.test(code)) return t('ms.why.stale');
   if (/FAULT|ESTOP|STOPPED/.test(code)) return t('ms.why.stopped');
@@ -297,8 +314,16 @@ function msGateActLabel(a) {
   return '';
 }
 
-// A sweep that started after the Restore terminal and still disagrees: the current problem, not a pending verification.
-const msFreshDisagreement = (op, f) => !!(f && f.state === 'mismatch' && op.retiredAt != null && msSweepAt(f) != null && msSweepAt(f) > op.retiredAt);
+// Scan evidence is ordered by sweep start. Refusal-driven evidence uses the mismatch witness.
+const msMismatchAt = (f) => {
+  const stamp = msSweepAt(f) ?? f?.watermark?.last_mismatch_uptime_ms;
+  return Number.isSafeInteger(stamp) ? stamp : null;
+};
+const msFreshDisagreement = (op, f) => {
+  const at = msMismatchAt(f);
+  return f?.state === 'mismatch' && op.retiredAt != null && at != null && at > op.retiredAt
+    && msSameScope(op.scope, msScope());
+};
 
 /* ---- render (render.js frame, ~16 Hz; text and state only, so focus is kept) ---- */
 function msSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classList.toggle('ok', ok); }

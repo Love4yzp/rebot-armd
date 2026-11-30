@@ -87,7 +87,8 @@ function renderMsDrawer() {
   const allDone = firstOpen < 0;
   const ev = msEvidence();
   const placing = allDone || steps[firstOpen] === 'place' || steps[firstOpen] === 'fold';
-  const passed = ev.rest === 'in_envelope' && ev.torque === 'off' && obsFresh() && !isStopped();
+  const passed = ev.rest === 'in_envelope' && ev.torque === 'off' && obsFresh() && !isStopped()
+    && msField()?.restore_gate === 'ready';
   $('msd-place').hidden = !placing || passed;
   if (placing && !passed) {
     const ul = $('msd-joints');
