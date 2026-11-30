@@ -935,9 +935,8 @@ fn expected_duration_from_snapshot(
         (once + if record { 1.0 } else { 0.0 }, q)
     };
     let (first, end) = pass(Some(snap.commanded_positions.clone()));
-    if repeats <= 1 { return first; }
-    let (next, _) = pass(end);
-    first + next * f64::from(repeats - 1)
+    let next = if repeats > 1 { pass(end).0 } else { 0.0 };
+    first + next * f64::from(repeats.saturating_sub(1)) + 1.0
 }
 
 /// Upper bound of a run (s): per pose step the quintic from the previous target (from the

@@ -1202,3 +1202,28 @@ fn rt_executor_pos_force_gripper_open_and_move_after_closed_stall() {
     );
     assert!(fx.core.gripper_stalled && fx.core.gripper_stall_sign < 0.0);
 }
+
+#[test]
+fn t8a_sequence_duration_includes_final_allowance_once() {
+    let mut inner = common::sim_at(ArmConfig::rebot_dm(), &INSPECT);
+    let (sequence, _) = armd::sequences::save(
+        &mut inner,
+        &json!({"name": "waits", "steps": [{"type": "wait", "s": 0.25}]}),
+    )
+    .unwrap();
+    let snap = ActionSnapshot::from_inner(
+        &inner,
+        inner.current_admission_stamp(),
+        Instant::now() + DEFAULT_ACTION_DEADLINE,
+    );
+    for (repeat, expected) in [(1, 1.25), (3, 1.75)] {
+        let plan = armd::sequences::prepare_run_from_snapshot(
+            &snap,
+            &json!({"id": sequence.id, "repeat": repeat}),
+            snap.owner.authority.epoch,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.expected_duration_s, expected);
+    }
+}
