@@ -48,6 +48,8 @@ const piMask = () => { const p = piInh(); return p ? Number(p.blocking_live_stat
 function piRefusalBlocks() {
   const r = PIX.refusal;
   if (!r || r.kind !== 'blocking_live_status') return false;
+  // Power loss or a telemetry gap (only invalid/stale feedback) counts as "not ready" after the refusal.
+  if (!piFresh()) r.sawNotReady = true;
   const p = piFresh() ? piInhObs() : null;
   if (p) {
     if (piMask() !== r.maskAt) r.stale = true;
@@ -90,6 +92,9 @@ function piNoteRefusal(err) {
     message: String(r.message || (err && err.message) || ''),
     blocking: Array.isArray(r.blocking_live_joints) ? r.blocking_live_joints : [],
     inhibits: Array.isArray(r.inhibits) ? r.inhibits : [], joints: Array.isArray(r.joints) ? r.joints.map(String) : [],
+    // Identity of the refused latch from the reply itself, so a refusal received before the first latch observation
+    // is still compared with the latch that observation shows.
+    latch: Array.isArray(r.inhibits) && r.inhibits.length ? piKey({ entries: r.inhibits }) : piKey(piInhObs()),
     raw: { refusal_kind: r.refusal_kind, joints: r.joints, inhibits: r.inhibits, blocking_live_joints: r.blocking_live_joints, prerequisites: r.prerequisites, recovery_action: r.recovery_action },
   });
   return true;
@@ -128,6 +133,7 @@ function piAction() {
   if (piBlocked().blocked) return g('blocking');
   if (p.recovery_ready === true && !S.obs.is_torqued) return g(opLocked() ? 'pin' : 'ready');
   if (p.not_ready_reason === 'settling') return g('settling');
+  if (p.not_ready_reason === 'evidence_pending') return g('evidence');
   if (p.not_ready_reason === 'feedback_stale') return g('stale');
   if (p.not_ready_reason === 'busy') return g('busy');
   if (S.obs.is_torqued) {
@@ -135,10 +141,10 @@ function piAction() {
     // After a refused Turn torque off armd has said the arm is not at rest: on-site recovery, no second torque-off offer.
     return g(refusedOff ? 'not_ready' : piRestHint().state === 'at_rest' ? 'torque_on' : 'off_rest');
   }
-  return g('not_ready');
+  return g(p.not_ready_reason === 'off_rest' ? 'off_rest' : 'not_ready');
 }
 const PI_ONSITE = new Set(['stale', 'noobs', 'blocking', 'off_rest', 'not_ready']);
-const PI_NO_ONSITE = new Set(['settling', 'pending']);
+const PI_NO_ONSITE = new Set(['settling', 'evidence', 'pending']);
 const PI_GATE_LABEL = { lease: 'pi.act.lease', torque_on: 'pi.act.torque_off', stopped: 'pi.act.clear', pin: 'pi.act.unlock' };
 function piOnGate() {
   const a = piAction();
@@ -171,7 +177,15 @@ function piCause(e) {
 }
 const PI_WHY = { pending: 'pi.pending', stopped: 'pi.why.stopped', busy: 'pi.why.busy', stale: 'pi.why.stale', noobs: 'pi.why.noobs', lease: 'pi.why.lease',
   blocking: 'pi.why.blocking', torque_on: 'pi.why.torque_on', off_rest: 'pi.why.off_rest', not_ready: 'pi.why.not_ready', pin: 'pi.why.pin' };
-const piSettlingText = () => { const p = piInh(), j = p && Number.isInteger(p.settling_joint) ? p.settling_joint : null; return j == null ? t('pi.wait.settling_arm') : t('pi.wait.settling', { j: 'J' + (j + 1) }); };
+const piJoint = (j) => (Number.isInteger(j) ? 'J' + (j + 1) : null);
+// Owner reasons in cause-neutral words: settling = moving, evidence_pending = waiting for readings, off_rest names the joint.
+const piWaitText = (gate) => {
+  const p = piInh();
+  if (gate === 'evidence') return t('pi.wait.evidence');
+  const j = p && piJoint(p.settling_joint);
+  return j ? t('pi.wait.settling', { j }) : t('pi.wait.settling_arm');
+};
+const piOffRestText = () => { const p = piInh(), j = p && p.not_ready_reason === 'off_rest' && piJoint(p.off_rest_joint); return j ? t('pi.why.off_rest_j', { j }) : t('pi.why.off_rest'); };
 function piRefusalText(r) {
   switch (r.kind) {
     case 'blocking_live_status': {
@@ -263,7 +277,7 @@ function renderPiDrawer() {
   const fin = $('pid-final');
   fin.hidden = false;
   fin.classList.toggle('ok', ready || (!p && !PIX.refusal));
-  setText(fin, !p && !PIX.refusal ? t('pid.d.cleared') : !fresh ? t('pid.d.stale') : ready ? t('pid.d.ready') : p && p.not_ready_reason === 'settling' ? piSettlingText()
+  setText(fin, !p && !PIX.refusal ? t('pid.d.cleared') : !fresh ? t('pid.d.stale') : ready ? t('pid.d.ready') : p && p.not_ready_reason === 'settling' ? piWaitText('settling') : p && p.not_ready_reason === 'evidence_pending' ? piWaitText('evidence')
     : stuck ? t('pid.d.stuck', { joints: bl.rows.length ? piList(bl.rows) : t('pi.the_arm') }) : t(PIX.steps[4] ? 'pid.d.wait' : 'pid.d.todo'));
   $('pid-support').hidden = !(stuck || (!fresh && PIX.steps[4]));
 }
@@ -345,7 +359,7 @@ function renderPositionInhibit() {
   setText(os, t(PIX.steps.some(Boolean) ? 'pi.act.continue' : 'pi.act.onsite'));
   const why = $('pi-why');
   const retry = a.gate === 'ready' && r && r.stale;
-  setText(why, a.gate === 'ready' ? t(retry ? 'pi.retry' : 'pi.ready') : a.gate === 'pending' ? t('pi.pending') : a.gate === 'settling' ? piSettlingText() : t('pi.unavail', { why: t(PI_WHY[a.gate]) }));
+  setText(why, a.gate === 'ready' ? t(retry ? 'pi.retry' : 'pi.ready') : a.gate === 'pending' ? t('pi.pending') : a.gate === 'settling' || a.gate === 'evidence' ? piWaitText(a.gate) : a.gate === 'off_rest' ? t('pi.unavail', { why: piOffRestText() }) : t('pi.unavail', { why: t(PI_WHY[a.gate]) }));
   why.classList.toggle('is-pending', a.gate === 'pending');
   setText($('pi-copy'), t(Date.now() - PIX.copiedAt < 2500 ? 'pi.copied' : 'pi.copy'));
   if ($('pi-details').open) setText($('pi-details-pre'), piDetailsText());
