@@ -323,7 +323,7 @@ async function runCase(browser, port, width, lang) {
     await until(page, (v) => v.gate === L.torqueOff, `${tag} torque-off label again`);
     link.onDisable = REST_REFUSAL;
     await page.click('#pi-gate-act');
-    s = await until(page, (v) => v.refusal.includes(L.torqueRest) && v.onsite === L.onsite && !v.gate, `${tag} torque-off refusal in banner`);
+    s = await until(page, (v) => v.refusal.includes(L.torqueRest) && v.onsite === L.onsite && !v.gate && v.why.includes(L.notReady), `${tag} torque-off refusal in banner`);
     noPiToast(s, L, tag);
     await shot(page, `${tag}-5-torque-off-refused`);
     link.onDisable = null;

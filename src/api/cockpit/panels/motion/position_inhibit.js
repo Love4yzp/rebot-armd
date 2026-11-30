@@ -105,7 +105,8 @@ function piAction() {
   if (p.recovery_ready === true && !S.obs.is_torqued) return g(opLocked() ? 'pin' : 'ready');
   if (S.obs.is_torqued) {
     const refusedOff = PIX.refusal && PIX.refusal.kind === 'torque_off_refused';
-    return g(!refusedOff && piRestHint().state === 'at_rest' ? 'torque_on' : 'off_rest');
+    // After a refused Turn torque off armd has said the arm is not at rest: on-site recovery, no second torque-off offer.
+    return g(refusedOff ? 'not_ready' : piRestHint().state === 'at_rest' ? 'torque_on' : 'off_rest');
   }
   return g('not_ready');
 }
