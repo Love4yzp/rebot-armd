@@ -70,6 +70,7 @@ fn motor_settings_types_are_copy_and_fieldwise_clone_preserves_them() {
             in_range_mask: 0b0011_1111,
             feedback_valid_mask: 0b0011_1111,
             combined_in_envelope: true,
+            failing_check: None,
         }),
         rows,
         watermark: Some(MotorSettingsWatermark {

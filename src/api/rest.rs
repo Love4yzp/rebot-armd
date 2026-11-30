@@ -88,6 +88,8 @@ pub struct RecordActionResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_id: Option<u64>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safety_state: Option<String>,
@@ -232,6 +234,10 @@ impl ApiError {
     }
 }
 
+tokio::task_local! {
+    pub(super) static REST_REQUEST_EPOCH: u64;
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (constraint_id, geometry_id, violation_phase, reason) = match self.workspace_violation {
@@ -239,8 +245,15 @@ impl IntoResponse for ApiError {
             None => (None, None, None, None),
         };
         let retry_after_s = self.retry_after_s;
+        let epoch_id = match self.code.as_deref() {
+            Some("ARM_NOT_AT_RESTING_POSE" | "MOTOR_TIMEOUT_UNSET") => {
+                REST_REQUEST_EPOCH.try_with(|epoch| *epoch).ok()
+            }
+            _ => None,
+        };
         let body = Json(ApiErrorResponse {
             error: self.error,
+            epoch_id,
             message: self.message,
             safety_state: self.safety_state,
             code: self.code,

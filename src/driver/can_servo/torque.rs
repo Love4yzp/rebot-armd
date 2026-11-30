@@ -461,7 +461,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         )
     }
 
-    fn sample_rest_evidence(&self) -> common::rest::RestEvidence<'_> {
+    pub(in crate::driver::can_servo) fn sample_rest_evidence(&self) -> common::rest::RestEvidence<'_> {
         common::rest::RestEvidence {
             now: self.now(),
             caps: self.capabilities(),

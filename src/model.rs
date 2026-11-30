@@ -7,7 +7,7 @@ pub use motion_limit::{MotionLimit, MotionLimitReason};
 pub(crate) mod motor_settings;
 pub use motor_settings::{
     is_match_row_fresh, MotorSettingsObservation, MotorSettingsRegister,
-    MotorSettingsRestEvidence, MotorSettingsRestPlacement, MotorSettingsRestoreGate,
+    MotorSettingsRestEvidence, MotorSettingsRestFailure, MotorSettingsRestPlacement, MotorSettingsRestoreGate,
     MotorSettingsRestoreTarget, MotorSettingsRestoreWatermark, MotorSettingsRow,
     MotorSettingsRowStatus, MotorSettingsRows, MotorSettingsState,
     MotorSettingsTorqueEvidence, MotorSettingsWatermark, MOTOR_SETTINGS_MATCH_AGE_MS,

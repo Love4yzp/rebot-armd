@@ -721,6 +721,12 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
             type 22 (save parameters) is not checked")
     }
 
+    fn rest_pose_sample(&self) -> Option<crate::driver::RestPoseSample> {
+        let env = self.rest_envelope?;
+        let evidence = self.rest_evidence(self.now(), env.feedback_max_age);
+        Some(evidence.sample(env, &self.last_feedback_instant))
+    }
+
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.evaluate_rest_pose_gate()
     }

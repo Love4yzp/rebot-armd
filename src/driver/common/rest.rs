@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::{
     joint_state_valid, CausalWindow, DriverCapabilities, RestPoseEnvelope, RestPoseGateStatus,
-    StoppedDisableGate, WholeArmRestWindow,
+    RestPoseSample, StoppedDisableGate, WholeArmRestWindow,
 };
 use crate::model::JointState;
 
@@ -17,6 +17,26 @@ pub(in crate::driver) struct RestEvidence<'a> {
 }
 
 impl RestEvidence<'_> {
+    pub(in crate::driver) fn sample(
+        &self,
+        env: RestPoseEnvelope,
+        latest_rx: &[Option<Instant>],
+    ) -> RestPoseSample {
+        let mut states = [None; crate::rt_core::mailbox::MAX_DOF];
+        for (slot, &axis) in states.iter_mut().zip(env.arm_joint_indices()) {
+            // Offset-settling frames can replace the cached state without advancing its pose
+            // timestamp. Do not attach that earlier pose witness to the newer state.
+            if self.fresh_pose(axis) && self.pose_times.get(axis) == latest_rx.get(axis) {
+                *slot = self.states.get(axis).copied();
+            }
+        }
+        RestPoseSample {
+            envelope: env,
+            capabilities: self.caps,
+            states,
+        }
+    }
+
     fn fresh_pose(&self, axis: usize) -> bool {
         [self.pose_times, self.queue_bounds]
             .into_iter()
@@ -134,5 +154,37 @@ pub(in crate::driver) fn scalar(
         RestPoseGateStatus::PendingDrainOrWindow
     } else {
         RestPoseGateStatus::Confirmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motor_settings_sample_requires_matching_pose_and_queue_evidence() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(101);
+        let env = RestPoseEnvelope::from_config(&crate::model::ArmConfig::rebot_dm());
+        let mut states = [JointState::default(); 7];
+        states[1].torque = 3.0;
+        let mut poses = [Some(now); 7];
+        poses[2] = Some(now - Duration::from_millis(1));
+        let mut bounds = [Some(now); 7];
+        bounds[3] = Some(old);
+        let latest_rx = [Some(now); 7];
+        let evidence = RestEvidence {
+            states: &states,
+            caps: DriverCapabilities::default(),
+            pose_times: &poses,
+            queue_bounds: &bounds,
+            now,
+            age_limit: env.feedback_max_age,
+            drain_incomplete: false,
+        };
+        let sample = evidence.sample(env, &latest_rx);
+        assert_eq!(sample.states[1].unwrap().torque, 3.0);
+        assert!(sample.states[2].is_none());
+        assert!(sample.states[3].is_none());
     }
 }

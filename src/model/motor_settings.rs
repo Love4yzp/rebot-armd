@@ -213,8 +213,23 @@ pub struct MotorSettingsRestoreTarget {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MotorSettingsRestPlacement {
     pub in_range_mask: u8,
+    /// Joints with fresh position feedback for placement guidance.
     pub feedback_valid_mask: u8,
     pub combined_in_envelope: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_check: Option<MotorSettingsRestFailure>,
+}
+
+/// First failed rest check, with a one-based joint number where applicable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub enum MotorSettingsRestFailure {
+    Position { joint: u8 },
+    TotalDeviation,
+    Velocity { joint: u8 },
+    SupportTorque { joint: u8 },
+    SupportLoad { joint: u8 },
+    FeedbackUnavailable,
 }
 
 /// Monotonic ordering and freshness watermark on [`MotorSettingsObservation`].

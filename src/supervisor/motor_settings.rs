@@ -1,7 +1,9 @@
 use super::SupervisorInner;
+use crate::driver::RestPoseSample;
 use crate::model::{
-    motor_settings::MotorSettingsSample, ArmObservation, EnableState, MotorSettingsObservation,
-    MotorSettingsRestEvidence, MotorSettingsRestPlacement, MotorSettingsRestoreGate,
+    motor_settings::MotorSettingsSample,
+    ArmObservation, EnableState, JointState, MotorSettingsObservation, MotorSettingsRestEvidence,
+    MotorSettingsRestFailure, MotorSettingsRestPlacement, MotorSettingsRestoreGate,
     MotorSettingsRestoreTarget, MotorSettingsRow, MotorSettingsRowStatus, MotorSettingsState,
     MotorSettingsTorqueEvidence, MotorSettingsWatermark,
 };
@@ -17,7 +19,7 @@ pub(super) struct MotorSettingsProjection {
     generation: u64,
     computed_at_ms: u64,
     expires_at_ms: u64,
-    configured: Option<(MotorSettingsObservation, crate::driver::RestPoseEnvelope)>,
+    configured: Option<MotorSettingsObservation>,
 }
 
 impl SupervisorInner {
@@ -84,7 +86,11 @@ impl SupervisorInner {
         }
     }
 
-    pub(super) fn fill_motor_settings(&self, obs: &mut ArmObservation, hardware_disarmed: bool) {
+    pub(super) fn fill_motor_settings(
+        &self,
+        obs: &mut ArmObservation,
+        hardware_disarmed: bool,
+    ) {
         obs.motor_settings = None;
         if self.config.expected_timeout_counts.is_some()
             && obs.safe_hold.is_none()
@@ -215,7 +221,7 @@ impl SupervisorInner {
             watermark.last_sample_uptime_ms = latest;
             watermark.clock_synchronised = latest.map(|_| false);
         }
-        projection.configured = Some((result, envelope));
+        projection.configured = Some(result);
         projection
     }
 
@@ -225,10 +231,9 @@ impl SupervisorInner {
         hardware_disarmed: bool,
         projection: &MotorSettingsProjection,
     ) {
-        let Some((base, envelope)) = &projection.configured else {
+        let Some(base) = &projection.configured else {
             return;
         };
-        let mut result = *base;
         let busy = self.calibration_busy
             || self.motor_zero_busy
             || self.commissioning.is_occupied()
@@ -240,7 +245,10 @@ impl SupervisorInner {
             || self.servo_target.is_some()
             || self.gravity_comp.is_some()
             || self.macro_run.is_some();
-        project_gate(obs, &mut result, envelope, hardware_disarmed, busy);
+        let mut result = *base;
+        // Read from the same driver cache as the tick's other evidence; held only by reference.
+        let sample = self.read_driver_for_tick().and_then(|drv| drv.rest_pose_sample());
+        project_gate(obs, &mut result, sample.as_ref(), hardware_disarmed, busy);
         obs.motor_settings = Some(result);
     }
 }
@@ -309,53 +317,17 @@ fn timeout_targets(config: &crate::model::ArmConfig) -> [Option<u32>; 6] {
 fn project_gate(
     obs: &ArmObservation,
     result: &mut MotorSettingsObservation,
-    envelope: &crate::driver::RestPoseEnvelope,
+    sample: Option<&RestPoseSample>,
     hardware_disarmed: bool,
     busy: bool,
 ) {
     use MotorSettingsRestEvidence as Rest;
     use MotorSettingsRestoreGate as Gate;
     use MotorSettingsTorqueEvidence as Torque;
-    let mut placement = MotorSettingsRestPlacement::default();
-    let mut deviation = 0.0;
-    let mut still = true;
-    let mut in_envelope = true;
-    let fresh = obs.feedback_valid;
-    if fresh && envelope.policy_valid {
-        for j in 0..JOINTS.len() {
-            let valid = obs
-                .feedback_age_ms
-                .get(j)
-                .copied()
-                .flatten()
-                .is_some_and(|ms| ms <= 250);
-            let Some(position) = obs.positions.get(j).filter(|p| valid && p.is_finite()) else {
-                continue;
-            };
-            placement.feedback_valid_mask |= 1 << j;
-            let delta = (position - envelope.rest_positions[j]).abs();
-            deviation += delta;
-            in_envelope &= delta <= envelope.position_tolerances[j];
-            if delta <= 0.08 {
-                placement.in_range_mask |= 1 << j;
-            }
-            still &= obs.driver_capabilities.velocity_feedback
-                && obs
-                    .velocities
-                    .get(j)
-                    .is_some_and(|v| v.is_finite() && v.abs() <= envelope.max_velocities[j]);
-        }
-    }
-    let all_valid = placement.feedback_valid_mask == 0x3f;
-    placement.combined_in_envelope = all_valid && deviation <= envelope.max_total_deviation;
+    let (placement, rest) = project_rest(sample);
     result.rest_placement = Some(placement);
-    result.rest_evidence = if !all_valid {
-        Rest::Unknown
-    } else if in_envelope && placement.combined_in_envelope {
-        Rest::InEnvelope
-    } else {
-        Rest::OffRest
-    };
+    result.rest_evidence = rest;
+    let fresh = obs.feedback_valid;
     let torque_fresh = fresh
         && obs.feedback_age_ms.len() == obs.positions.len()
         && obs
@@ -380,10 +352,7 @@ fn project_gate(
         || obs.action.as_ref().is_some_and(|a| a.is_running())
     {
         Gate::Busy
-    } else if result.rest_evidence == Rest::Unknown
-        || result.torque_evidence == Torque::Unknown
-        || !still
-    {
+    } else if result.rest_evidence == Rest::Unknown || result.torque_evidence == Torque::Unknown {
         Gate::FeedbackStale
     } else if result.rest_evidence == Rest::OffRest {
         Gate::OffRest
@@ -392,4 +361,82 @@ fn project_gate(
     } else {
         Gate::Ready
     };
+}
+
+fn project_rest(
+    sample: Option<&RestPoseSample>,
+) -> (MotorSettingsRestPlacement, MotorSettingsRestEvidence) {
+    use crate::driver::RestEnvelopeViolation as Violation;
+    use MotorSettingsRestEvidence as Rest;
+    use MotorSettingsRestFailure as Failure;
+
+    let mut placement = MotorSettingsRestPlacement::default();
+    let verdict = sample
+        .ok_or(Violation::InvalidOrMissingFeedback)
+        .and_then(|sample| {
+            let envelope = &sample.envelope;
+            let joints = envelope.arm_joint_indices();
+            let mut states = [JointState::default(); crate::rt_core::mailbox::MAX_DOF];
+            let mut deviation = 0.0;
+            let mut all_valid = !joints.is_empty();
+            for (slot, &joint) in joints.iter().enumerate() {
+                let Some(state) = sample.states[slot] else {
+                    all_valid = false;
+                    continue;
+                };
+                states[slot] = state;
+                all_valid &= crate::driver::joint_state_valid(&state, sample.capabilities);
+                if state.position.is_finite() {
+                    let delta = (state.position - envelope.rest_positions[joint]).abs();
+                    deviation += delta;
+                    if joint < JOINTS.len() {
+                        placement.feedback_valid_mask |= 1 << joint;
+                        if delta <= 0.08 {
+                            placement.in_range_mask |= 1 << joint;
+                        }
+                    }
+                }
+            }
+            placement.combined_in_envelope = all_valid && deviation <= envelope.max_total_deviation;
+            // The CAN commissioning gate has no support-load witness.
+            if all_valid {
+                return envelope.check_arm_sample(
+                    &states[..joints.len()],
+                    sample.capabilities,
+                    None,
+                );
+            }
+            // A fresh joint can disprove rest even when another joint is missing.
+            for (&joint, state) in joints.iter().zip(&sample.states) {
+                if let Some(state) = state {
+                    if !crate::driver::joint_state_valid(state, sample.capabilities) {
+                        return Err(Violation::InvalidOrMissingFeedback);
+                    }
+                    envelope.check_joint(joint, state, sample.capabilities, None)?;
+                }
+            }
+            Err(Violation::InvalidOrMissingFeedback)
+        });
+    let failure = match verdict {
+        Ok(()) => return (placement, Rest::InEnvelope),
+        Err(Violation::JointOutsideTolerance { joint, .. }) => {
+            Failure::Position { joint: (joint + 1) as u8 }
+        }
+        Err(Violation::TotalDeviationExceeded { .. }) => Failure::TotalDeviation,
+        Err(Violation::JointMoving { joint, .. }) => Failure::Velocity { joint: (joint + 1) as u8 },
+        Err(Violation::SupportTorqueExceeded { joint, .. }) => {
+            Failure::SupportTorque { joint: (joint + 1) as u8 }
+        }
+        Err(Violation::SupportLoadExceeded { joint, .. }) => {
+            Failure::SupportLoad { joint: (joint + 1) as u8 }
+        }
+        Err(_) => Failure::FeedbackUnavailable,
+    };
+    placement.failing_check = Some(failure);
+    let evidence = if failure == Failure::FeedbackUnavailable {
+        Rest::Unknown
+    } else {
+        Rest::OffRest
+    };
+    (placement, evidence)
 }
