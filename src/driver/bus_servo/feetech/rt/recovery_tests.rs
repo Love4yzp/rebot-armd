@@ -222,7 +222,13 @@ fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_win
         [pl, ph, vl, vh, ll, lh, 0, 25]
     }
 
-    fn publish_case(velocity: u16, load: u16, elbow_delta: f32, rounds: u64) -> serde_json::Value {
+    fn publish_case(
+        velocity: u16,
+        load: u16,
+        elbow_delta: f32,
+        rounds: u64,
+        uncorrelated_axes: &[usize],
+    ) -> serde_json::Value {
         let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
         let env = RestPoseEnvelope::from_config(&config);
         let wire = CountGoalTransport::default();
@@ -266,7 +272,8 @@ fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_win
                 let raw = calib.checked_rad_to_steps_in_range(pos, (0, 4095)).unwrap();
                 let (vel, load) = if axis == 1 { (velocity, load) } else { (0, 0) };
                 let bytes = reply(raw, vel, load);
-                assert!(driver.apply_decoded_position_reply(axis as u8 + 1, 0, &bytes, at, Some(at)));
+                let request = (!uncorrelated_axes.contains(&axis)).then_some(at);
+                assert!(driver.apply_decoded_position_reply(axis as u8 + 1, 0, &bytes, at, request));
             }
         }
         let mut inner = SupervisorInner::new(config).with_driver(Box::new(driver));
@@ -276,11 +283,11 @@ fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_win
         serde_json::to_value(inner.current_observation().position_inhibits.unwrap()).unwrap()
     }
 
-    let a = publish_case(200, 0, 0.0, 3);
-    let b = publish_case(0, 900, 0.0, 3);
-    let c = publish_case(0, 0, 0.0, 3);
-    let mixed = publish_case(200, 0, 0.3, 3);
-    let pending = publish_case(0, 0, 0.0, 1);
+    let a = publish_case(200, 0, 0.0, 3, &[]);
+    let b = publish_case(0, 900, 0.0, 3, &[]);
+    let c = publish_case(0, 0, 0.0, 3, &[]);
+    let mixed = publish_case(200, 0, 0.3, 3, &[]);
+    let pending = publish_case(0, 0, 0.0, 1, &[]);
     eprintln!("position_inhibits a={a}");
     eprintln!("position_inhibits b={b}");
     eprintln!("position_inhibits c={c}");
@@ -298,4 +305,13 @@ fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_win
     assert_eq!(mixed["off_rest_joint"], 2);
     assert!(mixed.get("settling_joint").is_none());
     assert_eq!(pending["not_ready_reason"], "evidence_pending");
+
+    // The same moving joint is observed with or without a matching request.
+    // The other joint has fresh decoded telemetry but no causal full sample.
+    for uncorrelated_axes in [&[0, 1][..], &[0][..]] {
+        let missing = publish_case(200, 0, 0.0, 3, uncorrelated_axes);
+        assert_eq!(missing["recovery_ready"], false, "{missing}");
+        assert_eq!(missing["not_ready_reason"], "evidence_pending", "{missing}");
+        assert!(missing.get("settling_joint").is_none(), "{missing}");
+    }
 }

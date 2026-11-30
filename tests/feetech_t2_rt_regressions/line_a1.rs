@@ -574,7 +574,7 @@ fn a1_ancillary_frame_cannot_refresh_pose_sequence_age_or_rest() {
         0.05,
     ));
     let seq = driver.feedback_seqs();
-    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::StaleOrMissing);
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
     bus.clock.inner.advance(Duration::from_millis(5));
     frame.rx_at = bus.clock.now();
     frame.req_started_at = Some(frame.rx_at);
@@ -590,7 +590,7 @@ fn a1_ancillary_frame_cannot_refresh_pose_sequence_age_or_rest() {
     assert_eq!(driver.fresh_measured_position_for(0, Duration::from_secs(1)), position);
     assert_eq!(driver.feedback_seqs(), seq);
     assert_eq!(driver.feedback_ages(), vec![Some(Duration::from_millis(5))]);
-    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::StaleOrMissing);
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
 }
 
 #[test]

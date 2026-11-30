@@ -42,8 +42,8 @@ impl RestEvidence {
         now: Instant,
     ) -> Result<Option<Instant>, RestEnvelopeViolation> {
         env.check_capabilities(caps)?;
-        // Any non-velocity failure (queued or sampled, on any joint) wins over JointMoving: settling is reported
-        // only when velocity is the sole violation across all joints.
+        // A queued moving veto can report settling only with fresh full evidence
+        // for every joint and no non-velocity violation.
         let mut moving = None;
         for &axis in env.arm_joint_indices() {
             match self.queued_veto[axis].filter(|(at, _)| *at <= now && now - *at <= env.feedback_max_age) {
@@ -55,9 +55,10 @@ impl RestEvidence {
             }
         }
         match (moving, self.check_samples(env, caps, now)) {
-            (Some(_), Err(err)) if !matches!(err, RestEnvelopeViolation::JointMoving { .. }) => Err(err),
-            (Some(violation), _) => Err(violation),
-            (None, result) => result,
+            (Some(violation), Ok(Some(_)) | Err(RestEnvelopeViolation::JointMoving { .. })) => {
+                Err(violation)
+            }
+            (_, result) => result,
         }
     }
 
@@ -91,11 +92,14 @@ impl RestEvidence {
                     self.full[axis].filter(|s| s.at <= now && now - s.at <= env.feedback_max_age)
                 {
                     env.check_joint(axis, &sample.state, caps, Some(sample.load))
-                        .map_err(|err| match err {
-                            RestEnvelopeViolation::JointMoving { .. } => {
-                                RestEnvelopeViolation::InvalidOrMissingFeedback
-                            }
-                            other => other,
+                        .or_else(|err| match err {
+                            RestEnvelopeViolation::JointMoving { .. } => env.check_joint(
+                                axis,
+                                &JointState { velocity: 0.0, ..sample.state },
+                                caps,
+                                Some(sample.load),
+                            ),
+                            other => Err(other),
                         })?;
                 }
             }
@@ -268,13 +272,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         let evidence = &self.rest_evidence;
         match evidence.check(&env, self.capabilities(), now) {
             Err(err) => (RefusedNonRest, Some(err), None),
-            Ok(_)
-                if self.line_poisoned || self.line.has_exchange() || self.line.is_quarantined() =>
+            Ok(Some(_))
+                if !self.line_poisoned
+                    && !self.line.has_exchange()
+                    && !self.line.is_quarantined()
+                    && evidence.rounds.is_confirmed(now, env.feedback_max_age) =>
             {
-                (PendingDrainOrWindow, None, None)
-            }
-            Ok(None) => (StaleOrMissing, None, None),
-            Ok(Some(_)) if evidence.rounds.is_confirmed(now, env.feedback_max_age) => {
                 let rounds = &evidence.rounds;
                 let latest = rounds.last_rx().expect("confirmed rest round");
                 let oldest = rounds.samples[..usize::from(rounds.len)]
@@ -286,7 +289,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     .expect("confirmed rest window span");
                 (Confirmed, None, Some(*oldest + env.feedback_max_age))
             }
-            Ok(Some(_)) => (PendingDrainOrWindow, None, None),
+            Ok(_) => (PendingDrainOrWindow, None, None),
         }
     }
 
