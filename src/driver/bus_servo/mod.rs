@@ -4,6 +4,7 @@ mod engine;
 mod fashionstar;
 pub(crate) mod feetech;
 mod poll;
+mod rest;
 mod torque;
 pub use fashionstar::FashionStarArmDriver;
 pub use engine::FeetechArmDriver;

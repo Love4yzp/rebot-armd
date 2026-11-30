@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use axum::http::StatusCode;
 use crate::api::rest::ApiError;
 use crate::driver::rt_contract::{AxisIsolationState, AxisPositionInhibit, TorqueEvidence, TorqueReg};
-use crate::driver::{ArmDriver, RestPoseGateStatus, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+use crate::driver::{ArmDriver, RestEnvelopeViolation, RestPoseGateStatus, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
 use crate::model::{
     ArmObservation, BlockingLiveJointDetail, EnableState, GoalWriteOverrunMetrics, HolderLabel,
     IsolatedAxisRecord, PositionInhibitRecord, PositionInhibitRefusalDetails,
@@ -144,6 +144,7 @@ pub(crate) fn populate_safe_hold_inhibit_fields(
         blocking_live_status_mask: blocking_mask,
         not_ready_reason: None,
         settling_joint: None,
+        off_rest_joint: None,
     });
     let isolated: Vec<_> = sample.isolated[..sample.dof]
         .iter()
@@ -234,10 +235,11 @@ impl SupervisorInner {
                 slot.entries.push(entry);
             }
             slot.blocking_live_status_mask = blocking_mask;
-            let (reason, settling_joint) = self.recovery_not_ready_reason(&*drv, dof, live_status, blocking_mask);
+            let (reason, settling_joint, off_rest_joint) = self.recovery_not_ready_reason(&*drv, dof, live_status, blocking_mask);
             slot.recovery_ready = reason.is_none();
             slot.not_ready_reason = reason;
             slot.settling_joint = settling_joint;
+            slot.off_rest_joint = off_rest_joint;
         }
 
         let mut raw_isolated = [None; MAX_DOF];
@@ -261,7 +263,7 @@ impl SupervisorInner {
     /// velocity limit. Same conjunction as the recovery gate's preconditions; the gate still re-checks at egress.
     fn recovery_not_ready_reason(
         &self, drv: &dyn ArmDriver, dof: usize, live_status: Option<u64>, blocking_mask: u64,
-    ) -> (Option<RecoveryNotReadyReason>, Option<usize>) {
+    ) -> (Option<RecoveryNotReadyReason>, Option<usize>, Option<usize>) {
         let disarmed = !self.is_torqued && self.torque_intent == TorqueIntent::Off && driver_disarmed_confirmed(drv);
         let reason = if !disarmed {
             RecoveryNotReadyReason::NotDisarmed
@@ -275,24 +277,25 @@ impl SupervisorInner {
             RecoveryNotReadyReason::FeedbackStale
         } else {
             match drv.rest_pose_gate_status() {
-                RestPoseGateStatus::Confirmed => return (None, None),
-                RestPoseGateStatus::PendingDrainOrWindow => RecoveryNotReadyReason::Settling,
+                RestPoseGateStatus::Confirmed => return (None, None, None),
+                RestPoseGateStatus::PendingDrainOrWindow => RecoveryNotReadyReason::EvidencePending,
                 RestPoseGateStatus::StaleOrMissing => RecoveryNotReadyReason::FeedbackStale,
-                RestPoseGateStatus::RefusedNonRest if self.settling_joint(dof).is_some() => RecoveryNotReadyReason::Settling,
-                RestPoseGateStatus::RefusedNonRest => RecoveryNotReadyReason::OffRest,
+                RestPoseGateStatus::RefusedNonRest => {
+                    use RestEnvelopeViolation::*;
+                    let joint = match drv.rest_pose_gate_violation() {
+                        Some(JointMoving { joint, .. }) => {
+                            return (Some(RecoveryNotReadyReason::Settling), Some(joint), None);
+                        }
+                        Some(JointOutsideTolerance { joint, .. }
+                            | SupportTorqueExceeded { joint, .. }
+                            | SupportLoadExceeded { joint, .. }) => Some(joint),
+                        _ => None,
+                    };
+                    return (Some(RecoveryNotReadyReason::OffRest), None, joint);
+                }
             }
         };
-        (Some(reason), if reason == RecoveryNotReadyReason::Settling { self.settling_joint(dof) } else { None })
-    }
-
-    fn settling_joint(&self, dof: usize) -> Option<usize> {
-        let policy = self.config.resting_pose.as_ref()?;
-        let gripper = self.config.gripper_index();
-        (0..dof.min(self.measured_velocities.len())).filter(|&j| Some(j) != gripper).find(|&j| {
-            let limit = policy.joint_max_velocities.get(j).copied().unwrap_or(policy.max_velocity);
-            let v = self.measured_velocities[j];
-            v.is_finite() && v.abs() > limit
-        })
+        (Some(reason), None, None)
     }
 
     /// Evaluates the Feetech RT position-inhibit recovery gate BEFORE reducer install or preseed.

@@ -67,6 +67,12 @@ fn confirm_rest(drv: &mut FeetechArmDriver<Bus>, bus: &Bus, mut seq: u64, instal
                     rest_positions,
                     rest_pose_tolerance_rad: 0.05,
                 });
+                d.set_rest_envelope(matching_rest_envelope(
+                    [0; armd::rt_core::mailbox::MAX_DOF],
+                    1,
+                    rest_positions,
+                    0.05,
+                ));
                 gate_set = true;
             }
             let ok = d.rest_pose_gate_status() == RestPoseGateStatus::Confirmed;

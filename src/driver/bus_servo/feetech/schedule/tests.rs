@@ -55,6 +55,7 @@ struct Wire {
     writes: Vec<(Instant, WirePacket)>,
     probes: u16,
     torque: [bool; 6],
+    positions: [u16; 6],
     authority_status: [u8; 6],
     authority_delay: Duration,
     bounded_read_return_delay: Duration,
@@ -73,6 +74,7 @@ impl Default for Wire {
             writes: Vec::with_capacity(3),
             probes: 0,
             torque: [true; 6],
+            positions: [1, 2, 3, 4, 5, 6],
             authority_status: [0; 6],
             authority_delay: MS(2),
             bounded_read_return_delay: Duration::ZERO,
@@ -165,13 +167,16 @@ impl Transport for Wire {
             if authority && self.missing_authority && id == 6 {
                 continue;
             }
-            let mut params = [0; 8];
+            let mut params = [0; 10];
             let params = &mut params[..usize::from(width)];
-            params[0] = if authority {
-                u8::from(self.torque[usize::from(id - 1)])
+            if authority {
+                params[0] = u8::from(self.torque[usize::from(id - 1)]);
             } else {
-                id
-            };
+                params[..2].copy_from_slice(&self.positions[usize::from(id - 1)].to_le_bytes());
+                if width == 8 {
+                    params[7] = 25;
+                }
+            }
             let length = width + 2;
             let status = if authority {
                 self.authority_status[usize::from(id - 1)]
@@ -693,7 +698,7 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
             ..TxFence::motion_or_enable(Some((0, 0)), None, Some(start + MS(300)))
         };
         let started_at = if matches!(case, ScheduledDisableCase::Expire) {
-            start - MS(930)
+            start - MS(970)
         } else {
             start
         };
@@ -743,7 +748,9 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
             return;
         }
         let first = if skipped {
-            for tick in [0, 2, 3, 4] {
+            // A skipped attempt misses one complete read slot; retry on the
+            // next release and require three complete rounds there.
+            for tick in [0, 2] {
                 stage(&mut driver.line, &mut schedule, tick, MS(18));
                 let slot = schedule
                     .claim(driver.line.clock_now(), Lane::Transition)
@@ -751,27 +758,27 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
                 assert!(rest.service(slot, &mut driver).is_none());
                 driver.line.end_release();
             }
-            assert_eq!(driver.line.transport().writes.len(), 1);
+            assert_eq!(driver.line.transport().writes.len(), 2);
             assert_eq!(driver.line.transport().torque, [true; 6]);
             let retry = ctx.next_retry(driver.line.clock_now());
             driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(retry));
-            rest = super::rest::StoppedDisable::begin(5, &mut driver, request, None).unwrap();
-            5
+            rest = super::rest::StoppedDisable::begin(3, &mut driver, request, None).unwrap();
+            3
         } else {
             0
         };
-        for tick in first..=first + 4 {
+        for tick in first..=first + 2 {
             stage(&mut driver.line, &mut schedule, tick, MS(18));
             let slot = schedule
                 .claim(driver.line.clock_now(), Lane::Transition)
                 .unwrap();
-            if replace_key && tick == first + 4 {
+            if replace_key && tick == first + 2 {
                 driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(RequestedDisableContext {
                     key: RequestedDisableOpKey { op_seq: 2, ..ctx.key },
                     ..ctx
                 }));
             }
-            if tick == first + 4 {
+            if tick == first + 2 {
                 let service = match case {
                     ScheduledDisableCase::Replace(ScheduledService::Poll) => {
                         Some(driver.poll_torque_budgeted(slot.cutoff, 64).map(|_| ()))
@@ -795,7 +802,7 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
             }
             let result = rest.service(slot, &mut driver);
             if !replace_key && !matches!(case, ScheduledDisableCase::Expire) {
-                assert_eq!(result.is_some(), tick == first + 4);
+                assert_eq!(result.is_some(), tick == first + 2);
             }
             driver.line.end_release();
         }
@@ -806,13 +813,15 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
             assert!(!driver.torque_transition_pending());
             return;
         }
-        let batch = &writes[writes.len() - 6..];
-        let egress = batch[5].0;
-        for (entry, expected_ms) in batch[..5].iter().zip([82, 62, 42, 22, 2]) {
-            assert_eq!(egress - entry.0, MS(expected_ms));
+        let batch = &writes[writes.len() - 7..];
+        assert!(batch[6].0 - batch[0].0 < MS(100));
+        assert!(batch[..6].iter().all(|(_, packet)| packet[4] == INST_SYNC_READ));
+        for (idx, entry) in batch[..6].iter().enumerate() {
+            let group = if idx % 2 == 0 { &[1, 2, 3][..] } else { &[4, 5, 6][..] };
+            assert_eq!(&entry.1[7..entry.1.len() - 1], group);
         }
-        assert_eq!(&batch[5].1[4..7], &[INST_SYNC_WRITE, REG_TORQUE_ENABLE, 1]);
-        assert_eq!(&batch[5].1[7..19], &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        assert_eq!(&batch[6].1[4..7], &[INST_SYNC_WRITE, REG_TORQUE_ENABLE, 1]);
+        assert_eq!(&batch[6].1[7..19], &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
         assert_eq!(driver.line.transport().torque, [false; 6]);
         if matches!(case, ScheduledDisableCase::Replay) {
             assert!(driver.torque_transition_pending());
@@ -821,4 +830,140 @@ fn scheduled_requested_disable(case: ScheduledDisableCase) {
             assert!(super::rest::StoppedDisable::begin(5, &mut driver, request, None).is_none());
         }
     }
+}
+
+#[test]
+fn so_arm101_scheduled_disable_and_disarmed_recovery_complete_at_20_ms() {
+    use crate::driver::ext::{RequestedDisableContext, RequestedDisableOpKey};
+    use crate::driver::{
+        ArmDriver, DisableKind, EnableState, FeetechArmDriver, RestPoseEnvelope,
+        RestPoseGateStatus, StoppedDisableGate, TorqueOutcome, TorqueProgress,
+    };
+    use crate::driver::rt_contract::{RecoveryPreseedAuthorization, RtDriverExt};
+    use crate::model::ArmConfig;
+    use crate::protocol::feetech::FeetechJointCalib;
+
+    let cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    let env = RestPoseEnvelope::from_config(&cfg);
+    assert_eq!(env.feedback_max_age, MS(100));
+    assert_eq!(env.arm_joint_indices(), &[0, 1, 2, 3, 4]);
+    let calibration = FeetechJointCalib::default();
+    let wire = Wire {
+        positions: std::array::from_fn(|axis| calibration.rad_to_steps(env.rest_positions[axis])),
+        split_responses: true,
+        ..Wire::default()
+    };
+    let clock = wire.clock.clone();
+    let start = clock.now();
+    let mut driver = FeetechArmDriver::new(wire, IDS.to_vec())
+        .with_calibrated(true)
+        .with_gripper_index(cfg.gripper_joint)
+        .with_tx_echo(Some(true));
+    driver.set_estop_gate(crate::rt_core::urgent::EstopGate::new(
+        Arc::default(), Arc::default(),
+    ));
+    driver.set_rest_envelope(env);
+    driver.set_stopped_disable_gate(StoppedDisableGate {
+        safety_stopped: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        has_resting_pose: true,
+        arm_joints: env.arm_joints,
+        arm_joints_len: env.arm_joints_len,
+        rest_positions: env.rest_positions,
+        rest_pose_tolerance_rad: cfg.rest_pose_tolerance_rad,
+    });
+    let ctx = RequestedDisableContext {
+        key: RequestedDisableOpKey { owner_generation: 1, op_seq: 1 },
+        attempt_id: 1,
+        logical_started_at: start,
+        attempt_started_at: start,
+        owner_epoch: 1,
+        lease_gen: None,
+        stop_gen: Some(0),
+        park: None,
+    };
+    let mut disabled = false;
+    let mut recovering = false;
+    let mut recovered = false;
+    let mut saw_off_and_full_reads = false;
+    for index in 0..35 {
+        let at = start + MS(index * 20);
+        let cutoff = at + MS(18);
+        clock.advance(at.saturating_duration_since(clock.now()));
+        driver.begin_release(ReleaseIo {
+            release_seq: index,
+            tx_cutoff: cutoff,
+            tx_remaining: 3,
+            rx_remaining: 64,
+        });
+        driver.set_release_schedule(Some(ReleaseSchedule { index, scheduled_at: at, cutoff }));
+        if !disabled {
+            driver.tx_ext_mut().unwrap().set_requested_disable_context(Some(ctx));
+        }
+        if index == 0 {
+            let progress = driver.begin_disable_torque_budgeted(
+                DisableKind::DisableRequested { started_at: start }, 64,
+            ).unwrap();
+            assert!(matches!(progress, TorqueProgress::Pending { .. }));
+        }
+        let before = driver.transport().writes.len();
+        driver.service_post_output().unwrap();
+        let batch = &driver.transport().writes[before..];
+        assert!(batch.len() <= 3);
+        assert!(batch.iter().all(|(tx, _)| *tx >= at && *tx < cutoff));
+        assert!(batch.windows(2).all(|pair| pair[1].0 - pair[0].0 >= MS(2)));
+        if index < 2 {
+            assert_eq!(batch.len(), 2);
+            assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
+            assert!(driver.transport().torque.iter().all(|&on| on));
+        }
+        if index == 2 {
+            assert_eq!(batch.len(), 3);
+            assert_eq!(&batch[2].1[4..7], &[INST_SYNC_WRITE, REG_TORQUE_ENABLE, 1]);
+            assert!(batch[2].0 - start < env.feedback_max_age);
+            assert!(driver.transport().rx.is_empty(), "the required write echo must close in the release");
+            assert!(!driver.transport().torque.iter().any(|&on| on));
+        }
+        if !disabled {
+            let progress = driver.poll_torque_budgeted(cutoff, 64).unwrap();
+            if progress == TorqueProgress::Done(TorqueOutcome::Confirmed) {
+                disabled = true;
+                assert_eq!(driver.enable_state(), EnableState::Disabled);
+                driver.tx_ext_mut().unwrap().set_requested_disable_context(None);
+            }
+        } else if recovering {
+            let progress = driver.poll_torque_budgeted(cutoff, 64).unwrap();
+            if progress == TorqueProgress::Done(TorqueOutcome::Confirmed) {
+                assert_eq!(driver.enable_state(), EnableState::Enabled);
+                assert_eq!(driver.position_inhibit_mask(), 0);
+                recovered = true;
+            }
+        } else {
+            saw_off_and_full_reads |= batch.len() == 3
+                && batch.iter().filter(|(_, p)| p[5] == REG_PRESENT_POSITION).count() == 2
+                && batch[0].1[5] == REG_TORQUE_ENABLE;
+            let inhibit_mask = driver.position_inhibit_mask();
+            if inhibit_mask != 0 && driver.transport().authority_status[1] != 0 {
+                assert!(driver.has_hardware_fault(), "clean pose data must preserve the adverse Off status");
+            }
+            if inhibit_mask != 0
+                && driver.rest_pose_gate_status() == RestPoseGateStatus::Confirmed
+                && driver.enable_state() == EnableState::Disabled
+            {
+                let result = driver.begin_recovery_preseed(RecoveryPreseedAuthorization {
+                    inhibit_mask,
+                    stop_generation: 0,
+                });
+                recovering = matches!(result, Some(Ok(TorqueProgress::Pending { .. })));
+            }
+        }
+        driver.end_release();
+        if disabled && !recovering {
+            let status = if driver.position_inhibit_mask() == 0 { 0x20 } else { 0 };
+            driver.transport_mut().authority_status[1] = status;
+        }
+        if recovered { break; }
+    }
+    assert!(disabled, "requested disable must get two Off proofs per servo");
+    assert!(saw_off_and_full_reads, "idle must share one slot across Off and full reads");
+    assert!(recovered, "canonical rest and fresh disarm evidence must overlap for recovery");
 }

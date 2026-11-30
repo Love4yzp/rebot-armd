@@ -69,7 +69,12 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                     return result;
                 }
                 Phase::Actuate if !job.protective() => {
-                    if let Err(err) = self.rt_write_torque(job, job.mask, None) {
+                    let result = if self.rt.schedule.enabled() {
+                        self.rt_service_scheduled_requested_disable(job)
+                    } else {
+                        self.rt_write_torque(job, job.mask, None, None)
+                    };
+                    if let Err(err) = result {
                         self.rt.transition = None;
                         if let Some(ctx) = job.requested_ctx {
                             self.rt
@@ -79,6 +84,9 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                             self.rt.finished = Some(TorqueOutcome::Unconfirmed);
                         }
                         return Err(err);
+                    }
+                    if self.rt.schedule.enabled() {
+                        return Ok(());
                     }
                     if self
                         .rt

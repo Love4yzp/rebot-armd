@@ -43,7 +43,9 @@ pub enum RecoveryNotReadyReason {
     Status,
     /// Feedback invalid or older than the stopped-disable freshness bound.
     FeedbackStale,
-    /// At or near rest but still moving faster than the rest-pose velocity limit, or the rest window is accumulating.
+    /// A drain or the rest evidence window is incomplete.
+    EvidencePending,
+    /// Velocity is the only rest envelope violation.
     Settling,
     /// A real non-rest pose was observed.
     OffRest,
@@ -62,11 +64,14 @@ pub struct PositionInhibitsObservation {
     /// Arm joint (0-based) above its rest-pose velocity limit when `not_ready_reason` is `settling`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settling_joint: Option<usize>,
+    /// Arm joint (0-based) responsible for an off-rest refusal, when attributable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_rest_joint: Option<usize>,
 }
 
 impl PositionInhibitsObservation {
     pub fn empty() -> Self {
-        Self { code: HolderLabel::new(FEETECH_POSITION_INHIBITED_CODE), entries: Vec::new(), recovery_ready: false, blocking_live_status_mask: 0, not_ready_reason: None, settling_joint: None }
+        Self { code: HolderLabel::new(FEETECH_POSITION_INHIBITED_CODE), entries: Vec::new(), recovery_ready: false, blocking_live_status_mask: 0, not_ready_reason: None, settling_joint: None, off_rest_joint: None }
     }
 }
 

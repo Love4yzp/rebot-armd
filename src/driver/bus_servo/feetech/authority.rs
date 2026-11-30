@@ -281,6 +281,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         read: &ReadResult,
         source: TorqueSampleSource,
         publish_on: bool,
+        rest_release: Option<u64>,
     ) -> (u64, u64) {
         let mut replied = 0;
         let mut positive = 0;
@@ -332,7 +333,6 @@ impl<T: Transport> FeetechArmDriver<T> {
                         if !adverse && self.last_feedback_instant[axis] == frame.req_started_at {
                             positive |= bit;
                         }
-                        self.rt_record_scheduled_rest(axis, frame, !adverse && positive & bit != 0);
                     }
                 }
                 TorqueSampleSource::AncillaryRead => {
@@ -340,37 +340,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                     if (complete || clean_subset) && !frame.late && !adverse {
                         self.rt_apply_ancillary_telemetry(axis, frame);
                         self.rt.authority.axes[axis].ancillary_at = frame.req_started_at;
+                        if rest_release.is_some() {
+                            let held_status = self.motor_status[axis];
+                            self.rt_apply_pose2_reply(
+                                axis, frame.error, [frame.params[0], frame.params[1]],
+                                frame.rx_at, frame.req_started_at,
+                            );
+                            self.motor_status[axis] |= held_status;
+                        }
+                    }
+                    if let Some(release) = rest_release {
+                        self.rt_record_full_rest_frame(axis, frame, release, complete);
                     }
                 }
                 _ => {}
             }
         }
         (replied, positive)
-    }
-
-    fn rt_record_scheduled_rest(&mut self, axis: usize, frame: &RxFrame, usable: bool) {
-        let Some(gate) = self.stopped_disable_gate.as_ref() else {
-            return;
-        };
-        if !gate.is_arm_joint(axis) {
-            return;
-        }
-        let at = frame.req_started_at.filter(|&at| {
-            usable
-                && self.last_motion_write_at[axis].is_none_or(|written| at >= written)
-                && gate.joint_at_rest(axis, self.cached_states[axis].position)
-        });
-        let window = &mut self.rest_pose_window[axis];
-        if let Some(at) = at {
-            window.record_agree(
-                at,
-                self.control_release_id,
-                STOPPED_DISABLE_FEEDBACK_MAX_AGE,
-                None,
-            );
-        } else {
-            window.record_disagree();
-        }
     }
 
     pub(super) fn rt_scheduled_output(
@@ -441,7 +427,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             estop_gate: self.estop_gate.as_ref(), ..FenceSources::default()
         };
         if let Some(read) = slot.ancillary(&mut self.line, &self.servo_ids, &sources, &fence) {
-            self.rt_scheduled_read(&read, TorqueSampleSource::AncillaryRead, false);
+            self.rt_scheduled_read(&read, TorqueSampleSource::AncillaryRead, false, None);
         }
     }
 
@@ -479,28 +465,50 @@ impl<T: Transport> FeetechArmDriver<T> {
                 return Ok(());
             }
         }
-        // Disarmed recovery needs concurrent freshness of Off and rest evidence.
-        // Each read closes before the next intake and shares the slot cutoff
-        // and the Line's remaining release budget.
-        let sources = FenceSources {
-            abort_flag: self.abort_flag.as_deref(), estop_state: self.estop_state.as_deref(),
-            estop_gate: self.estop_gate.as_ref(), ..FenceSources::default()
-        };
-        let (read, source) = if slot.index.is_multiple_of(2) {
-            (
-                slot.maintenance_read(&mut self.line, &self.servo_ids, None, &sources, &fence),
-                TorqueSampleSource::PoseRead,
-            )
-        } else {
-            (
-                slot.ancillary(&mut self.line, &self.servo_ids, &sources, &fence),
-                TorqueSampleSource::AncillaryRead,
-            )
-        };
-        if let Some(read) = read {
-            self.rt_scheduled_read(&read, source, false);
-        }
+        self.rt_scheduled_rest_round(&slot, &fence, None, true);
         Ok(())
+    }
+
+    pub(super) fn rt_scheduled_rest_round(
+        &mut self,
+        slot: &Slot,
+        fence: &TxFence,
+        park: Option<(Option<u64>, Option<u64>)>,
+        include_gripper: bool,
+    ) -> bool {
+        let envelope = self.scheduled_rest_envelope;
+        let mut ids = [0; crate::rt_core::mailbox::MAX_DOF];
+        let mut len = 0;
+        for (axis, &id) in self.servo_ids.iter().enumerate() {
+            if include_gripper || envelope.is_some_and(|env| env.is_arm_joint(axis)) {
+                ids[len] = id;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return false;
+        }
+        // Distinct releases must each supply a complete arm sample. Each
+        // exchange closes before the next intake under the same slot budget.
+        self.rest_evidence.start_round();
+        for group in ids[..len].chunks(3) {
+            let sources = FenceSources {
+                abort_flag: self.abort_flag.as_deref(),
+                estop_state: self.estop_state.as_deref(),
+                estop_gate: self.estop_gate.as_ref(),
+                client_park_gens: park,
+                ..FenceSources::default()
+            };
+            let read = slot.ancillary_group(&mut self.line, group, &sources, fence);
+            if let Some(read) = &read {
+                self.rt_scheduled_read(read, TorqueSampleSource::AncillaryRead, false, Some(slot.index));
+            }
+            if !read.is_some_and(|read| read.complete()) {
+                self.rest_evidence.invalidate();
+                return false;
+            }
+        }
+        true
     }
 
     pub(super) fn rt_scheduled_verify(
@@ -657,7 +665,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if retired {
             self.rt_expire_authority();
         }
-        let (replied, enabled) = self.rt_scheduled_read(&authority, source, !retired);
+        let (replied, enabled) = self.rt_scheduled_read(&authority, source, !retired, None);
         if !probe {
             self.rt
                 .authority
@@ -686,7 +694,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let Some(pose) = slot.pose(&mut self.line, ids, goal_start, &sources, &fence) else {
             return Ok(0);
         };
-        let (_, posed) = self.rt_scheduled_read(&pose, TorqueSampleSource::PoseRead, false);
+        let (_, posed) = self.rt_scheduled_read(&pose, TorqueSampleSource::PoseRead, false, None);
         let allowed = enabled & posed & !self.position_inhibit_mask();
         if probe {
             if goal_start.is_some() && pose.complete() && allowed == all {

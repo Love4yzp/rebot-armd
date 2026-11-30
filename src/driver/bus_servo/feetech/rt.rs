@@ -252,6 +252,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt_apply_attributed_frame(frame);
         }
         let invalid = result.as_ref().map_or(true, |out| out.saw_surplus);
+        if invalid || self.line.is_quarantined() {
+            self.reset_rest_evidence();
+        }
         let drained = result.as_ref().is_ok_and(|out| out.saw_empty);
         if self.rt.read_active && (invalid || (!self.line.has_exchange() && drained)) {
             let timely = self
@@ -612,7 +615,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         if mask != 0 {
-            self.rt_write_torque(job, mask, Some(deadline))?;
+            self.rt_write_torque(job, mask, Some(deadline), None)?;
         }
         Ok(())
     }
@@ -794,8 +797,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         if !self.rt_whole_arm_off() || self.enable_state() != EnableState::Disabled {
             return Err(ArmDriverError::ProtocolStatic(RECOVERY_DISARM_REQUIRED));
         }
-        if self.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed
-            || !self.feedback_all_within(self.servo_ids.len(), STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+        let (_, _, rest_expiry) = self.rest_gate_result();
+        let rest_expiry = rest_expiry.ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
+        if !self.feedback_all_within(self.servo_ids.len(), STOPPED_DISABLE_FEEDBACK_MAX_AGE)
         {
             return Err(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED));
         }
@@ -804,21 +808,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             .min()
             .map(|at| at + TORQUE_FRESH)
             .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_DISARM_REQUIRED))?;
-        let gate = self.stopped_disable_gate.as_ref()
-            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
-        let deadline = self.rt_cap_rest_ancillary_deadline(off_deadline, 0..self.servo_ids.len())
+        self.rt_cap_rest_ancillary_deadline(off_deadline.min(rest_expiry), 0..self.servo_ids.len())
             .filter(|&deadline| self.clock_now() < deadline)
-            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
-        gate.arm_joint_indices().iter().try_fold(deadline, |deadline, &axis| {
-            let window = &self.rest_pose_window[axis];
-            let last = window.last_rx()
-                .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))?;
-            window.samples[..usize::from(window.len)]
-                .iter().rev().skip(usize::from(EVIDENCE_WINDOW_SAMPLES - 1)).flatten()
-                .find(|&&at| last.saturating_duration_since(at) >= EVIDENCE_WINDOW_MIN_SPAN)
-                .map(|&at| deadline.min(at + STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-                .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))
-        })
+            .ok_or(ArmDriverError::ProtocolStatic(RECOVERY_REST_REQUIRED))
     }
 
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
@@ -943,7 +935,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt.last_goal_steps[axis] = proven.then_some(raw);
             if !repeated_rest_hold {
                 self.last_motion_write_at[axis] = Some(at);
-                self.rest_pose_window[axis].reset();
+                self.invalidate_rest_axis(axis);
             }
         }
     }

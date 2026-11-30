@@ -36,7 +36,6 @@ pub(in crate::driver::bus_servo::feetech) struct StoppedDisable {
     ctx: RequestedDisableContext,
     next: u64,
     phase: u8,
-    ancillary_at: [Option<Instant>; 6],
 }
 impl StoppedDisable {
     pub(in crate::driver::bus_servo::feetech) fn begin<T: Transport>(
@@ -48,12 +47,11 @@ impl StoppedDisable {
         let staged = driver.rt.disable_authority.take();
         let envelope = driver.scheduled_rest_envelope?;
         let ctx = driver.rt_begin_scheduled_disable(request, park, staged)?;
-        driver.rest_pose_window.fill(Default::default());
+        driver.reset_rest_evidence();
         Some(Self {
             envelope, ctx,
             next: first_index,
             phase: 0,
-            ancillary_at: [None; 6],
         })
     }
 
@@ -64,9 +62,9 @@ impl StoppedDisable {
     ) -> Option<WriteResult> {
         let (request, park) = driver.rt_scheduled_disable_request(self.ctx)?;
         let phase = self.phase;
-        self.phase = 5; // Incomplete work retires the attempt until the owner starts a fresh sweep.
+        self.phase = u8::MAX; // Incomplete work retires the attempt until the owner starts a fresh sweep.
         let result = self.service_step(slot, driver, request, park, phase);
-        if self.phase == 5 {
+        if self.phase == u8::MAX {
             driver.rt_cancel_scheduled_disable(self.ctx);
         }
         result
@@ -82,79 +80,46 @@ impl StoppedDisable {
     ) -> Option<WriteResult> {
         if driver.scheduled_rest_envelope != Some(self.envelope) { return None; }
         let count = driver.servo_ids.len();
+        let sweeps = crate::driver::EVIDENCE_WINDOW_SAMPLES;
         if slot.lane != Lane::Transition
             || slot.index != self.next
-            || phase >= 5
+            || phase >= sweeps
             || !(1..=6).contains(&count)
         {
             return None;
         }
         self.next = self.next.saturating_add(1);
         slot.cutoff = request.authority_deadline?.min(slot.cutoff);
-        let gate = driver.estop_gate.clone();
-        let aborted = driver.abort_flag.clone();
-        let estop_state = driver.estop_state.clone();
-        let sources = FenceSources {
-            estop_gate: gate.as_ref(),
-            estop_state: estop_state.as_deref(),
-            abort_flag: aborted.as_deref(),
-            client_park_gens: park,
-            ..FenceSources::default()
-        };
-        let mut ids = [0; 6];
-        ids[..count].copy_from_slice(&driver.servo_ids);
-        let (shape, members) = match phase {
-            0 => (ANCILLARY, ids.get(..count.min(3))?),
-            1 if count <= 3 => (ANCILLARY, ids.get(..count)?),
-            1 => (ANCILLARY, ids.get(3..count)?),
-            _ => (POSE, ids.get(..count)?),
-        };
-        if !slot.intake(&mut driver.line, &sources, &request) {
+        if !driver.rt_scheduled_rest_round(&slot, &request, park, false) {
             return None;
         }
-        let read = slot.read(
-            &mut driver.line,
-            shape,
-            members,
-            slot.cutoff,
-            &sources,
-            &request,
-        )?;
-        for frame in read.frames.as_slice() {
-            driver.rt_apply_scheduled_frame(
-                frame,
-                read.complete(),
-                &mut self.ancillary_at,
-                slot.index,
-                &self.envelope,
-            );
-        }
-        if !read.complete() {
+        if phase + 1 < sweeps {
+            self.phase = phase + 1;
             return None;
         }
-        self.phase = phase + 1;
-        if phase != 4 {
+        let (_, _, expiry) = driver.rest_gate_result();
+        let expiry = expiry?;
+        if self.envelope.arm_joint_indices().iter().any(|&axis| driver.motor_status[axis] != 0) {
             return None;
         }
-        let expiry = driver.feetech_rest_gate_expiry(
-            &self.envelope,
-            &self.ancillary_at,
-            driver.line.clock_now(),
-        )?;
         let mask = (1 << count) - 1;
-        let (packet, len) = disable_packet(&ids[..count], mask);
+        let (packet, len) = disable_packet(&driver.servo_ids, mask);
         let result = driver
             .rt_requested_disable_egress(self.ctx, &request, park, |line, fence, sources| {
                 let write = Goal {
                     class: TxClass::TorqueOffRequested,
                     packet: &packet[..len],
-                    fence: *fence,
+                    fence: TxFence {
+                        authority_deadline: Some(fence.authority_deadline.map_or(expiry, |at| at.min(expiry))),
+                        ..*fence
+                    },
                 };
                 slot.write(line, write, expiry.min(slot.cutoff), sources)
             })
             .ok()??;
         if let Tx::Proven { at } | Tx::Unproven { at } = result.tx.tx {
             driver.rt_commit_scheduled_disable(self.ctx, at);
+            self.phase = phase + 1;
         }
         Some(result)
     }

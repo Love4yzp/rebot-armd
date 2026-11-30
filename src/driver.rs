@@ -535,10 +535,14 @@ pub trait ArmDriver: Send {
         RestPoseGateStatus::Confirmed
     }
 
+    /// Canonical refusal after removing velocity from the diagnostic sample if needed.
+    fn rest_pose_gate_violation(&self) -> Option<RestEnvelopeViolation> {
+        None
+    }
+
     /// Scalar `rest_pose_tolerance_rad` (default 0.05 rad) K=3 rest-pose gate status for
     /// motor-zero commissioning paths (`M3`: motor-zero uses scalar tolerance only, never
-    /// the canonical `resting_pose` envelope). Non-CAN drivers already evaluate the scalar in
-    /// [`Self::rest_pose_gate_status`].
+    /// the canonical `resting_pose` envelope).
     fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.rest_pose_gate_status()
     }
@@ -1192,8 +1196,7 @@ pub trait ArmDriver: Send {
     fn set_stopped_disable_gate(&mut self, _gate: StoppedDisableGate) {}
 
     /// Inject the canonical [`RestPoseEnvelope`] derived from `ArmConfig::resting_pose` (C1:
-    /// enforced directly in `DamiaoArmDriver` and `RobStrideArmDriver`; non-CAN drivers keep
-    /// conservative scalar checks beneath the supervisor's full envelope check).
+    /// enforced directly by Damiao, RobStride and Feetech).
     fn set_rest_envelope(&mut self, _envelope: RestPoseEnvelope) {}
 
     /// Set the gripper joint index if the arm model defines a gripper

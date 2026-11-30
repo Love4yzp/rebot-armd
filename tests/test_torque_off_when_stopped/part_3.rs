@@ -556,7 +556,7 @@ fn chokepoint_matrix_all_disable_paths_by_pose_asserts_bus_trace() {
         for i in 0..5 {
             arm_joints[i] = i;
         }
-        drv.set_stopped_disable_gate(StoppedDisableGate {
+        set_feetech_rest_gate(&mut drv, StoppedDisableGate {
             safety_stopped: Arc::clone(&safety_stopped),
             has_resting_pose: true,
             arm_joints,

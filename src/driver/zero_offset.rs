@@ -179,6 +179,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.rest_pose_gate_status()
     }
+    fn rest_pose_gate_violation(&self) -> Option<crate::driver::RestEnvelopeViolation> {
+        self.inner.rest_pose_gate_violation()
+    }
     fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.scalar_rest_pose_gate_status()
     }

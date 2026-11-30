@@ -1,4 +1,5 @@
 use super::super::disable_key::ERR_CTX_MISSING;
+use super::super::schedule::{Goal, Lane, Slot};
 use super::*;
 
 impl<T: Transport> FeetechArmDriver<T> {
@@ -145,58 +146,38 @@ impl<T: Transport> FeetechArmDriver<T> {
         result
     }
 
+    pub(super) fn rt_service_scheduled_requested_disable(
+        &mut self,
+        job: Transition,
+    ) -> Result<(), ArmDriverError> {
+        let Some(slot) = self.rt.schedule.claim(self.clock_now(), Lane::Transition) else {
+            return Ok(());
+        };
+        let cutoff = job.fence.authority_deadline.map_or(job.expires, |at| at.min(job.expires));
+        let fence = TxFence { authority_deadline: Some(cutoff), ..job.fence };
+        if matches!(
+            self.evaluate_rest_pose_gate(),
+            RestPoseGateStatus::PendingDrainOrWindow | RestPoseGateStatus::StaleOrMissing
+        ) {
+            self.rt_scheduled_rest_round(&slot, &fence, job.park, false);
+        }
+        self.rt_write_torque(job, job.mask, Some(slot.cutoff), Some(&slot))
+    }
+
     pub(super) fn rt_write_torque(
         &mut self,
         job: Transition,
         mask: u64,
         deadline: Option<Instant>,
+        slot: Option<&Slot>,
     ) -> Result<(), ArmDriverError> {
-        if !job.protective() {
-            match self.evaluate_rest_pose_gate() {
-                RestPoseGateStatus::Confirmed => {}
-                RestPoseGateStatus::RefusedNonRest => {
-                    return Err(ArmDriverError::TorqueOffWouldDrop)
-                }
-                _ => return Ok(()),
-            }
-        }
         let (packet, len) = super::super::schedule::disable_packet(&self.servo_ids, mask);
         let mut deadline = deadline.map_or(job.expires, |d| d.min(job.expires));
         if !job.protective() {
-            let Some(gate) = &self.stopped_disable_gate else {
-                return Err(ArmDriverError::TorqueOffWouldDrop);
-            };
-            let Some(ancillary_cap) = self.rt_cap_rest_ancillary_deadline(
-                deadline, gate.arm_joint_indices().iter().copied(),
-            ).filter(|&at| self.clock_now() < at) else {
-                return Ok(());
-            };
-            deadline = ancillary_cap;
-            for &axis in gate.arm_joint_indices() {
-                let window = &self.rest_pose_window[axis];
-                let mut expire = self.last_feedback_instant[axis]
-                    .map(|at| at + STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-                for &sample in window
-                    .samples
-                    .iter()
-                    .take(usize::from(window.len))
-                    .rev()
-                    .skip(2)
-                {
-                    if let Some(at) = sample.filter(|&at| {
-                        window.last_rx().is_some_and(|last| {
-                            last.saturating_duration_since(at) >= EVIDENCE_WINDOW_MIN_SPAN
-                        })
-                    }) {
-                        expire = expire
-                            .map(|current| current.min(at + STOPPED_DISABLE_FEEDBACK_MAX_AGE));
-                        break;
-                    }
-                }
-                let Some(expire) = expire else {
-                    return Ok(());
-                };
-                deadline = deadline.min(expire);
+            match self.rest_gate_result() {
+                (RestPoseGateStatus::Confirmed, _, Some(expiry)) => deadline = deadline.min(expiry),
+                (RestPoseGateStatus::RefusedNonRest, _, _) => return Err(ArmDriverError::TorqueOffWouldDrop),
+                _ => return Ok(()),
             }
         }
         let tx = if job.protective() {
@@ -213,6 +194,16 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .requested_ctx
                 .ok_or(ArmDriverError::ProtocolStatic(ERR_CTX_MISSING))?;
             self.rt_requested_disable_egress(ctx, &job.fence, job.park, |line, fence, sources| {
+                if let Some(slot) = slot {
+                    let deadline = fence.authority_deadline.map_or(deadline, |at| at.min(deadline));
+                    let goal = Goal {
+                        class: TxClass::TorqueOffRequested,
+                        packet: &packet[..len],
+                        fence: TxFence { authority_deadline: Some(deadline), ..*fence },
+                    };
+                    return slot.write(line, goal, deadline, sources)
+                        .map_or(Tx::NotSent(TxRefusal::NoBudget), |write| write.tx.tx);
+                }
                 line.tx_rt(
                     TxClass::TorqueOffRequested,
                     &packet[..len],

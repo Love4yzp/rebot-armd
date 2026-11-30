@@ -277,6 +277,12 @@ fn disarmed_recovery_serializes_reads_and_reaches_fresh_off_and_rest() {
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(
+        std::array::from_fn(|axis| axis),
+        AXES,
+        [0.0; armd::rt_core::mailbox::MAX_DOF],
+        0.05,
+    ));
     assert!(!driver.is_hardware_disarmed_confirmed());
     assert_ne!(driver.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
 
@@ -284,11 +290,12 @@ fn disarmed_recovery_serializes_reads_and_reaches_fresh_off_and_rest() {
     let recovery_started_at = bus.clock.now();
     let mut counts = [0; 3];
     let mut shared_slot = false;
-    for index in 0..5 {
+    // Three full two-group rounds must fit within the configured feedback age.
+    for index in 0..4 {
         let start = schedule_with_limits(&mut driver, &bus, index, duration, 3);
         let trace = finish_recovery_slot(&mut driver, &bus, start + duration, 3);
         let used = trace.iter().flatten().count();
-        shared_slot |= used == 2;
+        shared_slot |= used == 3;
         for (register, width) in trace.into_iter().flatten() {
             match (register, width) {
                 (REG_TORQUE_ENABLE, 3..=9) => counts[0] += 1,
@@ -297,13 +304,13 @@ fn disarmed_recovery_serializes_reads_and_reaches_fresh_off_and_rest() {
                 other => panic!("unexpected recovery read {other:?}"),
             }
         }
-        if index < 4 {
+        if index < 3 {
             bus.clock.inner.advance(start + RELEASE_PERIOD - bus.clock.now());
         }
     }
     assert!(shared_slot);
     assert!(counts[0] >= 4);
-    assert_eq!(counts[1..], [3, 2]);
+    assert_eq!(counts[1..], [0, 8]);
     assert!(bus.clock.now() - recovery_started_at < Duration::from_millis(100));
     assert!(driver.is_hardware_disarmed_confirmed());
     assert_eq!(driver.enable_state(), armd::driver::EnableState::Disabled);
@@ -327,7 +334,7 @@ fn disarmed_recovery_defers_the_second_read_on_budget_or_cutoff() {
         let start = schedule_with_limits(&mut driver, &bus, 0, duration, tx_budget);
         bus.wire.lock().unwrap().delay_next_torque = torque_delay;
         let trace = finish_recovery_slot(&mut driver, &bus, start + duration, tx_budget);
-        assert!(matches!(trace, [Some((REG_TORQUE_ENABLE, 3..=9)), None]));
+        assert!(matches!(trace, [Some((REG_TORQUE_ENABLE, 3..=9)), None, None]));
         assert!(!driver.is_hardware_disarmed_confirmed());
     }
 }
@@ -337,7 +344,7 @@ fn finish_recovery_slot(
     bus: &Bus,
     cutoff: Instant,
     tx_budget: u16,
-) -> [Option<(u8, u8)>; 2] {
+) -> [Option<(u8, u8)>; 3] {
     bus.wire.lock().unwrap().recovery_cutoff = Some(cutoff);
     let ext = driver.rt_ext_mut().unwrap();
     let used = no_alloc(|| {
@@ -349,7 +356,7 @@ fn finish_recovery_slot(
     let mut wire = bus.wire.lock().unwrap();
     wire.recovery_cutoff = None;
     let len = wire.scheduled_trace_len.unwrap();
-    let mut trace = [None; 2];
+    let mut trace = [None; 3];
     assert_eq!(usize::from(used.tx), len);
     assert!(len <= trace.len());
     for (read, &(op, register, width, _)) in trace.iter_mut().zip(&wire.scheduled_trace[..len]) {

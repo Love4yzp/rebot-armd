@@ -292,7 +292,16 @@ fn a1_15ms_reuse_50ms_quarantine_anomalies_late_quiet_and_reopen() {
     enq_ids(&fake, qa + Duration::from_millis(1), &[1, 2, 3], &[0; 8]);
     assert!(pump(&mut line, 17, qa + Duration::from_millis(5), true, &mut RxSinkBuf::new(qa)).saw_empty);
     assert_eq!(line.close_exchange(Some(qa + Duration::from_millis(18))).outcome, ClosureOutcome::CleanComplete);
-    tx_ref(&mut line, &fake, TxClass::AncillaryRead, true, &anc_b, TxRefusal::ShapeReuseGuard);
+    let overlap = sr(&[3, 4], REG_PRESENT_POSITION, 8);
+    tx_ref(&mut line, &fake, TxClass::AncillaryRead, true, &overlap, TxRefusal::ShapeReuseGuard);
+    tx_ref(&mut line, &fake, TxClass::Read, true, &build_read_array(3, REG_LOCK, 8), TxRefusal::ShapeReuseGuard);
+    let qb = fake.now();
+    tx_ok(&mut line, &fake, TxClass::AncillaryRead, true, &anc_b);
+    enq_ids(&fake, qb + Duration::from_millis(1), &[1, 4, 5, 6], &[0; 8]);
+    let mut sink = RxSinkBuf::new(qb);
+    let _ = pump(&mut line, 17, qb + Duration::from_millis(5), true, &mut sink);
+    assert!(matches!(line.close_exchange(Some(qa + Duration::from_millis(18))).outcome, ClosureOutcome::Quarantined(_)));
+    assert!(sink.as_slice().iter().any(|frame| frame.id == 1 && !frame.attributed));
 
     let mut bad_csum = sframe(2, 0, &[1]);
     *bad_csum.last_mut().unwrap() ^= 0xff;
@@ -558,8 +567,14 @@ fn a1_ancillary_frame_cannot_refresh_pose_sequence_age_or_rest() {
         rest_positions,
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(
+        [0; armd::rt_core::mailbox::MAX_DOF],
+        1,
+        rest_positions,
+        0.05,
+    ));
     let seq = driver.feedback_seqs();
-    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::StaleOrMissing);
     bus.clock.inner.advance(Duration::from_millis(5));
     frame.rx_at = bus.clock.now();
     frame.req_started_at = Some(frame.rx_at);
@@ -575,7 +590,7 @@ fn a1_ancillary_frame_cannot_refresh_pose_sequence_age_or_rest() {
     assert_eq!(driver.fresh_measured_position_for(0, Duration::from_secs(1)), position);
     assert_eq!(driver.feedback_seqs(), seq);
     assert_eq!(driver.feedback_ages(), vec![Some(Duration::from_millis(5))]);
-    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
+    assert_eq!(driver.rest_pose_gate_status(), RestPoseGateStatus::StaleOrMissing);
 }
 
 #[test]

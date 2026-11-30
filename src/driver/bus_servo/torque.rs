@@ -8,47 +8,6 @@ use crate::transport::Transport;
 use super::engine::PendingFeetechDisable;
 
 impl<T: Transport> FeetechArmDriver<T> {
-    /// Return the earliest expiry of the causal pose window and required ancillary data.
-    #[allow(dead_code)] // The scheduled lane stays dormant.
-    pub(super) fn feetech_rest_gate_expiry(
-        &self,
-        envelope: &RestPoseEnvelope,
-        ancillary_started_at: &[Option<Instant>],
-        now: Instant,
-    ) -> Option<Instant> {
-        let joints = envelope.arm_joint_indices();
-        let owner_gate = self.stopped_disable_gate.as_ref()?;
-        if joints != owner_gate.arm_joint_indices() { return None; }
-        let max_age = envelope.feedback_max_age;
-        let mut states = [crate::model::JointState::default(); crate::rt_core::mailbox::MAX_DOF];
-        let mut loads = [0.0; crate::rt_core::mailbox::MAX_DOF];
-        let mut expiry = now + max_age;
-        for (slot, &axis) in joints.iter().enumerate() {
-            let ancillary_at = ancillary_started_at.get(axis).copied().flatten()?;
-            let window = self.rest_pose_window.get(axis)?;
-            if ancillary_at > now || now - ancillary_at > max_age
-                || self.motor_status.get(axis).copied()? != 0
-                || window.last_rx() != self.last_feedback_instant.get(axis).copied().flatten()
-                || !window.is_confirmed(now, max_age)
-            {
-                return None;
-            }
-            let position_at = window.samples.iter().flatten().copied()
-                .find(|&at| now.saturating_duration_since(at) <= max_age)?;
-            if self.last_motion_write_at[axis].is_some_and(|motion| position_at.min(ancillary_at) < motion) {
-                return None;
-            }
-            expiry = expiry.min(position_at.min(ancillary_at) + max_age);
-            states[slot] = *self.cached_states.get(axis)?;
-            if !owner_gate.joint_at_rest(axis, states[slot].position) { return None; }
-            loads[slot] = *self.cached_loads.get(axis)?;
-        }
-        envelope
-            .check_arm_sample(&states[..joints.len()], self.capabilities(), Some(&loads[..joints.len()]))
-            .ok()?;
-        Some(expiry)
-    }
-
     /// R12 M1/M3: Drain and decode any queued position replies from `partial_pos_rx`, `rx_buffer`,
     /// and the transport BEFORE clearing the input buffer, honouring `deadline` and `rx_budget`
     /// with zero heap allocations. Returns `(decoded_frames, drain_complete)`: when `rx_budget`
@@ -99,7 +58,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.incomplete_frame_started_at = None;
         }
         // 2. Pull any immediately queued transport bytes (bounded by `rx_budget` and `deadline`)
-        //    and decode complete 8-byte position replies into `rest_pose_window` FIRST whenever
+        //    and decode complete 8-byte position replies into rest evidence FIRST whenever
         //    `clear_input_buffer()` would discard queued bytes. Never discard unread bytes when
         //    `rx_budget == 0` or `deadline` prevents draining.
         if self.line.transport_mut().clears_input_buffer() {
@@ -194,60 +153,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok((total_decoded, true))
     }
 
-    pub(super) fn evaluate_rest_pose_gate(&self) -> RestPoseGateStatus {
-        let Some(ref gate) = self.stopped_disable_gate else {
-            return RestPoseGateStatus::RefusedNonRest;
-        };
-        if !gate.has_resting_pose {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let arm_joints = gate.arm_joint_indices();
-        if arm_joints.is_empty() {
-            return RestPoseGateStatus::RefusedNonRest;
-        }
-        let now = self.clock_now();
-        let caps = self.capabilities();
-        let mut missing_fresh = false;
-        let mut window_incomplete = false;
-        for &i in arm_joints {
-            let Some(s) = self.cached_states.get(i) else {
-                return RestPoseGateStatus::RefusedNonRest;
-            };
-            let fresh = self
-                .last_feedback_instant
-                .get(i)
-                .copied()
-                .flatten()
-                .is_some_and(|t| now.saturating_duration_since(t) <= STOPPED_DISABLE_FEEDBACK_MAX_AGE);
-            if fresh {
-                if !joint_state_valid(s, caps) || !gate.joint_at_rest(i, s.position) {
-                    return RestPoseGateStatus::RefusedNonRest;
-                }
-            } else {
-                missing_fresh = true;
-            }
-            if !self
-                .rest_pose_window
-                .get(i)
-                .is_some_and(|w| w.is_confirmed(now, STOPPED_DISABLE_FEEDBACK_MAX_AGE))
-            {
-                window_incomplete = true;
-            }
-        }
-        if self.line_poisoned {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else if missing_fresh {
-            RestPoseGateStatus::StaleOrMissing
-        } else if window_incomplete {
-            RestPoseGateStatus::PendingDrainOrWindow
-        } else {
-            RestPoseGateStatus::Confirmed
-        }
-    }
-
     /// Single transmit choke point for Feetech `TORQUE_ENABLE = 0` writes, returning `Ok(true)`
     /// when `TORQUE_ENABLE = 0` was transmitted and `Ok(false)` when a `DisableRequested` must
-    /// DEFER within its 1 s request lifetime (e.g., because `rest_pose_window` aged out during
+    /// DEFER within its 1 s request lifetime (e.g., because rest evidence aged out during
     /// the pre-write RX drain — R12 M1/M3). Zero heap allocations; honours `deadline` & `rx_budget`.
     pub(super) fn write_torque_off_checked_budgeted(
         &mut self,
@@ -275,7 +183,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         // R12 M1/M3 / E3: For `DisableRequested`, decode any queued position replies into
-        // `rest_pose_window` BEFORE clearing RX (within `rx_budget` and `deadline`); for
+        // rest evidence BEFORE clearing RX (within `rx_budget` and `deadline`); for
         // `DisableProtective`, clear best-effort so noisy RX never blocks a thermal/exit cut.
         match kind {
             DisableKind::DisableRequested { .. } => {
@@ -301,12 +209,13 @@ impl<T: Transport> FeetechArmDriver<T> {
         // mutating enable telemetry or transmitting `TORQUE_ENABLE = 0`, strictly AFTER the RX
         // drain & decode. If the window aged out during the drain (within the 1 s lifetime),
         // DEFER (`Ok(false)`) instead of returning `TorqueOffWouldDrop`!
-        if let DisableKind::DisableRequested { started_at } = kind {
+        let rest_deadline = if let DisableKind::DisableRequested { started_at } = kind {
             if self.elapsed_since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
                 return Err(ArmDriverError::DisableRequestExpired);
             }
-            match self.evaluate_rest_pose_gate() {
-                RestPoseGateStatus::Confirmed => {}
+            let (status, _, expiry) = self.rest_gate_result();
+            match status {
+                RestPoseGateStatus::Confirmed => expiry,
                 RestPoseGateStatus::RefusedNonRest => {
                     return Err(ArmDriverError::TorqueOffWouldDrop);
                 }
@@ -314,16 +223,15 @@ impl<T: Transport> FeetechArmDriver<T> {
                     return Ok(false);
                 }
             }
-        }
-        let eff_deadline = match (deadline, self.tx_release_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        } else {
+            None
         };
+        let eff_deadline = [deadline, self.tx_release_deadline, rest_deadline].into_iter().flatten().min();
         if eff_deadline.is_some_and(|dl| self.clock_now() >= dl) {
             return Ok(false);
         }
         // Invalidate per-motor torque windows immediately BEFORE the torque-changing write reaches
-        // the transport; a gate refusal above leaves evidence intact. (Keep `rest_pose_window`
+        // the transport; a gate refusal above leaves evidence intact. (Keep rest evidence
         // intact across the atomic multi-servo disable batch so servo 0's write does not poison
         // servos 1..N microseconds later; non-rest feedback or >100 ms staleness still invalidates it.)
         let servo_idx = self.servo_ids.iter().position(|&id| id == servo_id);

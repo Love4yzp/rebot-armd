@@ -169,7 +169,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     /// Zero-allocation position reply applicator shared by RX polling and M1 pre-clear draining.
-    /// Feeds decoded position into `cached_states`, `last_feedback_instant`, and `rest_pose_window`
+    /// Feeds decoded position into `cached_states`, `last_feedback_instant`, and whole-arm rest evidence
     /// without discarding queued replies. Returns `true` when a valid 8-byte position reply for a
     /// known servo was applied.
     pub(in crate::driver::bus_servo) fn apply_decoded_position_reply(
@@ -188,7 +188,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         let decode_now = self.clock_now();
         if pkt_rx_at > decode_now {
-            self.rest_pose_window[joint_idx].reset();
+            self.invalidate_rest_axis(joint_idx);
             #[cfg(not(target_arch = "wasm32"))]
             if !self.in_disable_drain
                 && self.shadow_staging.is_enabled()
@@ -242,7 +242,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
         self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
-        // Feed causal post-motion position sample into per-joint K=3 rest-pose window.
+        // Feed the post-motion sample into whole-arm rest evidence.
         let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {
             pkt_rx_at >= w && req_written_at.is_none_or(|req_at| req_at >= w)
         });
@@ -250,30 +250,17 @@ impl<T: Transport> FeetechArmDriver<T> {
         if !self.in_disable_drain {
             self.stage_feetech_causal_sample(joint_idx, pkt_rx_at, decode_now, req_written_at, after_motion);
         }
-        if let Some(ref gate) = self.stopped_disable_gate {
-            if gate.is_arm_joint(joint_idx) {
-                let pos = self.cached_states[joint_idx].position;
-                if after_motion
-                    && joint_state_valid(&self.cached_states[joint_idx], self.capabilities())
-                    && gate.joint_at_rest(joint_idx, pos)
-                {
-                    let release_id = self.control_release_id;
-                    let _ = self.rest_pose_window[joint_idx].record_agree(
-                        pkt_rx_at,
-                        release_id,
-                        STOPPED_DISABLE_FEEDBACK_MAX_AGE,
-                        None,
-                    );
-                } else {
-                    self.rest_pose_window[joint_idx].record_disagree();
-                }
-            }
-        }
+        // The legacy read still returns native telemetry with a nonzero servo status.
+        // clear_fault uses that telemetry to prove rest; recovery separately rejects live faults.
+        self.record_full_rest_reply(
+            joint_idx, pkt_rx_at, req_written_at, self.cached_states[joint_idx].position,
+            self.control_release_id, true,
+        );
         true
     }
 
     /// Zero-allocation decoder draining any complete 8-byte position replies currently queued in
-    /// `self.rx_buffer` into `cached_states` and `rest_pose_window` (R12 M1/M3), bounded by
+    /// `self.rx_buffer` into `cached_states` and whole-arm rest evidence (R12 M1/M3), bounded by
     /// `rx_budget`. Returns the number of decoded packets.
     pub(in crate::driver::bus_servo) fn decode_queued_position_replies_in_rx_budgeted(
         &mut self,
@@ -490,7 +477,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     let decode_now = self.clock_now();
                     if pkt_rx_at > decode_now {
                         if let Some(joint_idx) = self.servo_ids.iter().position(|&id| id == pkt.id) {
-                            self.rest_pose_window[joint_idx].reset();
+                            self.invalidate_rest_axis(joint_idx);
                         }
                         continue;
                     }
@@ -533,7 +520,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                                 }
                                 self.last_feedback_instant[joint_idx] = Some(pkt_rx_at);
                                 self.feedback_seq[joint_idx] = self.feedback_seq[joint_idx].wrapping_add(1);
-                                // Feed causal post-motion position sample into per-joint K=3 rest-pose window.
+                                // Feed the post-motion sample into whole-arm rest evidence.
                                 let after_motion = self.last_motion_write_at[joint_idx].is_none_or(|w| {
                                     pkt_rx_at >= w
                                         && window.is_some_and(|(req_at, _)| req_at >= w)
@@ -550,25 +537,11 @@ impl<T: Transport> FeetechArmDriver<T> {
                                         after_motion,
                                     );
                                 }
-                                if let Some(ref gate) = self.stopped_disable_gate {
-                                    if gate.is_arm_joint(joint_idx) {
-                                        let pos = self.cached_states[joint_idx].position;
-                                        if after_motion
-                                            && joint_state_valid(&self.cached_states[joint_idx], self.capabilities())
-                                            && gate.joint_at_rest(joint_idx, pos)
-                                        {
-                                            let release_id = self.control_release_id;
-                                            let _ = self.rest_pose_window[joint_idx].record_agree(
-                                                pkt_rx_at,
-                                                release_id,
-                                                STOPPED_DISABLE_FEEDBACK_MAX_AGE,
-                                                None,
-                                            );
-                                        } else {
-                                            self.rest_pose_window[joint_idx].record_disagree();
-                                        }
-                                    }
-                                }
+                                self.record_full_rest_reply(
+                                    joint_idx, pkt_rx_at, window.map(|(at, _)| at),
+                                    self.cached_states[joint_idx].position, self.control_release_id,
+                                    true,
+                                );
 
                                 replied_ids.insert(pkt.id);
                             }

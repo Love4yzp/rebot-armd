@@ -17,6 +17,21 @@ use armd::protocol::feetech::*;
 use armd::rt_core::urgent::EstopGate;
 use armd::transport::{BoundedIoError, DriverClock, MockClock, Transport, TransportError};
 
+fn matching_rest_envelope(arm_joints: [usize; armd::rt_core::mailbox::MAX_DOF], arm_joints_len: usize, rest_positions: [f32; armd::rt_core::mailbox::MAX_DOF], tolerance: f32) -> armd::driver::RestPoseEnvelope {
+    let mut envelope = armd::driver::RestPoseEnvelope::from_config(&armd::model::ArmConfig::default());
+    envelope.has_resting_pose = true;
+    envelope.policy_valid = true;
+    envelope.arm_joints = arm_joints;
+    envelope.arm_joints_len = arm_joints_len;
+    envelope.rest_positions = rest_positions;
+    envelope.position_tolerances.fill(tolerance);
+    envelope.max_total_deviation = tolerance * arm_joints_len as f32 + 0.001;
+    envelope.max_velocities.fill(100.0);
+    envelope.has_support_torque_limits = false;
+    envelope.has_support_load_limits = false;
+    envelope
+}
+
 thread_local! {
     static HEAP: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
@@ -1009,6 +1024,12 @@ fn changed_stop_hold_invalidates_rest_window_for_same_release_requested_off() {
                 rest_positions,
                 rest_pose_tolerance_rad: 0.05,
             });
+            driver.set_rest_envelope(matching_rest_envelope(
+                [0; armd::rt_core::mailbox::MAX_DOF],
+                1,
+                rest_positions,
+                0.05,
+            ));
             assert!(matches!(
                 driver.begin_torque_budgeted(true, 64).unwrap(),
                 TorqueProgress::Pending { .. }

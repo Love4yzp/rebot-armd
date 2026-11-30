@@ -42,6 +42,7 @@ pub struct Line<T: Transport> {
     pub(super) quarantine_reason: Option<QuarantineReason>,
     pub(super) last_tx_started_at: Option<Instant>,
     last_len_start: [Option<Instant>; 11],
+    last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
     spacing_skips: u64,
     pub(super) wire_end_hi: Instant,
     pub(super) echo: [u8; MAX_PACKET],
@@ -85,6 +86,7 @@ impl<T: Transport> Line<T> {
             quarantine_reason: None,
             last_tx_started_at: None,
             last_len_start: [None; 11],
+            last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
             spacing_skips: 0,
             wire_end_hi: now,
             echo: [0; MAX_PACKET],
@@ -315,7 +317,13 @@ impl<T: Transport> Line<T> {
         let mark_started = |line: &mut Self, ex: Option<&ValidatedExchange>| {
             line.last_tx_started_at = Some(started_at);
             if let Some(ex) = ex {
-                if let Some(slot) = line.last_len_start.get_mut(usize::from(ex.params_len)) { *slot = Some(started_at); }
+                if ex.params_len == 8 {
+                    for &id in &ex.ids[..usize::from(ex.count)] {
+                        line.last_full_reply_start[usize::from(id)] = Some(started_at);
+                    }
+                } else if let Some(slot) = line.last_len_start.get_mut(usize::from(ex.params_len)) {
+                    *slot = Some(started_at);
+                }
             }
         };
         match self.transport.write_bounded_fenced(packet, deadline, &mut check_fence) {
@@ -366,7 +374,18 @@ impl<T: Transport> Line<T> {
             }
             if self.pending_write_close { return Err(TxRefusal::ExchangeOpen); }
             if let Some(ex) = exchange.filter(|ex| strict && ex.class != TxClass::TorqueRead) {
-                if self.last_len_start.get(usize::from(ex.params_len)).copied().flatten().is_some_and(|p| now.saturating_duration_since(p) < SHAPE_REUSE_GUARD) {
+                let recent = |at: Option<Instant>| {
+                    at.is_some_and(|at| now.saturating_duration_since(at) < SHAPE_REUSE_GUARD)
+                };
+                // A full reply carries the servo ID and payload length. A
+                // delayed frame from a disjoint group cannot match this exchange.
+                let reuse = if ex.params_len == 8 {
+                    ex.ids[..usize::from(ex.count)].iter()
+                        .any(|&id| recent(self.last_full_reply_start[usize::from(id)]))
+                } else {
+                    recent(self.last_len_start.get(usize::from(ex.params_len)).copied().flatten())
+                };
+                if reuse {
                     return Err(TxRefusal::ShapeReuseGuard);
                 }
             }

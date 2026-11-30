@@ -94,11 +94,8 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) last_motion_write_at: Vec<Option<Instant>>,
     /// `(frames, exhausted)` summary of the most recent `poll_torque` pass.
     pub(super) last_poll_rx: Option<(u16, bool)>,
-    /// Per-servo K=3 causal confirmation window for the rest-pose gate.
-    pub(super) rest_pose_window: Vec<CausalWindow>,
-    /// Preallocated goal-position scratch buffer for zero-alloc `FailedHold` / stopped holds (R1).
+    pub(super) rest_evidence: super::rest::RestEvidence,
     pub(super) hold_positions_buf: Vec<(u8, u16)>,
-    /// Preallocated `SYNC_WRITE` packet buffer for zero-alloc `FailedHold` / stopped holds (R1).
     pub(super) hold_sync_pkt_buf: Vec<u8>,
     pub(super) consecutive_missed_echoes: u32,
     pub(super) warned_missed_echoes: bool,
@@ -178,7 +175,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             disable_dispatched_mask: 0,
             last_motion_write_at: vec![None; dof],
             last_poll_rx: None,
-            rest_pose_window: vec![CausalWindow::default(); dof],
+            rest_evidence: Default::default(),
             hold_positions_buf: Vec::with_capacity(hold_cap),
             hold_sync_pkt_buf: Vec::with_capacity(16 + hold_cap * 3),
             consecutive_missed_echoes: 0,
@@ -519,6 +516,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.evaluate_rest_pose_gate()
     }
+
+    fn rest_pose_gate_violation(&self) -> Option<RestEnvelopeViolation> { self.rest_gate_result().1 }
 
     fn supports_budgeted_disable_await(&self) -> bool {
         true
@@ -999,7 +998,10 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.stopped_disable_gate = Some(gate);
     }
     fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
-        self.scheduled_rest_envelope = Some(envelope);
+        if self.scheduled_rest_envelope != Some(envelope) {
+            self.scheduled_rest_envelope = Some(envelope);
+            self.reset_rest_evidence();
+        }
     }
     fn refresh_enable_state(&mut self) -> Result<EnableState, ArmDriverError> {
         if self.rt.active {
@@ -1329,9 +1331,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         let sync_pkt = feetech::build_sync_write_positions(&positions)
             .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
 
-        for w in &mut self.rest_pose_window {
-            w.reset();
-        }
+        self.reset_rest_evidence();
         self.line.legacy_write_all(&sync_pkt)?;
         self.line.transport_mut().flush()?;
         self.drain_tx_echo(&sync_pkt)?;

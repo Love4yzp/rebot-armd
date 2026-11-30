@@ -8,6 +8,26 @@ const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;
 const THERMAL: u8 = 0x04;
 
+fn matching_rest_envelope(
+    arm_joints: [usize; armd::rt_core::mailbox::MAX_DOF],
+    arm_joints_len: usize,
+    rest_positions: [f32; armd::rt_core::mailbox::MAX_DOF],
+    tolerance: f32,
+) -> armd::driver::RestPoseEnvelope {
+    let mut envelope = armd::driver::RestPoseEnvelope::from_config(&armd::model::ArmConfig::default());
+    envelope.has_resting_pose = true;
+    envelope.policy_valid = true;
+    envelope.arm_joints = arm_joints;
+    envelope.arm_joints_len = arm_joints_len;
+    envelope.rest_positions = rest_positions;
+    envelope.position_tolerances.fill(tolerance);
+    envelope.max_total_deviation = tolerance * arm_joints_len as f32 + 0.001;
+    envelope.max_velocities.fill(100.0);
+    envelope.has_support_torque_limits = false;
+    envelope.has_support_load_limits = false;
+    envelope
+}
+
 fn enable(driver: &mut FeetechArmDriver<Bus>, bus: &Bus, abort_after_preseed: bool) -> u64 {
     for seq in 1..=25 {
         let io = bus.release(seq, 3, 64);
@@ -412,6 +432,12 @@ fn repeat_requested_disable_keeps_its_verify_job() {
                 rest_positions,
                 rest_pose_tolerance_rad: 0.05,
             });
+            driver.set_rest_envelope(matching_rest_envelope(
+                [0; armd::rt_core::mailbox::MAX_DOF],
+                1,
+                rest_positions,
+                0.05,
+            ));
             set_gate = true;
         }
         if driver.torque_transition_pending()

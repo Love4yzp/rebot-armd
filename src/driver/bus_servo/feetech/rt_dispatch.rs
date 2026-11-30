@@ -23,50 +23,16 @@ pub(super) fn query_tx_class(register: u8, len: u8) -> TxClass {
 }
 
 impl<T: Transport> FeetechArmDriver<T> {
-    /// Apply a scheduled read after inspecting its Line closure, preserving attributable faults.
-    pub(super) fn rt_apply_scheduled_frame(
-        &mut self,
-        frame: &RxFrame,
-        usable: bool,
-        ancillary_at: &mut [Option<Instant>],
-        release: u64,
-        envelope: &crate::driver::RestPoseEnvelope,
+    pub(super) fn rt_record_full_rest_frame(
+        &mut self, axis: usize, frame: &RxFrame, release: u64, clean: bool,
     ) {
-        let Some(at) = frame.req_started_at.filter(|&at| at <= frame.rx_at) else { return };
-        if !frame.attributed || frame.target_index.is_none() { return; }
-        let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) else { return };
-        self.motor_status[axis] |= frame.error;
-        let shape = (frame.tx_class, frame.exchange_kind, frame.request_register, frame.params_len);
-        match shape {
-            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
-                self.rt_observe_negative(axis, frame, TorqueSampleSource::PoseRead);
-            }
-            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
-                self.rt_observe_negative(axis, frame, TorqueSampleSource::AncillaryRead);
-            }
-            _ => {}
-        }
-        if !usable || frame.late { return; }
-        match shape {
-            (Some(TxClass::PoseRead), Some(ExchangeKind::PoseRead), Some(feetech::REG_PRESENT_POSITION), 2) => {
-                self.rt_apply_pose2_reply(axis, frame.error, [frame.params[0], frame.params[1]], frame.rx_at, Some(at));
-                if frame.error == 0
-                    && self.stopped_disable_gate.as_ref().is_some_and(|gate| gate.joint_at_rest(axis, self.cached_states[axis].position))
-                    && self.last_feedback_instant[axis] == Some(at)
-                    && self.last_motion_write_at[axis].is_none_or(|motion| at >= motion)
-                    && (self.cached_states[axis].position - envelope.rest_positions[axis]).abs() <= envelope.position_tolerances[axis]
-                {
-                    self.rest_pose_window[axis].record_agree(at, release, envelope.feedback_max_age, None);
-                } else {
-                    self.rest_pose_window[axis].reset();
-                }
-            }
-            (Some(TxClass::AncillaryRead), Some(ExchangeKind::AncillaryRead), Some(feetech::REG_PRESENT_POSITION), 8) => {
-                self.rt_apply_ancillary_telemetry(axis, frame);
-                ancillary_at[axis] = (frame.error == 0).then_some(at);
-            }
-            _ => {}
-        }
+        let position = feetech::decode_present_position(u16::from_le_bytes([frame.params[0], frame.params[1]]));
+        let default = feetech::FeetechJointCalib::default();
+        let position = self.config.joints.get(axis).unwrap_or(&default).steps_to_rad(position);
+        self.record_full_rest_reply(
+            axis, frame.rx_at, frame.req_started_at, position, release,
+            clean && !frame.late && frame.error == 0,
+        );
     }
 
     /// Dispatch an attributed frame only on exact `(tx_class, exchange_kind, request_register,
@@ -146,6 +112,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.motor_status[axis] = error | self.rt.torque_status[axis];
         self.last_feedback_instant[axis] = Some(req_started_at.unwrap_or(rx_at));
         self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
+        self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
     }
 
     #[cfg(feature = "testing")]

@@ -74,7 +74,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 // the write reaches the transport.
                 self.reported_enable[idx] = None;
                 self.last_enable_confirmed[idx] = None;
-                self.rest_pose_window[idx].reset();
+                self.invalidate_rest_axis(idx);
                 if let Err(e) = self.discard_pending_rx_for_request() {
                     write_err = Some(e);
                     break;

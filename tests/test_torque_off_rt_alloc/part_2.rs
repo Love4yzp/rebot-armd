@@ -175,8 +175,8 @@ fn build_feetech_pos_replies(ids: &[u8], steps: &[u16], out: &mut [u8]) -> usize
 #[test]
 fn r12_m3_feetech_rt_disable_path_zero_alloc_and_honours_rx_budget_and_deadline() {
     use armd::driver::{
-        ArmDriverError, DisableKind, DisableProtectiveReason, FeetechArmDriver, TorqueOutcome,
-        TorqueProgress,
+        ArmDriverError, DisableKind, DisableProtectiveReason, FeetechArmDriver, RestPoseEnvelope,
+        RestPoseGateStatus, TorqueOutcome, TorqueProgress,
     };
     use armd::protocol::feetech;
 
@@ -202,6 +202,9 @@ fn r12_m3_feetech_rt_disable_path_zero_alloc_and_honours_rx_budget_and_deadline(
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.15,
     });
+    let mut config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    config.resting_pose.as_mut().unwrap().positions = Some(vec![0.0; servo_ids.len()]);
+    drv.set_rest_envelope(RestPoseEnvelope::from_config(&config));
 
     let mut req1 = [0u8; 16];
     let req1_len = feetech::write_sync_read_slice(&servo_ids[..3], feetech::REG_PRESENT_POSITION_L, 8, &mut req1).unwrap();
@@ -391,6 +394,7 @@ fn r12_m3_feetech_rt_disable_path_zero_alloc_and_honours_rx_budget_and_deadline(
     //    max_rx_frames=0 (0 RX reads, 0 TX writes, (0, 0) allocs) AND DEFERS instead of discarding
     //    the queued reply; the following poll_torque_budgeted(dl, 6) drains+decodes it within
     //    budget and refuses with TorqueOffWouldDrop (0 torque-off writes, (0, 0) allocs)!
+    assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
     transport.with(|s| {
         s.clear_tx();
         s.clear_rx();

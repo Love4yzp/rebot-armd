@@ -75,17 +75,27 @@ fn deferred_feetech_preseed_rechecks_rest_and_native_telemetry_at_wire_egress() 
             rest_positions: [0.0; MAX_DOF],
             rest_pose_tolerance_rad: 0.05,
         });
+        let mut env = RestPoseEnvelope::from_config(&crate::model::ArmConfig::default());
+        env.has_resting_pose = true;
+        env.policy_valid = true;
+        env.arm_joints_len = 1;
+        env.rest_positions.fill(0.0);
+        env.position_tolerances.fill(0.05);
+        env.max_velocities.fill(0.05);
+        env.max_total_deviation = 0.05;
+        driver.set_rest_envelope(env);
         driver.rt_set_mode(true);
         driver.rt.recovery_test_inhibit_mask = 1;
         clock.advance(Duration::from_millis(160));
         let start = clock.now();
-        for (index, offset) in [0, 10, 20].into_iter().enumerate() {
-            let time = start + Duration::from_millis(offset);
-            driver.rest_pose_window[0].record_agree(
-                time,
-                index as u64 + 1,
-                STOPPED_DISABLE_FEEDBACK_MAX_AGE,
-                None,
+        for index in 0..3 {
+            if index != 0 {
+                clock.advance(Duration::from_millis(10));
+            }
+            let time = clock.now();
+            driver.control_release_id = index as u64 + 1;
+            driver.apply_decoded_position_reply(
+                1, 0, &[0, 8, 0, 0, 0, 0, 0, 25], time, Some(time),
             );
             if index != 0 {
                 let len = driver.rt.sequence.attempt(time, 1).unwrap();
@@ -93,7 +103,6 @@ fn deferred_feetech_preseed_rechecks_rest_and_native_telemetry_at_wire_egress() 
                 driver.rt.sequence.finish();
             }
         }
-        clock.advance(Duration::from_millis(20));
         driver.cached_states[0].temperature = 25.0;
         driver.last_feedback_instant[0] = Some(clock.now());
         driver.reported_enable[0] = Some(0);
@@ -139,9 +148,9 @@ fn deferred_feetech_preseed_rechecks_rest_and_native_telemetry_at_wire_egress() 
             assert!(!driver.fresh_joint_states_into(&[0], max_native_age, &mut [JointState::default()]));
         }
         if moved {
-            driver.cached_states[0].position = 0.2;
-            driver.last_feedback_instant[0] = Some(clock.now());
-            driver.rest_pose_window[0].reset();
+            driver.apply_decoded_position_reply(
+                1, 0, &[0x90, 0x08, 0, 0, 0, 0, 0, 25], clock.now(), Some(clock.now()),
+            );
         }
         let result = driver.service_post_output();
         if moved || native_stale {
@@ -194,4 +203,99 @@ fn ordinary_hold_uses_latest_attributable_on_read() {
     let report = driver.rt_output(1, &[JointTarget::position(0.0)], true).unwrap();
     assert!(report.sent_any, "Hold at 101 ms must use the On read from 80 ms: {report:?}");
     assert_eq!(driver.transport().goals, 1);
+}
+
+// These fixtures deliberately enter through the same eight-byte ancillary reply
+// applicator used by the RX dispatcher.  Keeping the velocity/load bytes in the
+// fixture is important: a position-only cache cannot prove recovery readiness.
+#[test]
+fn recovery_publication_uses_full_feedback_for_velocity_and_load_and_pending_window() {
+    use crate::model::TorqueSampleSource;
+    use crate::driver::StoppedDisableGate;
+    use crate::model::ArmConfig;
+    use crate::supervisor::{SupervisorInner, TorqueIntent};
+
+    fn reply(position: u16, velocity: u16, load: u16) -> [u8; 8] {
+        let [pl, ph] = position.to_le_bytes();
+        let [vl, vh] = velocity.to_le_bytes();
+        let [ll, lh] = load.to_le_bytes();
+        [pl, ph, vl, vh, ll, lh, 0, 25]
+    }
+
+    fn publish_case(velocity: u16, load: u16, elbow_delta: f32, rounds: u64) -> serde_json::Value {
+        let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+        let env = RestPoseEnvelope::from_config(&config);
+        let wire = CountGoalTransport::default();
+        let clock = wire.clock.clone();
+        let mut driver = FeetechArmDriver::new(wire, (1..=6).collect());
+        driver.config.calibrated = true;
+        driver.tx_echo = Some(false);
+        assert!(driver.rt_ext().is_some());
+        driver.set_stopped_disable_gate(StoppedDisableGate {
+            safety_stopped: Arc::default(),
+            has_resting_pose: true,
+            arm_joints: env.arm_joints,
+            arm_joints_len: env.arm_joints_len,
+            rest_positions: env.rest_positions,
+            rest_pose_tolerance_rad: 0.15,
+        });
+        driver.set_rest_envelope(env);
+
+        // Form the real latch with an adverse status, then observe clean live status
+        // and disarmed readback. The position, speed and load bytes enter the real decoder.
+        let now = clock.now();
+        driver.set_release_schedule(Some(ReleaseSchedule {
+            index: 1, scheduled_at: now, cutoff: now + Duration::from_millis(10),
+        }));
+        let mut frame = super::super::line_types::RxFrame::empty(now);
+        frame.id = 2;
+        frame.error = 0x04;
+        frame.req_started_at = Some(now);
+        driver.rt_observe_negative(1, &frame, TorqueSampleSource::AuthorityRead);
+        driver.set_release_schedule(None);
+        driver.reported_enable.fill(Some(0));
+        driver.last_enable_confirmed.fill(Some(now));
+        for release in 1..=rounds {
+            clock.advance(Duration::from_millis(20));
+            let at = clock.now();
+            driver.control_release_id = release;
+            for axis in 0..6 {
+                let pos = if axis < 5 { env.rest_positions[axis] } else { 0.0 };
+                let pos = pos + if axis == 2 { elbow_delta } else { 0.0 };
+                let calib = driver.config.joint_calib(axis);
+                let raw = calib.checked_rad_to_steps_in_range(pos, (0, 4095)).unwrap();
+                let (vel, load) = if axis == 1 { (velocity, load) } else { (0, 0) };
+                let bytes = reply(raw, vel, load);
+                assert!(driver.apply_decoded_position_reply(axis as u8 + 1, 0, &bytes, at, Some(at)));
+            }
+        }
+        let mut inner = SupervisorInner::new(config).with_driver(Box::new(driver));
+        inner.is_torqued = false;
+        inner.torque_intent = TorqueIntent::Off;
+        inner.publish_at(0.1, 1, false);
+        serde_json::to_value(inner.current_observation().position_inhibits.unwrap()).unwrap()
+    }
+
+    let a = publish_case(200, 0, 0.0, 3);
+    let b = publish_case(0, 900, 0.0, 3);
+    let c = publish_case(0, 0, 0.0, 3);
+    let mixed = publish_case(200, 0, 0.3, 3);
+    let pending = publish_case(0, 0, 0.0, 1);
+    eprintln!("position_inhibits a={a}");
+    eprintln!("position_inhibits b={b}");
+    eprintln!("position_inhibits c={c}");
+    eprintln!("position_inhibits mixed={mixed}");
+    eprintln!("position_inhibits pending={pending}");
+    assert_eq!(a["recovery_ready"], false);
+    assert_eq!(a["not_ready_reason"], "settling");
+    assert_eq!(a["settling_joint"], 1);
+    assert_eq!(b["recovery_ready"], false);
+    assert_eq!(b["not_ready_reason"], "off_rest");
+    assert_eq!(b["off_rest_joint"], 1);
+    assert_eq!(c["recovery_ready"], true);
+    assert!(c.get("not_ready_reason").is_none());
+    assert_eq!(mixed["not_ready_reason"], "off_rest");
+    assert_eq!(mixed["off_rest_joint"], 2);
+    assert!(mixed.get("settling_joint").is_none());
+    assert_eq!(pending["not_ready_reason"], "evidence_pending");
 }

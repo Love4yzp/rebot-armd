@@ -106,7 +106,7 @@ impl Schedule {
 pub(super) struct Slot {
     pub(super) index: u64,
     scheduled_at: Instant,
-    cutoff: Instant,
+    pub(super) cutoff: Instant,
     lane: Lane,
 }
 
@@ -429,6 +429,15 @@ impl Slot {
         }
         let spec = torque_length.map_or(POSE, |len| ReadSpec::new(TxClass::TorqueRead, REG_TORQUE_ENABLE, len));
         self.read(line, spec, ids, self.cutoff, sources, fence)
+    }
+
+    pub(super) fn ancillary_group<T: Transport>(
+        &self, line: &mut Line<T>, ids: &[u8], sources: &FenceSources<'_>, fence: &TxFence,
+    ) -> Option<ReadResult> {
+        if self.lane != Lane::Transition || !self.intake(line, sources, fence) {
+            return None;
+        }
+        self.read(line, ANCILLARY, ids, self.cutoff, sources, fence)
     }
 
     pub(super) fn ancillary<T: Transport>(
