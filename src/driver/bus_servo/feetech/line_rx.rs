@@ -242,6 +242,17 @@ impl<T: Transport> Line<T> {
             self.input_len += read;
             self.read_bytes += read;
             if rx_now > cutoff {
+                // Preserve negative evidence from bytes already returned within the
+                // attribution window. Every frame recovered here is late.
+                if let Some(ex) = self.exchange.as_mut().filter(|ex| rx_now < ex.expires_at) {
+                    ex.positive_cutoff = Some(ex.positive_cutoff.map_or(cutoff, |at| at.min(cutoff)));
+                    while self.exchange.is_some() && self.input_len != 0
+                        && self.parse_steps < RX_CAPACITY as u16 && !out.is_full()
+                    {
+                        self.parse_steps += 1;
+                        if !self.consume_rx(rx_now, out, &mut result, true) { break; }
+                    }
+                }
                 self.quarantine(rx_now, QuarantineReason::ClosureDeadlineExceeded);
                 break;
             }

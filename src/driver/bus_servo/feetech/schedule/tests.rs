@@ -19,7 +19,9 @@ struct Wire {
     writes: Vec<(Instant, Vec<u8>)>,
     probes: u16,
     torque: [bool; 6],
+    authority_status: [u8; 6],
     authority_delay: Duration,
+    bounded_read_return_delay: Duration,
     pose_delay: Duration,
     goal_write_delay: Duration,
     goal_echo: bool,
@@ -35,7 +37,9 @@ impl Default for Wire {
             writes: Vec::new(),
             probes: 0,
             torque: [true; 6],
+            authority_status: [0; 6],
             authority_delay: MS(2),
+            bounded_read_return_delay: Duration::ZERO,
             pose_delay: MS(2),
             goal_write_delay: Duration::ZERO,
             goal_echo: true,
@@ -133,9 +137,14 @@ impl Transport for Wire {
                 id
             };
             let length = width + 2;
-            let mut frame = vec![0xff, 0xff, id, length, 0];
+            let status = if authority {
+                self.authority_status[usize::from(id - 1)]
+            } else {
+                0
+            };
+            let mut frame = vec![0xff, 0xff, id, length, status];
             frame.extend_from_slice(&params);
-            frame.push(calculate_checksum(id, length, 0, &params));
+            frame.push(calculate_checksum(id, length, status, &params));
             if self.split_responses {
                 self.rx
                     .push_back((reply_at + Duration::from_micros(n as u64 * 100), frame));
@@ -170,7 +179,11 @@ impl Transport for Wire {
         if !check() {
             return Err(BoundedIoError::Fenced);
         }
-        self.deliver(out)
+        let count = self.deliver(out)?;
+        if count != 0 {
+            self.clock.advance(self.bounded_read_return_delay);
+        }
+        Ok(count)
     }
 
     fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
@@ -326,6 +339,38 @@ fn authority_cutoff_truncates_and_late_positives_cannot_grant() {
         assert!(batch.goal.is_none());
         assert_eq!(line.transport().writes.len(), writes);
     }
+}
+
+#[test]
+fn owner_cutoff_quarantines_but_preserves_attributable_negative_replies() {
+    let mut line = open(Wire {
+        torque: [false, true, true, true, true, true],
+        authority_status: [0, 0x04, 0, 0, 0, 0],
+        bounded_read_return_delay: MS(7),
+        ..Wire::default()
+    });
+    let mut schedule = Schedule::default();
+    let started = stage(&mut line, &mut schedule, 0, MS(8));
+    let batch = ordinary(&mut line, &mut schedule);
+    assert_eq!(line.clock_now(), started + MS(9));
+    assert!(batch.goal.is_none() && batch.pose.is_none());
+    assert_eq!(line.transport().writes.len(), 1);
+    assert!(!line.transport().torque[0]);
+    let authority = batch.authority.unwrap();
+    let closure = authority.closure.unwrap();
+    assert_eq!(
+        closure.outcome,
+        ClosureOutcome::Quarantined(QuarantineReason::ClosureDeadlineExceeded)
+    );
+    assert_eq!(closure.timely_mask, 0);
+    let frames = authority.frames.as_slice();
+    assert!(frames.iter().any(|frame| {
+        frame.id == 1 && frame.params[0] == 0 && frame.attributed && frame.late
+    }), "the torque-Off returned at 9 ms must reach the sink");
+    assert!(frames.iter().any(|frame| {
+        frame.id == 2 && frame.error == 0x04 && frame.attributed && frame.late
+    }), "the already-returned adverse status must reach the sink");
+    assert!(frames.iter().all(|frame| !frame.attributed || frame.late));
 }
 
 #[test]
