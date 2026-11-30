@@ -2449,16 +2449,15 @@ impl crate::supervisor::SupervisorInner {
     /// `commanded_positions` during an ownership handover (park, torque hold, or moving
     /// lease handover) so active lead is never dropped in a single 20 ms step.
     ///
-    /// When `keepout_only` is true (park / `NormalUnload`), workspace validation uses
-    /// `ws.keepout_only()`, preserving park's floor/outer-box/reach exemptions while
-    /// still enforcing swept keep-out boxes.
+    /// Standalone validation retains the legacy 64-split allowance. The release
+    /// paths call the budgeted variants with their shared per-release cap.
     pub fn compute_lead_ramp_out(
         &self,
         dt: f64,
         active_limits: &[crate::model::JointLimit],
         keepout_only: bool,
     ) -> Result<TrackingOutput, TrackingReject> {
-        let mut budget = crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+        let mut budget = 64;
         self.compute_lead_ramp_out_with_budget(dt, active_limits, keepout_only, &mut budget)
     }
 
@@ -2472,7 +2471,7 @@ impl crate::supervisor::SupervisorInner {
         use std::time::Duration;
         use crate::chain::WorkspaceEvaluator;
         use crate::safety::SafetyError;
-        use crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK;
+        let max_sweep = (*budget).max(crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK);
 
         let dof = self.config.dof;
         if !dt.is_finite()
@@ -2588,7 +2587,7 @@ impl crate::supervisor::SupervisorInner {
                 &c_prev,
                 &mut local_min_d,
                 budget,
-                MAX_KEEPOUT_EVALS_PER_TICK,
+                max_sweep,
                 "tracking_ramp_out",
                 "tracking_ramp_out",
             ) {
@@ -2605,7 +2604,7 @@ impl crate::supervisor::SupervisorInner {
                     &c_meas,
                     &mut local_meas_min_d,
                     budget,
-                    MAX_KEEPOUT_EVALS_PER_TICK,
+                    max_sweep,
                     "tracking_ramp_out",
                     "tracking_ramp_out",
                 ) {

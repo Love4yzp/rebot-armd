@@ -515,17 +515,16 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
                 name: "t3_far_ko".into(), min_m: [2.0; 3], max_m: [2.1; 3],
             });
         }
-        let max_z_step = {
-            let mut probe = cfg.workspace.as_ref().unwrap().clone();
-            probe.box_max_m[2] = 2.0;
-            let ev_p = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, &probe, &cfg.camera_mount, cfg.tcp_offset);
+        // J1 is tangent to the reach limit. Reach still uses the unsigned-travel
+        // sweep, so the calibrated steps exercise the same bisection counts.
+        let max_reach_step = {
+            let ws = cfg.workspace.as_ref().unwrap();
+            let ev_p = WorkspaceEvaluator::new_with_tcp(&cfg.arm_model, ws, &cfg.camera_mount, cfg.tcp_offset);
             let mut c_p = ev_p.alloc_buf();
             ev_p.eval_into(&q_ext, &mut c_p, "t3_probe").unwrap();
-            (0..ev_p.num_geoms)
-                .filter_map(|gi| {
-                    let c = c_p.as_slice()[gi * ev_p.slots_per_geom + 6];
-                    (c > 0.01).then_some(2.0 - c)
-                })
+            (0..ev_p.total_slots)
+                .filter(|&slot| ev_p.is_reach_slot(slot))
+                .map(|slot| 2.0 - c_p.as_slice()[slot])
                 .fold(f64::NEG_INFINITY, f64::max)
         };
         let mut servo_case = None;
@@ -533,7 +532,7 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
         for exp in 0..240 {
             let clr = 0.120 * 0.96f64.powi(exp);
             let mut ws_try = cfg.workspace.as_ref().unwrap().clone();
-            ws_try.box_max_m[2] = (max_z_step + clr) as f32;
+            ws_try.max_reach_m = Some((max_reach_step + clr) as f32);
             let mut bufs = EvalBufs::default();
             bufs.prepare_for(&cfg.arm_model, &ws_try, &cfg.camera_mount, cfg.tcp_offset);
             let ev = WorkspaceEvaluator::new_with_tcp_in(&cfg.arm_model, &ws_try, &cfg.camera_mount, cfg.tcp_offset, &mut bufs);
@@ -555,7 +554,7 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
             use armd::rt_core::mailbox::{TargetFrame, MAX_DOF};
             use armd::rt_core::ops::{CommitCtx, CoreOps};
             let mut cfg_s = cfg.clone();
-            cfg_s.workspace.as_mut().unwrap().box_max_m[2] = (max_z_step + servo_clearance) as f32;
+            cfg_s.workspace.as_mut().unwrap().max_reach_m = Some((max_reach_step + servo_clearance) as f32);
             cfg_s.servo_max_velocity = Some(vec![Some(30.0); 7]);
             let mut inner = SupervisorInner::new(cfg_s);
             inner.rt_executor_owned = true;
@@ -611,7 +610,7 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
         // PositionLead tick path with fresh feedback (prev->q + meas->q = 2*lead_bisections in 13..=16 bisections):
         {
             let mut cfg_l = cfg.clone();
-            cfg_l.workspace.as_mut().unwrap().box_max_m[2] = (max_z_step + lead_clearance) as f32;
+            cfg_l.workspace.as_mut().unwrap().max_reach_m = Some((max_reach_step + lead_clearance) as f32);
             let mut jt = JointTrackingConfig::rebot_dm();
             jt.enabled = true;
             for j in &mut jt.joints { j.strategy = TrackingStrategy::Position; }
@@ -656,9 +655,9 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
 }
 
 #[test]
-fn sweep_caps_preserve_retreat_on_small_chains_and_bound_production_sizes() {
+fn sweep_caps_use_same_shared_limit_on_small_chains_and_production_sizes() {
     for (slots, dof, shared, reserve) in [
-        (15, 6, 64, 7), (16, 6, 64, 7), (17, 6, 16, 7), (16, 7, 16, 7),
+        (15, 6, 16, 7), (16, 6, 16, 7), (17, 6, 16, 7), (16, 7, 16, 7),
         (119, 6, 16, 7), (135, 6, 16, 6), (135, 8, 16, 6), (183, 6, 16, 6),
         (256, 8, 16, 6), (576, 6, 16, 6), (1216, 8, 16, 6),
     ] {

@@ -344,6 +344,9 @@ impl RtCertBudget {
     }
 }
 
+/// Shared bisection FK cap per release, for both control owners.
+pub const RELEASE_SWEEP_FK_CAP: usize = 16;
+
 /// Per-revision RT workspace caps derived from `(total_slots, arm_dof)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RtWorkspaceCaps {
@@ -355,7 +358,7 @@ pub struct RtWorkspaceCaps {
     pub lead_cert_cells: usize,
     /// Zero certificate cells for braking fallback, which uses the legacy sweep.
     pub fallback_cert_cells: usize,
-    /// Shared bisection FK cap: 64 for small six-axis workspaces, 16 otherwise.
+    /// Shared bisection FK cap per release.
     pub parity_sweep_fks: usize,
     /// The full parity budget available to servo or lead before braking.
     pub lead_sweep_fks: usize,
@@ -378,9 +381,6 @@ impl RtWorkspaceCaps {
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
         let dof = if arm_dof == 0 { 1 } else { arm_dof };
-        // A floor-only retreat can need 64 splits even with very few slots.
-        // Keep that budget for small chains without increasing the shipped profiles' cap.
-        let parity_sweep_fks = if total_slots <= 16 && dof <= 6 { 64 } else { 16 };
         let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
         Self {
             total_slots,
@@ -388,8 +388,8 @@ impl RtWorkspaceCaps {
             bridge_cells: Self::bridge_cells_for_slots(total_slots),
             lead_cert_cells: 0,
             fallback_cert_cells: 0,
-            parity_sweep_fks,
-            lead_sweep_fks: parity_sweep_fks,
+            parity_sweep_fks: RELEASE_SWEEP_FK_CAP,
+            lead_sweep_fks: RELEASE_SWEEP_FK_CAP,
             fallback_sweep_fks,
         }
     }
@@ -430,8 +430,7 @@ impl RtReleaseWsBudget {
         }
     }
 
-    /// A policy commit can lower the ceilings during a release. The derived
-    /// (shared, reserve) pairs are (64, 7), (16, 7), and (16, 6).
+    /// A policy commit can lower the braking reserve from 7 to 6 during a release.
     /// Keep prior charges and defer any increase until the next release.
     pub(crate) fn tighten_sweep_caps(&mut self, caps: RtWorkspaceCaps) {
         let reduction = self.parity_sweep_fks.saturating_sub(caps.parity_sweep_fks as u16);
@@ -477,7 +476,7 @@ fn half_ulp_f32(abs_q: f64) -> f64 {
 /// subsequent `f32` multiplication rounding `e_mul = 0.5*ulp_f32(|b - a| + e_sub)`, plus
 /// the `u` cast (`0.5*ulp_f32(1) * (|b - a| + e_sub)`) and final addition (`0.5*ulp_f32(qmax)`).
 #[inline]
-fn linear_exec_err_f32(dq_abs: f64, qmax: f64) -> f64 {
+pub(super) fn linear_exec_err_f32(dq_abs: f64, qmax: f64) -> f64 {
     let e_sub = half_ulp_f32(dq_abs);
     let dq_hi = (dq_abs + e_sub).next_up();
     let e_u = (half_ulp_f32(1.0) * dq_hi).next_up();

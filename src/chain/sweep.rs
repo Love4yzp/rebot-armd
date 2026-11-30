@@ -1,6 +1,8 @@
 use super::*;
+use super::halfspace::LinearStep;
 
 impl WorkspaceEvaluator<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn interval_needs_split_slice_rt(
         &self,
         c0: &[f64],
@@ -10,6 +12,7 @@ impl WorkspaceEvaluator<'_> {
         arm_dof: usize,
         geom_bounds: &mut [f64],
         phase: &'static str,
+        linear: Option<(&LinearStep<'_>, f64)>,
     ) -> Result<Option<(usize, f64, f64)>, WorkspaceFailureRt> {
         if geom_bounds.len() < self.num_geoms {
             return Err(WorkspaceFailureRt {
@@ -28,6 +31,8 @@ impl WorkspaceEvaluator<'_> {
             }
             *b = v;
         }
+        let mut last_geom = None;
+        let mut halfspace = None;
         for slot in 0..self.total_slots {
             let l_g = if slot >= self.self_collision_slot_start {
                 let pi = slot - self.self_collision_slot_start;
@@ -57,7 +62,30 @@ impl WorkspaceEvaluator<'_> {
             } else {
                 min_d + self.slot_escape_tol(slot)
             };
-            let d_max = 0.5 * (l_g - c0[slot] - c1[slot]);
+            let mut d_max = 0.5 * (l_g - c0[slot] - c1[slot]);
+            if d_max <= allowed {
+                continue;
+            }
+            if let Some((step, width)) = linear {
+                if slot < self.num_geoms * self.slots_per_geom && slot % self.slots_per_geom < 7 {
+                    let geom = self.slot_geom(slot);
+                    if last_geom != Some(geom) {
+                        halfspace = step.geometry_bound(self, geom, width);
+                        last_geom = Some(geom);
+                    }
+                    if let Some(bound) = &halfspace {
+                        let d0 = -c0[slot];
+                        let d1 = -c1[slot];
+                        let peak = bound.peak(d0, d1);
+                        if peak <= k::WORKSPACE_EPS
+                            || (geom < self.num_end_pts
+                                && bound.proves_retreat(d0, d1, self.slot_escape_tol(slot)))
+                        {
+                            d_max = d_max.min(peak);
+                        }
+                    }
+                }
+            }
             if d_max > allowed {
                 return Ok(Some((slot, d_max, min_d)));
             }
@@ -106,9 +134,10 @@ impl WorkspaceEvaluator<'_> {
 
         let dof = a.len().min(b.len()).min(MAX_CHAIN_JOINTS);
         let arm_dof = self.model.arm_dof().min(dof);
+        let linear = LinearStep::new(a, b, arm_dof);
         let mut full_tr = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof { full_tr[j] = f64::from((b[j] - a[j]).abs()); }
-        let Some((first_slot, _, _)) = self.interval_needs_split_slice_rt(c_a, scratch_c1, min_depths, &full_tr[..arm_dof], arm_dof, geom_bounds, sweep_phase)? else {
+        let Some((first_slot, _, _)) = self.interval_needs_split_slice_rt(c_a, scratch_c1, min_depths, &full_tr[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, 1.0)))? else {
             self.check_and_advance_slice_rt_ctx(scratch_c1, min_depths, endpoint_phase, start_outside)?;
             return Ok(());
         };
@@ -129,7 +158,7 @@ impl WorkspaceEvaluator<'_> {
             for j in 0..arm_dof { tr_buf[j] = full_tr[j] * dt; }
             let failing = {
                 let (s0, s1) = (&sweep_slab[i0 * n..(i0 + 1) * n], &sweep_slab[i1 * n..(i1 + 1) * n]);
-                self.interval_needs_split_slice_rt(s0, s1, min_depths, &tr_buf[..arm_dof], arm_dof, geom_bounds, sweep_phase)?
+                self.interval_needs_split_slice_rt(s0, s1, min_depths, &tr_buf[..arm_dof], arm_dof, geom_bounds, sweep_phase, Some((&linear, dt)))?
             };
             let Some((slot, d_max, min_d)) = failing else {
                 let ph = if (t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
@@ -247,6 +276,7 @@ impl WorkspaceEvaluator<'_> {
         min_depths: &k::SlotBuf,
         tr: &[f64],
         arm_dof: usize,
+        linear: Option<(&LinearStep<'_>, f64)>,
     ) -> Result<Option<(usize, f64, f64)>, WorkspaceFailure> {
         let mut geom_bounds = [0.0f64; 48];
         let mut heap_bounds = Vec::new();
@@ -256,45 +286,14 @@ impl WorkspaceEvaluator<'_> {
             heap_bounds.resize(self.num_geoms, 0.0);
             &mut heap_bounds
         };
-        for (g, b) in bounds.iter_mut().enumerate() {
-            let v = self.geom_bound(g, tr, arm_dof);
-            if !v.is_finite() {
-                return Err(WorkspaceFailure::invalid("sweep", "non-finite joint travel bound"));
-            }
-            *b = v;
-        }
-        let s0 = c0.as_slice();
-        let s1 = c1.as_slice();
-        let md = min_depths.as_slice();
-        for slot in 0..self.total_slots {
-            let l_g = if slot >= self.self_collision_slot_start {
-                let pi = slot - self.self_collision_slot_start;
-                let Some((_, _, reach)) = &self.self_pairs[pi] else {
-                    return Err(WorkspaceFailure::invalid("sweep", "invalid self-collision pair"));
-                };
-                let v: f64 = tr.iter().take(arm_dof).zip(reach).map(|(d, r)| d * r).sum();
-                if !v.is_finite() {
-                    return Err(WorkspaceFailure::invalid("sweep", "non-finite joint travel bound"));
-                }
-                v
-            } else {
-                bounds[self.slot_geom(slot)]
-            };
-            if l_g <= 0.0 {
-                continue;
-            }
-            let min_d = md[slot];
-            let allowed = if min_d <= k::WORKSPACE_EPS {
-                k::WORKSPACE_EPS
-            } else {
-                min_d + self.slot_escape_tol(slot)
-            };
-            let d_max = 0.5 * (l_g - s0[slot] - s1[slot]);
-            if d_max > allowed {
-                return Ok(Some((slot, d_max, min_d)));
-            }
-        }
-        Ok(None)
+        self.interval_needs_split_slice_rt(
+            c0.as_slice(), c1.as_slice(), min_depths.as_slice(), tr, arm_dof, bounds,
+            "sweep", linear,
+        ).map_err(|e| match e.kind {
+            WorkspaceFailureKindRt::InvalidSelfPair(_) => WorkspaceFailure::invalid("sweep", "invalid self-collision pair"),
+            WorkspaceFailureKindRt::Invalid(reason) => WorkspaceFailure::invalid("sweep", reason),
+            _ => unreachable!("interval check returns only invalid-input failures"),
+        })
     }
 
     pub(super) fn budget_failure(&self, max_budget: usize, phase: &str, slot: Option<usize>, start_outside: bool) -> WorkspaceFailure {
@@ -349,12 +348,13 @@ impl WorkspaceEvaluator<'_> {
 
         let dof = a.len().min(b.len()).min(MAX_CHAIN_JOINTS);
         let arm_dof = self.model.arm_dof().min(dof);
+        let linear = LinearStep::new(a, b, arm_dof);
         let mut full_tr = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof {
             full_tr[j] = f64::from((b[j] - a[j]).abs());
         }
         if self
-            .interval_needs_split(c_a, &c_b, min_depths, &full_tr[..arm_dof], arm_dof)
+            .interval_needs_split(c_a, &c_b, min_depths, &full_tr[..arm_dof], arm_dof, Some((&linear, 1.0)))
             .map_err(|e| (1.0, e.with_phase(sweep_phase)))?
             .is_none()
         {
@@ -372,7 +372,7 @@ impl WorkspaceEvaluator<'_> {
                 tr_buf[j] = full_tr[j] * dt;
             }
             let failing = self
-                .interval_needs_split(&c0, &c1, min_depths, &tr_buf[..arm_dof], arm_dof)
+                .interval_needs_split(&c0, &c1, min_depths, &tr_buf[..arm_dof], arm_dof, Some((&linear, dt)))
                 .map_err(|e| (t0, e.with_phase(sweep_phase)))?;
             let Some((slot, d_max, min_d)) = failing else {
                 let ph = if (t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
@@ -448,10 +448,11 @@ impl WorkspaceEvaluator<'_> {
         self.check_readonly_slice_rt_ctx(c_b.as_slice(), min_depths.as_slice(), endpoint_phase, start_outside).map_err(|e| (1.0, e))?;
         let dof = a.len().min(b.len()).min(MAX_CHAIN_JOINTS);
         let arm_dof = self.model.arm_dof().min(dof);
+        let linear = LinearStep::new(a, b, arm_dof);
         let mut full_tr = [0.0f64; MAX_CHAIN_JOINTS];
         for j in 0..arm_dof { full_tr[j] = f64::from((b[j] - a[j]).abs()); }
         let mut geom_bounds = [0.0f64; MAX_INLINE_GEOMS];
-        if self.interval_needs_split_slice_rt(c_a.as_slice(), c_b.as_slice(), min_depths.as_slice(), &full_tr[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase).map_err(|e| (1.0, e))?.is_none() {
+        if self.interval_needs_split_slice_rt(c_a.as_slice(), c_b.as_slice(), min_depths.as_slice(), &full_tr[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, 1.0))).map_err(|e| (1.0, e))?.is_none() {
             self.check_and_advance_slice_rt_ctx(c_b.as_slice(), min_depths.as_mut_slice(), endpoint_phase, start_outside).map_err(|e| (1.0, e))?;
             return Ok(c_b);
         }
@@ -461,7 +462,7 @@ impl WorkspaceEvaluator<'_> {
         loop {
             let dt = cur_t1 - cur_t0;
             for j in 0..arm_dof { tr_buf[j] = full_tr[j] * dt; }
-            let failing = self.interval_needs_split_slice_rt(c_prev.as_slice(), c_next.as_slice(), min_depths.as_slice(), &tr_buf[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase).map_err(|e| (cur_t0, e))?;
+            let failing = self.interval_needs_split_slice_rt(c_prev.as_slice(), c_next.as_slice(), min_depths.as_slice(), &tr_buf[..arm_dof], arm_dof, &mut geom_bounds, sweep_phase, Some((&linear, dt))).map_err(|e| (cur_t0, e))?;
             let Some((slot, d_max, min_d)) = failing else {
                 let ph = if (cur_t1 - 1.0).abs() < 1e-12 { endpoint_phase } else { sweep_phase };
                 self.check_and_advance_slice_rt_ctx(c_next.as_slice(), min_depths.as_mut_slice(), ph, start_outside).map_err(|e| (cur_t1, e))?;
@@ -556,7 +557,7 @@ impl WorkspaceEvaluator<'_> {
             while let Some((t0, c0, t1, c1, q1_opt)) = stack.pop() {
                 let tr = travel(t0, t1);
                 if tr.len() < arm_dof { return Err(WorkspaceFailure::invalid(phase, "short travel bound")); }
-                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c0, &c1, &min_depths, &tr, arm_dof)? else {
+                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c0, &c1, &min_depths, &tr, arm_dof, None)? else {
                     self.check_and_advance_with_start_outside(&c1, &mut min_depths, phase, start_outside)?;
                     if let Some(q1) = q1_opt { samples.push(q1); }
                     continue;
@@ -645,7 +646,7 @@ impl WorkspaceEvaluator<'_> {
             self.check_readonly_with_start_outside(&c_next, &min_depths, phase, start_outside)?;
             loop {
                 traj.travel_bound_into(cur_t0, cur_t1, &mut tr_buf[..arm_dof]);
-                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c_prev, &c_next, &min_depths, &tr_buf[..arm_dof], arm_dof)? else {
+                let Some((slot, d_max, min_d)) = self.interval_needs_split(&c_prev, &c_next, &min_depths, &tr_buf[..arm_dof], arm_dof, None)? else {
                     self.check_and_advance_with_start_outside(&c_next, &mut min_depths, phase, start_outside)?;
                     std::mem::swap(&mut c_prev, &mut c_next);
                     if sp == 0 { break; }

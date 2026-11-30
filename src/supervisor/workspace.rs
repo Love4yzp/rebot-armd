@@ -22,17 +22,18 @@ mod sweep_budget_tests {
     use super::*;
 
     #[test]
-    fn workspace_growth_tightens_both_sweep_paths_in_the_same_release() {
+    fn workspace_growth_preserves_shared_charges_and_tightens_braking_reserve() {
         let mut core = SupervisorInner::new(ArmConfig::rebot_dm());
+        assert_eq!(core.take_lead_sweep_budget(64), (16, 16));
+        assert_eq!(core.take_fallback_sweep_budget(64), (16, 16));
         let mut policy = core.config.workspace.take().unwrap();
         policy.keepout_boxes.clear();
         policy.link_capsules.clear();
         policy.check_points_end_m.resize(15, [0.0; 3]);
         core.config.camera_mount.offset_m = None;
         core.begin_release_cert_budget();
-        assert_eq!(core.take_lead_sweep_budget(64), (64, 64));
+        assert_eq!(core.take_lead_sweep_budget(64), (16, 16));
         core.record_sweep_bisections(4);
-
         core.config.workspace = Some(policy);
         assert_eq!(core.rt_workspace_caps().parity_sweep_fks, 16);
         assert_eq!(core.take_lead_sweep_budget(64), (12, 16));
@@ -40,20 +41,20 @@ mod sweep_budget_tests {
         assert_eq!(core.take_fallback_sweep_budget(64), (7, 16));
         core.record_sweep_bisections(2);
         assert_eq!(core.take_fallback_sweep_budget(64), (5, 16));
-
         let policy = core.config.workspace.as_mut().unwrap();
         policy.check_points_end_m.push([0.0; 3]);
         assert_eq!(core.rt_workspace_caps().fallback_sweep_fks, 6);
         assert_eq!(core.take_fallback_sweep_budget(64), (4, 16));
         core.config.workspace.as_mut().unwrap().check_points_end_m.pop();
         assert_eq!(core.take_fallback_sweep_budget(64), (4, 16));
-
         let mut policy = core.config.workspace.take().unwrap();
         assert_eq!(core.take_lead_sweep_budget(64), (0, 16));
         core.end_release_cert_budget();
         core.begin_release_cert_budget();
-        assert_eq!(core.take_lead_sweep_budget(64), (64, 64));
-        core.record_sweep_bisections(20);
+        assert_eq!(core.take_lead_sweep_budget(64), (16, 16));
+        core.record_sweep_bisections(16);
+        assert_eq!(core.take_fallback_sweep_budget(64), (7, 16));
+        core.record_sweep_bisections(4);
         policy.check_points_end_m.push([0.0; 3]);
         core.config.workspace = Some(policy);
         assert_eq!(core.take_lead_sweep_budget(64), (0, 16));

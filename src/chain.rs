@@ -16,6 +16,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod content_hash;
 mod geometry;
+mod halfspace;
 mod reach;
 mod recovery;
 mod sweep;
@@ -1060,7 +1061,7 @@ impl<T: Copy, const N: usize> std::ops::Deref for SmallBuf<T, N> {
 }
 
 /// Fixed pool capacity for zero-allocation adaptive linear-step subdivision on `armd-control`
-/// (`2 * MAX_KEEPOUT_EVALS_PER_TICK + 4` with `MAX_KEEPOUT_EVALS_PER_TICK = 64`).
+/// Sized to retain support for larger explicit sweep budgets in callers and tests.
 pub const RT_SWEEP_POOL_SLOTS: usize = 2 * 64 + 4;
 
 /// Maximum DFS depth for adaptive linear-step subdivision (`2^-30 < 1e-9`, so depth <= 30;

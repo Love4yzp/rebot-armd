@@ -11,7 +11,8 @@ use armd::SupervisorInner;
 fn floor_retreat(
     rt_owner: bool,
     end_points: usize,
-) -> (SupervisorInner, JitterFeedbackDriver, f32) {
+    j1_lag_rad: f32,
+) -> (SupervisorInner, JitterFeedbackDriver, [f32; 7]) {
     let start = INSPECT;
     let z = |q: &[f32]| ArmModel::REBOT_DEV_ARM.fk_f32(q).unwrap().p[2];
     let mut probe = start;
@@ -19,6 +20,9 @@ fn floor_retreat(
     let down_sign = if z(&probe) < z(&start) { 1.0 } else { -1.0 };
     let mut goal = start;
     goal[1] -= down_sign * 0.25;
+    if j1_lag_rad > 0.0 {
+        goal[0] += 0.15;
+    }
     let mut cfg = ArmConfig::rebot_dm();
     cfg.collision = None;
     cfg.power_budget = None;
@@ -71,20 +75,32 @@ fn floor_retreat(
     if rt_owner {
         inner.end_release_cert_budget();
     }
-    (inner, driver, goal[1])
+    // Apply drive lag after install so this exercises the live sweep during motion.
+    *driver.j1_lag_rad.lock().unwrap() = j1_lag_rad;
+    (inner, driver, goal)
 }
 
 #[test]
-fn floor_retreat_tracking_completes_at_the_small_workspace_cap() {
-    // The third case adds identical points to cross the RT size cutoff while exercising
-    // the historical legacy budget on identical geometry.
-    for (rt_owner, points) in [(false, 1), (true, 1), (false, 2)] {
-        let (mut inner, driver, goal) = floor_retreat(rt_owner, points);
+fn floor_retreat_tracking_completes_at_16_with_and_without_feedback_lag() {
+    for (rt_owner, points, j1_lag_rad) in [
+        (false, 1, 0.0), (true, 1, 0.0), (false, 2, 0.0), (true, 2, 0.0),
+        (false, 1, 0.070), (true, 1, 0.070),
+    ] {
+        let (mut inner, driver, goal) = floor_retreat(rt_owner, points, j1_lag_rad);
         let caps = inner.rt_workspace_caps();
         assert_eq!((caps.total_slots, caps.arm_dof), (8 + 7 * points, 6));
-        assert_eq!(caps.parity_sweep_fks, if points == 1 { 64 } else { 16 });
+        assert_eq!(caps.parity_sweep_fks, 16);
+        let floor_z = f64::from(inner.config.workspace.as_ref().unwrap().floor_z_m);
         let mut max_bisections = 0;
+        let mut lagged_below_floor = false;
+        let mut lagged_above_floor = false;
         for _ in 0..100 {
+            let prev_issued_j1 = driver.q.lock().unwrap()[0];
+            // Let the drive catch up at the goal so the action can settle.
+            if lagged_above_floor && (prev_issued_j1 - goal[0]).abs() < 1e-4 {
+                *driver.j1_lag_rad.lock().unwrap() = 0.0;
+            }
+            let active_lag = *driver.j1_lag_rad.lock().unwrap();
             if rt_owner {
                 inner.begin_release_cert_budget();
             }
@@ -92,7 +108,14 @@ fn floor_retreat_tracking_completes_at_the_small_workspace_cap() {
             if rt_owner {
                 inner.end_release_cert_budget();
             }
-            assert!(obs.fault.is_none(), "{rt_owner}: {:?}", obs.fault);
+            assert!(obs.fault.is_none(), "rt={rt_owner}, points={points}, lag={j1_lag_rad}: {:?}", obs.fault);
+            assert!((prev_issued_j1 - inner.measured_positions[0] - active_lag).abs() < 1e-6);
+            if active_lag > 0.0 {
+                assert!(inner.hardware_feedback_fresh(Duration::from_millis(100)));
+                let p = inner.config.arm_model.fk_f32(&inner.measured_positions).unwrap().p;
+                lagged_below_floor |= p[2] < floor_z;
+                lagged_above_floor |= lagged_below_floor && p[2] > floor_z + WORKSPACE_EPS;
+            }
             max_bisections = max_bisections.max(inner.tracking.last_tick_sweep_evals);
             if obs
                 .action
@@ -102,8 +125,16 @@ fn floor_retreat_tracking_completes_at_the_small_workspace_cap() {
                 break;
             }
         }
-        assert_eq!(max_bisections, 64);
+        eprintln!("floor retreat: rt={rt_owner}, slots={}, J1 lag={j1_lag_rad} rad, max bisections={max_bisections}", caps.total_slots);
+        assert!(max_bisections <= 16);
+        if j1_lag_rad > 0.0 {
+            assert!(lagged_above_floor, "measured feedback must cross the floor with lag active");
+        } else {
+            assert!(max_bisections < 16, "the no-lag floor retreat leaves shared budget available");
+        }
         assert_eq!(inner.last_action.as_ref().unwrap().state.as_str(), "done");
-        assert!((driver.q.lock().unwrap()[1] - goal).abs() < 0.002);
+        let issued = driver.q.lock().unwrap();
+        assert!((issued[0] - goal[0]).abs() < 0.002);
+        assert!((issued[1] - goal[1]).abs() < 0.002);
     }
 }
