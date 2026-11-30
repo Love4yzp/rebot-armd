@@ -273,7 +273,7 @@ pub async fn materialize_seed(setup: &SessionSetup) -> MaterializedSeed {
     }
 
     let mut env = HashMap::new();
-    env.insert("ARMD_RT_OWNER".into(), "legacy".into());
+    env.insert("ARMD_RT_OWNER".into(), "executor".into());
     env.insert("ARMD_KEEPOUT".into(), keepout_path.to_string_lossy().into());
     env.insert("ARMD_COLLISION".into(), collision_path.to_string_lossy().into());
     env.insert("ARMD_GRIPPER_CALIB".into(), gripper_calib_path.to_string_lossy().into());
