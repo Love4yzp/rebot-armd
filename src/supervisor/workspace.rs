@@ -17,6 +17,50 @@ use super::*;
 /// leaves the endpoint deeper than the live start is refused (`WORKSPACE_VIOLATION`).
 pub const MEASURED_START_DRIFT_TOL_RAD: f32 = 0.020;
 
+#[cfg(test)]
+mod sweep_budget_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_growth_tightens_both_sweep_paths_in_the_same_release() {
+        let mut core = SupervisorInner::new(ArmConfig::rebot_dm());
+        let mut policy = core.config.workspace.take().unwrap();
+        policy.keepout_boxes.clear();
+        policy.link_capsules.clear();
+        policy.check_points_end_m.resize(15, [0.0; 3]);
+        core.config.camera_mount.offset_m = None;
+        core.begin_release_cert_budget();
+        assert_eq!(core.take_lead_sweep_budget(64), (64, 64));
+        core.record_sweep_bisections(4);
+
+        core.config.workspace = Some(policy);
+        assert_eq!(core.rt_workspace_caps().parity_sweep_fks, 16);
+        assert_eq!(core.take_lead_sweep_budget(64), (12, 16));
+        core.record_sweep_bisections(12);
+        assert_eq!(core.take_fallback_sweep_budget(64), (7, 16));
+        core.record_sweep_bisections(2);
+        assert_eq!(core.take_fallback_sweep_budget(64), (5, 16));
+
+        let policy = core.config.workspace.as_mut().unwrap();
+        policy.check_points_end_m.push([0.0; 3]);
+        assert_eq!(core.rt_workspace_caps().fallback_sweep_fks, 6);
+        assert_eq!(core.take_fallback_sweep_budget(64), (4, 16));
+        core.config.workspace.as_mut().unwrap().check_points_end_m.pop();
+        assert_eq!(core.take_fallback_sweep_budget(64), (4, 16));
+
+        let mut policy = core.config.workspace.take().unwrap();
+        assert_eq!(core.take_lead_sweep_budget(64), (0, 16));
+        core.end_release_cert_budget();
+        core.begin_release_cert_budget();
+        assert_eq!(core.take_lead_sweep_budget(64), (64, 64));
+        core.record_sweep_bisections(20);
+        policy.check_points_end_m.push([0.0; 3]);
+        core.config.workspace = Some(policy);
+        assert_eq!(core.take_lead_sweep_budget(64), (0, 16));
+        assert_eq!(core.take_fallback_sweep_budget(64), (2, 16));
+    }
+}
+
 /// Outcome of install-time measured-start drift and terminal-progress verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeasuredStartFenceErr {
@@ -863,12 +907,12 @@ impl SupervisorInner {
     }
 
     #[inline]
-    pub(crate) fn take_lead_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+    pub(crate) fn take_lead_sweep_budget(&mut self, caller_budget: usize) -> (usize, usize) {
         let (available, cap) = if self.tracking.release_cert_active {
-            let b = &self.tracking.release_cert_budget;
+            let b = self.tighten_release_sweep_budget();
             (usize::from(b.shared_sweep_rem), usize::from(b.parity_sweep_fks))
         } else {
-            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            let cap = MAX_KEEPOUT_EVALS_PER_TICK;
             (cap, cap)
         };
         (available.min(caller_budget), cap)
@@ -876,16 +920,24 @@ impl SupervisorInner {
 
     /// Braking draws from the same bisection pool, with a reserve available only to fallback.
     #[inline]
-    pub(crate) fn take_fallback_sweep_budget(&self, caller_budget: usize) -> (usize, usize) {
+    pub(crate) fn take_fallback_sweep_budget(&mut self, caller_budget: usize) -> (usize, usize) {
         if self.tracking.release_cert_active {
-            let b = &self.tracking.release_cert_budget;
+            let b = self.tighten_release_sweep_budget();
             let cap = usize::from(b.parity_sweep_fks);
             let available = usize::from(b.shared_sweep_rem) + usize::from(b.fallback_reserve_rem);
             (available.min(cap), cap)
         } else {
-            let cap = self.rt_workspace_caps().parity_sweep_fks;
+            let cap = MAX_KEEPOUT_EVALS_PER_TICK;
             (caller_budget.min(cap), cap)
         }
+    }
+
+    #[inline]
+    fn tighten_release_sweep_budget(&mut self) -> &crate::chain::RtReleaseWsBudget {
+        let caps = self.rt_workspace_caps();
+        let budget = &mut self.tracking.release_cert_budget;
+        budget.tighten_sweep_caps(caps);
+        budget
     }
 
     #[inline]

@@ -1677,7 +1677,7 @@ impl crate::supervisor::SupervisorInner {
         let caps = self.rt_workspace_caps();
         let mut cert_budget = crate::chain::RtCertBudget::for_cells(caps.lead_cert_cells, caps.total_slots, caps.arm_dof);
         let out = match self.compute_position_lead_output_inline_with_bufs(
-            dt, jt, false, active_limits, budget, caps.parity_sweep_fks, &mut cert_budget, &mut bufs,
+            dt, jt, false, active_limits, budget, crate::supervisor::MAX_KEEPOUT_EVALS_PER_TICK, &mut cert_budget, &mut bufs,
         ) {
             Ok(out) => out,
             Err(err) => return Err(self.tracking_reject_rt_to_alloc(err, &mut bufs)),

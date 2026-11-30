@@ -355,7 +355,7 @@ pub struct RtWorkspaceCaps {
     pub lead_cert_cells: usize,
     /// Zero certificate cells for braking fallback, which uses the legacy sweep.
     pub fallback_cert_cells: usize,
-    /// Shared bisection FK cap: 16 at every workspace size.
+    /// Shared bisection FK cap: 64 for small six-axis workspaces, 16 otherwise.
     pub parity_sweep_fks: usize,
     /// The full parity budget available to servo or lead before braking.
     pub lead_sweep_fks: usize,
@@ -378,7 +378,9 @@ impl RtWorkspaceCaps {
     /// Derives all per-release RT workspace caps deterministically from `(total_slots, arm_dof)`.
     pub const fn derive(total_slots: usize, arm_dof: usize) -> Self {
         let dof = if arm_dof == 0 { 1 } else { arm_dof };
-        let parity_sweep_fks = 16;
+        // A floor-only retreat can need 64 splits even with very few slots.
+        // Keep that budget for small chains without increasing the shipped profiles' cap.
+        let parity_sweep_fks = if total_slots <= 16 && dof <= 6 { 64 } else { 16 };
         let fallback_sweep_fks = if total_slots <= 119 { 7 } else { 6 };
         Self {
             total_slots,
@@ -426,6 +428,19 @@ impl RtReleaseWsBudget {
             fallback_reserve_rem: cap_u16(caps.fallback_sweep_fks),
             sweep_used: 0,
         }
+    }
+
+    /// A policy commit can lower the ceilings during a release. The derived
+    /// (shared, reserve) pairs are (64, 7), (16, 7), and (16, 6).
+    /// Keep prior charges and defer any increase until the next release.
+    pub(crate) fn tighten_sweep_caps(&mut self, caps: RtWorkspaceCaps) {
+        let reduction = self.parity_sweep_fks.saturating_sub(caps.parity_sweep_fks as u16);
+        self.parity_sweep_fks -= reduction;
+        self.shared_sweep_rem = self.shared_sweep_rem.saturating_sub(reduction);
+        let shared_used = self.parity_sweep_fks - self.shared_sweep_rem;
+        let reserve_used = self.sweep_used.saturating_sub(shared_used);
+        let reserve_available = (caps.fallback_sweep_fks as u16).saturating_sub(reserve_used);
+        self.fallback_reserve_rem = self.fallback_reserve_rem.min(reserve_available);
     }
 
     #[inline]

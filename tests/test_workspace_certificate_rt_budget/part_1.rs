@@ -656,14 +656,15 @@ fn t3_rt_outside_start_admits_steps_within_shared_sweep_cap() {
 }
 
 #[test]
-fn r4_sweep_caps_allow_16_bisections_for_each_workspace_size() {
-    for (slots, dof, reserve) in [
-        (14, 6, 7), (119, 6, 7), (135, 6, 6), (135, 8, 6), (183, 6, 6),
-        (256, 8, 6), (576, 6, 6), (1216, 8, 6),
+fn sweep_caps_preserve_retreat_on_small_chains_and_bound_production_sizes() {
+    for (slots, dof, shared, reserve) in [
+        (15, 6, 64, 7), (16, 6, 64, 7), (17, 6, 16, 7), (16, 7, 16, 7),
+        (119, 6, 16, 7), (135, 6, 16, 6), (135, 8, 16, 6), (183, 6, 16, 6),
+        (256, 8, 16, 6), (576, 6, 16, 6), (1216, 8, 16, 6),
     ] {
         let caps = RtWorkspaceCaps::derive(slots, dof);
-        assert_eq!(caps.parity_sweep_fks, 16, "bisections at {slots}×{dof}");
-        assert_eq!(caps.lead_sweep_fks, 16, "shared sweep at {slots}×{dof}");
+        assert_eq!(caps.parity_sweep_fks, shared, "bisections at {slots}×{dof}");
+        assert_eq!(caps.lead_sweep_fks, shared, "shared sweep at {slots}×{dof}");
         assert_eq!(caps.fallback_sweep_fks, reserve, "braking reserve at {slots}×{dof}");
         assert_eq!(
             (caps.bridge_cells, caps.lead_cert_cells, caps.fallback_cert_cells),
