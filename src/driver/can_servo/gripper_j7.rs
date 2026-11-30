@@ -552,6 +552,11 @@ pub(in crate::driver) trait DamiaoTxKind {
     fn pos_force_token(&self) -> Option<&pos_force_emitter::PosForceSendToken> {
         None
     }
+    fn safe_hold_release_permit(
+        &self,
+    ) -> Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>> {
+        None
+    }
 }
 
 impl DamiaoTxKind for TxKind {

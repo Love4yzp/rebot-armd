@@ -1,9 +1,10 @@
-use super::{KEEPALIVE, SendGate, SimArmDriver, send_nonblocking};
+use super::{DISABLE_CONFIRM_TIMEOUT, KEEPALIVE, SendGate, SimArmDriver, require_torque_send, send_nonblocking};
+use crate::driver::handshake::Deadline;
 use crate::driver::rt_contract::{
     AxisProbe, ExemptTxBound, ExemptTxClass, IoUnit, ProbeReport, ReleaseIo, ReleaseIoUsed,
     RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
 };
-use crate::driver::{ArmDriver, ArmDriverError, JointTarget};
+use crate::driver::{ArmDriver, ArmDriverError, JointTarget, TorqueOutcome, TorqueProgress};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::torque::MotorWriteOutcome;
 use std::sync::atomic::Ordering;
@@ -36,6 +37,7 @@ impl SimArmDriver {
         &mut self,
         gate: SendGate,
         poll: Option<FeedbackPoll>,
+        release_estop: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
     ) -> Result<MotorWriteOutcome, ArmDriverError> {
         if (self.writer.is_rt() || self.release.is_some()) && !self.writer.owner_ready() {
             return Err(ArmDriverError::TxDeferred { pending: 1 });
@@ -116,10 +118,6 @@ impl SimArmDriver {
             }
         }
 
-        #[cfg(feature = "testing")]
-        {
-            self.test_owner_send_attempts += 1;
-        }
         let bytes = if command {
             &self.tx_buf
         } else {
@@ -129,16 +127,70 @@ impl SimArmDriver {
         if let Some(hook) = self.at_socket_send_hook.as_ref() {
             hook();
         }
-        #[cfg(any(test, feature = "testing"))]
-        let outcome = self.test_next_datagram_outcome.take()
-            .unwrap_or_else(|| send_nonblocking(&self.socket, bytes));
-        #[cfg(not(any(test, feature = "testing")))]
-        let outcome = send_nonblocking(&self.socket, bytes);
+        #[allow(unused_mut)]
+        let mut transmit = || {
+            #[cfg(any(test, feature = "testing"))]
+            let outcome = self.test_next_datagram_outcome.take()
+                .unwrap_or_else(|| send_nonblocking(&self.socket, bytes));
+            #[cfg(not(any(test, feature = "testing")))]
+            let outcome = send_nonblocking(&self.socket, bytes);
+            outcome
+        };
+        let outcome = match release_estop {
+            Some(estop) => crate::driver::release_submission::submit(estop, transmit, |outcome| {
+                *outcome == MotorWriteOutcome::Deferred
+            })?,
+            None => transmit(),
+        };
+        if release_estop.is_some() && outcome != MotorWriteOutcome::Deferred {
+            self.safe_hold_release_affected = axis_mask(self.dof);
+        }
+        #[cfg(feature = "testing")]
+        {
+            self.test_owner_send_attempts += 1;
+        }
         self.last_send_ms.store(
             sent_at.duration_since(self.epoch).as_millis() as u64,
             Ordering::Relaxed,
         );
         Ok(outcome)
+    }
+
+    pub(super) fn service_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        let now = self.clock_now();
+        if !estop.release_dispatching() {
+            if now >= deadline {
+                return Ok(TorqueProgress::Pending { wake: now });
+            }
+            let gate = SendGate::DisableRequested { started_at };
+            let result = self.send_ref(false, false, Some(false), gate, None, Some(estop))
+                .and_then(|(_, outcome)| require_torque_send(outcome));
+            match result {
+                Err(ArmDriverError::TxDeferred { .. }) => {
+                    return Ok(TorqueProgress::Pending { wake: now });
+                }
+                result => result?,
+            }
+            self.enable_requested = false;
+            self.torque_hs = Some((false, Deadline::after(now, DISABLE_CONFIRM_TIMEOUT)));
+        }
+        let Some((false, confirm)) = self.torque_hs else {
+            return Err(ArmDriverError::ProtocolStatic("SAFE-HOLD disable delivery is uncertain"));
+        };
+        if self.acked(false, confirm) {
+            self.torque_hs = None;
+            self.modes.fill(crate::driver::JointMode::Position);
+            return Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
+        }
+        if confirm.passed(now) {
+            return Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed));
+        }
+        Ok(TorqueProgress::Pending { wake: confirm.at })
     }
 
     fn release_tx_allowance_exhausted(&self) -> bool {
@@ -154,7 +206,7 @@ impl SimArmDriver {
         if elapsed_ms.saturating_sub(self.last_send_ms.load(Ordering::Relaxed))
             >= KEEPALIVE.as_millis() as u64
             && matches!(
-                self.submit_owner_datagram(SendGate::Target, Some(poll)),
+                self.submit_owner_datagram(SendGate::Target, Some(poll), None),
                 Ok(MotorWriteOutcome::Sent)
             )
         {

@@ -254,6 +254,28 @@ impl ArmDriver for ZeroOffsetDriver {
     fn begin_disable_torque_budgeted(&mut self, kind: DisableKind, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
         self.inner.begin_disable_torque_budgeted(kind, max_rx_frames)
     }
+    fn safe_hold_release_affected_mask(&self) -> u64 {
+        self.inner.safe_hold_release_affected_mask()
+    }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.inner.begin_safe_hold_release(estop, started_at, deadline)
+    }
+
+    fn poll_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.inner.poll_safe_hold_release(estop, started_at, deadline)
+    }
+
     fn begin_client_park_disable(
         &mut self,
         max_rx_frames: Option<u16>,

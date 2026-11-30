@@ -406,6 +406,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         now.saturating_duration_since(t0) >= DAMIAO_RX_PASS || self.rx_deadline.is_some_and(|d| now >= d)
     }
 
+    fn note_ambiguous_disable_feedback(&mut self, axis: usize) {
+        if self.mit_expiry_recovery_active && axis < MAX_MODE_JOINTS {
+            self.mit_expiry_axes[axis].observe_untimestamped_feedback();
+        }
+        if let Some(Some(proof)) = self.safe_hold_release_axes.get_mut(axis) {
+            proof.observe_untimestamped_feedback();
+        }
+    }
+
     /// Decode one received CAN frame into the driver's feedback cache and, when
     /// `record_register_replies` is true, into the register reply buffers.
     pub(in crate::driver::can_servo) fn process_rx_frame(&mut self, frame: &CanFrame, record_register_replies: bool, rx_time: Option<CanRxTime>) {
@@ -574,6 +583,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 // Host dequeue time never counts: require a kernel/transport receive timestamp,
                 // and reject future-dated timestamps completely (never clamp).
                 let Some(rx_t) = rx_time else {
+                    self.note_ambiguous_disable_feedback(idx);
                     if self.awaiting_rx_boundary {
                         return;
                     }
@@ -606,15 +616,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     Ok(mapped) => mapped,
                     Err(reject) => {
                         self.last_nondisarm_evidence_seq[idx] = self.rx_seq;
+                        self.note_ambiguous_disable_feedback(idx);
                         if self.awaiting_rx_boundary {
                             return;
                         }
                         self.rest_pose_window[idx].reset();
                         if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
                             self.whole_arm_rest_window.reset();
-                        }
-                        if self.mit_expiry_recovery_active && idx < MAX_MODE_JOINTS {
-                            self.mit_expiry_axes[idx].observe_untimestamped_feedback();
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
@@ -650,6 +658,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 if boundary_check == RestBoundaryCheck::OffsetDrifted {
                     self.last_nondisarm_evidence_seq[idx] = self.rx_seq;
+                    self.note_ambiguous_disable_feedback(idx);
                 } else {
                     self.observe_startup_status(
                         idx, rx_at, decode_now, decode_offset_ns, feedback.state_or_error, feedback.position,
@@ -662,9 +671,6 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     self.rest_pose_window[idx].reset();
                     if self.rest_envelope.is_some_and(|e| e.is_arm_joint(idx)) {
                         self.whole_arm_rest_window.reset();
-                    }
-                    if self.mit_expiry_recovery_active && idx < MAX_MODE_JOINTS {
-                        self.mit_expiry_axes[idx].observe_untimestamped_feedback();
                     }
                     let (cur_rx, cur_off) = self.capture_rx_clock_sample(decode_now);
                     self.rest_pose_boundary[idx] = Some(RestPoseBoundary {
@@ -723,6 +729,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 self.feedback_seq[idx] = self.feedback_seq[idx].wrapping_add(1);
                 if self.mit_expiry_recovery_active && idx < MAX_MODE_JOINTS {
                     self.mit_expiry_axes[idx].observe_feedback(rx_at);
+                }
+                if let Some(Some(proof)) = self.safe_hold_release_axes.get_mut(idx) {
+                    proof.observe_feedback(rx_at);
                 }
                 self.feedback_queue_bound[idx] = queue_bound;
                 self.last_feedback_seq[idx] = seq;

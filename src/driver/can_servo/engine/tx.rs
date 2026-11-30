@@ -5,7 +5,25 @@ use std::time::{Duration, Instant};
 use crate::driver::*;
 use crate::driver::can_servo::*;
 use crate::protocol::damiao;
+use crate::rt_core::urgent::SafeHoldReleasePermit;
 use crate::transport::{CanFrame, CanTransport, TransportError};
+
+struct SafeHoldReleaseTx<'a> {
+    started_at: Instant,
+    permit: &'a SafeHoldReleasePermit<'a>,
+}
+
+impl DamiaoTxKind for SafeHoldReleaseTx<'_> {
+    fn tx_kind(&self) -> TxKind {
+        TxKind::DisableRequested {
+            started_at: self.started_at,
+        }
+    }
+
+    fn safe_hold_release_permit(&self) -> Option<&SafeHoldReleasePermit<'_>> {
+        Some(self.permit)
+    }
+}
 
 impl<C: CanTransport> DamiaoArmDriver<C> {
     /// Single choke point for EVERY Damiao CAN transmit (including safety disable and
@@ -222,6 +240,25 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
     }
 
+    pub(in crate::driver::can_servo) fn send_safe_hold_release(
+        &mut self,
+        axis: usize,
+        started_at: Instant,
+        deadline: Instant,
+        permit: &SafeHoldReleasePermit<'_>,
+    ) -> Result<(CanFrame, u64, Instant, Option<i128>), TxRefusal> {
+        self.send(
+            SafeHoldReleaseTx { started_at, permit },
+            None,
+            Some(Deadline { at: deadline }),
+            false,
+            ContinuityBypass::None,
+            None,
+            &mut None,
+            |driver| Some(damiao::build_disable_frame(driver.motor_ids[axis])),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::driver) fn send(
         &mut self,
@@ -235,6 +272,15 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         build: impl FnOnce(&Self) -> Option<CanFrame>,
     ) -> Result<(CanFrame, u64, Instant, Option<i128>), TxRefusal> {
         let tx_kind = kind.tx_kind();
+        let release = kind.safe_hold_release_permit();
+        let stop_gate = |driver: &Self, kind| {
+            if release.is_some_and(|estop| estop.release_dispatching()) {
+                driver.check_stopped_disable_rest()?;
+                Ok(driver.is_stop_latched())
+            } else {
+                driver.stop_gate_for_kind(kind)
+            }
+        };
         let effective_bypass = continuity_bypass.for_tx_kind(tx_kind);
         #[cfg(not(target_arch = "wasm32"))]
         let mut built_frame_for_shadow: Option<CanFrame> = None;
@@ -273,7 +319,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             }
 
             // 3. Stop gate and lease fence by TxKind (stop/hold-class and Disable are lease-exempt).
-            let latched_before = match self.stop_gate_for_kind(kind) {
+            let latched_before = match stop_gate(self, kind) {
                 Ok(v) => v,
                 Err(e) => break 'send_body Err(e),
             };
@@ -313,7 +359,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             // 5. Re-read physical stop latch, pending gate, stop-generation stamp, lease fence,
             //    MIT fence, position-force submission freshness, deadline, and tick TX cutoff AFTER
             //    `build`, immediately before `can.transmit` (host submission boundary).
-            let latched_after = match self.stop_gate_for_kind(kind) {
+            let latched_after = match stop_gate(self, kind) {
                 Ok(v) => v,
                 Err(e) => break 'send_body Err(e),
             };
@@ -475,7 +521,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             if let Some(ref hook) = self.before_final_tx_gate_hook {
                 hook(&frame);
             }
-            let latched_final = match self.stop_gate_for_kind(kind) {
+            let latched_final = match stop_gate(self, kind) {
                 Ok(v) => v,
                 Err(e) => break 'send_body Err(e),
             };
@@ -522,7 +568,16 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
                 self.record_tx_pass_attempt();
             }
-            let res = self.can.transmit(&frame);
+            let mut transmit = || self.can.transmit(&frame);
+            let res = if let Some(permit) = release {
+                match crate::driver::release_submission::submit_transport(permit, transmit) {
+                    Ok(result) => result,
+                    Err(ArmDriverError::TxDeferred { .. }) => break 'send_body Err(TxRefusal::Deferred),
+                    Err(_) => break 'send_body Err(TxRefusal::StopInhibited),
+                }
+            } else {
+                transmit()
+            };
             if frame.id == 0x7FF && frame.dlc == 8 && frame.data[2] == 0xCC {
                 let motor = u16::from_le_bytes([frame.data[0], frame.data[1]]);
                 self.record_status_query_attempt(motor, (tx_seq_mark, tx_started_mark),

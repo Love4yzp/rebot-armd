@@ -15,6 +15,7 @@ pub mod ext;
 pub mod zero_offset;
 pub mod handshake;
 pub mod rt_contract;
+pub(crate) mod release_submission;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtWriterState {
@@ -925,6 +926,31 @@ pub trait ArmDriver: Send {
     ) -> Result<TorqueProgress, ArmDriverError> {
         let _ = kind;
         self.begin_torque_budgeted(false, max_rx_frames)
+    }
+
+    /// Axes whose SAFE-HOLD Release disable was submitted or may have been delivered.
+    /// A refused authorization or definitely zero-write attempt contributes no axes.
+    fn safe_hold_release_affected_mask(&self) -> u64 { 0 }
+
+    /// Starts or retries verified-rest disable on the detached SAFE-HOLD writer.
+    /// Implementations authorize the first submission at their transport boundary.
+    fn begin_safe_hold_release(
+        &mut self,
+        _estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        _started_at: Instant,
+        _deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        Err(ArmDriverError::ProtocolStatic("adapter cannot release from SAFE-HOLD"))
+    }
+
+    /// Continues the same request, using evidence collected by the SAFE-HOLD intake.
+    fn poll_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.begin_safe_hold_release(estop, started_at, deadline)
     }
 
     /// Starts a client-initiated park disable routed through the single `DisableRequested`

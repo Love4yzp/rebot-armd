@@ -207,6 +207,14 @@ macro_rules! memory_rt_ext {
 
 pub use crate::memory_rt_ext;
 
+/// Lets a simulated transport in an integration test use the same first-submission gate.
+pub fn submit_release_for_testing<T>(
+    estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+    submit: impl FnOnce() -> T,
+) -> Result<T, crate::driver::ArmDriverError> {
+    crate::driver::release_submission::submit(estop, submit, |_| false)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

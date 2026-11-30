@@ -181,6 +181,10 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         if self.since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
             return Err(ArmDriverError::DisableRequestExpired);
         }
+        self.check_disable_rest()
+    }
+
+    fn check_disable_rest(&self) -> Result<(), ArmDriverError> {
         let gate_status = if self.motor_zero_scalar_disable {
             self.evaluate_scalar_rest_pose_gate()
         } else {
@@ -1125,6 +1129,33 @@ impl<C: CanTransport> ArmDriver for RobStrideArmDriver<C> {
     fn begin_disable_torque(&mut self, kind: DisableKind) -> Result<TorqueProgress, ArmDriverError> {
         self.disable_torque_with_drain(kind, None)
             .map(|()| TorqueProgress::Done(TorqueOutcome::Unconfirmed))
+    }
+
+    fn safe_hold_release_affected_mask(&self) -> u64 {
+        self.rt.safe_hold_release_affected
+    }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if !self.rt_active() || self.now() >= deadline {
+            return Ok(TorqueProgress::Pending { wake: self.now() });
+        }
+        match self.rt_disable_with_release(DisableKind::DisableRequested { started_at }, 0, None, Some(estop)) {
+            Err(ArmDriverError::Transport(error)) if error.is_tx_backpressure() => {
+                Ok(TorqueProgress::Pending { wake: self.now() })
+            }
+            Err(ArmDriverError::TxDeferred { .. }) => {
+                Ok(TorqueProgress::Pending { wake: self.now() })
+            }
+            Err(ArmDriverError::TorqueOffWouldDrop) if estop.release_dispatching() => {
+                Ok(TorqueProgress::Pending { wake: self.now() })
+            }
+            result => result,
+        }
     }
 
     fn begin_disable_torque_budgeted(

@@ -210,6 +210,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if let Some(rx_dl) = self.rx_deadline {
             effective_deadline = Some(effective_deadline.map_or(rx_dl, |d| d.min(rx_dl)));
         }
+        let record_register_replies = self.safe_hold_release_active();
         let mut frames = 0usize;
         let mut drained = Ok(false);
         while frames < limit {
@@ -220,7 +221,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             match self.receive_with_rx_time_timed() {
                 Ok((frame, rx_time)) => {
                     frames += 1;
-                    self.process_rx_frame(&frame, false, rx_time);
+                    self.process_rx_frame(&frame, record_register_replies, rx_time);
                 }
                 Err(TransportError::Timeout) | Err(TransportError::WouldBlock) => {
                     self.mark_rx_empty(attempt);

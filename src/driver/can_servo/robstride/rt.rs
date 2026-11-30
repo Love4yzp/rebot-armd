@@ -36,6 +36,7 @@ pub(super) struct ReleaseState {
     hold_cycle_mask: u64,
     // A protective disable owns its targets even if the first submission is congested.
     protective_mask: u64,
+    pub(super) safe_hold_release_affected: u64,
     requested_disable: Option<RequestedDisable>,
     pub(super) enable: Option<((u64, u64), usize)>,
     torque_tx_seq: u64,
@@ -56,6 +57,7 @@ impl ReleaseState {
             debt: vec![None; dof],
             hold_cycle_mask: 0,
             protective_mask: 0,
+            safe_hold_release_affected: 0,
             requested_disable: None,
             enable: None,
             torque_tx_seq: 0,
@@ -138,6 +140,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
     }
 
     fn rt_authorize(&self, output: Output) -> Result<(), ArmDriverError> {
+        self.rt_authorize_with_release(output, None)
+    }
+
+    fn rt_authorize_with_release(
+        &self,
+        output: Output,
+        release: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
+    ) -> Result<(), ArmDriverError> {
         match output {
             Output::Motion(stamp) => self.strict_stop_check(Some(stamp)),
             Output::Hold(stamp) => crate::driver::common::stop::check_stop(
@@ -151,14 +161,24 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
                 }
 
                 if let DisableKind::DisableRequested { started_at } = kind {
-                    self.check_disable_requested(started_at)?;
-                    crate::driver::common::stop::check_stop(
-                        || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
-                        Some(stamp),
-                        || self.current_stop_stamp(),
-                    )?;
+                    if release.is_some_and(|estop| estop.release_dispatching()) {
+                        self.check_disable_rest()?;
+                    } else {
+                        self.check_disable_requested(started_at)?;
+                    }
+                    if release.is_none() {
+                        crate::driver::common::stop::check_stop(
+                            || self.estop_gate.as_ref().is_some_and(|g| g.pending()),
+                            Some(stamp),
+                            || self.current_stop_stamp(),
+                        )?;
+                    }
                     if self.tx_release_deadline.is_some_and(|dl| self.now() >= dl) {
-                        return Err(TransportError::Timeout.into());
+                        return Err(if release.is_some() {
+                            ArmDriverError::TxDeferred { pending: 1 }
+                        } else {
+                            TransportError::Timeout.into()
+                        });
                     }
                 }
                 Ok(())
@@ -172,7 +192,17 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         axis: usize,
         output: Output,
     ) -> Result<bool, ArmDriverError> {
-        self.rt_authorize(output)?;
+        self.rt_submit_with_release(frame, axis, output, None)
+    }
+
+    fn rt_submit_with_release(
+        &mut self,
+        frame: &CanFrame,
+        axis: usize,
+        output: Output,
+        release: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
+    ) -> Result<bool, ArmDriverError> {
+        self.rt_authorize_with_release(output, release)?;
         let Some(io) = self.rt.io else {
             return Err(ArmDriverError::ProtocolStatic("no active RT release"));
         };
@@ -194,9 +224,16 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         }
 
         // Recheck after allowance and any backend recovery work.
-        self.rt_authorize(output)?;
+        self.rt_authorize_with_release(output, release)?;
         if !protective && self.now() >= io.tx_cutoff {
             return Ok(false);
+        }
+        let result = match release {
+            Some(estop) => crate::driver::release_submission::submit_transport(estop, || self.can.transmit(frame))?,
+            None => self.can.transmit(frame),
+        };
+        if release.is_some() && !result.as_ref().is_err_and(TransportError::is_tx_backpressure) {
+            self.rt.safe_hold_release_affected |= 1 << axis;
         }
         {
             self.rt.torque_tx_seq = self.rt.torque_tx_seq.saturating_add(1);
@@ -207,7 +244,7 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         }
         self.rt.used.tx += 1;
         self.rt.protective_attempts += u16::from(protective);
-        match self.can.transmit(frame) {
+        match result {
             Ok(()) => Ok(true),
             Err(TransportError::WouldBlock | TransportError::NoBufferSpace) => Ok(false),
             Err(err) => Err(err.into()),
@@ -390,6 +427,16 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
         rx: u16,
         park: Option<Option<u64>>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_disable_with_release(kind, rx, park, None)
+    }
+
+    pub(super) fn rt_disable_with_release(
+        &mut self,
+        kind: DisableKind,
+        rx: u16,
+        park: Option<Option<u64>>,
+        release: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
         self.rt.enable = None;
         let (estop, current) = self.current_stop_stamp();
         let stamp = (estop, park.flatten().unwrap_or(current));
@@ -420,14 +467,14 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             stamp: request.stamp,
             park: park.is_some(),
         };
-        self.rt_authorize(output)?;
+        self.rt_authorize_with_release(output, release)?;
         for axis in 0..self.motor_ids.len() {
             let bit = 1 << axis;
             if request.dispatched & bit != 0 {
                 continue;
             }
             let frame = self.rt_torque_frame(axis, false);
-            if !self.rt_submit(&frame, axis, output)? {
+            if !self.rt_submit_with_release(&frame, axis, output, release)? {
                 return Err(TransportError::WouldBlock.into());
             }
             request.dispatched |= bit;
@@ -435,7 +482,9 @@ impl<C: CanTransport> RobStrideArmDriver<C> {
             self.disable_dispatched_mask |= bit;
             self.rt.debt[axis] = None;
         }
-        self.rt_authorize(output)?;
+        if release.is_none() {
+            self.rt_authorize(output)?;
+        }
         self.rt.protective_mask = 0;
         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }

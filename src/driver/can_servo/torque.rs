@@ -638,6 +638,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if self.now().saturating_duration_since(started_at) >= STOPPED_DISABLE_REQUEST_LIFETIME {
             return Err(TxRefusal::DisableRequestExpired);
         }
+        self.check_stopped_disable_rest()
+    }
+
+    pub(in crate::driver::can_servo) fn check_stopped_disable_rest(&self) -> Result<(), TxRefusal> {
         if self.motor_zero_scalar_disable {
             return match self.evaluate_scalar_rest_pose_gate() {
                 RestPoseGateStatus::Confirmed => Ok(()),

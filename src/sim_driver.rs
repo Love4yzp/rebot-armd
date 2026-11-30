@@ -218,6 +218,7 @@ pub struct SimArmDriver {
     /// Optional RT release cutoff deadline enforced right before UDP submission.
     tx_release_deadline: Option<Instant>,
     release: Option<Release>,
+    safe_hold_release_affected: u64,
     startup_hold_modes: [Option<JointMode>; crate::rt_core::mailbox::MAX_DOF],
     startup_hold_tx: Option<startup_probe::HoldTx>,
     startup_hold_tracking: bool,
@@ -348,6 +349,7 @@ impl SimArmDriver {
             stopped_disable_gate: None,
             tx_release_deadline: None,
             release: None,
+            safe_hold_release_affected: 0,
             startup_hold_modes: [None; crate::rt_core::mailbox::MAX_DOF],
             startup_hold_tx: None,
             startup_hold_tracking: false,
@@ -570,6 +572,7 @@ impl SimArmDriver {
         enable: Option<bool>,
         gate: SendGate,
         expected_stamp: Option<(u64, u64)>,
+        release: Option<&crate::rt_core::urgent::SafeHoldReleasePermit<'_>>,
     ) -> Result<(u64, MotorWriteOutcome), ArmDriverError> {
         let (stamp, _, incompatible) = self.rx_metadata();
         if incompatible {
@@ -616,7 +619,7 @@ impl SimArmDriver {
             self.startup_hold_tx = None;
             Instant::now()
         });
-        let send_outcome = self.submit_owner_datagram(gate, None)?;
+        let send_outcome = self.submit_owner_datagram(gate, None, release)?;
         if let Some(at) = hold_sent_at {
             self.startup_hold_tx = (send_outcome == MotorWriteOutcome::Sent).then(|| {
                 startup_probe::HoldTx::new(next_seq, at, &self.cmd_hold_targets)
@@ -741,7 +744,7 @@ impl SimArmDriver {
                 },
             })
         }));
-        let outcome = match self.send_ref(false, true, None, SendGate::Target, Some(start_stamp)) {
+        let outcome = match self.send_ref(false, true, None, SendGate::Target, Some(start_stamp), None) {
             Ok((_, outcome)) => outcome,
             Err(ArmDriverError::TxDeferred { .. }) => MotorWriteOutcome::Deferred,
             Err(err) => return Err(err),
@@ -787,7 +790,7 @@ impl SimArmDriver {
         }));
         // Target packets omit `enable` so they preserve the peer's torque state; torque changes
         // go exclusively through explicit enable/disable commands (`begin_torque`).
-        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp))
+        self.send_ref(true, false, None, SendGate::Target, Some(start_stamp), None)
     }
 
     /// Refreshes the owner-local coherent snapshot from the receiver cache. In RT mode uses
@@ -1284,7 +1287,7 @@ impl ArmDriver for SimArmDriver {
             }
             let start_stamp = self.current_stop_stamp();
             self.enable_estop_inhibited()?;
-            let (_, outcome) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp))?;
+            let (_, outcome) = self.send_ref(false, false, Some(true), SendGate::Enable, Some(start_stamp), None)?;
             require_torque_send(outcome)?;
             self.enable_requested = true;
             let now = self.clock_now();
@@ -1306,13 +1309,24 @@ impl ArmDriver for SimArmDriver {
                 SendGate::DisableProtective { reason }
             }
         };
-        let (_, outcome) = self.send_ref(false, false, Some(false), gate, None)?;
+        let (_, outcome) = self.send_ref(false, false, Some(false), gate, None, None)?;
         self.enable_requested = false;
         self.torque_hs = None;
         require_torque_send(outcome)?;
         let now = self.clock_now();
         self.torque_hs = Some((false, Deadline::after(now, DISABLE_CONFIRM_TIMEOUT)));
         Ok(TorqueProgress::Pending { wake: now })
+    }
+
+    fn safe_hold_release_affected_mask(&self) -> u64 { self.safe_hold_release_affected }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.service_safe_hold_release(estop, started_at, deadline)
     }
 
     fn begin_disable_torque_budgeted(

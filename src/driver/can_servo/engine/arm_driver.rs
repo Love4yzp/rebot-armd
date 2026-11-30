@@ -546,6 +546,21 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
         self.begin_disable_budgeted(kind, Some(max_rx_frames))
     }
 
+    fn safe_hold_release_affected_mask(&self) -> u64 {
+        self.safe_hold_release_axes.iter().enumerate().fold(0, |mask, (axis, proof)| {
+            mask | (u64::from(proof.is_some()) << axis)
+        })
+    }
+
+    fn begin_safe_hold_release(
+        &mut self,
+        estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>,
+        started_at: Instant,
+        deadline: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.service_safe_hold_release(estop, started_at, deadline)
+    }
+
     fn begin_client_park_disable_with_kind(
         &mut self,
         kind: DisableKind,
@@ -841,7 +856,7 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
             ));
         }
         self.note_release_poll();
-        if self.startup_hold_tracking {
+        if self.startup_hold_tracking || self.safe_hold_release_active() {
             self.last_read_drained = false;
             let drain = || self.drain_rx_frames_only_counted(
                 Some(Deadline { at: deadline }), usize::from(self.clamp_release_rx_limit(max_rx_frames)),
