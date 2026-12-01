@@ -973,3 +973,5 @@ body.op-locked .tool-item[data-op] > b::after { content: "\00a0🔒"; font-size:
 .preempt-actions .btn { min-width: 96px; justify-content: center; }
 @keyframes tin { from { opacity: 0; transform: translateY(-6px); } }
 
+/* descriptor-hidden controls (shared/arm_ui.js armUiApply): [hidden] wins over the control display rules */
+.armui-cart[hidden], .armui-jaw[hidden] { display: none !important; }

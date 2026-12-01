@@ -33,7 +33,7 @@ function graspRunningAction() {
   const a = S.obs && S.obs.action;
   return a && a.kind === 'grasp' && a.state === 'running' ? a : null;
 }
-const graspDetOn = () => (S.dof === 7 || isSoArmProfile()) && DET.avail && (DET.enabled || detHeld());
+const graspDetOn = () => armUi.allows('cart_mode') && DET.avail && (DET.enabled || detHeld());
 function graspRPC(path, body) {
   return commandRPC(path, body).then((d) => { syncEpoch(d.epoch_id); return d; }, (e) => {
     if (!isCancelledErr(e)) toast(e.code && e.code !== 'LEASE_REQUIRED' && e.code !== 'COMMAND_TIMEOUT' ? graspCodeText(e.code, e.message, e.reply) : e.message, 'err', e.code || '');

@@ -22,7 +22,7 @@ function posePlanar(q) {
     const u7 = rot(a3, 0.10352, -0.00573), p7 = [p5[0] + u7[0], p5[1] + u7[1]];
     return { pts: [p0, p1, p2, p3, p4, p5, p6, p7], ax: [Math.cos(a3), -Math.sin(a3)] };
   }
-  if (S.armDof !== 6 || (S.profileId && S.profileId.startsWith('so_arm'))) {
+  if (ARM.family !== 'b601') {
     return { pts: [], ax: [1, 0] };
   }
   const qq = toModel6(q);

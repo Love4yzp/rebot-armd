@@ -30,7 +30,8 @@ const cwFine = () => CWZ.mode === 'fine';
 const cwSteps = () => (cwFine() ? (cwVerifyOn() ? CW_STEPS_VERIFY : CW_STEPS_FINE) : CW_STEPS);
 const cwCapStep = (k = CWZ.step) => k === 'capture' || k === 'captureb';
 const cwSupported = () => !!(S.caps && S.caps.calibration_apply);
-const cwDofOk = () => !(isSoArmProfile() || (S.armDof != null && S.armDof !== 6));
+// the wizard runs only on an arm that declares it with the B601 client-IK family (armUi, the same check gates its move_to)
+const cwDofOk = () => armUi.allows('calib.wizard');
 const cwModelQ = (pos) => { const q = toModel6(pos); if (S.dof !== 7) q[5] = 0; return q; };
 const cwIk = (T, seed) => { const { lo, hi } = modelLimits6(); return VIK.solve(T, seed, { lo, hi, iters: 60 }); };
 function cwSetStatus(msg, kind = '') { CWZ.status = msg; CWZ.statusKind = kind; cwRender(); }
@@ -91,7 +92,7 @@ async function cwMove(T) {
   try {
     ack = await commandRPC('/api/v1/action/move_to', {
       position: CW.apply(T, off), orientation: { quat: CW.quatOf(CW.rotOf(T)) }, speed: CW_SPEED, tag: 'calib-wizard' },
-      true, 2000, CWZ.controlSnap ? { controlSnap: CWZ.controlSnap } : null);
+      true, 2000, { arm: { via: 'wizard' }, ...(CWZ.controlSnap ? { controlSnap: CWZ.controlSnap } : {}) });
   } catch (e) {
     if (isCancelledErr(e)) throw CW.runAbort(cwAbortReason() || 'stop');
     throw Object.assign(e, { phase: 'reject' });
@@ -355,7 +356,7 @@ async function cwJog(q) {
   const dq = Math.max(...m.map((v, i) => Math.abs(v - pos[i])));
   const dur = Math.max(1.5, dq / CWF.maxRate);
   let ack;
-  try { ack = await commandRPC('/api/v1/motion/jog', { target_positions: full, duration_secs: dur }, true, 2000, CWZ.controlSnap ? { controlSnap: CWZ.controlSnap } : null); }
+  try { ack = await commandRPC('/api/v1/motion/jog', { target_positions: full, duration_secs: dur }, true, 2000, { arm: { via: 'wizard' }, ...(CWZ.controlSnap ? { controlSnap: CWZ.controlSnap } : {}) }); }
   catch (e) {
     if (isCancelledErr(e)) throw CWZ.CW.runAbort(cwAbortReason() || 'stop');
     throw Object.assign(e, { phase: 'reject' });

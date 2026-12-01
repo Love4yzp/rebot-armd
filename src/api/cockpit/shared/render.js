@@ -338,7 +338,7 @@ function renderCart(live, op, ctrl) {
   // readouts from daemon obs.tcp for measured state; local targets apply active_tool.tcp_offset_m once
   const view = viewActive();
   const pos6 = S.obs && S.obs.positions;
-  const isSoArm = S.profileId && S.profileId.startsWith('so_arm');
+  const isSoArm = isSoArmProfile();
   const isCoupledYaw = S.orientationDof === 2 || isSoArm;
   const hasObsTcp = S.obs && S.obs.tcp && Array.isArray(S.obs.tcp.xyz_m) && Array.isArray(S.obs.tcp.rpy_rad);
   let p = null;

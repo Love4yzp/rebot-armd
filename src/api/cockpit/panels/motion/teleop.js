@@ -29,9 +29,9 @@ const IK_MSG = {
   reach: 'ik.reach', singular: 'ik.singular',
   limit: 'ik.limit', jump: 'ik.jump', floor: 'ik.floor', pose: 'ik.pose',
 };
-// camera-view frame: only on the 7-DOF arm (index 4 = URDF joint5, index 5 = joint6).
+// camera-view frame: only on the declared B601 client-IK family (index 4 = URDF joint5, index 5 = joint6).
 // Simple mode always uses it; the stored view/base choice applies to expert mode only.
-const viewActive = () => S.dof === 7 && (S.ui === 'simple' || C.frame === 'view');
+const viewActive = () => armUi.allows('view_frame') && (S.ui === 'simple' || C.frame === 'view');
 function cartSync(pos) {
   if (isSoArmProfile()) {
     const tcp = S.obs?.tcp;
@@ -197,7 +197,7 @@ function clampJ5(x) {
 }
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
-  if (!armCartPath()) return; // declared Cartesian family only
+  if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {
@@ -228,7 +228,7 @@ function cartStep(ax, s) {
       const nextPos = pos.slice(0, S.dof);
       while (nextPos.length < S.dof) nextPos.push(0);
       nextPos[jIdx] = (nextPos[jIdx] || 0) + s * n / DEG;
-      commandRPC('/api/v1/motion/jog', { target_positions: clampTarget(nextPos) }).catch(toastOnce);
+      commandRPC('/api/v1/motion/jog', { target_positions: clampTarget(nextPos) }, true, 2000, { arm: { via: 'so' } }).catch(toastOnce);
     }
     cartKick();
     return;
@@ -251,36 +251,41 @@ function cartStep(ax, s) {
   cartKick();
 }
 
-function cartSend(t) {
+// Cartesian servo target of the active family ('b601' client IK, 'so' wrist / jaw joints of move_relative).
+function cartSend(t, via = armCartPath()) {
   if (leaseModalOrPending() || S.leaseGeneration == null) return;
-  if (!armUiTargetOk(t)) { S.servoTarget = null; return; } // validated before either transport
+  const why = via ? armUi.why('servo', { via, targets: t }) : 'family'; // validated before either transport
+  if (why) { S.servoTarget = null; armRefusal('servo', why); return; }
   if (CFG.cart.tx === 'rest') {
     if (C.restInflight) return;
     C.restInflight = true; S.streamActive = true;
-    api('/api/v1/motion/servo', { targets: t, epoch_id: S.epoch }, { quiet: true })
+    api('/api/v1/motion/servo', { targets: t, epoch_id: S.epoch }, { quiet: true, arm: { via } })
       .catch((e) => { if (e.code && e.code !== 'EPOCH_MISMATCH') toastOnce(e); })
       .finally(() => { C.restInflight = false; });
     return;
   }
-  sendServoFrame(t);
+  sendServoFrame(t, via);
 }
 
-// The only WS servo sender. Never sends without a granted lease generation.
-function sendServoFrame(positions) {
+// WS servo stream. Never sends without a granted lease generation; armSendFrame checks the frame against the
+// descriptor (via: 'joint' for joint jog, the family for Cartesian streams).
+function sendServoFrame(positions, via = 'joint') {
   if (gcOn() || leaseModalOrPending()) return false; // the server would answer MOTION_BUSY
-  if (!armUiTargetOk(positions)) { S.servoTarget = null; return false; } // final writer: descriptor, length, finite, jaw travel
+  const why = armUi.why('servo', { via, targets: positions });
+  if (why) { S.servoTarget = null; armRefusal('servo', why); return false; }
   if (!S.ws || S.ws.readyState !== 1) return false;
   if (S.leaseGeneration == null) { promptTakeControl(); return false; }
-  S.streamActive = true;
-  S.lastIntentAt = Date.now();
-  S.ws.send(JSON.stringify({
+  const sent = armSendFrame({
     type: 'servo',
     client_id: CLIENT_ID,
     generation: S.leaseGeneration,
     sequence_id: ++S.sequenceId,
     epoch_id: S.epoch,
     positions,
-  }));
+  }, { via });
+  if (!sent) return false;
+  S.streamActive = true;
+  S.lastIntentAt = Date.now();
   motionIntentSeq++;
   return true;
 }
@@ -293,7 +298,7 @@ function cartTick() {
     C.tailUntil = 0; return;
   }
   if (S.mode !== 'cart' || !S.obs || S.obs.positions.length < 5) return;
-  if (!armCartPath()) { setMode('joint'); return; } // never run Cartesian geometry for an undeclared family
+  if (!armUi.allows('cart_mode')) { setMode('joint'); return; } // never run Cartesian geometry for an undeclared family
   if (viewActive() && S.obs.positions.length >= 6) { cartTickView(); return; }
   const pos = S.obs.positions;
   const now = performance.now();
@@ -819,7 +824,7 @@ for (const ev of ['touchstart', 'mousedown']) {
 }
 // frame toggle (view = camera frame, base = base frame); expert mode on the 7-DOF arm only
 function applyFrame() {
-  const dof7 = S.dof === 7, view = viewActive();
+  const dof7 = armUi.allows('view_frame'), view = viewActive();
   document.body.classList.toggle('cart-view', view);
   $('frame-seg-e').hidden = !dof7;
   $('frame-row-e').hidden = !dof7;
@@ -1056,7 +1061,7 @@ const PH_TITLE = {
 };
 function setMode(ctl, input = S.input) {
   const asked = ctl === 'cart' ? 'cart' : 'joint';
-  ctl = asked === 'cart' && armCartPath() ? 'cart' : 'joint'; // the declared mode wins over callers and stored choices
+  ctl = asked === 'cart' && armUi.allows('cart_mode') ? 'cart' : 'joint'; // the declared mode wins over callers and stored choices
   input = input === 'stick' ? 'stick' : 'btn';
   if (ctl !== S.ctl || input !== S.input) releaseAll();
   const enteringCart = ctl === 'cart' && S.mode !== 'cart';

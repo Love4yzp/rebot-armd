@@ -91,17 +91,17 @@ const JOINTS_SO_ARM = [
 ];
 
 const JAW_META = JOINTS_7DOF[6];
-// Part / motion text for the known joint layouts (B601: 7 axes with the jaw at J7; SO-ARM: jaw at J6); null otherwise.
+// Part / motion text for the declared control families' joint layouts (B601 client IK: 7 axes with the jaw at J7;
+// move_relative with 6 axes and the jaw at J6: SO-ARM names); null otherwise (rows show schema names).
 const jointMeta = (i) => {
   if (ARM.joints[i]?.jaw) return JAW_META;
-  if (ARM.dof === 7 && ARM.jaw?.index === 6) return JOINTS_7DOF[i];
-  return isSoArmProfile() && ARM.dof === 6 && ARM.jaw?.index === 5 ? JOINTS_SO_ARM[i] : null;
+  if (ARM.family === 'b601') return JOINTS_7DOF[i];
+  return ARM.family === 'so' && ARM.dof === 6 && ARM.jaw?.index === 5 ? JOINTS_SO_ARM[i] : null;
 };
 // One row per schema joint; names come from the schema and are inserted as text.
 const activeJoints = () => ARM.joints.map((j, i) => ({ ...j, meta: jointMeta(i) }));
-// UI direction -> joint rad sign. CFG.jogSign belongs to the known layouts' labelled directions; generic rows
-// are labelled Negative / Positive in motor coordinates, so their sign is +1.
-function jogSignFor(i) { return jointMeta(i) ? (CFG.jogSign[i] ?? 1) : 1; }
+// UI direction -> joint rad sign: the profile's declared ui.jog_sign, +1 (motor coordinates) when undeclared.
+function jogSignFor(i) { return ARM.joints[i]?.sign ?? 1; }
 
 // Keyboard help, joint section: one line per keyed joint of the descriptor (B601 keeps its texts).
 function renderKbHelp() {
@@ -109,7 +109,7 @@ function renderKbHelp() {
   if (!box) return;
   for (const el of box.querySelectorAll('.kb-jrow')) el.remove();
   const anchor = box.querySelector('.kb-cartsub');
-  const b601 = ARM.dof === 7 && ARM.jaw?.index === 6;
+  const b601 = ARM.family === 'b601';
   for (const j of activeJoints()) {
     if (!j.kn) continue;
     const keys = document.createElement('span'), text = document.createElement('span');

@@ -19,10 +19,6 @@ const CFG = {
   gripClosed: 0.0,            // J6 rad at 0 % open
   gripOpen: -5.7,             // J7 rad at 100 % open (measured mechanical stop -5.87; open is negative)
   speeds: [0.3, 0.6, 1.0],    // fraction of joint max velocity
-  // UI direction (+1 = right-hand button / stick right or up) -> joint rad sign.
-  // Matches the side-view pose preview. If a joint moves opposite to its label on the real arm,
-  // flip it here or at runtime via ?sign=-1,1,-1,-1,1 (J1..J5).
-  jogSign: [-1, 1, -1, -1, 1],
   video: {
     mjpeg: QS.get('video') || '',                           // explicit MJPEG URL overrides the ws stream
     // Camera app H.264-over-WebSocket (debug_stream, --stream-mode ws).
@@ -45,12 +41,6 @@ for (const k of ['inspect', 'park']) {
     CFG.presets[k] = a.map((d) => d * Math.PI / 180);
   }
 }
-(() => {
-  const s = QS.get('sign');
-  if (!s) return;
-  const a = s.split(',').map(Number);
-  if (a.length >= 5 && a.every((x) => x === 1 || x === -1)) CFG.jogSign = a.slice(0, 5);
-})();
 let GRIP = 6;
 const DEG = 180 / Math.PI;
 const CLIENT_ID = 'web-' + Math.random().toString(36).slice(2, 8);
@@ -224,7 +214,8 @@ const S = {
   preset: null,               // { name, until } while a preset motion runs
   auth: { enforced: false, role: 'program', expiresIn: null },
 };
-const isSoArmProfile = () => !!(S.profileId && S.profileId.startsWith('so_arm'));
+// The armd move_relative control family (declared by the profile's ui block, see arm_ui.js).
+const isSoArmProfile = () => armCartPath() === 'so';
 let schemaReady = null;
 const speedScale = () => CFG.speeds[S.speedIdx];
 // 5-DOF cartesian teleop state (model frame, metres / radians)
@@ -728,6 +719,8 @@ function commandRPC(path, body, acquire = true, timeoutMs = 2000, opts = null) {
   });
 }
 function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = null) {
+  const refused = armGate(path, body, opts && opts.arm); // the descriptor gate: nothing leaves for a refused command
+  if (refused) return Promise.reject(refused);
   const isDryRunGrasp = path === '/api/v1/action/grasp' && !!(body && body.dry_run === true);
   if (isDryRunGrasp) {
     if (!S.ws || S.ws.readyState !== 1) return Promise.reject(Object.assign(new Error(t('err.disconnected')), { code: 'CONNECTION' }));
@@ -776,11 +769,13 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); lg.done = true; reject0(error); } // never dispatched
   });
 }
-async function api(path, body, { quiet = false, method = 'POST', directLease = false, ledger = null } = {}) {
+async function api(path, body, { quiet = false, method = 'POST', directLease = false, ledger = null, arm = null } = {}) {
   if (method === 'POST' && actuatorPaths.has(path)) {
-    try { const data = await commandRPC(path, body, true, 2000, directLease || ledger ? { directLease, ledger } : null); syncEpoch(data.epoch_id); return data; }
+    try { const data = await commandRPC(path, body, true, 2000, directLease || ledger || arm ? { directLease, ledger, arm } : null); syncEpoch(data.epoch_id); return data; }
     catch (error) { if (!quiet && !isCancelledErr(error) && !error.incident) toast(error.message, 'err', error.code); throw error; }
   }
+  const refused = method === 'GET' ? null : armGate(path, body, arm);
+  if (refused) throw refused;
   const t0 = performance.now(), reqWs = S.ws, lg = lgDispatch(quiet ? null : 'rest');
   S.lastReqAt = Date.now();
   let res;

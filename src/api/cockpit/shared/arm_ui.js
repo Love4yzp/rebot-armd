@@ -1,12 +1,18 @@
 /* =================================================================
-   Arm UI descriptor: one frozen object per /api/v1/observation/schema. Jog rows, keys, labels
-   and jaw controls read only this; a replacement first drops held inputs and pending targets.
+   Arm UI descriptor and command gate.
+   ARM: one frozen object per /api/v1/observation/schema, built only from the validated `ui` block armd
+   publishes (control family, calibration operations, presets, jog signs) plus joints, limits and jaw.
+   armUi.allows(kind, detail) is the single authority on what the cockpit may offer and send for it:
+   the UI hides controls with it, and every motion / action command passes armGate (commandRPC, api)
+   or armSendFrame (WS servo and preset frames) before it leaves the page.
+   A replacement descriptor first drops held inputs and pending targets.
    ================================================================= */
 const NO_JAW = Infinity; // GRIP without a jaw: every `length > GRIP` / `i === GRIP` test is false
 const ARM_KEYS = [['A', 'D', 'KeyA', 'KeyD'], ['S', 'W', 'KeyS', 'KeyW'], ['↓', '↑', 'ArrowDown', 'ArrowUp'],
   ['Q', 'E', 'KeyQ', 'KeyE'], ['←', '→', 'ArrowLeft', 'ArrowRight'], ['R', 'F', 'KeyR', 'KeyF']];
 const JAW_KEYS = ['Z', 'X', 'KeyZ', 'KeyX'];
-const armUiInvalid = (reason) => Object.freeze({ valid: false, reason, profileId: null, dof: 0, jointNames: [], joints: [], jaw: null, cartesian: 'joint_only', declared: false, presets: Object.freeze({}) });
+const ARM_CALIB_OPS = ['inspect', 'wizard', 'hand_eye'];
+const armUiInvalid = (reason) => Object.freeze({ valid: false, reason, profileId: null, dof: 0, jointNames: [], joints: [], limits: [], jaw: null, cartesian: 'joint_only', family: null, calibration: Object.freeze([]), declared: false, presets: Object.freeze({}) });
 let ARM = armUiInvalid('loading');
 
 function armUiFromSchema(sc) {
@@ -22,10 +28,11 @@ function armUiFromSchema(sc) {
     && [gp.closed_rad, gp.open_rad].every((x) => x >= lim[g].min_position - 1e-6 && x <= lim[g].max_position + 1e-6)
     ? Object.freeze({ index: g, closed: gp.closed_rad, open: gp.open_rad }) : null;
   const ui = sc.ui && typeof sc.ui === 'object' ? sc.ui : {};
+  const signs = Array.isArray(ui.jog_sign) && ui.jog_sign.length === dof && ui.jog_sign.every((x) => x === 1 || x === -1) ? ui.jog_sign : null;
   let k = 0;
   const joints = names.map((name, i) => {
     const isJaw = !!jaw && i === jaw.index, keys = isJaw ? JAW_KEYS : (ARM_KEYS[k++] || ['', '', null, null]);
-    return Object.freeze({ index: i, key: 'J' + (i + 1), name, jaw: isJaw, kn: keys[0], kp: keys[1], codes: keys[2] ? [keys[2], keys[3]] : null });
+    return Object.freeze({ index: i, key: 'J' + (i + 1), name, jaw: isJaw, sign: signs ? signs[i] : 1, kn: keys[0], kp: keys[1], codes: keys[2] ? [keys[2], keys[3]] : null });
   });
   // Declared motor-space presets: one finite value per joint inside its limits (armd validated them too).
   const presets = {};
@@ -34,30 +41,120 @@ function armUiFromSchema(sc) {
       if (Array.isArray(q) && q.length === dof && q.every((x, i) => Number.isFinite(x) && x >= lim[i].min_position - 1e-6 && x <= lim[i].max_position + 1e-6)) presets[n] = Object.freeze(q.slice());
     }
   }
+  const cartesian = ['client_ik_b601', 'move_relative'].includes(ui.cartesian) ? ui.cartesian : 'joint_only';
+  // Control family from the declaration only. The client also checks the shape each implementation indexes:
+  // B601 client IK drives J1..J6 with the jaw at J7; move_relative drives J4 / J5 as wrist pitch / roll and needs a jaw.
+  const family = cartesian === 'client_ik_b601' && dof === 7 && jaw && jaw.index === 6 ? 'b601'
+    : cartesian === 'move_relative' && dof >= 5 && jaw ? 'so' : null;
+  const calibration = family && Array.isArray(ui.calibration) ? ui.calibration.filter((c) => ARM_CALIB_OPS.includes(c)) : [];
   return Object.freeze({
     valid: true, reason: '', profileId: sc.profile_id || null, dof, jointNames: Object.freeze(names.slice()), joints: Object.freeze(joints), jaw,
-    cartesian: ['client_ik_b601', 'move_relative'].includes(ui.cartesian) ? ui.cartesian : 'joint_only', declared: ui.declared === true,
-    presets: Object.freeze(presets),
+    limits: Object.freeze(lim.map((l) => Object.freeze([l.min_position, l.max_position]))),
+    cartesian, family, calibration: Object.freeze(calibration), declared: ui.declared === true, presets: Object.freeze(presets),
   });
 }
-const armUiKey = (d) => JSON.stringify([d.valid, d.reason, d.profileId, d.jointNames, d.jaw, d.cartesian, d.presets]);
+const armUiKey = (d) => JSON.stringify([d.valid, d.reason, d.profileId, d.joints, d.limits, d.jaw, d.cartesian, d.family, d.calibration, d.presets]);
 
-// The Cartesian implementation the cockpit may run for a descriptor: 'b601' (client IK on the declared
-// B601 family), 'so' (armd move_relative on SO-ARM) or null (joint control only). Mode setter,
-// dispatcher and the mode button all read this, so an undeclared arm never reaches B601 geometry.
-function armCartPath(d = ARM) {
-  if (!d.valid) return null;
-  const so = !!(d.profileId && d.profileId.startsWith('so_arm'));
-  if (d.cartesian === 'client_ik_b601' && !so) return 'b601';
-  if (d.cartesian === 'move_relative' && so) return 'so';
-  return null;
-}
-// A client-computed preset (inspect) exists only when the profile declares it in ui.presets or its declared
-// Cartesian family carries the built-in target (B601 client IK, SO-ARM). home / park are armd-side motions.
+// The Cartesian implementation for a descriptor: 'b601' (client IK), 'so' (armd move_relative) or null.
+const armCartPath = (d = ARM) => (d.valid ? d.family : null);
+// The built-in Inspect target belongs to the B601 client-IK family and is declared with calibration "inspect";
+// any other arm offers a preset only when ui.presets names it. home / park are armd-side motions.
 function armPresetAvailable(name, d = ARM) {
-  if (name === 'home' || name === 'park') return d.valid;
+  if (!d.valid) return false;
+  if (name === 'home' || name === 'park') return true;
   if (d.presets[name]) return true;
-  return name === 'inspect' && armCartPath(d) !== null;
+  return name === 'inspect' && d.family === 'b601' && d.calibration.includes('inspect');
+}
+// A target the arm can take: one finite value per joint inside its limits and a jaw target inside the declared travel.
+function armUiTargetOk(t, d = ARM) {
+  if (!d.valid || !Array.isArray(t) || t.length !== d.dof || !t.every((x, i) => Number.isFinite(x) && x >= d.limits[i][0] - 1e-6 && x <= d.limits[i][1] + 1e-6)) return false;
+  const j = d.jaw;
+  return !j || (t[j.index] >= Math.min(j.closed, j.open) - 1e-6 && t[j.index] <= Math.max(j.closed, j.open) + 1e-6);
+}
+
+/* ---------- the authority ---------- */
+// kind: a command ('servo', 'jog', 'preset', 'home', 'park', 'move_relative', 'move_to', 'calib_hover', 'gripper',
+// 'stored', 'grasp', 'measure') or a UI feature ('cart_mode', 'view_frame', 'calib.wizard', 'calib.hand_eye').
+// detail: { via: 'joint' | 'preset' | 'b601' | 'so' | 'wizard', name, targets }.
+// why() returns '' when allowed, else the refusal reason (an i18n suffix of armui.why.*).
+const armUi = {
+  why(kind, detail = {}, d = ARM) {
+    if (!d.valid) return 'invalid';
+    const calib = (op) => (d.family === 'b601' && d.calibration.includes(op) ? '' : 'calib');
+    const target = () => (detail.targets === undefined || armUiTargetOk(detail.targets, d) ? '' : 'target');
+    switch (kind) {
+      case 'servo': case 'jog': {
+        const via = detail.via || 'joint';
+        if (via === 'preset') return armPresetAvailable(detail.name, d) ? target() : 'preset';
+        if (via === 'wizard') return calib('wizard') || target(); // backlash approach jog of the calibration wizard
+        if (via !== 'joint' && via !== d.family) return 'family';
+        return target();
+      }
+      case 'preset': return armPresetAvailable(detail.name, d) ? target() : 'preset';
+      case 'home': case 'park': case 'stored': case 'grasp': case 'measure': return '';
+      case 'cart_mode': return d.family ? '' : 'family';
+      case 'move_relative': return d.family === 'so' ? '' : 'family';
+      case 'view_frame': return d.family === 'b601' ? '' : 'family';
+      case 'move_to': case 'calib_hover': return detail.via === 'wizard' || kind === 'calib_hover' ? calib('wizard') : 'family';
+      case 'calib.wizard': return calib('wizard');
+      case 'calib.hand_eye': return calib('hand_eye');
+      case 'gripper': return d.jaw ? '' : 'jaw';
+      default: return 'unknown';
+    }
+  },
+  allows(kind, detail, d) { return !this.why(kind, detail, d); },
+};
+
+// Motion / action routes and the command kind each one is checked as. A route under /motion/ or /action/
+// missing here is refused (fail closed); /motion/stop is never gated.
+const ARM_CMD_ROUTES = {
+  '/api/v1/motion/servo': ['servo', (b) => b && b.targets],
+  '/api/v1/motion/jog': ['jog', (b) => b && b.target_positions],
+  '/api/v1/motion/home': ['home'],
+  '/api/v1/motion/unload': ['park'],
+  '/api/v1/action/move_relative': ['move_relative'],
+  '/api/v1/action/move_to': ['move_to'],
+  '/api/v1/action/calib_hover': ['calib_hover'],
+  '/api/v1/action/move_to_pose': ['stored'],
+  '/api/v1/action/run_sequence': ['stored'],
+  '/api/v1/action/replay': ['stored'],
+  '/api/v1/action/grasp': ['grasp'],
+  '/api/v1/action/measure_multiview': ['measure'],
+  '/api/v1/action/gripper': ['gripper'],
+  '/api/v1/action/gripper_zero_check': ['gripper'],
+  '/api/v1/action/gripper_calibrate': ['gripper'],
+};
+const ARM_UNGATED = new Set(['/api/v1/motion/stop']);
+const armRefusedLogged = new Set();
+let armRefusedToastAt = 0;
+function armRefusal(kind, why) {
+  const key = kind + ':' + why + ':' + (ARM.profileId || '');
+  if (!armRefusedLogged.has(key)) { armRefusedLogged.add(key); console.warn('[arm-ui] refused', kind, why, ARM.profileId); }
+  const msg = t('armui.refused', { why: t('armui.why.' + why) });
+  if (Date.now() - armRefusedToastAt > 2000) { armRefusedToastAt = Date.now(); toast(msg, 'warn', 'ARM_UI_REFUSED'); }
+  // cancelled: callers drop it without a second toast
+  return Object.assign(new Error(msg), { code: 'ARM_UI_REFUSED', cancelled: true, kind, why });
+}
+// The chokepoint for commands: null when `path` may be sent with `body`, else the refusal error (logged, toasted).
+// ctx: { via, name } of the sender (see armUi.why).
+function armGate(path, body, ctx) {
+  if (typeof path !== 'string' || ARM_UNGATED.has(path)) return null;
+  const route = ARM_CMD_ROUTES[path];
+  if (!route) return /^\/api\/v1\/(motion|action)\//.test(path) ? armRefusal(path, 'unknown') : null;
+  const [kind, targets] = route;
+  const why = armUi.why(kind, { ...(ctx || {}), targets: targets ? targets(body) : undefined });
+  return why ? armRefusal(kind, why) : null;
+}
+// The only sender of raw WS motion frames (servo, preset). Returns true when the frame was sent.
+function armSendFrame(frame, ctx) {
+  const kind = frame && frame.type;
+  const why = kind === 'servo' ? armUi.why('servo', { ...(ctx || {}), targets: frame.positions })
+    : kind === 'preset' ? armUi.why('preset', { name: frame.name, targets: frame.positions === undefined ? undefined : frame.positions })
+      : 'unknown';
+  if (why) { armRefusal(kind || 'frame', why); return false; }
+  if (!S.ws || S.ws.readyState !== 1) return false;
+  S.ws.send(JSON.stringify(frame));
+  return true;
 }
 
 // Install a descriptor. A different one first releases every held input (stopping a running stream) and
@@ -72,26 +169,23 @@ function armUiInstall(next) {
   S.grip = null; S.gripCmdAt = 0; S.servoTarget = null; S.streamActive = false; S.keys.clear();
   S.hold = Array.from({ length: next.dof }, () => [0, 0]);
   if (typeof PCARD !== 'undefined') PCARD.key = '';
-  const cartBtn = document.querySelector('#mode-seg [data-mode="cart"]');
-  const cart = armCartPath(next);
-  if (cartBtn) cartBtn.hidden = cart === null;
+  armUiApply();
   // Re-apply the wanted mode (Simple drives the TCP, Expert its stored choice); setMode forces joint without a family.
   // Also refreshes the joint heading.
   if (typeof setMode === 'function') setMode(S.ui === 'simple' ? 'cart' : (store('rebot.ctl') || S.ctl), S.input);
-  const note = $('armui-note');
-  if (note) note.hidden = !next.valid || cart !== null;
-  for (const b of document.querySelectorAll('[data-preset], [data-ex-preset]')) b.hidden = !armPresetAvailable(b.dataset.preset || b.dataset.exPreset, next);
-  for (const el of document.querySelectorAll('.armui-jaw')) el.hidden = !next.jaw;
-  for (const el of document.querySelectorAll('.armui-jaw-key')) el.textContent = next.jaw ? 'J' + (next.jaw.index + 1) : '';
-  for (const el of document.querySelectorAll('.kb-cart')) el.hidden = cart === null;
+  if (typeof applyFrame === 'function') applyFrame();
   if (typeof renderKbHelp === 'function') renderKbHelp();
   return true;
 }
-
-// Final check before a servo frame leaves the page: a valid descriptor, one finite value per joint
-// and a jaw target inside the declared travel.
-function armUiTargetOk(t) {
-  if (!ARM.valid || !Array.isArray(t) || t.length !== ARM.dof || !t.every(Number.isFinite)) return false;
-  const j = ARM.jaw;
-  return !j || (t[j.index] >= Math.min(j.closed, j.open) - 1e-6 && t[j.index] <= Math.max(j.closed, j.open) + 1e-6);
+// Show / hide every descriptor-dependent control from armUi (the gate uses the same answers).
+function armUiApply(d = ARM) {
+  const cart = armUi.allows('cart_mode', {}, d);
+  const cartBtn = document.querySelector('#mode-seg [data-mode="cart"]');
+  if (cartBtn) cartBtn.hidden = !cart;
+  for (const el of document.querySelectorAll('.armui-cart, .kb-cart')) el.hidden = !cart;
+  const note = $('armui-note');
+  if (note) note.hidden = !d.valid || cart;
+  for (const b of document.querySelectorAll('[data-preset], [data-ex-preset]')) b.hidden = !armUi.allows('preset', { name: b.dataset.preset || b.dataset.exPreset }, d);
+  for (const el of document.querySelectorAll('.armui-jaw')) el.hidden = !d.jaw;
+  for (const el of document.querySelectorAll('.armui-jaw-key')) el.textContent = d.jaw ? 'J' + (d.jaw.index + 1) : '';
 }

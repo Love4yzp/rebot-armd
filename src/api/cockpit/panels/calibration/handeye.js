@@ -562,7 +562,7 @@ function calRender() {
     li.append(b, a, x);
     list.appendChild(li);
   });
-  const isSoArm = isSoArmProfile() || (S.armDof != null && S.armDof !== 6);
+  const isSoArm = !armUi.allows('calib.hand_eye'); // declared hand_eye with the B601 client-IK family only
   $('calib-solve').disabled = n < calMin() || CAL.busy || isSoArm;
   $('calib-export').disabled = n === 0;
   $('calib-cap').disabled = CAL.busy || isSoArm;
@@ -606,7 +606,7 @@ function calLive() {
 }
 async function calCapture() {
   if (CAL.busy) return;
-  if (isSoArmProfile() || (S.armDof != null && S.armDof !== 6)) {
+  if (!armUi.allows('calib.hand_eye')) {
     toast('Hand-Eye FK calibration currently supports 6-arm-DOF B601 only', 'warn');
     return;
   }

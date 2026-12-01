@@ -164,6 +164,8 @@ function teachCmd(path, body, timeoutMs = 5000) {
   });
 }
 function teachCmdOnce(path, body, timeoutMs = 5000) {
+  const refused = armGate(path, body);
+  if (refused) return Promise.reject(refused);
   if (!S.ws || S.ws.readyState !== 1) return Promise.reject(Object.assign(new Error(t('gc.b.offline')), { code: 'CONNECTION' }));
   const request_id = ++nextRequestId, ws = S.ws;
   return new Promise((resolve, reject) => {
