@@ -623,6 +623,29 @@ async fn cf1_blocker4_timeout_write_pre_tx_revocation_late_reply_and_duplicate_b
 async fn spawn_disarmed_idle_50hz_rig(
     configure_bus: impl FnOnce(&mut mit_support::FakeBusState, &[f32]),
 ) -> HwRig {
+    spawn_disarmed_idle_50hz_rig_with_estop(configure_bus, None).await.0
+}
+
+struct IdleDuplexListener(Option<tokio::io::DuplexStream>);
+
+impl axum::serve::Listener for IdleDuplexListener {
+    type Io = tokio::io::DuplexStream;
+    type Addr = ();
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.0.take() {
+            Some(stream) => (stream, ()),
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<()> { Ok(()) }
+}
+
+async fn spawn_disarmed_idle_50hz_rig_with_estop(
+    configure_bus: impl FnOnce(&mut mit_support::FakeBusState, &[f32]),
+    gather_estop: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+) -> (HwRig, Option<tokio::io::DuplexStream>) {
     let dir = tempfile::tempdir().unwrap();
     let calib_path = dir.path().join("calibration.json");
     let setup_path = dir.path().join("grasp_setup.json");
@@ -648,9 +671,30 @@ async fn spawn_disarmed_idle_50hz_rig(
     let mut raw_drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(limits)
         .unwrap();
+    let duplex = gather_estop.is_some().then(|| tokio::io::duplex(16 * 1024));
+    let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<ArmSupervisor>>::new());
+    if let Some((armed, fired)) = gather_estop {
+        let owner = Arc::clone(&owner);
+        let previous_release = std::sync::atomic::AtomicU64::new(u64::MAX);
+        raw_drv = raw_drv.with_before_final_tx_gate_hook(Arc::new(move |frame| {
+            if !armed.load(Ordering::Acquire) || frame.id != 0x7FF || frame.data[2] != 0xCC {
+                return;
+            }
+            if let Some(sup) = owner.get().and_then(std::sync::Weak::upgrade) {
+                // Idle refresh sends at most one probe per release. The second probe in
+                // a release is part of the commissioning burst.
+                let release = sup.hub().published_seq();
+                if previous_release.swap(release, Ordering::Relaxed) == release
+                    && !fired.swap(true, Ordering::AcqRel) {
+                    sup.estop_state.request_and_latch();
+                }
+            }
+        }));
+    }
     let _ = raw_drv.read_joint_states();
     let zero_drv = ZeroOffsetDriver::new(Box::new(raw_drv), &vec![0.0; cfg.dof]);
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()).with_driver(Box::new(zero_drv)));
+    assert!(owner.set(Arc::downgrade(&sup)).is_ok());
     {
         let mut inner = sup.inner().write().await;
         inner.poses.path = Some(poses_path);
@@ -682,14 +726,21 @@ async fn spawn_disarmed_idle_50hz_rig(
         cal_deps.clone(),
         OperatorAuth::disabled(),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_jh = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-    let ws_url = format!("ws://{addr}/api/v1/ws");
+    let (ws_url, server_jh, client) = if let Some((client, server)) = duplex {
+        let server_jh = tokio::spawn(async move {
+            axum::serve(IdleDuplexListener(Some(server)), router).await.unwrap();
+        });
+        (String::new(), server_jh, Some(client))
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_jh = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("ws://{addr}/api/v1/ws"), server_jh, None)
+    };
 
-    HwRig {
+    (HwRig {
         sup,
         bus,
         handle: Some(handle),
@@ -701,7 +752,46 @@ async fn spawn_disarmed_idle_50hz_rig(
         calib_path,
         setup_path,
         cal_deps,
-    }
+    }, client)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mit_timeout_estop_during_disarmed_idle_gather_emits_no_register_writes() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    let (rig, client) = spawn_disarmed_idle_50hz_rig_with_estop(
+        |_, _| {},
+        Some((armed.clone(), fired.clone())),
+    )
+    .await;
+    let (mut ws, _) = tokio_tungstenite::client_async(
+        "ws://localhost/api/v1/ws", client.unwrap(),
+    )
+    .await
+    .unwrap();
+    let (gen, epoch) = ws_acquire_lease(&mut ws, "c-gather-estop").await;
+    rig.bus.clear_log();
+    armed.store(true, Ordering::Release);
+    let reply = ws_cmd(
+        &mut ws,
+        1,
+        gen,
+        epoch,
+        mit::TIMEOUT_PATH,
+        json!({ "joints": [1, 2, 3, 4, 5, 6], "timeout_counts": 2000, "dry_run": false }),
+    )
+    .await;
+    eprintln!("FAKEBUS_TIMEOUT_GATHER_ESTOP_OUTPUT={reply}");
+    assert!(fired.load(Ordering::Acquire));
+    assert_eq!(reply["type"], "command_reject");
+    assert!(matches!(reply["code"].as_str(),
+        Some("ESTOP_ACTIVE" | "EPOCH_MISMATCH" | "STOPPED")), "{reply}");
+    let log = rig.bus.tx_log();
+    assert_no_flash_write(&log);
+    assert!(!log.iter().any(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE));
+    assert!(!pending_commit_marker_path(&rig.calib_path).exists());
+    assert_eq!(rig.hold_state().await, None);
+    rig.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

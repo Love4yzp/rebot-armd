@@ -24,8 +24,8 @@ fn executor_motor_settings_projection_tracks_evidence_expiry_and_scope() {
     for joint in 0..6 {
         inner.record_timeout_restore_evidence(joint, Some(2000));
     }
-    let newest = inner.motor_settings_sample.counts[5].unwrap().1 as u32;
-    let oldest = inner.motor_settings_sample.counts[0].unwrap().1 as u32;
+    let newest = inner.motor_settings_sample.counts[5].unwrap().sampled_uptime_ms as u32;
+    let oldest = inner.motor_settings_sample.counts[0].unwrap().sampled_uptime_ms as u32;
     assert_eq!(
         project(&mut inner, &mut obs, newest).unwrap().state,
         MotorSettingsState::ReadyToEnable
@@ -68,7 +68,7 @@ fn executor_motor_settings_projection_tracks_evidence_expiry_and_scope() {
     let epoch = inner.safety.trigger_e_stop();
     assert_eq!(
         project(&mut inner, &mut obs, newest).unwrap().state,
-        MotorSettingsState::Unknown
+        MotorSettingsState::Mismatch
     );
     assert_eq!(obs.epoch_id, epoch);
 
@@ -77,8 +77,81 @@ fn executor_motor_settings_projection_tracks_evidence_expiry_and_scope() {
     assert_eq!(project(&mut inner, &mut obs, newest), None);
 }
 
+#[test]
+fn timeout_mismatch_rows_survive_reset_until_measured_or_target_changes() {
+    use crate::model::{MotorSettingsRowStatus as Row, MotorSettingsState as State};
+
+    let mut inner = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+    let mut refusal = crate::driver::MotorTimeoutUnsetInfo::empty();
+    for joint in 2..6 {
+        refusal.record(joint, 2000, 0);
+    }
+    inner.record_motor_settings_refusal(refusal);
+    let snapshot = |inner: &SupervisorInner, now_ms| {
+        inner
+            .motor_settings_projection_at(inner.safety.epoch_id(), now_ms)
+            .configured
+            .unwrap()
+    };
+    let original = snapshot(&inner, 10_000);
+    let original_counts = inner.motor_settings_sample.counts;
+    assert_eq!(original.state, State::Mismatch);
+    let rows: Vec<_> = original.rows.as_slice().iter()
+        .map(|row| (row.joint, row.observed, row.status))
+        .collect();
+    assert_eq!(rows, [(3, Some(0), Row::Mismatch), (4, Some(0), Row::Mismatch),
+        (5, Some(0), Row::Mismatch), (6, Some(0), Row::Mismatch)]);
+    inner.safety.trigger_e_stop();
+    assert_eq!(snapshot(&inner, 10_000), original);
+    assert_eq!(inner.safety.clear_fault_bounded().unwrap(), crate::safety::SafetyState::Idle);
+    for joint in 2..6 {
+        inner.record_timeout_restore_evidence(joint, None);
+    }
+    assert_eq!(snapshot(&inner, 10_000), original);
+    assert_eq!(inner.motor_settings_sample.counts, original_counts);
+
+    inner.record_timeout_restore_evidence(2, Some(2000));
+    let matched_at = inner.motor_settings_sample.counts[2].unwrap().sampled_uptime_ms;
+    let remaining = snapshot(&inner, matched_at);
+    assert_eq!(remaining.state, State::Mismatch);
+    assert_eq!(remaining.rows.as_slice()[0].status, Row::Match);
+    assert_eq!(&remaining.rows.as_slice()[1..], &original.rows.as_slice()[1..]);
+    assert_eq!(inner.motor_settings_sample.counts[3..], original_counts[3..]);
+    assert_eq!(remaining.watermark.unwrap().last_mismatch_uptime_ms,
+        original.watermark.unwrap().last_mismatch_uptime_ms);
+
+    inner.config.expected_timeout_counts.as_mut().unwrap()[3] = Some(3000);
+    inner.bump_motion_config_revision();
+    inner.config.expected_timeout_counts.as_mut().unwrap()[3] = Some(2000);
+    inner.bump_motion_config_revision();
+    let retargeted = snapshot(&inner, matched_at + 10_000);
+    let mismatched_joints: Vec<_> = retargeted.rows.as_slice().iter()
+        .filter(|row| row.status == Row::Mismatch)
+        .map(|row| row.joint)
+        .collect();
+    assert_eq!(mismatched_joints, [5, 6]);
+    inner.motor_settings_driver_generation += 1;
+    assert_eq!(snapshot(&inner, matched_at + 10_000).state, State::Unknown);
+}
+
 struct MotorSettingsTestDriver {
     sample: std::sync::Arc<std::sync::Mutex<(RestPoseSample, EnableState)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn expired_idle_restore_gate_is_not_published_as_fresh() {
+    let supervisor = crate::supervisor::ArmSupervisor::new(crate::model::ArmConfig::rebot_dm());
+    let mut obs = ArmObservation::blank();
+    obs.epoch_id = supervisor.estop_epoch();
+    obs.motor_settings = Some(MotorSettingsObservation {
+        restore_gate: MotorSettingsRestoreGate::Ready,
+        ..Default::default()
+    });
+    obs.timestamp = supervisor.observation_elapsed();
+    assert!(supervisor.motor_settings_telemetry_is_current(&obs));
+    obs.timestamp -= 1.0;
+    assert!(!supervisor.motor_settings_telemetry_is_current(&obs));
 }
 
 impl crate::driver::ArmDriver for MotorSettingsTestDriver {
@@ -349,7 +422,7 @@ fn motor_settings_hub_matches_locked_across_live_rest_and_torque_changes() {
     );
     assert_eq!(
         missing_pose.restore_gate,
-        MotorSettingsRestoreGate::FeedbackStale
+        MotorSettingsRestoreGate::Ready
     );
     let placement = missing_pose.rest_placement.unwrap();
     assert_eq!(placement.feedback_valid_mask & (1 << 1), 0);
@@ -360,6 +433,47 @@ fn motor_settings_hub_matches_locked_across_live_rest_and_torque_changes() {
     assert_eq!(missing.rest_evidence, MotorSettingsRestEvidence::Unknown);
     assert_eq!(
         missing.restore_gate,
-        MotorSettingsRestoreGate::FeedbackStale
+        MotorSettingsRestoreGate::Ready
     );
+
+    obs.feedback_age_ms[1] = Some(0);
+    obs.enable_state = EnableState::Unknown;
+    for mask in [30, 7, 56, 35] {
+        let settings = project(&mut inner, &obs, mask);
+        assert_eq!(settings.rest_placement.unwrap().feedback_valid_mask, mask as u8);
+        assert_eq!(settings.rest_evidence, MotorSettingsRestEvidence::Unknown);
+        assert_eq!(settings.torque_evidence, MotorSettingsTorqueEvidence::Unknown);
+        assert_eq!(settings.restore_gate, MotorSettingsRestoreGate::Ready);
+    }
+
+    let at_rest = obs.positions.clone();
+    for position in &mut obs.positions[..5] {
+        *position += 0.05;
+    }
+    let off_rest = project(&mut inner, &obs, 31);
+    assert_eq!(off_rest.restore_gate, MotorSettingsRestoreGate::OffRest);
+    assert_eq!(
+        off_rest.rest_placement.unwrap().failing_check,
+        Some(MotorSettingsRestFailure::TotalDeviation)
+    );
+    obs.positions = at_rest;
+
+    obs.velocities[1] = envelope.max_velocities[1] + 0.01;
+    let settling = project(&mut inner, &obs, 7);
+    assert_eq!(settling.torque_evidence, MotorSettingsTorqueEvidence::Unknown);
+    assert_eq!(settling.restore_gate, MotorSettingsRestoreGate::Settling);
+    obs.positions[2] += envelope.position_tolerances[2] + 0.01;
+    let off_rest = project(&mut inner, &obs, 7);
+    assert_eq!(off_rest.torque_evidence, MotorSettingsTorqueEvidence::Unknown);
+    assert_eq!(off_rest.restore_gate, MotorSettingsRestoreGate::OffRest);
+    assert_eq!(
+        off_rest.rest_placement.unwrap().failing_check,
+        Some(MotorSettingsRestFailure::Position { joint: 3 })
+    );
+
+    obs.is_torqued = true;
+    let torque_on = project(&mut inner, &obs, 56);
+    assert_eq!(torque_on.rest_evidence, MotorSettingsRestEvidence::Unknown);
+    assert_eq!(torque_on.torque_evidence, MotorSettingsTorqueEvidence::On);
+    assert_eq!(torque_on.restore_gate, MotorSettingsRestoreGate::TorqueOn);
 }
