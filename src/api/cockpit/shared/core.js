@@ -538,7 +538,7 @@ function formatMotorTimeoutUnset(response) {
    latch (the Feetech banner), toast, or fault (the status line, the inline torque-off text, or the PIN dialog for
    OPERATOR_REQUIRED). lgRoute assigns the owner when the reply arrives; entries retire only on events (terminal,
    accepted observation, epoch / boot / driver generation, user action, end of a presentation). Renders only read. */
-const LEDGER = { seq: 0, run: 0, sock: 0, epoch: null, gen: null, invalidAt: 0, entries: [] };
+const LEDGER = { seq: 0, run: 0, sock: 0, sockFence: 0, epoch: null, gen: null, invalidAt: 0, entries: [] };
 const PI_CODES = new Set(['FEETECH_POSITION_INHIBITED', 'FEETECH_POSITION_INHIBITED_DISARM_REQUIRED', 'FEETECH_POSITION_INHIBITED_REST_REQUIRED',
   'FEETECH_POSITION_INHIBITED_BLOCKING_STATUS', 'FEETECH_POSITION_INHIBITED_CALLER_NOT_AUTHORIZED', 'FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED']);
 const LG_BUSY = new Set(['DRIVER_BUSY', 'MOTION_BUSY', 'FAULT_ACTIVE', 'ESTOP_ACTIVE']);
@@ -597,7 +597,7 @@ function lgTerminal(req, reply, err) {
   if (!req || req.done) return err;
   req.done = true;
   if (err) err.lgSeen = true;
-  if (req.run !== LEDGER.run) return err; // fenced: an older armd run or driver generation
+  if (req.run !== LEDGER.run || req.ws_id < LEDGER.sockFence) return err; // fenced: an older run, or a socket before the boot binding
   const d = lgFlat(reply);
   if (err && typeof isCancelledErr === 'function' && isCancelledErr(err)) return err;
   const cur = LEDGER.epoch ?? S.epoch; // right after a run reset the ledger has not seen this run's epoch yet
@@ -638,13 +638,11 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
 function lgPresent(e) {
   if (e.owner === 'fault' && e.kind === 'inline' && typeof showTorqueOffInline === 'function') { showTorqueOffInline(e.evidence.text); e.presented = 'inline'; }
   if (e.owner !== 'toast') return;
-  // After the caller's own handlers: an OPERATOR_REQUIRED caller opens the PIN dialog, which is then the presentation.
-  setTimeout(() => {
-    if (e.retired || e.presented) return;
-    if (e.code === 'OPERATOR_REQUIRED' && typeof opIsOpen === 'function' && opIsOpen()) { e.presented = 'pin'; lgPinMark(); return; }
-    const el = toast(e.evidence.text, 'err', e.code, { incident: e.id });
-    if (el) e.presented = 'toast'; else lgRetire(e, 'unpresented');
-  }, 0);
+  // Presented in the same task as the reply. OPERATOR_REQUIRED: every caller opens the PIN dialog (commandRPC and api),
+  // which is then the sole presentation.
+  if (e.code === 'OPERATOR_REQUIRED') { e.presented = 'pin'; lgPinMark(); return; }
+  const el = toast(e.evidence.text, 'err', e.code, { incident: e.id });
+  if (el) e.presented = 'toast'; else lgRetire(e, 'unpresented');
 }
 function lgPinMark() { const m = lgEl('op-modal'); if (m) m.dataset.incident = lgLive((x) => x.presented === 'pin').map((x) => x.id).join(' '); }
 // A presentation ended (toast expiry, eviction, replacement, action, dismissal; PIN dialog closed): retire that exact id.
@@ -678,6 +676,8 @@ function lgObserve() {
 function lgFreshness() {
   if (!S.obs) return;
   if (!isLive()) lgRetireAll((e) => e.owner === 'fault' && e.kind === 'stopped', 'telemetry_lost');
+  // The status line stopped being visible (diagnostics closed, another layout) while the stop lasts: a toast owns it.
+  else if (!lgFaultShown(S.state === 'EStop' ? 'ESTOP_ACTIVE' : 'FAULT_ACTIVE')) for (const e of lgLive((x) => x.owner === 'fault' && x.kind === 'stopped')) { e.owner = 'toast'; lgPresent(e); }
   if (typeof piFreshnessLost === 'function') piFreshnessLost();
 }
 if (typeof setInterval === 'function') setInterval(lgFreshness, 100);
@@ -730,7 +730,7 @@ function commandRPC(path, body, acquire = true, timeoutMs = 2000, opts = null) {
       await wsOpen(5000);
       if ((opts && opts.controlSnap && !isControlSnapValid(opts.controlSnap))
         || S.ws !== snap.ws || S.epoch !== snap.epoch || S.controlEpoch !== snap.controlEpoch || S.leaseGeneration !== expectedGen) throw cancelledError();
-      return commandRPCOnce(path, body, acquire, timeoutMs, opts);
+      return commandRPCOnce(path, body, acquire, timeoutMs, { ...opts, retried: true }); // the final attempt: it always has an owner
     });
   });
 }
@@ -801,8 +801,9 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
-    // Transport failure or abort after dispatch: one unknown outcome (a toast for a non-quiet request).
-    lgTerminal(lg, null, Object.assign(new Error(t('err.reqfail')), { code: path }));
+    // Transport failure or abort after dispatch on the same socket: one unknown outcome (a toast for a non-quiet
+    // request); the rethrown error carries its incident id. A replaced socket's request is fenced.
+    if (S.ws === reqWs) { const x = lgTerminal(lg, null, Object.assign(new Error(t('err.reqfail')), { code: path })); try { e.lgSeen = true; if (x.incident) e.incident = x.incident; } catch (_) {} } else lg.done = true;
     throw e;
   } finally { clearTimeout(requestTimeout); }
   const dt = performance.now() - t0;

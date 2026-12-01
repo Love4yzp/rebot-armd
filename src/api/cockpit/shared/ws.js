@@ -122,7 +122,8 @@ function noteBootId(id) {
   if (S.bootId == null) {
     // First known boot id: entries recorded on an earlier socket have no continuity with it (armd may have restarted).
     S.bootId = id;
-    if (lgLive((e) => e.ws_id !== lgSockId()).length && typeof msResetScope === 'function') msResetScope();
+    // Only entries and requests of other sockets are retired / fenced; this socket's continue.
+    LEDGER.sockFence = lgSockId(); lgRetireAll((e) => e.ws_id !== LEDGER.sockFence, 'boot_unbound');
     return 'first';
   }
   if (id === S.bootId) return 'same';

@@ -259,14 +259,15 @@ function piShortText() {
   return iso ? t('pi.iso.short', { joints: piList(iso) }) : '';
 }
 // No frame for longer than the evidence limit (lgFreshness): "not ready" for a blocking refusal, as an invalid frame is.
-function piFreshnessLost() { const r = piRef(); if (r && r.kind === 'blocking_live_status' && !piFresh()) r.sawNotReady = true; }
+// Only for the refusal of the latch last observed: a gap under latch A says nothing about latch B.
+function piFreshnessLost() { const r = piRef(), p = piInhObs(); if (r && r.kind === 'blocking_live_status' && !piFresh() && p && r.latch === piKey(p)) r.sawNotReady = true; }
 const piRefHere = (p) => { const r = piRef(); return r && p && r.latch === piKey(p) ? r : null; }; // refusal of this latch only
 const piNotice = () => (PIX.notice && Date.now() <= PIX.notice.until ? PIX.notice : null);
 // Accepted observation: owner evidence for the refusal of the matching latch, identity binding, notices, latch clearing.
 function piObserve() {
   const e = piRefEntry(), r = e && e.evidence, fresh = piFresh(), p = fresh ? piInhObs() : null;
   if (r && r.kind === 'blocking_live_status') {
-    if (!fresh) r.sawNotReady = true; // power loss or a telemetry gap counts as "not ready" after the refusal
+    if (!fresh) piFreshnessLost(); // power loss or a telemetry gap under this latch counts as "not ready"
     else if (p && piKey(p) === r.latch) {
       if (r.maskAt == null) r.maskAt = piMask();
       else if (piMask() !== r.maskAt) r.stale = true;
