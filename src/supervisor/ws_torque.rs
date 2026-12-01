@@ -1301,7 +1301,11 @@ fn feetech_limits_api_error(
         .filter(|row| row.mode != 0)
         .map(|row| format!("J{}", row.joint))
         .collect::<Vec<_>>();
+    let setting_mismatch = evidence.and_then(|info| info.setting_mismatch);
     let mut repair = Vec::new();
+    if let Some(mismatch) = setting_mismatch {
+        repair.push(format!("{mismatch}. Check the servo settings and qualification profile, then retry Enable."));
+    }
     if !outside_limits.is_empty() {
         let names = outside_limits.join(", ");
         repair.push(format!("Move {names} inside their servo limits by hand with torque off, or recalibrate the servo limits."));
@@ -1326,9 +1330,13 @@ fn feetech_limits_api_error(
         crate::model::FEETECH_POSITION_OUTSIDE_LIMITS.into(),
     );
     error.safety_state = safety_state_hint.map(|s| format!("{s:?}"));
-    error.details = Some(Box::new(serde_json::json!({
+    let mut details = serde_json::json!({
         "joints": joints, "unreadable_joints": unreadable_joints, "recoverable": true
-    })));
+    });
+    if let Some(mismatch) = setting_mismatch {
+        details["setting_mismatch"] = serde_json::json!(mismatch);
+    }
+    error.details = Some(Box::new(details));
     error
 }
 
@@ -1342,6 +1350,7 @@ mod feetech_limits_api_tests {
         let mut evidence = FeetechLimitRefusal {
             joints: Default::default(),
             unreadable_mask: 0,
+            setting_mismatch: None,
         };
         evidence.joints[5] = Some(FeetechLimitJoint {
             joint: std::num::NonZeroU8::new(6).unwrap(),
@@ -1368,6 +1377,7 @@ mod feetech_limits_api_tests {
         let evidence = FeetechLimitRefusal {
             joints: Default::default(),
             unreadable_mask: 0b10_0010,
+            setting_mismatch: None,
         };
         let error = feetech_limits_api_error(Some(evidence), None);
         assert_eq!(

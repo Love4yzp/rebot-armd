@@ -6,7 +6,7 @@ use crate::driver::rt_contract::{
     AxisProbe, ProbeFailure, ProbeReport, ReleaseIo, TorqueReg, VerifiedMode,
 };
 use crate::driver::{ArmDriver, ArmDriverError, FeetechArmDriver};
-use crate::model::FeetechServoLimits;
+use crate::model::{FeetechServoLimits, FeetechSetting, FeetechSettingMismatch};
 use crate::protocol::feetech;
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::transport::Transport;
@@ -25,6 +25,40 @@ const OFFSET_INDEX: usize = (feetech::REG_HOMING_OFFSET_L - SETTINGS_START) as u
 const MODE_INDEX: usize = (feetech::REG_OPERATING_MODE - SETTINGS_START) as usize;
 const OVERLOAD_INDEX: usize = (feetech::REG_OVERLOAD_TORQUE - SETTINGS_START) as usize;
 
+pub(super) fn qualification_range(
+    servo_id: u8,
+    range: &RxFrame,
+) -> Result<(u16, u16), FeetechSettingMismatch> {
+    let min = u16::from_le_bytes([range.params[0], range.params[1]]);
+    let max = u16::from_le_bytes([range.params[2], range.params[3]]);
+    if max > 4095 {
+        return Err(FeetechSettingMismatch {
+            servo_id,
+            setting: FeetechSetting::MaximumAngleLimit,
+            expected: 4095,
+            observed: i32::from(max),
+        });
+    }
+    if min > max {
+        return Err(FeetechSettingMismatch {
+            servo_id,
+            setting: FeetechSetting::MinimumAngleLimit,
+            expected: i32::from(max),
+            observed: i32::from(min),
+        });
+    }
+    Ok((min, max))
+}
+
+pub(super) fn qualification_mode_mismatch(servo_id: u8, mode: u8) -> Option<FeetechSettingMismatch> {
+    (mode != 0).then_some(FeetechSettingMismatch {
+        servo_id,
+        setting: FeetechSetting::Mode,
+        expected: 0,
+        observed: i32::from(mode),
+    })
+}
+
 impl<T: Transport> FeetechArmDriver<T> {
     /// Verify configured protections and publish the initial EEPROM snapshot.
     pub(super) fn qualification_startup_probe(
@@ -37,7 +71,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             return ProbeReport::PASSIVE;
         }
         self.feetech_limits.fill(None);
-        self.feetech_qualification_startup_verified = false;
+        self.feetech_startup_probe_complete = false;
         self.feetech_limits_verified_for_goals = false;
         let mut report = ProbeReport {
             complete: false,
@@ -81,19 +115,28 @@ impl<T: Transport> FeetechArmDriver<T> {
                     deadline,
                     &mut report,
                 )?;
-                let (offset, mode) = match self.qualification_verified_settings(axis, &settings) {
-                    Ok(settings) => settings,
-                    Err((setting, expected, observed)) => {
-                        tracing::warn!(
-                            servo_id = id,
-                            setting,
-                            expected,
-                            observed,
-                            "Feetech qualification startup setting mismatch"
-                        );
-                        return None;
+                let mode = settings.params[MODE_INDEX];
+                // Configuration findings gate output independently of torque evidence.
+                let entry = qualification_range(id, &range).and_then(|(min, max)| {
+                    self.qualification_verified_settings(axis, &settings)
+                        .map(|(offset, mode)| FeetechServoLimits { id, min, max, offset, mode })
+                });
+                let mismatch = match entry {
+                    Ok(entry) => {
+                        limits[axis] = Some(entry);
+                        qualification_mode_mismatch(id, mode)
                     }
+                    Err(mismatch) => Some(mismatch),
                 };
+                if let Some(mismatch) = mismatch {
+                    tracing::warn!(
+                        servo_id = mismatch.servo_id,
+                        setting = mismatch.setting.as_str(),
+                        expected = mismatch.expected,
+                        observed = mismatch.observed,
+                        "Feetech qualification startup setting mismatch"
+                    );
+                }
                 let torque = self.qualification_read(
                     id,
                     feetech::REG_TORQUE_ENABLE,
@@ -110,18 +153,6 @@ impl<T: Transport> FeetechArmDriver<T> {
                     deadline,
                     &mut report,
                 )?;
-                let min = u16::from_le_bytes([range.params[0], range.params[1]]);
-                let max = u16::from_le_bytes([range.params[2], range.params[3]]);
-                if min > max || max > 4095 {
-                    return None;
-                }
-                limits[axis] = Some(FeetechServoLimits {
-                    id,
-                    min,
-                    max,
-                    offset,
-                    mode,
-                });
                 let state = match torque.params[0] {
                     0 => TorqueReg::Off,
                     1 => TorqueReg::On,
@@ -129,13 +160,17 @@ impl<T: Transport> FeetechArmDriver<T> {
                 };
                 let mut telemetry = [0; 8];
                 telemetry.copy_from_slice(&pose.params[..8]);
-                self.apply_decoded_position_reply(
+                if !self.apply_decoded_position_reply(
                     id,
                     0,
                     &telemetry,
                     pose.rx_at,
                     pose.req_started_at,
-                );
+                ) {
+                    return None;
+                }
+                report.measured_motion |= self.cached_states[axis].velocity.abs()
+                    > crate::tracking::STATIONARY_VELOCITY_RAD_S;
                 self.reported_enable[axis] = Some(torque.params[0]);
                 self.last_enable_confirmed[axis] = Some(torque.rx_at);
                 Some(AxisProbe::Answered {
@@ -167,8 +202,10 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.clock_pause(settle.saturating_duration_since(self.clock_now()));
             }
         }
-        self.feetech_limits = limits;
-        self.feetech_qualification_startup_verified = true;
+        if limits[..out.len()].iter().all(Option::is_some) {
+            self.feetech_limits = limits;
+        }
+        self.feetech_startup_probe_complete = true;
         report.complete = true;
         report.failure = None;
         report
@@ -178,8 +215,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         &self,
         axis: usize,
         settings: &RxFrame,
-    ) -> Result<(u16, u8), (&'static str, i32, i32)> {
+    ) -> Result<(u16, u8), FeetechSettingMismatch> {
         let calib = self.config.joint_calib(axis);
+        let servo_id = self.servo_ids[axis];
         let offset = u16::from_le_bytes([
             settings.params[OFFSET_INDEX],
             settings.params[OFFSET_INDEX + 1],
@@ -187,11 +225,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         let decoded_offset = feetech::decode_sign_magnitude(offset, 0x0800);
         if let Some(expected) = calib.expected_homing_offset_steps {
             if expected != decoded_offset {
-                return Err((
-                    "homing offset",
-                    i32::from(expected),
-                    i32::from(decoded_offset),
-                ));
+                return Err(FeetechSettingMismatch {
+                    servo_id,
+                    setting: FeetechSetting::HomingOffset,
+                    expected: i32::from(expected),
+                    observed: i32::from(decoded_offset),
+                });
             }
         }
         let expected_current = calib
@@ -199,11 +238,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             .unwrap_or(self.config.protection_current_raw);
         let current = u16::from_le_bytes([settings.params[0], settings.params[1]]);
         if expected_current != current {
-            return Err((
-                "protection current",
-                i32::from(expected_current),
-                i32::from(current),
-            ));
+            return Err(FeetechSettingMismatch {
+                servo_id,
+                setting: FeetechSetting::ProtectionCurrent,
+                expected: i32::from(expected_current),
+                observed: i32::from(current),
+            });
         }
         let overload = settings.params[OVERLOAD_INDEX];
         if let Some(expected) = calib
@@ -211,7 +251,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             .or(self.config.overload_torque_raw)
         {
             if expected != overload {
-                return Err(("overload torque", i32::from(expected), i32::from(overload)));
+                return Err(FeetechSettingMismatch {
+                    servo_id,
+                    setting: FeetechSetting::OverloadTorque,
+                    expected: i32::from(expected),
+                    observed: i32::from(overload),
+                });
             }
         }
         Ok((offset, settings.params[MODE_INDEX]))

@@ -143,6 +143,8 @@ pub struct ProbeReport {
     pub rx: u16,
     pub complete: bool,
     pub failure: Option<ProbeFailure>,
+    /// Attributable startup telemetry showed motion during this survey.
+    pub measured_motion: bool,
 }
 
 impl ProbeReport {
@@ -152,6 +154,7 @@ impl ProbeReport {
         rx: 0,
         complete: true,
         failure: None,
+        measured_motion: false,
     };
 }
 

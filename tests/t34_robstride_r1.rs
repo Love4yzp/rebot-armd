@@ -445,6 +445,7 @@ fn robstride_startup_survey_does_not_replenish_its_rx_allowance_after_empty() {
         rx: 64,
         complete: false,
         failure: Some(ProbeFailure::Incomplete),
+        measured_motion: false,
     });
     assert_eq!(clock.now(), at);
     assert_eq!(drv.can_mut().inner.rx_len(), 0);

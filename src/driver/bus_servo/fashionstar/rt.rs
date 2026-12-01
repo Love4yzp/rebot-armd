@@ -1150,6 +1150,7 @@ impl<T: Transport> FashionStarArmDriver<T> {
             rx: survey.rx,
             complete: result.is_none(),
             failure: result,
+            measured_motion: false,
         })
     }
 

@@ -65,7 +65,7 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) feetech_qualification: bool,
     /// EEPROM limit snapshot consumed by every goal/enable egress.
     pub(super) feetech_limits: [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF],
-    pub(super) feetech_qualification_startup_verified: bool,
+    pub(super) feetech_startup_probe_complete: bool,
     pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
@@ -167,7 +167,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             hw_angle_limits: vec![None; dof],
             feetech_qualification: false,
             feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
-            feetech_qualification_startup_verified: false,
+            feetech_startup_probe_complete: false,
             feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
@@ -241,7 +241,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     pub fn with_config(mut self, cfg: feetech::FeetechConfig) -> Self {
         if self.config != cfg {
             self.feetech_limits.fill(None);
-            self.feetech_qualification_startup_verified = false;
+            self.feetech_startup_probe_complete = false;
             self.feetech_limits_verified_for_goals = false;
         }
         if cfg.tx_echo.is_some() {
