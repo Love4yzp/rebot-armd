@@ -200,8 +200,8 @@ async function caseSix(browser) {
     check(c.sent.slice(m).filter((f) => f.type === 'preset').length === 0 && c.http.slice(h0).filter((p) => p === '/api/v1/motion/jog').length === 0,
       `six/no jaw: Inspect sends no preset frame and no /motion/jog (${JSON.stringify(c.sent.slice(m).map((f) => f.type))}, ${JSON.stringify(c.http.slice(h0))})`);
 
-    // REST servo writer validates first: [999] sends nothing, a valid 6-value target sends one request.
-    // api() carries actuator paths over the socket RPC or HTTP: count both.
+    // The Cartesian REST writer is refused on a joint-only arm (no family), also for a valid target; a joint
+    // servo through api() (positive control) sends one request. api() carries actuator paths over the socket RPC or HTTP: count both.
     const servoReq = (h, w) => c.http.slice(h).filter((p) => p === '/api/v1/motion/servo').length + c.sent.slice(w).filter((f) => JSON.stringify(f).includes('/api/v1/motion/servo')).length;
     h0 = c.http.length; m = c.sent.length;
     const rest = await c.page.evaluate(() => { const tx = CFG.cart.tx; CFG.cart.tx = 'rest'; try { cartSend([999]); } finally { CFG.cart.tx = tx; } return tx; });
@@ -210,7 +210,11 @@ async function caseSix(browser) {
     h0 = c.http.length; m = c.sent.length;
     await c.page.evaluate(() => { const tx = CFG.cart.tx; CFG.cart.tx = 'rest'; try { cartSend(S.obs.positions.slice(0, S.dof)); } finally { CFG.cart.tx = tx; } });
     await sleep(500);
-    check(servoReq(h0, m) === 1, `six/no jaw: REST cartSend(valid) sends one /motion/servo (positive control, http ${JSON.stringify(c.http.slice(h0))}, ws ${JSON.stringify(c.sent.slice(m).map((f) => f.type + (f.path ? ':' + f.path : '')))})`);
+    check(servoReq(h0, m) === 0, `six/no jaw: REST cartSend(valid) is refused without a Cartesian family (http ${JSON.stringify(c.http.slice(h0))})`);
+    h0 = c.http.length; m = c.sent.length;
+    await c.page.evaluate(() => api('/api/v1/motion/servo', { targets: S.obs.positions.slice(0, S.dof), epoch_id: S.epoch }, { quiet: true }).catch(() => {}));
+    await sleep(500);
+    check(servoReq(h0, m) === 1, `six/no jaw: joint servo through api() sends one /motion/servo (positive control, http ${JSON.stringify(c.http.slice(h0))}, ws ${JSON.stringify(c.sent.slice(m).map((f) => f.type + (f.path ? ':' + f.path : '')))})`);
     await sleep(300);
 
     // Expert -> Simple -> Expert -> Simple on a joint-only arm: joint mode throughout; the translation pad sends no Cartesian command.
@@ -272,11 +276,128 @@ async function caseDm(browser) {
   } finally { await c.ctx.close(); await armd.stop(); }
 }
 
+/* ---------- descriptor matrix: every control element and transport against armUi ----------
+   For each profile: the exact set of allowed kinds, the controls shown, and per probe (keys, Simple/Expert
+   switch + translation pad, Inspect, wizard move_to / Capture, REST and WS Cartesian writers, gripper,
+   move_relative, B601 servo, an unknown action route) the frames that leave the page: some when allowed,
+   zero otherwise. Jog direction per declared ui.jog_sign (+1 when undeclared). */
+const DM_PROFILE = PROFILES.dm;
+function variant(src, id, edit) {
+  const p = JSON.parse(fs.readFileSync(src, 'utf8'));
+  p.profile_id = id; if (p.urdf) p.urdf = path.join(path.dirname(src), p.urdf);
+  edit(p);
+  const f = path.join(tmp, id + '.json'); fs.writeFileSync(f, JSON.stringify(p)); return f;
+}
+const KINDS = ['cart_mode', 'view_frame', 'move_relative', 'servo:b601', 'servo:so', 'servo:joint', 'preset:inspect', 'preset:home', 'preset:park', 'calib.wizard', 'calib.hand_eye', 'move_to:wizard', 'move_to', 'gripper'];
+const BASE = ['servo:joint', 'preset:home', 'preset:park'];
+const MATRIX = [
+  { name: 'B601-DM', file: () => DM_PROFILE, sign: [-1, 1, -1, -1, 1, 1], jaw: 6,
+    allow: [...BASE, 'cart_mode', 'view_frame', 'servo:b601', 'preset:inspect', 'calib.wizard', 'calib.hand_eye', 'move_to:wizard', 'gripper'] },
+  { name: 'SO-ARM101', file: () => PROFILES.so, sign: [-1, 1, -1, -1, 1], jaw: 5, allow: [...BASE, 'cart_mode', 'move_relative', 'servo:so', 'preset:inspect', 'gripper'] },
+  { name: 'SO-ARM100', file: () => path.join(ROOT, 'profiles', 'so_arm100.json'), sign: [-1, 1, -1, -1, 1], jaw: 5, allow: [...BASE, 'cart_mode', 'move_relative', 'servo:so', 'preset:inspect', 'gripper'] },
+  { name: 'B601-RS', file: () => variant(path.join(ROOT, 'profiles', 'rebot_b601_rs.json'), 'rebot_b601_rs_t', () => {}), sign: [1, 1, 1, 1, 1, 1], jaw: null, allow: BASE },
+  { name: 'custom 6-joint no-decl', file: () => variant(path.join(ROOT, 'profiles', 'rebot_b601_rs.json'), 'custom_six', (p) => { delete p.ui; }), sign: [1, 1, 1, 1, 1, 1], jaw: null, allow: BASE },
+  { name: 'custom 7-joint jaw no-decl', file: () => variant(DM_PROFILE, 'custom_seven_jaw', (p) => { delete p.ui; }), sign: [1, 1, 1, 1, 1, 1], jaw: 6, allow: [...BASE, 'gripper'] },
+  { name: 'so_arm 7-joint move_relative', file: () => variant(DM_PROFILE, 'so_arm_seven', (p) => { p.ui = { cartesian: 'move_relative' }; delete p.damiao_ranges; delete p.damiao_gripper; delete p.torque_guard; }), sign: [1, 1, 1, 1, 1, 1], jaw: 6,
+    allow: [...BASE, 'cart_mode', 'move_relative', 'servo:so', 'gripper'] },
+];
+const KEY_J = [['KeyD', 0], ['ArrowUp', 2]];
+
+async function caseMatrix(browser, spec) {
+  const armd = await startArmd(spec.file());
+  const c = await openCockpit(browser, armd.port);
+  const tag = `matrix ${spec.name}:`;
+  const motion = (from, hfrom) => [
+    ...c.sent.slice(from).filter((f) => f.type === 'servo' || f.type === 'preset' || (f.type === 'command' && /^\/api\/v1\/(motion|action)\//.test(f.path) && f.path !== '/api/v1/motion/stop'))
+      .map((f) => (f.type === 'command' ? f.path : f.type)),
+    ...c.http.slice(hfrom).filter((p) => /^\/api\/v1\/(motion|action)\//.test(p) && p !== '/api/v1/motion/stop')];
+  const probe = async (label, fn, expect, ms = 500) => {
+    await c.page.evaluate(() => { releaseAll(); if (canSendStop()) api('/api/v1/motion/stop', {}, { quiet: true }).catch(() => {}); }); await sleep(400);
+    const m = c.sent.length, h = c.http.length;
+    await fn(); await sleep(ms);
+    const out = motion(m, h);
+    check(expect ? out.length > 0 : out.length === 0, `${tag} ${label} ${expect ? 'sends' : 'sends nothing'} (${JSON.stringify([...new Set(out)])} x${out.length})`);
+    return out;
+  };
+  try {
+    // 1. the authority: exact allowed kinds
+    const allowed = await c.page.evaluate((kinds) => kinds.filter((k) => {
+      const [kind, x] = k.split(':');
+      if (kind === 'servo') return armUi.allows('servo', { via: x, targets: S.obs.positions.slice(0, S.dof) });
+      if (kind === 'preset') return armUi.allows('preset', { name: x });
+      if (kind === 'move_to') return armUi.allows('move_to', { via: x });
+      return armUi.allows(kind);
+    }), KINDS);
+    check(JSON.stringify(allowed.sort()) === JSON.stringify([...spec.allow].sort()), `${tag} allowed kinds ${JSON.stringify(allowed)} (want ${JSON.stringify([...spec.allow].sort())})`);
+
+    // 2. controls shown from the same answers
+    const ui = await c.page.evaluate(() => {
+      const shown = (sel) => [...document.querySelectorAll(sel)].some((e) => !e.closest('[hidden]'));
+      return { cartBtn: shown('#mode-seg [data-mode="cart"]'), pads: [...document.querySelectorAll('.armui-cart')].map((e) => !e.hidden),
+        inspect: shown('[data-preset="inspect"]') || shown('[data-ex-preset="inspect"]'), frame: !document.getElementById('frame-seg-e').hidden,
+        wizard: cwDofOk(), jaw: shown('#grip-col'), kbCart: [...document.querySelectorAll('.kbd-help .kb-cart')].some((e) => !e.hidden) };
+    });
+    const a = (k) => spec.allow.includes(k);
+    check(ui.cartBtn === a('cart_mode') && ui.pads.length === 4 && ui.pads.every((x) => x === a('cart_mode')) && ui.kbCart === a('cart_mode'),
+      `${tag} Cartesian button, Simple translation pads and keyboard help follow cart_mode (${JSON.stringify(ui)})`);
+    check(ui.inspect === a('preset:inspect') && ui.frame === a('view_frame') && ui.wizard === a('calib.wizard') && ui.jaw === (spec.jaw != null),
+      `${tag} Inspect / view frame / wizard / jaw controls (${JSON.stringify(ui)})`);
+    if (await c.page.evaluate(() => typeof calRender === 'function')) {
+      const cap = await c.page.evaluate(() => { calRender(); return document.getElementById('calib-cap').disabled; });
+      check(cap === !a('calib.hand_eye'), `${tag} hand-eye Capture ${cap ? 'disabled' : 'enabled'}`);
+    }
+
+    await enable(c.page);
+    // 3. keys: joint jog direction per declared sign
+    for (const [code, j] of KEY_J) {
+      await sleep(300);
+      const q0 = (await measured(c.page))[j], m = c.sent.length;
+      await holdKey(c.page, code, 500);
+      const fr = c.servo(m), d = fr.length ? fr[fr.length - 1][j] - q0 : NaN;
+      check(fr.length > 0 && Math.sign(d) === spec.sign[j] && Math.abs(d) > 0.005, `${tag} Positive J${j + 1} (${code}) moves ${spec.sign[j] > 0 ? '+' : '-'}rad (start ${q0.toFixed(3)}, last ${fr.length ? fr[fr.length - 1][j].toFixed(3) : '-'})`);
+    }
+    await probe('jaw key Z', () => holdKey(c.page, 'KeyZ', 400), spec.jaw != null);
+
+    // 4. Simple / Expert switch and the Simple translation pad
+    await c.page.click('#ui-seg [data-ui="simple"]'); await sleep(250);
+    const mode = await c.page.evaluate(() => S.mode);
+    check((mode === 'cart') === a('cart_mode'), `${tag} Simple mode enters ${mode}`);
+    const pad = await probe('Simple translation pad', async () => {
+      await c.page.evaluate(() => { C.axes.sxy = [0, 1]; }); await sleep(700); await c.page.evaluate(() => { C.axes.sxy = [0, 0]; });
+    }, a('cart_mode'));
+    // the declared family's implementation only: B601 client IK streams servo frames, move_relative sends move_relative
+    const want = a('servo:b601') ? 'servo' : a('move_relative') ? '/api/v1/action/move_relative' : null;
+    check(pad.every((x) => x === want), `${tag} translation pad uses ${want || 'nothing'} (${JSON.stringify([...new Set(pad)])})`);
+    await c.page.click('#ui-seg [data-ui="expert"]'); await sleep(250);
+    check(await c.page.evaluate(() => S.ui === 'expert' && (S.mode !== 'cart' || armUi.allows('cart_mode'))), `${tag} back in Expert`);
+
+    // 5. Inspect (button path and direct call), wizard move_to, hand-eye, transports, gripper, move_relative, B601 servo
+    const insp = await probe('Inspect', () => c.page.evaluate(() => runPreset('inspect')), a('preset:inspect'), 700);
+    check(insp.every((x) => x === 'preset'), `${tag} Inspect sends preset frames only (${JSON.stringify(insp)})`);
+    await probe('wizard move_to', () => c.page.evaluate(() => commandRPC('/api/v1/action/move_to', { position: [0.25, 0, 0.25], orientation: { quat: [0, 1, 0, 0] }, speed: { linear: 0.03, angular: 0.3 }, tag: 'test' }, true, 2000, { arm: { via: 'wizard' } }).catch(() => {})), a('move_to:wizard'));
+    await probe('move_to without the wizard', () => c.page.evaluate(() => commandRPC('/api/v1/action/move_to', { position: [0.25, 0, 0.25] }).catch(() => {})), false);
+    await probe('calibration hover', () => c.page.evaluate(() => commandRPC('/api/v1/action/calib_hover', {}).catch(() => {})), a('calib.wizard'));
+    for (const tx of ['rest', 'ws']) {
+      await probe(`Cartesian writer (${tx})`, () => c.page.evaluate((x) => { const o = CFG.cart.tx; CFG.cart.tx = x; try { cartSend(S.obs.positions.slice(0, S.dof)); } finally { CFG.cart.tx = o; } }, tx), a('cart_mode'));
+    }
+    await probe('B601 servo frame', () => c.page.evaluate(() => sendServoFrame(S.obs.positions.slice(0, S.dof), 'b601')), a('servo:b601'));
+    await probe('joint servo through api()', () => c.page.evaluate(() => api('/api/v1/motion/servo', { targets: S.obs.positions.slice(0, S.dof), epoch_id: S.epoch }, { quiet: true }).catch(() => {})), true);
+    await probe('out-of-range servo target', () => c.page.evaluate(() => sendServoFrame(S.obs.positions.slice(0, S.dof).map(() => 999))), false);
+    await probe('gripper action', () => c.page.evaluate(() => commandRPC('/api/v1/action/gripper', { command: 'open' }).catch(() => {})), a('gripper'));
+    await probe('move_relative', () => c.page.evaluate(() => commandRPC('/api/v1/action/move_relative', { frame: 'base', d: [0, 0, 0.001] }).catch(() => {})), a('move_relative'));
+    await probe('unknown action route', () => c.page.evaluate(() => commandRPC('/api/v1/action/teleport', {}).catch(() => {})), false);
+    await probe('home', () => c.page.evaluate(() => commandRPC('/api/v1/motion/home', {}).catch(() => {})), true, 300);
+    check(c.errors.length === 0, `${tag} no page errors (${c.errors.join(' | ')})`);
+  } finally { await c.ctx.close(); await armd.stop(); }
+}
+
 (async () => {
   if (!fs.existsSync(ARMD_BIN)) throw new Error(`armd binary not found at ${ARMD_BIN}`);
   const browser = await chromium.launch();
   try {
-    for (const [name, fn] of [['so', caseSo], ['six', caseSix], ['dm', caseDm]]) {
+    const only = process.env.MATRIX_ONLY;
+    const cases = [['so', caseSo], ['six', caseSix], ['dm', caseDm], ...MATRIX.map((m) => [m.name, (b) => caseMatrix(b, m)])];
+    for (const [name, fn] of cases.filter(([n]) => !only || n.includes(only))) {
       try { await fn(browser); } catch (e) { fails++; log(`FAIL ${name}: ${e.stack || e}`); }
     }
   } finally { await browser.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
