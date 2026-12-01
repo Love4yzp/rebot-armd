@@ -63,7 +63,7 @@ async function startArmd(config) {
   return { port, stop };
 }
 
-async function openCockpit(browser, port) {
+async function openCockpit(browser, port, query = '?ui=expert') {
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'zh-CN' });
   await ctx.addInitScript(() => { try { localStorage.setItem('lang', 'zh'); } catch (_) {} });
   const page = await ctx.newPage();
@@ -83,7 +83,7 @@ async function openCockpit(browser, port) {
     ws.onMessage((raw) => { try { sent.push(JSON.parse(String(raw))); } catch (_) {} server.send(raw); });
     server.onMessage((raw) => ws.send(raw));
   });
-  await page.goto(`http://127.0.0.1:${port}/?ui=expert`);
+  await page.goto(`http://127.0.0.1:${port}/${query}`);
   await page.waitForFunction(() => typeof obsFresh === 'function' && obsFresh() && S.schemaLoaded && document.querySelectorAll('#jog-list .jrow').length === S.dof, null, { timeout: 15000 })
     .catch(async (e) => {
       const st = await page.evaluate(() => ({ fresh: typeof obsFresh === 'function' && obsFresh(), loaded: S.schemaLoaded, dof: S.dof, rows: document.querySelectorAll('#jog-list .jrow').length })).catch(() => null);
@@ -263,6 +263,58 @@ async function caseDm(browser) {
     await holdKey(c.page, 'KeyR', 600);
     frames = c.servo(m);
     check(frames.length > 0 && frames.some((f) => Math.abs(f[5]) > 0.01), 'DM: R jogs J6 wrist roll');
+    // Server actions follow schema.capabilities: armd without grasp (measure kept) hides and refuses Go; without any
+    // of them, every action route is refused and the pose / episode / teach entry points are hidden.
+    const withCaps = async (over, drop) => {
+      await c.page.unroute('**/api/v1/observation/schema').catch(() => {});
+      await c.page.route('**/api/v1/observation/schema', async (rt) => {
+        const res = await rt.fetch(); const j = await res.json();
+        j.capabilities = { ...j.capabilities, ...over }; for (const k of drop) delete j.capabilities[k];
+        await rt.fulfill({ response: res, json: j });
+      });
+      await c.page.evaluate(() => loadSchema()); await sleep(400);
+    };
+    const graspUi = () => c.page.evaluate(() => {
+      DET.avail = true; DET.enabled = true; GR.sel = { label: 'cup', score: 0.9, box: [0.4, 0.4, 0.6, 0.6] }; renderGrasp();
+      const shown = (id) => { const e = document.getElementById(id); return !!e && !e.hidden && !e.closest('[hidden]'); };
+      return { bar: shown('grasp-bar'), go: shown('grasp-go'), meas: shown('meas-go'), pset: shown('btn-pset'), ep: !document.getElementById('ep').hidden,
+        allows: ['grasp', 'measure', 'move_to_pose', 'run_sequence', 'replay'].filter((k) => armUi.allows(k)) };
+    });
+    const actionsSent = async () => {
+      const m0 = c.sent.length, h1 = c.http.length;
+      await c.page.evaluate(async () => {
+        const box = [0.4, 0.4, 0.6, 0.6];
+        await graspGo().catch(() => {});
+        for (const [p, b] of [['/api/v1/action/grasp', { dry_run: true, label: 'cup', box_norm: box, ts_ms: Date.now() }], ['/api/v1/action/measure_multiview', { label: 'cup', target: { box_norm: box } }],
+          ['/api/v1/action/move_to_pose', { name: 'no_such_pose' }], ['/api/v1/action/run_sequence', { id: 'no_such_seq' }], ['/api/v1/action/replay', { episode: 'no_such_ep' }]]) await commandRPC(p, b).catch(() => {});
+      });
+      await sleep(400);
+      return [...c.sent.slice(m0).filter((f) => f.type === 'command' && /^\/api\/v1\/action\//.test(f.path)).map((f) => f.path), ...c.http.slice(h1).filter((p) => p.startsWith('/api/v1/action/'))];
+    };
+    const full = await c.page.evaluate(() => fetch('/api/v1/observation/schema').then((x) => x.json()).then((j) => j.capabilities));
+    check(full.grasp === true && full.measure_multiview === true, `DM: mock armd publishes grasp and measure_multiview (${full.grasp}, ${full.measure_multiview})`);
+    let gu = await graspUi();
+    check(gu.go && gu.meas && gu.allows.includes('grasp') && gu.allows.includes('measure'), `DM: with grasp, Go and Measure shown (${JSON.stringify(gu)})`);
+    await withCaps({ grasp: false }, []);
+    gu = await graspUi();
+    check(gu.bar && !gu.go && gu.meas && !gu.allows.includes('grasp'), `DM: grasp=false hides Go, keeps Measure (${JSON.stringify(gu)})`);
+    let acts = await actionsSent();
+    check(!acts.includes('/api/v1/action/grasp') && acts.includes('/api/v1/action/measure_multiview'), `DM: grasp=false: Go and the grasp route send nothing, measure still sends (${JSON.stringify(acts)})`);
+    await withCaps({ grasp: false, measure_multiview: false, poses: false, replay: false, teach: { version: 1, episodes: true, sequences: false } }, []);
+    gu = await graspUi();
+    check(!gu.bar && !gu.go && !gu.meas && !gu.pset && !gu.ep && gu.allows.length === 0, `DM: no action capabilities: grasp bar, poses, episodes and teach hidden (${JSON.stringify(gu)})`);
+    acts = await actionsSent();
+    check(acts.length === 0, `DM: no action capabilities: grasp, measure, move_to_pose, run_sequence, replay send nothing (${JSON.stringify(acts)})`);
+    await withCaps({}, ['grasp', 'measure_multiview', 'poses', 'replay', 'teach']);
+    acts = await actionsSent();
+    check(acts.length === 0 && (await graspUi()).allows.length === 0, `DM: capabilities absent (older armd): every action refused (${JSON.stringify(acts)})`);
+    await c.page.unroute('**/api/v1/observation/schema');
+    await c.page.evaluate(() => { GR.sel = null; DET.avail = null; DET.enabled = false; return loadSchema(); }); await sleep(400);
+    acts = await actionsSent();
+    check(acts.filter((p) => p !== '/api/v1/action/grasp').length === 4 && acts.filter((p) => p === '/api/v1/action/grasp').length >= 1, `DM: real capabilities again: every action route sends (positive control, ${JSON.stringify(acts)})`);
+    await c.page.evaluate(() => api('/api/v1/motion/stop', {}, { quiet: true }).catch(() => {})); await sleep(600);
+    await c.page.waitForFunction(() => S.state === 'Armed' && !(S.obs && S.obs.action && S.obs.action.state === 'running'), null, { timeout: 8000 }).catch(() => {});
+
     // Negative control: the schema turns invalid while a key is held -> streaming stops, motion locked, Stop available.
     await c.page.route('**/api/v1/observation/schema', (r) => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ dof: 7, joint_names: [], limits: [] }) }));
     await c.page.keyboard.down('KeyD'); await sleep(400);
@@ -273,7 +325,49 @@ async function caseDm(browser) {
     await c.page.keyboard.up('KeyD');
     check(c.servo(m).length === 0, `DM: invalid schema stops the held stream (${c.servo(m).length} frames after)`);
     check(st.locked && st.stop, `DM: invalid schema locks motion, Stop stays enabled (${JSON.stringify(st)})`);
+    // Motion-starting enables are refused on the invalid descriptor with the reason; disabling still reaches armd.
+    await sleep(2100); // the refusal toast is rate-limited to one per 2 s
+    m = c.sent.length; let h = c.http.length;
+    const whys = await c.page.evaluate(() => Promise.all([api('/api/v1/torque', { enable: true }, { quiet: true }), api('/api/v1/mode/gravity_comp', { enable: true }, { quiet: true })]
+      .map((p) => p.then(() => 'sent', (e) => e.why || e.code || e.message))));
+    await sleep(400);
+    const enables = [...c.sent.slice(m).filter((f) => f.type === 'command').map((f) => f.path), ...c.http.slice(h)];
+    const toasts = await c.page.evaluate(() => [...document.querySelectorAll('#toasts > *')].map((x) => x.textContent));
+    check(JSON.stringify(whys) === '["invalid","invalid"]' && enables.length === 0, `DM: invalid descriptor refuses torque and gravity-comp enable (${JSON.stringify(whys)}, sent ${JSON.stringify(enables)})`);
+    check(toasts.some((x) => x.includes('未发送：机械臂配置无效')), `DM: the refusal names the reason (${JSON.stringify(toasts)})`);
+    m = c.sent.length; h = c.http.length;
+    await c.page.evaluate(() => api('/api/v1/torque', { enable: false }, { quiet: true }).catch(() => {})); await sleep(400);
+    const dis = c.sent.slice(m).filter((f) => f.type === 'command' && f.path === '/api/v1/torque').length + c.http.slice(h).filter((p) => p === '/api/v1/torque').length;
+    check(dis === 1, `DM: torque disable still reaches armd on the invalid descriptor (${dis})`);
   } finally { await c.ctx.close(); await armd.stop(); }
+}
+
+/* ---------- REST transport: the page opened with ?tx=rest. cartSend's REST writer goes through api(); /motion/servo is
+   an actuator route, so api() carries it as one WS command RPC (no fetch, no servo stream frame). An allowed target
+   sends exactly one /motion/servo request; a refused one (out of range, or no Cartesian family) sends nothing. */
+async function caseRest(browser) {
+  for (const [name, file, family] of [['B601-DM', PROFILES.dm, true], ['six/no jaw', PROFILES.six, false]]) {
+    const armd = await startArmd(file);
+    const c = await openCockpit(browser, armd.port, '?ui=expert&tx=rest');
+    const tag = `REST ${name}:`;
+    try {
+      check(await c.page.evaluate(() => CFG.cart.tx) === 'rest', `${tag} ?tx=rest selects the REST writer`);
+      await enable(c.page);
+      const send = async (label, fn, want) => {
+        await c.page.evaluate(() => { releaseAll(); C.restInflight = false; }); await sleep(400);
+        const m = c.sent.length, h = c.http.length;
+        await c.page.evaluate(fn); await sleep(600);
+        const rpc = c.sent.slice(m).filter((f) => f.type === 'command' && f.path === '/api/v1/motion/servo').length;
+        const stream = c.sent.slice(m).filter((f) => f.type === 'servo').length;
+        const http = c.http.slice(h).filter((p) => /^\/api\/v1\/(motion|action)\//.test(p) && p !== '/api/v1/motion/stop');
+        check(rpc === want && stream === 0 && http.length === 0, `${tag} ${label}: ${want} /motion/servo request(s) (command RPC ${rpc}, servo frames ${stream}, HTTP ${JSON.stringify(http)})`);
+      };
+      await send('allowed target', () => cartSend(S.obs.positions.slice(0, S.dof)), family ? 1 : 0);
+      await send('out-of-range target', () => cartSend(S.obs.positions.slice(0, S.dof).map(() => 999)), 0);
+      await send('short target', () => cartSend([0.1]), 0);
+      check(c.errors.length === 0, `${tag} no page errors (${c.errors.join(' | ')})`);
+    } finally { await c.ctx.close(); await armd.stop(); }
+  }
 }
 
 /* ---------- descriptor matrix: every control element and transport against armUi ----------
@@ -386,6 +480,17 @@ async function caseMatrix(browser, spec) {
     await probe('gripper action', () => c.page.evaluate(() => commandRPC('/api/v1/action/gripper', { command: 'open' }).catch(() => {})), a('gripper'));
     await probe('move_relative', () => c.page.evaluate(() => commandRPC('/api/v1/action/move_relative', { frame: 'base', d: [0, 0, 0.001] }).catch(() => {})), a('move_relative'));
     await probe('unknown action route', () => c.page.evaluate(() => commandRPC('/api/v1/action/teleport', {}).catch(() => {})), false);
+    // server actions: allowed and sent exactly when armd publishes the capability
+    const caps = await c.page.evaluate(() => fetch('/api/v1/observation/schema').then((x) => x.json()).then((j) => j.capabilities || {}));
+    const box = [0.4, 0.4, 0.6, 0.6];
+    for (const [kind, route, body, cap] of [['grasp', '/api/v1/action/grasp', { dry_run: true, label: 'cup', box_norm: box }, caps.grasp === true],
+      ['measure', '/api/v1/action/measure_multiview', { label: 'cup', target: { box_norm: box } }, caps.measure_multiview === true],
+      ['move_to_pose', '/api/v1/action/move_to_pose', { name: 'no_such_pose' }, caps.poses === true],
+      ['run_sequence', '/api/v1/action/run_sequence', { id: 'no_such_seq' }, !!(caps.teach && caps.teach.sequences === true)],
+      ['replay', '/api/v1/action/replay', { episode: 'no_such_ep' }, caps.replay === true]]) {
+      check(await c.page.evaluate((k) => armUi.allows(k), kind) === cap, `${tag} armUi ${kind} follows the capability (${cap})`);
+      await probe(`${kind} action (capability ${cap})`, () => c.page.evaluate(([p, b]) => commandRPC(p, { ...b, ts_ms: Date.now() }).catch(() => {}), [route, body]), cap);
+    }
     await probe('home', () => c.page.evaluate(() => commandRPC('/api/v1/motion/home', {}).catch(() => {})), true, 300);
     check(c.errors.length === 0, `${tag} no page errors (${c.errors.join(' | ')})`);
   } finally { await c.ctx.close(); await armd.stop(); }
@@ -396,7 +501,7 @@ async function caseMatrix(browser, spec) {
   const browser = await chromium.launch();
   try {
     const only = process.env.MATRIX_ONLY;
-    const cases = [['so', caseSo], ['six', caseSix], ['dm', caseDm], ...MATRIX.map((m) => [m.name, (b) => caseMatrix(b, m)])];
+    const cases = [['so', caseSo], ['six', caseSix], ['dm', caseDm], ['rest', caseRest], ...MATRIX.map((m) => [m.name, (b) => caseMatrix(b, m)])];
     for (const [name, fn] of cases.filter(([n]) => !only || n.includes(only))) {
       try { await fn(browser); } catch (e) { fails++; log(`FAIL ${name}: ${e.stack || e}`); }
     }
