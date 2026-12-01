@@ -1423,13 +1423,19 @@ impl SupervisorInner {
         let q = self.commanded_positions[joint_idx];
         let v = self.commanded_velocities[joint_idx];
         let detail = crate::safety::FaultDetail::formatted(FaultCode::ServoNoBrake, |buf| {
-            let _ = core::fmt::write(
-                buf,
-                format_args!(
+            let min = limit.min_position;
+            let max = limit.max_position;
+            let _ = if v.abs() <= 1e-3 && (q < min || q > max) {
+                core::fmt::write(buf, format_args!(
+                    "Joint '{}' reads {q:.3} rad, outside its profile limits [{min:.3}, {max:.3}] while the arm is still. Check the servo calibration (homing) or the profile limits, then restart armd.",
+                    limit.name,
+                ))
+            } else {
+                core::fmt::write(buf, format_args!(
                     "Joint '{}' has an invalid or infeasible servo braking state (q={q}, v={v}, limits=[{}, {}], vmax={}, amax={})",
                     limit.name, limit.min_position, limit.max_position, limit.max_velocity, limit.max_acceleration,
-                ),
-            );
+                ))
+            };
         });
         self.release_servo_target();
         self.servo_settled_ticks.fill(0);
@@ -1450,3 +1456,32 @@ pub mod targets;
 
 #[cfg(test)]
 mod target_tests;
+
+#[cfg(test)]
+mod servo_fault_tests {
+    use super::{FaultCode, SupervisorInner};
+    use crate::model::ArmConfig;
+
+    #[test]
+    fn servo_no_brake_message_distinguishes_still_joint_outside_limits() {
+        for (velocity, expected) in [
+            (0.0, "Joint 'shoulder_lift' reads -1.916 rad, outside its profile limits [-1.745, 1.745] while the arm is still. Check the servo calibration (homing) or the profile limits, then restart armd."),
+            (0.1, "Joint 'shoulder_lift' has an invalid or infeasible servo braking state (q=-1.9159421, v=0.1, limits=[-1.74533, 1.74533], vmax=2, amax=5)"),
+        ] {
+            let mut config = ArmConfig::rebot_dm();
+            let limit = &mut config.limits[1];
+            limit.name = "shoulder_lift".into();
+            limit.min_position = -1.74533;
+            limit.max_position = 1.74533;
+            limit.max_velocity = 2.0;
+            limit.max_acceleration = 5.0;
+            let mut supervisor = SupervisorInner::new(config);
+            supervisor.commanded_positions[1] = -1.9159421;
+            supervisor.commanded_velocities[1] = velocity;
+            supervisor.latch_servo_fault(1);
+            let fault = supervisor.safety.fault().unwrap();
+            assert_eq!(fault.code, FaultCode::ServoNoBrake);
+            assert_eq!(fault.message.as_str(), expected);
+        }
+    }
+}
