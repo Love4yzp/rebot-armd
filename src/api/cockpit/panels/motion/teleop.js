@@ -184,6 +184,7 @@ function cartVelocity() {
   return v;
 }
 function cartGripVel() {
+  if (!ARM.jaw) return 0;
   const keyVel = (S.keys.has('KeyX') ? -1 : 0) + (S.keys.has('KeyZ') ? 1 : 0); // +1 = open, -1 = close
   return clamp(keyVel + (C.gripJog || 0), -1, 1);
 }
@@ -265,6 +266,7 @@ function cartSend(t) {
 // The only WS servo sender. Never sends without a granted lease generation.
 function sendServoFrame(positions) {
   if (gcOn() || leaseModalOrPending()) return false; // the server would answer MOTION_BUSY
+  if (!armUiTargetOk(positions)) { S.servoTarget = null; return false; } // final writer: descriptor, length, finite, jaw travel
   if (!S.ws || S.ws.readyState !== 1) return false;
   if (S.leaseGeneration == null) { promptTakeControl(); return false; }
   S.streamActive = true;
@@ -719,6 +721,7 @@ function cartButton(parent, ax, s, label, sub, arrow) {
     gr.style.setProperty('--v', g + '%');
   };
   gr.addEventListener('pointerdown', (e) => {
+    if (!ARM.jaw) { e.preventDefault(); return; }
     if (isLocked()) { e.preventDefault(); toast(lockReason(), 'err'); flashLock(); return; }
     if (leaseModalOrPending()) { e.preventDefault(); return; }
     if (S.leaseGeneration == null) { e.preventDefault(); promptTakeControl(); return; }
@@ -740,6 +743,7 @@ function cartButton(parent, ax, s, label, sub, arrow) {
   });
   for (const ev of ['pointerup', 'pointercancel', 'blur']) gr.addEventListener(ev, () => { C.gripDrag = false; });
   gr.addEventListener('input', () => {
+    if (!ARM.jaw) { gr.value = '0'; return; }
     if (isLocked() || leaseModalOrPending() || S.leaseGeneration == null || C.gripGestureBlocked) {
       snapGripRange();
       if (!isLocked() && !leaseModalOrPending() && S.leaseGeneration == null && !C.gripGestureBlocked) promptTakeControl();
@@ -847,7 +851,7 @@ function jogTo(target) {
   return api('/api/v1/motion/jog', { target_positions: clampTarget(target), epoch_id: S.epoch }).catch(() => {});
 }
 function commandGrip() {
-  if (leaseModalOrPending()) return;
+  if (!ARM.jaw || leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (gcOn()) { gcGrip(S.grip > 0.5 ? -1 : 1); return; }
   if (!S.obs || !canMove()) { flashLock(); return; }

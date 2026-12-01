@@ -23,14 +23,6 @@ const CFG = {
   // Matches the side-view pose preview. If a joint moves opposite to its label on the real arm,
   // flip it here or at runtime via ?sign=-1,1,-1,-1,1 (J1..J5).
   jogSign: [-1, 1, -1, -1, 1],
-  joints: [
-    { key: 'J1', part: 'jd.base.part', motion: 'jd.base.motion', en: 'Base Yaw', neg: 'jd.base.neg', pos: 'jd.base.pos', kn: 'A', kp: 'D' },
-    { key: 'J2', part: 'jd.shoulder.part', motion: 'jd.shoulder.motion', en: 'Shoulder Pitch', neg: 'jd.shoulder.neg', pos: 'jd.shoulder.pos', kn: 'S', kp: 'W' },
-    { key: 'J3', part: 'jd.elbow.part', motion: 'jd.elbow.motion', en: 'Elbow Pitch', neg: 'jd.elbow.neg', pos: 'jd.elbow.pos', kn: '↓', kp: '↑' },
-    { key: 'J4', part: 'jd.wpitch.part', motion: 'jd.wpitch.motion', en: 'Wrist Pitch', neg: 'jd.wpitch.neg', pos: 'jd.wpitch.pos', kn: 'Q', kp: 'E' },
-    { key: 'J5', part: 'jd.wroll.part', motion: 'jd.wroll.motion', en: 'Wrist Roll', neg: 'jd.wroll.neg', pos: 'jd.wroll.pos', kn: '←', kp: '→' },
-    { key: 'J6', part: 'jd.grip.part', motion: 'jd.grip.motion', en: 'Gripper', neg: 'jd.grip.neg', pos: 'jd.grip.pos', kn: 'Z', kp: 'X' },
-  ],
   video: {
     mjpeg: QS.get('video') || '',                           // explicit MJPEG URL overrides the ws stream
     // Camera app H.264-over-WebSocket (debug_stream, --stream-mode ws).
@@ -852,7 +844,7 @@ const canSendStop = () => !!(S.ws && S.ws.readyState === 1 && S.leaseGeneration 
 const isOperational = () => S.state === 'Armed' || S.state === 'Moving';
 // collision guard protective stop (observation.collision.active): enabled, but motion commands are held
 const colHold = () => !!(S.obs && S.obs.collision && S.obs.collision.active);
-const canMove = () => isOperational() && !colHold();
+const canMove = () => ARM.valid && isOperational() && !colHold();
 const CONTROL_INPUT_SEL = '.disc, .pad, .preset, .ex-pre-btn, #btn-home, #btn-pose, #s-grip, #grip-range, .jbtn, .pose-go, #btn-gc';
 const pageHasControl = () => !!(isLive() && isOperational() && !colHold() && S.leaseGeneration != null);
 function syncControlInputsUi(active) {

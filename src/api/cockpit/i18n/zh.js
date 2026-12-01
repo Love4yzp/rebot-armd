@@ -114,6 +114,7 @@ I18N.zh = {
   'vl.roll@view': '环视', 'vl.roll.sub@view': 'J5', 'c.roll@view': 'Roll 腕转',
   'kb.cartsub@view': '空间位姿 / 简化模式（视角坐标）', 'kb.x@view': '前进 / 后退（沿视线）', 'kb.y@view': '左移 / 右移（画面水平）',
   'kb.p@view': '抬头 / 低头（J4 手腕）', 'kb.r@view': '左转 / 右转（J5 腕摆）',
+  'armui.jointOnly': '仅支持关节控制。此配置没有可用的空间位姿控制。', 'armui.invalid': '机械臂配置无效，运动已禁用（停止仍可用）', 'armui.neg': '负向', 'armui.pos': '正向',
   'grip': '夹爪', 'grip.opening': '夹爪开度', 'stick.grip6': '夹爪 J6',
   'dj.lean': '前倾', 'dj.back': '后仰', 'dj.ccw': '逆转', 'dj.cw': '顺转', 'dj.up': '上翘', 'dj.down': '下倾', 'dj.raise': '抬高', 'dj.lower': '下压', 'dj.rl': '旋左', 'dj.rr': '旋右',
   'stick.left': '左摇杆', 'stick.right': '右摇杆', 'stick.j2': 'J2 大臂', 'stick.j1': 'J1 底座', 'stick.j3': 'J3 小臂', 'stick.j5': 'J5 腕转', 'part.wrist': '手腕',

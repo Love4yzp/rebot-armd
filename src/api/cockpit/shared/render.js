@@ -64,7 +64,7 @@ function frame(ts) {
   const ctrl = pageHasControl();
   const torqued = !!(S.obs && S.obs.is_torqued);
   const act = v.map((x) => ctrl && x !== 0);
-  if (S.mode === 'cart' && ctrl && C.sending) { for (let i = 0; i < 4; i++) act[i] = true; act[GRIP] = Date.now() - S.gripCmdAt < 400; }
+  if (S.mode === 'cart' && ctrl && C.sending) { for (let i = 0; i < 4; i++) act[i] = true; if (ARM.jaw) act[GRIP] = Date.now() - S.gripCmdAt < 400; }
   poseTick(ts);
   drawOverlay();
   graspCheckInput(v);
@@ -75,7 +75,7 @@ function frame(ts) {
 
   const body = document.body;
   body.classList.toggle('offline', !live);
-  body.classList.toggle('locked', !op);
+  body.classList.toggle('locked', !op || !ARM.valid);
   body.classList.toggle('stopped', live && isStopped());
   syncControlInputsUi(ctrl);
   const cartHeld = Object.values(C.hold).some((h) => h[0] || h[1]);

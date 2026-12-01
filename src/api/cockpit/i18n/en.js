@@ -108,6 +108,7 @@ I18N.en = {
   'vl.roll@view': 'Look', 'vl.roll.sub@view': 'J5', 'c.roll@view': 'Roll',
   'kb.cartsub@view': 'Cartesian / Simple mode (view frame)', 'kb.x@view': 'Forward / back (along the view)', 'kb.y@view': 'Left / right (image horizontal)',
   'kb.p@view': 'Look up / down (J4 wrist)', 'kb.r@view': 'Turn left / right (J5 wrist swing)',
+  'armui.jointOnly': 'Joint control only. This profile has no configured Cartesian controls.', 'armui.invalid': 'Arm configuration invalid: motion disabled (Stop still works)', 'armui.neg': 'Negative', 'armui.pos': 'Positive',
   'grip': 'Gripper', 'grip.opening': 'Gripper opening', 'stick.grip6': 'Gripper J6',
   'dj.lean': 'Lean fwd', 'dj.back': 'Lean back', 'dj.ccw': 'CCW', 'dj.cw': 'CW', 'dj.up': 'Tilt up', 'dj.down': 'Tilt down', 'dj.raise': 'Raise', 'dj.lower': 'Lower', 'dj.rl': 'Rot. L', 'dj.rr': 'Rot. R',
   'stick.left': 'Left stick', 'stick.right': 'Right stick', 'stick.j2': 'J2 Shoulder', 'stick.j1': 'J1 Base', 'stick.j3': 'J3 Elbow', 'stick.j5': 'J5 Wrist roll', 'part.wrist': 'Wrist',
