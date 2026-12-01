@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn shipped_profiles_declare_what_they_use() {
-        let load = |f: &str| ArmUi::resolve(&ArmConfig::from_profile_file(&format!("{}/profiles/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap());
+        let load = |f: &str| ArmUi::resolve(&ArmConfig::from_profile_file(format!("{}/profiles/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap());
         let so100 = load("so_arm100.json");
         assert!(so100.declared && so100.dropped.is_empty(), "{:?}", so100.dropped);
         assert_eq!((so100.cartesian.as_str(), so100.presets.len(), so100.jog_sign.len()), ("move_relative", 1, 6));

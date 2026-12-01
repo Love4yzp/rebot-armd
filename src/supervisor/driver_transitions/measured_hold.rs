@@ -171,7 +171,11 @@ impl SupervisorInner {
                 } else {
                     self.measured_hold.captured_continuity_epoch[j] = None;
                     self.measured_hold.last_seen_fresh_at[j] = None;
-                    self.measured_hold.joint_status[j] = JointHoldStatus::UnheldNoFreshFeedback;
+                    self.measured_hold.joint_status[j] = if snap.hold_mode_verified[j] {
+                        JointHoldStatus::UnheldNoFreshFeedback
+                    } else {
+                        JointHoldStatus::UnheldNoVerifiedMode
+                    };
                     invalidated_mask |= 1u64 << j;
                 }
                 continue;

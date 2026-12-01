@@ -130,7 +130,7 @@
         <div class="view3d" id="view3d" role="region" data-i18n-aria="v3.aria" aria-label="3D 视图" hidden>
           <canvas id="v3-canvas"></canvas>
           <span class="v3-status" id="v3-status" role="status"></span>
-          <div class="v3-legend"><span class="k-meas"><i></i><b data-i18n="v3.leg.meas">实测</b></span><span class="k-cmd"><i></i><b data-i18n="v3.leg.cmd">指令</b></span><span class="k-ws"><i></i><b data-i18n="v3.leg.ws">工作空间</b></span><span class="k-ko"><i></i><b data-i18n="v3.leg.ko">禁入区</b></span></div>
+          <div class="v3-legend"><span class="k-meas"><i></i><b data-i18n="v3.leg.meas">实测</b></span><span class="k-cmd"><i></i><b data-i18n="v3.leg.cmd">指令</b></span><span class="k-ws"><i></i><b data-i18n="v3.leg.ws">工作空间</b></span><span class="k-ko"><i></i><b data-i18n="v3.leg.ko">禁入区</b></span><span class="k-pose"><i></i><b data-i18n="v3.leg.pose">已存点位</b></span></div>
         </div>
         <div class="grasp-bar" id="grasp-bar" role="group" data-i18n-aria="grasp.aria" aria-label="点框抓取" hidden>
           <div class="grasp-info" id="grasp-info"><b id="grasp-label">--</b><span class="mono" id="grasp-score">--</span><span class="oc-src" id="grasp-src"></span><button class="oc-x" id="grasp-x" type="button" data-i18n-aria="oc.x" aria-label="取消选择">×</button></div>
@@ -513,6 +513,8 @@
             <button class="btn" id="pi-copy" type="button"></button>
           </details>
         </div>
+        <div class="owner-banner" id="can-stall-msg" role="status" hidden></div>
+        <div class="owner-banner ms-banner" id="ms-no-reply" role="alert" hidden></div>
         <div class="owner-banner ms-banner" id="ms-banner" role="alert" aria-live="polite" hidden>
           <small class="ms-flash" id="ms-flash" role="status" hidden></small>
           <b class="ms-title" id="ms-title"></b>
@@ -529,9 +531,9 @@
           <small class="ms-why" id="ms-why" aria-live="polite"></small>
           <small class="ms-pin-help" id="ms-pin-help" data-i18n="ms.pin_help" hidden>不知道 PIN？在 reCamera 控制台 → rebot-teleop 设置 → 操作员权限中找到该设置，或重新设置 PIN。</small>
           <div class="ms-confirm" id="ms-confirm" hidden>
-            <span data-i18n="ms.confirm">将写入此机械臂配置中的电机设置。此操作不会开启力矩。</span>
+            <span data-i18n="ms.confirm_restore">两项检查通过后，将写入此机械臂配置中的电机设置。</span>
             <div class="ms-acts">
-              <button class="btn btn-primary" id="ms-confirm-ok" type="button" data-i18n="ms.confirm_ok">恢复</button>
+              <button class="btn btn-primary" id="ms-confirm-ok" type="button" data-i18n="ms.confirm_ok">验证并恢复</button>
               <button class="btn" id="ms-confirm-cancel" type="button" data-i18n="cancel">取消</button>
             </div>
           </div>
@@ -614,7 +616,7 @@
       <!-- simple: one integrated cockpit (safety block is moved in here by setUi) -->
       <div class="sc-card cockpit only-simple" id="cockpit">
         <div id="ck-safety"></div>
-        <div class="ready" id="s-ready"><i class="dot"></i><span id="s-ready-txt">--</span></div>
+        <div class="ready" id="s-ready"><i class="dot"></i><span id="s-ready-txt">--</span><details class="fm-details s-fm-details" id="s-fm-details" hidden><summary data-i18n="ms.details">技术详情</summary><pre class="mono" id="s-fm-details-pre"></pre></details></div>
         <div class="ck-top">
           <div class="presets">
             <button class="preset" data-preset="home">
@@ -687,7 +689,7 @@
           <span class="sep"></span>
           <span data-s="EStop">E-STOP</span><span data-s="Fault">FAULT</span>
         </div>
-        <div class="fault-msg" id="fault-msg"></div>
+        <div class="fault-msg" id="fault-msg"><span id="fault-msg-txt"></span><details class="fm-details" id="fm-details" hidden><summary data-i18n="ms.details">技术详情</summary><pre class="mono" id="fm-details-pre"></pre></details></div>
       </div>
 
       <!-- expert: joints -->
@@ -809,7 +811,8 @@
     <ol class="calib-list mono" id="calib-list"></ol>
     <div class="calib-result mono" id="calib-result" hidden></div>
     <div class="calib-actions">
-      <button class="btn btn-primary" id="calib-cap" type="button" data-i18n="calib.cap">采集当前点位</button>
+      <button class="btn btn-primary" id="calib-cap" type="button" data-i18n="calib.cap" aria-describedby="calib-cap-why">采集当前点位</button>
+      <small class="calib-cap-why" id="calib-cap-why" role="status" aria-live="polite" hidden></small>
       <button class="btn" id="calib-solve" type="button" data-i18n="calib.solve">求解标定</button>
       <button class="btn" id="calib-export" type="button" data-i18n="calib.export">导出配置</button>
       <button class="btn calib-reset" id="calib-reset" type="button" data-i18n="calib.reset">重置</button>

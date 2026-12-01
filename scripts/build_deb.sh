@@ -125,7 +125,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
             echo "Error: no lib/gcc/riscv64-unknown-linux-musl/<version>/lib64v0p7_xthead/lp64d under ${TOOLCHAIN_ROOT}" >&2
             exit 1
         fi
+        # -enable-machine-outliner=never: see .cargo/config.toml (outliner miscompile, 1.6.3).
         export RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static \
+-C llvm-args=-enable-machine-outliner=never \
 -L ${GCC_LIB_DIR} \
 -L ${TOOLCHAIN_ROOT}/sysroot/lib64v0p7_xthead/lp64d \
 -L ${TOOLCHAIN_ROOT}/sysroot/usr/lib64v0p7_xthead/lp64d"

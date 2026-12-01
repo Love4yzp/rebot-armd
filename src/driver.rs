@@ -472,6 +472,8 @@ pub enum CarryoverMotorClearOutcome {
 }
 
 pub trait ArmDriver: Send {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> { None }
+
     fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
 
     /// One-time read-only commissioning on the executor writer before the startup survey.
@@ -494,6 +496,12 @@ pub trait ArmDriver: Send {
             && !self.has_any_joint_enabled()
             && !self.has_known_partial_enable()
             && !self.torque_transition_pending()
+    }
+
+    /// Whether the last confirmed disarm still stands for a zero-frame Disable.
+    /// Drivers may retain causal disarm evidence after feedback ages out.
+    fn has_confirmed_disarm_since_last_enable(&self) -> bool {
+        self.is_hardware_disarmed_confirmed()
     }
 
     /// Actively obtain fresh causal per-axis physical disarm proof within `deadline` using ONLY
@@ -1062,6 +1070,12 @@ pub trait ArmDriver: Send {
     /// in pre-enable validation/drain phases before transmitting enable frames.
     fn enable_frames_dispatched(&self) -> bool {
         self.has_any_joint_enabled() || self.has_known_partial_enable()
+    }
+
+    /// Consume attributed enable TIMEOUT replies as (expected, observed) counts per joint.
+    /// This diagnostic evidence does not authorize torque.
+    fn take_enable_timeout_readbacks(&mut self) -> [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF] {
+        [None; crate::rt_core::mailbox::MAX_DOF]
     }
 
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded by the most recent enable

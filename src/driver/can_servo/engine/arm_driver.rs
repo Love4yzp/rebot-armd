@@ -12,6 +12,10 @@ use crate::protocol::damiao;
 use crate::transport::{CanTransport, TransportError};
 
 impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> {
+        self.can.can_stall_monitor()?.observation()
+    }
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,
@@ -42,16 +46,17 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
     /// after its flushed `CMD_DISABLE` submission whenever `panic_disable_step` is active). Never
     /// trusts stale pre-enable cached `motor_status == 0`.
     fn is_hardware_disarmed_confirmed(&self) -> bool {
+        self.is_feedback_valid() && self.has_confirmed_disarm_since_last_enable()
+    }
+
+    fn has_confirmed_disarm_since_last_enable(&self) -> bool {
         !self.motor_ids.is_empty()
             && !self.is_enabled
             && !self.is_enabling
             && !self.torque_transition_pending()
             && self.disable_dispatched_mask == 0
             && !self.awaiting_rx_boundary
-            && self.is_feedback_valid()
-            && self.enable_state() == EnableState::Disabled
-            && !self.has_any_joint_enabled()
-            && !self.has_known_partial_enable()
+            && self.motor_status.iter().all(|&status| status == 0)
             && (0..self.motor_ids.len()).all(|i| {
                 let causal_after_enable = self
                     .motor_disarmed_after_enable
@@ -649,6 +654,10 @@ impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
             || self.motor_energized_mask != 0
             || self.has_any_joint_enabled()
             || self.has_known_partial_enable()
+    }
+
+    fn take_enable_timeout_readbacks(&mut self) -> [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF] {
+        std::mem::take(&mut self.enable_timeout_readbacks)
     }
 
     fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> {

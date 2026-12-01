@@ -573,8 +573,17 @@ impl CanRxTime {
     }
 }
 
+mod can_stall;
+pub use can_stall::CanStallMonitor;
+
+#[cfg(test)]
+pub(crate) use can_stall::Windows as CanStallWindows;
+
 /// CAN bus frame transport trait
 pub trait CanTransport: Send {
+    fn enable_can_stall_monitor(&mut self) {}
+    fn can_stall_monitor(&self) -> Option<&CanStallMonitor> { None }
+
     /// Optional deterministic clock supplied by test transports ([`DriverClock`]).
     /// Production transports return `None`: drivers use the system clock unchanged.
     fn clock(&self) -> Option<std::sync::Arc<dyn DriverClock>> {

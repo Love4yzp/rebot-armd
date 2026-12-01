@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -51,10 +52,10 @@ fn b601_limits() -> Vec<DamiaoLimits> {
         .collect()
 }
 
-type WsStream =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsStream<S = tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> =
+    tokio_tungstenite::WebSocketStream<S>;
 
-async fn ws_send_recv(ws: &mut WsStream, msg: Value) -> Value {
+async fn ws_send_recv(ws: &mut WsStream<impl AsyncRead + AsyncWrite + Unpin>, msg: Value) -> Value {
     ws.send(Message::Text(msg.to_string().into())).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -82,7 +83,7 @@ async fn ws_send_recv(ws: &mut WsStream, msg: Value) -> Value {
     }
 }
 
-async fn ws_acquire_lease(ws: &mut WsStream, client_id: &str) -> (u64, u64) {
+async fn ws_acquire_lease(ws: &mut WsStream<impl AsyncRead + AsyncWrite + Unpin>, client_id: &str) -> (u64, u64) {
     let reply = ws_send_recv(
         ws,
         json!({
@@ -101,7 +102,7 @@ async fn ws_acquire_lease(ws: &mut WsStream, client_id: &str) -> (u64, u64) {
 }
 
 async fn ws_cmd(
-    ws: &mut WsStream,
+    ws: &mut WsStream<impl AsyncRead + AsyncWrite + Unpin>,
     req_id: u64,
     gen: u64,
     epoch: u64,

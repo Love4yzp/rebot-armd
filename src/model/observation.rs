@@ -8,11 +8,31 @@ use super::{
     SafetyTextSpare, TcpState, WorkspaceViolationSpare,
 };
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanObservation {
+    pub state: Option<CanLinkState>,
+    pub tx_error_counter: Option<u16>,
+    pub suspected_tx_stall: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING-KEBAB-CASE")]
+pub enum CanLinkState { ErrorActive, ErrorWarning, ErrorPassive, BusOff, Stopped, Sleeping }
+
+#[cfg(any(target_os = "linux", test))]
+impl CanLinkState {
+    pub(crate) fn parse(state: &str) -> Option<Self> {
+        serde_json::from_value(serde_json::Value::String(state.into())).ok()
+    }
+}
+
 /// Full arm telemetry / observation
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ArmObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safe_hold: Option<SafeHoldObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can: Option<CanObservation>,
     pub timestamp: f64,
     pub positions: Vec<f32>,
     pub velocities: Vec<f32>,
@@ -142,6 +162,7 @@ impl ArmObservation {
     pub fn blank() -> Self {
         Self {
             safe_hold: None,
+            can: None,
             timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
@@ -294,4 +315,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

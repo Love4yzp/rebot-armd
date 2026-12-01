@@ -906,6 +906,8 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             ArmDriverError::TorqueOffWouldDrop => "TorqueOffWouldDrop",
             ArmDriverError::DisableRequestExpired => "DisableRequestExpired",
             ArmDriverError::RangeCheckUnverified => "RangeCheckUnverified",
+            ArmDriverError::MotorNoReply { .. } => "MotorNoReply",
+            ArmDriverError::EnableRegisterPreflight(_) => "EnableRegisterPreflight",
             ArmDriverError::RangeCheckMismatch => "RangeCheckMismatch",
             ArmDriverError::RxDrainTimeout => "RxDrainTimeout",
             ArmDriverError::EnableTimeout { .. } => "EnableTimeout",
@@ -987,6 +989,8 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
         ArmDriverError::TorqueOffWouldDrop,
         ArmDriverError::DisableRequestExpired,
         ArmDriverError::RangeCheckUnverified,
+        ArmDriverError::MotorNoReply { joint_mask: 1 },
+        ArmDriverError::EnableRegisterPreflight("ambiguous register reply"),
         ArmDriverError::RangeCheckMismatch,
         ArmDriverError::RxDrainTimeout,
         ArmDriverError::EnableTimeout {

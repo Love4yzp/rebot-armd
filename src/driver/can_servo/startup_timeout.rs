@@ -13,7 +13,7 @@ use crate::transport::{CanTransport, TransportError, MAX_REALTIME_MONOTONIC_OFFS
 use super::engine::recovery::can_rx_time_to_monotonic;
 use super::registers::REGISTER_REPLY_TIMEOUT;
 
-const ROUND_TIMEOUT: Duration = Duration::from_millis(8);
+const ROUND_TIMEOUT: Duration = Duration::from_millis(20);
 const ROUND_PAUSE: Duration = Duration::from_millis(10);
 const RX_PAUSE: Duration = Duration::from_micros(500);
 
@@ -147,17 +147,27 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     fn check_startup_disarm_evidence(&self, gate_seq: u64) -> Result<(), ArmDriverError> {
-        if self.awaiting_rx_boundary
-            || self.last_nondisarm_evidence_seq.iter().any(|&seq| seq > gate_seq)
-        {
+        if self.awaiting_rx_boundary {
             return Err(ArmDriverError::ProtocolStatic(
-                "startup TIMEOUT disarm evidence lost RX continuity or contains adverse feedback",
+                "startup TIMEOUT disarm evidence lost RX continuity",
             ));
+        }
+        if let Some(k) = self.last_nondisarm_evidence_seq.iter().position(|&seq| seq > gate_seq) {
+            let motor = self.motor_ids[k];
+            return Err(ArmDriverError::Protocol(format!(
+                "startup TIMEOUT disarm evidence contains adverse or untrustworthy feedback from J{} (CAN ID 0x{motor:X})",
+                k + 1
+            )));
         }
         Ok(())
     }
 
-    fn gather_startup_round(&mut self, gate_seq: u64, stamp: StopStamp) -> Result<Instant, ArmDriverError> {
+    fn gather_startup_round(
+        &mut self,
+        round: usize,
+        gate_seq: u64,
+        stamp: StopStamp,
+    ) -> Result<Instant, ArmDriverError> {
         self.check_startup_disarm_evidence(gate_seq)?;
         self.drain_startup_rx()?;
         self.check_startup_disarm_evidence(gate_seq)?;
@@ -166,43 +176,64 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let round_seq = self.rx_seq;
         let round_start = self.now();
         let deadline = Deadline::after(round_start, ROUND_TIMEOUT);
+        let fresh = |driver: &Self, k: usize| {
+            driver.last_feedback_instant[k].filter(|&at| {
+                driver.last_feedback_seq[k] > round_seq
+                    && driver.motor_status[k] == 0
+                    && at >= round_start
+                    && at < deadline.at
+            })
+        };
+        let poll_failure = |driver: &Self, reason: &str| {
+            let missing: Vec<_> = driver.motor_ids.iter().enumerate()
+                .filter(|&(k, _)| fresh(driver, k).is_none())
+                .map(|(k, motor)| format!("J{} (CAN ID 0x{motor:X})", k + 1))
+                .collect();
+            let detail = if missing.is_empty() {
+                "all motors have in-window status-zero evidence".to_owned()
+            } else {
+                format!("missing fresh status-zero evidence from {}", missing.join(", "))
+            };
+            ArmDriverError::Protocol(format!(
+                "startup TIMEOUT status poll {reason} in round {round}: {detail}"
+            ))
+        };
         for k in 0..self.motor_ids.len() {
             self.strict_stop_check(Some(stamp))?;
             let motor = self.motor_ids[k];
-            self.send_with_retry(TxKind::Refresh, Some(stamp), Some(deadline), false, |_| {
+            match self.send_with_retry(TxKind::Refresh, Some(stamp), Some(deadline), false, |_| {
                 Some(damiao::build_refresh_frame(motor))
-            }).map_err(Self::refusal_to_driver_err)?;
+            }) {
+                Ok(_) => {}
+                Err(TxRefusal::DeadlinePassed) => {
+                    return Err(poll_failure(self, "interrupted by a transmit deadline"));
+                }
+                Err(error) => return Err(Self::refusal_to_driver_err(error)),
+            }
         }
         self.flush_can_and_commit()?;
         while !deadline.passed(self.now()) {
             self.strict_stop_check(Some(stamp))?;
             self.drain_startup_rx()?;
             self.check_startup_disarm_evidence(gate_seq)?;
-            let oldest = (0..self.motor_ids.len()).map(|k| {
-                self.last_feedback_instant[k].filter(|&at| {
-                    self.last_feedback_seq[k] > round_seq
-                        && self.motor_status[k] == 0
-                        && at >= round_start
-                        && at < deadline.at
-                })
-            }).min().flatten();
+            let oldest = (0..self.motor_ids.len()).map(|k| fresh(self, k)).min().flatten();
             if let Some(oldest) = oldest.filter(|_| !deadline.passed(self.now())) {
                 return Ok(oldest);
             }
             self.pause(RX_PAUSE);
         }
-        Err(ArmDriverError::ProtocolStatic("startup TIMEOUT status poll expired"))
+        Err(poll_failure(self, "expired"))
     }
 
     fn gather_startup_write_evidence(&mut self, stamp: StopStamp) -> Result<(u64, Instant), ArmDriverError> {
         self.drain_startup_rx()?;
         let gate_seq = self.rx_seq;
         self.whole_arm_rest_window.reset();
-        self.gather_startup_round(gate_seq, stamp)?;
+        self.gather_startup_round(1, gate_seq, stamp)?;
         self.pause(ROUND_PAUSE);
-        self.gather_startup_round(gate_seq, stamp)?;
+        self.gather_startup_round(2, gate_seq, stamp)?;
         self.pause(ROUND_PAUSE);
-        let oldest_round_three = self.gather_startup_round(gate_seq, stamp)?;
+        let oldest_round_three = self.gather_startup_round(3, gate_seq, stamp)?;
         Ok((gate_seq, oldest_round_three))
     }
 

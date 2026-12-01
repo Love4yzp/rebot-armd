@@ -105,4 +105,50 @@ for (const [p, b, c] of [['/api/v1/motion/servo', { targets: [0, 0, 0, 0, 0, 0, 
   ok(e && e.code === 'ARM_UI_REFUSED' && e.cancelled === true, `custom 7-joint: ${p} ${JSON.stringify(c || {})} refused`);
 }
 ok(ctx.armGate('/api/v1/motion/stop', {}, null) === null && ctx.armGate('/api/v1/poses/save', {}, null) === null, 'stop and non-motion routes pass');
-console.log(`PASS cockpit arm gate: ${n} checks over ${files.length} files`);
+ok(ctx.armGate('/api/v1/calibration/mit_timeout', {}, null) === null, 'non-motion Verify and restore reaches backend verification');
+
+async function checkGripperTools() {
+  const tools = src['panels/calibration/tools.js'];
+  const gate = tools.slice(tools.indexOf('function gtGate('), tools.indexOf('const gtGateText'));
+  const handlers = tools.slice(tools.indexOf('async function gbRun('), tools.indexOf('\n}', tools.indexOf('async function gtRun(')) + 2);
+  let renders = 0;
+  const sent = [];
+  const state = { obs: { is_torqued: true, gripper: { baseline: {} } }, state: 'Armed' };
+  const gripper = { zero_check: true, calibration: true };
+  const panel = {
+    S: state, armUi: ctx.armUi, GT: { armedUntil: Infinity }, GB: { armedUntil: Infinity },
+    toolsCaps: () => ({ gripper }), obsFresh: () => true,
+    isStopped: () => state.state === 'Fault', leaseOther: () => null,
+    gtRender: () => { renders++; }, t: (key) => key, isCancelledErr: () => true,
+    commandRPC: async (path) => { sent.push(path); throw new Error('test stops at dispatch'); },
+  };
+  vm.runInNewContext(gate + handlers + '\nthis.runZero = gtRun; this.runBaseline = gbRun; this.gate = gtGate;', panel);
+  const runBoth = async () => { await panel.runZero(false); await panel.runBaseline(); };
+  ctx.setArm(ctx.armUiFromSchema(schema(7, null, {})));
+  ok(panel.gate('zero') === 'jaw' && panel.gate('baseline') === 'jaw', 'gripper tools disable both controls when the descriptor has no jaw');
+  await runBoth();
+  ok(sent.length === 0 && renders === 2, 'both handlers block a stale click when the descriptor has no jaw');
+  ctx.setArm(ctx.armUiFromSchema(schema(7, 6, {})));
+  state.obs.action = { state: 'running' };
+  await runBoth();
+  ok(sent.length === 0 && renders === 4, 'both handlers block a stale click when an action starts');
+  state.obs.action = null;
+  gripper.zero_check = false;
+  ok(panel.gate('zero') === 'unsupported' && panel.gate('baseline') === null, 'withdrawn zero-check support leaves baseline available');
+  await panel.runZero(false);
+  await panel.runZero(true);
+  ok(sent.length === 0, 'withdrawn zero-check support blocks both check and store clicks');
+  await panel.runBaseline();
+  gripper.zero_check = true;
+  delete state.obs.gripper.baseline;
+  ok(panel.gate('baseline') === 'unsupported' && panel.gate('zero') === null, 'missing baseline leaves zero-check available');
+  await panel.runBaseline();
+  await panel.runZero(false);
+  assert.deepEqual(sent, ['/api/v1/action/gripper_calibrate', '/api/v1/action/gripper_zero_check']);
+  n++;
+}
+
+checkGripperTools().then(() => console.log(`PASS cockpit arm gate: ${n} checks over ${files.length} files`)).catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

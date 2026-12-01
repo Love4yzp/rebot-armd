@@ -176,19 +176,29 @@ impl Estimate {
 /// Samples of one gripper move: (position, |τ|, |v|), fixed capacity, decimated when full.
 #[derive(Debug, Clone)]
 pub struct MoveSamples {
-    buf: Box<[(f32, f32, f32); MOVE_SAMPLE_CAP]>,
+    buf: Box<[MoveSample; MOVE_SAMPLE_CAP]>,
     len: usize,
     /// Keep every `stride`-th offered sample.
     stride: usize,
     offered: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct MoveSample {
+    pub(crate) values: (f32, f32, f32),
+    pub(crate) elapsed_s: Option<f32>,
+}
+
 impl Default for MoveSamples {
-    fn default() -> Self { Self { buf: Box::new([(0.0, 0.0, 0.0); MOVE_SAMPLE_CAP]), len: 0, stride: 1, offered: 0 } }
+    fn default() -> Self { Self { buf: Box::new([MoveSample::default(); MOVE_SAMPLE_CAP]), len: 0, stride: 1, offered: 0 } }
 }
 
 impl MoveSamples {
     pub fn push(&mut self, q: f32, tau_abs: f32, v_abs: f32) {
+        self.push_sample(q, tau_abs, v_abs, None);
+    }
+
+    pub(crate) fn push_sample(&mut self, q: f32, tau_abs: f32, v_abs: f32, elapsed_s: Option<f32>) {
         if !(q.is_finite() && tau_abs.is_finite() && v_abs.is_finite()) { return; }
         self.offered += 1;
         if !(self.offered - 1).is_multiple_of(self.stride) { return; }
@@ -198,13 +208,14 @@ impl MoveSamples {
             self.len = MOVE_SAMPLE_CAP / 2;
             self.stride *= 2;
         }
-        self.buf[self.len] = (q, tau_abs, v_abs);
+        self.buf[self.len] = MoveSample { values: (q, tau_abs, v_abs), elapsed_s };
         self.len += 1;
     }
 
     pub fn len(&self) -> usize { self.len }
     pub fn is_empty(&self) -> bool { self.len == 0 }
-    pub fn iter(&self) -> impl Iterator<Item = &(f32, f32, f32)> { self.buf[..self.len].iter() }
+    pub fn iter(&self) -> impl Iterator<Item = &(f32, f32, f32)> { self.as_slice().iter().map(|s| &s.values) }
+    pub(crate) fn as_slice(&self) -> &[MoveSample] { &self.buf[..self.len] }
 
     /// Resets counters in place without reallocating or freeing the backing buffer.
     pub fn reset(&mut self) {

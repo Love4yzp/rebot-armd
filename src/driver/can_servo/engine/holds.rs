@@ -67,10 +67,10 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let mode_ok = mode.is_some();
             if (hold_mask & (1u64 << i)) == 0 {
                 let _ = self.pending_hold_tx.drop_joint(i);
-                report.joint_status[i] = if !fresh_ok {
-                    JointHoldStatus::UnheldNoFreshFeedback
-                } else if !mode_ok {
+                report.joint_status[i] = if !mode_ok {
                     JointHoldStatus::UnheldNoVerifiedMode
+                } else if !fresh_ok {
+                    JointHoldStatus::UnheldNoFreshFeedback
                 } else {
                     JointHoldStatus::SkippedOff
                 };
@@ -87,14 +87,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 };
                 continue;
             }
-            if !targets[i].position.is_finite() {
-                let _ = self.pending_hold_tx.drop_joint(i);
-                report.joint_status[i] = JointHoldStatus::UnheldNoFreshFeedback;
-                continue;
-            }
             if !mode_ok {
                 let _ = self.pending_hold_tx.drop_joint(i);
                 report.joint_status[i] = JointHoldStatus::UnheldNoVerifiedMode;
+                continue;
+            }
+            if !targets[i].position.is_finite() {
+                let _ = self.pending_hold_tx.drop_joint(i);
+                report.joint_status[i] = JointHoldStatus::UnheldNoFreshFeedback;
                 continue;
             }
             let probe_target = JointTarget {

@@ -57,7 +57,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         Self::new_inner(can, motor_ids)
     }
 
-    fn new_inner(can: C, motor_ids: Vec<u16>) -> Self {
+    fn new_inner(mut can: C, motor_ids: Vec<u16>) -> Self {
+        can.enable_can_stall_monitor();
         let dof = motor_ids.len();
         let clock = can.clock();
         let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
@@ -102,7 +103,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             last_adverse_feedback_seq: [0; MAX_MODE_JOINTS],
             last_nondisarm_evidence_seq: vec![0; dof],
             last_timeout_req_at: [acquired_at; MAX_MODE_JOINTS],
+            staged_timeout_req_mask: 0,
+            staged_range_reads: false,
             enable_timeout_quiet_until: [acquired_at; MAX_MODE_JOINTS],
+            enable_timeout_order: EnableTimeoutOrder::AfterRestore,
+            enable_range_quiet_until: None,
             release_rx_frames: 0,
             release_rx_limit: crate::rt_core::ops::RX_FRAME_BUDGET,
             release_tx_limit: None,
@@ -208,6 +213,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_lease_gen: None,
             enable_frames_sent_any: false,
             last_timeout_unset: None,
+            enable_timeout_readbacks: [None; crate::rt_core::mailbox::MAX_DOF],
             tx_probe: None,
             last_tx_pf_status: PosForceTxStatus::Unobserved,
             pf_fresh_gen: 0,
@@ -425,11 +431,34 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.staged_wire_pos_mask = 0;
     }
 
+    pub(super) fn note_range_read_delivery(&mut self, at: Instant) {
+        self.enable_range_quiet_until =
+            Some(at + TICKED_RANGE_CHECK_REPLY_TIMEOUT + Duration::from_nanos(1));
+    }
+
     /// Single confirmed-delivery flush boundary: commits staged watchdog timestamps iff `flush()`
     /// succeeds, and discards them on error.
     #[inline]
     pub(in crate::driver::can_servo) fn flush_can_and_commit(&mut self) -> Result<(), TransportError> {
-        match self.can.flush() {
+        let result = self.can.flush();
+        if self.staged_timeout_req_mask != 0 {
+            let flushed = self.now();
+            for joint in handshake::mask_joints(self.staged_timeout_req_mask) {
+                self.last_timeout_req_at[joint] = flushed;
+            }
+            if result.is_ok() {
+                self.staged_timeout_req_mask = 0;
+            }
+        }
+        if self.staged_range_reads {
+            // A failed flush may have released part of the buffer. A raw flush
+            // elsewhere leaves this marker set, so retry cleanup fences it too.
+            self.note_range_read_delivery(self.now());
+            if result.is_ok() {
+                self.staged_range_reads = false;
+            }
+        }
+        match result {
             Ok(()) => {
                 self.commit_staged_ctrl_tx();
                 Ok(())
@@ -1057,8 +1086,16 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(super) last_nondisarm_evidence_seq: Vec<u64>,
     /// Last possible TIMEOUT request per axis, starting at acquisition to fence prior traffic.
     pub(super) last_timeout_req_at: [Instant; MAX_MODE_JOINTS],
+    /// Requests possibly submitted to a buffered transport. Even a failed flush can deliver
+    /// requests, so anchor their quiet period at flush return.
+    pub(super) staged_timeout_req_mask: u32,
     /// Inclusive stale-reply cutoff saved when an enable TIMEOUT read is submitted.
     pub(super) enable_timeout_quiet_until: [Instant; MAX_MODE_JOINTS],
+    pub(super) enable_timeout_order: EnableTimeoutOrder,
+    /// A possibly retained CTRL_MODE, PMAX, VMAX or TMAX read.
+    pub(super) staged_range_reads: bool,
+    /// Earliest safe time to start the RX drain for a new range or CTRL_MODE batch.
+    pub(super) enable_range_quiet_until: Option<Instant>,
     /// Per-release RX frame counter shared across Step 2 RX, transition polls, ModeSwitch, MIT
     /// recovery, and commissioning (one release ledger).
     pub(in crate::driver::can_servo) release_rx_frames: u16,
@@ -1291,6 +1328,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.
     pub(in crate::driver::can_servo) last_timeout_unset: Option<MotorTimeoutUnsetInfo>,
+    pub(in crate::driver::can_servo) enable_timeout_readbacks:
+        [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF],
     /// Active/confirmed CAN transmit probe recorded for clearing `CAN_TX_STALLED` (zero alloc).
     pub(in crate::driver::can_servo) tx_probe: Option<TxProbeState>,
     /// Attempt-scoped J7 position-force freshness status observed in the most recent bounded TX pass.

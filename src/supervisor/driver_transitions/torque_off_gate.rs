@@ -6,6 +6,25 @@ use super::*;
 use super::super::*;
 
 impl SupervisorInner {
+    /// An ordinary Disable can acknowledge an already completed disarm without bus I/O.
+    pub(super) fn disable_is_noop(&self) -> bool {
+        self.torque_intent == TorqueIntent::Off
+            && self.enable_lifecycle == EnableLifecycle::Disarmed
+            && !self.is_torqued
+            && !self.disable_pending
+            && self.torque_transition.is_none()
+            && self.active_disable_kind.is_none()
+            && !matches!(self.background_disable_retry, Some(BackgroundDisableRetry::Active { .. }))
+            && !self.calibration_busy
+            && !self.motor_zero_busy
+            && !self.commissioning.is_occupied()
+            && self.gravity_comp.is_none()
+            && self.driver.as_ref().is_some_and(|slot| {
+                slot.try_with_ref(|drv| drv.has_confirmed_disarm_since_last_enable())
+                    .unwrap_or(false)
+            })
+    }
+
     /// Torque off at the resting pose. `stillness_verified` is set by the unload settle,
     /// which judged stationarity over its hold window; otherwise the current velocity
     /// sample must be within the resting-pose limit.
@@ -25,6 +44,9 @@ impl SupervisorInner {
     }
 
     pub(in crate::supervisor) fn torque_off_in_place(&mut self, stillness_verified: bool) -> Result<(), SafetyError> {
+        if self.disable_is_noop() {
+            return Ok(());
+        }
         if let Err(err) = self.torque_off_check(stillness_verified) {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -711,6 +733,9 @@ impl SupervisorInner {
         &mut self,
     ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
         use crate::rt_core::ops::TorqueProgress as Rt;
+        if self.disable_is_noop() {
+            return Ok(Ok(Rt::Done));
+        }
         if let Err(code) = self.torque_off_check_rt_transition() {
             #[cfg(not(target_arch = "wasm32"))]
             {

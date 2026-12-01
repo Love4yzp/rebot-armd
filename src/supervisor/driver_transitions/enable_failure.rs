@@ -70,6 +70,7 @@ impl SupervisorInner {
         write_cause: impl FnOnce(&mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>),
     ) -> crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }> {
         // Clear any stale typed enable witness before recording this failure.
+        self.measured_hold.pending_motor_no_reply = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
@@ -187,15 +188,18 @@ impl SupervisorInner {
         message
     }
 
-    /// Consumes any pending typed enable witness (`MOTOR_TIMEOUT_UNSET` or
-    /// `CtrlModeReadbackMismatch`) for the RT `CoreOps` adapter (zero allocs on RT).
+    /// Consumes the pending typed enable witness for the RT `CoreOps` adapter.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn take_pending_enable_witness(
         &mut self,
     ) -> Option<crate::rt_core::enable_witness::EnableWitness> {
         if let Some(info) = self.safety.take_timeout_unset() {
+            self.measured_hold.pending_motor_no_reply = None;
             self.measured_hold.pending_ctrl_mode_mismatch = None;
             return Some(crate::rt_core::enable_witness::EnableWitness::TimeoutUnset(info));
+        }
+        if let Some(mask) = self.measured_hold.pending_motor_no_reply.take() {
+            return Some(crate::rt_core::enable_witness::EnableWitness::MotorNoReply(mask));
         }
         self.measured_hold
             .pending_ctrl_mode_mismatch
@@ -224,52 +228,99 @@ impl SupervisorInner {
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         let mut info = crate::driver::MotorTimeoutUnsetInfo::empty();
         info.record(joint, expected, observed);
+        let clean = self.try_disarmed_enable_refusal(nonblocking_lock, |drv| {
+            if let Some(full) = drv.last_timeout_unset().filter(|i| !i.is_empty()) {
+                info = full;
+            }
+        });
+        let message = if clean {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.safety.record_timeout_unset(info);
+            self.record_motor_settings_refusal(info);
+            let mut message = crate::safety::BoundedText::empty();
+            let _ = info.write_summary(&mut message);
+            message
+        } else {
+            self.enter_failed_hold(was_torqued, |buf| {
+                let _ = info.write_summary(buf);
+            })
+        };
+        (clean, info, message)
+    }
+
+    pub(super) fn try_disarmed_register_refusal(
+        &mut self,
+        error: &crate::driver::ArmDriverError,
+        nonblocking_lock: bool,
+    ) -> Option<EnableStepOutcome> {
+        use crate::driver::ArmDriverError::{EnableRegisterPreflight, MotorNoReply, RangeCheckMismatch};
+        let code = match error {
+            MotorNoReply { .. } => "MOTOR_NO_REPLY",
+            RangeCheckMismatch => "MOTOR_RANGE_MISMATCH",
+            EnableRegisterPreflight(_) => "MOTOR_PREFLIGHT_FAILED",
+            _ => return None,
+        };
+        if self.is_torqued
+            || self.safety.state() != &SafetyState::Idle
+            || self.urgent_stop_unapplied()
+            || !self.try_disarmed_enable_refusal(nonblocking_lock, |_| {})
+        {
+            return None;
+        }
+        if let MotorNoReply { joint_mask } = error {
+            self.measured_hold.pending_motor_no_reply = Some(*joint_mask);
+        }
+        let mut message = crate::safety::BoundedText::empty();
+        use std::fmt::Write as _;
+        let _ = write!(message, "{error}");
+        Some(EnableStepOutcome::Failed {
+            rt_code: code,
+            message,
+            feedback_unavailable: false,
+            estop_interrupted: false,
+            timeout_unset: None,
+        })
+    }
+
+    fn try_disarmed_enable_refusal(
+        &mut self,
+        nonblocking_lock: bool,
+        collect: impl FnOnce(&mut dyn crate::driver::ArmDriver),
+    ) -> bool {
         if self.estop_pending()
             || self.e_stop_latched.load(Ordering::SeqCst)
             || self.safety.state().is_stopped()
         {
-            let msg = self.enter_failed_hold(was_torqued, |buf| {
-                let _ = info.write_summary(buf);
-            });
-            return (false, info, msg);
+            return false;
         }
-        let mut confirmed_zero_frame_disarmed = false;
-        if let Some(mut d) = self.driver.take() {
-            let check = |drv: &mut dyn crate::driver::ArmDriver| {
-                if let Some(full) = drv.last_timeout_unset().filter(|i| !i.is_empty()) {
-                    info = full;
-                }
-                let ok = !drv.enable_frames_dispatched() && drv.is_hardware_disarmed_confirmed();
-                if ok {
-                    drv.abort_enable();
-                    self.refresh_owner_driver_snapshot_from_ref(&*drv);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.torque_shadow.drain_from_driver(drv);
-                }
-                ok
-            };
-            let res = if nonblocking_lock {
-                d.try_with_mut(check).unwrap_or(false)
-            } else {
-                d.with_mut(check).unwrap_or(false)
-            };
-            confirmed_zero_frame_disarmed = res;
-            self.driver = Some(d);
-        }
-        if !confirmed_zero_frame_disarmed {
-            let msg = self.enter_failed_hold(was_torqued, |buf| {
-                let _ = info.write_summary(buf);
-            });
-            return (false, info, msg);
+        let Some(mut driver) = self.driver.take() else {
+            return false;
+        };
+        let check = |drv: &mut dyn crate::driver::ArmDriver| {
+            collect(drv);
+            let confirmed = !drv.enable_frames_dispatched() && drv.is_hardware_disarmed_confirmed();
+            if confirmed {
+                drv.abort_enable();
+                self.refresh_owner_driver_snapshot_from_ref(&*drv);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.torque_shadow.drain_from_driver(drv);
+            }
+            confirmed
+        };
+        let confirmed = if nonblocking_lock {
+            driver.try_with_mut(check).unwrap_or(false)
+        } else {
+            driver.with_mut(check).unwrap_or(false)
+        };
+        self.driver = Some(driver);
+        if !confirmed {
+            return false;
         }
         self.enable_lifecycle = EnableLifecycle::Disarmed;
         self.is_torqued = false;
         self.torque_intent = TorqueIntent::Off;
         self.pending_rearm = false;
         self.measured_hold.clear();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.safety.record_timeout_unset(info);
-        self.record_motor_settings_refusal(info);
         #[cfg(not(target_arch = "wasm32"))]
         self.torque_shadow.enqueue(
             crate::torque::shadow::ShadowInputKind::EnableCancelledPreTx {
@@ -279,10 +330,7 @@ impl SupervisorInner {
                 live_stopped: self.safety.state().is_stopped(),
             },
         );
-        let mut msg =
-            crate::safety::BoundedText::<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
-        let _ = info.write_summary(&mut msg);
-        (true, info, msg)
+        true
     }
 
     pub(super) fn classify_legacy_enable_failure(

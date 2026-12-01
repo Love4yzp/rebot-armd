@@ -17,7 +17,8 @@ pub use motor_settings::{
 
 mod observation;
 pub mod arm_ui;
-pub use observation::ArmObservation;
+pub use observation::{ArmObservation, CanLinkState, CanObservation};
+
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
 mod position_inhibit; pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryNotReadyReason, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};

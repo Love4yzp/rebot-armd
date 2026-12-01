@@ -10,9 +10,8 @@
 //! 2. J7 `CTRL_MODE` path: cold-start 2→4 on explicit Enable, verified-J7 drift
 //!    → `ENABLE_FAILED` with typed `ctrl_mode_readback_mismatch` → Clear fault →
 //!    next Enable restores 2→4; silent J7 omits typed mismatch detail.
-//! 3. Combined 2026-11-30 incident order (J7 mismatch `ENABLE_FAILED` first →
-//!    Clear fault → Enable restores J7 then hits `MOTOR_TIMEOUT_UNSET` → Restore
-//!    → Enable OK) and Restore-before-Enable order.
+//! 3. Combined J7 mode drift and unset TIMEOUT: clear the existing J7 fault,
+//!    verify TIMEOUT before mode repair, Restore, then Enable.
 //! 4. Ineligible Restore paths on real executor WS (missing/wrong PIN grant,
 //!    failed lease, unsupported J7 target, off rest + live correction, stopped /
 //!    E-stop, stale feedback, torqued): assert zero `RID_TIMEOUT` writes.
@@ -29,6 +28,8 @@
 
 #[path = "../mit_support/mod.rs"]
 mod mit_support;
+#[path = "msr_enable_reprobe.rs"]
+mod enable_reprobe;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 use armd::api::proxy::DetectorUpstream;
 use armd::calibration::CalibrationDeps;
 use armd::driver::{
-    gripper_drive_from_profile, DamiaoArmDriver, RangeCheckStatus,
+    gripper_drive_from_profile, ArmDriver, DamiaoArmDriver, RangeCheckStatus,
     MOTOR_TIMEOUT_UNSET_RECOVERY_ACTION, MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
 };
 use armd::grasp::GraspDeps;
@@ -161,7 +162,7 @@ impl ExecRig {
         init_bus: impl FnOnce(&mut mit_support::FakeBusState, &ArmConfig),
         setup_sup: impl FnOnce(&mut armd::SupervisorInner),
     ) -> Self {
-        Self::start_with_listener(cfg, auth, init_bus, setup_sup, None).await
+        Self::start_with_listener(cfg, auth, init_bus, setup_sup, None, false).await
     }
 
     async fn start_duplex(
@@ -170,7 +171,7 @@ impl ExecRig {
     ) -> (Self, WsStream<DuplexStream>) {
         let (client, server) = tokio::io::duplex(16 * 1024);
         let rig = Self::start_with_listener(
-            cfg, OperatorAuth::disabled(), init_bus, |_| {}, Some(server),
+            cfg, OperatorAuth::disabled(), init_bus, |_| {}, Some(server), false,
         ).await;
         let (ws, _) = client_async("ws://localhost/api/v1/ws?obs_hz=5", client).await.unwrap();
         (rig, ws)
@@ -182,6 +183,7 @@ impl ExecRig {
         init_bus: impl FnOnce(&mut mit_support::FakeBusState, &ArmConfig),
         setup_sup: impl FnOnce(&mut armd::SupervisorInner),
         duplex: Option<DuplexStream>,
+        unpowered_at_range_probe: bool,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let calib_path = dir.path().join("calibration.json");
@@ -207,7 +209,13 @@ impl ExecRig {
                 m.set_reg_u32(damiao::RID_TIMEOUT, 0);
             }
             init_bus(s, &cfg);
-            s.push_all_feedback();
+            if unpowered_at_range_probe {
+                for motor in &mut s.motors {
+                    motor.silent = true;
+                }
+            } else {
+                s.push_all_feedback();
+            }
         });
 
         let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
@@ -217,12 +225,29 @@ impl ExecRig {
             .unwrap()
             .with_timeout_verification(cfg.expected_timeout_counts.clone())
             .unwrap();
-        let rc = drv.check_mapping_ranges();
-        assert_eq!(rc.status, RangeCheckStatus::Passed);
+        if unpowered_at_range_probe {
+            // Use the RT startup range probe. Its RX-only pump leaves the first
+            // status query to the startup survey even while the motors are silent.
+            assert!(drv.startup_pre_owner_io(Instant::now() + Duration::from_secs(2)));
+            bus.with(|s| {
+                for motor in &mut s.motors {
+                    motor.silent = false;
+                }
+                s.push_all_feedback();
+            });
+        } else {
+            assert_eq!(drv.check_mapping_ranges().status, RangeCheckStatus::Passed);
+        }
 
         let sup = Arc::new(ArmSupervisor::new(cfg));
         sup.set_operator_auth_enforced(auth.is_enforced()).await;
-        sup.try_set_driver(Box::new(drv)).await.unwrap();
+        if unpowered_at_range_probe {
+            // Let the startup owner make the first status query. Polling here via
+            // try_set_driver can leave an overlapping 0xCC before the startup survey.
+            sup.try_mount_startup_driver(Box::new(drv)).await.unwrap();
+        } else {
+            sup.try_set_driver(Box::new(drv)).await.unwrap();
+        }
         {
             let mut inner = sup.inner().write().await;
             setup_sup(&mut inner);
@@ -605,7 +630,8 @@ async fn msr_executor_j7_ctrl_mode_path_clear_fault_and_enable_restores_mode_4()
         damiao::CTRL_MODE_POS_FORCE
     );
 
-    // 4. Disable, silence J7 -> generic ENABLE_FAILED without typed ctrl_mode_readback_mismatch.
+    // 4. Disable, silence J7 -> typed, recoverable MOTOR_NO_REPLY naming J7, without a
+    //    ctrl_mode_readback_mismatch and without leaving Idle.
     let ep = rig.epoch().await;
     assert_eq!(
         ws_cmd(&mut ws, 6, gen, ep, "/api/v1/torque", json!({"enable": false})).await["type"],
@@ -615,11 +641,14 @@ async fn msr_executor_j7_ctrl_mode_path_clear_fault_and_enable_restores_mode_4()
     let ep = rig.epoch().await;
     let rej_silent = ws_cmd(&mut ws, 7, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
     assert_eq!(rej_silent["type"], json!("command_reject"), "{rej_silent}");
-    assert_eq!(rej_silent["code"], json!("ENABLE_FAILED"));
+    assert_eq!(rej_silent["code"], json!("MOTOR_NO_REPLY"), "{rej_silent}");
+    assert_eq!(rej_silent["joints"], json!(["gripper"]), "{rej_silent}");
+    assert_eq!(rej_silent["recoverable"], json!(true), "{rej_silent}");
     assert!(
         !rej_silent.as_object().unwrap().contains_key("ctrl_mode_readback_mismatch"),
-        "silent J7 must use generic ENABLE_FAILED guidance: {rej_silent}"
+        "silent J7 must not claim a mode mismatch: {rej_silent}"
     );
+    assert_eq!(rig.sup.observation().await.unwrap().safety_state, SafetyState::Idle);
 
     let _ = ws.close(None).await;
     rig.shutdown().await;
@@ -627,15 +656,9 @@ async fn msr_executor_j7_ctrl_mode_path_clear_fault_and_enable_restores_mode_4()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enable() {
-    // Part A: Exact 2026-11-30 incident order:
-    // J7 verified -> idle drift (J7=2 AND J1..J6 TIMEOUT=0) ->
-    // Enable #1 hits J7 ENABLE_FAILED (typed detail) -> Clear fault ->
-    // Enable #2 restores J7 2->4 first then hits MOTOR_TIMEOUT_UNSET (0 CMD_ENABLE, stays Idle) ->
-    // Restore J1..J6 TIMEOUT=2000 -> Enable #3 succeeds.
     {
-        let rig = ExecRig::start(
+        let (rig, mut ws) = ExecRig::start_duplex(
             b601_config(5_000),
-            OperatorAuth::enforced("246810", 1800),
             |s, _cfg| {
                 for j in 0..6 {
                     s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 2000);
@@ -643,9 +666,6 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
             },
         )
         .await;
-        let (_, tok) = rig.unlock_pin("246810").await;
-        let cookie = format!("rebot_op={}", tok.unwrap());
-        let mut ws = rig.connect_ws(&[("Cookie", &cookie)]).await;
         let gen = ws_acquire_lease(&mut ws, "msr_inc_a").await;
 
         // Establish verified J7=4 then disable cleanly.
@@ -660,12 +680,8 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
             json!("command_ack")
         );
 
-        // Simulate idle drift of BOTH J7 CTRL_MODE=2 and J1..J6 TIMEOUT=0.
         rig.bus.with(|s| {
             s.motors[6].set_reg_u32(damiao::RID_CTRL_MODE, damiao::CTRL_MODE_POS_VEL);
-            for j in 0..6 {
-                s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 0);
-            }
         });
         rig.bus.clear_log();
 
@@ -700,8 +716,12 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
         let cf = ws_cmd(&mut ws, 5, gen, ep, "/api/v1/safety/clear_fault", json!({})).await;
         assert_eq!(cf["type"], json!("command_ack"), "{cf}");
 
-        // Step 3: Next Enable restores J7 CTRL_MODE 2->4 first, then refuses MOTOR_TIMEOUT_UNSET
-        // with 0 CMD_ENABLE frames and stays Idle (no fault latched).
+        // Step 3: TIMEOUT registers are now unset. Refuse before any CTRL_MODE write.
+        rig.bus.with(|s| {
+            for j in 0..6 {
+                s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 0);
+            }
+        });
         rig.bus.clear_log();
         let ep = rig.epoch().await;
         let rej_to = ws_cmd(&mut ws, 6, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
@@ -712,8 +732,8 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
         assert_eq!(enable_tx_count(&rig.bus), 0);
         assert_eq!(
             rig.bus.with(|s| s.motors[6].ctrl_mode()),
-            damiao::CTRL_MODE_POS_FORCE,
-            "Enable-before-Restore must already have restored and verified J7 CTRL_MODE=4"
+            damiao::CTRL_MODE_POS_VEL,
+            "unverified TIMEOUT must block J7 mode repair"
         );
         assert_eq!(rig.sup.observation().await.unwrap().safety_state, SafetyState::Idle);
 
@@ -743,17 +763,13 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
         rig.shutdown().await;
     }
 
-    // Part B: Restore-before-Enable order after J7 fault + Clear fault:
-    // J7=2 and J1..J6 TIMEOUT=0 -> Clear fault -> Restore first (J7 stays 2) ->
-    // next Enable restores J7 2->4 and arms on the first attempt.
     {
-        let rig = ExecRig::start(b601_config(5_000), OperatorAuth::disabled(), |s, _cfg| {
+        let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |s, _cfg| {
             for j in 0..6 {
                 s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 2000);
             }
         })
         .await;
-        let mut ws = rig.connect_ws(&[]).await;
         let gen = ws_acquire_lease(&mut ws, "msr_inc_b").await;
 
         let ep = rig.epoch().await;
@@ -769,9 +785,6 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
 
         rig.bus.with(|s| {
             s.motors[6].set_reg_u32(damiao::RID_CTRL_MODE, damiao::CTRL_MODE_POS_VEL);
-            for j in 0..6 {
-                s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 0);
-            }
         });
         let ep = rig.epoch().await;
         let rej_j7 = ws_cmd(&mut ws, 3, gen, ep, "/api/v1/torque", json!({"enable": true})).await;
@@ -780,6 +793,11 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
             rej_j7["ctrl_mode_readback_mismatch"],
             json!({"joint": 7, "expected": 4, "observed": 2})
         );
+        rig.bus.with(|s| {
+            for motor in &mut s.motors[..6] {
+                motor.set_reg_u32(damiao::RID_TIMEOUT, 0);
+            }
+        });
 
         let ep = rig.epoch().await;
         assert_eq!(
@@ -1340,6 +1358,27 @@ async fn msr_executor_enable_shortened_deadline_and_mit_unqualified_preserved() 
         let _ = ws.close(None).await;
         rig.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn msr_executor_repeated_idle_disable_ws_aliases_emit_no_disable_frames() {
+    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |_, _| {}).await;
+    let generation = ws_acquire_lease(&mut ws, "idle_disable").await;
+    let epoch = rig.epoch().await;
+    let refusal = ws_cmd(&mut ws, 1, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(refusal["code"], "MOTOR_TIMEOUT_UNSET", "{refusal}");
+    rig.bus.clear_log();
+    for (request, path) in ["/api/v1/torque", "/api/v1/arm", "/api/v1/torque"]
+        .into_iter()
+        .enumerate()
+    {
+        let reply = ws_cmd(&mut ws, request as u64 + 2, generation, epoch, path,
+            json!({"enable": false})).await;
+        assert_eq!(reply["type"], "command_ack", "{reply}");
+        assert_eq!(reply["is_torqued"], false, "{reply}");
+    }
+    assert!(rig.bus.tx_log().iter().all(|frame| frame.data != damiao::CMD_DISABLE));
+    rig.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

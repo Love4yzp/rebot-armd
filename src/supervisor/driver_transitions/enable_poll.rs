@@ -244,7 +244,8 @@ impl SupervisorInner {
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         shadow_rt.drain_from_driver(drv);
-                        (r, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer)
+                        let timeout_readbacks = drv.take_enable_timeout_readbacks();
+                        (r, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer, timeout_readbacks)
                     };
                     if budget.is_some() || reducer.budgeted {
                         match d.try_with_mut(run_poll) {
@@ -262,7 +263,7 @@ impl SupervisorInner {
                     self.conservative_step_tx_delta =
                         self.conservative_step_tx_delta.saturating_add(cons_tx_delta);
                 }
-                let (poll_res, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer) = match lock_res {
+                let (poll_res, rx, enable_fb, temp_fb, drv_now, cached_temps_read, snap, expired_defer, timeout_readbacks) = match lock_res {
                     Ok(v) => v,
                     Err(true) => {
                         self.scratch.states = scratch_states;
@@ -293,6 +294,7 @@ impl SupervisorInner {
                     }
                 };
                 self.owner_driver_snapshot = snap;
+                self.record_enable_timeout_readbacks(timeout_readbacks);
                 if let Some(wake) = expired_defer {
                     self.scratch.states = scratch_states;
                     self.scratch.ages = scratch_ages;
@@ -398,6 +400,13 @@ impl SupervisorInner {
                                         rx,
                                     );
                                 }
+                            }
+                        }
+                        if reducer.origin == EnableOrigin::BrokerTransition {
+                            if let Some(refusal) = self.try_disarmed_register_refusal(
+                                &e, budget.is_some() || reducer.budgeted,
+                            ) {
+                                return (refusal, rx);
                             }
                         }
                         let mut rt_code = enable_driver_err_code(&e);

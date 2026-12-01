@@ -11,8 +11,10 @@
 // - at-arm drawer: manual variant with live placement hints, power-cycle variant restored after a same-tab reload,
 //   a new tab after the power cycle shows no banner and no drawer;
 // - J7 typed failure copy (ctrl_mode_readback_mismatch) and the generic copy without it;
+// - motor no-reply refusal shows the affected joints and the Enable retry action in English and Chinese;
 // - observation.motor_settings in armd's serialized shape (src/supervisor/motor_settings.rs: no idle scan, states
-//   unknown / mismatch / ready_to_enable, evidence reset per epoch) and absent (older armd: copy-details, no dead button).
+//   unknown / mismatch / ready_to_enable, mismatch survives an epoch change) and absent (older armd: copy-details).
+// - rotating idle feedback: stable Verify and restore, fresh corroboration pending, stop and stale telemetry block.
 // Screenshots go to SHOT_DIR (default: a temp dir). Run: cargo build --bin armd && node tests/test_cockpit_motor_settings_playwright.js
 'use strict';
 
@@ -35,8 +37,8 @@ const PAGE = assemble(path.join(ROOT, 'src', 'api'));
 const EN = { l1: 'Motor settings prevent enabling', ready: 'Motor settings restored. Ready to enable.', notRun: 'Enable did not run.' };
 const ZH = { l1: '电机设置异常，机械臂无法使能' };
 const COPY = {
-  en: { next: 'Tap “Restore motor settings”.', nextLock: 'Tap “🔒 Unlock and restore”.', rest: 'At rest', torque: 'Torque off', lease: 'In control', offRest: 'Unavailable: J2 is pushing against something (support torque above the rest limit). Tap “Start recovery”.', offTorque: 'Torque is off.', start: 'Start recovery', partial: 'J3, J4, J5, J6 unconfirmed.', ready: 'Motor settings restored. Ready to enable.' },
-  zh: { next: '点「恢复电机设置」。', nextLock: '点「🔒 解锁并恢复」。', rest: '已在收纳位', torque: '力矩已关闭', lease: '已获取控制权', offRest: '不可用：J2 正顶住某处（支撑力矩超过收纳位上限）。点「开始处理」。', offTorque: '机械臂未上力。', start: '开始处理', partial: 'J3, J4, J5, J6 未确认。', ready: '电机设置已恢复，可以使能' },
+  en: { next: 'Tap “Verify and restore”.', nextLock: 'Tap “🔒 Unlock and restore”.', verify: 'Restore will verify torque is off and the arm is at rest.', confirm: 'If both checks pass, Restore writes the motor settings configured for this arm.', rest: 'Rest check pending', torque: 'Torque-off check pending', lease: 'In control', offRest: 'Unavailable: J2 is pushing against something (support torque above the rest limit). Tap “Start recovery”.', offTorque: 'Torque is off.', start: 'Start recovery', partial: 'J3, J4, J5, J6 unconfirmed.', ready: 'Motor settings restored. Ready to enable.' },
+  zh: { next: '点「验证并恢复」。', nextLock: '点「🔒 解锁并恢复」。', verify: '恢复前将验证力矩已关闭，且机械臂处于静止收纳状态。', confirm: '两项检查通过后，将写入此机械臂配置中的电机设置。', rest: '待验证收纳状态', torque: '待验证力矩已关闭', lease: '已获取控制权', offRest: '不可用：J2 正顶住某处（支撑力矩超过收纳位上限）。点「开始处理」。', offTorque: '机械臂未上力。', start: '开始处理', partial: 'J3, J4, J5, J6 未确认。', ready: '电机设置已恢复，可以使能' },
 };
 
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -132,17 +134,24 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
   const rest = await page.evaluate(() => S.rest.slice());
   link.rest = rest;
   // armd's TIMEOUT evidence model (fill_motor_settings): rows come only from Enable refusals (observed 0) and Restore
-  // readbacks (observed 2000), stamped with armd uptime; a match row ages out after 6 s; a new epoch drops all rows.
+  // readbacks (observed 2000), stamped with armd uptime; a match row ages out after 6 s.
   link.rows = [null, null, null, null, null, null]; link.rowsEpoch = null; link.fail = null;
+  const syncRowsEpoch = (epoch) => {
+    if (link.rowsEpoch === epoch) return;
+    link.rows = link.rows.map((r) => r?.observed === 0 ? r : null);
+    link.rowsEpoch = epoch;
+  };
   link.detect = (joints, observed) => {
     const at = link.ts + 1;
-    if (link.rowsEpoch !== link.epoch) { link.rows = link.rows.map(() => null); link.rowsEpoch = link.epoch; }
-    for (const j of joints) link.rows[j - 1] = { observed, at };
+    syncRowsEpoch(link.epoch);
+    for (const j of joints) {
+      if (observed !== 0 || link.rows[j - 1]?.observed !== 0) link.rows[j - 1] = { observed, at };
+    }
     return at;
   };
   link.msFor = (o, dq) => {
     const now = Math.floor(o.timestamp * 1000);
-    if (link.rowsEpoch !== o.epoch_id) { link.rows = link.rows.map(() => null); link.rowsEpoch = o.epoch_id; }
+    syncRowsEpoch(o.epoch_id);
     const rows = [];
     let mismatchAt = null, firstSeen = null, oldest = null, latest = null, matches = 0;
     link.rows.forEach((r, i) => {
@@ -260,7 +269,7 @@ async function shotSeries(browser, port, lang, width) {
     await page.click('#ms-restore'); await page.fill('#op-pin', '123456'); await page.click('#op-unlock');
     await page.waitForFunction(() => document.querySelectorAll('#toasts .toast').length > 0, null, { timeout: 3000 });
     await sleep(100); await assertNoCover(page);
-    await waitTxt(page, '#ms-confirm', lang === 'zh' ? '此操作不会开启力矩' : 'Torque stays off');
+    await waitTxt(page, '#ms-confirm', c.confirm);
     await page.click('#ms-confirm-cancel');
     await waitTxt(page, '#ms-next', c.next);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-2-ready-to-restore`);
@@ -289,9 +298,120 @@ async function shotSeries(browser, port, lang, width) {
     assert(!(await toasts(page)).some((x) => x.includes('CTRL_MODE')), `${tag}: no J7 toast`);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-6-j7-after-ready`);
     link.hook = null;
+    if (width === 390) {
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', safety_state: 'Idle',
+        message: 'unheld(no_mode)', joints: ['J2', 'J6'], recovery_action: 'check_motor_power_and_retry_enable',
+      } : null);
+      await holdEnable(page);
+      const cause = lang === 'zh' ? 'J2、J6 的电机未响应。' : 'No reply from the motors on J2, J6.';
+      const action = lang === 'zh' ? '检查电机电源，然后再次长按「使能」。' : 'Check motor power, then hold “Enable” again.';
+      const noReply = page.locator('#ms-no-reply');
+      await noReply.waitFor();
+      const copy = await noReply.textContent();
+      assert.ok(copy.includes(cause), copy);
+      assert.equal(copy.split(action).length, 2, copy);
+      assert.ok(!copy.includes('unheld(no_mode)'), copy);
+      assert.equal(await noReply.locator('button').count(), 0);
+      assert.ok(!(await toasts(page)).some((text) => text.includes(cause) || text.includes('MOTOR_NO_REPLY')));
+      assert.deepEqual(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply').evidence.joints), ['J2', 'J6']);
+      link.hook = (cmd) => (cmd.path === '/api/v1/motion/stop' ? { type: 'command_ack' } : null);
+      await page.evaluate(() => commandRPC('/api/v1/motion/stop', {}));
+      assert.equal(await noReply.isVisible(), true, 'unrelated ack leaves the refusal visible');
+      link.hook = (cmd) => (cmd.path === '/api/v1/arm' && cmd.body.enable ? { type: 'command_ack' } : null);
+      await page.evaluate(() => commandRPC('/api/v1/arm', { enable: true }));
+      await noReply.waitFor({ state: 'hidden' });
+      assert.equal(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply')), null, 'newer Enable ack through the arm alias retires the refusal');
+
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
+      } : null);
+      await holdEnable(page);
+      await noReply.waitFor();
+      const oldEpoch = link.epoch;
+      link.epochOffset += 1;
+      await noReply.waitFor({ state: 'hidden' });
+      assert.equal(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply')), null, 'epoch change retires the refusal');
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', epoch_id: oldEpoch, status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
+      } : null);
+      await holdEnable(page);
+      assert.equal(await noReply.isVisible(), false, 'older-epoch refusal does not reopen the banner');
+      pass(`motor no-reply refusal lists joints and offers Enable retry in ${lang}`);
+    }
     assert.deepEqual(errors, []);
     pass(`screenshot series ${tag}: locked, ready-to-restore, off-rest, partial, restored; chips show state; no cover`);
   } finally { await context.close(); await sleep(3000); }
+}
+
+async function idleRestore(browser, port) {
+  const { page, link, context, errors } = await openCockpit(browser, port);
+  try {
+    const mismatchAt = link.detect([3, 4, 5, 6], 0);
+    const idle = (mask, gate = 'ready', state = 'Idle') => (obs) => {
+      link.atRest({}, false, true, (o) => { o.safety_state = state; o.fault = null; })(obs);
+      const settings = obs.motor_settings;
+      settings.restore_gate = gate;
+      settings.torque_evidence = gate === 'torque_on' ? 'on' : mask === 63 ? 'off' : 'unknown';
+      settings.rest_evidence = gate === 'off_rest' || gate === 'settling' ? 'off_rest' : mask === 63 ? 'in_envelope' : 'unknown';
+      settings.rest_placement = {
+        feedback_valid_mask: mask,
+        in_range_mask: gate === 'off_rest' ? mask & ~2 : mask,
+        combined_in_envelope: mask === 63,
+        failing_check: gate === 'settling' ? { check: 'velocity', joint: 2 } : gate === 'off_rest' ? { check: 'position', joint: 2 } : undefined,
+      };
+    };
+    link.patch = idle(30);
+    await waitTxt(page, '#ms-title', EN.l1);
+    await page.evaluate(() => (S.leaseGeneration == null ? acquireLeaseDirect() : null));
+    const restore = page.locator('#ms-restore');
+    await page.waitForFunction(() => !$('ms-restore').disabled);
+    await restore.click();
+    for (const mask of [30, 7, 56, 63, 35]) {
+      link.patch = idle(mask);
+      await page.waitForFunction((m) => S.obs?.motor_settings?.rest_placement?.feedback_valid_mask === m, mask);
+      assert.equal(await txt(page, '#ms-safety'), COPY.en.verify);
+      assert.equal(await txt(page, '#ms-req-rest'), COPY.en.rest);
+      assert.equal(await txt(page, '#ms-req-torque'), COPY.en.torque);
+      assert.equal(await page.locator('#ms-req-rest.ok, #ms-req-torque.ok').count(), 0);
+      assert.ok(await page.locator('#ms-confirm').isVisible());
+    }
+    assert.equal(link.sent.filter(isRestore).length, 0);
+    link.silent = true;
+    await page.waitForFunction(() => !obsFresh() && $('ms-restore').disabled && $('ms-confirm').hidden);
+    await page.evaluate(() => $('ms-confirm-ok').click());
+    assert.equal(link.sent.filter(isRestore).length, 0);
+    link.silent = false;
+    for (const gate of ['torque_on', 'off_rest', 'settling', 'busy', 'stopped']) {
+      if (gate === 'stopped') link.epochOffset += 1;
+      link.patch = idle(30, gate, gate === 'stopped' ? 'EStop' : 'Idle');
+      await page.waitForFunction((g) => obsFresh() && msGate() === g && $('ms-restore').disabled, gate);
+      await page.evaluate(() => { $('ms-restore').click(); $('ms-confirm-ok').click(); });
+      assert.equal(link.sent.filter(isRestore).length, 0, gate);
+    }
+    const epoch = link.epoch;
+    link.epochOffset += 1;
+    link.patch = idle(35);
+    await page.reload();
+    await page.waitForFunction((ep) => typeof obsFresh === 'function' && obsFresh() && S.epoch > ep && msField()?.state === 'mismatch', epoch);
+    await waitTxt(page, '#ms-title', EN.l1);
+    const recovered = await page.evaluate(() => ({
+      rows: msField().rows.map((r) => [r.joint, r.observed]),
+      stamps: [msField().watermark.first_seen_uptime_ms, msField().watermark.last_mismatch_uptime_ms],
+    }));
+    assert.deepEqual(recovered, { rows: [3, 4, 5, 6].map((j) => [j, 0]), stamps: [mismatchAt, mismatchAt] });
+    assert.equal(await page.evaluate(() => msRefusal()), null, 'reconnected cockpit opens from the observation');
+    await page.evaluate(() => (S.leaseGeneration == null ? acquireLeaseDirect() : null));
+    const message = 'TIMEOUT commissioning requires fresh confirmed rest-pose evidence';
+    link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', message, restore_watermark: restoreWatermark(link, cmd) } : null);
+    await restore.click();
+    await page.click('#ms-confirm-ok');
+    await waitTxt(page, '#ms-result-h', message);
+    assert.equal(link.sent.filter(isRestore).length, 1);
+    assert.deepEqual(link.sent.find(isRestore).body, { joints: [1, 2, 3, 4, 5, 6], timeout_counts: 2000, dry_run: false });
+    assert.deepEqual(errors, []);
+    pass('idle masks 30/7/56/35: stable pending checks, one confirmed Restore, refusal visible; stale, E-stop, busy, torque-on, off-rest and settling blocked; mismatch reopens after reset and reload');
+  } finally { await context.close(); }
 }
 
 async function main() {
@@ -308,7 +428,7 @@ async function main() {
       await refuseAndShowBanner(page, link, 'en');
       const pendingJ7 = link.atRest();
       link.patch = pendingJ7;
-      await waitTxt(page, '#ms-safety', 'Torque is off. The arm will not move.');
+      await waitTxt(page, '#ms-safety', COPY.en.verify);
       await waitTxt(page, '#ms-restore', '🔒 Unlock and restore');
       await waitTxt(page, '#ms-why', 'Operator PIN required.');
       await waitTxt(page, '#ms-pin-help', 'Need the PIN? Go to reCamera console → rebot-teleop settings → Operator Access to find the setting or set a new PIN.');
@@ -320,7 +440,7 @@ async function main() {
       await waitTxt(page, '#op-why', 'Restoring motor settings needs the operator PIN');
       await page.fill('#op-pin', '123456');
       await page.click('#op-unlock');
-      await waitTxt(page, '#ms-confirm', 'This writes the motor settings configured for this arm. Torque stays off.');
+      await waitTxt(page, '#ms-confirm', COPY.en.confirm);
       assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), 'ms-confirm-ok');
       assert.equal(link.sent.filter(isRestore).length, 0, 'no write before confirmation');
       await shot(page, 'en-1024-confirm');
@@ -373,7 +493,7 @@ async function main() {
       const { page, link, errors, context } = await openCockpit(browser, portOpen, { width: 390, lang: 'zh' }); pages.push(context);
       await refuseAndShowBanner(page, link, 'zh');
       await waitTxt(page, '#ms-req-pin', '无需 PIN');
-      await waitTxt(page, '#ms-restore', '恢复电机设置');
+      await waitTxt(page, '#ms-restore', '验证并恢复');
       assert.equal(await page.evaluate(() => document.getElementById('ms-restore').disabled), false);
       await showBanner(page); await shot(page, 'zh-390-banner');
       pass('refusal opens L1 (zh 390), PIN not required');
@@ -481,7 +601,7 @@ async function main() {
       link.fail = null;
       await waitTxt(page, '#msd-final', '机械臂已在收纳位，力矩已关闭。');
       await page.click('#msd-finish');
-      await waitTxt(page, '#ms-restore', '恢复电机设置'); // the reload discarded the partial result: Restore is the primary action
+      await waitTxt(page, '#ms-restore', '验证并恢复'); // the reload discarded the partial result: Restore is the primary action
       assert.equal(await page.evaluate(() => document.getElementById('ms-result').hidden), true);
       pass('drawer manual variant: live placement hints, J1 uses its 0.15 rad envelope, automatic final check');
       // power-cycle variant (torque on away from rest), saved across a same-tab reload
@@ -669,7 +789,7 @@ async function main() {
       await page.evaluate((r) => msNoteRefusal(r), refusal());
       link.patch = link.atRest();
       link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', error: 'ARM_NOT_AT_RESTING_POSE', message: 'canonical rest evidence incomplete', restore_watermark: restoreWatermark(link, c) } : null);
-      await waitTxt(page, '#ms-restore', 'Restore motor settings');
+      await waitTxt(page, '#ms-restore', 'Verify and restore');
       // the simulated armd restart above released control; take it again (as "Take control" would)
       await page.evaluate(() => (S.leaseGeneration == null ? acquireLeaseDirect() : null));
       await page.waitForFunction(() => !document.getElementById('ms-restore').disabled, null, { timeout: 5000 })
@@ -817,6 +937,7 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close(); pages.pop(); await sleep(3000);
     }
+    await idleRestore(browser, portOpen);
     for (const [lang, width] of [['en', 390], ['en', 1024], ['zh', 390], ['zh', 1024]]) await shotSeries(browser, portPin, lang, width);
   } finally {
     for (const c of pages) await c.close().catch(() => {});

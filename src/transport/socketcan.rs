@@ -188,7 +188,8 @@ unsafe fn parse_cmsg_rx_timestamp_ns(msg: &libc::msghdr) -> Option<i128> {
 #[cfg(target_os = "linux")]
 pub struct SocketCanTransport {
     socket: CanSocket,
-    _iface: String,
+    iface: String,
+    can_stall: Option<std::sync::Arc<super::CanStallMonitor>>,
     _startup_lock: Option<std::fs::File>,
 }
 
@@ -289,7 +290,8 @@ impl SocketCanTransport {
 
         Ok(Self {
             socket,
-            _iface: iface.to_string(),
+            iface: iface.to_string(),
+            can_stall: None,
             _startup_lock: lock,
         })
     }
@@ -387,6 +389,12 @@ impl SocketCanTransport {
 
 #[cfg(target_os = "linux")]
 impl CanTransport for SocketCanTransport {
+    fn enable_can_stall_monitor(&mut self) {
+        self.can_stall.get_or_insert_with(|| super::CanStallMonitor::start(self.iface.clone()));
+    }
+
+    fn can_stall_monitor(&self) -> Option<&super::CanStallMonitor> { self.can_stall.as_deref() }
+
     fn rx_clock_now(&self) -> Option<CanRxTime> {
         read_kernel_realtime_ns().map(CanRxTime::KernelRealtimeNs)
     }

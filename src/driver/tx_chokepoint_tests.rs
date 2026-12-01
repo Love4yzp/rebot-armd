@@ -13,6 +13,7 @@ mod safe_hold_release_tests;
 #[derive(Clone)]
 struct TestBus {
     immediate_tx: bool,
+    can_stall: Option<Arc<crate::transport::CanStallMonitor>>,
     clock: Arc<MockClock>,
     tx: Arc<Mutex<Vec<CanFrame>>>,
     rx: Arc<Mutex<VecDeque<(CanFrame, Option<Instant>)>>>,
@@ -24,6 +25,7 @@ impl TestBus {
         let clock = Arc::new(MockClock::new());
         let bus = Self {
             immediate_tx: false,
+            can_stall: None,
             clock: clock.clone(),
             tx: Arc::new(Mutex::new(Vec::new())),
             rx: Arc::new(Mutex::new(VecDeque::new())),
@@ -71,6 +73,10 @@ impl TestBus {
 }
 
 impl CanTransport for TestBus {
+    fn can_stall_monitor(&self) -> Option<&crate::transport::CanStallMonitor> {
+        self.can_stall.as_deref()
+    }
+
     fn clock(&self) -> Option<Arc<dyn DriverClock>> {
         Some(self.clock.clone())
     }
@@ -1385,4 +1391,78 @@ fn damiao_stop_reports_j7_unserved_while_awaiting_first_fresh() {
         StopOutput::Deferred { unsent_mask: 1 }
     );
     assert!(bus.tx_frames().iter().all(|frame| frame.id != 0x307));
+}
+
+#[test]
+fn can_stall_requires_two_consecutive_windows_with_no_tx_progress_or_axis_replies() {
+    use crate::model::{CanLinkState, CanObservation};
+    use crate::transport::{CanStallMonitor, CanStallWindows};
+
+    let (mut bus, clock) = TestBus::new();
+    let monitor = Arc::new(CanStallMonitor::default());
+    bus.can_stall = Some(monitor.clone());
+    let mut driver = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1]);
+    let link = CanObservation {
+        state: Some(CanLinkState::ErrorActive),
+        tx_error_counter: Some(256),
+        suspected_tx_stall: false,
+    };
+    let mut windows = CanStallWindows::default();
+    let mut sample = |driver: &DamiaoArmDriver<TestBus>, packets, stalled| {
+        clock.advance(Duration::from_secs(1));
+        windows.sample(&monitor, clock.now(), packets, link);
+        assert_eq!(driver.can_observation(), Some(CanObservation {
+            suspected_tx_stall: stalled, ..link
+        }));
+    };
+    let accepted = |driver: &mut DamiaoArmDriver<TestBus>| {
+        let before = bus.tx_len();
+        driver.send_plain(
+            TxKind::DisableProtective { reason: DisableProtectiveReason::ProcessExit },
+            None, None, false, |_| Some(damiao::build_disable_frame(1)),
+        ).unwrap();
+        assert_eq!(bus.tx_len(), before + 1);
+    };
+    let mut first = true;
+    let mut send = |driver: &mut DamiaoArmDriver<TestBus>| {
+        assert_eq!(driver.panic_disable_step(first, clock.now() + Duration::from_millis(40))
+            .unwrap().unwrap(), vec![0]);
+        first = false;
+    };
+    let mut congest = |driver: &mut DamiaoArmDriver<TestBus>| {
+        bus.set_on_tx(|_| Err(TransportError::WouldBlock));
+        send(driver);
+        bus.set_on_tx(|_| Err(TransportError::NoBufferSpace));
+        send(driver);
+    };
+
+    sample(&driver, Some(10), false);
+    accepted(&mut driver);
+    congest(&mut driver);
+    sample(&driver, Some(10), false);
+    congest(&mut driver);
+    sample(&driver, Some(10), true);
+
+    congest(&mut driver);
+    sample(&driver, Some(11), false);
+    congest(&mut driver);
+    sample(&driver, Some(12), false);
+
+    congest(&mut driver);
+    sample(&driver, Some(12), false);
+    bus.set_on_tx(|_| Ok(()));
+    accepted(&mut driver);
+    sample(&driver, Some(12), false);
+
+    congest(&mut driver);
+    sample(&driver, Some(12), false);
+    congest(&mut driver);
+    bus.push_feedback(1, 0.0, 1, &DamiaoLimits::default());
+    driver.read_joint_states_rx_only().unwrap();
+    sample(&driver, Some(12), false);
+
+    congest(&mut driver);
+    sample(&driver, None, false);
+    congest(&mut driver);
+    sample(&driver, Some(12), false);
 }

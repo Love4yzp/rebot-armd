@@ -382,12 +382,14 @@ function rejectPendingCommands(message, epochChange = false) {
 function syncEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 0) return;
   if (S.epoch != null && epoch < S.epoch) return;
+  const changed = S.epoch !== epoch;
   lgEpoch(epoch); // first: an unknown outcome created by the rejection below belongs to the new epoch
-  if (S.epoch != null && S.epoch !== epoch) {
+  if (S.epoch != null && changed) {
     rejectPendingCommands(t('err.epoch'), true);
     invalidateControlIntents();
   }
   S.epoch = epoch;
+  if (changed) msSyncScope();
 }
 function formatWorkspaceViolation(o) {
   if (!o || typeof o !== 'object') return '';
@@ -521,7 +523,7 @@ function formatMotorTimeoutUnset(response) {
    latch (the Feetech banner), toast, or fault (the status line, the inline torque-off text, or the PIN dialog for
    OPERATOR_REQUIRED). lgRoute assigns the owner when the reply arrives; entries retire only on events (terminal,
    accepted observation, epoch / boot / driver generation, user action, end of a presentation). Renders only read. */
-const LEDGER = { seq: 0, run: 0, sock: 0, sockFence: 0, epoch: null, gen: null, invalidAt: 0, entries: [] };
+const LEDGER = { seq: 0, run: 0, sock: 0, sockFence: 0, epoch: null, gen: null, invalidAt: 0, enableAck: 0, entries: [] };
 const PI_CODES = new Set(['FEETECH_POSITION_INHIBITED', 'FEETECH_POSITION_INHIBITED_DISARM_REQUIRED', 'FEETECH_POSITION_INHIBITED_REST_REQUIRED',
   'FEETECH_POSITION_INHIBITED_BLOCKING_STATUS', 'FEETECH_POSITION_INHIBITED_CALLER_NOT_AUTHORIZED', 'FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED']);
 const LG_BUSY = new Set(['DRIVER_BUSY', 'MOTION_BUSY', 'FAULT_ACTIVE', 'ESTOP_ACTIVE']);
@@ -560,6 +562,7 @@ function lgFaultShown(code) {
 function lgRoute(req, d, err) {
   const src = req.src, code = String((err && err.code) || '');
   if (src === 'restore') return { owner: 'motor_settings', kind: 'restore' };
+  if (code === 'MOTOR_NO_REPLY') return { owner: 'motor_settings', kind: 'no_reply' };
   if (code === 'MOTOR_TIMEOUT_UNSET') return { owner: 'motor_settings', kind: 'timeout' };
   if ((code === 'ENABLE_FAILED' || code === 'CLEAR_FAULT_REJECTED') && Number.isSafeInteger(d.epoch_id) && lgJ7(d)) return { owner: 'motor_settings', kind: 'j7' };
   if (!src) return null;
@@ -590,7 +593,9 @@ function lgTerminal(req, reply, err) {
     if (ev) lgAdd({ owner: 'motor_settings', kind: 'restore', req, d, err, evidence: ev });
     return err;
   }
-  if (!err) { lgSucceeded(req); return null; }
+  if (!err) { lgSucceeded(req, d); return null; }
+  if (err.code === 'MOTOR_NO_REPLY' && (!Number.isSafeInteger(d.epoch_id) || d.epoch_id !== cur
+    || req.sent_seq <= Math.max(LEDGER.enableAck, lgLatest((e) => e.kind === 'no_reply')?.sent_seq ?? 0))) return err;
   const r = lgRoute(req, d, err);
   if (!r) return err;
   const e = lgAdd({ owner: r.owner, kind: r.kind, req, d, err });
@@ -612,7 +617,8 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
   // A newer incident replaces its owner's previous presentation; a partial Restore's axis rows stay until Retry.
   const keepRows = (o) => o.kind === 'restore' && !o.evidence.receiptReady;
   // A Ready receipt resolves TIMEOUT refusals only: Restore does not verify J7, which stays until an Enable does.
-  if (owner !== 'toast') lgRetireAll((o) => o.owner === owner && (kind === 'restore' && !ready ? o.kind === 'restore' : !(keepRows(o) && kind !== 'restore') && !(ready && o.kind === 'j7')), 'replaced');
+  if (kind === 'no_reply') lgRetireAll((o) => o.kind === 'no_reply' || (o.kind === 'restore' && o.evidence.receiptReady), 'replaced');
+  else if (owner !== 'toast') lgRetireAll((o) => o.owner === owner && o.kind !== 'no_reply' && (kind === 'restore' && !ready ? o.kind === 'restore' : !(keepRows(o) && kind !== 'restore') && !(ready && o.kind === 'j7')), 'replaced');
   LEDGER.entries.push(e);
   if (LEDGER.entries.length > 80) LEDGER.entries = LEDGER.entries.filter((x, i, a) => !x.retired || i >= a.length - 40);
   lgPresent(e);
@@ -636,19 +642,23 @@ function lgPresentationEnd(id) {
   if (e && e.presented === 'toast') lgRetire(e, 'presentation_end');
 }
 // Success: Enable consumes prior Enable refusals and the ready receipt; torque-off and clear-fault retire only their flow.
-function lgSucceeded(req) {
+function lgSucceeded(req, reply) {
   const flow = lgFlow(req.src);
-  if (flow === 'enable') lgRetireAll((e) => e.flow === 'enable' || e.kind === 'timeout' || e.kind === 'j7' || (e.kind === 'restore' && e.evidence.receiptReady), 'enabled');
+  if (req.enable && reply.epoch_id === (LEDGER.epoch ?? S.epoch)) {
+    LEDGER.enableAck = Math.max(LEDGER.enableAck, req.sent_seq);
+    lgRetireAll((e) => e.kind === 'no_reply' && e.sent_seq < req.sent_seq, 'enabled');
+  }
+  if (flow === 'enable') lgRetireAll((e) => e.kind !== 'no_reply' && (e.flow === 'enable' || e.kind === 'timeout' || e.kind === 'j7' || (e.kind === 'restore' && e.evidence.receiptReady)), 'enabled');
   else if (flow === 'torque_off' || flow === 'clear') lgRetireAll((e) => e.flow === flow, 'succeeded');
 }
-// Epoch advance retires epoch-scoped timeout, typed J7 and latch evidence; Restore results are run-scoped.
+// Epoch advance retires timeout, no-reply, typed J7 and latch evidence; Restore results are run-scoped.
 function lgEpoch(epoch) {
-  if (LEDGER.epoch != null && epoch > LEDGER.epoch) lgRetireAll((e) => (e.owner === 'latch' || e.kind === 'timeout' || e.kind === 'j7') && !(e.epoch >= epoch), 'epoch');
-  if (LEDGER.epoch == null || epoch > LEDGER.epoch) LEDGER.epoch = epoch;
+  if (LEDGER.epoch != null && epoch > LEDGER.epoch) lgRetireAll((e) => (e.owner === 'latch' || e.kind === 'timeout' || e.kind === 'no_reply' || e.kind === 'j7') && !(e.epoch >= epoch), 'epoch');
+  if (LEDGER.epoch == null || epoch > LEDGER.epoch) { LEDGER.epoch = epoch; LEDGER.enableAck = 0; }
 }
 // A confirmed boot or driver-generation change retires every old-run entry and fences its pending requests.
 function lgRunChange() { LEDGER.run++; LEDGER.epoch = S.epoch ?? null; // the same frame's epoch (null on a new socket)
-  LEDGER.gen = null; LEDGER.invalidAt = LEDGER.seq; lgRetireAll(() => true, 'run'); }
+  LEDGER.gen = null; LEDGER.enableAck = 0; LEDGER.invalidAt = LEDGER.seq; lgRetireAll(() => true, 'run'); }
 // Accepted observation: the stop it presented is gone, then the panels' evidence events.
 function lgObserve() {
   lgRetireAll((e) => e.owner === 'fault' && (!isStopped() || (e.kind === 'stopped' && S.state !== e.evidence.state) || (e.kind === 'inline' && !(S.obs && S.obs.is_torqued))), 'fault_cleared');
@@ -684,10 +694,18 @@ function rpcError(response) {
     message = formatGcExitOutsideError(response);
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
+  } else if (response.code === 'MOTOR_NO_REPLY') {
+    message = formatMotorNoReply(response);
   } else {
     message = response.message || response.error || t('err.rejected');
   }
   return Object.assign(new Error(message), { code: response.code, status: response.status, reply: response });
+}
+function formatMotorNoReply(response) {
+  const joints = response.joints ?? response.details?.joints;
+  return Array.isArray(joints) && joints.length
+    ? t('err.motor_no_reply_joints', { joints: joints.join(LANG === 'zh' ? '、' : ', ') })
+    : t('err.motor_no_reply');
 }
 /* A command refused with OPERATOR_REQUIRED opens the operator dialog with the reason for `path`. The few
    user-initiated, repeatable ones (opCanRetry) run once more after the unlock; every other one fails as before. */
@@ -754,9 +772,10 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     return Promise.reject(Object.assign(new Error(t('err.nolease')), { code: 'LEASE_REQUIRED' }));
   }
   const request_id = ++nextRequestId, ws = S.ws;
+  const enable = (path === '/api/v1/torque' || path === '/api/v1/arm') && body?.enable === true;
   if (path !== '/api/v1/motion/stop') S.lastIntentAt = Date.now();
   // Every settlement goes through the ledger's completion path, which reduces it before the promise settles.
-  const lg = lgDispatch(opts && opts.ledger, { request_id, op: opts && opts.op, retried: !!(opts && opts.retried) });
+  const lg = lgDispatch(opts && opts.ledger, { request_id, enable, op: opts && opts.op, retried: !!(opts && opts.retried) });
   return new Promise((resolve0, reject0) => {
     const resolve = (v) => { lgTerminal(lg, v, null); resolve0(v); };
     const reject = (e) => reject0(lgTerminal(lg, e && e.reply, e) || e);
@@ -772,7 +791,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
 async function api(path, body, { quiet = false, method = 'POST', directLease = false, ledger = null, arm = null } = {}) {
   if (method === 'POST' && actuatorPaths.has(path)) {
     try { const data = await commandRPC(path, body, true, 2000, directLease || ledger || arm ? { directLease, ledger, arm } : null); syncEpoch(data.epoch_id); return data; }
-    catch (error) { if (!quiet && !isCancelledErr(error) && !error.incident) toast(error.message, 'err', error.code); throw error; }
+    catch (error) { if (!quiet && !isCancelledErr(error) && !error.incident && error.code !== 'MOTOR_NO_REPLY') toast(error.message, 'err', error.code); throw error; }
   }
   const refused = method === 'GET' ? null : armGate(path, body, arm);
   if (refused) throw refused;
@@ -805,6 +824,7 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     // Same rule as WS terminals: a reply from a replaced socket or an older safety epoch is not current evidence.
     const current = S.ws === reqWs && !(data && Number.isSafeInteger(data.epoch_id) && S.epoch != null && data.epoch_id < S.epoch);
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
+    if (err.code === 'MOTOR_NO_REPLY' && data) err.message = formatMotorNoReply(data);
     err.reply = data;
     // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
@@ -834,6 +854,22 @@ function parseState(s) {
   return { name: 'Unknown', detail: '' };
 }
 const isLive = () => S.obs && Date.now() - S.obsAt < CFG.staleMs;
+// Joint feedback fit for a pose sample (hand-eye capture, wizard settle): armd calls it valid (`feedback_valid`,
+// judged against the profile's feedback bound) and every joint's feedback age is within FEEDBACK_FRESH_MS (the bound
+// the status bar uses for "fresh"). An observation can carry a fresh receipt time with frozen joints and the last
+// velocity, so neither the receipt time nor zero velocity says the joints are current.
+// 'ok' | 'offline' | 'invalid' (feedback_valid false) | 'old' (a joint's age missing or above the bound).
+const FEEDBACK_FRESH_MS = 250;
+function jointFeedbackState(o = S.obs) {
+  if (!o || !isLive() || !Array.isArray(o.positions)) return 'offline';
+  if (o.feedback_valid === false) return 'invalid';
+  const ages = o.feedback_age_ms;
+  if (Array.isArray(ages) && ages.length) {
+    const n = Math.min(S.dof || ages.length, ages.length);
+    for (let i = 0; i < n; i++) if (!(Number.isFinite(ages[i]) && ages[i] <= FEEDBACK_FRESH_MS)) return 'old';
+  }
+  return 'ok';
+}
 const obsFresh = () => !!(S.ws && S.ws.readyState === 1 && S.wsObsSeen && S.obsWs === S.ws && isLive());
 const canSendStop = () => !!(S.ws && S.ws.readyState === 1 && S.leaseGeneration != null && S.epoch != null);
 const isOperational = () => S.state === 'Armed' || S.state === 'Moving';

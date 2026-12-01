@@ -1,7 +1,7 @@
 use super::SupervisorInner;
 use crate::driver::RestPoseSample;
 use crate::model::{
-    motor_settings::MotorSettingsSample,
+    motor_settings::{MotorSettingsReadback, MotorSettingsSample},
     ArmObservation, EnableState, JointState, MotorSettingsObservation, MotorSettingsRestEvidence,
     MotorSettingsRestFailure, MotorSettingsRestPlacement, MotorSettingsRestoreGate,
     MotorSettingsRestoreTarget, MotorSettingsRow, MotorSettingsRowStatus, MotorSettingsState,
@@ -23,30 +23,60 @@ pub(super) struct MotorSettingsProjection {
 }
 
 impl SupervisorInner {
+    pub(crate) fn record_startup_timeout_restore_interruption(&mut self) {
+        self.motor_settings_evidence().startup_restore_interrupted = true;
+    }
+
     fn motor_settings_evidence(&mut self) -> &mut MotorSettingsSample {
         self.motor_settings_projection = None;
-        if self.motor_settings_sample.epoch != self.safety.epoch_id()
-            || self.motor_settings_sample.generation != self.motor_settings_driver_generation
-        {
+        if self.motor_settings_sample.generation != self.motor_settings_driver_generation {
             self.motor_settings_sample = MotorSettingsSample {
-                epoch: self.safety.epoch_id(),
                 generation: self.motor_settings_driver_generation,
                 ..Default::default()
             };
         }
+        if self.motor_settings_sample.epoch != self.safety.epoch_id() {
+            let sample = &mut self.motor_settings_sample;
+            sample.epoch = self.safety.epoch_id();
+            sample.startup_restore_interrupted = false;
+            for row in &mut sample.counts {
+                if row.is_some_and(|row| row.expected == row.observed) {
+                    *row = None;
+                }
+            }
+        }
         &mut self.motor_settings_sample
+    }
+
+    pub(super) fn invalidate_changed_motor_settings_targets(&mut self) {
+        let targets = timeout_targets(&self.config);
+        for (row, target) in self.motor_settings_sample.counts.iter_mut().zip(targets) {
+            if row.is_some_and(|row| Some(row.expected) != target) {
+                *row = None;
+            }
+        }
     }
 
     pub(super) fn record_motor_settings_refusal(
         &mut self,
         info: crate::driver::MotorTimeoutUnsetInfo,
     ) {
-        let now = self.start_time.elapsed().as_millis() as u64;
-        let sample = self.motor_settings_evidence();
-        sample.first_seen.get_or_insert(now);
-        for (joint, counts) in sample.counts.iter_mut().enumerate() {
-            if info.joint_mask & (1 << joint) != 0 {
-                *counts = Some((info.observed[joint], now));
+        let targets = timeout_targets(&self.config);
+        for (joint, target) in targets.into_iter().enumerate() {
+            if info.joint_mask & (1 << joint) != 0 && target == Some(info.expected[joint]) {
+                self.record_timeout_restore_evidence(joint, Some(info.observed[joint]));
+            }
+        }
+    }
+
+    pub(super) fn record_enable_timeout_readbacks(
+        &mut self,
+        readbacks: [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF],
+    ) {
+        let targets = timeout_targets(&self.config);
+        for (joint, (target, readback)) in targets.into_iter().zip(readbacks).enumerate() {
+            if let Some((_, observed)) = readback.filter(|(expected, _)| Some(*expected) == target) {
+                self.record_timeout_restore_evidence(joint, Some(observed));
             }
         }
     }
@@ -63,26 +93,15 @@ impl SupervisorInner {
             .and_then(|targets| targets.get(joint))
             .copied()
             .flatten();
-        let sample = self.motor_settings_evidence();
-        if let Some(observed) = observed {
-            sample.counts[joint] = Some((observed, now));
-            if expected.is_some_and(|expected| expected != observed) {
-                sample.first_seen.get_or_insert(now);
-            }
-        } else if sample.counts[joint].is_some_and(|(old, _)| Some(old) == expected) {
+        let row = &mut self.motor_settings_evidence().counts[joint];
+        if let Some((expected, observed)) = expected.zip(observed) {
+            let sampled_uptime_ms = row
+                .filter(|old| old.expected == expected && old.observed == observed && observed != expected)
+                .map_or(now, |old| old.sampled_uptime_ms);
+            *row = Some(MotorSettingsReadback { expected, observed, sampled_uptime_ms });
+        } else if row.is_some_and(|old| old.expected == old.observed || Some(old.expected) != expected) {
             // A possibly delivered write invalidates a previously verified match.
-            sample.counts[joint] = None;
-        }
-        if let Some(targets) = &self.config.expected_timeout_counts {
-            let sample = &mut self.motor_settings_sample;
-            let mismatch_remains = targets.iter().zip(&sample.counts).any(|(expected, row)| {
-                expected
-                    .zip(*row)
-                    .is_some_and(|(expected, (observed, _))| expected != observed)
-            });
-            if !mismatch_remains {
-                sample.first_seen = None;
-            }
+            *row = None;
         }
     }
 
@@ -154,7 +173,7 @@ impl SupervisorInner {
             return projection;
         }
         let mut sample = self.motor_settings_sample;
-        if sample.epoch != epoch || sample.generation != generation {
+        if sample.generation != generation {
             sample = MotorSettingsSample::default();
         }
         let envelope = crate::driver::RestPoseEnvelope::from_config(config);
@@ -165,6 +184,7 @@ impl SupervisorInner {
                 && is_j7_position_force(config)
         });
         let mut result = MotorSettingsObservation {
+            startup_restore_interrupted: sample.epoch == epoch && sample.startup_restore_interrupted,
             restore_target: count.map(|timeout_counts| MotorSettingsRestoreTarget {
                 joints: JOINTS,
                 timeout_counts,
@@ -176,6 +196,7 @@ impl SupervisorInner {
             ..Default::default()
         };
         let mut matches = 0;
+        let mut first_mismatch = None;
         let mut latest_mismatch = None;
         let mut oldest = None;
         let mut latest = None;
@@ -188,8 +209,11 @@ impl SupervisorInner {
                 expected,
                 ..Default::default()
             };
-            if let Some((observed, at)) = sample.counts[index] {
-                if observed != expected || now_ms.saturating_sub(at) <= RESTORE_MATCH_MAX_AGE_MS {
+            if let Some(readback) = sample.counts[index].filter(|row| row.expected == expected) {
+                let MotorSettingsReadback { observed, sampled_uptime_ms: at, .. } = readback;
+                if observed != expected
+                    || (sample.epoch == epoch && now_ms.saturating_sub(at) <= RESTORE_MATCH_MAX_AGE_MS)
+                {
                     row.observed = Some(observed);
                     row.status = if observed == expected {
                         matches += 1;
@@ -198,6 +222,7 @@ impl SupervisorInner {
                             .min(at.saturating_add(RESTORE_MATCH_MAX_AGE_MS + 1));
                         MotorSettingsRowStatus::Match
                     } else {
+                        first_mismatch = Some(first_mismatch.map_or(at, |old: u64| old.min(at)));
                         latest_mismatch = Some(latest_mismatch.map_or(at, |old: u64| old.max(at)));
                         MotorSettingsRowStatus::Mismatch
                     };
@@ -215,7 +240,7 @@ impl SupervisorInner {
             MotorSettingsState::Unknown
         };
         if let Some(watermark) = result.watermark.as_mut() {
-            watermark.first_seen_uptime_ms = latest_mismatch.and(sample.first_seen);
+            watermark.first_seen_uptime_ms = first_mismatch;
             watermark.last_mismatch_uptime_ms = latest_mismatch;
             watermark.oldest_sample_uptime_ms = oldest;
             watermark.last_sample_uptime_ms = latest;
@@ -247,8 +272,23 @@ impl SupervisorInner {
             || self.macro_run.is_some();
         let mut result = *base;
         // Read from the same driver cache as the tick's other evidence; held only by reference.
-        let sample = self.read_driver_for_tick().and_then(|drv| drv.rest_pose_sample());
-        project_gate(obs, &mut result, sample.as_ref(), hardware_disarmed, busy);
+        let driver = self.read_driver_for_tick();
+        let sample = driver.as_ref().and_then(|drv| drv.rest_pose_sample());
+        let driver_enabled = driver
+            .as_ref()
+            .is_some_and(|drv| drv.is_enabled() || drv.has_any_joint_enabled());
+        let stopped = self.estop_pending()
+            || self.urgent_stop_unapplied()
+            || driver.as_ref().is_some_and(|drv| drv.has_hardware_fault());
+        project_gate(
+            obs,
+            &mut result,
+            sample.as_ref(),
+            hardware_disarmed,
+            driver_enabled,
+            busy,
+            stopped,
+        );
         obs.motor_settings = Some(result);
     }
 }
@@ -266,17 +306,27 @@ impl super::ArmSupervisor {
         if obs.epoch_id != self.estop_epoch() {
             return false;
         }
-        // Avoid delivering expired positive evidence as a newly received cockpit frame.
-        (settings.torque_evidence == MotorSettingsTorqueEvidence::Unknown
-            && settings.rest_evidence == MotorSettingsRestEvidence::Unknown)
-            || self.motor_settings_publish_age_ms(obs) <= MOTOR_SETTINGS_EVIDENCE_MS
+        // Avoid refreshing the cockpit's observation clock with an expired Ready gate.
+        // With unknown evidence, only the age of the observation bounds admission.
+        if settings.torque_evidence == MotorSettingsTorqueEvidence::Unknown
+            && settings.rest_evidence == MotorSettingsRestEvidence::Unknown
+        {
+            return settings.restore_gate != MotorSettingsRestoreGate::Ready
+                || self.motor_settings_observation_age_ms(obs) <= MOTOR_SETTINGS_EVIDENCE_MS;
+        }
+        self.motor_settings_publish_age_ms(obs) <= MOTOR_SETTINGS_EVIDENCE_MS
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn motor_settings_observation_age_ms(&self, obs: &ArmObservation) -> u64 {
+        ((self.observation_elapsed() - obs.timestamp).max(0.0) * 1000.0) as u64
     }
 
     /// Feedback age at publish time: time since the observation plus its oldest fresh joint sample.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn motor_settings_publish_age_ms(&self, obs: &ArmObservation) -> u64 {
-        let elapsed_ms = ((self.observation_elapsed() - obs.timestamp).max(0.0) * 1000.0) as u64;
-        elapsed_ms.saturating_add(fresh_feedback_age_ms(obs))
+        self.motor_settings_observation_age_ms(obs)
+            .saturating_add(fresh_feedback_age_ms(obs))
     }
 
     /// Stamps `motor_settings.sample_age_ms` with the age at this send (WS writer).
@@ -341,7 +391,9 @@ fn project_gate(
     result: &mut MotorSettingsObservation,
     sample: Option<&RestPoseSample>,
     hardware_disarmed: bool,
+    driver_enabled: bool,
     busy: bool,
+    stopped: bool,
 ) {
     use MotorSettingsRestEvidence as Rest;
     use MotorSettingsRestoreGate as Gate;
@@ -357,26 +409,25 @@ fn project_gate(
             .feedback_age_ms
             .iter()
             .all(|sample_age| sample_age.is_some_and(|ms| ms <= MOTOR_SETTINGS_EVIDENCE_MS));
-    result.torque_evidence = if !torque_fresh || !obs.driver_capabilities.enable_feedback {
-        Torque::Unknown
-    } else if obs.enable_state == EnableState::Enabled {
+    result.torque_evidence = if obs.is_torqued
+        || driver_enabled
+        || obs.enable_state == EnableState::Enabled
+    {
         Torque::On
-    } else if hardware_disarmed && !obs.is_torqued {
+    } else if torque_fresh && obs.driver_capabilities.enable_feedback && hardware_disarmed {
         Torque::Off
     } else {
         Torque::Unknown
     };
     result.restore_gate = if result.restore_target.is_none() {
         Gate::Unsupported
-    } else if obs.safety_state.is_stopped() || obs.fault.is_some() {
+    } else if stopped || obs.safety_state.is_stopped() || obs.fault.is_some() {
         Gate::Stopped
     } else if busy
         || matches!(obs.safety_state, crate::safety::SafetyState::Moving)
         || obs.action.as_ref().is_some_and(|a| a.is_running())
     {
         Gate::Busy
-    } else if result.rest_evidence == Rest::Unknown || result.torque_evidence == Torque::Unknown {
-        Gate::FeedbackStale
     } else if matches!(placement.failing_check, Some(MotorSettingsRestFailure::Velocity { .. })) {
         // Still settling after a motion or a hand placement: wait and retry, no manual placement.
         Gate::Settling
@@ -384,8 +435,12 @@ fn project_gate(
         Gate::OffRest
     } else if result.torque_evidence == Torque::On {
         Gate::TorqueOn
-    } else {
+    } else if obs.safety_state == crate::safety::SafetyState::Idle {
+        // Idle feedback can be incomplete. The restore transaction gathers and checks
+        // fresh evidence before sending any register writes.
         Gate::Ready
+    } else {
+        Gate::Busy
     };
 }
 
@@ -437,38 +492,40 @@ fn project_rest(
                 );
             }
             // A fresh joint can disprove rest even when another joint is missing.
+            let mut partial_deviation = 0.0;
             for (&joint, state) in joints.iter().zip(&sample.states) {
-                if let Some(state) = state {
-                    if !crate::driver::joint_state_valid(state, sample.capabilities) {
-                        return Err(Violation::InvalidOrMissingFeedback);
-                    }
-                    let mut state = *state;
+                if let Some(mut state) = state.filter(|state| {
+                    crate::driver::joint_state_valid(state, sample.capabilities)
+                }) {
                     if still {
                         state.velocity = 0.0;
                     }
-                    envelope.check_joint(joint, &state, sample.capabilities, None)?;
+                    partial_deviation += envelope.check_joint(joint, &state, sample.capabilities, None)?;
                 }
+            }
+            if partial_deviation > envelope.max_total_deviation {
+                return Err(Violation::TotalDeviationExceeded {
+                    total: partial_deviation,
+                    max_total: envelope.max_total_deviation,
+                });
             }
             Err(Violation::InvalidOrMissingFeedback)
         });
     let mut verdict = evaluate(false, &mut placement);
-    let mut settling = None;
-    if let Err(Violation::JointMoving { joint, .. }) = verdict {
-        // Settling only when velocity is the only failing check (all joints and the aggregate);
-        // otherwise report the first non-velocity failure. The driver predicate is unchanged.
+    if matches!(verdict, Err(Violation::JointMoving { .. })) {
+        // A known non-velocity failure takes priority over settling, even if a joint is missing.
         match evaluate(true, &mut MotorSettingsRestPlacement::default()) {
-            Ok(()) => settling = Some(joint),
+            Ok(()) | Err(Violation::InvalidOrMissingFeedback) => {}
             other => verdict = other,
         }
     }
     let failure = match verdict {
-        Ok(()) if settling.is_none() => return (placement, Rest::InEnvelope),
-        Ok(()) => Failure::Velocity { joint: settling.map_or(0, |joint| (joint + 1) as u8) },
+        Ok(()) => return (placement, Rest::InEnvelope),
         Err(Violation::JointOutsideTolerance { joint, .. }) => {
             Failure::Position { joint: (joint + 1) as u8 }
         }
         Err(Violation::TotalDeviationExceeded { .. }) => Failure::TotalDeviation,
-        // Not reached: a moving joint is reclassified above (settling or the non-velocity failure).
+        // A known moving joint still blocks Restore with incomplete companion feedback.
         Err(Violation::JointMoving { joint, .. }) => Failure::Velocity { joint: (joint + 1) as u8 },
         Err(Violation::SupportTorqueExceeded { joint, .. }) => {
             Failure::SupportTorque { joint: (joint + 1) as u8 }

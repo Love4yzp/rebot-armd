@@ -107,16 +107,35 @@ async function cwMove(T) {
   }, 90000);
   if (rec.state !== 'done') throw Object.assign(new Error(rec.message || rec.code || rec.state), { code: rec.code || rec.state, phase: 'action' });
 }
-// stationary (all joint speeds < 0.02 rad/s) for 0.3 s
+// stationary: every arm joint moved < CW_STILL_RAD over the last CW_STILL_MS of current feedback. Single velocity
+// samples do not decide it (1-LSB velocity, the last velocity republished on invalid feedback). Feedback that is not
+// current (jointFeedbackState: feedback_valid false or a joint age above the bound) is stale, not motion: the window
+// restarts and the status says so; the wait ends with code FEEDBACK_STALE when it never became current.
+const CW_STILL_RAD = 0.003, CW_STILL_MS = 300;
+function cwStillWindow(hist, now) {
+  const fb = jointFeedbackState();
+  if (fb !== 'ok') { hist.length = 0; return fb; }
+  const q = S.obs.positions.slice(0, 6), last = hist[hist.length - 1];
+  if (!last || last[0] !== S.obsAt) hist.push([S.obsAt, q]);
+  while (hist.length > 1 && hist[1][0] <= now - CW_STILL_MS) hist.shift();
+  if (hist[0][0] > now - CW_STILL_MS) return 'wait';
+  const span = Math.max(...q.map((_, i) => Math.max(...hist.map((h) => h[1][i])) - Math.min(...hist.map((h) => h[1][i]))));
+  return span < CW_STILL_RAD ? 'still' : 'moving';
+}
 async function cwSettle() {
-  let since = 0;
-  await cwGuardedWait(() => {
-    const v = S.obs && S.obs.velocities;
-    const still = Array.isArray(v) && v.every((x) => Math.abs(x) <= 0.02);
-    if (!still) { since = 0; return false; }
-    if (!since) since = Date.now();
-    return Date.now() - since >= 300;
-  }, 10000);
+  const hist = [];
+  let why = '', shown = '';
+  try {
+    await cwGuardedWait(() => {
+      why = cwStillWindow(hist, Date.now());
+      const msg = why === 'invalid' || why === 'old' ? t('calib.e.fb.' + why) : '';
+      if (msg !== shown) { if (msg) cwSetStatus(msg, 'warn'); else if (CWZ.status === shown) cwSetStatus(''); shown = msg; }
+      return why === 'still';
+    }, 10000);
+  } catch (e) {
+    if (e && e.code === 'TIMEOUT' && (why === 'invalid' || why === 'old')) throw Object.assign(new Error(t('calib.e.fb.' + why)), { code: 'FEEDBACK_STALE', phase: 'settle' });
+    throw e;
+  } finally { if (shown && CWZ.status === shown) cwSetStatus(''); }
 }
 // one ["aruco"] trigger at the current (stationary) pose -> view { markers, G, q, joints } or { err }
 async function cwCapture() {
@@ -148,6 +167,8 @@ function cwPlan(est, q0, n, exclude = []) {
 async function cwBootstrap() {
   if (CWZ.busy || CWZ.running) return;
   if (!isLive() || !S.obs || !Array.isArray(S.obs.positions)) { cwSetStatus(t('calib.e.offline'), 'warn'); return; }
+  const fb = jointFeedbackState();
+  if (fb === 'invalid' || fb === 'old') { cwSetStatus(t('calib.e.fb.' + fb), 'warn'); return; }
   if (Array.isArray(S.obs.velocities) && S.obs.velocities.some((v) => Math.abs(v) > 0.02)) { cwSetStatus(t('calib.e.moving'), 'warn'); return; }
   if (cwGcBusy()) { cwSetStatus(t('cw.find.why.gc'), 'warn'); return; } // hand-guiding: exit (pose locked) first
   CWZ.busy = true; cwSetStatus(t('calib.cap.busy'));
@@ -381,6 +402,7 @@ async function cwFineSettle() {
   CWZ.settled = false;
   await cwGuardedWait(() => {
     const now = Date.now();
+    if (jointFeedbackState() !== 'ok') { hist.length = 0; return now - t0 >= CWF.settleMaxMs; } // stale feedback is not stillness
     hist.push([now, S.obs.positions.slice(0, 6)]);
     while (hist.length && hist[0][0] < now - CWF.settleMs) hist.shift();
     if (hist.length >= 3 && now - hist[0][0] >= CWF.settleMs - 60) {

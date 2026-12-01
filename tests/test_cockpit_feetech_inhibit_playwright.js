@@ -168,7 +168,7 @@ const banner = (page) => page.evaluate(() => {
   return { hidden: b.hidden, ok: b.classList.contains('is-ok'), text: b.innerText, title: document.getElementById('pi-title').textContent,
     enableDisabled: document.getElementById('pi-enable').disabled, why: document.getElementById('pi-why').textContent,
     gate: vis('pi-gate-act') ? document.getElementById('pi-gate-act').textContent : '', onsite: vis('pi-onsite') ? document.getElementById('pi-onsite').textContent : '',
-    refusal: vis('pi-refusal') ? document.getElementById('pi-refusal').innerText : '', fault: document.getElementById('fault-msg').classList.contains('show') ? document.getElementById('fault-msg').textContent : '',
+    refusal: vis('pi-refusal') ? document.getElementById('pi-refusal').innerText : '', fault: document.getElementById('fault-msg').classList.contains('show') ? document.getElementById('fault-msg-txt').textContent : '',
     toasts: [...document.querySelectorAll('#toasts > *')].map((x) => x.textContent) };
 });
 async function shot(page, name) {
@@ -909,7 +909,9 @@ const REVIEW = {
     await page.waitForFunction(() => document.getElementById('fault-msg').getClientRects().length > 0, null, { timeout: 3000 });
     const id = await page.evaluate((r) => { lgRunChange(); return lgInject('main', r).incident; }, rj('FAULT_ACTIVE', await page.evaluate(() => S.epoch)));
     assert.deepEqual((await liveIds(page)).map((x) => x.owner), ['fault'], 'M7hidden: the visible status line owns it');
-    await page.evaluate(() => exDiagOpen(false)); await sleep(400);
+    // Expert keeps the line under the safety buttons (drawer open or closed); Simple mode leaves it in the expert-only comm card.
+    await page.evaluate(() => { exDiagOpen(false); setUi('simple'); }); await sleep(400);
+    check(await page.evaluate(() => document.getElementById('fault-msg').getClientRects().length === 0), 'M7hidden: the status line is hidden in Simple mode');
     assert.deepEqual((await liveIds(page)).map((x) => `${x.id}/${x.owner}`), [`${id}/toast`], 'M7hidden: a toast owns it once the line is hidden');
     await onePresentation(page, 'M7hidden');
     return 'checked';

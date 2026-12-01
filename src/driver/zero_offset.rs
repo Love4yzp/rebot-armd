@@ -64,10 +64,15 @@ impl ZeroOffsetDriver {
 }
 
 impl ArmDriver for ZeroOffsetDriver {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> { self.inner.can_observation() }
+
     fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
     fn enable_state(&self) -> EnableState { self.inner.enable_state() }
     fn is_hardware_disarmed_confirmed(&self) -> bool {
         self.inner.is_hardware_disarmed_confirmed()
+    }
+    fn has_confirmed_disarm_since_last_enable(&self) -> bool {
+        self.inner.has_confirmed_disarm_since_last_enable()
     }
     fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
         self.inner.probe_hardware_disarmed_until(deadline)
@@ -320,6 +325,9 @@ impl ArmDriver for ZeroOffsetDriver {
     }
     fn prepare_safe_hold(&mut self) { self.inner.prepare_safe_hold() }
     fn enable_frames_dispatched(&self) -> bool { self.inner.enable_frames_dispatched() }
+    fn take_enable_timeout_readbacks(&mut self) -> [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF] {
+        self.inner.take_enable_timeout_readbacks()
+    }
     fn last_timeout_unset(&self) -> Option<MotorTimeoutUnsetInfo> { self.inner.last_timeout_unset() }
     fn reconcile_startup_timeout(
         &mut self,

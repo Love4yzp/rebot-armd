@@ -132,8 +132,9 @@ async fn arm_via_ws(ws: &mut TestSocket, gen: u64, epoch: u64, req_id: u64) {
         }),
     )
     .await;
-    let ack = next_of(ws, "command_ack").await;
+    let ack = next_of_any(ws, &["command_ack", "command_reject"]).await;
     assert_eq!(ack["request_id"], req_id, "{ack}");
+    assert_eq!(ack["type"], "command_ack", "enable rejected: {ack}");
     assert_eq!(ack["is_torqued"], true, "{ack}");
 }
 
@@ -820,7 +821,22 @@ async fn j7_pos_force_servo_intent_admission_stamp_and_stale_freshness_gate() {
     let mut ws = connect_ws(addr).await;
     let gen = acquire(&mut ws, "j7-ctrl", false, 1).await;
     let ep = sup.fresh_snapshot(None).await.unwrap().obs.epoch_id;
-    arm_via_ws(&mut ws, gen, ep, 1).await;
+    // RT Enable waits out register reply windows, including the quiet period after the
+    // startup range reads. Advance the driver clock during Enable and freeze it afterward
+    // so the stale J7 phase can control feedback age explicitly.
+    {
+        let enable = arm_via_ws(&mut ws, gen, ep, 1);
+        tokio::pin!(enable);
+        let step = Duration::from_millis(5);
+        let mut clock_tick = tokio::time::interval(step);
+        clock_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = &mut enable => break,
+                _ = clock_tick.tick() => clock.advance(step),
+            }
+        }
+    }
     bus.with(|s| s.push_all_feedback());
     let seq_arm = sup.hub().published_seq() + 4;
     wait_until(Duration::from_secs(1), || sup.hub().published_seq() >= seq_arm).await;

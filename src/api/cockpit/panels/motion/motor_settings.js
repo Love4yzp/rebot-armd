@@ -20,7 +20,7 @@ const msDriverGeneration = () => {
   const w = msField() && msField().watermark;
   return w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0 ? w.driver_generation : LEDGER.gen;
 };
-const msScope = () => ({ boot: S.bootId || null, epoch: S.obs ? S.obs.epoch_id : S.epoch, driverGeneration: msDriverGeneration() });
+const msScope = () => ({ boot: S.bootId || null, epoch: S.epoch ?? S.obs?.epoch_id, driverGeneration: msDriverGeneration() });
 const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.epoch && a.driverGeneration === b.driverGeneration);
 // A Restore request and its result belong to one armd run and driver generation, not to one safety epoch:
 // a partial Restore latches a fault and advances the epoch, and the operator must still see its per-axis result.
@@ -47,6 +47,7 @@ const msNoteRefusal = (reply) => lgInject(null, reply);
 // Ledger evidence of a MOTOR_TIMEOUT_UNSET or typed J7 terminal (validated from the current reply only).
 function msEvidenceFor(e, d) {
   if (e.kind === 'j7') return lgJ7(d);
+  if (e.kind === 'no_reply') return { joints: d.joints };
   const op = msRestoreEntry();
   return {
     at: new Date(e.received_at).toISOString(), message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
@@ -138,8 +139,8 @@ function msEvidence() {
   return { torque, rest, joints, combined, fail, fresh, stillAtRest };
 }
 
-// Gate priority (first applicable): no_field (older armd), unsupported, stopped, busy, feedback_stale, settling
-// (a joint still moving at rest: wait, no manual placement), off_rest, torque_on, ready. Without the field armd gives no target or driver generation, so Restore cannot be verified.
+// Current cockpit telemetry is required to use armd's gate. Ready allows the
+// transaction to verify idle motor feedback before it writes.
 function msGate() {
   const f = msField();
   if (!f) return 'no_field';
@@ -150,8 +151,7 @@ function msGate() {
   return f.restore_gate;
 }
 // Then the access order: control lease, operator PIN, confirmation.
-function msAccess() {
-  const g = msGate();
+function msAccess(g = msGate()) {
   if (g !== 'ready') return g;
   if (leaseOther() != null || S.leaseGeneration == null) return 'lease';
   return opLocked() ? 'pin' : 'ready';
@@ -196,7 +196,8 @@ function msObserve() {
   if (op && isLive()) msRestCleared(op, msEvidence());
 }
 
-function msSafetyLine(ev) {
+function msSafetyLine(ev, verifies) {
+  if (verifies) return t('ms.safe.verify');
   if (!ev.fresh) return t(ev.rest === 'in_envelope' || (MSR.lastRest === 'in_envelope') ? 'ms.safe.stale' : 'ms.safe.unconfirmed');
   if (ev.torque === 'on') return t('ms.safe.holding');
   if (ev.torque === 'off') return t(ev.stillAtRest ? 'ms.safe.off_rest' : 'ms.safe.off');
@@ -245,13 +246,23 @@ function msrCopy() {
 function msOnRestore(e) {
   const a = msAccess();
   if (e && e.currentTarget && e.currentTarget.id === 'ms-restore' && (a === 'no_field' || a === 'unsupported')) { msrCopy(); return; }
-  if (a === 'pin') { opRequire(MS_PATH, null, { retry: false }).then((ok) => { if (ok) { MSR.confirm = true; renderMotorSettings(); $('ms-confirm-ok').focus(); } }); return; }
-  if (a !== 'ready') return;
-  MSR.confirm = true;
-  renderMotorSettings();
-  $('ms-confirm-ok').focus();
+  const openConfirm = () => {
+    if (msAccess() !== 'ready') return;
+    MSR.confirm = true;
+    renderMotorSettings();
+    $('ms-confirm-ok').focus();
+  };
+  if (a === 'pin') {
+    const scope = msScope();
+    opRequire(MS_PATH, null, { retry: false }).then((ok) => {
+      if (ok && msSameScope(scope, msScope())) openConfirm();
+    });
+    return;
+  }
+  if (a === 'ready') openConfirm();
 }
 async function msRun() {
+  if (!MSR.confirm) return;
   MSR.confirm = false;
   const tg = msTarget();
   const requestUptime = Math.floor(S.obs?.timestamp * 1000); // armd uptime of the newest observation before the request
@@ -305,7 +316,9 @@ function msRestoreResult(req, reply, err) {
     op.code = String(err.code || ''); op.message = String(err.message || '');
     const perAxis = reply && ('applied' in reply || 'not_attempted' in reply || 'uncertain' in reply);
     if (perAxis) { for (const j of reply.not_attempted || []) if (op.res[j] !== 'verified') op.res[j] = 'not_attempted'; }
-    else if (reply && !/TIMEOUT|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
+    // A pre-send refusal names the next action. A failure after rows were read back (MIT_TIMEOUT_FAILED,
+    // or any reply carrying readback rows) leaves the per-axis result unconfirmed instead.
+    else if (reply && !(rows && rows.length) && !/COMMAND_TIMEOUT|MIT_TIMEOUT_FAILED|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
       for (const j of op.joints) op.res[j] = 'not_attempted';
       // armd's rest check is authoritative: the drawer (or fresh evidence that the arm went back to rest) clears it.
       op.nextGate = /REST/.test(op.code) ? 'off_rest' : '';
@@ -326,7 +339,7 @@ function msRefusalText(code, message) {
   if (/BUSY/.test(code)) return t('ms.why.busy');
   if (/MOVING|SETTL/.test(code)) return t('ms.why.moving');
   if (/ARMED|TORQUE/.test(code)) return t('ms.why.torque_on');
-  if (code === 'ARM_NOT_AT_RESTING_POSE') return msGate() === 'settling' ? msWhy('settling') : msEvidence().rest === 'off_rest' ? msWhy('off_rest') : t('ms.why.stale');
+  if (code === 'ARM_NOT_AT_RESTING_POSE') return message || t('ms.why.stale');
   if (/REST/.test(code)) return t('ms.why.off_rest');
   if (/STALE|FEEDBACK|PROBE/.test(code)) return t('ms.why.stale');
   if (/FAULT|ESTOP|STOPPED/.test(code)) return t('ms.why.stopped');
@@ -374,6 +387,11 @@ function renderMotorSettings() {
   if (!box) return;
   // Pure projection of the ledger (refusal, typed J7 refusal, Restore result) and the latest observation.
   const incident = msIncident(), f = msField(), op = msOp(), rs = msRestoreEntry();
+  const noReply = (isLive() || S.connLost) && lgLatest((e) => e.kind === 'no_reply');
+  const noReplyBanner = $('ms-no-reply');
+  noReplyBanner.hidden = !noReply;
+  noReplyBanner.dataset.incident = noReply ? noReply.id : '';
+  if (noReply) setText(noReplyBanner, formatMotorNoReply(noReply.evidence) + ' ' + t('ec.motor_no_reply'));
   const showReady = !!(op && op.phase === 'done' && op.receiptReady && !isOperational());
   box.hidden = !(incident || showReady || (op && (op.phase === 'pending' || op.displayPersistent)));
   if (box.hidden) { MSR.confirm = false; return; }
@@ -385,7 +403,11 @@ function renderMotorSettings() {
   $('ms-result').dataset.incident = rs && op === rs.evidence ? rs.id : '';
   const ev = msEvidence();
   if (obsFresh() && ev.rest !== 'unknown') MSR.lastRest = ev.rest;
-  const a = msAccess();
+  const gate = msGate();
+  const a = msAccess(gate);
+  const pending = !!(op && op.phase === 'pending');
+  const verifies = (gate === 'ready' && !op?.nextGate) || (gate === 'busy' && pending && obsFresh()
+    && (f?.restore_gate === 'ready' || f?.restore_gate === 'busy'));
   // A receipt is "ready to enable" only without an active fault and with control held by this tab.
   const readyBlock = !showReady ? '' : isStopped() ? 'stopped' : leaseOther() != null || S.leaseGeneration == null ? 'lease' : '';
   // Live settling outranks a saved rest refusal (op.nextGate): wait, no "Start recovery" and no drawer.
@@ -394,8 +416,7 @@ function renderMotorSettings() {
   box.classList.toggle('is-ok', showReady && !readyBlock);
   setText($('ms-title'), t(showReady ? (readyBlock ? 'ms.restored' : 'ms.ready') : 'ms.l1'));
   $('ms-safety').hidden = showReady;
-  setText($('ms-safety'), msSafetyLine(ev));
-  const gate = msGate();
+  setText($('ms-safety'), msSafetyLine(ev, verifies));
   const opRan = !!(op && op.phase === 'done'); // the result panel then owns the next step (Retry / Enable)
   const next = !showReady && !opRan && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
   $('ms-next').hidden = !next;
@@ -409,15 +430,13 @@ function renderMotorSettings() {
   fl.hidden = showReady || !!op || !(nr && owned === nr && nr.source_control && Date.now() - nr.received_at < 6000);
   if (!fl.hidden) setText(fl, t('ms.enable_not_run'));
   $('ms-reqs').hidden = showReady || noRestore;
-  // met: the state ("At rest"); not met: the requirement ("At rest pose only")
-  const rOk = ev.rest === 'in_envelope', tOk = ev.torque === 'off', lOk = S.leaseGeneration != null;
-  msSetReq('ms-req-rest', rOk, t(rOk ? 'ms.req.rest_ok' : 'ms.req.rest'));
-  msSetReq('ms-req-torque', tOk, t(tOk ? 'ms.req.torque_ok' : 'ms.req.torque'));
+  const rOk = !verifies && ev.rest === 'in_envelope', tOk = !verifies && ev.torque === 'off', lOk = S.leaseGeneration != null;
+  msSetReq('ms-req-rest', rOk, t(verifies ? 'ms.req.verify_rest' : rOk ? 'ms.req.rest_ok' : 'ms.req.rest'));
+  msSetReq('ms-req-torque', tOk, t(verifies ? 'ms.req.verify_torque' : tOk ? 'ms.req.torque_ok' : 'ms.req.torque'));
   msSetReq('ms-req-pin', !opLocked(), t(!S.auth.enforced ? 'ms.req.no_pin' : opLocked() ? 'ms.req.pin' : 'ms.req.pin_ok'));
   msSetReq('ms-req-lease', lOk, t(lOk ? 'ms.req.lease_ok' : 'ms.req.lease'));
   msSetReq('ms-req-fresh', obsFresh(), t('ms.req.fresh'));
   $('ms-req-fresh').hidden = obsFresh(); // "Waiting for motor feedback" is only a requirement while it is missing
-  const pending = !!(op && op.phase === 'pending');
   $('ms-acts').hidden = showReady && !actionGate;
   const rb = $('ms-restore');
   // Without a restore target the primary action copies the technical details instead of staying disabled.
@@ -435,8 +454,8 @@ function renderMotorSettings() {
   setText(why, showReady ? '' : pending ? t('ms.pending') : msWhy(actionGate));
   why.classList.toggle('is-pending', pending);
   $('ms-pin-help').hidden = showReady || !(a === 'pin' || (gate !== 'unsupported' && opLocked()));
-  $('ms-confirm').hidden = !MSR.confirm;
   if (MSR.confirm && a !== 'ready') MSR.confirm = false;
+  $('ms-confirm').hidden = !MSR.confirm;
   renderMsResult(op, showReady, a, f, readyBlock);
   const det = $('ms-details');
   setText($('ms-copy'), t(Date.now() - MSR.copiedAt < 2500 ? 'ms.copied' : 'ms.copy'));

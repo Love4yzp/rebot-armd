@@ -5410,6 +5410,9 @@ impl crate::supervisor::SupervisorInner {
                 owner_now_fn,
             )? {
                 Some(ident) => {
+                    if ident.reply_id == ident.mst_id {
+                        self.record_timeout_restore_evidence(joint, Some(ident.timeout_raw));
+                    }
                     self.commissioning.outcomes[idx].disposition = JointCommissioningDisposition::Applied;
                     self.commissioning.outcomes[idx].before = Some(ident);
                     self.commissioning.outcomes[idx].readback = Some(ident);
@@ -5677,11 +5680,6 @@ impl crate::supervisor::SupervisorInner {
                     return Ok(());
                 }
                 WriteTimeoutPhase::ReadBefore => {
-                    // `ReadBefore` issues read-only `0x33` register reads only. Enforce all hard
-                    // safety/non-rest preconditions on every tick without interrupting an in-flight
-                    // 50 ms register read if the 100 ms rest window ages during multi-register I/O;
-                    // `SendWrite` strictly enforces (and re-gathers if aged) K=3 rest evidence
-                    // immediately before any `0x55` `REG_WRITE` leaves the host.
                     if let Err((status, code, msg)) = self.commissioning_safety_check_with_driver_inner(
                         CommissioningOpKind::WriteTimeout,
                         &[joint],
@@ -5722,6 +5720,7 @@ impl crate::supervisor::SupervisorInner {
                         );
                         return Err((502, "MIT_TIMEOUT_FAILED", buf));
                     }
+                    self.record_timeout_restore_evidence(joint, Some(before.timeout_raw));
                     self.commissioning.outcomes[idx].before = Some(before);
                     self.commissioning.req_attempts = 0;
                     self.commissioning.write_phase = WriteTimeoutPhase::DrainBeforeWrite;
@@ -5973,6 +5972,9 @@ impl crate::supervisor::SupervisorInner {
                         && readback.esc_id == before.esc_id
                         && readback.mst_id == before.mst_id
                         && readback.sw_ver == before.sw_ver;
+                    if same {
+                        self.record_timeout_restore_evidence(joint, Some(readback.timeout_raw));
+                    }
                     if !same || readback.timeout_raw != counts {
                         let mut buf = crate::safety::BoundedText::empty();
                         let _ = core::fmt::write(
@@ -5985,7 +5987,6 @@ impl crate::supervisor::SupervisorInner {
                         );
                         return Err((502, "MIT_TIMEOUT_FAILED", buf));
                     }
-                    self.record_timeout_restore_evidence(joint, Some(readback.timeout_raw));
                     self.commissioning.outcomes[idx].readback = Some(readback);
                     self.commissioning.outcomes[idx].disposition = JointCommissioningDisposition::Applied;
                     self.commissioning.joint_idx += 1;

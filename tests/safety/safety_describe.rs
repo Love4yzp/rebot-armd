@@ -90,6 +90,8 @@ async fn describe_route_has_the_v1_shape_without_a_lease() {
 #[tokio::test]
 async fn faults_list_every_code_with_its_recovery() {
     let d = describe(&ArmSupervisor::new(ArmConfig::rebot_dm())).await;
+    assert_eq!(d["hardware"]["can_diagnostics"]["observation"], "can.suspected_tx_stall");
+    assert_eq!(d["hardware"]["can_diagnostics"]["recovery"], "CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).");
     let faults = d["faults"].as_array().unwrap();
     assert_eq!(faults.len(), FaultCode::ALL.len());
     for (entry, &code) in faults.iter().zip(FaultCode::ALL) {

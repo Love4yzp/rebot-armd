@@ -279,7 +279,7 @@ body.ui-expert .main {
 .vhint-icon svg { width: 28px; height: 28px; }
 .vhint.connecting .vhint-icon { animation: breathe 1.4s ease-in-out infinite; }
 .vhint-title { font-size: 15px; font-weight: 600; }
-.vhint-sub { font-size: 12px; color: var(--sc-color-text-secondary); font-family: var(--mono); word-break: break-all; }
+.vhint-sub { font-size: 12px; color: var(--sc-color-text-secondary); font-family: var(--mono); overflow-wrap: anywhere; text-wrap: balance; text-align: center; max-width: 100%; }
 .vhint-btn { margin-top: 4px; pointer-events: auto; }
 .vhint.hide .vhint-btn { visibility: hidden; pointer-events: none; }
 .vhint.connecting .vhint-btn { display: none; }

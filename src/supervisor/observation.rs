@@ -7,6 +7,8 @@ use crate::rt_core::writer_monitor::{Phase, WriterProgress};
 #[path = "driver_mount.rs"]
 mod driver_mount;
 
+pub(super) const OBSERVATION_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
+
 /// How often a reader that waits for the next sample looks again.
 pub(super) const OBS_POLL: Duration = Duration::from_millis(1);
 
@@ -75,6 +77,7 @@ fn restore_startup_timeout_joints(
                     j + 1
                 );
                 report.uncertain.push((j, error.to_string()));
+                report.interrupted = true;
                 break;
             }
             Err(error) => {
@@ -87,6 +90,7 @@ fn restore_startup_timeout_joints(
                     report.skipped_reason = Some(msg.clone());
                 }
                 report.failed.push((j, msg));
+                report.interrupted = true;
                 break;
             }
         };
@@ -125,6 +129,7 @@ fn restore_startup_timeout_joints(
         if let Some(error) = interrupted {
             tracing::warn!("Startup TIMEOUT restore stopped after submitting write to J{}: {error}", j + 1);
             report.failed.push((j, error.to_string()));
+            report.interrupted = true;
             break;
         }
     }
@@ -206,6 +211,7 @@ impl SupervisorInner {
                     Ok(clocks) => clocks,
                     Err(_) => {
                         report.skipped_reason = Some("startup TIMEOUT restore deadline expired".into());
+                        report.interrupted = true;
                         return;
                     }
                 };
@@ -280,6 +286,9 @@ impl SupervisorInner {
             return report;
         }
         report.disarmed_confirmed = disarmed_confirmed;
+        if report.interrupted {
+            self.record_startup_timeout_restore_interruption();
+        }
         if disarmed_confirmed {
             self.record_cold_boot_disarm_proof();
         }
@@ -314,7 +323,6 @@ impl SupervisorInner {
     /// `enable_state`, capped at `max_age` after the sample. Both come from the clocks the
     /// observation was computed from, so a later publication does not extend them.
     pub fn observation_valid_until(&self, obs: &ArmObservation, max_age: Duration) -> (Instant, Instant) {
-        const FEEDBACK_FRESH: Duration = Duration::from_millis(250);
         let sampled = self.start_time + Duration::from_secs_f64(obs.timestamp.max(0.0));
         let mut until = sampled + max_age;
         if let Some(lease) = self.active_lease.as_ref() {
@@ -329,7 +337,9 @@ impl SupervisorInner {
         // ages are whole ms, truncated and read after `timestamp`: one more ms of margin
         if let Some(oldest) = obs.feedback_age_ms.iter().flatten().max() {
             let age = Duration::from_millis(oldest.saturating_add(1));
-            if age <= FEEDBACK_FRESH { until = until.min(sampled + (FEEDBACK_FRESH - age)); }
+            if age <= OBSERVATION_FEEDBACK_MAX_AGE {
+                until = until.min(sampled + (OBSERVATION_FEEDBACK_MAX_AGE - age));
+            }
         }
         (sampled, until.max(sampled))
     }
@@ -764,7 +774,9 @@ impl SupervisorInner {
         } else {
             None
         };
-        let driver_capabilities = self.read_driver_for_tick().map(|drv| drv.capabilities()).unwrap_or_default();
+        let (driver_capabilities, can) = self.read_driver_for_tick()
+            .map(|drv| (drv.capabilities(), drv.can_observation()))
+            .unwrap_or_default();
         out.timestamp = timestamp;
         out.positions.clone_from(&self.measured_positions);
         out.velocities.clone_from(&self.measured_velocities);
@@ -789,6 +801,7 @@ impl SupervisorInner {
         out.gravity_compensated = self.gravity_output_enabled();
         out.gravity_torques.clone_from(&self.gravity_torques);
         out.driver_capabilities = driver_capabilities;
+        out.can = can;
         out.enable_state = if self.driver.is_none() {
             if self.is_torqued { EnableState::Enabled } else { EnableState::Disabled }
         } else {
@@ -803,7 +816,7 @@ impl SupervisorInner {
             None => { fill_n(&mut out.feedback_age_ms, Some(0), self.config.dof); false }
         };
         out.disable_pending = self.disable_pending;
-        out.feedback_valid = self.hardware_feedback_fresh(Duration::from_millis(250));
+        out.feedback_valid = self.hardware_feedback_fresh(OBSERVATION_FEEDBACK_MAX_AGE);
         out.commanded_positions.clone_from(&self.commanded_positions);
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (

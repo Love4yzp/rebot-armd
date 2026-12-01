@@ -82,6 +82,10 @@ function retireSocket(ws, { reconnect = false, markReleased = false, toastExpire
   invalidateControlIntents({ dropOp: true }); resetLease();
   if (reconnect) { scheduleReconnect(); loadOwnerDiagnostics(); }
 }
+// armd still runs a preset while it reports Moving or a running action (observation.safety_state / action.state).
+function presetArmdBusy(state = S.state, o = S.obs) {
+  return state === 'Moving' || !!(o && o.action && o.action.state === 'running');
+}
 function applyObservation(o, fromWs) {
   const prevObsOwner = S.obs && isValidEffectiveOwner(S.obs.effective_owner) ? S.obs.effective_owner : null;
   S.obs = o; S.obsAt = Date.now(); if (fromWs) S.wsCount++;
@@ -104,8 +108,11 @@ function applyObservation(o, fromWs) {
   lgObserve(); // ledger events of this accepted observation (render only projects)
   if (S.presetRunning) {
     const presetAge = S.preset?.startedAt ? (Date.now() - S.preset.startedAt) : 0;
+    // armd's state ends a preset: a slow velocity sample (real arm: 1-LSB velocity, stick-slip, the last velocity
+    // republished on invalid feedback) is not an end while armd still reports Moving or a running action.
     const speedsNearZero = Array.isArray(o.velocities) && o.velocities.every((v) => Math.abs(v) < 0.05);
-    if (st.name === 'EStop' || st.name === 'Fault' || (st.name === 'Armed' && o.action?.state !== 'running' && presetAge > 500) || (presetAge > 1000 && speedsNearZero)) { S.presetRunning = false; S.preset = null; }
+    const armdBusy = presetArmdBusy(st.name, o);
+    if (st.name === 'EStop' || st.name === 'Fault' || (!armdBusy && ((st.name === 'Armed' && presetAge > 500) || (presetAge > 1000 && speedsNearZero)))) { S.presetRunning = false; S.preset = null; }
   }
   if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); }
   if (o.positions.length > GRIP && S.grip == null) S.grip = gripFrac(o.positions[GRIP]);
@@ -174,9 +181,11 @@ function connectWS() {
         pending.reject(cancelledError());
         return;
       }
-      if (o.type === 'command_ack') { if (o.action_id != null) tkOwnAction(o.action_id); pending.resolve(o); }
-      else pending.reject(rpcError(o));
       syncEpoch(o.epoch_id);
+      if (o.type === 'command_ack') {
+        if (o.action_id != null) tkOwnAction(o.action_id);
+        pending.resolve(o);
+      } else pending.reject(rpcError(o));
       return;
     }
     if (o.type === 'lease_granted' || o.type === 'lease_rejected') {

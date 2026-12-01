@@ -15,7 +15,7 @@ impl PathTrajectory {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct GripperLearningStep {
-    sample: Option<(f32, f32, f32)>,
+    sample: Option<(f32, f32, f32, f32)>,
     finish_at: Option<f32>,
 }
 
@@ -88,11 +88,11 @@ impl GripperMotion {
         self.staged_learning = Some(GripperLearningStep::default());
     }
 
-    pub(super) fn offer_learning_sample(&mut self, q: f32, tau: f32, v: f32) {
+    pub(super) fn offer_learning_sample(&mut self, q: f32, tau: f32, v: f32, elapsed_s: f32) {
         if let Some(staged) = &mut self.staged_learning {
-            staged.sample = Some((q, tau, v));
+            staged.sample = Some((q, tau, v, elapsed_s));
         } else if let Some(samples) = &mut self.samples {
-            samples.push(q, tau, v);
+            samples.push_sample(q, tau, v, Some(elapsed_s));
         }
     }
 
@@ -119,8 +119,8 @@ impl GripperMotion {
         let Some(staged) = self.staged_learning.take() else {
             return;
         };
-        if let Some((q, tau, v)) = staged.sample {
-            self.offer_learning_sample(q, tau, v);
+        if let Some((q, tau, v, elapsed_s)) = staged.sample {
+            self.offer_learning_sample(q, tau, v, elapsed_s);
         }
         if let Some(q) = staged.finish_at {
             self.finish_learning_at(q);

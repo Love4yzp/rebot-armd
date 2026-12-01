@@ -235,9 +235,8 @@ async fn executor_ws_enable_failed_j7_ctrl_mode_mismatch_and_absence_on_other_ca
     assert_eq!(rej_j7["epoch_id"], json!(ep), "{rej_j7}");
     assert!(matches!(sup.observation().await.unwrap().safety_state, SafetyState::Fault(_)));
 
-    // 3. Clear fault, disable/restore J7 via a clean Enable, then fail with a DIFFERENT
-    //    ENABLE_FAILED cause (silent J7 -> CtrlModeReadbackMissing) and verify the detail is absent
-    //    (and no stale witness leaked from request 3).
+    // 3. Clear fault, restore J7 via a clean Enable, then disable and silence J7.
+    //    The RT preflight reports the missing reply while Idle and omits the prior mismatch detail.
     let ep = sup.observation().await.unwrap().epoch_id;
     let cleared = clear_fault_cmd(&mut ws, 4, gen, ep).await;
     assert_eq!(cleared["type"], json!("command_ack"), "clear_fault failed: {cleared}");
@@ -249,21 +248,23 @@ async fn executor_ws_enable_failed_j7_ctrl_mode_mismatch_and_absence_on_other_ca
     let ack_off = torque_cmd(&mut ws, 6, gen, ep, false).await;
     assert_eq!(ack_off["type"], json!("command_ack"), "disable failed: {ack_off}");
 
-    // Silence J7 so pre-enable CTRL_MODE readback times out (CtrlModeReadbackMissing).
     bus.with(|s| {
         s.motors[6].silent = true;
     });
     let ep = sup.observation().await.unwrap().epoch_id;
     let rej_silent = torque_cmd(&mut ws, 7, gen, ep, true).await;
     assert_eq!(rej_silent["type"], json!("command_reject"), "{rej_silent}");
-    assert_eq!(rej_silent["code"], json!("ENABLE_FAILED"), "{rej_silent}");
+    assert_eq!(rej_silent["code"], json!("MOTOR_NO_REPLY"), "{rej_silent}");
+    assert_eq!(rej_silent["joints"], json!(["gripper"]), "{rej_silent}");
+    assert_eq!(rej_silent["recoverable"], json!(true), "{rej_silent}");
     assert!(
         !rej_silent
             .as_object()
             .unwrap()
             .contains_key("ctrl_mode_readback_mismatch"),
-        "non-mismatch ENABLE_FAILED must omit ctrl_mode_readback_mismatch: {rej_silent}"
+        "silent J7 must omit ctrl_mode_readback_mismatch: {rej_silent}"
     );
+    assert_eq!(sup.observation().await.unwrap().safety_state, SafetyState::Idle);
 
     let _ = ws.close(None).await;
     stop_feed.store(true, Ordering::Relaxed);

@@ -54,6 +54,12 @@ function leaseReleasedText(holder) {
   if (holder != null) return t(reason === 'restart' ? 'lease.released.restart_other' : 'lease.released.other', { who: leaseHolderDetail(holder), arm });
   return t(reason === 'restart' ? 'lease.released.restart' : reason === 'expired' ? 'lease.released.expired' : 'lease.released.reconnect', { arm });
 }
+function renderCanStall(live) {
+  const banner = $('can-stall-msg');
+  const show = live && S.obs?.can?.suspected_tx_stall === true;
+  banner.hidden = !show;
+  setText(banner, show ? t('fm.can_stall') : '');
+}
 function frame(ts) {
   requestAnimationFrame(frame);
   const live = isLive();
@@ -279,15 +285,21 @@ function frame(ts) {
   fm.classList.toggle('show', showFault || !!msIssue || !!piMsg);
   fm.dataset.incident = showFault ? lgLive((e) => e.owner === 'fault' && e.kind === 'stopped').map((e) => e.id).join(' ') : '';
   if (showFault) {
-    let txt;
+    let txt, raw = '';
     if (isStopped()) {
       const ft = S.state === 'Fault' && faultText();
-      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t('fm.coded', ft) : t('fm.fault', { d: S.fault || t('unknown') });
+      raw = S.state === 'Fault' ? faultRawDetail() : '';
+      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t('fm.coded', ft) : t('fm.fault', { d: raw ? t('fm.fault.generic') : S.fault || t('unknown') });
     } else {
       txt = t(opLocked() ? 'fm.motor_err_op' : 'fm.motor_err', { d: motorErrorSummary() });
     }
-    setText(fm, msIssue ? txt + ' · ' + msIssue : txt);
-  } else if (piMsg || msIssue) setText(fm, [piMsg, msIssue && '⚠️ ' + msIssue].filter(Boolean).join(' · '));
+    setText($('fault-msg-txt'), msIssue ? txt + ' · ' + msIssue : txt);
+    fmSetDetails(raw);
+  } else {
+    setText($('fault-msg-txt'), [piMsg, msIssue && '⚠️ ' + msIssue].filter(Boolean).join(' · '));
+    fmSetDetails('');
+  }
+  renderCanStall(live);
 
   if (S.rec.active) {
     const el = Date.now() - S.rec.startedAt;
@@ -295,9 +307,30 @@ function frame(ts) {
     setText($('rec-frames'), '~' + Math.round(el / 1000 * 50));
     setText($('rec-chip'), t('rec.chip') + fmtTime(el));
   }
+  placeReady(simple);
   if (simple) renderSimple(live, op, ctrl);
 }
 
+// simple status line (#s-ready: lock reason, fault sentence + technical details): in the full-screen HUD the cockpit card
+// dissolves and the video stage covers it, so it moves into the safety capsule there (shown only when it reports a
+// problem); elsewhere it stays at the top of the cockpit card
+function placeReady(simple) {
+  const rd = $('s-ready'), safety = $('safety');
+  const hud = simple && document.body.classList.contains('is-hud') && safety.parentElement === $('ck-safety');
+  if (hud) { if (rd.parentElement !== safety) safety.appendChild(rd); }
+  else if (rd.parentElement !== $('cockpit')) $('cockpit').insertBefore(rd, $('cockpit').querySelector('.ck-top'));
+}
+
+// the fault banner's technical details: armd's raw fault text, collapsed (the banner shows the user sentence)
+// (#fm-details in the expert fault banner, #s-fm-details under the simple-mode status line)
+function fmSetDetails(raw) {
+  for (const id of ['fm-details', 's-fm-details']) {
+    const d = $(id);
+    if (!raw) { d.hidden = true; d.open = false; continue; }
+    d.hidden = false;
+    setText($(id + '-pre'), (S.faultCode ? S.faultCode + ': ' : '') + raw);
+  }
+}
 function renderSimple(live, op, ctrl) {
   const has = live && S.obs.positions.length > GRIP;
   const f = has ? gripFrac(S.obs.positions[GRIP]) : null;
@@ -325,7 +358,7 @@ function renderSimple(live, op, ctrl) {
   const readonlyOp = live && op && !ctrl;
   setCls(rd, 'ready' + (op && !readonlyOp ? ' ok' : live && (isStopped() || colHold() || hasCarriedOverMotorErrors()) ? ' bad' : ''));
   setText($('s-ready-txt'), !live ? t('wait_arm') : readonlyOp ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : op ? t('ready') : lockReason());
-  if (S.preset && Date.now() > S.preset.until) { S.preset = null; S.presetRunning = false; }
+  if (S.preset && Date.now() > S.preset.until && !presetArmdBusy()) { S.preset = null; S.presetRunning = false; }
   for (const b of document.querySelectorAll('.preset')) b.classList.toggle('busy', !!S.preset && S.preset.name === b.dataset.preset);
   const bad = C.status !== 'ok' && C.status !== 'idle';
   const hint = $('s-hint');

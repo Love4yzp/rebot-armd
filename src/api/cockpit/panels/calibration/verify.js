@@ -224,7 +224,7 @@ async function cwvStart(confirm = false, resume = null) {
     const id = ack.job_id;
     if (confirm) { CWV.confirmJob = { id, state: 'running' }; CWV.confirm = null; } else { CWV.job = { id, state: 'running' }; CWV.eval = null; CWV.confirm = null; }
     cwvPoll();
-  } catch (e) { CWV.phase = ''; if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
+  } catch (e) { CWV.phase = ''; if (isCancelledErr(e) || e.code === 'MOTOR_NO_REPLY') { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; CWZ.controlSnap = null; cwRender(); }
 }
 const CALIB_HOVER_PATH = '/api/v1/action/calib_hover';
@@ -1252,13 +1252,28 @@ async function loadSchema() {
   }
 }
 
+// joints named in armd's raw fault text ("[J1:unheld(no_mode),J2:...]"), ascending, unique
+function faultJoints(s) {
+  const out = new Set();
+  for (const m of String(s || '').matchAll(/\bJ(\d{1,2}):/g)) out.add(Number(m[1]));
+  return [...out].sort((a, b) => a - b);
+}
+// armd's fault text when it is internal detail (not a bare kind name, not a per-joint limit / thermal line from
+// parseState): it goes under the banner's technical details instead of into the sentence
+function faultRawDetail() {
+  const d = S.fault, c = S.faultCode;
+  if (!d || /^[A-Z][A-Za-z]+$/.test(d) || c === 'JOINT_LIMIT' || c === 'THERMAL_TRIP') return '';
+  return d;
+}
 // observation.fault.code -> { title, todo } in the current language; null for an unknown code
 function faultText() {
   const c = S.faultCode;
   if (!c || c === 'ESTOP' || I18N.zh['fc.' + c] === undefined) return null;
   let title = t('fc.' + c, { d: S.fault || t('unknown') });
-  // joint limit / over-temperature / failed-enable details name per-joint status
-  if ((c === 'JOINT_LIMIT' || c === 'THERMAL_TRIP' || c === 'ENABLE_FAILED') && S.fault && !/^[A-Z][A-Za-z]+$/.test(S.fault)) title += (LANG === 'zh' ? '（' + S.fault + '）' : ' (' + S.fault + ')');
+  // joint limit / over-temperature details are formatted per joint (parseState); a failed enable names its joints
+  // here and keeps armd's raw text for the technical details (faultRawDetail)
+  if ((c === 'JOINT_LIMIT' || c === 'THERMAL_TRIP') && S.fault && !/^[A-Z][A-Za-z]+$/.test(S.fault)) title += (LANG === 'zh' ? '（' + S.fault + '）' : ' (' + S.fault + ')');
+  if (c === 'ENABLE_FAILED') { const js = faultJoints(S.fault); if (js.length) title = t('fc.ENABLE_FAILED.joints', { j: js.map((j) => 'J' + j).join(', ') }); }
   const j7 = c === 'ENABLE_FAILED' && msJ7Fault();
   if (j7) title += LANG === 'zh' ? `（J${j7.joint} CTRL_MODE ${j7.observed}，应为 ${j7.expected}）` : ` (J${j7.joint} CTRL_MODE ${j7.observed}, expected ${j7.expected})`;
   return { title, todo: t('fc.' + c + '.do'), j7: !!j7 };

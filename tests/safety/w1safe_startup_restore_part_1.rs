@@ -1280,6 +1280,83 @@ async fn w1safe_b1_t2_queued_old_j7_sample_cannot_satisfy_silent_round() {
     assert!(next_poll_answered.load(std::sync::atomic::Ordering::Relaxed));
 }
 
+#[tokio::test]
+async fn w1safe_startup_restore_j3_requires_fresh_j7_status_zero() {
+    #[derive(Clone, Copy, Debug)]
+    enum J7Reply {
+        Delayed,
+        Stale,
+        Silent,
+        Late,
+        Nonzero,
+    }
+
+    for reply in [
+        J7Reply::Delayed,
+        J7Reply::Stale,
+        J7Reply::Silent,
+        J7Reply::Late,
+        J7Reply::Nonzero,
+    ] {
+        let cfg = ArmConfig::rebot_dm();
+        let (bus, _) = make_clocked_bus();
+        let mut gathering = false;
+        let mut round = 0;
+        let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
+            gathering |= is_timeout_frame(frame, 3, damiao::REG_READ);
+            if !gathering || frame.id != 0x7FF || frame.data[..3] != [7, 0, 0xCC] {
+                return;
+            }
+            round += 1;
+            if round != 3 {
+                return;
+            }
+            bus.with(|s| {
+                let clean = s.motors[6].feedback_frame();
+                assert_eq!(s.rx.pop_back(), Some(clean));
+                let now = s.now().unwrap();
+                match reply {
+                    J7Reply::Delayed => s.delayed.push((now + ms(12), clean)),
+                    J7Reply::Stale => s.push_rx_at(clean, Some(now - ms(1))),
+                    J7Reply::Silent => {}
+                    J7Reply::Late => s.delayed.push((now + ms(20), clean)),
+                    J7Reply::Nonzero => {
+                        s.motors[6].state_override = Some(1);
+                        let adverse = s.motors[6].feedback_frame();
+                        s.push_rx_at(adverse, Some(now));
+                        s.motors[6].state_override = None;
+                    }
+                }
+            });
+        });
+        let sup = ArmSupervisor::new(cfg.clone());
+        sup.try_set_driver(Box::new(make_intercept_dm_driver(ibus, &cfg))).await.unwrap();
+        bus.clear_log();
+        let mut inner = sup.inner().write().await;
+        let (report, logs) = with_captured_logs(|| inner.startup_restore_motor_timeout());
+        let writes = count_timeout_writes(&bus);
+        if matches!(reply, J7Reply::Delayed) {
+            assert!(report.failed.is_empty(), "{report:?}");
+            assert_eq!(writes, (1..=6).map(|id| (id, 2000)).collect::<Vec<_>>());
+            assert_eq!(
+                report.written.iter().map(|r| (r.joint, r.readback)).collect::<Vec<_>>(),
+                (0..6).map(|j| (j, Some(2000))).collect::<Vec<_>>(),
+            );
+        } else {
+            assert_eq!(writes, [(1, 2000), (2, 2000)], "{reply:?}: {report:?}");
+            let [(2, error)] = report.failed.as_slice() else {
+                panic!("{reply:?}: expected only J3 to fail, got {report:?}");
+            };
+            let reason = match reply {
+                J7Reply::Nonzero => "disarm evidence contains adverse or untrustworthy feedback from",
+                _ => "status poll expired in round 3: missing fresh status-zero evidence from",
+            };
+            assert!(error.contains(&format!("{reason} J7 (CAN ID 0x7)")), "{reply:?}: {error}");
+            assert!(logs.contains(error), "{reply:?}: {logs}");
+        }
+    }
+}
+
 #[test]
 fn w1safe_b1_m1_feedback_cutoff_refuses_write_after_final_estop_gap() {
     let cfg = single_target_config();
