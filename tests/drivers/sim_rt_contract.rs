@@ -77,6 +77,23 @@ impl Peer {
     }
 }
 
+/// Wait until the feedback is older than `max_age` and no axis is reported fresh. A bare
+/// `fresh_measured_position_for(..).is_none()` is also true when the RT `try_lock` on the receiver
+/// state is contended (fail closed), which under load ends the wait while feedback is still fresh.
+/// The peer publishes nothing after connect, so the age only grows.
+fn wait_until_feedback_stale(driver: &SimArmDriver) {
+    use armd::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE as MAX_AGE;
+    wait_until(|| {
+        driver
+            .feedback_ages()
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|age| age > MAX_AGE)
+            && (0..DOF).all(|axis| driver.fresh_measured_position_for(axis, MAX_AGE).is_none())
+    });
+}
+
 fn wait_until(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_millis(500);
     while !condition() {
@@ -476,18 +493,12 @@ fn legacy_sim_modes_require_current_per_axis_application() {
 
 #[test]
 fn empty_stop_hold_reports_all_axes_unsent_without_a_datagram_attempt() {
-    use armd::driver::{RtWriterState, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+    use armd::driver::RtWriterState;
 
     let (_peer, mut driver) = Peer::connect();
     driver.set_rt_mode(true);
     wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
-    wait_until(|| {
-        (0..DOF).all(|axis| {
-            driver
-                .fresh_measured_position_for(axis, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
-                .is_none()
-        })
-    });
+    wait_until_feedback_stale(&driver);
     release(&mut driver, 1, 1, Instant::now() + Duration::from_secs(1));
     let before = driver.test_owner_send_attempts();
     let unavailable: [JointTarget; DOF] =
@@ -640,16 +651,12 @@ fn aborted_handback_defers_hold_until_sim_writer_is_reacquired() {
 
 #[test]
 fn stop_hold_stalls_on_the_missing_axis_and_recovers_after_success() {
-    use armd::driver::{RtWriterState, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
+    use armd::driver::RtWriterState;
 
     let (peer, mut driver) = Peer::connect();
     driver.set_rt_mode(true);
     wait_until(|| driver.rt_writer_state() == RtWriterState::Confirmed);
-    wait_until(|| {
-        driver
-            .fresh_measured_position_for(1, STOPPED_DISABLE_FEEDBACK_MAX_AGE)
-            .is_none()
-    });
+    wait_until_feedback_stale(&driver);
 
     let stall_limit = driver.rt_ext().unwrap().rt_io_bounds().stall_limit;
     let mut sparse = hold();
