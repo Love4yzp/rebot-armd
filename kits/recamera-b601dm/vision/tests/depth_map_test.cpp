@@ -140,6 +140,39 @@ static VisionControl::Options opts(bool depth, bool metric) {
     return o;
 }
 
+static void test_map_priority() {
+    auto options = opts(true, true);
+    options.enabled = true;
+    VisionControl c(options, nullptr);
+    const uint64_t request_ms = mono_ms() + 1000;
+    {
+        auto map = c.depth_map_scope(request_ms);
+        CHECK(!c.frame_plan(request_ms - 1).any());
+
+        Pipelines triggered;
+        const Pipelines first = c.frame_plan(request_ms, &triggered);
+        CHECK(first.depth && !first.yolo && !first.aruco && !first.gray);
+        CHECK(triggered.depth && !triggered.yolo);
+
+        MaskFocus focus;
+        focus.active = true;
+        focus.label = "grasp target";
+        auto grasp = c.trigger_scope(request_ms + 1, Pipelines{true, false, true}, &focus);
+        auto marker = c.trigger_scope(request_ms + 2, Pipelines{false, true});
+        MaskFocus planned_focus;
+        const Pipelines combined = c.frame_plan(request_ms + 1, &triggered, &planned_focus);
+        CHECK(combined.yolo && combined.depth && !combined.aruco);
+        CHECK(triggered.yolo && triggered.depth && !triggered.aruco);
+        CHECK(planned_focus.active && planned_focus.label == focus.label);
+        const Pipelines next = c.frame_plan(request_ms + 2, &triggered, &planned_focus);
+        CHECK(next.yolo && next.depth && next.aruco && triggered.aruco);
+        CHECK(!planned_focus.active);
+    }
+    Pipelines triggered;
+    const Pipelines resumed = c.frame_plan(request_ms + 3, &triggered);
+    CHECK(resumed.yolo && !resumed.depth && !resumed.aruco && !triggered.any());
+}
+
 /** Frame thread: runs frame_plan() every 20 ms and attaches the grid while a map request waits. */
 class FakeCamera {
 public:
@@ -200,14 +233,22 @@ static void test_handler() {
         CHECK(r.status == 409 && json::parse(r.body)["error"] == "depth not metric");
     }
     {
-        VisionControl c(opts(true, true), nullptr);
+        auto options = opts(true, true);
+        options.enabled = true;
+        VisionControl c(options, nullptr);
         // no frame thread: times out, and the gate is released
         const HttpReply t = handle_control_request(c, "GET", "/api/depth?wait_ms=50", "", 5000);
-        CHECK(t.status == 504 && json::parse(t.body)["error"] == "depth timeout");
+        const json error = json::parse(t.body);
+        CHECK(t.status == 504 && error["error"] == "depth timeout" && error["recognition_active"] == true);
         CHECK(!c.depth_map_wanted());
+        const Pipelines resumed = c.frame_plan(mono_ms() + 1000);
+        CHECK(resumed.yolo && !resumed.depth);
         const HttpReply rl = handle_control_request(c, "GET", "/api/depth", "", 5400);
         CHECK(rl.status == 429 && has_header(rl, "Retry-After", "1"));
         CHECK(json::parse(rl.body)["retry_after_ms"] == 600);
+        c.set_enabled(false);
+        const HttpReply off = handle_control_request(c, "GET", "/api/depth?wait_ms=0", "", 6000);
+        CHECK(off.status == 504 && json::parse(off.body)["recognition_active"] == false);
         CHECK(handle_control_request(c, "POST", "/api/depth", "{}").status == 404);
     }
     {
@@ -239,6 +280,7 @@ int main() {
     test_encode();
     test_body();
     test_gate();
+    test_map_priority();
     test_handler();
     if (g_fail) {
         std::printf("%d check(s) failed\n", g_fail);

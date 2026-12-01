@@ -262,10 +262,10 @@ Pipelines VisionControl::frame_plan(uint64_t frame_ms, Pipelines* triggered, Mas
             expired = true;
             notify_locked();
         }
-        const Continuous c = continuous_locked();
-        if (c.active() && gate_.accept(frame_ms, c.fps)) p = c.pipelines;
+        bool map_pending = false;
         Pipelines tp;
         for (Trigger& t : triggers_) {
+            map_pending |= t.kind == TriggerKind::DepthMap;
             if (t.request_ms <= frame_ms) {
                 tp = tp | t.pipelines;
                 if (!has_active_focus && t.has_focus) {
@@ -275,7 +275,12 @@ Pipelines VisionControl::frame_plan(uint64_t frame_ms, Pipelines* triggered, Mas
                 }
             }
         }
-        p = p | tp;
+        p = tp;
+        // A queued frame can predate the map request. Defer continuous work on it too.
+        if (!map_pending) {
+            const Continuous c = continuous_locked();
+            if (c.active() && gate_.accept(frame_ms, c.fps)) p = p | c.pipelines;
+        }
         if (triggered) *triggered = tp;
 
         if (!has_active_focus) {
@@ -511,7 +516,7 @@ uint32_t VisionControl::next_frame_id(std::string& instance_out) {
     return id;
 }
 
-uint64_t VisionControl::trigger_begin(uint64_t request_ms, Pipelines p, const MaskFocus* focus) {
+uint64_t VisionControl::trigger_begin(uint64_t request_ms, Pipelines p, const MaskFocus* focus, TriggerKind kind) {
     uint64_t handle = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -520,6 +525,7 @@ uint64_t VisionControl::trigger_begin(uint64_t request_ms, Pipelines p, const Ma
         t.handle = handle;
         t.request_ms = request_ms;
         t.pipelines = p;
+        t.kind = kind;
         if (focus && focus->active) {
             t.has_focus = true;
             t.focus = *focus;
@@ -1357,17 +1363,23 @@ static HttpReply depth_map_reply(VisionControl& ctl, const std::string& query, u
     std::string baseline_instance;
     uint32_t baseline = 0;
     ctl.current_baseline(baseline_instance, baseline);
-    ctl.depth_map_wait(true);
     const uint64_t request_ms = mono_ms();
+    ctl.expire(request_ms);
+    const Pipelines continuous = ctl.continuous().pipelines;
+    ctl.depth_map_wait(true);
     VisionResult r;
     bool timeout = false;
     {
-        auto scope = ctl.trigger_scope(request_ms, want, nullptr);
+        auto scope = ctl.depth_map_scope(request_ms);
         timeout = ctl.wait_fresh(baseline_instance, baseline, request_ms, want, wait_ms, r, /*require_depth_map=*/true);
     }
     ctl.depth_map_wait(false);
     const bool same_inst = (r.instance_id == baseline_instance);
-    if (timeout || r.frame_id == 0 || (same_inst && r.frame_id <= baseline)) return depth_error(504, "depth timeout", "no depth frame within wait_ms");
+    if (timeout || r.frame_id == 0 || (same_inst && r.frame_id <= baseline)) {
+        auto error = depth_error_json("depth timeout", "no depth frame within wait_ms");
+        error["recognition_active"] = continuous.yolo || continuous.aruco;
+        return {504, error.dump()};
+    }
     if (!r.depth_disp || r.depth_grid_w <= 0 || r.depth_grid_h <= 0 ||
         r.depth_disp->size() != static_cast<size_t>(r.depth_grid_w) * static_cast<size_t>(r.depth_grid_h))
         return depth_error(503, "depth failed", "the depth stage gave no map for this frame");
