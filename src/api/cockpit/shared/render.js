@@ -54,6 +54,12 @@ function leaseReleasedText(holder) {
   if (holder != null) return t(reason === 'restart' ? 'lease.released.restart_other' : 'lease.released.other', { who: leaseHolderDetail(holder), arm });
   return t(reason === 'restart' ? 'lease.released.restart' : reason === 'expired' ? 'lease.released.expired' : 'lease.released.reconnect', { arm });
 }
+function renderCanStall(live) {
+  const banner = $('can-stall-msg');
+  const show = live && S.obs?.can?.suspected_tx_stall === true;
+  banner.hidden = !show;
+  setText(banner, show ? t('fm.can_stall') : '');
+}
 function frame(ts) {
   requestAnimationFrame(frame);
   const live = isLive();
@@ -285,6 +291,7 @@ function frame(ts) {
     }
     setText(fm, msIssue ? txt + ' · ' + msIssue : txt);
   } else if (msIssue) setText(fm, '⚠️ ' + msIssue);
+  renderCanStall(live);
 
   if (S.rec.active) {
     const el = Date.now() - S.rec.startedAt;

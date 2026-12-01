@@ -7,6 +7,7 @@ I18N.en = {
   'speed': 'Speed', 'speed.adjust': 'Adjust speed', 'speed.mult': 'Speed multiplier',
   'fs.enter': 'Enter fullscreen', 'fs.title': 'Fullscreen', 'fs.exit': 'Exit fullscreen / restore layout', 'fs.hud': 'Fullscreen HUD mode',
   'st.EStop': 'E-Stop', 'st.Offline': 'Offline', 'st.Armed': 'Enabled', 'st.Moving': 'Moving', 'st.Idle': 'Disabled', 'st.Booting': 'Booting', 'st.Fault': 'Fault', 'st.unconfirmed': 'Enable unconfirmed', 'st.col_hold': 'Collision hold',
+  'fm.can_stall': 'CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).',
   'no_telemetry': 'No telemetry', 'unknown': 'unknown', 'unknown_reason': 'unknown reason',
   'v.connecting': 'Connecting to camera…', 'v.retry': 'Retry now', 'v.chip.connecting': 'Connecting', 'v.live': 'Live',
   'v.noservice': 'Video service not reachable', 'v.dropped': 'Video stream lost, reconnecting…', 'v.cant_open': 'Cannot open video source',

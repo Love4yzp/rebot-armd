@@ -11,6 +11,7 @@ I18N.zh = {
   'speed': '速度', 'speed.adjust': '速度调节', 'speed.mult': '速度倍率',
   'fs.enter': '进入全屏', 'fs.title': '全屏', 'fs.exit': '退出全屏 / 展开布局', 'fs.hud': '全屏 HUD 沉浸模式',
   'st.EStop': '急停', 'st.Offline': '离线', 'st.Armed': '已使能', 'st.Moving': '运动中', 'st.Idle': '未使能', 'st.Booting': '启动中', 'st.Fault': '故障', 'st.unconfirmed': '使能状态未确认', 'st.col_hold': '碰撞保护中',
+  'fm.can_stall': 'CAN 发送可能已停滞。请检查电机供电和接线。供电正常仍停滞时，请在 reCamera 控制台重启机械臂服务（rebot-teleop）。',
   'no_telemetry': '无遥测', 'unknown': '未知', 'unknown_reason': '未知原因',
   'v.connecting': '正在连接摄像头…', 'v.retry': '立即重试', 'v.chip.connecting': '连接中', 'v.live': '实时',
   'v.noservice': '未连接到视频服务', 'v.dropped': '视频流中断，正在重连…', 'v.cant_open': '视频源无法打开',
