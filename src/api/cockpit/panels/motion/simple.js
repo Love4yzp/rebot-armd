@@ -246,7 +246,9 @@ async function runPreset(name) {
   if (!isControlSnapValid(snap)) return;
   S.presetRunning = true;
   S.preset = { name, until: Date.now() + 15000, startedAt: Date.now() };
+  // fallback end after 15 s; while armd still reports the motion, render() ends it once armd stops reporting it
   const timer = setTimeout(() => {
+    if (presetArmdBusy()) return;
     if (S.preset && S.preset.name === name) S.preset = null;
     S.presetRunning = false;
   }, 15000);

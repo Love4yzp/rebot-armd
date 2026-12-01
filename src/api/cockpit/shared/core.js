@@ -704,6 +704,22 @@ function parseState(s) {
   return { name: 'Unknown', detail: '' };
 }
 const isLive = () => S.obs && Date.now() - S.obsAt < CFG.staleMs;
+// Joint feedback fit for a pose sample (hand-eye capture, wizard settle): armd calls it valid (`feedback_valid`,
+// judged against the profile's feedback bound) and every joint's feedback age is within FEEDBACK_FRESH_MS (the bound
+// the status bar uses for "fresh"). An observation can carry a fresh receipt time with frozen joints and the last
+// velocity, so neither the receipt time nor zero velocity says the joints are current.
+// 'ok' | 'offline' | 'invalid' (feedback_valid false) | 'old' (a joint's age missing or above the bound).
+const FEEDBACK_FRESH_MS = 250;
+function jointFeedbackState(o = S.obs) {
+  if (!o || !isLive() || !Array.isArray(o.positions)) return 'offline';
+  if (o.feedback_valid === false) return 'invalid';
+  const ages = o.feedback_age_ms;
+  if (Array.isArray(ages) && ages.length) {
+    const n = Math.min(S.dof || ages.length, ages.length);
+    for (let i = 0; i < n; i++) if (!(Number.isFinite(ages[i]) && ages[i] <= FEEDBACK_FRESH_MS)) return 'old';
+  }
+  return 'ok';
+}
 const obsFresh = () => !!(S.ws && S.ws.readyState === 1 && S.wsObsSeen && S.obsWs === S.ws && isLive());
 const canSendStop = () => !!(S.ws && S.ws.readyState === 1 && S.leaseGeneration != null && S.epoch != null);
 const isOperational = () => S.state === 'Armed' || S.state === 'Moving';

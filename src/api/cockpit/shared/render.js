@@ -322,7 +322,7 @@ function renderSimple(live, op, ctrl) {
   const readonlyOp = live && op && !ctrl;
   setCls(rd, 'ready' + (op && !readonlyOp ? ' ok' : live && (isStopped() || colHold() || hasCarriedOverMotorErrors()) ? ' bad' : ''));
   setText($('s-ready-txt'), !live ? t('wait_arm') : readonlyOp ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : op ? t('ready') : lockReason());
-  if (S.preset && Date.now() > S.preset.until) { S.preset = null; S.presetRunning = false; }
+  if (S.preset && Date.now() > S.preset.until && !presetArmdBusy()) { S.preset = null; S.presetRunning = false; }
   for (const b of document.querySelectorAll('.preset')) b.classList.toggle('busy', !!S.preset && S.preset.name === b.dataset.preset);
   const bad = C.status !== 'ok' && C.status !== 'idle';
   const hint = $('s-hint');
