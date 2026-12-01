@@ -25,11 +25,7 @@ impl StartupDeviceLock {
                 format!("Cannot resolve CAN interface {interface}: {error}"),
             ));
         }
-        let namespace = std::fs::metadata("/proc/thread-self/ns/net")?;
-        Self::acquire(
-            &format!("can-{}-{}-{index}", namespace.dev(), namespace.ino()),
-            interface,
-        )
+        Self::acquire(&can_lock_key(Path::new("/proc/thread-self/ns/net"), index)?, interface)
     }
 
     pub fn sim(peer: std::net::SocketAddr) -> io::Result<Self> {
@@ -105,6 +101,35 @@ impl StartupDeviceLock {
             transport: open()?,
             _lock: self.0,
         })
+    }
+}
+
+/// Lock key of a CAN interface. A kernel built without network namespaces (the reCamera
+/// SG2002 image has `CONFIG_NAMESPACES` unset) has no `ns/net` entry: every process then
+/// shares the one network stack, so the interface index alone identifies the device.
+#[cfg(target_os = "linux")]
+fn can_lock_key(netns: &Path, index: u32) -> io::Result<String> {
+    match std::fs::metadata(netns) {
+        Ok(ns) => Ok(format!("can-{}-{}-{index}", ns.dev(), ns.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(format!("can-nonetns-{index}")),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod can_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_kernel_without_network_namespaces_keys_the_lock_by_interface_index() {
+        let missing = Path::new("/proc/thread-self/ns/armd-test-no-such-namespace");
+        assert_eq!(can_lock_key(missing, 4).unwrap(), "can-nonetns-4");
+    }
+
+    #[test]
+    fn a_network_namespace_is_part_of_the_lock_key() {
+        let key = can_lock_key(Path::new("/proc/self/ns/net"), 4).unwrap();
+        assert!(key.starts_with("can-") && key.ends_with("-4") && key != "can-nonetns-4", "{key}");
     }
 }
 
