@@ -14,7 +14,9 @@ use axum::{
 /// `SupervisorInner::new` (`assets/`, then the kit's `/usr/share/rebot-teleop/assets/`).
 /// `ARMD_ASSET_DIR` replaces the list.
 pub const ASSET_DIRS: [&str; 2] = ["assets", "/usr/share/rebot-teleop/assets"];
-pub const URDF_NAMES: [&str; 2] = ["reBot-DevArm_gripper.urdf", "so101_new_calib.urdf"];
+/// One URDF per arm with a cockpit model; each arm's packed meshes sit in its own folder next to
+/// it (`meshes/` B601-DM, `so101_meshes/` SO-ARM101, `b601rs_meshes/` B601-RS).
+pub const URDF_NAMES: [&str; 3] = ["reBot-DevArm_gripper.urdf", "so101_new_calib.urdf", "ReBot_Arm_RS.urdf"];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Directories searched for browser WASM runtimes (MuJoCo WASM, ONNX Runtime Web).
@@ -226,6 +228,32 @@ mod tests {
             ".hidden.json", "meshes/run.sh", "meshes/none.bin", "", "meshes", "a/b/c/d/e.bin", "meshes\\arm.bin",
             "meshes/arm.bin%00"] {
             assert!(resolve(&d, bad).is_none(), "{bad} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn route_serves_each_arm_folder_and_confines_it() {
+        use tower::ServiceExt;
+        let t = tree();
+        let d = t.path().join("assets");
+        std::fs::create_dir_all(d.join("b601rs_meshes")).unwrap();
+        std::fs::write(d.join("b601rs_meshes/arm.bin"), "rs_solid").unwrap();
+        std::fs::write(d.join("b601rs_meshes/manifest.json"), "{}").unwrap();
+        std::fs::write(d.join("b601rs_meshes/NOTICE.md"), "n").unwrap();
+        let app = axum::Router::new()
+            .route("/assets/model/{*path}", axum::routing::get(move |UrlPath(rel): UrlPath<String>| async move { serve_from(&d, &rel).await }));
+        let get = |u: &str| axum::http::Request::get(u).body(Body::empty()).unwrap();
+        for (u, body) in [("/assets/model/b601rs_meshes/arm.bin", "rs_solid"), ("/assets/model/so101_meshes/arm.bin", "so101_solid"),
+            ("/assets/model/meshes/arm.bin", "solid"), ("/assets/model/ReBot_Arm_RS.urdf", "<robot/>"), ("/assets/model/b601rs_meshes/NOTICE.md", "n")] {
+            let r = app.clone().oneshot(get(u)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{u}");
+            assert_eq!(&axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap()[..], body.as_bytes(), "{u}");
+        }
+        for bad in ["/assets/model/b601rs_meshes/../../secret.json", "/assets/model/b601rs_meshes/%2e%2e/%2e%2e/secret.json",
+            "/assets/model/b601rs_meshes/%2F..%2F..%2Fsecret.json", "/assets/model/b601rs_meshes/..%5C..%5Csecret.json",
+            "/assets/model/b601rs_meshes/.hidden.bin", "/assets/model/b601rs_meshes/none.bin"] {
+            let r = app.clone().oneshot(get(bad)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{bad}");
         }
     }
 
