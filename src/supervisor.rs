@@ -1026,13 +1026,7 @@ impl SupervisorInner {
         };
         self.consume_pending_estop();
         self.service_internal_fault_lane();
-        // Immediate atomic e-stop latch check before any processing (only latches once when not yet recorded;
-        // every new E-stop request arrives via `consume_pending_estop` above and advances the epoch).
-        if self.e_stop_latched.load(Ordering::SeqCst)
-            && !self.safety.has_latched_fault_kind(crate::safety::FaultKind::Estop)
-        {
-            self.apply_stop_policy(StopPolicy::EStopLatch);
-        }
+        self.apply_estop_latch_if_needed();
 
         // Reuse Step 2's single budgeted hardware poll when present; legacy callers without
         // a preceding `poll_hardware` advance the control-release counter and run a single

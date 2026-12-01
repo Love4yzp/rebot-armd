@@ -559,10 +559,9 @@ impl ControlState {
             }
     }
 
-    pub(super) fn deferred_commit_can_read(&self, core: &SupervisorInner) -> bool {
+    pub(super) fn deferred_shutdown_can_read(&self, core: &SupervisorInner) -> bool {
         self.deferred_shutdown.as_ref().is_some_and(|deferred| {
-            matches!(deferred.phase, ShutdownPhase::Commit { .. })
-                && deferred.stop == ShutdownStopStamp::capture(core)
+            deferred.stop == ShutdownStopStamp::capture(core)
                 && self.can_wait_for_shutdown_proof(core, deferred.phase)
         })
     }
@@ -617,13 +616,32 @@ impl ControlState {
         budget: &super::budget::ReleaseBudget,
         period: Duration,
     ) {
+        let now = self.hooks.clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
+        if now >= deadline {
+            self.pending_maint_reply = Some(MaintReply::without_payload(id, MaintenanceResult::TimedOut));
+            return;
+        }
+        if let ShutdownPhase::Commit { .. } = phase {
+            if let Some(hook) = self.hooks.on_commit_shutdown.as_ref() {
+                hook();
+            }
+        }
         // Scheduled Feetech refreshes torque evidence in the existing idle slots.
         if budget.schedule.is_some()
             && core.supports_scheduled_feetech()
             && deadline.saturating_duration_since(ctx.now) > phase.reserve() + period
         {
-            let stop = ShutdownStopStamp::capture(core);
+            let mut stop = ShutdownStopStamp::capture(core);
             if self.can_wait_for_shutdown_proof(core, phase) && !core.cached_disarm_proof_holds() {
+                if matches!(phase, ShutdownPhase::Admission) {
+                    // Fence Step 3 before it can consume a queued enable and reconcile
+                    // the latch now so Step 5 cannot mistake it for a new stop edge.
+                    core.estop_state.latch();
+                    core.apply_estop_latch_if_needed();
+                    // Only update the fields changed by this owner-side latch.
+                    stop.estop.1 = true;
+                    stop.fault_latches = core.safety.latch_count();
+                }
                 self.deferred_shutdown = Some(DeferredShutdown { req_id: id, deadline, phase, stop });
                 return;
             }
@@ -670,12 +688,8 @@ impl ControlState {
                 return;
             }
             MaintenanceOp::CommitShutdown { token } => {
-                if let Some(hook) = self.hooks.on_commit_shutdown.as_ref() {
-                    hook();
-                }
-                let deadline = self.lifecycle.commit_deadline().unwrap_or_else(|| {
-                    Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW
-                });
+                let deadline = req.caller_deadline.or_else(|| self.lifecycle.commit_deadline())
+                    .unwrap_or_else(|| Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW);
                 self.service_shutdown(core, req.id, deadline, ShutdownPhase::Commit { token }, ctx, release_budget, period);
                 return;
             }

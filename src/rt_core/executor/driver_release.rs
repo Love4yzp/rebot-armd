@@ -196,7 +196,7 @@ pub(crate) fn end_executor_release(
     engine: &mut ReleaseEngine,
     clean: bool,
     stopped_this_release: bool,
-    deferred_commit_can_read: bool,
+    deferred_shutdown_can_read: bool,
     control_stop: &AtomicBool,
     now_fn: &mut dyn FnMut() -> Instant,
 ) -> Result<Result<(), ArmDriverError>, Box<dyn Any + Send>> {
@@ -254,7 +254,7 @@ pub(crate) fn end_executor_release(
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
-        if deferred_commit_can_read && estop_latched && !blocked && cutoff.is_some() {
+        if deferred_shutdown_can_read && estop_latched && !blocked && cutoff.is_some() {
             let drv = ctx_guard.driver_mut();
             stage_post_output_allowance(drv, &release, remaining, cutoff);
             let rt = drv.rt_ext_mut().expect("adapter release started");

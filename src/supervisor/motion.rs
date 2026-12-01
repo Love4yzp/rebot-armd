@@ -421,6 +421,15 @@ impl SupervisorInner {
         }
     }
 
+    /// Reconcile an in-memory latch once. New urgent requests are processed separately.
+    pub(crate) fn apply_estop_latch_if_needed(&mut self) {
+        if self.estop_state.is_latched()
+            && !self.safety.has_latched_fault_kind(crate::safety::FaultKind::Estop)
+        {
+            self.apply_stop_policy(StopPolicy::EStopLatch);
+        }
+    }
+
     pub fn apply_stop_policy(&mut self, policy: StopPolicy) {
         self.apply_stop_policy_in_tick(policy, false);
     }
