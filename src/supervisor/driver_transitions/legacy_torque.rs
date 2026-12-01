@@ -322,6 +322,14 @@ impl SupervisorInner {
             ));
         }
         self.gravity_comp_servo_busy()?;
+        if self.disable_is_noop() {
+            return Ok(LegacyTorqueStart::ImmediateAccepted {
+                epoch_id: self.safety.epoch_id(),
+                safety_state: self.safety.state().clone(),
+                is_torqued: self.is_torqued,
+                control_mode_gravity_comp: self.gravity_comp_active(),
+            });
+        }
         match self.torque_off_check_legacy_nonblocking() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
