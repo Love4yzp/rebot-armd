@@ -183,7 +183,7 @@ function msObserve() {
   if (op && op.terminalVerified && op.terminalFailure && !op.receiptReady && rs.sent_seq > LEDGER.invalidAt
     && msSameRun(op.scope, scope) && healthyAt != null && healthyAt > op.retiredAt) {
     op.receiptReady = true; op.displayPersistent = false;
-    lgRetireAll((x) => (x.kind === 'timeout' || x.kind === 'j7') && x.id < rs.sent_seq, 'receipt');
+    lgRetireAll((x) => x.kind === 'timeout' && x.id < rs.sent_seq, 'receipt'); // Restore does not verify J7
   }
   if (f && f.state === 'mismatch') {
     const at = msMismatchAt(f);
@@ -378,8 +378,10 @@ function renderMotorSettings() {
   box.hidden = !(incident || showReady || (op && (op.phase === 'pending' || op.displayPersistent)));
   if (box.hidden) { MSR.confirm = false; return; }
   if (!MSR.version) msFetchVersion();
-  const owned = showReady ? null : msJ7Refused() ? msJ7Entry() : msRefusal();
+  // Presentations: a TIMEOUT refusal owns the title; a typed J7 refusal owns the J7 guidance line (also next to a receipt).
+  const owned = showReady ? null : msRefusal(), j7 = msJ7Refused() ? msJ7Entry() : null;
   $('ms-title').dataset.incident = owned ? owned.id : '';
+  $('ms-next').dataset.incident = j7 ? j7.id : '';
   $('ms-result').dataset.incident = rs && op === rs.evidence ? rs.id : '';
   const ev = msEvidence();
   if (obsFresh() && ev.rest !== 'unknown') MSR.lastRest = ev.rest;
@@ -399,7 +401,7 @@ function renderMotorSettings() {
   $('ms-next').hidden = !next;
   if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
   // A current typed J7 refusal: the next step is the Gripper (J7) guidance.
-  if (!showReady && msJ7Refused()) {
+  if (j7) {
     $('ms-next').hidden = false; setText($('ms-next'), t('ms.j7.fault'));
   }
   const fl = $('ms-flash');

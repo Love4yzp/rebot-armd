@@ -119,7 +119,12 @@ function applyObservation(o, fromWs) {
 const BOOT_ID_RE = /^[0-9a-f]{16}$/;
 function noteBootId(id) {
   if (typeof id !== 'string' || !BOOT_ID_RE.test(id)) return 'unknown';
-  if (S.bootId == null) { S.bootId = id; return 'first'; }
+  if (S.bootId == null) {
+    // First known boot id: entries recorded on an earlier socket have no continuity with it (armd may have restarted).
+    S.bootId = id;
+    if (lgLive((e) => e.ws_id !== lgSockId()).length && typeof msResetScope === 'function') msResetScope();
+    return 'first';
+  }
   if (id === S.bootId) return 'same';
   S.bootId = id; S.leaseReleased = { reason: 'restart' };
   if (typeof msResetScope === 'function') msResetScope();
@@ -132,7 +137,7 @@ function acceptObservation(o, fromWs, ws = S.ws) {
   const ts = o.timestamp;
   if (fromWs) {
     if ((S.minObsTs !== -Infinity && ts <= S.minObsTs) || (S.obsTs !== -Infinity && ts <= S.obsTs)) return 'stale';
-    if (!ws.bootChecked) { ws.bootChecked = true; noteBootId(o.boot_id); }
+    if (!ws.bootChecked) ws.bootChecked = noteBootId(o.boot_id) !== 'unknown'; // a frame without boot_id decides nothing
     S.wsObsSeen = true; S.obsWs = ws; S.obsTs = ts; ws.lastValidAt = Date.now(); wsRetryN = 0; S.connLost = false; applyObservation(o, true); return 'applied';
   }
   S.minObsTs = Math.max(S.minObsTs, ts);

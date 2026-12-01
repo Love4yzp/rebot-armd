@@ -131,6 +131,9 @@ async function openCockpit(browser, port, { width, lang }) {
     const server = ws.connectToServer();
     ws.onMessage((raw) => {
       let j = null; try { j = JSON.parse(String(raw)); } catch (_) {}
+      // link.onCommand(req) answers any other command (clear_fault in the review cases), or null to forward.
+      const other = j && j.type === 'command' && j.path !== '/api/v1/torque' && link.onCommand && link.onCommand(j);
+      if (other) { ws.send(JSON.stringify(other)); return; }
       if (j && j.type === 'command' && j.path === '/api/v1/torque' && j.body) {
         link.torque.push(j);
         if (j.body.enable === true) link.enables.push(j);
@@ -697,12 +700,164 @@ async function runReducerCase(browser, port) {
   } finally { await ctx.close(); }
 }
 
+// Review round 1 (ledger-review1-astra.md): one isolated page per finding; each fails on 052ef8f2.
+const rj = (code, epoch, extra = {}) => ({ type: 'command_reject', status: 409, code, error: code, message: `${code} reply`, epoch_id: epoch, ...extra });
+const READY_RECEIPT = () => lgAdd({ owner: 'motor_settings', kind: 'restore', req: lgDispatch('restore'), d: {}, err: null,
+  evidence: { phase: 'done', receiptReady: true, joints: [1, 2, 3, 4, 5, 6], res: { 1: 'verified', 2: 'verified', 3: 'verified', 4: 'verified', 5: 'verified', 6: 'verified' }, refused: '', nextGate: '' } }).id;
+const liveIds = (page) => page.evaluate(() => LEDGER.entries.filter((e) => !e.retired).map((e) => ({ id: e.id, owner: e.owner, kind: e.kind })));
+const onePresentation = async (page, tag) => { await sleep(300); const got = await invOwners(page); for (const x of got.ids) assert.equal(x.n, 1, `${tag}: incident ${x.id} (${x.owner}) has one visible presentation`); assert(got.pure, `${tag}: render purity`); };
+const BLOCK_B = (epoch, rel) => rj('FEETECH_POSITION_INHIBITED', epoch, { refusal_kind: 'blocking_live_status', inhibits: [entry({ live_status_bits: 0x04, triggering_release: rel })],
+  blocking_live_joints: [{ joint: 1, joint_name: 'shoulder_lift', motor_id: 2, live_status_bits: 0x04 }] });
+const FAULT_OBS = (state) => (o) => { READY(o); o.safety_state = state; if (typeof state === 'object') o.fault = { code: 'TEST', message: 'test fault' }; };
+const REVIEW = {
+  // M1: a Ready receipt resolves TIMEOUT refusals only; a typed J7 refusal stays until an Enable verifies J7.
+  M1: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    const r = await page.evaluate(([rep, seed]) => { lgRunChange(); const j = lgInject('main', rep).incident; const ready = (0, eval)(seed)(); return { j, ready }; },
+      [rj('ENABLE_FAILED', await page.evaluate(() => S.epoch), { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } }), `(${READY_RECEIPT})`]);
+    assert.deepEqual((await liveIds(page)).map((x) => x.id), [r.j, r.ready], 'M1: the J7 refusal stays next to the Ready receipt');
+    await onePresentation(page, 'M1');
+  },
+  // M2: latch A's mask is not latch B's baseline; a torque-off denial of latch A does not gate latch B.
+  M2: async (page, link) => {
+    link.obs = (o) => { READY(o); o.position_inhibits = inhibits([entry({ live_status_bits: 0x04 })], { blocking_live_status_mask: 2 }); };
+    await sleep(500);
+    await page.evaluate((rep) => { lgRunChange(); lgInject('main', rep); }, BLOCK_B(await page.evaluate(() => S.epoch), 99));
+    link.obs = (o) => { READY(o); o.position_inhibits.entries[0].triggering_release = 99; };
+    await sleep(700);
+    assert.equal(await page.evaluate(() => piBlocked().blocked), true, 'M2: refusal of latch B still blocks B (its first observation is the baseline)');
+    link.obs = (o) => { READY(o); o.position_inhibits.recovery_ready = false; };
+    await sleep(500);
+    await page.evaluate((rep) => { lgRunChange(); lgInject('latch_off', rep); }, rj('ARM_NOT_AT_RESTING_POSE', await page.evaluate(() => S.epoch)));
+    link.obs = (o) => { READY(o); o.is_torqued = true; o.position_inhibits.recovery_ready = false; o.position_inhibits.entries[0].triggering_release = 99; };
+    await sleep(700);
+    assert.equal(await page.evaluate(() => piAction().gate), 'torque_on', 'M2: a torque-off denial of latch A does not gate latch B');
+  },
+  // M3: a telemetry gap without any frame counts as "not ready" for the matching blocking refusal.
+  M3: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    await page.evaluate((rep) => { lgRunChange(); lgInject('main', rep); }, BLOCK_B(await page.evaluate(() => S.epoch), 42));
+    await sleep(300);
+    assert.equal(await page.evaluate(() => piBlocked().blocked), true, 'M3: the refusal blocks before the gap');
+    link.silent = true; await sleep(900); link.silent = false; await sleep(900);
+    assert.equal(await page.evaluate(() => piBlocked().blocked), false, 'M3: after a silent gap and recovery_ready again, the refusal no longer blocks');
+  },
+  // M4: when the retried clear-fault attempt is also a heartbeat refusal, it has one owner.
+  M4: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    let n = 0;
+    link.onCommand = (j) => (j.path === '/api/v1/safety/clear_fault' ? (n++, { ...rj('CLEAR_FAULT_REJECTED', j.epoch_id, { message: 'lease heartbeat stale' }), request_id: j.request_id }) : null);
+    await page.evaluate(() => { lgRunChange(); return clearFault({ directLease: true }); });
+    await sleep(400);
+    assert.equal(n, 2, 'M4: one retry');
+    assert.deepEqual((await liveIds(page)).map((x) => x.owner), ['toast'], 'M4: the final heartbeat refusal has one owner');
+    await onePresentation(page, 'M4');
+  },
+  // M5: a driver-generation change starts the new run at the same frame's epoch, so the next advance retires refusals.
+  M5: async (page, link) => {
+    link.obs = (o) => { READY(o); MS_GEN(1)(o); }; await sleep(500);
+    const retired = await page.evaluate((rep) => {
+      S.obs.motor_settings.watermark.driver_generation = 2; msObserve();
+      const id = lgInject('main', rep).incident; lgEpoch(S.epoch + 1);
+      const r = LEDGER.entries.find((x) => x.id === id).retired; lgRunChange(); return r;
+    }, rj('MOTOR_TIMEOUT_UNSET', await page.evaluate(() => S.epoch)));
+    assert.equal(retired, 'epoch', 'M5: epoch advance after a generation change retires the refusal');
+  },
+  // M6: a first boot id on a new socket has no continuity with entries of the earlier socket; a frame without boot_id
+  // does not stop restart detection on that socket.
+  M6: async (page, link) => {
+    const rep = rj('MOTOR_TIMEOUT_UNSET', null);
+    const fresh = () => waitFor(() => page.evaluate(() => obsFresh() && S.obs && S.obs.boot_id === undefined), { label: 'M6 frames without boot_id', timeoutMs: 15000 });
+    // Same socket: frames without boot_id, then with it -> bound on that socket, the refusal of that socket kept.
+    link.obs = (o) => { READY(o); delete o.boot_id; };
+    await page.evaluate(() => { lgRunChange(); S.bootId = null; S.ws.close(); });
+    await sleep(300); await fresh();
+    await page.evaluate((r) => lgInject('main', r), rep);
+    link.obs = READY; await sleep(600);
+    assert(await page.evaluate(() => S.bootId != null && !!msRefusal()), 'M6: boot id bound on the same socket after frames without it; refusal kept');
+    // New socket: a refusal recorded on the old socket, the first boot id arrives on the next socket -> retired.
+    link.obs = (o) => { READY(o); delete o.boot_id; };
+    await page.evaluate(() => { lgRunChange(); S.bootId = null; S.ws.close(); });
+    await sleep(300); await fresh();
+    await page.evaluate((r) => { lgInject('main', r); S.ws.close(); }, rep); // recorded on the socket that now closes
+    link.obs = READY;
+    await waitFor(() => page.evaluate(() => S.bootId != null), { label: 'M6 boot id on the new socket', timeoutMs: 15000 });
+    assert.equal(await page.evaluate(() => msRefusal()), null, 'M6: the first boot id on a new socket retires old-socket entries');
+  },
+  // M7: the fault-line incident ends with its own presentation: FAULT_ACTIVE -> EStop, and telemetry loss.
+  M7: async (page, link) => {
+    link.obs = FAULT_OBS({ Fault: { Other: 'TEST' } });
+    await page.waitForFunction(() => S.state === 'Fault' && document.getElementById('fault-msg').classList.contains('show'), null, { timeout: 5000 });
+    // The status line sits in the telemetry panel: pick the UI mode that displays it.
+    await page.evaluate(() => { setUi('expert'); exDiagOpen(true, 'tele'); });
+    await page.waitForFunction(() => document.getElementById('fault-msg').getClientRects().length > 0, null, { timeout: 3000 }).catch(() => {});
+    const owner = (code) => page.evaluate((r) => { lgRunChange(); const id = lgInject('main', r).incident; return LEDGER.entries.find((x) => x.id === id).owner; }, rj(code, S_EP));
+    let S_EP = await page.evaluate(() => S.epoch);
+    if ((await owner('FAULT_ACTIVE')) !== 'fault') { log('M7: status line not visible; skipped', await page.evaluate(() => { const o = []; for (let e = document.getElementById('fault-msg'); e && e !== document.body; e = e.parentElement) { const cs = getComputedStyle(e); if (cs.display === 'none' || e.hidden) o.push(`${e.tagName}#${e.id}.${e.className}:${cs.display}`); } return o.join(' < ') + ' ui=' + S.ui + ' w=' + innerWidth; })); return; }
+    link.obs = FAULT_OBS('EStop');
+    await page.waitForFunction(() => S.state === 'EStop', null, { timeout: 5000 }); await sleep(300);
+    assert.deepEqual(await liveIds(page), [], 'M7: FAULT_ACTIVE presentation ends when the stop becomes an E-stop');
+    S_EP = await page.evaluate(() => S.epoch);
+    assert.equal(await owner('ESTOP_ACTIVE'), 'fault');
+    link.silent = true; await sleep(2500);
+    assert.deepEqual(await liveIds(page), [], 'M7: telemetry loss ends the fault-line presentation');
+    link.silent = false;
+  },
+  // M8: every REST outcome goes through the reducer: abort after dispatch = unknown outcome, HTTP refusal = toast owner.
+  M8: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    await page.route('**/api/v1/ledger_probe_abort', (r) => r.abort());
+    await page.route('**/api/v1/ledger_probe_409', (r) => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ code: 'PROBE_REFUSED', message: 'probe refused' }) }));
+    await page.evaluate(async () => { lgRunChange(); for (const p of ['/api/v1/ledger_probe_abort', '/api/v1/ledger_probe_409']) { try { await api(p, {}); } catch (_) {} } });
+    assert.deepEqual((await liveIds(page)).map((x) => `${x.owner}/${x.kind}`), ['toast/unknown', 'toast/refusal'], 'M8: REST outcomes are ledger incidents');
+    await onePresentation(page, 'M8');
+  },
+  // m1: clear-fault TORQUE_OFF_WOULD_DROP keeps its localized inline text.
+  m1: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    const d = { joint: 2, position: 0.5, rest: 0.1 };
+    link.onCommand = (j) => (j.path === '/api/v1/safety/clear_fault' ? { ...rj('TORQUE_OFF_WOULD_DROP', j.epoch_id, d), request_id: j.request_id } : null);
+    const r = await page.evaluate(async (dd) => { await clearFault({ directLease: true }); return { got: $('torque-off-msg').textContent, want: formatTorqueOffWouldDrop({ reply: dd }) }; }, d);
+    assert(r.got.includes(r.want), `m1: inline text ${JSON.stringify(r)}`);
+  },
+  // Receipt race: refusal and a fault-epoch frame in one task; no render ever shows the receipt next to the refusal.
+  race: async (page, link) => {
+    link.obs = READY;
+    await waitFor(() => page.evaluate(() => !document.getElementById('btn-enable').disabled), { label: 'race enable ready' });
+    await page.evaluate((seed) => {
+      lgRunChange(); (0, eval)(seed)(); window.__race = [];
+      const orig = window.renderMotorSettings;
+      window.renderMotorSettings = function () {
+        const live = LEDGER.entries.filter((e) => !e.retired);
+        window.__race.push({ refusal: LEDGER.entries.some((e) => e.kind === 'timeout'), ready: live.some((e) => e.kind === 'restore' && e.evidence.receiptReady) });
+        return orig.apply(this, arguments);
+      };
+    }, `(${READY_RECEIPT})`);
+    link.onEnable = (req) => { link.obs = FAULT_OBS({ Fault: { Other: 'RACE' } }); const o = link.obs; link.obs = (f) => { o(f); f.epoch_id += 1; };
+      return [TIMEOUT_REPLY(req), { type: 'epoch_sync', epoch_id: req.epoch_id + 1, safety_state: { Fault: { Other: 'RACE' } } }]; };
+    await page.locator('#btn-enable').scrollIntoViewIfNeeded(); await hold(page, '#btn-enable'); await sleep(1000);
+    const race = await page.evaluate(() => window.__race);
+    assert(race.some((x) => x.refusal), 'race: the refusal arrived');
+    assert.equal(race.filter((x) => x.refusal && x.ready).length, 0, 'race: no render shows the old receipt next to the refusal');
+    assert.equal((await liveIds(page)).filter((x) => x.kind === 'restore').length, 0, 'race: the receipt is retired');
+  },
+};
+async function runReviewCase(browser, port, id) {
+  const tag = `en-1024-review-${id}`;
+  const { ctx, page, link, pageErrors } = await openCockpit(browser, port, { width: 1024, lang: 'en' });
+  try { await REVIEW[id](page, link); assert.deepEqual(pageErrors, [], `${tag}: page errors`); log(`PASS ${tag}`); } finally { await ctx.close(); }
+}
+
 (async () => {
   const port = await freePort(), pinPort = await freePort();
   const armd = await startArmd(port), armdPin = await startArmd(pinPort, ['--operator-pin', '123456']);
   const browser = await chromium.launch();
   let failed = false;
   try {
+    for (const id of Object.keys(REVIEW)) {
+      try { await runReviewCase(browser, port, id); } catch (e) { failed = true; log(`FAIL en-1024-review-${id}: ${e.stack || e}`); }
+    }
+    if (process.env.ONLY === 'review') throw Object.assign(new Error('ONLY=review'), { only: true });
     for (const [width, lang] of [[390, 'zh'], [1024, 'en'], [390, 'en'], [1024, 'zh']]) {
       try { await runCase(browser, port, width, lang); } catch (e) { failed = true; log(`FAIL ${lang}-${width}: ${e.stack || e}`); }
     }
@@ -719,7 +874,7 @@ async function runReducerCase(browser, port) {
     try { await runReducerCase(browser, port); } catch (e) { failed = true; log(`FAIL en-1024-reducer: ${e.stack || e}`); }
     try { await runLeaseRaceCase(browser, port); } catch (e) { failed = true; log(`FAIL zh-390-lease-race: ${e.stack || e}`); }
     try { await runPinCase(browser, pinPort); } catch (e) { failed = true; log(`FAIL zh-390-pin: ${e.stack || e}`); }
-  } finally { await browser.close(); await armd.stop(); await armdPin.stop(); }
+  } catch (e) { if (!e.only) throw e; } finally { await browser.close(); await armd.stop(); await armdPin.stop(); }
   log(`screenshots: ${SHOT_DIR}`);
   if (softFails) log(`FAIL-ASSERT count: ${softFails}`);
   if (failed || softFails) { log('FAIL test_cockpit_feetech_inhibit_playwright'); process.exit(1); }

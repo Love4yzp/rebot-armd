@@ -284,7 +284,7 @@ async function shotSeries(browser, port, lang, width) {
     link.hook = (cmd) => (isEnable(cmd) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', epoch_id: cmd.epoch_id, message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
     await holdEnable(page);
     await waitTxt(page, '#ms-title', lang === 'zh' ? ZH.l1 : EN.l1);
-    const j7 = await page.evaluate(() => ({ live: LEDGER.entries.filter((e) => !e.retired).map((e) => e.kind), result: $('ms-result').hidden, owner: $('ms-title').dataset.incident === String(msJ7Entry().id) }));
+    const j7 = await page.evaluate(() => ({ live: LEDGER.entries.filter((e) => !e.retired).map((e) => e.kind), result: $('ms-result').hidden, owner: $('ms-next').dataset.incident === String(msJ7Entry().id) }));
     assert.deepEqual(j7, { live: ['j7'], result: true, owner: true }, `${tag}: J7 after Ready`);
     assert(!(await toasts(page)).some((x) => x.includes('CTRL_MODE')), `${tag}: no J7 toast`);
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-6-j7-after-ready`);

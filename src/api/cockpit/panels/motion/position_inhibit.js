@@ -63,7 +63,8 @@ function piEvidenceFor(e, d, err) {
   const latch = !unknown && !off && Array.isArray(d.inhibits) && d.inhibits.length ? piKey({ entries: d.inhibits }) : e.latch_key;
   e.latch_key = latch;
   return {
-    id: e.id, at: new Date(e.received_at).toISOString(), code, latch, maskAt: piMask(), stale: false, sawNotReady: false,
+    // The mask baseline comes only from an observation of the same latch (set on its first observation otherwise).
+    id: e.id, at: new Date(e.received_at).toISOString(), code, latch, maskAt: latch && piInhObs() && piKey(piInhObs()) === latch ? piMask() : null, stale: false, sawNotReady: false,
     kind: unknown || off ? e.kind : typeof d.refusal_kind === 'string' ? d.refusal_kind : PI_SUBKIND[code] || code.toLowerCase(),
     message: String(d.message || (err && err.message) || ''),
     blocking: Array.isArray(d.blocking_live_joints) ? d.blocking_live_joints : [],
@@ -107,7 +108,7 @@ function piAction() {
   if (p.not_ready_reason === 'feedback_stale') return g('stale');
   if (p.not_ready_reason === 'busy') return g('busy');
   if (S.obs.is_torqued) {
-    const refusedOff = r && r.kind === 'torque_off_refused';
+    const refusedOff = !!(piRefHere(p) && r.kind === 'torque_off_refused');
     // After a refused Turn torque off armd has said the arm is not at rest: on-site recovery, no second torque-off offer.
     return g(refusedOff ? 'not_ready' : piRestHint().state === 'at_rest' ? 'torque_on' : 'off_rest');
   }
@@ -257,6 +258,9 @@ function piShortText() {
   if (piRef() && !piNotice()) return t('pi.short_refused');
   return iso ? t('pi.iso.short', { joints: piList(iso) }) : '';
 }
+// No frame for longer than the evidence limit (lgFreshness): "not ready" for a blocking refusal, as an invalid frame is.
+function piFreshnessLost() { const r = piRef(); if (r && r.kind === 'blocking_live_status' && !piFresh()) r.sawNotReady = true; }
+const piRefHere = (p) => { const r = piRef(); return r && p && r.latch === piKey(p) ? r : null; }; // refusal of this latch only
 const piNotice = () => (PIX.notice && Date.now() <= PIX.notice.until ? PIX.notice : null);
 // Accepted observation: owner evidence for the refusal of the matching latch, identity binding, notices, latch clearing.
 function piObserve() {
@@ -264,7 +268,8 @@ function piObserve() {
   if (r && r.kind === 'blocking_live_status') {
     if (!fresh) r.sawNotReady = true; // power loss or a telemetry gap counts as "not ready" after the refusal
     else if (p && piKey(p) === r.latch) {
-      if (piMask() !== r.maskAt) r.stale = true;
+      if (r.maskAt == null) r.maskAt = piMask();
+      else if (piMask() !== r.maskAt) r.stale = true;
       if (p.recovery_ready !== true) r.sawNotReady = true;
       else if (r.sawNotReady) r.stale = true;
     }
@@ -340,7 +345,7 @@ function renderPositionInhibit() {
   os.hidden = PI_NO_ONSITE.has(a.gate);
   setText(os, t(PIX.steps.some(Boolean) ? 'pi.act.continue' : 'pi.act.onsite'));
   const why = $('pi-why');
-  const retry = a.gate === 'ready' && r && r.stale;
+  const retry = a.gate === 'ready' && piRefHere(p) && r.stale;
   setText(why, a.gate === 'ready' ? t(retry ? 'pi.retry' : 'pi.ready') : a.gate === 'pending' ? t('pi.pending') : a.gate === 'settling' || a.gate === 'evidence' ? piWaitText(a.gate) : a.gate === 'off_rest' ? t('pi.unavail', { why: piOffRestText() }) : t('pi.unavail', { why: t(PI_WHY[a.gate]) }));
   why.classList.toggle('is-pending', a.gate === 'pending');
   setText($('pi-copy'), t(Date.now() - PIX.copiedAt < 2500 ? 'pi.copied' : 'pi.copy'));

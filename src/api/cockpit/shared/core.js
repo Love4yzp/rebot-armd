@@ -574,17 +574,20 @@ function lgFaultShown(code) {
   return !!(fm && fm.classList.contains('show') && fm.getClientRects().length && isLive() && S.state === (code === 'ESTOP_ACTIVE' ? 'EStop' : 'Fault'));
 }
 // The routing function (state table): {owner, kind}, or null when no incident is created.
-function lgRoute(src, d, err) {
-  const code = String((err && err.code) || '');
+function lgRoute(req, d, err) {
+  const src = req.src, code = String((err && err.code) || '');
   if (src === 'restore') return { owner: 'motor_settings', kind: 'restore' };
   if (code === 'MOTOR_TIMEOUT_UNSET') return { owner: 'motor_settings', kind: 'timeout' };
   if ((code === 'ENABLE_FAILED' || code === 'CLEAR_FAULT_REJECTED') && Number.isSafeInteger(d.epoch_id) && lgJ7(d)) return { owner: 'motor_settings', kind: 'j7' };
-  if (!src || src === 'rest') return null;
-  if (src === 'clear' && code === 'CLEAR_FAULT_REJECTED' && /heartbeat/i.test(err.message || '')) return null; // commandRPC retries it
+  if (!src) return null;
+  // REST (non-quiet): transport failure or abort after dispatch = unknown outcome; any other refusal = toast.
+  if (src === 'rest') return { owner: 'toast', kind: lgUnknown(err) ? 'unknown' : 'refusal' };
+  // commandRPC retries a heartbeat refusal of clear-fault once: only that first attempt has no owner.
+  if (src === 'clear' && !req.retried && code === 'CLEAR_FAULT_REJECTED' && /heartbeat/i.test(err.message || '')) return null;
   if (lgUnknown(err)) return src === 'latch' || src === 'latch_off' ? { owner: 'latch', kind: src === 'latch' ? 'unknown_enable' : 'unknown_torque_off' } : { owner: 'toast', kind: 'unknown' };
   if (src === 'latch_off') return { owner: 'latch', kind: 'torque_off_refused' };
   if (PI_CODES.has(code) || (src === 'latch' && LG_BUSY.has(code))) return { owner: 'latch', kind: 'refusal' };
-  if (src === 'main' && (code === 'FAULT_ACTIVE' || code === 'ESTOP_ACTIVE') && lgFaultShown(code)) return { owner: 'fault', kind: 'stopped' };
+  if (src === 'main' && (code === 'FAULT_ACTIVE' || code === 'ESTOP_ACTIVE') && lgFaultShown(code)) return { owner: 'fault', kind: 'stopped', state: S.state };
   if (src === 'clear' && code === 'TORQUE_OFF_WOULD_DROP') return { owner: 'fault', kind: 'inline' };
   return { owner: 'toast', kind: 'refusal' };
 }
@@ -605,9 +608,10 @@ function lgTerminal(req, reply, err) {
     return err;
   }
   if (!err) { lgSucceeded(req); return null; }
-  const r = lgRoute(req.src, d, err);
+  const r = lgRoute(req, d, err);
   if (!r) return err;
   const e = lgAdd({ owner: r.owner, kind: r.kind, req, d, err });
+  if (r.state) e.evidence.state = r.state; // the fault line presents this stop (Fault or EStop), not the next one
   err.incident = e.id;
   return err;
 }
@@ -618,13 +622,14 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
   if (!evidence) {
     const hook = owner === 'motor_settings' ? (typeof msEvidenceFor === 'function' ? msEvidenceFor : null) : owner === 'latch' ? (typeof piEvidenceFor === 'function' ? piEvidenceFor : null) : null;
     const msg = String(d.message || d.error || (err && err.message) || '');
-    e.evidence = hook ? hook(e, d, err) : { message: msg, text: e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
+    e.evidence = hook ? hook(e, d, err) : { message: msg, text: kind === 'inline' && typeof formatTorqueOffWouldDrop === 'function' ? formatTorqueOffWouldDrop(err) : e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
   }
   const ready = kind === 'restore' && e.evidence.receiptReady;
   if (owner === 'motor_settings' && kind !== 'restore') LEDGER.invalidAt = e.id; // an older Restore can no longer become Ready
   // A newer incident replaces its owner's previous presentation; a partial Restore's axis rows stay until Retry.
   const keepRows = (o) => o.kind === 'restore' && !o.evidence.receiptReady;
-  if (owner !== 'toast') lgRetireAll((o) => o.owner === owner && (kind === 'restore' && !ready ? o.kind === 'restore' : !(keepRows(o) && kind !== 'restore')), 'replaced');
+  // A Ready receipt resolves TIMEOUT refusals only: Restore does not verify J7, which stays until an Enable does.
+  if (owner !== 'toast') lgRetireAll((o) => o.owner === owner && (kind === 'restore' && !ready ? o.kind === 'restore' : !(keepRows(o) && kind !== 'restore') && !(ready && o.kind === 'j7')), 'replaced');
   LEDGER.entries.push(e);
   if (LEDGER.entries.length > 80) LEDGER.entries = LEDGER.entries.filter((x, i, a) => !x.retired || i >= a.length - 40);
   lgPresent(e);
@@ -660,13 +665,22 @@ function lgEpoch(epoch) {
   if (LEDGER.epoch == null || epoch > LEDGER.epoch) LEDGER.epoch = epoch;
 }
 // A confirmed boot or driver-generation change retires every old-run entry and fences its pending requests.
-function lgRunChange() { LEDGER.run++; LEDGER.epoch = null; LEDGER.gen = null; LEDGER.invalidAt = LEDGER.seq; lgRetireAll(() => true, 'run'); }
+function lgRunChange() { LEDGER.run++; LEDGER.epoch = S.epoch ?? null; // the same frame's epoch (null on a new socket)
+  LEDGER.gen = null; LEDGER.invalidAt = LEDGER.seq; lgRetireAll(() => true, 'run'); }
 // Accepted observation: the stop it presented is gone, then the panels' evidence events.
 function lgObserve() {
-  lgRetireAll((e) => e.owner === 'fault' && (!isStopped() || (e.kind === 'inline' && !(S.obs && S.obs.is_torqued))), 'fault_cleared');
+  lgRetireAll((e) => e.owner === 'fault' && (!isStopped() || (e.kind === 'stopped' && S.state !== e.evidence.state) || (e.kind === 'inline' && !(S.obs && S.obs.is_torqued))), 'fault_cleared');
   if (typeof msObserve === 'function') msObserve();
   if (typeof piObserve === 'function') piObserve();
 }
+// Freshness loss is an event too (no frame arrives to report it): the fault line disappears with the telemetry, and
+// the latch banner records "not ready" for a refusal of the matching latch.
+function lgFreshness() {
+  if (!S.obs) return;
+  if (!isLive()) lgRetireAll((e) => e.owner === 'fault' && e.kind === 'stopped', 'telemetry_lost');
+  if (typeof piFreshnessLost === 'function') piFreshnessLost();
+}
+if (typeof setInterval === 'function') setInterval(lgFreshness, 100);
 // Test and older-armd injection: one terminal of `src` through the same reducer.
 function lgInject(src, reply) { return lgTerminal(lgDispatch(src), reply, rpcError(reply)); }
 function rpcError(response) {
@@ -705,7 +719,7 @@ function commandRPC(path, body, acquire = true, timeoutMs = 2000, opts = null) {
       sendHeartbeat(S.ws);
       await new Promise((r) => setTimeout(r, 60));
       if (S.ws !== snap.ws || S.epoch !== snap.epoch || S.controlEpoch !== snap.controlEpoch || S.leaseGeneration !== retryGen || (snap.faultKey != null && mitFaultKey() !== snap.faultKey)) throw cancelledError();
-      return commandRPCOnce(path, body, false, timeoutMs, opts);
+      return commandRPCOnce(path, body, false, timeoutMs, { ...opts, retried: true });
     }
     if (e.code !== 'OPERATOR_REQUIRED') throw e;
     const expectedGen = snap.leaseGen != null ? snap.leaseGen : S.leaseGeneration;
@@ -756,7 +770,7 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
   const request_id = ++nextRequestId, ws = S.ws;
   if (path !== '/api/v1/motion/stop') S.lastIntentAt = Date.now();
   // Every settlement goes through the ledger's completion path, which reduces it before the promise settles.
-  const lg = lgDispatch(opts && opts.ledger, { request_id, op: opts && opts.op });
+  const lg = lgDispatch(opts && opts.ledger, { request_id, op: opts && opts.op, retried: !!(opts && opts.retried) });
   return new Promise((resolve0, reject0) => {
     const resolve = (v) => { lgTerminal(lg, v, null); resolve0(v); };
     const reject = (e) => reject0(lgTerminal(lg, e && e.reply, e) || e);
@@ -787,7 +801,8 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch (e) {
-    if (!quiet) toast(t('err.reqfail'), 'err', path);
+    // Transport failure or abort after dispatch: one unknown outcome (a toast for a non-quiet request).
+    lgTerminal(lg, null, Object.assign(new Error(t('err.reqfail')), { code: path }));
     throw e;
   } finally { clearTimeout(requestTimeout); }
   const dt = performance.now() - t0;
@@ -803,12 +818,12 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
     if (err.code === 'MOTOR_TIMEOUT_UNSET' && data) err.message = formatMotorTimeoutUnset(Object.assign({}, data.details || {}, data));
     err.reply = data;
     // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
-    if (data && current && (err.code !== 'MOTOR_TIMEOUT_UNSET' || Number.isSafeInteger(data.epoch_id))) lgTerminal(lg, data, err);
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
-    else if (!quiet && !err.incident && err.code !== 'MOTOR_TIMEOUT_UNSET') toast(err.message, 'err', err.code);
+    if (current && (err.code !== 'MOTOR_TIMEOUT_UNSET' || Number.isSafeInteger(data && data.epoch_id))) lgTerminal(lg, data, err);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);
+  lgTerminal(lg, data, null);
   return data;
 }
 
