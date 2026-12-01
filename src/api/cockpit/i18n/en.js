@@ -2,7 +2,7 @@
 I18N.en = {
   'doc.title': 'reBot Teleop',
   'brand.sub': ' Arm Teleop',
-  'feetech.qualification': 'Qualification build: SO-ARM101 support is being qualified',
+  'feetech.qualification': 'Feetech startup checks verify stored servo settings and confirm joint positions are within servo limits.',
   'feetech.limits.repair': 'Move {joints} inside their servo limits by hand with torque off, or recalibrate the servo limits.',
   'feetech.limits.repair_unknown': 'With torque off, move the affected joints inside their servo limits by hand, or recalibrate the servo limits.',
   'feetech.limits.mode': 'Check the servo mode for {joints}. Position mode (mode 0) is required.',

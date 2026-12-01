@@ -33,13 +33,13 @@ run(`
   ${section('function renderOwnerStatus', '\n}') + '\n}'}
 `);
 
-assert.match(html, /id="feetech-qualification-notice" role="status" data-i18n="feetech.qualification" hidden/);
+assert.match(html, /id="feetech-qualification-notice" role="status" data-i18n="feetech.qualification" hidden>Feetech 启动检查会核验舵机存储设置，并确认关节位置在舵机限位范围内。<\/div>/);
 assert.equal(run('renderOwnerStatus(); notice.hidden'), true);
 assert.equal(run('S.obs = { feetech_qualification: true }; renderOwnerStatus(); notice.hidden'), false);
 assert.equal(run('S.obs = {}; S.ownerDiag = { feetech_qualification: true }; renderOwnerStatus(); notice.hidden'), false);
 assert.equal(run('S.ownerDiag = { feetech_qualification: false }; renderOwnerStatus(); notice.hidden'), true);
-assert.equal(run(`t('feetech.qualification')`), 'Qualification build: SO-ARM101 support is being qualified');
-assert.equal(run(`LANG = 'zh'; t('feetech.qualification')`), '资格验证版：SO-ARM101 支持正在验证中');
+assert.equal(run(`t('feetech.qualification')`), 'Feetech startup checks verify stored servo settings and confirm joint positions are within servo limits.');
+assert.equal(run(`LANG = 'zh'; t('feetech.qualification')`), 'Feetech 启动检查会核验舵机存储设置，并确认关节位置在舵机限位范围内。');
 
 const rows = [
   { joint: 2, present: 800, min: 856, max: 3300, mode: 0 },
