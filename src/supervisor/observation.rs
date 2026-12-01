@@ -75,6 +75,7 @@ fn restore_startup_timeout_joints(
                     j + 1
                 );
                 report.uncertain.push((j, error.to_string()));
+                report.interrupted = true;
                 break;
             }
             Err(error) => {
@@ -87,6 +88,7 @@ fn restore_startup_timeout_joints(
                     report.skipped_reason = Some(msg.clone());
                 }
                 report.failed.push((j, msg));
+                report.interrupted = true;
                 break;
             }
         };
@@ -125,6 +127,7 @@ fn restore_startup_timeout_joints(
         if let Some(error) = interrupted {
             tracing::warn!("Startup TIMEOUT restore stopped after submitting write to J{}: {error}", j + 1);
             report.failed.push((j, error.to_string()));
+            report.interrupted = true;
             break;
         }
     }
@@ -206,6 +209,7 @@ impl SupervisorInner {
                     Ok(clocks) => clocks,
                     Err(_) => {
                         report.skipped_reason = Some("startup TIMEOUT restore deadline expired".into());
+                        report.interrupted = true;
                         return;
                     }
                 };
@@ -280,6 +284,9 @@ impl SupervisorInner {
             return report;
         }
         report.disarmed_confirmed = disarmed_confirmed;
+        if report.interrupted {
+            self.record_startup_timeout_restore_interruption();
+        }
         if disarmed_confirmed {
             self.record_cold_boot_disarm_proof();
         }

@@ -16,6 +16,11 @@ fn executor_motor_settings_projection_tracks_evidence_expiry_and_scope() {
         project(&mut inner, &mut obs, 0).unwrap().state,
         MotorSettingsState::Unknown
     );
+    inner.record_startup_timeout_restore_interruption();
+    let interrupted = project(&mut inner, &mut obs, 0).unwrap();
+    assert!(interrupted.startup_restore_interrupted);
+    assert_eq!(interrupted.state, MotorSettingsState::Unknown);
+    assert!(interrupted.rows.is_empty());
     for joint in 0..6 {
         inner.record_timeout_restore_evidence(joint, Some(2000));
     }
@@ -46,15 +51,14 @@ fn executor_motor_settings_projection_tracks_evidence_expiry_and_scope() {
     );
 
     inner.record_timeout_restore_evidence(0, Some(0));
-    assert_eq!(
-        project(&mut inner, &mut obs, newest).unwrap().state,
-        MotorSettingsState::Mismatch
-    );
+    let mismatch = project(&mut inner, &mut obs, newest).unwrap();
+    assert!(mismatch.startup_restore_interrupted);
+    assert_eq!(mismatch.state, MotorSettingsState::Mismatch);
+    assert_eq!(mismatch.rows.as_slice()[0].observed, Some(0));
     inner.motor_settings_driver_generation += 1;
-    assert_eq!(
-        project(&mut inner, &mut obs, newest).unwrap().state,
-        MotorSettingsState::Unknown
-    );
+    let replaced = project(&mut inner, &mut obs, newest).unwrap();
+    assert!(!replaced.startup_restore_interrupted);
+    assert_eq!(replaced.state, MotorSettingsState::Unknown);
 
     inner.record_timeout_restore_evidence(0, Some(0));
     assert_eq!(

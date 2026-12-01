@@ -1170,6 +1170,48 @@ impl ArmSupervisor {
         use crate::rt_core::requests::lease::map_torque_code_to_api_error;
         match code {
             "MOTOR_TIMEOUT_UNSET" => self.format_executor_motor_timeout_unset(handle, request),
+            "MOTOR_NO_REPLY" => {
+                let mask = handle.broker().lock().ok()
+                    .and_then(|mut broker| broker.take_enable_witness(request))
+                    .and_then(|witness| match witness {
+                        crate::rt_core::enable_witness::EnableWitness::MotorNoReply(mask) => Some(mask),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let env = self.hub.prep_env();
+                let joints: Vec<_> = crate::driver::handshake::mask_joints(mask)
+                    .map(|joint| {
+                        env.as_ref()
+                            .and_then(|env| env.config.joint_names.get(joint).cloned())
+                            .unwrap_or_else(|| format!("J{}", joint + 1))
+                    })
+                    .collect();
+                let message = if joints.is_empty() {
+                    "Motors did not reply. Check motor power and press Enable again.".to_owned()
+                } else {
+                    format!("No reply from {}. Check motor power and press Enable again.", joints.join(", "))
+                };
+                let mut error = crate::api::rest::ApiError(
+                    axum::http::StatusCode::CONFLICT, message, code.to_owned(),
+                );
+                error.safety_state = Some("Idle".to_owned());
+                error.details = Some(Box::new(serde_json::json!({
+                    "joints": joints,
+                    "recoverable": true,
+                    "recovery_action": "check_motor_power_and_retry_enable",
+                })));
+                error
+            }
+            "MOTOR_RANGE_MISMATCH" => crate::api::rest::ApiError(
+                axum::http::StatusCode::CONFLICT,
+                "Motor mapping ranges differ from the configured ranges.".to_owned(),
+                code.to_owned(),
+            ),
+            "MOTOR_PREFLIGHT_FAILED" => crate::api::rest::ApiError(
+                axum::http::StatusCode::CONFLICT,
+                "Motor register verification could not be completed.".to_owned(),
+                code.to_owned(),
+            ),
             "ENABLE_FAILED" => {
                 let mut err = map_torque_code_to_api_error(code, safety_state_hint);
                 if let Some(info) = handle

@@ -1,5 +1,4 @@
-//! Zero-allocation per-request RT enable failure witnesses (`MOTOR_TIMEOUT_UNSET` and
-//! `ENABLE_FAILED` `CTRL_MODE` readback mismatch) carried across the broker boundary.
+//! Zero-allocation per-request RT enable refusal and failure witnesses.
 
 use std::collections::VecDeque;
 
@@ -15,6 +14,7 @@ pub struct TimeoutUnsetRtWitness(pub MotorTimeoutUnsetInfo);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnableWitness {
     TimeoutUnset(MotorTimeoutUnsetInfo),
+    MotorNoReply(u32),
     CtrlModeReadbackMismatch(CtrlModeReadbackMismatchInfo),
 }
 
@@ -23,7 +23,7 @@ impl EnableWitness {
     pub const fn into_timeout_unset(self) -> Option<TimeoutUnsetRtWitness> {
         match self {
             Self::TimeoutUnset(info) => Some(TimeoutUnsetRtWitness(info)),
-            Self::CtrlModeReadbackMismatch(_) => None,
+            _ => None,
         }
     }
 
@@ -31,13 +31,14 @@ impl EnableWitness {
     pub const fn into_ctrl_mode_mismatch(self) -> Option<CtrlModeReadbackMismatchInfo> {
         match self {
             Self::CtrlModeReadbackMismatch(info) => Some(info),
-            Self::TimeoutUnset(_) => None,
+            _ => None,
         }
     }
 
     #[inline]
     pub fn matches_rt_code(&self, code: &str) -> bool {
         match self {
+            Self::MotorNoReply(_) => code == "MOTOR_NO_REPLY",
             Self::TimeoutUnset(_) => code == "MOTOR_TIMEOUT_UNSET",
             Self::CtrlModeReadbackMismatch(_) => code == "ENABLE_FAILED",
         }
@@ -51,7 +52,7 @@ pub(crate) fn take_for_code(
     code: &str,
     take: impl FnOnce() -> Option<EnableWitness>,
 ) -> Option<EnableWitness> {
-    if matches!(code, "MOTOR_TIMEOUT_UNSET" | "ENABLE_FAILED") {
+    if matches!(code, "MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY" | "ENABLE_FAILED") {
         take().filter(|w| w.matches_rt_code(code))
     } else {
         None

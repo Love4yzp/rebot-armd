@@ -518,6 +518,8 @@ pub struct MeasuredHoldTracker {
     /// Original failure cause stored on `FailedHold` entry so live `ENABLE_FAILED` messages
     /// reflect updated per-joint hold status without relatching or bumping `epoch_id`.
     pub enable_failed_cause: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
+    /// Joint mask for the current request's zero-frame `MOTOR_NO_REPLY` witness.
+    pub(super) pending_motor_no_reply: Option<u32>,
     /// Fixed-size zero-alloc slot for a typed `CtrlModeReadbackMismatch` witness on `ENABLE_FAILED`.
     pub pending_ctrl_mode_mismatch: Option<crate::driver::CtrlModeReadbackMismatchInfo>,
     /// Consecutive stopped-hold TX ticks skipped due to `driver.try_lock()` contention.
@@ -540,6 +542,7 @@ impl MeasuredHoldTracker {
             owner_hold_targets: [0.0; crate::rt_core::mailbox::MAX_DOF],
             joint_status: [crate::driver::JointHoldStatus::SkippedOff; crate::rt_core::mailbox::MAX_DOF],
             enable_failed_cause: crate::safety::BoundedText::empty(),
+            pending_motor_no_reply: None,
             pending_ctrl_mode_mismatch: None,
             consecutive_lock_contended: 0,
             lock_contended_escalated: false,
@@ -558,6 +561,7 @@ impl MeasuredHoldTracker {
         self.owner_hold_targets.fill(0.0);
         self.joint_status.fill(crate::driver::JointHoldStatus::SkippedOff);
         self.enable_failed_cause = crate::safety::BoundedText::empty();
+        self.pending_motor_no_reply = None;
         self.pending_ctrl_mode_mismatch = None;
         self.consecutive_lock_contended = 0;
         self.lock_contended_escalated = false;

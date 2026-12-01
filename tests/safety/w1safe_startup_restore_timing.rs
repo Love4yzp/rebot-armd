@@ -78,6 +78,7 @@ async fn t7_restore_runs_on_writer_before_ready_with_bounded_fake_bus_time() {
         );
         assert_eq!(report.disarmed_confirmed, case != "timeout");
         assert_eq!(report.failed.len(), usize::from(case == "timeout"));
+        assert_eq!(report.interrupted, case == "timeout");
         let writes = count_timeout_writes(&bus);
         assert_eq!(writes.len(), if case == "rewrite" { 6 } else { 0 });
         assert!(writes.iter().all(|(motor, _)| *motor < 7));

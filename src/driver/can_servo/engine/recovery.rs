@@ -96,9 +96,21 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         defer_active_pf_freeze: bool,
         allowed_mask: u64,
     ) -> Result<bool, ArmDriverError> {
-        if self.is_enabling || !self.refresh_scheduler.slot_available() {
+        let preflight = self.enable_register_preflight_active();
+        if (self.is_enabling && !preflight) || !self.refresh_scheduler.slot_available() {
             return Ok(false);
         }
+        let (kind, expected_stamp) = if preflight {
+            let Some(stamp) = self.enable_stop_stamp else { return Ok(false) };
+            if self.enable_preflight_disarm_changed() || !self.enable_register_authority_current() {
+                return Ok(false);
+            }
+            // The same read-only scheduler keeps disarm evidence current during long
+            // register preflight. Handshake TX carries the enable authority and stop fence.
+            (TxKind::Handshake, stamp)
+        } else {
+            (TxKind::Refresh, expected_stamp)
+        };
         if !self.last_read_drained || self.awaiting_rx_boundary || !self.poll_tx_allowed() {
             return Ok(false);
         }
@@ -124,7 +136,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             return Ok(false);
         };
         let _ = self.ensure_tx_pass();
-        match self.send_plain(TxKind::Refresh, Some(expected_stamp), deadline, false, |d| {
+        match self.send_plain(kind, Some(expected_stamp), deadline, false, |d| {
             Some(damiao::build_refresh_frame(d.motor_ids[joint]))
         }) {
             Ok(_) => {
@@ -132,6 +144,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                     self.discard_all_pending_tx();
                     self.refresh_scheduler.record_deferred();
                     return Err(ArmDriverError::EstopInhibited);
+                }
+                if preflight && !self.enable_register_authority_current() {
+                    self.discard_all_pending_tx();
+                    self.refresh_scheduler.record_deferred();
+                    return Ok(false);
                 }
                 if self.flush_cutoff_exceeded() {
                     self.mark_tx_pass_backpressured();

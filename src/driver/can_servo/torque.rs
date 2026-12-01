@@ -1135,14 +1135,22 @@ pub(in crate::driver::can_servo) enum DamiaoTorque {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::driver::can_servo) enum EnableTimeoutOrder {
+    AfterRestore,
+    BeforeRestore { start_rx_seq: u64 },
+    Prechecked,
+}
+
 /// Inline zero-allocation state for ticked mapping-range verification of joints that were
-/// `RangeCheckStatus::Unverified` at daemon startup (legacy budgeted enable path).
+/// `RangeCheckStatus::Unverified` at daemon startup.
 #[derive(Debug)]
 pub(in crate::driver::can_servo) struct RangeCheckPhase {
     pub(in crate::driver::can_servo) pending_mask: u32,
-    pub(in crate::driver::can_servo) active_joint: Option<u8>,
-    pub(in crate::driver::can_servo) boundary: Option<u64>,
-    pub(in crate::driver::can_servo) sent_rids: u8,
+    pub(in crate::driver::can_servo) missing_mask: u32,
+    pub(in crate::driver::can_servo) quiet_until: Option<Instant>,
+    pub(in crate::driver::can_servo) log_cleared: bool,
+    pub(in crate::driver::can_servo) tx_evidence: [Option<(u64, Instant, Option<i128>)>; 4],
     pub(in crate::driver::can_servo) deadline: Deadline,
 }
 

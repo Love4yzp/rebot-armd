@@ -716,7 +716,21 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 if let Some(joint) = self.motor_ids.iter().position(|&motor_id| motor_id == id) {
                     if let Some(stamp) = self.last_timeout_req_at.get_mut(joint) {
                         *stamp = write_done;
+                        if !self.can.flush_is_noop() {
+                            self.staged_timeout_req_mask |= 1u32 << joint;
+                        }
                     }
+                }
+            }
+            if !res.as_ref().is_err_and(|err| err.is_tx_backpressure())
+                && frame.id == 0x7FF && !frame.is_extended && !frame.is_rtr && frame.dlc == 8
+                && frame.data[2] == damiao::REG_READ
+                && matches!(frame.data[3], damiao::RID_CTRL_MODE | damiao::RID_PMAX | damiao::RID_VMAX | damiao::RID_TMAX)
+            {
+                if self.can.flush_is_noop() {
+                    self.note_range_read_delivery(write_done);
+                } else {
+                    self.staged_range_reads = true;
                 }
             }
             let write_done_clock = if motion_idx.is_some() && res.is_ok() {
