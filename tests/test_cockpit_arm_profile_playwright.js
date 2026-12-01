@@ -109,7 +109,7 @@ async function enable(page) {
 }
 async function holdKey(page, code, ms) { await page.keyboard.down(code); await sleep(ms); await page.keyboard.up(code); await sleep(250); }
 const rowInfo = (page) => page.evaluate(() => [...document.querySelectorAll('#jog-list .jrow')].map((r) => ({
-  joint: r.dataset.joint ?? null, l2: r.querySelector('.l2')?.textContent ?? '', grip: r.classList.contains('grip'), unit: r.querySelector('.jval small')?.textContent ?? '' })));
+  joint: r.dataset.joint ?? null, l2: r.querySelector('.l2')?.textContent ?? '', l2title: r.querySelector('.l2')?.title ?? '', grip: r.classList.contains('grip'), unit: r.querySelector('.jval small')?.textContent ?? '' })));
 const visible = (page, sel) => page.evaluate((s) => [...document.querySelectorAll(s)].some((e) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden'), sel);
 const measured = (page) => page.evaluate(() => S.obs.positions.slice());
 async function shot(page, name) {
@@ -128,7 +128,8 @@ async function caseSo(browser) {
     const names = ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
     const rows = await rowInfo(c.page);
     check(JSON.stringify(rows.map((r) => r.joint)) === JSON.stringify(names), `SO: rows carry the schema joint names (${JSON.stringify(rows.map((r) => r.joint))})`);
-    check(rows.every((r, i) => r.l2.includes(names[i])), `SO: each row shows its schema name (${rows.map((r) => r.l2).join(' | ')})`);
+    // the visible subtitle names the motion; the schema joint name is in its title (diagnostics)
+    check(rows.every((r, i) => r.l2title === names[i] && r.l2 && !r.l2.includes(names[i])), `SO: each row carries its schema name in the subtitle title, not the text (${rows.map((r) => r.l2 + ' [' + r.l2title + ']').join(' | ')})`);
     check(rows[5].grip && rows[5].unit === '%', 'SO: J6 row is the jaw (%)');
     await shot(c.page, 'zh-390-so-rows');
     await enable(c.page);
