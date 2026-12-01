@@ -107,6 +107,53 @@ for (const [p, b, c] of [['/api/v1/motion/servo', { targets: [0, 0, 0, 0, 0, 0, 
 ok(ctx.armGate('/api/v1/motion/stop', {}, null) === null && ctx.armGate('/api/v1/poses/save', {}, null) === null, 'stop and non-motion routes pass');
 ok(ctx.armGate('/api/v1/calibration/mit_timeout', {}, null) === null, 'non-motion Verify and restore reaches backend verification');
 
+// Server actions need the capability armd publishes for them (schema.capabilities); a missing one is refused.
+const ACTIONS = [['/api/v1/action/grasp', { dry_run: true }, 'grasp'], ['/api/v1/action/measure_multiview', {}, 'measure_multiview'],
+  ['/api/v1/action/move_to_pose', { name: 'p' }, 'poses'], ['/api/v1/action/run_sequence', { id: 's' }, 'teach'], ['/api/v1/action/replay', { episode: 'e' }, 'replay']];
+const fullCaps = { gripper: true, grasp: true, measure_multiview: true, poses: true, teach: { version: 1, episodes: true, sequences: true }, replay: true };
+const dm = (caps) => ({ ...schema(7, 6, { cartesian: 'client_ik_b601' }, 'dm'), capabilities: caps });
+ctx.setArm(ctx.armUiFromSchema(dm(fullCaps)));
+for (const [p, b] of ACTIONS) ok(ctx.armGate(p, b, null) === null, `all capabilities: ${p} passes`);
+ctx.setArm(ctx.armUiFromSchema(dm({ gripper: true, grasp: false, teach: { version: 1, episodes: true, sequences: false } })));
+for (const [p, b] of ACTIONS) { const e = ctx.armGate(p, b, null); ok(e && e.why === 'capability', `capability absent: ${p} refused (${e && e.why})`); }
+for (const [p, b, cap] of ACTIONS) {
+  const caps = { ...fullCaps }; delete caps[cap];
+  ctx.setArm(ctx.armUiFromSchema(dm(caps)));
+  const e = ctx.armGate(p, b, null);
+  ok(e && e.why === 'capability', `only ${cap} missing: ${p} refused`);
+  ok(ACTIONS.filter(([q]) => q !== p).every(([q, c]) => ctx.armGate(q, c, null) === null), `only ${cap} missing: the other actions pass`);
+}
+ok(ctx.armUiFromSchema(dm(fullCaps)).caps.grasp === true && ctx.armUiFromSchema(dm({ grasp: 'yes' })).caps.grasp === false, 'capabilities are true only when armd publishes true');
+
+// Torque / arm and gravity-comp enables need a valid descriptor; disabling and leaving gravity comp always pass.
+for (const reason of ['loading', 'unavailable', 'schema']) {
+  ctx.setArm(ctx.armUiFromSchema(reason === 'schema' ? null : { dof: 7, joint_names: [], limits: [] }));
+  for (const [p, b] of [['/api/v1/torque', { enable: true }], ['/api/v1/arm', { enable: true }], ['/api/v1/mode/gravity_comp', { enable: true }], ['/api/v1/mode/gravity_comp', {}]]) {
+    const e = ctx.armGate(p, b, null);
+    ok(e && e.why === 'invalid', `invalid descriptor (${reason}): ${p} ${JSON.stringify(b)} refused`);
+  }
+  for (const [p, b] of [['/api/v1/torque', { enable: false }], ['/api/v1/arm', { enable: false }], ['/api/v1/mode/gravity_comp', { enable: false }], ['/api/v1/motion/stop', {}]]) {
+    ok(ctx.armGate(p, b, null) === null, `invalid descriptor (${reason}): ${p} ${JSON.stringify(b)} passes`);
+  }
+}
+ctx.setArm(ctx.armUiFromSchema(schema(6, null, {}, 'custom_six')));
+ok(['/api/v1/torque', '/api/v1/mode/gravity_comp'].every((p) => ctx.armGate(p, { enable: true }, null) === null), 'valid joint-only descriptor: torque and gravity-comp enable pass');
+
+// Inspect on a move_relative arm comes from a named preset only (armd drops calibration "inspect" without one).
+ctx.setArm(ctx.armUiFromSchema(schema(6, 5, { cartesian: 'move_relative', calibration: ['inspect'] })));
+ok(ctx.armGate('/api/v1/motion/jog', { target_positions: [0, 0, 0, 0, 0, 0.5] }, { via: 'preset', name: 'inspect' })?.why === 'preset', 'move_relative + calibration inspect without a preset: Inspect refused');
+ctx.setArm(ctx.armUiFromSchema(schema(6, 5, { cartesian: 'move_relative', calibration: ['inspect'], presets: { inspect: [0, 0, 0, 0, 0, 0.5] } })));
+ok(ctx.armGate('/api/v1/motion/jog', { target_positions: [0, 0, 0, 0, 0, 0.5] }, { via: 'preset', name: 'inspect' }) === null, 'move_relative with an inspect preset: Inspect passes');
+
+// The grasp panel hides and blocks Go from the same answer.
+{
+  const g = src['panels/vision/grasp.js'];
+  const go = g.slice(g.indexOf('async function graspGo('), g.indexOf('function renderGrasp('));
+  ok(go.indexOf("armUi.allows('grasp')") >= 0 && go.indexOf("armUi.allows('grasp')") < go.indexOf('graspRPC('), 'graspGo checks armUi grasp before sending');
+  const rg = g.slice(g.indexOf('function renderGrasp('), g.indexOf("$('grasp-go').addEventListener"));
+  ok(/graspOk = armUi\.allows\('grasp'\)/.test(rg) && /\$\('grasp-go'\)\.hidden = [^;]*!graspOk/.test(rg) && /mg\.hidden = [^;]*!measOk/.test(rg) && /measOk = armUi\.allows\('measure'\)/.test(rg), 'renderGrasp hides Go and Measure from armUi');
+}
+
 async function checkGripperTools() {
   const tools = src['panels/calibration/tools.js'];
   const gate = tools.slice(tools.indexOf('function gtGate('), tools.indexOf('const gtGateText'));

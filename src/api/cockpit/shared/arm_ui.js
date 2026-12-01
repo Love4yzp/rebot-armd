@@ -12,7 +12,11 @@ const ARM_KEYS = [['A', 'D', 'KeyA', 'KeyD'], ['S', 'W', 'KeyS', 'KeyW'], ['↓'
   ['Q', 'E', 'KeyQ', 'KeyE'], ['←', '→', 'ArrowLeft', 'ArrowRight'], ['R', 'F', 'KeyR', 'KeyF']];
 const JAW_KEYS = ['Z', 'X', 'KeyZ', 'KeyX'];
 const ARM_CALIB_OPS = ['inspect', 'wizard', 'hand_eye'];
-const armUiInvalid = (reason) => Object.freeze({ valid: false, reason, profileId: null, dof: 0, jointNames: [], joints: [], limits: [], jaw: null, cartesian: 'joint_only', family: null, calibration: Object.freeze([]), declared: false, presets: Object.freeze({}) });
+// Server actions the descriptor offers only when schema.capabilities says armd serves them (missing = refused).
+const ARM_ACTION_CAPS = Object.freeze({ grasp: (c) => c.grasp === true, measure: (c) => c.measure_multiview === true,
+  move_to_pose: (c) => c.poses === true, run_sequence: (c) => !!(c.teach && c.teach.sequences === true), replay: (c) => c.replay === true });
+const armUiCaps = (c) => Object.freeze(Object.fromEntries(Object.entries(ARM_ACTION_CAPS).map(([k, f]) => [k, !!(c && typeof c === 'object' && f(c))])));
+const armUiInvalid = (reason) => Object.freeze({ valid: false, reason, profileId: null, dof: 0, jointNames: [], joints: [], limits: [], jaw: null, cartesian: 'joint_only', family: null, calibration: Object.freeze([]), declared: false, presets: Object.freeze({}), caps: armUiCaps(null) });
 let ARM = armUiInvalid('loading');
 
 function armUiFromSchema(sc) {
@@ -51,9 +55,10 @@ function armUiFromSchema(sc) {
     valid: true, reason: '', profileId: sc.profile_id || null, dof, jointNames: Object.freeze(names.slice()), joints: Object.freeze(joints), jaw,
     limits: Object.freeze(lim.map((l) => Object.freeze([l.min_position, l.max_position]))),
     cartesian, family, calibration: Object.freeze(calibration), declared: ui.declared === true, presets: Object.freeze(presets),
+    caps: armUiCaps(sc.capabilities),
   });
 }
-const armUiKey = (d) => JSON.stringify([d.valid, d.reason, d.profileId, d.joints, d.limits, d.jaw, d.cartesian, d.family, d.calibration, d.presets]);
+const armUiKey = (d) => JSON.stringify([d.valid, d.reason, d.profileId, d.joints, d.limits, d.jaw, d.cartesian, d.family, d.calibration, d.presets, d.caps]);
 
 // The Cartesian implementation for a descriptor: 'b601' (client IK), 'so' (armd move_relative) or null.
 const armCartPath = (d = ARM) => (d.valid ? d.family : null);
@@ -73,8 +78,8 @@ function armUiTargetOk(t, d = ARM) {
 }
 
 /* ---------- the authority ---------- */
-// kind: a command ('servo', 'jog', 'preset', 'home', 'park', 'move_relative', 'move_to', 'calib_hover', 'gripper',
-// 'stored', 'grasp', 'measure') or a UI feature ('cart_mode', 'view_frame', 'calib.wizard', 'calib.hand_eye').
+// kind: a command ('servo', 'jog', 'preset', 'home', 'park', 'enable', 'move_relative', 'move_to', 'calib_hover', 'gripper',
+// 'move_to_pose', 'run_sequence', 'replay', 'grasp', 'measure') or a UI feature ('cart_mode', 'view_frame', 'calib.wizard', 'calib.hand_eye').
 // detail: { via: 'joint' | 'preset' | 'b601' | 'so' | 'wizard', name, targets }.
 // why() returns '' when allowed, else the refusal reason (an i18n suffix of armui.why.*).
 const armUi = {
@@ -91,7 +96,8 @@ const armUi = {
         return target();
       }
       case 'preset': return armPresetAvailable(detail.name, d) ? target() : 'preset';
-      case 'home': case 'park': case 'stored': case 'grasp': case 'measure': return '';
+      case 'home': case 'park': case 'enable': return ''; // armd-side motions and torque / gravity-comp enable: a valid descriptor
+      case 'move_to_pose': case 'run_sequence': case 'replay': case 'grasp': case 'measure': return d.caps[kind] ? '' : 'capability';
       case 'cart_mode': return d.family ? '' : 'family';
       case 'move_relative': return d.family === 'so' ? '' : 'family';
       case 'view_frame': return d.family === 'b601' ? '' : 'family';
@@ -105,9 +111,14 @@ const armUi = {
   allows(kind, detail, d) { return !this.why(kind, detail, d); },
 };
 
-// Motion / action routes and the command kind each one is checked as. A route under /motion/ or /action/
-// missing here is refused (fail closed); /motion/stop is never gated.
+// Motion / action routes and the command kind each one is checked as: [kind, targets(body), applies(body)].
+// A route under /motion/ or /action/ missing here is refused (fail closed); /motion/stop is never gated.
+// Torque / arm and gravity-comp are gated only when they enable (disable and leaving gravity comp always pass).
+const armEnables = (b) => !!(b && b.enable === true);
 const ARM_CMD_ROUTES = {
+  '/api/v1/torque': ['enable', null, armEnables],
+  '/api/v1/arm': ['enable', null, armEnables],
+  '/api/v1/mode/gravity_comp': ['enable', null, (b) => !(b && b.enable === false)],
   '/api/v1/motion/servo': ['servo', (b) => b && b.targets],
   '/api/v1/motion/jog': ['jog', (b) => b && b.target_positions],
   '/api/v1/motion/home': ['home'],
@@ -115,9 +126,9 @@ const ARM_CMD_ROUTES = {
   '/api/v1/action/move_relative': ['move_relative'],
   '/api/v1/action/move_to': ['move_to'],
   '/api/v1/action/calib_hover': ['calib_hover'],
-  '/api/v1/action/move_to_pose': ['stored'],
-  '/api/v1/action/run_sequence': ['stored'],
-  '/api/v1/action/replay': ['stored'],
+  '/api/v1/action/move_to_pose': ['move_to_pose'],
+  '/api/v1/action/run_sequence': ['run_sequence'],
+  '/api/v1/action/replay': ['replay'],
   '/api/v1/action/grasp': ['grasp'],
   '/api/v1/action/measure_multiview': ['measure'],
   '/api/v1/action/gripper': ['gripper'],
@@ -141,7 +152,8 @@ function armGate(path, body, ctx) {
   if (typeof path !== 'string' || ARM_UNGATED.has(path)) return null;
   const route = ARM_CMD_ROUTES[path];
   if (!route) return /^\/api\/v1\/(motion|action)\//.test(path) ? armRefusal(path, 'unknown') : null;
-  const [kind, targets] = route;
+  const [kind, targets, applies] = route;
+  if (applies && !applies(body)) return null;
   const why = armUi.why(kind, { ...(ctx || {}), targets: targets ? targets(body) : undefined });
   return why ? armRefusal(kind, why) : null;
 }

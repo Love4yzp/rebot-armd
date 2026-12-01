@@ -133,11 +133,13 @@ fn cartesian(v: &Value, config: &ArmConfig) -> Result<String, String> {
 }
 
 /// The control family a calibration operation runs on: the wizard and hand-eye capture use the B601
-/// client IK model; the built-in Inspect target exists for every Cartesian family.
-fn calibration_family(op: &str, cartesian: &str) -> Result<(), String> {
+/// client IK model. Inspect is built in for client_ik_b601 only; a move_relative arm offers it only
+/// with a named `inspect` preset (the cockpit has no other Inspect target for it).
+fn calibration_family(op: &str, cartesian: &str, presets: &BTreeMap<String, Vec<f64>>) -> Result<(), String> {
     match (op, cartesian) {
         (_, "joint_only") => Err("needs Cartesian control".into()),
         ("wizard" | "hand_eye", c) if c != "client_ik_b601" => Err("needs cartesian client_ik_b601".into()),
+        ("inspect", "move_relative") if !presets.contains_key("inspect") => Err("move_relative needs a preset named 'inspect'".into()),
         _ => Ok(()),
     }
 }
@@ -160,6 +162,12 @@ impl ArmUi {
             match cartesian(v, config) { Ok(m) => ui.cartesian = m, Err(e) => drop(&mut ui, "cartesian", e) }
         }
         let gripper = config.gripper_index().is_some_and(|g| g < config.dof) && config.gripper_policy.is_some();
+        // Presets before calibration: move_relative Inspect needs the `inspect` preset.
+        match o.get("presets").map(|v| v.as_object()) {
+            None => {}
+            Some(None) => drop(&mut ui, "presets", "not an object".into()),
+            Some(Some(p)) => Self::presets(&mut ui, p, config),
+        }
         if let Some(v) = o.get("calibration") {
             match v.as_array() {
                 None => drop(&mut ui, "calibration", "not a list".into()),
@@ -167,7 +175,7 @@ impl ArmUi {
                     for op in ops {
                         match op.as_str() {
                             Some(s) if CALIBRATION_OPS.contains(&s) && ui.calibration.iter().any(|c| c == s) => drop(&mut ui, "calibration", format!("{s} repeats")),
-                            Some(s) if CALIBRATION_OPS.contains(&s) => match calibration_family(s, &ui.cartesian) {
+                            Some(s) if CALIBRATION_OPS.contains(&s) => match calibration_family(s, &ui.cartesian, &ui.presets) {
                                 Ok(()) => ui.calibration.push(s.into()),
                                 Err(e) => drop(&mut ui, &format!("calibration.{s}"), e),
                             },
@@ -176,11 +184,6 @@ impl ArmUi {
                     }
                 }
             }
-        }
-        match o.get("presets").map(|v| v.as_object()) {
-            None => {}
-            Some(None) => drop(&mut ui, "presets", "not an object".into()),
-            Some(Some(p)) => Self::presets(&mut ui, p, config),
         }
         if let Some(v) = o.get("jog_sign") {
             let signs: Option<Vec<i8>> = v.as_array().and_then(|a| a.iter().map(|x| x.as_i64().filter(|x| *x == 1 || *x == -1).map(|x| x as i8)).collect());
@@ -279,9 +282,26 @@ mod tests {
 
     #[test]
     fn wizard_and_hand_eye_need_the_b601_family() {
-        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect", "wizard", "hand_eye"] }));
+        let inspect = json!({ "inspect": [0.0, -0.45, 0.45, 0.95, 0.0, 0.0] });
+        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect", "wizard", "hand_eye"], "presets": inspect }));
         assert_eq!(ui.calibration, ["inspect"]);
         assert_eq!(ui.dropped.len(), 2, "{:?}", ui.dropped);
+    }
+
+    #[test]
+    fn move_relative_inspect_needs_a_named_preset() {
+        // The cockpit offers Inspect on a move_relative arm only through a preset named `inspect`.
+        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect"] }));
+        assert!(ui.calibration.is_empty());
+        assert_eq!(ui.dropped.len(), 1, "{:?}", ui.dropped);
+        assert!(ui.dropped[0].starts_with("calibration.inspect"), "{:?}", ui.dropped);
+        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect"], "presets": { "look": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] } }));
+        assert!(ui.calibration.is_empty() && ui.presets.contains_key("look"));
+        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect"], "presets": { "inspect": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] } }));
+        assert!(ui.dropped.is_empty() && ui.calibration == ["inspect"], "{:?}", ui.dropped);
+        // client_ik_b601 has a built-in Inspect target.
+        let ui = ArmUi::resolve(&ArmConfig::rebot_dm());
+        assert!(ui.presets.is_empty() && ui.calibration.contains(&"inspect".to_string()));
     }
 
     #[test]
@@ -297,12 +317,12 @@ mod tests {
     fn malformed_features_drop_only_themselves() {
         let ui = with(so(), json!({
             "cartesian": "move_relative", "calibration": ["inspect", "inspect", "zap"], "extra": 1,
-            "presets": { "ok": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "short": [0.0], "far": [9.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bad name": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+            "presets": { "inspect": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "ok": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "short": [0.0], "far": [9.0, 0.0, 0.0, 0.0, 0.0, 0.0], "bad name": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
             "model": { "urdf": "../etc/x.urdf", "mesh_manifest": "m.json", "joint_names": ["a", "b", "c", "d", "e"], "tip_link": "t" }
         }));
         assert_eq!(ui.cartesian, "move_relative");
         assert_eq!(ui.calibration, ["inspect"]);
-        assert_eq!(ui.presets.keys().collect::<Vec<_>>(), ["ok"]);
+        assert_eq!(ui.presets.keys().collect::<Vec<_>>(), ["inspect", "ok"]);
         assert!(ui.model.is_none());
         assert_eq!(ui.dropped.len(), 1 + 2 + 3 + 1, "{:?}", ui.dropped);
     }
