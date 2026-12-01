@@ -7,8 +7,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use crate::transport::{DriverClock, Transport, TransportError};
+use crate::transport::{BoundedIoError, DriverClock, Transport, TransportError};
 
 pub struct StartupDeviceLock(File);
 
@@ -142,6 +143,52 @@ pub struct LockedTransport<T> {
 impl<T: Transport> Transport for LockedTransport<T> {
     fn clock(&self) -> Option<std::sync::Arc<dyn DriverClock>> {
         self.transport.clock()
+    }
+
+    fn supports_bounded_io(&self) -> bool {
+        self.transport.supports_bounded_io()
+    }
+
+    fn write_bounded_fenced(
+        &mut self,
+        buf: &[u8],
+        deadline: Instant,
+        pre_write_check: &mut dyn FnMut() -> bool,
+    ) -> Result<(), BoundedIoError> {
+        self.transport.write_bounded_fenced(buf, deadline, pre_write_check)
+    }
+
+    fn read_bounded(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, BoundedIoError> {
+        self.transport.read_bounded(buf, deadline)
+    }
+
+    fn read_bounded_fenced(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Instant,
+        pre_read_check: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, BoundedIoError> {
+        self.transport.read_bounded_fenced(buf, deadline, pre_read_check)
+    }
+
+    fn try_read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, BoundedIoError> {
+        self.transport.try_read_nonblocking(buf)
+    }
+
+    fn tx_wire_budget(&self, len: usize) -> Duration {
+        self.transport.tx_wire_budget(len)
+    }
+
+    fn tx_wire_min_time(&self, len: usize) -> Duration {
+        self.transport.tx_wire_min_time(len)
+    }
+
+    fn tx_outq_bytes(&self) -> Option<usize> {
+        self.transport.tx_outq_bytes()
+    }
+
+    fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {
+        self.transport.clear_input_nonblocking()
     }
 
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {

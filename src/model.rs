@@ -21,6 +21,7 @@ pub use observation::{ArmObservation, CanLinkState, CanObservation};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
+mod feetech_limits; pub use feetech_limits::{FeetechLimitJoint, FeetechLimitRefusal, FeetechServoLimits, FEETECH_POSITION_OUTSIDE_LIMITS};
 mod position_inhibit; pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryNotReadyReason, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};
 
 /// Hardware enable state confirmed by fresh telemetry, not by a successful write.

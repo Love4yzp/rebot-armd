@@ -347,6 +347,7 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
             (None, None) => Value::Null,
         };
         let hardware = json!({
+            "feetech_qualification": pub_cfg.feetech_qualification,
             "can_diagnostics": {
                 "observation": "can.suspected_tx_stall",
                 "recovery": "CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).",

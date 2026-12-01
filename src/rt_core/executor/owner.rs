@@ -256,9 +256,30 @@ pub fn resolve_startup_owner(
     follower: &str,
     config: &crate::model::ArmConfig,
 ) -> Result<ResolvedStartupOwner, String> {
+    resolve_startup_owner_with_feetech_qualification(
+        cli_owner, env_owner, config_owner, follower, config, false,
+    )
+}
+
+/// Resolves startup with an explicit process-level Feetech qualification opt-in.
+pub fn resolve_startup_owner_with_feetech_qualification(
+    cli_owner: Option<&str>,
+    env_owner: Option<&str>,
+    config_owner: Option<&str>,
+    follower: &str,
+    config: &crate::model::ArmConfig,
+    feetech_qualification: bool,
+) -> Result<ResolvedStartupOwner, String> {
     let (requested, source) = RequestedRtOwner::resolve(cli_owner, env_owner, config_owner)?;
-    follower_admission(follower).map_err(FollowerRefusal::into_message)?;
+    follower_admission_with_feetech_qualification(follower, feetech_qualification)
+        .map_err(FollowerRefusal::into_message)?;
     check_executor_profile_eligibility(config)?;
+    if feetech_qualification
+        && matches!(follower, "so-arm100" | "so-arm101")
+        && config.feetech.is_none()
+    {
+        return Err(format!("{follower} requires feetech configuration in profile"));
+    }
     Ok(ResolvedStartupOwner {
         requested,
         source,
@@ -307,9 +328,24 @@ impl FollowerRefusal {
 
 /// Refuse pending and unknown followers before acquiring any startup transport.
 pub fn follower_admission(follower: &str) -> Result<(), FollowerRefusal> {
+    follower_admission_with_feetech_qualification(follower, false)
+}
+
+/// The startup opt-in affects only SO-ARM100/101 with Linux bounded serial I/O.
+pub fn follower_admission_with_feetech_qualification(
+    follower: &str,
+    feetech_qualification: bool,
+) -> Result<(), FollowerRefusal> {
     use AdapterStatus::{Pending, Ready};
     match ADAPTER_STATUS.iter().find(|(name, _)| *name == follower) {
         Some((_, Ready)) => Ok(()),
+        Some(("so-arm100" | "so-arm101", Pending)) if feetech_qualification && cfg!(target_os = "linux") => Ok(()),
+        Some(("so-arm100" | "so-arm101", Pending)) if feetech_qualification => Err(FollowerRefusal::Pending(
+            format!("Follower `{follower}` requires Linux bounded serial I/O for hardware qualification. Nothing was opened or sent to the arm."),
+        )),
+        Some(("so-arm100" | "so-arm101", Pending)) => Err(FollowerRefusal::Pending(
+            format!("Follower `{follower}` cannot start: SO-ARM100/101 support is pending hardware qualification. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device, or explicitly opt in with --feetech-qualification for a hardware qualification run on Linux."),
+        )),
         Some(("fashionstar" | "star-arm102", Pending)) => Err(FollowerRefusal::Pending(
             "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device."
                 .into(),

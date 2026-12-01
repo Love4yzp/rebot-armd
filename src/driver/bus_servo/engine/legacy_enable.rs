@@ -3,7 +3,20 @@
 use super::*;
 
 impl<T: Transport> FeetechArmDriver<T> {
+    pub(super) fn require_rt_for_qualification_write(&self) -> Result<(), ArmDriverError> {
+        // Only RT enable can prove a qualified servo is safe to energize.
+        if self.feetech_qualification {
+            return Err(ArmDriverError::ProtocolStatic(
+                "FEETECH_QUALIFICATION_REQUIRES_RT_OWNER",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn set_torque_legacy(&mut self, enabled: bool) -> Result<(), ArmDriverError> {
+        if enabled {
+            self.require_rt_for_qualification_write()?;
+        }
         self.assert_clock_matches_transport();
         self.invalidate_partial_pos_rx();
         let ids = self.servo_ids.clone();

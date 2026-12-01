@@ -235,8 +235,13 @@ impl ApiError {
 }
 
 impl ApiError {
-    /// `MOTOR_TIMEOUT_UNSET`, `MOTOR_NO_REPLY`, or `ENABLE_FAILED` with a typed J7 `ctrl_mode_readback_mismatch`:
+    /// Typed motor refusals with EEPROM limits, timeout, missing reply, or J7 mode details are
     /// stamped with the request's epoch on REST and WS.
+    pub fn is_typed_enable_refusal(&self) -> bool {
+        self.code.as_deref() == Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS)
+            || self.is_typed_motor_settings_refusal()
+    }
+
     pub fn is_typed_motor_settings_refusal(&self) -> bool {
         match self.code.as_deref() {
             Some("MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY") => true,
@@ -255,9 +260,9 @@ tokio::task_local! {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        // Typed motor-settings refusals carry the request's epoch so clients drop stale ones.
+        // Typed enable refusals carry the request's epoch so clients drop stale ones.
         let epoch_id = if self.code.as_deref() == Some("ARM_NOT_AT_RESTING_POSE")
-            || self.is_typed_motor_settings_refusal()
+            || self.is_typed_enable_refusal()
         {
             REST_REQUEST_EPOCH.try_with(|epoch| *epoch).ok()
         } else {
@@ -523,6 +528,7 @@ pub struct LegacyOnlyRoutes {
 /// Ungated owner status returned by `GET /api/v1/owner/status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerStatusResponse {
+    pub feetech_qualification: bool,
     pub effective_owner: &'static str,
     pub owner_state: &'static str,
     pub owner_reason: &'static str,
@@ -587,6 +593,7 @@ pub async fn get_owner_status(
         SafeHoldReason::StartupEnergized => Some("startup_energized"),
     };
     Json(OwnerStatusResponse {
+        feetech_qualification: supervisor.feetech_qualification(),
         effective_owner: owner_str,
         owner_state: owner_str,
         owner_reason: reason.as_str(),

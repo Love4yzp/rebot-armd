@@ -1113,7 +1113,7 @@ impl ArmSupervisor {
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = self.format_executor_torque_error(&handle, request, code, st, post.as_ref().map_or(&snap.obs, |s| &s.obs));
                             // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
-                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
+                            let epoch_id = if error.is_typed_enable_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         Reply::Terminal {
@@ -1150,7 +1150,7 @@ impl ArmSupervisor {
                             let st = post.as_ref().map(|s| &s.obs.safety_state);
                             let error = self.format_executor_torque_error(&handle, request, code, st, post.as_ref().map_or(&snap.obs, |s| &s.obs));
                             // A typed refusal belongs to the request's epoch, not to one that advanced meanwhile.
-                            let epoch_id = if error.is_typed_motor_settings_refusal() { snap.obs.epoch_id } else { epoch_id };
+                            let epoch_id = if error.is_typed_enable_refusal() { snap.obs.epoch_id } else { epoch_id };
                             return Ok(TorqueWsOutcome::Rejected { error, epoch_id });
                         }
                         _ => {
@@ -1184,6 +1184,15 @@ impl ArmSupervisor {
             c if pi::is_position_inhibit_code(c) => pi::build_observed_position_inhibit_api_error(
                 c, Some(obs), self.hub.prep_env().as_ref().map(|e| &e.config), safety_state_hint,
             ),
+            crate::model::FEETECH_POSITION_OUTSIDE_LIMITS => {
+                let info = handle.broker().lock().ok()
+                    .and_then(|mut broker| broker.take_enable_witness(request))
+                    .and_then(|witness| match witness {
+                        crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info) => Some(info),
+                        _ => None,
+                    });
+                feetech_limits_api_error(info, safety_state_hint)
+            }
             "MOTOR_TIMEOUT_UNSET" => self.format_executor_motor_timeout_unset(handle, request),
             "MOTOR_NO_REPLY" => {
                 let mask = handle.broker().lock().ok()
@@ -1265,5 +1274,106 @@ impl ArmSupervisor {
             .map(|e| e.config.joint_names.clone())
             .unwrap_or_default();
         crate::api::rest::ApiError::motor_timeout_unset(witness, &joint_names)
+    }
+}
+
+fn feetech_limits_api_error(
+    evidence: Option<crate::model::FeetechLimitRefusal>,
+    safety_state_hint: Option<&SafetyState>,
+) -> crate::api::rest::ApiError {
+    let joints: Vec<_> = evidence
+        .iter()
+        .flat_map(|info| info.joints.iter().flatten())
+        .collect();
+    let unreadable_mask = evidence.map_or(0, |info| info.unreadable_mask);
+    let unreadable_joints: Vec<_> = (0..u8::BITS)
+        .filter(|axis| unreadable_mask & (1 << axis) != 0)
+        .map(|axis| axis + 1)
+        .collect();
+    let outside_limits = joints.iter()
+        .filter(|row| {
+            i32::from(row.present) < i32::from(row.min)
+                || i32::from(row.present) > i32::from(row.max)
+        })
+        .map(|row| format!("J{}", row.joint))
+        .collect::<Vec<_>>();
+    let wrong_mode = joints.iter()
+        .filter(|row| row.mode != 0)
+        .map(|row| format!("J{}", row.joint))
+        .collect::<Vec<_>>();
+    let mut repair = Vec::new();
+    if !outside_limits.is_empty() {
+        let names = outside_limits.join(", ");
+        repair.push(format!("Move {names} inside their servo limits by hand with torque off, or recalibrate the servo limits."));
+    }
+    if !wrong_mode.is_empty() {
+        let names = wrong_mode.join(", ");
+        repair.push(format!("Check the servo mode for {names}. Position mode (mode 0) is required."));
+    }
+    if !unreadable_joints.is_empty() {
+        let names = unreadable_joints.iter()
+            .map(|joint| format!("J{joint}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        repair.push(format!("Could not verify servo settings or position for {names}. Check their bus connection, then retry Enable."));
+    }
+    if repair.is_empty() {
+        repair.push("Move the affected joints inside their servo limits by hand with torque off, or recalibrate the servo limits.".into());
+    }
+    let mut error = crate::api::rest::ApiError(
+        axum::http::StatusCode::CONFLICT,
+        repair.join(" "),
+        crate::model::FEETECH_POSITION_OUTSIDE_LIMITS.into(),
+    );
+    error.safety_state = safety_state_hint.map(|s| format!("{s:?}"));
+    error.details = Some(Box::new(serde_json::json!({
+        "joints": joints, "unreadable_joints": unreadable_joints, "recoverable": true
+    })));
+    error
+}
+
+#[cfg(test)]
+mod feetech_limits_api_tests {
+    use super::*;
+    use crate::model::{FeetechLimitJoint, FeetechLimitRefusal};
+
+    #[test]
+    fn feetech_mode_only_refusal_names_joint_and_position_mode() {
+        let mut evidence = FeetechLimitRefusal {
+            joints: Default::default(),
+            unreadable_mask: 0,
+        };
+        evidence.joints[5] = Some(FeetechLimitJoint {
+            joint: std::num::NonZeroU8::new(6).unwrap(),
+            present: 1500,
+            min: 1332,
+            max: 3000,
+            mode: 1,
+        });
+        let error = feetech_limits_api_error(Some(evidence), Some(&SafetyState::Idle));
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.code.as_deref(), Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS));
+        assert_eq!(
+            error.message,
+            "Check the servo mode for J6. Position mode (mode 0) is required."
+        );
+        let details = error.details.unwrap();
+        assert_eq!(details["joints"][0]["joint"], 6);
+        assert_eq!(details["joints"][0]["mode"], 1);
+        assert_eq!(details["recoverable"], true);
+    }
+
+    #[test]
+    fn feetech_read_failure_refusal_names_unreadable_joints() {
+        let evidence = FeetechLimitRefusal {
+            joints: Default::default(),
+            unreadable_mask: 0b10_0010,
+        };
+        let error = feetech_limits_api_error(Some(evidence), None);
+        assert_eq!(
+            error.message,
+            "Could not verify servo settings or position for J2, J6. Check their bus connection, then retry Enable."
+        );
+        assert_eq!(error.details.unwrap()["unreadable_joints"], serde_json::json!([2, 6]));
     }
 }

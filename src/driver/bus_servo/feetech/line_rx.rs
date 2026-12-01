@@ -146,6 +146,7 @@ impl<T: Transport> Line<T> {
                 return Err(BoundedIoError::TransportFault("FEETECH_INVALID_RX_LENGTH"));
             }
             timed_read_expired = false;
+            self.last_rx_at = self.clock_now();
             self.input_len += read;
             self.read_bytes += read;
         }
@@ -239,6 +240,7 @@ impl<T: Transport> Line<T> {
             }
             timed_read_expired = false;
             let rx_now = self.clock_now();
+            self.last_rx_at = rx_now;
             self.input_len += read;
             self.read_bytes += read;
             if rx_now > cutoff {

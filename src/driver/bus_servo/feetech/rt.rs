@@ -22,6 +22,8 @@ use super::torque_sequence::TorqueSequence;
 
 mod disable_write;
 mod release_adapter;
+mod qualification_enable;
+use qualification_enable::{EnableSurvey, QUALIFICATION_ENABLE_WINDOW};
 
 const MAX_TX: u16 = 3;
 const MAX_RX: u16 = 64;
@@ -88,9 +90,10 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pose_owed: bool,
     pub(in crate::driver::bus_servo) enable_dispatched: bool,
     transition: Option<Transition>,
+    enable_survey: Option<EnableSurvey>,
     #[cfg(test)]
     recovery_test_inhibit_mask: u64,
-    finished: Option<TorqueOutcome>,
+    finished: Option<Result<TorqueOutcome, crate::model::FeetechLimitRefusal>>,
     pub(super) release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
@@ -118,6 +121,7 @@ impl FeetechRt {
             pose_owed: true,
             enable_dispatched: false,
             transition: None,
+            enable_survey: None,
             #[cfg(test)]
             recovery_test_inhibit_mask: 0,
             finished: None,
@@ -210,6 +214,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt_cancel_read();
             self.rt.transition = None;
             self.rt.finished = None;
+            self.rt.enable_survey = None;
         }
     }
     pub(in crate::driver::bus_servo) fn rt_disarmed(&self) -> bool {
@@ -377,6 +382,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         park: Option<(Option<u64>, Option<u64>)>,
         recovery: Option<RecoveryPreseedAuthorization>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.feetech_qualification && disable.is_none() {
+            self.feetech_limits_verified_for_goals = false;
+        }
         let staged_disable_authority = if matches!(disable, Some(DisableKind::DisableRequested { .. })) {
             self.rt.disable_authority.take()
         } else {
@@ -412,7 +420,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             None
         };
-        let mut expires = now + TORQUE_WINDOW;
+        let mut expires = now + if self.feetech_qualification && disable.is_none() {
+            QUALIFICATION_ENABLE_WINDOW
+        } else {
+            TORQUE_WINDOW
+        };
         let phase = if let Some(DisableKind::DisableRequested { started_at }) = disable {
             expires = requested_ctx.map_or(started_at, |c| c.attempt_started_at)
                 + STOPPED_DISABLE_REQUEST_LIFETIME;
@@ -429,7 +441,15 @@ impl<T: Transport> FeetechArmDriver<T> {
             if recovery.is_none() && self.position_inhibit_mask() != 0 {
                 return Err(ArmDriverError::ProtocolStatic(crate::model::FEETECH_POSITION_INHIBITED_CODE));
             }
-            if !self.config.calibrated || !self.is_feedback_valid() || self.has_hardware_fault() {
+            if self.feetech_qualification && !self.feetech_qualification_startup_verified {
+                return Err(ArmDriverError::FeetechPositionOutsideLimits(
+                    EnableSurvey::new().expired(self.axis_mask() as u8),
+                ));
+            }
+            if !self.config.calibrated
+                || (!self.feetech_qualification && !self.is_feedback_valid())
+                || self.has_hardware_fault()
+            {
                 return Err(ArmDriverError::ProtocolStatic(
                     "FEETECH_ENABLE_POSE_UNVERIFIED",
                 ));
@@ -459,10 +479,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.rt_cancel_read();
         let mask = self.axis_mask();
-        if recovery.is_none() {
+        if recovery.is_none() && (!self.feetech_qualification || disable.is_some()) {
             self.rt.sequence.invalidate(mask);
         }
         self.rt.finished = None;
+        self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(EnableSurvey::new);
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
         } else {
@@ -503,7 +524,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let polled_requested_ctx = self.rt.transition.and_then(|job| job.requested_ctx);
         if polled_requested_ctx.is_none() {
             if let Some(outcome) = self.rt.finished.take() {
-                return Ok(TorqueProgress::Done(outcome));
+                return outcome.map(TorqueProgress::Done).map_err(ArmDriverError::FeetechPositionOutsideLimits);
             }
         }
         let cutoff = self.tx_release_deadline;
@@ -521,7 +542,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
             }
         } else if let Some(outcome) = self.rt.finished.take() {
-            return Ok(TorqueProgress::Done(outcome));
+            return outcome.map(TorqueProgress::Done).map_err(ArmDriverError::FeetechPositionOutsideLimits);
         }
         if self.rt.transition.is_some_and(Transition::protective) {
             self.rt_protective(deadline)?;
@@ -559,6 +580,15 @@ impl<T: Transport> FeetechArmDriver<T> {
         if confirmed || expired {
             self.rt_cancel_read();
             self.rt.transition = None;
+            let survey = self.rt.enable_survey.take();
+            if let Some(survey) = &survey {
+                if now >= job.expires && matches!(job.phase, Phase::Preseed) {
+                    self.feetech_limits.fill(None);
+                    self.feetech_limits_verified_for_goals = false;
+                    self.rt.finished = Some(Err(survey.expired(job.mask as u8)));
+                    return;
+                }
+            }
             let outcome = if confirmed {
                 TorqueOutcome::Confirmed
             } else {
@@ -567,13 +597,14 @@ impl<T: Transport> FeetechArmDriver<T> {
             if let Some(ctx) = job.requested_ctx {
                 self.rt.disable_keys.record_terminal(ctx, outcome);
             } else {
-                self.rt.finished = Some(outcome);
+                self.rt.finished = Some(Ok(outcome));
             }
             if confirmed {
                 self.torque_enable_commanded = job.disable.is_none();
                 self.rt.enable_dispatched = job.disable.is_none();
                 self.disable_dispatched_mask = 0;
                 if job.disable.is_none() {
+                    self.feetech_limits_verified_for_goals = survey.is_some();
                     if let Some(recovery) = job.recovery {
                         if self.position_inhibit_mask() == recovery.inhibit_mask {
                             self.rt.authority.clear_inhibits(recovery.inhibit_mask);
@@ -814,26 +845,39 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
-        if !self.is_feedback_valid() || self.has_hardware_fault() {
-            return Err(ArmDriverError::ProtocolStatic(
-                "FEETECH_ENABLE_POSE_UNVERIFIED",
-            ));
+        let (positions, pose_deadline) = if self.feetech_qualification {
+            if self.rt.schedule.enabled()
+                && self.rt.schedule.claim(self.clock_now(), super::schedule::Lane::Transition).is_none()
+            {
+                return Ok(());
+            }
+            let Some(preseed) = self.qualification_preseed(job).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
+                return Ok(());
+            };
+            for (axis, &(_, raw)) in preseed.0[..self.servo_ids.len()].iter().enumerate() {
+                let calibration = self.config.joints.get(axis).ok_or(
+                    ArmDriverError::ProtocolStatic("FEETECH_CALIBRATION_MISSING"),
+                )?;
+                self.rt_position(axis, calibration.steps_to_rad(i32::from(raw)))?;
+            }
+            preseed
+        } else {
+            if !self.is_feedback_valid() {
+                return Err(ArmDriverError::ProtocolStatic("FEETECH_ENABLE_POSE_UNVERIFIED"));
+            }
+            let mut positions = [(0, 0); MAX_DOF];
+            for (axis, (id, raw)) in positions.iter_mut().enumerate().take(self.servo_ids.len()) {
+                *id = self.servo_ids[axis];
+                *raw = self.rt_position(axis, self.cached_states[axis].position)?;
+            }
+            let deadline = self.last_feedback_instant.iter().flatten().copied().min()
+                .map(|at| at + TORQUE_FRESH)
+                .ok_or(ArmDriverError::ProtocolStatic("FEETECH_ENABLE_POSE_UNVERIFIED"))?;
+            (positions, deadline)
+        };
+        if self.has_hardware_fault() {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_ENABLE_POSE_UNVERIFIED"));
         }
-        let mut positions = [(0, 0); MAX_DOF];
-        for (axis, (id, raw)) in positions.iter_mut().enumerate().take(self.servo_ids.len()) {
-            *id = self.servo_ids[axis];
-            *raw = self.rt_position(axis, self.cached_states[axis].position)?;
-        }
-        let pose_deadline = self
-            .last_feedback_instant
-            .iter()
-            .flatten()
-            .copied()
-            .min()
-            .map(|at| at + TORQUE_FRESH)
-            .ok_or(ArmDriverError::ProtocolStatic(
-                "FEETECH_ENABLE_POSE_UNVERIFIED",
-            ))?;
         let mut fence = job.fence;
         let mut deadline = pose_deadline.min(job.expires);
         if let Some(authorization) = job.recovery {
@@ -859,10 +903,17 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.rt
                     .legacy_goal_proof
                     .fill(LegacyGoalProof::Unverified);
+                // Retain the qualified survey through readback only when the preseed
+                // write was proven. Readback alone cannot redeem a short preseed write.
+                if matches!(tx, Tx::Unproven { .. }) {
+                    self.rt.enable_survey = None;
+                }
                 self.rt.enable_dispatched = true;
                 self.torque_enable_commanded = true;
                 self.disable_dispatched_mask = 0;
-                if matches!(tx, Tx::Proven { .. }) {
+                // Qualification never retries preseed after a possible write.
+                // A later pose refusal is only a zero-write result before this point.
+                if self.feetech_qualification || matches!(tx, Tx::Proven { .. }) {
                     self.rt.transition = Some(Transition {
                         phase: Phase::Verify,
                         ..job
@@ -897,6 +948,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         mask: u64,
         fence: TxFence,
     ) -> Result<Tx, ArmDriverError> {
+        if class == TxClass::TorqueOn {
+            self.check_feetech_goal_range(positions)?;
+        } else {
+            self.check_feetech_goal(positions)?;
+        }
         let mut packet = std::mem::take(&mut self.hold_sync_pkt_buf);
         let built = feetech::write_sync_write_positions_into(positions, &mut packet);
         let tx = match built {
@@ -952,6 +1008,22 @@ impl<T: Transport> FeetechArmDriver<T> {
                 actual: targets.len(),
             });
         }
+        if self.feetech_qualification && !self.feetech_limits_verified_for_goals {
+            // A refused re-enable may leave existing torque on. Without a
+            // verified limit snapshot, withhold goals while keeping readback
+            // and another Enable available.
+            let mut report = HoldPassReport::empty(self.servo_ids.len());
+            let pending = requested & self.axis_mask();
+            for (axis, status) in report.joint_status[..report.dof].iter_mut().enumerate() {
+                if pending & (1 << axis) != 0 {
+                    *status = JointHoldStatus::UnheldNoVerifiedMode;
+                }
+            }
+            if pending != 0 {
+                report.outcome = TxBatchOutcome::Deferred { pending: pending.count_ones() as usize };
+            }
+            return Ok(report);
+        }
         if self.rt.schedule.enabled() {
             return self.rt_scheduled_output(requested, targets, hold);
         }
@@ -959,7 +1031,8 @@ impl<T: Transport> FeetechArmDriver<T> {
         let excluded = self
             .rt
             .transition
-            .filter(|job| job.protective() || matches!(job.phase, Phase::Verify))
+            .filter(|job| job.protective() || matches!(job.phase, Phase::Verify)
+                || (self.feetech_qualification && matches!(job.phase, Phase::Preseed)))
             .map_or(0, |job| job.mask)
             | self.disable_dispatched_mask;
         let intended = requested & self.axis_mask() & !excluded;
@@ -1195,3 +1268,6 @@ fn serial_io(err: BoundedIoError) -> ArmDriverError {
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod qualification_tests;

@@ -187,7 +187,8 @@ pub struct SupervisorInner {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) shadow_enable_op_id: u64,
     /// Inline per-joint measured-position hold state (zero alloc on RT).
-    pub(crate) measured_hold: driver_transitions::MeasuredHoldTracker,
+    /// Keeps the per-joint hold and enable-refusal records out of by-value supervisor frames.
+    pub(crate) measured_hold: Box<driver_transitions::MeasuredHoldTracker>,
     /// Inline owner-held driver snapshot refreshed whenever the owner already holds the driver
     /// lock so stopped-hold capture and MIT stopped-hold preparation never re-lock `self.driver`
     /// or allocate (Rule R1).
@@ -690,6 +691,7 @@ pub struct SupervisorInner {
     )>,
     /// Retired `ZeroCheckPersistContext` payloads waiting for off-thread drop (never dropped on RT).
     pub(crate) retired_zero_check_ctx: std::collections::VecDeque<Box<ZeroCheckPersistContext>>,
+    pub(crate) feetech_qualification: bool,
     /// Whether operator auth is enforced (exposed in GET /api/v1/safety/describe).
     pub operator_auth_enforced: bool,
     /// Path to persisted tool commissioning confirmations (`tool_commissioning.json`).

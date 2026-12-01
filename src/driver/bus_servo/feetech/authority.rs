@@ -738,6 +738,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if mask == 0 {
             return Ok(0);
         }
+        self.check_feetech_goal(&positions[..count])?;
         let class = if hold { TxClass::Hold } else { TxClass::Motion };
         let mut packet = std::mem::take(&mut self.hold_sync_pkt_buf);
         let built = crate::protocol::feetech::write_sync_write_positions_into(

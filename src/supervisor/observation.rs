@@ -774,8 +774,17 @@ impl SupervisorInner {
         } else {
             None
         };
+        out.feetech_qualification = self.feetech_qualification;
+        if !out.feetech_qualification || self.driver.is_none() {
+            out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
+        }
         let (driver_capabilities, can) = self.read_driver_for_tick()
-            .map(|drv| (drv.capabilities(), drv.can_observation()))
+            .map(|drv| {
+                if out.feetech_qualification {
+                    out.set_feetech_servo_limits(&drv.feetech_servo_limits());
+                }
+                (drv.capabilities(), drv.can_observation())
+            })
             .unwrap_or_default();
         out.timestamp = timestamp;
         out.positions.clone_from(&self.measured_positions);

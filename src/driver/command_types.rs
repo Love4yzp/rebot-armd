@@ -474,6 +474,9 @@ pub enum ArmDriverError {
     #[error("Protocol error: {0}")]
     ProtocolStatic(&'static str),
 
+    #[error("{0}")]
+    FeetechPositionOutsideLimits(crate::model::FeetechLimitRefusal),
+
     #[error("Protocol error: ambiguous duplicate 1-byte register reply from servo {0}")]
     AmbiguousDuplicateReply(u8),
 

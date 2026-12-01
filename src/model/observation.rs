@@ -26,6 +26,26 @@ impl CanLinkState {
     }
 }
 
+type FeetechLimitSnapshot = [Option<super::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF];
+
+/// Storage kept in the observation slot while the EEPROM survey is unavailable.
+#[derive(Debug, Default)]
+struct FeetechLimitSpare(Option<Box<FeetechLimitSnapshot>>);
+
+impl PartialEq for FeetechLimitSpare {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Clone for FeetechLimitSpare {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+
+    fn clone_from(&mut self, _source: &Self) {}
+}
+
 /// Full arm telemetry / observation
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ArmObservation {
@@ -33,6 +53,13 @@ pub struct ArmObservation {
     pub safe_hold: Option<SafeHoldObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can: Option<CanObservation>,
+    #[serde(default)]
+    pub feetech_qualification: bool,
+    /// EEPROM settings in profile joint order, with unused axis slots empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feetech_servo_limits: Option<Box<FeetechLimitSnapshot>>,
+    #[serde(skip)]
+    feetech_limit_spare: FeetechLimitSpare,
     pub timestamp: f64,
     pub positions: Vec<f32>,
     pub velocities: Vec<f32>,
@@ -163,6 +190,9 @@ impl ArmObservation {
         Self {
             safe_hold: None,
             can: None,
+            feetech_qualification: false,
+            feetech_servo_limits: None,
+            feetech_limit_spare: FeetechLimitSpare::default(),
             timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
@@ -194,6 +224,11 @@ impl ArmObservation {
     /// `SafetyTextSpare::clone` intentionally returns an empty `String`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn ensure_rt_safety_text_spare(&mut self) {
+        if self.feetech_qualification && self.feetech_servo_limits.is_none() {
+            self.feetech_limit_spare
+                .0
+                .get_or_insert_with(|| Box::new([None; crate::rt_core::mailbox::MAX_DOF]));
+        }
         let needed = crate::safety::SAFETY_LOG_TEXT_CAPACITY;
         match &mut self.safety_state {
             SafetyState::Fault(crate::safety::FaultReason::Other(s))
@@ -217,6 +252,20 @@ impl ArmObservation {
         if self.workspace_violation.is_none() && self.workspace_violation_spare.0.is_none() {
             self.workspace_violation_spare.0 =
                 Some(crate::kinematics::WorkspaceViolationDetail::preallocated_rt());
+        }
+    }
+
+    pub(crate) fn set_feetech_servo_limits(&mut self, limits: &FeetechLimitSnapshot) {
+        if limits.iter().any(Option::is_some) {
+            let storage = self.feetech_servo_limits.get_or_insert_with(|| {
+                self.feetech_limit_spare
+                    .0
+                    .take()
+                    .unwrap_or_else(|| Box::new(*limits))
+            });
+            **storage = *limits;
+        } else if let Some(storage) = self.feetech_servo_limits.take() {
+            self.feetech_limit_spare.0 = Some(storage);
         }
     }
 
@@ -315,4 +364,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

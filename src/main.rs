@@ -422,8 +422,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     validate_test_fail_executor_startup(cli.test_fail_executor_startup, follower)?;
+    let feetech_qualification = matches!(follower, "so-arm100" | "so-arm101")
+        && (cli.feetech_qualification
+            || std::env::var_os("ARMD_FEETECH_QUALIFICATION").is_some_and(|value| value == "1"));
     use armd::rt_core::executor::FollowerRefusal;
-    match armd::rt_core::executor::follower_admission(follower) {
+    match armd::rt_core::executor::follower_admission_with_feetech_qualification(follower, feetech_qualification) {
         Ok(()) => {}
         Err(FollowerRefusal::Unknown(message)) => return Err(message.into()),
         Err(FollowerRefusal::Pending(message)) => {
@@ -434,13 +437,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config, loaded_profile_path) =
         resolve_follower_config_with_path(follower, cli.config.as_deref())?;
     let mut config = apply_cli_tool(config, cli.tool.as_deref())?;
-    let resolved_owner = armd::rt_core::executor::resolve_startup_owner(
+    let resolved_owner = armd::rt_core::executor::resolve_startup_owner_with_feetech_qualification(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
         follower,
         &config,
+        feetech_qualification,
     )?;
+    if feetech_qualification {
+        warn!("Feetech hardware qualification enabled for {follower}");
+    }
     let mut source = config_rt_owner.map(|(_, source)| source).unwrap_or_else(|| {
         armd::rt_core::executor::StartupOwnerSource {
             source: resolved_owner.source,
@@ -553,7 +560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let damiao_tx_budget = config.damiao_tx_budget();
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let expected_timeout_counts = config.expected_timeout_counts.clone();
-    let supervisor = Arc::new(ArmSupervisor::new(config));
+    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(config, feetech_qualification));
     if let Some(workers) = workers.as_mut() {
         supervisor.reserve_executor_drop_worker(workers);
     }
@@ -700,6 +707,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         #[cfg(not(target_os = "linux"))]
                         return Err(format!("{follower} requires Linux SocketCAN").into());
+                    }
+                    #[cfg(target_os = "linux")]
+                    "so-arm100" | "so-arm101" => {
+                        let cfg = feetech_config.ok_or_else(|| format!("{follower} requires feetech configuration in profile"))?;
+                        let port = resolved_hw_device.as_deref().ok_or_else(|| format!("No device resolved for {follower}"))?;
+                        let lock = armd::rt_core::executor::StartupDeviceLock::serial(port)
+                            .map_err(|err| format!("Cannot acquire Feetech serial device {port}: {err}"))?;
+                        let transport = lock.open(|| armd::transport::SerialTransport::open_default(port, 1_000_000))?;
+                        let driver = armd::driver::FeetechArmDriver::new(transport, (1..=6).collect())
+                            .with_port_name(port)
+                            .with_config(cfg)
+                            .with_feetech_qualification();
+                        supervisor.try_mount_startup_driver(Box::new(driver)).await?;
+                        info!("Mounted {follower} on {port}");
                     }
                     #[cfg(unix)]
                     "sim" => {

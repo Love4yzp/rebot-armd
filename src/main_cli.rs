@@ -16,6 +16,7 @@ struct CliArgs {
     operator_pin: Option<String>,
     operator_pin_file: Option<String>,
     no_operator_auth: bool,
+    feetech_qualification: bool,
     test_fail_executor_startup: bool,
 }
 
@@ -50,6 +51,7 @@ where
                 --operator-pin <PIN>         operator unlock PIN (or ARMD_OPERATOR_PIN; enforces operator auth)\n\
                 --operator-pin-file <PATH>   path to write generated PIN with 0600 permissions (or ARMD_OPERATOR_PIN_FILE; default /userdata/rebot-teleop/operator.pin)\n\
                 --no-operator-auth           disable operator auth (unsafe on real hardware; mock/sim default is disabled)\n\
+                --feetech-qualification     enable SO-ARM100/101 hardware qualification on Linux (or ARMD_FEETECH_QUALIFICATION=1)\n\
                 --test-fail-executor-startup ATTENDED TEST ONLY: fail the RT executor's control-thread spawn before locking or opening the hardware device (rebot-dm with owner executor only; never in a service config)\n\
                 --help                       Print help\n\n\
                 Leader-following is not implemented. Hardware failures never fall back to mock.");
@@ -66,6 +68,10 @@ where
         }
         if arg == "--no-operator-auth" {
             cli.no_operator_auth = true;
+            continue;
+        }
+        if arg == "--feetech-qualification" {
+            cli.feetech_qualification = true;
             continue;
         }
         if !matches!(

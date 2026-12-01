@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use armd::auth::OperatorGrant;
 use armd::driver::rt_contract::{
-    AxisIsolationState, AxisPositionInhibit, ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo,
+    AxisIsolationState, AxisPositionInhibit, AxisProbe, ExemptTxBound, ExemptTxClass, IoUnit, ProbeReport, ReleaseIo,
     RecoveryPreseedAuthorization, ReleaseIoUsed, ReleaseSchedule, RtAdmissionMetrics, RtDriverExt,
     RtIoBounds, StopOutput, TorqueEvidence, TorqueReg,
 };
@@ -14,13 +14,14 @@ use armd::driver::{
     TxBatchOutcome,
 };
 use armd::model::{
-    ArmConfig, IsolatedAxisRecord, JointState, PositionInhibitReason,
+    ArmConfig, FeetechLimitJoint, FeetechLimitRefusal, IsolatedAxisRecord, JointState, PositionInhibitReason,
     PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation,
-    GoalWriteOverrunMetrics, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE,
+    GoalWriteOverrunMetrics, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE, FEETECH_POSITION_OUTSIDE_LIMITS,
 };
+use armd::rt_core::executor::ExecutorConfig;
 use armd::rt_core::mailbox::MAX_DOF;
 use armd::rt_core::requests::lease::{
-    map_torque_code_to_api_error, ConnectionHandle, OwnerAuthPolicy, TorqueWsOutcome,
+    map_torque_code_to_api_error, ConnectionHandle, LeaseOutcome, OwnerAuthPolicy, TorqueWsOutcome,
 };
 use armd::rt_core::safe_hold::{SafeHoldBuffers, SafeHoldControl};
 use armd::safety::SafetyState;
@@ -48,6 +49,7 @@ struct ProducerState {
     preseed_pending: bool,
     recovery_authorization: Option<RecoveryPreseedAuthorization>,
     preseed_writes: usize,
+    limit_refusal: Option<FeetechLimitRefusal>,
     hold_writes: Vec<(u64, f32)>,
     preseed_egress_err: Option<&'static str>,
     enable_on_reads_after_tx: u8,
@@ -63,7 +65,7 @@ impl ProducerState {
             inhibits: vec![None; dof], isolated: vec![None; dof], admission_metrics: None,
             evidence: vec![TorqueEvidence::UNKNOWN; dof], begin_torque_calls: 0, clear_calls: 0,
             defer_preseed: false, preseed_pending: false, recovery_authorization: None, preseed_writes: 0, hold_writes: Vec::new(),
-            preseed_egress_err: None, enable_on_reads_after_tx: 2, tx_seq: 1,
+            limit_refusal: None, preseed_egress_err: None, enable_on_reads_after_tx: 2, tx_seq: 1,
         }
     }
 
@@ -210,6 +212,9 @@ impl ArmDriver for TestLatchProducer {
         let now = self.clock.now();
         let mut s = self.state.lock().unwrap();
         s.begin_torque_calls += 1;
+        if let (true, Some(refusal)) = (enable, s.limit_refusal) {
+            return Err(ArmDriverError::FeetechPositionOutsideLimits(refusal));
+        }
         if enable && s.defer_preseed {
             s.preseed_pending = true;
             return Ok(TorqueProgress::Pending { wake: now });
@@ -248,6 +253,20 @@ impl ArmDriver for TestLatchProducer {
 }
 
 impl RtDriverExt for TestLatchProducer {
+    fn startup_probe(&mut self, _: Instant, axes: &mut [AxisProbe]) -> ProbeReport {
+        let state = self.state.lock().unwrap();
+        if state.disarmed_confirmed {
+            axes.fill(AxisProbe::Answered {
+                torque: TorqueReg::Off,
+                fault: None,
+                mode: None,
+                position_fresh: state.feedback_valid,
+                at: self.clock.now(),
+            });
+        }
+        ProbeReport::PASSIVE
+    }
+
     fn supports_position_inhibits(&self) -> bool { true }
 
     fn supports_feetech_release_schedule(&self) -> bool { true }
@@ -359,6 +378,67 @@ fn production_feetech_rt_admission_remains_refused() {
     let driver = FeetechArmDriver::new(MockTransport::new(), vec![1, 2, 3, 4, 5, 6]);
     assert!(driver.supports_rt_executor().is_err());
     assert!(driver.qualify_rt_executor().is_err());
+}
+
+#[tokio::test]
+async fn executor_enable_limit_refusal_keeps_idle_and_preserves_per_request_witness() {
+    let (driver, state, _) = TestLatchProducer::new(6);
+    state.lock().unwrap().set_disarmed(RestPoseGateStatus::Confirmed);
+    let sup = Arc::new(ArmSupervisor::new(six_dof_config()));
+    sup.try_set_driver(Box::new(driver)).await.unwrap();
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .unwrap();
+    let conn = sup.try_claim_ws_slot().unwrap();
+    sup.register_ws_connection_for_slot(conn.id()).await.unwrap();
+    let LeaseOutcome::Granted { generation, .. } =
+        sup.acquire_lease_ws(conn, "feetech-qualification", 1).await.unwrap()
+    else {
+        panic!("expected lease grant");
+    };
+    let epoch = sup.observation().await.unwrap().epoch_id;
+
+    for (req_id, joint, present, min, max) in [(1, 2, 800, 856, 3900), (2, 6, 320, 1332, 2048)] {
+        let mut joints = [None; MAX_DOF];
+        joints[usize::from(joint) - 1] = Some(FeetechLimitJoint { joint: std::num::NonZeroU8::new(joint).unwrap(), present, min, max, mode: 0 });
+        {
+            let mut state = state.lock().unwrap();
+            // The startup survey classified the driver as off. Periodic proof
+            // can still be unavailable when the first Enable is rejected.
+            state.disarmed_confirmed = req_id == 2;
+            state.limit_refusal = Some(FeetechLimitRefusal { joints, unreadable_mask: 0 });
+        }
+        let outcome = sup.torque_ws(
+            conn, generation, Some(epoch), true, req_id, Ok(true),
+            OwnerAuthPolicy::None, OperatorGrant::unenforced(), sup.capture_admission_stamp(),
+        ).await.unwrap();
+        let TorqueWsOutcome::Rejected { error, epoch_id } = outcome else {
+            panic!("expected typed Enable refusal, got {outcome:?}");
+        };
+        assert_eq!(epoch_id, epoch);
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.code.as_deref(), Some(FEETECH_POSITION_OUTSIDE_LIMITS));
+        assert_eq!(
+            *error.details.expect("structured Feetech limits"),
+            serde_json::json!({
+                "recoverable": true,
+                "joints": [{"joint": joint, "present": present, "min": min, "max": max, "mode": 0}],
+                "unreadable_joints": [],
+            }),
+        );
+        let obs = sup.observation().await.unwrap();
+        assert_eq!(obs.safety_state, SafetyState::Idle);
+        assert!(!obs.is_torqued);
+    }
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(state.begin_torque_calls, 2);
+        assert_eq!(state.preseed_writes, 0);
+        assert!(state.hold_writes.is_empty());
+        assert!(state.disarmed_confirmed);
+    }
+    handle.stop_and_join();
 }
 
 #[test]

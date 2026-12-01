@@ -494,7 +494,7 @@ pub const UNVERIFIED_MODE_READBACK_TIMEOUT: Duration = Duration::from_millis(200
 /// a counted warning and latching a non-recoverable [`FaultCode::HardwareFault`].
 pub const STOPPED_HOLD_CONTENTION_ESCALATE_SKIPS: u32 = 25;
 
-/// Inline per-joint measured-position hold state (0 heap allocations on RT).
+/// Per-joint measured-position hold state allocated at supervisor setup.
 #[derive(Debug, Clone, Copy)]
 pub struct MeasuredHoldTracker {
     /// Fixed captured target position per joint while feedback stays fresh (<= 100 ms).
@@ -524,6 +524,7 @@ pub struct MeasuredHoldTracker {
     pub enable_failed_cause: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
     /// Joint mask for the current request's zero-frame `MOTOR_NO_REPLY` witness.
     pub(super) pending_motor_no_reply: Option<u32>,
+    pub(super) pending_feetech_limit_refusal: Option<crate::model::FeetechLimitRefusal>,
     /// Fixed-size zero-alloc slot for a typed `CtrlModeReadbackMismatch` witness on `ENABLE_FAILED`.
     pub pending_ctrl_mode_mismatch: Option<crate::driver::CtrlModeReadbackMismatchInfo>,
     /// Consecutive stopped-hold TX ticks skipped due to `driver.try_lock()` contention.
@@ -547,6 +548,7 @@ impl MeasuredHoldTracker {
             joint_status: [crate::driver::JointHoldStatus::SkippedOff; crate::rt_core::mailbox::MAX_DOF],
             enable_failed_cause: crate::safety::BoundedText::empty(),
             pending_motor_no_reply: None,
+            pending_feetech_limit_refusal: None,
             pending_ctrl_mode_mismatch: None,
             consecutive_lock_contended: 0,
             lock_contended_escalated: false,
@@ -566,6 +568,7 @@ impl MeasuredHoldTracker {
         self.joint_status.fill(crate::driver::JointHoldStatus::SkippedOff);
         self.enable_failed_cause = crate::safety::BoundedText::empty();
         self.pending_motor_no_reply = None;
+        self.pending_feetech_limit_refusal = None;
         self.pending_ctrl_mode_mismatch = None;
         self.consecutive_lock_contended = 0;
         self.lock_contended_escalated = false;
@@ -1048,6 +1051,8 @@ pub struct EnableReducer {
     pub phase: EnableReducerPhase,
     pub was_torqued: bool,
     pub prev_gripper_cmd: Option<f32>,
+    pub(crate) before_enable: (EnableLifecycle, TorqueIntent),
+    pub(crate) start_stop_gen: u64,
     pub authority: Option<EnableAuthority>,
     pub budgeted: bool,
     /// True iff this exact enable admission passed MIT qualification (sync `mit_gate` on legacy

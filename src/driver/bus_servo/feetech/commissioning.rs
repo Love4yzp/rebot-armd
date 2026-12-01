@@ -334,6 +334,9 @@ impl<T: Transport> FeetechArmDriver<T> {
     /// Configure EEPROM and RAM registers for all servos based on `FeetechConfig`.
     pub fn configure_servos(&mut self) -> Result<(), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.feetech_qualification {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_QUALIFICATION_READ_ONLY"));
+        }
         if self.rt.active {
             return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
         }

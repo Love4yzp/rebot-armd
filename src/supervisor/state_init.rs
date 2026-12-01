@@ -119,7 +119,7 @@ impl SupervisorInner {
             torque_shadow,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_enable_op_id: 0,
-            measured_hold: driver_transitions::MeasuredHoldTracker::new(dof),
+            measured_hold: Box::new(driver_transitions::MeasuredHoldTracker::new(dof)),
             owner_driver_snapshot: driver_transitions::OwnerDriverSnapshot::new(dof),
             background_disable_retry: None,
             last_disable_attempt: None,
@@ -383,6 +383,7 @@ impl SupervisorInner {
             #[cfg(feature = "policy-runtime")]
             pending_policy_qual_persist: None,
             retired_zero_check_ctx: std::collections::VecDeque::with_capacity(4),
+            feetech_qualification: false,
             operator_auth_enforced: false,
             tool_commissioning_path: None,
             tool_commissioning_confirmed_at: None,
