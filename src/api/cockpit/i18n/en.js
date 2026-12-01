@@ -234,6 +234,7 @@ I18N.en = {
   'fc.J7_FEEDBACK_STALE': 'Gripper (J7) position-force feedback stale', 'fc.J7_FEEDBACK_STALE.do': 'Wait for fresh J7 feedback, then clear the fault (the jaw is frozen at its last fresh position meanwhile)',
   'fc.HARDWARE_FAULT': 'A motor reported a hardware fault', 'fc.HARDWARE_FAULT.do': 'Check motor power and LEDs; contact support if it repeats',
   'fc.ENABLE_FAILED': 'Motors failed to enable', 'fc.ENABLE_FAILED.do': 'Check the power supply and the E-stop switch',
+  'fc.ENABLE_FAILED.joints': 'Motors failed to enable: {j}', 'fm.fault.generic': 'see technical details',
   'fc.SERVO_NO_BRAKE': 'A joint could not stop before its limit', 'fc.SERVO_NO_BRAKE.do': 'Afterwards use a lower speed',
   'fc.HANDOVER_UNSETTLED': 'Arm did not settle after a handover', 'fc.HANDOVER_UNSETTLED.do': 'Wait until the arm is completely still',
   'fc.GRAVITY_COMP_FAILED': 'Hand-guiding mode switch failed', 'fc.GRAVITY_COMP_FAILED.do': 'Support the arm with your hand',

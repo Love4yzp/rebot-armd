@@ -1026,7 +1026,8 @@ function estopPinSync() {
   document.addEventListener('webkitfullscreenchange', sync);
   sync();
 })();
-$('fault-msg').addEventListener('click', () => { if (isStopped() || (!S.obs?.is_torqued && hasCarriedOverMotorErrors())) clearFault({ directLease: true }); });
+// a tap on the technical details opens them; it does not clear the fault
+$('fault-msg').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#fm-details')) return; if (isStopped() || (!S.obs?.is_torqued && hasCarriedOverMotorErrors())) clearFault({ directLease: true }); });
 
 /* speed */
 (() => {

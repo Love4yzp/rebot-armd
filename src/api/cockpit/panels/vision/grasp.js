@@ -682,6 +682,7 @@ function exPlaceDom() {
   const ls = $('lease-status');
   const pwr = $('pwr');
   const gc = $('btn-gc');
+  const fmsg = $('fault-msg'), comm = $('ex-card-comm');
   if (!stage || !vb || !vcard || !safety) return;
 
   if (expert) {
@@ -696,6 +697,8 @@ function exPlaceDom() {
     }
     // Unified safety status line (#lease-status stays in #safety on phone so lost-connection + #btn-reconnect-now stay reachable)
     if (pwr && pwr.parentElement !== sline) sline.appendChild(pwr);
+    // fault banner under the safety buttons: the comm card that holds it in the markup moves into the diagnostics drawer
+    if (fmsg && fmsg.parentElement !== safety) safety.insertBefore(fmsg, sline.nextSibling);
     // Diagnostics cards inside diagnostics drawer tabs
     const teleHost = $('ex-diag-tele'), recHost = $('ex-diag-rec'), kbdHost = $('ex-diag-kbd');
     if (teleHost && $('ex-card-comm') && $('ex-card-comm').parentElement !== teleHost) teleHost.appendChild($('ex-card-comm'));
@@ -736,6 +739,7 @@ function exPlaceDom() {
     if (typeof placeSlot === 'function') placeSlot();
     if (ls && ls.parentElement !== safety) safety.insertBefore(ls, sline);
     if (pwr && pwr.parentElement !== safety) safety.insertBefore(pwr, $('lock-note'));
+    if (fmsg && comm && fmsg.parentElement !== comm) comm.insertBefore(fmsg, $('fsm').nextSibling);
     if (gc && gc.parentElement !== safety) safety.insertBefore(gc, $('lock-note'));
     if (ops && ops.parentElement !== main) main.insertBefore(ops, side);
     if (vpop && vpop.parentElement !== vcard) vcard.appendChild(vpop);

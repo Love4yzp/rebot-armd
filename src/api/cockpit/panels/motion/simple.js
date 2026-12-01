@@ -310,7 +310,7 @@ function setUi(ui) {
   else $('side').insertBefore($('safety'), $('side').firstChild);
   if (ui === 'simple') $('cockpit').insertBefore($('gc-banner'), $('cockpit').firstChild);
   else $('side').insertBefore($('gc-banner'), $('safety').nextSibling);
-  if (ui === 'simple') $('cockpit').insertBefore($('ext-banner'), $('s-ready'));
+  if (ui === 'simple') $('cockpit').insertBefore($('ext-banner'), $('cockpit').querySelector('.ck-top'));
   else $('side').insertBefore($('ext-banner'), $('gc-banner').nextSibling);
   if (ui === 'simple') $('ck-safety').appendChild($('pose-card'));
   else $('side').insertBefore($('pose-card'), $('ext-banner').nextSibling);

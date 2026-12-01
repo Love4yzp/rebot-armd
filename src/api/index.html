@@ -584,7 +584,7 @@
       <!-- simple: one integrated cockpit (safety block is moved in here by setUi) -->
       <div class="sc-card cockpit only-simple" id="cockpit">
         <div id="ck-safety"></div>
-        <div class="ready" id="s-ready"><i class="dot"></i><span id="s-ready-txt">--</span></div>
+        <div class="ready" id="s-ready"><i class="dot"></i><span id="s-ready-txt">--</span><details class="fm-details s-fm-details" id="s-fm-details" hidden><summary data-i18n="ms.details">技术详情</summary><pre class="mono" id="s-fm-details-pre"></pre></details></div>
         <div class="ck-top">
           <div class="presets">
             <button class="preset" data-preset="home">
@@ -657,7 +657,7 @@
           <span class="sep"></span>
           <span data-s="EStop">E-STOP</span><span data-s="Fault">FAULT</span>
         </div>
-        <div class="fault-msg" id="fault-msg"></div>
+        <div class="fault-msg" id="fault-msg"><span id="fault-msg-txt"></span><details class="fm-details" id="fm-details" hidden><summary data-i18n="ms.details">技术详情</summary><pre class="mono" id="fm-details-pre"></pre></details></div>
       </div>
 
       <!-- expert: joints -->

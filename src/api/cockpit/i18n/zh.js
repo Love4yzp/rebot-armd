@@ -241,6 +241,7 @@ I18N.zh = {
   'fc.J7_FEEDBACK_STALE': '夹爪（J7）力控反馈超时', 'fc.J7_FEEDBACK_STALE.do': '等待夹爪反馈恢复新鲜后清除故障（期间夹爪冻结在最近一次新鲜位置）',
   'fc.HARDWARE_FAULT': '电机报告硬件故障', 'fc.HARDWARE_FAULT.do': '检查电机供电和指示灯；反复出现请联系技术支持',
   'fc.ENABLE_FAILED': '电机使能失败', 'fc.ENABLE_FAILED.do': '检查电源和急停开关',
+  'fc.ENABLE_FAILED.joints': '电机使能失败：{j}', 'fm.fault.generic': '详见技术详情',
   'fc.SERVO_NO_BRAKE': '关节来不及在限位前停住', 'fc.SERVO_NO_BRAKE.do': '恢复后降低速度再操作',
   'fc.HANDOVER_UNSETTLED': '交接后机械臂没有停稳', 'fc.HANDOVER_UNSETTLED.do': '等机械臂完全静止',
   'fc.GRAVITY_COMP_FAILED': '拖动示教模式切换失败', 'fc.GRAVITY_COMP_FAILED.do': '扶住机械臂',
