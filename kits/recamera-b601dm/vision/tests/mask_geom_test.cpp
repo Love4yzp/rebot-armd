@@ -452,7 +452,10 @@ static void test_contour_comb_and_worst_case() {
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) m[y * w + x] = (y < 3 || x % 2 == 0);
     Contour c = mask_exterior_contour(m.data(), w, h, w);
-    CHECK(c.size() >= 3 && c.size() <= static_cast<size_t>(kMaxContourVertices));
+    const Contour uncapped = mask_exterior_contour(m.data(), w, h, w, 2048);
+    CHECK(uncapped.size() > kMaxContourVertices);
+    CHECK(c.size() == kMaxContourVertices);
+    for (size_t k = 0; k < c.size(); ++k) CHECK(c[k] == uncapped[k * uncapped.size() / c.size()]);
     float x0, y0, x1, y1;
     bbox(c, x0, y0, x1, y1);
     CHECK(x0 <= 0.5f && y0 <= 0.5f && x1 >= 158 && y1 >= 14);
@@ -513,8 +516,42 @@ static void test_contour_mapping() {
     CHECK(std::abs(e[0][0] - ((40.0f - 8) / 0.5f + 100) / 1280) < 1e-6 && std::abs(e[0][1] - (40.0f / 0.5f) / 720) < 1e-6);
 }
 
+static void test_cross_section_raster_golden() {
+    // Baseline outputs for a padded mask with gaps within rows and an empty row.
+    const uint8_t mask[] = {
+        0, 1, 0, 1, 0, 1, 7, 7,
+        0, 0, 0, 0, 0, 0, 7, 7,
+        1, 1, 0, 1, 1, 0, 7, 7,
+        1, 0, 0, 0, 1, 1, 7, 7,
+        0, 0, 1, 0, 1, 0, 7, 7,
+    };
+    const struct {
+        float sx;
+        double band;
+        CrossSection expected;
+    } cases[] = {
+        {3.25f, 0.25, {-90.0, 0.0, 0.0, true}},
+        {3.25f, 8.0, {85.0, 0.387, 16.97, true}},
+        {-3.25f, 0.25, {85.0, 0.0, -2.85, true}},
+        {-3.25f, 8.0, {-90.0, 0.584, 9.75, true}},
+    };
+    for (const auto& c : cases) {
+        const auto actual = mask_cross_section(MaskView{mask, 6, 5, 8, c.sx, 4.5f}, 7, c.band);
+        CHECK(actual.ok == c.expected.ok);
+        CHECK(actual.angle_deg == c.expected.angle_deg);
+        CHECK(actual.conf == c.expected.conf);
+        CHECK(actual.width_px == c.expected.width_px);
+    }
+
+    // At theta=0 both outside rows sit exactly on a band edge and give the extrema.
+    const uint8_t band_edges[] = {1, 0, 1, 0, 1, 0, 1, 0, 1};
+    const auto edge = mask_cross_section(MaskView{band_edges, 3, 3, 3, 1, 1}, 180, 2.0);
+    CHECK(edge.ok && edge.angle_deg == -90.0 && edge.width_px == 3.0 && edge.conf == 0.0);
+}
+
 int main() {
     std::printf("Running mask_geom tests...\n");
+    test_cross_section_raster_golden();
     test_contour_trace();
     test_contour_logits();
     test_contour_bounded();

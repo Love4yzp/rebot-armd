@@ -392,6 +392,7 @@ static void test_latest() {
     v.mode = Mode::Both;
     v.ran_yolo = v.ran_aruco = true;
     v.mask_ms = 4.2f;
+    v.mask_stage_ms = {1.1f, 2.1f, 0.5f, 0.003f, 0.497f};
     v.detections_json = "[]";
     v.markers_json = R"([{"id":1}])";
     v.count = 1;
@@ -401,10 +402,15 @@ static void test_latest() {
     CHECK(r["mode"] == "both" && r["family"] == "aruco4x4_50" && r["count"] == 1);
     CHECK(std::abs(r["pipelines"]["yolo"]["mask_ms"].get<double>() - 4.2) < 1e-3);
 
+    const json expected_stages = {{"decode", 1.1}, {"cross", 2.1}, {"contour", 0.5},
+                                  {"normalize", 0.003}, {"proto_copy", 0.497}};
+    CHECK(r["pipelines"]["yolo"]["mask_stage_ms"] == expected_stages);
+
     v.mask_ms = -1.0f;
     c.publish(v);
     r = req(c, "GET", "/api/results/latest");
     CHECK(!r["pipelines"]["yolo"].contains("mask_ms"));
+    CHECK(!r["pipelines"]["yolo"].contains("mask_stage_ms"));
     r = req(c, "GET", "/api/results/latest?after=7&wait_ms=50");
     CHECK(r["timeout"] == true);
 

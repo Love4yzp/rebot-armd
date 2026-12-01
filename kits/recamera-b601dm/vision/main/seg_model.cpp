@@ -31,6 +31,7 @@ SegModel::SegModel(Engine* engine)
 ma_err_t SegModel::postprocess() {
     detections_.clear();
     last_mask_ms_ = -1.0f;
+    mask_stage_ms_ = {};
 
     if (bboxes_.type != MA_TENSOR_TYPE_F32) {
         return MA_ENOTSUP;
@@ -122,6 +123,7 @@ ma_err_t SegModel::postprocess() {
     };
 
     float total_mask_time = 0.0f;
+    const float* proto = protos_.data.f32;
 
     for (size_t i = 0; i < boxes.size(); ++i) {
         const auto& bbox = boxes[i];
@@ -149,11 +151,6 @@ ma_err_t SegModel::postprocess() {
         int crop_h = y1 - y0;
         const int crop_cells = crop_w * crop_h;
 
-        float coef[32];
-        for (int j = 0; j < 32; ++j) {
-            coef[j] = bboxes_.data.f32[bbox.index + num_record_ * (4 + num_class_ + j)];
-        }
-
         bool should_decode = false;
         if (mask_enabled_ && boxes_processed < mask_max_boxes_ && crop_w > 0 && crop_h > 0) {
             if (is_focused) {
@@ -165,16 +162,29 @@ ma_err_t SegModel::postprocess() {
         }
 
         if (should_decode) {
-            auto t0 = std::chrono::steady_clock::now();
+            const auto t0 = rv::MaskClock::now();
+            auto stage_start = t0;
+            if (boxes_processed == 0 && proto_copy_enabled_) {
+                proto = rv::mask_proto_for_frame(proto, static_cast<size_t>(proto_w) * proto_h * 32,
+                                                 proto_copy_enabled_, proto_buf_);
+                rv::finish_mask_stage(stage_start, mask_stage_ms_.proto_copy);
+            }
+
+            float coef[32];
+            for (int j = 0; j < 32; ++j) {
+                coef[j] = data[bbox.index + num_record_ * (4 + num_class_ + j)];
+            }
 
             if (static_cast<size_t>(crop_cells) > mask_buf_.size()) {
                 mask_buf_.resize(crop_cells);
                 acc_buf_.resize(crop_cells);
             }
 
-            rv::decode_crop_mask(protos_.data.f32, proto_w, proto_h, 32, coef,
+            rv::decode_crop_mask(proto, proto_w, proto_h, 32, coef,
                                  x0, y0, crop_w, crop_h,
                                  mask_buf_.data(), acc_buf_.data());
+
+            rv::finish_mask_stage(stage_start, mask_stage_ms_.decode);
 
             auto cs = rv::mask_cross_section(
                 rv::MaskView{mask_buf_.data(), crop_w, crop_h, crop_w, scale_x_, scale_y_});
@@ -184,9 +194,11 @@ ma_err_t SegModel::postprocess() {
                 det.angle_conf = static_cast<float>(cs.conf);
                 det.grasp_width_px = static_cast<float>(cs.width_px);
             }
+            rv::finish_mask_stage(stage_start, mask_stage_ms_.cross);
             // the outline before mask_buf_ is reused: crop cells -> input pixels -> normalised input
             det.contour = rv::mask_exterior_contour(mask_buf_.data(), crop_w, crop_h, crop_w, rv::kMaxContourVertices, 0.7f,
                                                    acc_buf_.data(), crop_w);
+            rv::finish_mask_stage(stage_start, mask_stage_ms_.contour);
             rv::CellToFrame map;
             map.cell_w = iw / static_cast<float>(proto_w);
             map.cell_h = ih / static_cast<float>(proto_h);
@@ -196,8 +208,8 @@ ma_err_t SegModel::postprocess() {
             map.frame_h = ih;
             rv::contour_to_frame_norm(det.contour, map);
 
-            auto t1 = std::chrono::steady_clock::now();
-            total_mask_time += std::chrono::duration<float, std::milli>(t1 - t0).count();
+            rv::finish_mask_stage(stage_start, mask_stage_ms_.normalize);
+            total_mask_time += std::chrono::duration<float, std::milli>(stage_start - t0).count();
 
             if (is_focused) {
                 det.mask_focus = true;

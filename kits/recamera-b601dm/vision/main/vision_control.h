@@ -5,6 +5,8 @@
 #ifndef REBOT_VISION_CONTROL_H_
 #define REBOT_VISION_CONTROL_H_
 
+#include "mask_stage.h"
+
 #include <condition_variable>
 #include <cstdint>
 #include <atomic>
@@ -127,6 +129,7 @@ struct VisionResult {
     float depth_ms = 0;
     float gray_ms = 0;
     float mask_ms = -1.0f;
+    rv::MaskStageMs mask_stage_ms;
     int width = 640;   ///< visible image size that detections / markers refer to
     int height = 360;
     std::string detections_json = "[]";  ///< normalised to width x height

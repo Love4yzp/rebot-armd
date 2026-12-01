@@ -1107,7 +1107,11 @@ static void put_result(std::ostringstream& s, const VisionResult& r, const std::
       << std::setprecision(1) << r.inference_ms << ",\"width\":" << r.width << ",\"height\":" << r.height
       << ",\"pipelines\":{\"yolo\":{\"ran\":" << (r.ran_yolo ? "true" : "false") << ",\"ms\":" << r.yolo_ms;
     if (r.mask_ms >= 0.0f) {
-        s << ",\"mask_ms\":" << r.mask_ms;
+        const auto& stage = r.mask_stage_ms;
+        s << ",\"mask_ms\":" << r.mask_ms << ",\"mask_stage_ms\":{" << std::setprecision(3)
+          << "\"decode\":" << stage.decode << ",\"cross\":" << stage.cross
+          << ",\"contour\":" << stage.contour << ",\"normalize\":" << stage.normalize
+          << ",\"proto_copy\":" << stage.proto_copy << "}" << std::setprecision(1);
     }
     s << "},\"aruco\":{\"ran\":" << (r.ran_aruco ? "true" : "false") << ",\"ms\":" << r.aruco_ms;
     if (!r.aruco_stages_json.empty()) s << ",\"stages\":" << r.aruco_stages_json;
