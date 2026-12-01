@@ -3,6 +3,7 @@ use super::*;
 /// Thread-safe Arm Supervisor managing the robotic arm daemon
 pub struct ArmSupervisor {
     pub(super) inner: Arc<SupervisorLock<SupervisorInner>>,
+    pub(super) feetech_qualification: bool,
     pub(super) telemetry_tx: broadcast::Sender<ArmObservation>,
     pub(super) terminals: Arc<TerminalBroadcaster>,
     pub(super) terminal_capture_channel: Arc<terminal_capture::TerminalCaptureChannel>,

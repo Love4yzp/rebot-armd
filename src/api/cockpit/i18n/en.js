@@ -2,6 +2,12 @@
 I18N.en = {
   'doc.title': 'reBot Teleop',
   'brand.sub': ' Arm Teleop',
+  'feetech.qualification': 'Qualification build: SO-ARM101 support is being qualified',
+  'feetech.limits.repair': 'Move {joints} inside their servo limits by hand with torque off, or recalibrate the servo limits.',
+  'feetech.limits.repair_unknown': 'With torque off, move the affected joints inside their servo limits by hand, or recalibrate the servo limits.',
+  'feetech.limits.mode': 'Check the servo mode for {joints}. Position mode (mode 0) is required.',
+  'feetech.limits.unreadable': 'Could not verify servo settings or position for {joints}. Check their bus connection, then retry Enable.',
+  'feetech.limits.row': '{joint}: raw position {present}, min {min}, max {max}, mode {mode}',
   'ui.mode': 'UI mode', 'ui.simple': 'Simple', 'ui.simple.s': 'S', 'ui.expert': 'Expert', 'ui.expert.s': 'E',
   'lang.btn': '中文', 'lang.aria': 'Switch language',
   'speed': 'Speed', 'speed.adjust': 'Adjust speed', 'speed.mult': 'Speed multiplier',

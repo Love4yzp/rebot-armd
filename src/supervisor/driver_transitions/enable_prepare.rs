@@ -599,12 +599,15 @@ impl SupervisorInner {
             phase: EnableReducerPhase::Enable,
             was_torqued: if recovery_inhibit_mask != 0 { false } else { was_torqued },
             prev_gripper_cmd: if recovery_inhibit_mask != 0 { None } else { prev_gripper_cmd },
+            before_enable: (self.enable_lifecycle, self.torque_intent),
+            start_stop_gen: self.current_stop_gen(),
             authority,
             budgeted,
             mit_qualified,
             recovery_inhibit_mask,
         };
         self.measured_hold.pending_motor_no_reply = None;
+        self.measured_hold.pending_feetech_limit_refusal = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
@@ -761,6 +764,9 @@ impl SupervisorInner {
                 }
             }
             Err(e) => {
+                if let Some(refusal) = self.try_feetech_preseed_refusal(&e, reducer) {
+                    return refusal;
+                }
                 if origin == EnableOrigin::BrokerTransition {
                     if let Some(refusal) = self.try_disarmed_register_refusal(&e, budgeted) {
                         return refusal;
@@ -917,6 +923,8 @@ impl SupervisorInner {
                 phase: EnableReducerPhase::Cancelling,
                 was_torqued,
                 prev_gripper_cmd: None,
+                before_enable: (self.enable_lifecycle, self.torque_intent),
+                start_stop_gen: self.current_stop_gen(),
                 authority: None,
                 budgeted: true,
                 mit_qualified: false,

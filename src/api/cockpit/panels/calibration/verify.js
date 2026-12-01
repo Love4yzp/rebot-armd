@@ -1028,6 +1028,7 @@ async function loadOwnerDiagnostics() {
         owner_reason: typeof d.owner_reason === 'string' ? d.owner_reason : '',
         alias_reason: d.alias_reason,
         startup_notice: d.startup_notice,
+        feetech_qualification: d.feetech_qualification === true,
         start_state: d.start_state,
         safe_hold_reason: d.safe_hold_reason,
         detached_safe_hold: !!d.detached_safe_hold,
@@ -1066,6 +1067,8 @@ function renderOwnerStatus() {
   const banner = $('owner-banner');
   const aliasNotice = $('owner-alias-notice');
   const adapterNotice = $('owner-adapter-notice');
+  const qualification = $('feetech-qualification-notice');
+  if (qualification) qualification.hidden = !(S.obs?.feetech_qualification === true || S.ownerDiag?.feetech_qualification === true);
   if (aliasNotice) aliasNotice.hidden = S.ownerDiag?.alias_reason !== 'saved_legacy';
   if (adapterNotice) adapterNotice.hidden = !S.ownerDiag?.startup_notice;
   const { owner, reason, detachedSafeHold } = effectiveOwnerState();

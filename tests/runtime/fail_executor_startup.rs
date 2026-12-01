@@ -133,7 +133,7 @@ fn pending_followers_refuse_before_transport_open() {
         let out = text(&output);
         let expected = if follower.starts_with("so-") {
             format!(
-                "Follower `{follower}` cannot start: this armd build has no real-time adapter for its driver, and the legacy control loop is not available in 1.6.3. Nothing was opened or sent to the arm. Fix: install an armd build that supports `{follower}`, or keep rebot-armd 1.6.2 on this device."
+                "Follower `{follower}` cannot start: SO-ARM100/101 support is pending hardware qualification. Nothing was opened or sent to the arm."
             )
         } else {
             FASHIONSTAR.into()
@@ -145,11 +145,45 @@ fn pending_followers_refuse_before_transport_open() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn feetech_qualification_flag_and_environment_pass_admission_before_transport_open() {
+    for (args, env) in [
+        (&[
+            "--follower", "so-arm101", "--feetech-qualification",
+            "--config", concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json"),
+        ][..], "0"),
+        (&[
+            "--follower", "so-arm100",
+            "--config", concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm100.json"),
+        ][..], "1"),
+    ] {
+        // The margin check is after both admission checks and before the listener and device.
+        let output = run_armd_with_env(args, &[
+            ("ARMD_FEETECH_QUALIFICATION", env),
+            ("ARMD_SUB_RELEASE_MARGIN_MS", "invalid"),
+        ]);
+        let out = text(&output);
+        assert!(!output.status.success(), "{out}");
+        assert!(out.contains("Feetech hardware qualification enabled"), "{out}");
+        assert!(out.contains("ARMD_SUB_RELEASE_MARGIN_MS must be a non-negative integer"), "{out}");
+    }
+}
+
+#[test]
+fn feetech_qualification_does_not_admit_other_pending_followers() {
+    let output = run_armd(&["--follower", "fashionstar", "--feetech-qualification"]);
+    let out = text(&output);
+    assert_eq!(output.status.code(), Some(2), "{out}");
+    assert!(out.contains("FashionStar arms are not supported"), "{out}");
+    assert!(!out.contains("Feetech hardware qualification enabled"), "{out}");
+}
+
+#[test]
 fn driver_independent_preflight_precedes_mount_and_writer_transfer() {
     let source = include_str!("../../src/main.rs");
     let (_, cli_startup) = source.split_once("async fn main()").unwrap();
     let (preflight, coordinator) = cli_startup.split_once(".name(\"armd-startup\".into())").unwrap();
-    let (before_admission, _) = preflight.split_once("follower_admission(").unwrap();
+    let (before_admission, _) = preflight.split_once("follower_admission_with_feetech_qualification(").unwrap();
     assert!(
         !before_admission.contains("StartupDeviceLock::")
             && !before_admission.contains("TcpListener::bind(")
@@ -157,14 +191,18 @@ fn driver_independent_preflight_precedes_mount_and_writer_transfer() {
         "pending followers must exit before listener bind, device lock, or pre-spawn",
     );
     assert!(
-        !cli_startup.contains("SerialTransport::open_default")
-            && !cli_startup.contains("StartupDeviceLock::serial"),
-        "pending serial followers must have no production transport opener",
+        !preflight.contains("SerialTransport::open_default")
+            && !preflight.contains("StartupDeviceLock::serial"),
+        "startup preflight must finish before the qualification serial opener runs",
+    );
+    assert!(
+        !coordinator.contains("configure_servos("),
+        "commissioning must not configure servo EEPROM in the startup coordinator",
     );
     for operation in [
         "startup_sub_release_margin(",
-        "resolve_startup_owner(",
-        "follower_admission(",
+        "resolve_startup_owner_with_feetech_qualification(",
+        "follower_admission_with_feetech_qualification(",
         "PrespawnedExecutor::prespawn(",
         "torque_shadow_hub().start_worker()",
         "listener.local_addr()",

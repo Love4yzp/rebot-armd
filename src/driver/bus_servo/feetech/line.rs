@@ -45,6 +45,7 @@ pub struct Line<T: Transport> {
     last_full_reply_start: [Option<Instant>; super::table::BROADCAST_ID as usize],
     spacing_skips: u64,
     pub(super) wire_end_hi: Instant,
+    pub(super) last_rx_at: Instant,
     pub(super) echo: [u8; MAX_PACKET],
     pub(super) echo_len: usize,
     pub(super) echo_matched: usize,
@@ -89,6 +90,7 @@ impl<T: Transport> Line<T> {
             last_full_reply_start: [None; super::table::BROADCAST_ID as usize],
             spacing_skips: 0,
             wire_end_hi: now,
+            last_rx_at: now,
             echo: [0; MAX_PACKET],
             echo_len: 0,
             echo_matched: 0,
@@ -179,6 +181,11 @@ impl<T: Transport> Line<T> {
         self.exchange.is_some()
     }
 
+    pub(super) fn quiet_for(&self, duration: Duration) -> bool {
+        self.clock_now().saturating_duration_since(self.wire_end_hi.max(self.last_rx_at))
+            >= duration
+    }
+
     pub fn is_quarantined(&self) -> bool {
         self.quarantine_quiet_since.is_some()
     }
@@ -234,6 +241,10 @@ impl<T: Transport> Line<T> {
             self.quarantine_reason = Some(QuarantineReason::ForeignActivity);
         }
         self.quarantine_quiet_since = Some(self.quarantine_quiet_since.map_or(anchor, |p| p.max(anchor)));
+    }
+
+    pub(super) fn active_release_cutoff(&self) -> Option<Instant> {
+        self.release.map(|io| self.cutoff(io))
     }
 
     pub(super) fn cutoff(&self, io: ReleaseIo) -> Instant {

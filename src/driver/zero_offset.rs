@@ -340,6 +340,10 @@ impl ArmDriver for ZeroOffsetDriver {
     fn abort_pending_disable(&mut self) -> bool { self.inner.abort_pending_disable() }
     fn unconfirmed_disable_joints(&self) -> Vec<usize> { self.inner.unconfirmed_disable_joints() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
+        self.inner.feetech_servo_limits()
+    }
+
     fn qualify_rt_executor(&self) -> Result<(), &'static str> { self.inner.qualify_rt_executor() }
 
     fn startup_pre_owner_io(&mut self, deadline: std::time::Instant) -> bool {

@@ -1,6 +1,10 @@
 use super::*;
 
 impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
+    fn startup_probe(&mut self, deadline: Instant, out: &mut [rt_contract::AxisProbe]) -> rt_contract::ProbeReport {
+        self.qualification_startup_probe(deadline, out)
+    }
+
     fn min_tx_per_release(&self) -> u32 {
         u32::from(MAX_TX)
     }
@@ -62,9 +66,16 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                 Phase::Preseed if self.relock_mask != 0 => {}
                 Phase::Preseed => {
                     let result = self.rt_preseed(job);
+                    if let Err(ArmDriverError::FeetechPositionOutsideLimits(info)) = result {
+                        self.rt.transition = None;
+                        self.rt.enable_survey = None;
+                        self.rt.finished = Some(Err(info));
+                        return Ok(());
+                    }
                     if result.is_err() {
                         self.rt.transition = None;
-                        self.rt.finished = Some(TorqueOutcome::Unconfirmed);
+                        self.rt.enable_survey = None;
+                        self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
                     }
                     return result;
                 }
@@ -81,7 +92,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                                 .disable_keys
                                 .record_terminal(ctx, TorqueOutcome::Unconfirmed);
                         } else {
-                            self.rt.finished = Some(TorqueOutcome::Unconfirmed);
+                            self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
                         }
                         return Err(err);
                     }

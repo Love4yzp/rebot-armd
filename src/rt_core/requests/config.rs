@@ -182,6 +182,7 @@ pub struct PublishedConfig {
     pub workspace_revision: u64,
     pub joint_zero_offsets: Vec<f32>,
     pub zero_convention: crate::joint_zero::ZeroConvention,
+    pub feetech_qualification: bool,
     pub operator_auth_enforced: bool,
     pub has_driver: bool,
     pub driver_supports_nonblocking_mode_switch: bool,

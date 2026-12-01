@@ -402,6 +402,9 @@ impl SupervisorInner {
                                 }
                             }
                         }
+                        if let Some(refusal) = self.try_feetech_preseed_refusal(&e, reducer) {
+                            return (refusal, rx);
+                        }
                         if reducer.origin == EnableOrigin::BrokerTransition {
                             if let Some(refusal) = self.try_disarmed_register_refusal(
                                 &e, budget.is_some() || reducer.budgeted,

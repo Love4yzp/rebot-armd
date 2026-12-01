@@ -61,6 +61,12 @@ pub struct FeetechArmDriver<T: Transport> {
     pub last_enable_poll: Option<Instant>,
     pub(super) gripper_index: Option<usize>,
     pub hw_angle_limits: Vec<Option<(u16, u16)>>,
+    /// Explicit opt-in for the bounded Feetech hardware qualification path.
+    pub(super) feetech_qualification: bool,
+    /// EEPROM limit snapshot consumed by every goal/enable egress.
+    pub(super) feetech_limits: [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF],
+    pub(super) feetech_qualification_startup_verified: bool,
+    pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
     pub(super) incomplete_chunk_idx: Option<usize>,
@@ -159,6 +165,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             last_enable_poll: None,
             gripper_index: None,
             hw_angle_limits: vec![None; dof],
+            feetech_qualification: false,
+            feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
+            feetech_qualification_startup_verified: false,
+            feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
             incomplete_chunk_idx: None,
@@ -196,6 +206,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         self
     }
 
+    /// Opt in to the Feetech hardware qualification build.
+    pub fn with_feetech_qualification(mut self) -> Self {
+        self.feetech_qualification = true;
+        self
+    }
+
     pub fn with_zero_offsets(mut self, offsets: Vec<u16>) -> Self {
         for (i, &offset) in offsets.iter().enumerate() {
             if i < self.config.joints.len() {
@@ -223,6 +239,11 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     pub fn with_config(mut self, cfg: feetech::FeetechConfig) -> Self {
+        if self.config != cfg {
+            self.feetech_limits.fill(None);
+            self.feetech_qualification_startup_verified = false;
+            self.feetech_limits_verified_for_goals = false;
+        }
         if cfg.tx_echo.is_some() {
             self.tx_echo = cfg.tx_echo;
             self.tx_echo_auto = false;
@@ -1239,6 +1260,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             }
         }
         if !self.hold_positions_buf.is_empty() {
+            self.require_rt_for_qualification_write()?;
             let mut sync_pkt = std::mem::take(&mut self.hold_sync_pkt_buf);
             let build_res = feetech::write_sync_write_positions_into(
                 &self.hold_positions_buf,
@@ -1318,6 +1340,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             });
         }
 
+        self.require_rt_for_qualification_write()?;
         let mut positions = Vec::with_capacity(targets.len());
         let default_calib = feetech::FeetechJointCalib::default();
         for (i, target) in targets.iter().enumerate() {
@@ -1386,7 +1409,18 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             || self.has_known_partial_enable()
     }
 
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        if self.feetech_qualification && self.rt_available() {
+            Ok(())
+        } else {
+            Err("driver does not support non-blocking RT executor ownership: SO-ARM101 support is pending hardware qualification")
+        }
+    }
+
     fn set_rt_mode(&mut self, active: bool) { self.rt_set_mode(active); }
+    fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
+        self.feetech_limits
+    }
     fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
     fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }

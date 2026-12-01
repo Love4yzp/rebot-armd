@@ -71,6 +71,7 @@ impl SupervisorInner {
     ) -> crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }> {
         // Clear any stale typed enable witness before recording this failure.
         self.measured_hold.pending_motor_no_reply = None;
+        self.measured_hold.pending_feetech_limit_refusal = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
@@ -198,6 +199,9 @@ impl SupervisorInner {
             self.measured_hold.pending_ctrl_mode_mismatch = None;
             return Some(crate::rt_core::enable_witness::EnableWitness::TimeoutUnset(info));
         }
+        if let Some(info) = self.measured_hold.pending_feetech_limit_refusal.take() {
+            return Some(crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info));
+        }
         if let Some(mask) = self.measured_hold.pending_motor_no_reply.take() {
             return Some(crate::rt_core::enable_witness::EnableWitness::MotorNoReply(mask));
         }
@@ -246,6 +250,53 @@ impl SupervisorInner {
             })
         };
         (clean, info, message)
+    }
+
+    /// A Feetech position refusal proves that this Enable never dispatched preseed.
+    /// Restore the pre-request software state and keep all live hardware evidence.
+    pub(super) fn try_feetech_preseed_refusal(
+        &mut self,
+        error: &crate::driver::ArmDriverError,
+        reducer: EnableReducer,
+    ) -> Option<EnableStepOutcome> {
+        let crate::driver::ArmDriverError::FeetechPositionOutsideLimits(info) = error else {
+            return None;
+        };
+        if self.current_stop_gen() != reducer.start_stop_gen
+            || self.urgent_stop_unapplied()
+            || self.estop_pending()
+            || self.safety.state().is_stopped()
+            || self.is_protective_disable_active()
+            || self.internal_fault_lane.is_fenced()
+            || self.shutdown_committed
+            || reducer.authority.is_some_and(|authority| {
+                self.enable_authority_revoked(authority, Instant::now()).is_some()
+            })
+        {
+            return None;
+        }
+        (self.enable_lifecycle, self.torque_intent) = reducer.before_enable;
+        if reducer.origin == EnableOrigin::BrokerTransition {
+            self.measured_hold.pending_feetech_limit_refusal = Some(*info);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.torque_shadow.enqueue(
+            crate::torque::shadow::ShadowInputKind::EnableCancelledPreTx {
+                live_op_id: self.shadow_enable_op_id,
+                live_intent: self.shadow_live_intent(),
+                live_is_torqued: self.is_torqued,
+                live_stopped: self.safety.state().is_stopped(),
+            },
+        );
+        let mut message = crate::safety::BoundedText::empty();
+        error.write_bounded(&mut message);
+        Some(EnableStepOutcome::Failed {
+            rt_code: crate::model::FEETECH_POSITION_OUTSIDE_LIMITS,
+            message,
+            feedback_unavailable: false,
+            estop_interrupted: false,
+            timeout_unset: None,
+        })
     }
 
     pub(super) fn try_disarmed_register_refusal(
@@ -366,5 +417,53 @@ impl SupervisorInner {
                     .flatten(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod feetech_preseed_tests {
+    use super::*;
+
+    #[test]
+    fn feetech_refusal_restores_prior_armed_intent_and_respects_new_stop() {
+        let mut core = SupervisorInner::new(crate::model::ArmConfig::default());
+        core.safety.set_torque(true).unwrap();
+        core.is_torqued = true;
+        core.torque_intent = TorqueIntent::On;
+        core.enable_lifecycle = EnableLifecycle::Enabling;
+        let reducer = EnableReducer {
+            origin: EnableOrigin::BrokerTransition,
+            phase: EnableReducerPhase::Enable,
+            was_torqued: true,
+            prev_gripper_cmd: None,
+            before_enable: (EnableLifecycle::Armed, TorqueIntent::On),
+            start_stop_gen: core.current_stop_gen(),
+            authority: None,
+            budgeted: true,
+            mit_qualified: false,
+            recovery_inhibit_mask: 0,
+        };
+        let error = crate::driver::ArmDriverError::FeetechPositionOutsideLimits(
+            crate::model::FeetechLimitRefusal {
+                unreadable_mask: 0,                joints: [None; crate::rt_core::mailbox::MAX_DOF],
+            },
+        );
+        assert!(matches!(
+            core.try_feetech_preseed_refusal(&error, reducer),
+            Some(EnableStepOutcome::Failed {
+                rt_code: crate::model::FEETECH_POSITION_OUTSIDE_LIMITS, ..
+            })
+        ));
+        assert_eq!(core.safety.state(), &SafetyState::Armed);
+        assert_eq!(core.enable_lifecycle, EnableLifecycle::Armed);
+        assert_eq!(core.torque_intent, TorqueIntent::On);
+        assert!(core.is_torqued);
+
+        core.measured_hold.pending_feetech_limit_refusal = None;
+        core.stop_gen.fetch_add(1, Ordering::SeqCst);
+        core.enable_lifecycle = EnableLifecycle::Enabling;
+        assert!(core.try_feetech_preseed_refusal(&error, reducer).is_none());
+        assert_eq!(core.enable_lifecycle, EnableLifecycle::Enabling);
+        assert!(core.measured_hold.pending_feetech_limit_refusal.is_none());
     }
 }

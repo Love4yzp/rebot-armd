@@ -9,6 +9,7 @@ pub(super) mod line;
 mod line_rx;
 mod line_shapes;
 mod line_types;
+mod qualification;
 pub(super) mod rt;
 mod rt_dispatch;
 #[allow(dead_code)] // A2a stays dormant until A2b wires authority and trajectory.

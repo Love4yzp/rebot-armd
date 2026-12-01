@@ -274,8 +274,18 @@ impl Drop for ArmSupervisor {
 }
 
 impl ArmSupervisor {
+    pub fn feetech_qualification(&self) -> bool {
+        self.feetech_qualification
+    }
+
     #[inline(never)]
     pub fn new(config: ArmConfig) -> Self {
+        Self::new_with_feetech_qualification(config, false)
+    }
+
+    /// Construct the supervisor with the process startup qualification state.
+    #[doc(hidden)]
+    pub fn new_with_feetech_qualification(config: ArmConfig, feetech_qualification: bool) -> Self {
         let _ = init_process_identity();
         let (tx, _) = broadcast::channel(128);
         let estop_state = Arc::new(crate::rt_core::urgent::EstopState::new());
@@ -305,6 +315,7 @@ impl ArmSupervisor {
         let (terminal_capture_tx, terminal_capture_channel) =
             terminal_capture::TerminalCaptureChannel::new();
         let mut inner = SupervisorInner::new(config);
+        inner.feetech_qualification = feetech_qualification;
         inner.internal_fault_lane = Arc::clone(&internal_fault_lane);
         #[cfg(not(target_arch = "wasm32"))]
         let torque_shadow = inner
@@ -361,6 +372,7 @@ impl ArmSupervisor {
         Self {
             inner: Arc::new(SupervisorLock::new(inner)),
             telemetry_tx: tx,
+            feetech_qualification,
             terminals,
             terminal_capture_channel,
             estop_state,

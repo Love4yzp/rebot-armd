@@ -1131,6 +1131,11 @@ pub trait ArmDriver: Send {
         Err("driver does not support non-blocking RT executor ownership")
     }
 
+    /// Read the commissioned Feetech EEPROM snapshot without bus I/O.
+    fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
+        [None; crate::rt_core::mailbox::MAX_DOF]
+    }
+
     /// Check ownership by the RT executor, whose writer supplies an adapter release grant.
     fn qualify_rt_executor(&self) -> Result<(), &'static str> {
         self.supports_rt_executor()

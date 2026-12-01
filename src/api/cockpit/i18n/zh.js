@@ -6,6 +6,12 @@ const I18N = {};
 I18N.zh = {
   'doc.title': 'reBot Teleop · 机械臂遥控',
   'brand.sub': ' 机械臂遥控',
+  'feetech.qualification': '资格验证版：SO-ARM101 支持正在验证中',
+  'feetech.limits.repair': '请在扭矩关闭时手动将 {joints} 移入舵机限位范围，或重新校准舵机限位。',
+  'feetech.limits.repair_unknown': '请在扭矩关闭时手动将受影响的关节移入舵机限位范围，或重新校准舵机限位。',
+  'feetech.limits.mode': '请确认 {joints} 已设置为位置模式（模式 0）。',
+  'feetech.limits.unreadable': '无法核实 {joints} 的舵机设置或位置。请检查总线连接，然后重试使能。',
+  'feetech.limits.row': '{joint}：原始位置 {present}，下限 {min}，上限 {max}，模式 {mode}',
   'ui.mode': '界面模式', 'ui.simple': '简易', 'ui.simple.s': '简', 'ui.expert': '专家', 'ui.expert.s': '专',
   'lang.btn': 'EN', 'lang.aria': '切换语言',
   'speed': '速度', 'speed.adjust': '速度调节', 'speed.mult': '速度倍率',
