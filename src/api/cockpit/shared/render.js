@@ -289,7 +289,7 @@ function frame(ts) {
     if (isStopped()) {
       const ft = S.state === 'Fault' && faultText();
       raw = S.state === 'Fault' ? faultRawDetail() : '';
-      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t('fm.coded', ft) : t('fm.fault', { d: raw ? t('fm.fault.generic') : S.fault || t('unknown') });
+      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t(ft.guided ? 'fm.guided_fault' : 'fm.coded', ft) : t('fm.fault', { d: raw ? t('fm.fault.generic') : S.fault || t('unknown') });
     } else {
       txt = t(opLocked() ? 'fm.motor_err_op' : 'fm.motor_err', { d: motorErrorSummary() });
     }

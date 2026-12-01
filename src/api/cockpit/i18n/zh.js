@@ -231,6 +231,7 @@ I18N.zh = {
   'fault.limit': '关节超限 {name}: {val}°', 'fault.thermal': '过温 J{j}: {temp}°C / {limit}°C',
   // observation.fault.code -> short explanation + what to do (fc.<CODE> / fc.<CODE>.do)
   'fm.coded': '⚠️ {title}。{todo}。点此清除故障后长按「使能」。', 'lock.fault_coded': '⚠️ {title}：{todo}，然后点「清除故障」并长按「使能」',
+  'fm.guided_fault': '⚠️ {title}。{todo}',
   'fm.motor_err': '⚠️ 电机报告硬件错误：{d}（锁存在电机内存中）。确认机械臂未使能且处于收纳位后点此清除（仅操作员，不会使能）；若仍存在请给电机断电重启。',
   'fm.motor_err_op': '🔒 电机报告硬件错误：{d}（锁存在电机内存中）。需要操作员权限：确认机械臂未使能且处于收纳位后点此解锁并清除（不会使能）；若仍存在请给电机断电重启。',
   'fc.ESTOP': '急停已按下', 'fc.ESTOP.do': '确认周围安全后复位急停',
@@ -247,7 +248,8 @@ I18N.zh = {
   'fc.HARDWARE_FAULT': '电机报告硬件故障', 'fc.HARDWARE_FAULT.do': '检查电机供电和指示灯；反复出现请联系技术支持',
   'fc.ENABLE_FAILED': '电机使能失败', 'fc.ENABLE_FAILED.do': '检查电源和急停开关',
   'fc.ENABLE_FAILED.joints': '电机使能失败：{j}', 'fm.fault.generic': '详见技术详情',
-  'fc.SERVO_NO_BRAKE': '关节来不及在限位前停住', 'fc.SERVO_NO_BRAKE.do': '恢复后降低速度再操作',
+  'fc.SERVO_NO_BRAKE': '有一个关节超出限位，或无法在限位内停住', 'fc.SERVO_NO_BRAKE.do': '请检查关节位置，确认机械臂安全后清除故障，再以较低速度操作。',
+  'fc.GRIPPER_POSITION_WRAPPED': '夹爪的位置读数超出范围，可能是因为夹爪张开时电机断电', 'fc.GRIPPER_POSITION_WRAPPED.do': '确认力矩已关闭后，手动合上夹爪，关闭并重新打开电机电源，然后清除故障。',
   'fc.HANDOVER_UNSETTLED': '交接后机械臂没有停稳', 'fc.HANDOVER_UNSETTLED.do': '等机械臂完全静止',
   'fc.GRAVITY_COMP_FAILED': '拖动示教模式切换失败', 'fc.GRAVITY_COMP_FAILED.do': '扶住机械臂',
   'fc.COLLISION': '多次碰撞，机械臂已锁定', 'fc.COLLISION.do': '检查工作区，移开障碍物',

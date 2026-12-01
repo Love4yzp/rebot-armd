@@ -79,6 +79,7 @@ fault_codes! {
         /// Collision guard: more trips than `collision.max_auto_resumes` within the window.
         Collision,
         Other,
+        GripperPositionWrapped,
     }
 }
 
@@ -625,7 +626,7 @@ impl FaultKind {
             FaultCode::ThermalTrip => Self::ThermalTrip,
             FaultCode::BusLoss => Self::BusLoss,
             FaultCode::Collision => Self::CollisionLatched,
-            FaultCode::JointLimit => Self::JointLimit,
+            FaultCode::JointLimit | FaultCode::GripperPositionWrapped => Self::JointLimit,
             FaultCode::CanTxStalled => Self::CanTxStalled,
             FaultCode::J7FeedbackStale => Self::J7FeedbackStale,
             FaultCode::WatchdogTimeout => Self::WatchdogTimeout,
