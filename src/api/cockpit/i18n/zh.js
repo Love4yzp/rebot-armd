@@ -265,7 +265,7 @@ I18N.zh = {
   'fc.HARDWARE_FAULT': '电机报告硬件故障', 'fc.HARDWARE_FAULT.do': '检查电机供电和指示灯；反复出现请联系技术支持',
   'fc.ENABLE_FAILED': '电机使能失败', 'fc.ENABLE_FAILED.do': '检查电源和急停开关',
   'fc.ENABLE_FAILED.joints': '电机使能失败：{j}', 'fm.fault.generic': '详见技术详情',
-  'fc.SERVO_NO_BRAKE': '有一个关节超出限位，或无法在限位内停住', 'fc.SERVO_NO_BRAKE.do': '请检查关节位置，确认机械臂安全后清除故障，再以较低速度操作。',
+  'fc.SERVO_NO_BRAKE': '有一个关节超出限位，或无法在限位内停住', 'fc.SERVO_NO_BRAKE.do': '请检查关节位置。如果机械臂静止且有关节超出配置限位，请检查舵机标定（归零）或配置限位，然后重启 armd。其他情况下，请在确认机械臂安全后清除故障，再以较低速度操作。',
   'fc.GRIPPER_POSITION_WRAPPED': '夹爪的位置读数超出范围，可能是因为夹爪张开时电机断电', 'fc.GRIPPER_POSITION_WRAPPED.do': '确认力矩已关闭后，手动合上夹爪，关闭并重新打开电机电源，然后清除故障。',
   'fc.HANDOVER_UNSETTLED': '交接后机械臂没有停稳', 'fc.HANDOVER_UNSETTLED.do': '等机械臂完全静止',
   'fc.GRAVITY_COMP_FAILED': '拖动示教模式切换失败', 'fc.GRAVITY_COMP_FAILED.do': '扶住机械臂',
