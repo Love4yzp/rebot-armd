@@ -20,6 +20,7 @@ public:
 
     const std::vector<Detection>& getDetections() const { return detections_; }
     float last_mask_ms() const { return last_mask_ms_; }
+    rv::MaskStageMs last_mask_stage_ms() const { return mask_stage_ms_; }
     void setMaskEnabled(bool enabled) { mask_enabled_ = enabled; }
     void setMaskMaxBoxes(int max_boxes) { mask_max_boxes_ = max_boxes; }
     void setMaskFocus(const rv::MaskFocus* focus, float cx, float cy, float cw, float ch) {
@@ -61,6 +62,9 @@ private:
     float last_mask_ms_{-1.0f};
     const rv::ClassNames* class_names_{nullptr};
 
+    rv::MaskStageMs mask_stage_ms_;
+    const bool proto_copy_enabled_ = rv::proto_copy_enabled();
+    std::vector<float> proto_buf_;
     std::vector<uint8_t> mask_buf_;
     std::vector<float> acc_buf_;
 };

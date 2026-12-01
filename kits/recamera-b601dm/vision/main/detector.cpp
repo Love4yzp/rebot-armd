@@ -270,6 +270,13 @@ float Detector::mask_ms() const {
     return -1.0f;
 }
 
+rv::MaskStageMs Detector::mask_stage_ms() const {
+    if (kind_ != Kind::Segment) return {};
+    if (seg_model_) return seg_model_->last_mask_stage_ms();
+    if (seg_heads_model_) return seg_heads_model_->last_mask_stage_ms();
+    return {};
+}
+
 void Detector::stage_ms(float& pre, float& infer, float& post) const {
     pre = infer = post = -1.0f;
     const ma::Model* m = seg_heads_model_ ? static_cast<const ma::Model*>(seg_heads_model_.get())

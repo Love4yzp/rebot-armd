@@ -840,6 +840,7 @@ int main(int argc, char** argv) {
                 vr.yolo_ms = ms_since(t0);
                 if (detector->getKind() == yolo::Kind::Segment) {
                     vr.mask_ms = detector->mask_ms();
+                    vr.mask_stage_ms = detector->mask_stage_ms();
                 }
                 vr.detections_json = rv::detections_json(dets, content, frame.width, frame.height);
             }
