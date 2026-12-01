@@ -80,6 +80,99 @@ fn pos_force_frame_bytes() {
 }
 
 #[test]
+fn damiao_pos_force_park_keeps_sending_closing_targets_after_lease_disconnect() {
+    exercise_damiao_pos_force_park_after_lease_disconnect(false);
+}
+
+#[test]
+fn damiao_pos_force_park_after_lease_disconnect_still_obeys_stop() {
+    exercise_damiao_pos_force_park_after_lease_disconnect(true);
+}
+
+fn exercise_damiao_pos_force_park_after_lease_disconnect(stop_mid_park: bool) {
+    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseDisconnect, LeaseOutcome, install_lease_disconnect};
+    use armd::supervisor::SupervisorInner;
+
+    let (mut driver, bus, clock) = rig(true);
+    let cfg = ArmConfig::rebot_dm();
+    let rest = cfg.resting_positions().to_vec();
+    bus.with(|s| {
+        for (motor, &q) in s.motors.iter_mut().zip(&cfg.home_positions) {
+            motor.q = q;
+        }
+        s.motors[J7].q = -3.8;
+        s.push_all_feedback();
+    });
+    driver.read_joint_states().unwrap();
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(driver));
+    inner.follower = Some("damiao".into());
+    let client = "cockpit";
+    let generation = inner.acquire_lease(client).unwrap();
+    inner.tick(0.02);
+    let stamp = inner.current_admission_stamp();
+    SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
+    clock.advance(Duration::from_millis(20));
+    inner.tick(0.02);
+    let initial_jaw = inner.measured_positions[J7];
+    assert!(initial_jaw < -3.7, "expected open jaw before park, got {initial_jaw}");
+    let stamp = inner.current_admission_stamp();
+    assert!(SupervisorInner::unload_action(inner.check_admission(stamp).unwrap()).unwrap().is_some());
+    clock.advance(Duration::from_millis(20));
+    inner.tick(0.02);
+    assert!(inner.pending_normal_unload);
+
+    let req = LeaseDisconnect { connection: ConnectionHandle::try_new(0, client).unwrap() };
+    assert_eq!(
+        install_lease_disconnect(&mut inner, &req, std::time::Instant::now()),
+        LeaseOutcome::Disconnected { released: true, displaced_generation: generation }
+    );
+    bus.clear_log();
+    for _ in 0..25 {
+        clock.advance(Duration::from_millis(20));
+        inner.tick(0.02);
+    }
+    let frames = j7_commands(&bus.tx_log());
+    assert!(frames.iter().any(|f| {
+        let position = f32::from_le_bytes(f.data[..4].try_into().unwrap());
+        let speed = u16::from_le_bytes(f.data[4..6].try_into().unwrap());
+        f.id == 0x307 && speed > 0 && position > initial_jaw + 0.01
+    }), "expected an advancing J7 POS_FORCE target after disconnect: {frames:?}");
+
+    if !stop_mid_park {
+        for _ in 0..2000 {
+            clock.advance(Duration::from_millis(20));
+            let obs = inner.tick(0.02);
+            assert!(obs.fault.is_none(), "park fault: {:?}", obs.fault);
+            if !obs.is_torqued {
+                assert!(obs.positions.iter().zip(&rest).all(|(q, r)| (q - r).abs() < 0.01),
+                    "park disabled away from rest: {:?}", obs.positions);
+                bus.with(|s| {
+                    assert!(s.motors.iter().all(|m| !m.enabled), "mock motors still enabled");
+                    assert!((s.motors[J7].q - rest[J7]).abs() < 0.01, "mock jaw did not close");
+                });
+                return;
+            }
+        }
+        panic!("Damiao park did not finish after disconnect, measured {:?}", inner.measured_positions);
+    }
+
+    let successor = inner.acquire_lease("new cockpit").unwrap();
+    assert_eq!(inner.current_active_lease_gen(), successor);
+    assert!(inner.pending_normal_unload, "ordinary acquire did not stop the installed park");
+    assert!(inner.authorized_stop());
+    assert!(!inner.pending_normal_unload && inner.active_trajectory.is_none());
+    bus.clear_log();
+    for _ in 0..5 {
+        clock.advance(Duration::from_millis(20));
+        inner.tick(0.02);
+    }
+    let frames = j7_commands(&bus.tx_log());
+    assert!(!frames.is_empty(), "J7 must still be held after Stop");
+    assert!(frames.iter().all(|f| f.id == 0x307 && f.data[4..6] == [0, 0]),
+        "Stop must leave only stationary J7 hold frames: {frames:?}");
+}
+
+#[test]
 fn enable_writes_mode_4_reads_it_back_then_enables() {
     let (mut d, bus, _) = rig(true);
     d.set_torque(true).expect("enable");
