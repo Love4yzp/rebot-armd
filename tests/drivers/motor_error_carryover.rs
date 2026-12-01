@@ -33,6 +33,7 @@ struct FakeMotor {
     fault_state: u8,
     persist_fault: bool,
     silent_on_clear: bool,
+    silent_on_poll: bool,
     limits: DamiaoLimits,
 }
 
@@ -98,6 +99,7 @@ impl FakeBus {
                 fault_state: 0,
                 persist_fault: false,
                 silent_on_clear: false,
+                silent_on_poll: false,
                 limits: lim,
             })
             .collect();
@@ -132,7 +134,7 @@ impl CanTransport for FakeBus {
 
         if frame.id == 0x7FF && frame.data[2] == 0xCC {
             let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
-            if let Some(idx) = s.motors.iter().position(|m| m.id == id) {
+            if let Some(idx) = s.motors.iter().position(|m| m.id == id && !m.silent_on_poll) {
                 let fb = s.motors[idx].feedback_frame();
                 s.rx.push_back((fb, Some(now)));
             }
@@ -330,6 +332,64 @@ fn carried_over_0xd_on_boot_clears_and_stays_disabled_legacy_and_rt() {
 }
 
 #[test]
+fn poll_only_idle_carryover_clear_requires_fresh_disarmed_status_on_every_axis() {
+    for use_rt in [false, true] {
+        for (silent, enabled) in [(false, false), (true, false), (false, true)] {
+            let clock = MockClock::new();
+            let mut bus = FakeBus::new(clock.clone());
+            bus.with(|s| {
+                s.motors[3].fault_state = 0xD;
+                s.motors[3].silent_on_clear = true;
+                s.motors[6].silent_on_poll = silent;
+                s.motors[6].enabled = enabled;
+            });
+            let mut driver = DamiaoArmDriver::new_without_timeout_check(
+                bus.clone(), vec![1, 2, 3, 4, 5, 6, 7],
+            )
+            .with_joint_limits(b601_limits())
+            .unwrap();
+            driver.read_joint_states_rx_only().unwrap();
+            for motor in 1..=7 {
+                bus.transmit(&CanFrame::new_standard(0x7ff, &[motor, 0, 0xCC, 0, 0, 0, 0, 0]).unwrap())
+                    .unwrap();
+                driver.read_joint_states_rx_only().unwrap();
+                clock.advance(Duration::from_millis(20));
+            }
+            assert!(driver.feedback_ages()[0].is_some_and(|age| age == Duration::from_millis(140)));
+            let mut inner = SupervisorInner::new(ArmConfig::rebot_dm()).with_driver(Box::new(driver));
+            inner.lease_enabled = false;
+            bus.clear_tx_log();
+
+            let result = if use_rt {
+                inner
+                    .clear_fault_executor_bounded(Instant::now() + Duration::from_millis(50))
+                    .map_err(|err| err.to_string())
+            } else {
+                inner.clear_fault().map_err(|err| err.to_string())
+            };
+            let tx = bus.tx_log();
+            let clear_ids: Vec<_> = tx
+                .iter()
+                .filter(|frame| frame.data == damiao::CMD_CLEAR_FAULTS)
+                .map(|frame| frame.id)
+                .collect();
+            if silent || enabled {
+                let error = result.expect_err("incomplete or enabled status must refuse");
+                assert!(error.contains(if silent { "J7" } else { "torque is enabled" }), "{error}");
+                assert!(clear_ids.is_empty());
+                assert_eq!(bus.with(|s| s.motors[3].fault_state), 0xD);
+            } else {
+                assert_eq!(result, Ok(SafetyState::Idle));
+                assert_eq!(clear_ids, [4]);
+                assert!(tx.iter().any(|frame| frame.id == 0x7ff && frame.data[..3] == [4, 0, 0xCC]));
+                assert_eq!(bus.with(|s| s.motors[3].fault_state), 0);
+            }
+            assert!(!tx.iter().any(|frame| frame.data == damiao::CMD_ENABLE));
+        }
+    }
+}
+
+#[test]
 fn carried_over_multiple_affected_and_silent_clear_verifies_via_refresh() {
     let (mut inner, bus, _clock) = make_booted_carryover_supervisor(|s| {
         s.motors[0].fault_state = 0xD;
@@ -507,18 +567,18 @@ fn off_rest_pose_and_stale_feedback_refused_without_tx() {
         );
         assert!(bus.tx_log().is_empty(), "off-rest refusal must send 0 CAN frames");
 
-        // Stale feedback (> 100 ms).
+        // Stale feedback (> 250 ms).
         let (mut inner_stale, bus_stale, clock_stale) = make_booted_carryover_supervisor(|s| {
             s.motors[0].fault_state = 0xD;
         });
-        clock_stale.advance(Duration::from_millis(150));
+        clock_stale.advance(Duration::from_millis(251));
         if use_rt {
             let e = inner_stale
                 .clear_fault_executor_bounded(Instant::now() + Duration::from_millis(50))
                 .expect_err("stale feedback must refuse on RT");
             assert_eq!(
                 e,
-                ClearFaultError::Rejected(ClearRefusal::FreshFeedbackRequiredForRestingSupport)
+                ClearFaultError::Rejected(ClearRefusal::MotorErrorClearStatusStale { joint: 0 })
             );
         } else {
             let e = inner_stale

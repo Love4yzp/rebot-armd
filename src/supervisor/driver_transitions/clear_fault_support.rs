@@ -310,14 +310,15 @@ impl SupervisorInner {
             ClearRefusal as R, RestingSupportJointItem as Item, RestingSupportViolation as V,
             MAX_RESTING_SUPPORT_ITEMS,
         };
-        let Some(policy) = config.resting_pose.as_ref() else {
+        if config.resting_pose.is_none() {
             return Err(R::MotorErrorNotAtRestPose(V::NoRestingPoseConfigured));
-        };
+        }
         let tol = config.rest_pose_tolerance_rad;
         if !tol.is_finite() || tol <= 0.0 {
             return Err(R::FreshFeedbackRequiredForRestingSupport);
         }
-        let max_age = Duration::from_millis(policy.feedback_max_age_ms);
+        // Idle Damiao polling rotates across all axes at one status poll per release.
+        let max_age = crate::supervisor::observation::OBSERVATION_FEEDBACK_MAX_AGE;
         let rest = config.resting_positions();
         let arm_joints = config.arm_joints();
         let mut arm_positions = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
@@ -475,6 +476,7 @@ impl SupervisorInner {
         let mut co_rx_delta = 0u16;
         let mut co_tx_delta = 0u16;
         let mut scratch_status = std::mem::take(&mut self.scratch.status);
+        let mut scratch_ages = std::mem::take(&mut self.scratch.ages);
         let attempt = self
             .with_driver_and_owner_ref(|owner, drv| {
                 let before_budget = drv.release_budget_consumed();
@@ -531,7 +533,6 @@ impl SupervisorInner {
 
                 // 3. Require fresh disarm evidence across ALL motors (including J7) so a stale
                 //    enabled motor can never satisfy `enable_state == Unknown`.
-                let has_all_fresh_feedback = drv.is_feedback_valid();
                 let has_status_pre = drv.motor_status_into(&mut scratch_status);
                 let any_status_enabled = has_status_pre && scratch_status.contains(&1);
                 if !matches!(drv.enable_state(), EnableState::Disabled | EnableState::Unknown)
@@ -546,14 +547,22 @@ impl SupervisorInner {
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
                     return CarryoverAttempt::Refusal(R::MotorErrorClearRequiresDisarmed);
                 }
-                if !has_all_fresh_feedback {
+                drv.feedback_ages_into(&mut scratch_ages);
+                let max_age = crate::supervisor::observation::OBSERVATION_FEEDBACK_MAX_AGE;
+                let missing_joint = (0..owner.config.dof).find(|&joint| {
+                    scratch_ages.get(joint).copied().flatten().is_none_or(|age| age > max_age)
+                });
+                if missing_joint.is_some() || !drv.is_feedback_valid() {
                     if deadline.is_some() {
                         drv.set_tx_release_deadline(None);
                     }
                     let after_budget = drv.release_budget_consumed();
                     co_rx_delta = after_budget.0.saturating_sub(before_budget.0);
                     co_tx_delta = after_budget.1.saturating_sub(before_budget.1);
-                    return CarryoverAttempt::Refusal(R::FreshFeedbackRequiredForRestingSupport);
+                    let refusal = missing_joint.map_or(R::FreshFeedbackRequiredForRestingSupport, |joint| {
+                        R::MotorErrorClearStatusStale { joint }
+                    });
+                    return CarryoverAttempt::Refusal(refusal);
                 }
 
                 // 4. Evaluate J1–J6 rest-pose gate strictly AFTER the RX drain.
@@ -630,6 +639,7 @@ impl SupervisorInner {
                 }
             })
             .ok_or(ClearFaultWithAuthError::Clear(E::FeedbackUnavailable));
+        self.scratch.ages = scratch_ages;
         let attempt = match attempt {
             Ok(a) => a,
             Err(e) => {
