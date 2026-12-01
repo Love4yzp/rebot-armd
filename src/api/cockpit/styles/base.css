@@ -149,6 +149,10 @@ body.locked .pose-go { cursor: not-allowed; }
 
 /* ---------- app shell ---------- */
 .app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+.qualification-notice {
+  flex: none; margin: 0; padding: 4px 12px; text-align: center; font-size: 12px;
+  color: var(--sc-status-warning-fg); background: var(--sc-status-warning-bg);
+}
 .topbar {
   flex: none; height: var(--head-h); display: flex; align-items: center; gap: 16px;
   padding: 0 20px; padding-left: max(20px, env(safe-area-inset-left)); padding-right: max(20px, env(safe-area-inset-right));
@@ -342,6 +346,7 @@ body.ui-expert .main {
 .dp-sub { font-size: 11px; color: var(--sc-color-text-secondary); }
 .dp-sub.is-warn { color: var(--sc-status-warning-fg); }
 .dp-status { margin-left: auto; white-space: nowrap; }
+.dp-status.is-warn { white-space: normal; }
 .depth-read { position: absolute; z-index: 6; pointer-events: none; padding: 2px 7px; border-radius: 8px; white-space: nowrap; transform: translate(12px, -50%);
   background: rgba(17,24,39,0.85); color: #fff; font: 600 12px var(--mono); }
 .det-btn.det-trig::before { background: var(--sc-color-primary-dark); border-radius: 2px; }

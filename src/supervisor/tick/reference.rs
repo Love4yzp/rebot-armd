@@ -3,6 +3,18 @@
 #[allow(unused_imports)]
 use super::super::*;
 use super::RefStep;
+use crate::trajectory::TrajectoryPoint;
+
+pub(in crate::supervisor) mod accepted_step;
+
+enum Stepped {
+    Quintic(bool, f32),
+    Action(StepOut),
+    Arm(StepOut),
+    Replay(StepOut, &'static str, f64),
+}
+
+type GripperLearning = (Option<u64>, crate::gripper_baseline::MoveRecord, f64, f32);
 
 impl SupervisorInner {
     pub(in crate::supervisor) fn tick_step_reference(
@@ -12,7 +24,6 @@ impl SupervisorInner {
         driver_feedback_ok: bool,
         deferred_done: &mut Option<DeferredActionDone>,
     ) -> RefStep {
-        let mut reference_stepped = false;
 
         // 3. Step trajectory if active, or step servo target
         if self.active_trajectory.is_none() && !self.pending_normal_unload { self.gripper_motion_hold = None; }
@@ -23,21 +34,11 @@ impl SupervisorInner {
         // Action: the gripper reference (its own stall handling); Arm / Replay / Quintic move
         // J7 as part of a whole-arm reference and pass the J7 stall freeze.
         // Quintic: the sample is in `point_buf` (the scratch's, no allocation)
-        enum Stepped { Quintic(bool, f32), Action(StepOut), Arm(StepOut), Replay(StepOut, &'static str, f64) }
         let mut point_buf = std::mem::take(&mut self.scratch.point);
         // the scratch's step output: Path / Gripper / Replay steps write into its vectors
         let mut step_buf = std::mem::take(&mut self.scratch.step_out);
         let time_scale = self.motion_time_scale();
-        let (torque_feedback, load_feedback) = if self.driver.is_some() {
-            (self.driver_has_torque_feedback, self.driver_has_load_feedback)
-        } else {
-            (true, false) // Default in simulation / without physical driver
-        };
-        let feedback_fresh = if self.driver.is_some() {
-            driver_feedback_ok
-        } else {
-            true
-        };
+        let feedback_fresh = self.driver.is_none() || driver_feedback_ok;
         let mut approach_started: Option<u64> = None;
         // A planned motion's caps outlive its reference: kept from the tick it finishes
         // until it has settled (cleared after the output below).
@@ -52,7 +53,6 @@ impl SupervisorInner {
         } else {
             None
         };
-        let gripper_idx_for_ceiling = self.config.gripper_index();
         // a gripper action that ended since the last tick without reporting done (lease loss,
         // fault, cancel), or one still installed while the arm is stopped: hold the measured jaw;
         // one that reported done short of its command (stopped on something) and is not holding
@@ -75,17 +75,61 @@ impl SupervisorInner {
         self.gripper_ref_prev = grip_active;
         self.gripper_ref_done = false;
         self.gripper_ref_holding = false;
-        let mut grip_learned = None;
-        let cap_k = self.gripper_cap_ramp.map(|r| r.k_est);
-        let mut grip_contact: Option<crate::gripper_baseline::ContactInfo> = None;
-        let j7_pf_stale_before_step = self.is_pos_force_j7_stale();
-        let j7_pf_freeze_pos = if j7_pf_stale_before_step {
-            self.pos_force_j7_freeze_position()
+        let j7 = self.reference_j7_gate();
+        let stepped = self.sample_timed_reference(servo_dt, dt, time_scale, feedback_fresh, j7, false, &mut point_buf, &mut step_buf);
+        let grip_learned = self.take_reference_gripper_effects(!j7.stale);
+        if let Some(active) = self.active_trajectory.as_mut() {
+            if active.first_leg_ended() && active.start_then() { approach_started = active.action_id; }
+        }
+        self.publish_reference_gripper_learning(grip_learned);
+        let reference_stepped = self.apply_timed_reference(stepped, approach_started, &mut point_buf, false, deferred_done);
+        self.scratch.point = point_buf;
+        if self.macro_run.as_ref().is_some_and(|m| m.j7_intent_only) && !self.gripper_reference_active() {
+            self.j7_admitted_stamp = None;
+        }
+        // not stepped (no Path / Gripper / Replay reference): the buffer goes back unused
+        if self.scratch.step_out.positions.capacity() < step_buf.positions.capacity() { self.scratch.step_out = step_buf; }
+        if let Some(caps) = caps_before_step {
+            if self.active_trajectory.is_none() {
+                self.tracking.retained_motion_limits = Some(caps);
+            }
+        }
+        if let Some(vcaps) = vel_caps_before_step {
+            if self.active_trajectory.is_none() {
+                self.tracking.retained_motion_vel_caps = Some(vcaps);
+            }
+        }
+
+        self.tick_step_streaming(servo_dt, time_scale, reference_stepped, j7.stale, j7.freeze_pos)
+    }
+
+    fn reference_j7_gate(&self) -> J7PosForceGate {
+        let stale = self.is_pos_force_j7_stale();
+        let freeze_pos = stale.then(|| self.pos_force_j7_freeze_position()).flatten();
+        J7PosForceGate { stale, freeze_pos }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_timed_reference(
+        &mut self,
+        servo_dt: f64,
+        dt: f64,
+        time_scale: f64,
+        feedback_fresh: bool,
+        j7: J7PosForceGate,
+        owner_contact: bool,
+        point_buf: &mut TrajectoryPoint,
+        step_buf: &mut StepOut,
+    ) -> Option<(Option<u64>, Stepped)> {
+        let (torque_feedback, load_feedback) = if self.driver.is_some() {
+            (self.driver_has_torque_feedback, self.driver_has_load_feedback)
         } else {
-            None
+            (true, false) // Default in simulation / without physical driver
         };
+        let J7PosForceGate { stale: j7_pf_stale_before_step, freeze_pos: j7_pf_freeze_pos } = j7;
         let last_action_progress = self.last_action.as_ref().map_or(0.0, |a| a.progress);
-        let stepped = if let Some(active) = self.active_trajectory.as_mut() {
+        let cap_k = self.gripper_cap_ramp.map(|r| r.k_est);
+        self.active_trajectory.as_mut().map(|active| {
             let ctx = StepCtx {
                 dt: servo_dt,
                 time_scale,
@@ -105,11 +149,11 @@ impl SupervisorInner {
             let out = match &mut active.reference {
                 Reference::Quintic(traj) => {
                     // power governor: the reference advances at dt x scale (velocities scaled with it)
-                    traj.step_into(dt * time_scale, &mut point_buf);
+                    traj.step_into(dt * time_scale, point_buf);
                     if time_scale < 1.0 { for v in point_buf.velocities.iter_mut() { *v *= time_scale as f32; } }
                     Stepped::Quintic(traj.is_finished(), (traj.elapsed / traj.duration).min(1.0) as f32)
                 }
-                Reference::Path(path) => { path.step_into(&ctx, &mut step_buf); Stepped::Arm(std::mem::take(&mut step_buf)) }
+                Reference::Path(path) => { path.step_into(&ctx, step_buf); Stepped::Arm(std::mem::take(step_buf)) }
                 Reference::Gripper(grip) => {
                     if j7_pf_stale_before_step {
                         let g = grip.gripper_index;
@@ -130,16 +174,15 @@ impl SupervisorInner {
                                 "Gripper (J7) position-force feedback became stale (> 100 ms)",
                             ),
                         };
-                        Stepped::Action(std::mem::take(&mut step_buf))
+                        Stepped::Action(std::mem::take(step_buf))
                     } else {
                         grip.set_cap_stiffness(cap_k);
-                        grip.step_into(&ctx, &mut step_buf);
-                        grip_learned = grip.take_learning().map(|record| {
-                            let measured = ctx.measured.get(grip.gripper_index).copied().unwrap_or(f32::NAN);
-                            (active.action_id, record, grip.planned_speed, measured)
-                        });
-                        if let Some(c) = grip.last_contact { grip_contact = Some(c); }
-                        Stepped::Action(std::mem::take(&mut step_buf))
+                        if owner_contact {
+                            grip.step_with_owner_contact(&ctx, step_buf);
+                        } else {
+                            grip.step_into(&ctx, step_buf);
+                        }
+                        Stepped::Action(std::mem::take(step_buf))
                     }
                 }
                 Reference::Replay(replay) => {
@@ -161,20 +204,13 @@ impl SupervisorInner {
                                 "Gripper (J7) position-force feedback became stale (> 100 ms)",
                             ),
                         };
-                        Stepped::Replay(std::mem::take(&mut step_buf), replay.phase_name(), replay.t_s())
+                        Stepped::Replay(std::mem::take(step_buf), replay.phase_name(), replay.t_s())
                     } else {
-                        replay.step_into(&ctx, &mut step_buf);
-                        Stepped::Replay(std::mem::take(&mut step_buf), replay.phase_name(), replay.t_s())
+                        replay.step_into(&ctx, step_buf);
+                        Stepped::Replay(std::mem::take(step_buf), replay.phase_name(), replay.t_s())
                     }
                 }
             };
-            // Keep the persistent gripper hold ceiling synchronized with `GripperMotion` (including
-            // contact speed reduction) so completion and subsequent hold ticks preserve it.
-            if let Reference::Gripper(gm) = &active.reference {
-                if gripper_idx_for_ceiling == Some(gm.gripper_index) {
-                    self.gripper_hold_vel_ceiling = Some(gm.wire_velocity_ceiling());
-                }
-            }
             // same-side approach: progress over both legs; the first leg's end starts the short
             // segment (src/backlash.rs)
             let out = match (active.span.is_some(), out) {
@@ -182,11 +218,26 @@ impl SupervisorInner {
                 (true, Stepped::Arm(mut o)) => { o.progress = active.overall_progress(o.progress); Stepped::Arm(o) }
                 (_, o) => o,
             };
-            if active.first_leg_ended() && active.start_then() { approach_started = active.action_id; }
-            Some((active.action_id, out))
-        } else { None };
-        if let Some(c) = grip_contact { self.gripper_last_contact = Some(c); }
-        if let Some((action_id, rec, speed, measured)) = grip_learned {
+            (active.action_id, out)
+        })
+    }
+
+    fn take_reference_gripper_effects(&mut self, sampled: bool) -> Option<GripperLearning> {
+        let active = self.active_trajectory.as_mut()?;
+        let Reference::Gripper(grip) = &mut active.reference else { return None };
+        if self.config.gripper_index() == Some(grip.gripper_index) {
+            self.gripper_hold_vel_ceiling = Some(grip.wire_velocity_ceiling());
+        }
+        if !sampled { return None; }
+        self.gripper_last_contact = grip.last_contact.or(self.gripper_last_contact);
+        grip.take_learning().map(|record| {
+            let measured = self.measured_positions.get(grip.gripper_index).copied().unwrap_or(f32::NAN);
+            (active.action_id, record, grip.planned_speed, measured)
+        })
+    }
+
+    fn publish_reference_gripper_learning(&mut self, learned: Option<GripperLearning>) {
+        if let Some((action_id, rec, speed, measured)) = learned {
             if rec.calibration && self.rt_executor_owned {
                 self.record_executor_calibration_stroke(action_id, rec, speed, measured);
             } else if let Some(cal) = self.gripper_calibration.as_mut().filter(|c| Some(c.id) == action_id) {
@@ -199,6 +250,17 @@ impl SupervisorInner {
                 self.recycle_or_retire_move_samples(rec.samples);
             }
         }
+    }
+
+    fn apply_timed_reference(
+        &mut self,
+        stepped: Option<(Option<u64>, Stepped)>,
+        approach_started: Option<u64>,
+        point_buf: &mut TrajectoryPoint,
+        accepted: bool,
+        deferred_done: &mut Option<DeferredActionDone>,
+    ) -> bool {
+        let mut reference_stepped = false;
         if let Some(id) = approach_started {
             // macro actions (grasp, place) already have a phase `approach`: theirs is `final_approach`
             if self.macro_run.as_ref().is_some_and(|m| m.id == id) {
@@ -222,8 +284,8 @@ impl SupervisorInner {
             Some((action_id, Stepped::Arm(mut out))) => {
                 reference_stepped = true;
                 self.servo_stream_active = false;
-                self.gripper_hold_filter(&mut out.positions, &mut out.velocities);
-                if self.check_static_load_admission_commit(&out.positions).is_err() {
+                if !accepted { self.gripper_hold_filter(&mut out.positions, &mut out.velocities); }
+                if !accepted && self.check_static_load_admission_commit(&out.positions).is_err() {
                     self.scratch.step_out.positions = out.positions;
                     self.scratch.step_out.velocities = out.velocities;
                     self.abort_planned_motion_static_load_rt(action_id);
@@ -234,8 +296,8 @@ impl SupervisorInner {
             Some((action_id, Stepped::Replay(mut out, phase, t_s))) => {
                 reference_stepped = true;
                 self.servo_stream_active = false;
-                self.gripper_hold_filter(&mut out.positions, &mut out.velocities);
-                if self.check_static_load_admission_commit(&out.positions).is_err() {
+                if !accepted { self.gripper_hold_filter(&mut out.positions, &mut out.velocities); }
+                if !accepted && self.check_static_load_admission_commit(&out.positions).is_err() {
                     self.scratch.step_out.positions = out.positions;
                     self.scratch.step_out.velocities = out.velocities;
                     self.abort_planned_motion_static_load_rt(action_id);
@@ -252,8 +314,8 @@ impl SupervisorInner {
             Some((action_id, Stepped::Quintic(finished, progress))) => {
                 reference_stepped = true;
                 self.servo_stream_active = false;
-                self.gripper_hold_filter(&mut point_buf.positions, &mut point_buf.velocities);
-                if self.check_static_load_admission_commit(&point_buf.positions).is_err() {
+                if !accepted { self.gripper_hold_filter(&mut point_buf.positions, &mut point_buf.velocities); }
+                if !accepted && self.check_static_load_admission_commit(&point_buf.positions).is_err() {
                     self.abort_planned_motion_static_load_rt(action_id);
                 } else {
                     // swap: the previous command's memory goes back to the scratch
@@ -275,23 +337,16 @@ impl SupervisorInner {
             }
         }
 
-        self.scratch.point = point_buf;
-        if self.macro_run.as_ref().is_some_and(|m| m.j7_intent_only) && !self.gripper_reference_active() {
-            self.j7_admitted_stamp = None;
-        }
-        // not stepped (no Path / Gripper / Replay reference): the buffer goes back unused
-        if self.scratch.step_out.positions.capacity() < step_buf.positions.capacity() { self.scratch.step_out = step_buf; }
-        if let Some(caps) = caps_before_step {
-            if self.active_trajectory.is_none() {
-                self.tracking.retained_motion_limits = Some(caps);
-            }
-        }
-        if let Some(vcaps) = vel_caps_before_step {
-            if self.active_trajectory.is_none() {
-                self.tracking.retained_motion_vel_caps = Some(vcaps);
-            }
-        }
-
+        reference_stepped
+    }
+    fn tick_step_streaming(
+        &mut self,
+        servo_dt: f64,
+        time_scale: f64,
+        mut reference_stepped: bool,
+        j7_pf_stale_before_step: bool,
+        j7_pf_freeze_pos: Option<f32>,
+    ) -> RefStep {
         // Step-5 owner output-boundary revocation recheck (Linearization 2): if `PolicyAuthorization`
         // was bumped after Step 4 consumption or mid-tick before servo stepping, brake immediately
         // so zero policy-derived motion is emitted.
@@ -506,20 +561,8 @@ impl SupervisorInner {
                                     }
 
                                     // If all axes have servo_settled_ticks[i] >= 2, mark motion finished
-                                    if self.servo_settled_ticks.iter().all(|&ticks| ticks >= 2) {
-                                        self.release_servo_target();
-                                        self.safety.mark_motion_finished();
-                                        if self.commanded_velocities.iter().all(|&v| v == 0.0) {
-                                            self.clear_servo_ws_min_depths_rt();
-                                            let keep_stream = self.config.joint_tracking.as_ref().is_some_and(|jt| jt.enabled)
-                                                && self.tracking.has_residual_lead(
-                                                    &self.commanded_positions,
-                                                    &self.config.arm_joints(),
-                                                );
-                                            if !keep_stream {
-                                                self.servo_stream_active = false;
-                                            }
-                                        }
+                                    if !self.scheduled_feetech() && self.servo_settled_ticks.iter().all(|&ticks| ticks >= 2) {
+                                        self.finish_servo_reference();
                                     }
                                 }
                             }
@@ -623,4 +666,20 @@ impl SupervisorInner {
             time_scale,
         }
     }
+    fn finish_servo_reference(&mut self) {
+        self.release_servo_target();
+        self.safety.mark_motion_finished();
+        if self.commanded_velocities.iter().all(|&v| v == 0.0) {
+            self.clear_servo_ws_min_depths_rt();
+            let keep_stream = self.config.joint_tracking.as_ref().is_some_and(|jt| jt.enabled)
+                && self.tracking.has_residual_lead(
+                    &self.commanded_positions,
+                    &self.config.arm_joints(),
+                );
+            if !keep_stream {
+                self.servo_stream_active = false;
+            }
+        }
+    }
+
 }

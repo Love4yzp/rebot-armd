@@ -238,12 +238,9 @@ cp -r "${PACKAGING_DIR}/rootfs/usr/share/rebot-teleop/"* "${STAGING_DIR}/usr/sha
     echo "      rebot Python SDK copied from ${REBOT_SDK_DIR}/rebot"
 }
 
-# Arm profile of the kit (loaded by the init script with --config)
-mkdir -p "${STAGING_DIR}/usr/share/rebot-teleop/profile"
-cp -f "${REPO_ROOT}/kits/recamera-b601dm/profile/rebot-b601dm.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/rebot-b601dm.json"
-if [ -f "${REPO_ROOT}/profiles/so_arm101.json" ]; then
-    cp -f "${REPO_ROOT}/profiles/so_arm101.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/so_arm101.json"
-fi
+# Arm profiles (the kit's is loaded by the init script with --config), their URDFs and the cockpit
+# 3D models: B601-DM, SO-ARM101, B601-RS. Fails when a declared file is missing.
+"${SCRIPT_DIR}/stage_model_assets.sh" "${REPO_ROOT}" "${STAGING_DIR}/usr/share/rebot-teleop"
 if [ -f "${REPO_ROOT}/profiles/so_arm100.json" ]; then
     cp -f "${REPO_ROOT}/profiles/so_arm100.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/so_arm100.json"
 fi
@@ -306,15 +303,6 @@ cp -f "${MODELS_MANIFEST}" "${MODELS_DEST}/models.tsv"
     echo "      Bundled ${bundled_count} model(s) into /usr/share/rebot-teleop/models (${bundled_bytes} B raw)"
 }
 
-# Visual models and meshes (URDF + rbm1 binary bundle)
-mkdir -p "${STAGING_DIR}/usr/share/rebot-teleop/assets/so101_meshes"
-if [ -f "${REPO_ROOT}/assets/so101_new_calib.urdf" ]; then
-    cp -f "${REPO_ROOT}/assets/so101_new_calib.urdf" "${STAGING_DIR}/usr/share/rebot-teleop/assets/so101_new_calib.urdf"
-fi
-if [ -d "${REPO_ROOT}/assets/so101_meshes" ]; then
-    cp -rf "${REPO_ROOT}/assets/so101_meshes/"* "${STAGING_DIR}/usr/share/rebot-teleop/assets/so101_meshes/"
-fi
-
 # Gallery manifest: its "version" is the package version (the console reports it as the
 # installed version), written here so the two cannot differ.
 MANIFEST="${STAGING_DIR}/usr/share/rebot-teleop/rebot-teleop.json"
@@ -368,6 +356,17 @@ echo "[5/5] Verifying generated deb package..."
 dpkg-deb -I "${OUTPUT_DEB}"
 echo "---------------------------------------------------------------------"
 dpkg-deb -c "${OUTPUT_DEB}"
+DEB_LIST="$(dpkg-deb -c "${OUTPUT_DEB}" | awk '{print $NF}')"
+for f in profile/rebot-b601dm.json profile/so_arm101.json profile/rebot_b601_rs.json \
+    assets/reBot-DevArm_gripper.urdf assets/meshes/manifest.json assets/meshes/arm.bin assets/meshes/NOTICE.md \
+    assets/so101_new_calib.urdf assets/so101_meshes/manifest.json assets/so101_meshes/arm.bin assets/so101_meshes/NOTICE.md \
+    assets/ReBot_Arm_RS.urdf assets/b601rs_meshes/manifest.json assets/b601rs_meshes/arm.bin assets/b601rs_meshes/NOTICE.md; do
+    if ! printf '%s\n' "${DEB_LIST}" | grep -qx "./usr/share/rebot-teleop/${f}"; then
+        echo "Error: ${OUTPUT_DEB} lacks /usr/share/rebot-teleop/${f}" >&2
+        exit 1
+    fi
+done
+echo "Model assets present: B601-DM, SO-ARM101, B601-RS (URDF, manifest, arm.bin, notices)"
 
 DEB_BYTES=$(wc -c < "${OUTPUT_DEB}" | tr -d ' ')
 echo "====================================================================="

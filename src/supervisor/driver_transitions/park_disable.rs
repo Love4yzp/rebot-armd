@@ -213,6 +213,7 @@ impl SupervisorInner {
                 requested_at: Instant,
                 post_now: Instant,
                 disable_kind: crate::driver::DisableKind,
+                requested_ctx: Option<crate::driver::ext::RequestedDisableContext>,
                 frames_dispatched: bool,
                 dispatched_mask: u64,
                 snap: OwnerDriverSnapshot,
@@ -221,6 +222,19 @@ impl SupervisorInner {
 
         let stop_before_write = self.e_stop_latched.clone();
         let expected_stop_gen = self.stop_requests.as_ref().map(|s| s.applied());
+        let mint_spec = self.requested_disable_mint_spec(
+            None,
+            if !watchdog {
+                expected_stop_gen.or_else(|| Some(self.current_stop_gen()))
+            } else {
+                Some(self.current_stop_gen())
+            },
+            Some(crate::driver::ext::RequestedDisablePark {
+                watchdog,
+                action_id,
+                expected_stop_gen: if watchdog { None } else { expected_stop_gen },
+            }),
+        );
         let estop_state = &self.estop_state;
         let applied_estop_count = self.applied_estop_count;
         let stop_gen_atomic = &self.stop_gen;
@@ -299,6 +313,7 @@ impl SupervisorInner {
                         requested_at: now,
                         post_now: now,
                         disable_kind,
+                        requested_ctx: None,
                         frames_dispatched: false,
                         dispatched_mask: 0,
                         snap,
@@ -308,9 +323,10 @@ impl SupervisorInner {
                     let disable_kind = crate::driver::DisableKind::DisableRequested {
                         started_at: requested_at,
                     };
+                    let ctx = mint_spec.mint_at(requested_at);
                     // Run the live disable I/O BEFORE any shadow enqueue/drain so shadow work can
                     // never shift release-cutoff TX deadlines (Major #1).
-                    let res = if !watchdog {
+                    let res = with_requested_disable_context(drv, Some(ctx), |drv| if !watchdog {
                         let max_rx = if rt_executor_owned || drv.supports_rt_executor().is_ok() {
                             Some(0)
                         } else {
@@ -321,7 +337,7 @@ impl SupervisorInner {
                         drv.begin_disable_torque_budgeted(disable_kind, 0)
                     } else {
                         drv.begin_disable_torque(disable_kind)
-                    };
+                    });
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         let live_op_id =
@@ -396,6 +412,7 @@ impl SupervisorInner {
                             requested_at,
                             post_now,
                             disable_kind,
+                            requested_ctx: Some(ctx),
                             frames_dispatched,
                             dispatched_mask,
                             snap,
@@ -420,7 +437,7 @@ impl SupervisorInner {
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
 
-        let (res, requested_at, post_now, disable_kind, frames_dispatched, dispatched_mask, snap) =
+        let (res, requested_at, post_now, disable_kind, requested_ctx, frames_dispatched, dispatched_mask, snap) =
             match start {
                 ParkDisableStart::CancelBeforeDisable => {
                     self.cancel_park_before_disable(action_id);
@@ -450,6 +467,7 @@ impl SupervisorInner {
                     requested_at,
                     post_now,
                     disable_kind,
+                    requested_ctx,
                     frames_dispatched,
                     dispatched_mask,
                     snap,
@@ -460,6 +478,7 @@ impl SupervisorInner {
                         requested_at,
                         post_now,
                         disable_kind,
+                        requested_ctx,
                         frames_dispatched,
                         dispatched_mask,
                         snap,
@@ -476,6 +495,11 @@ impl SupervisorInner {
         self.background_disable_retry = None;
         self.active_disable_kind = Some(disable_kind);
         self.active_disable_client_park = (!watchdog).then_some(expected_stop_gen);
+        if let Some(ctx) = requested_ctx {
+            self.requested_disable.commit_active(ctx);
+        } else {
+            self.requested_disable.clear();
+        }
         self.disable_requested_at(requested_at);
 
         match res {

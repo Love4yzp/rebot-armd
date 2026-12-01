@@ -376,7 +376,7 @@ fn damiao_startup_survey_reports_every_axis_and_mints_separate_evidence() {
 
         let mut axes = [AxisProbe::Unknown; 2];
         let report = adapter.startup_probe(Instant::now() + Duration::from_millis(50), &mut axes);
-        assert_eq!(report, ProbeReport { queried: true, tx: 2, rx: 2, complete: true, failure: None });
+        assert_eq!(report, ProbeReport { queried: true, tx: 2, rx: 2, ..ProbeReport::PASSIVE });
         for (axis, (torque, fault)) in expected.into_iter().enumerate() {
             assert_eq!(axes[axis], AxisProbe::Answered {
                 torque, fault, mode: None, position_fresh: true, at: clock.now(),

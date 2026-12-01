@@ -69,7 +69,7 @@ fn r10_feetech_defers_incomplete_rest_window_within_1s_lifetime() {
         let mut drv = FeetechArmDriver::new(SharedSerial(Arc::clone(&serial)), vec![1])
             .with_calibrated(true)
             .with_tx_echo(Some(false));
-        drv.set_stopped_disable_gate(make_gate(1));
+        set_feetech_rest_gate(&mut drv, make_gate(1));
         assert!(drv.supports_budgeted_disable_await());
 
         // Only 1 rest sample -> window incomplete (`PendingDrainOrWindow`).
@@ -110,7 +110,7 @@ fn r10_feetech_defers_incomplete_rest_window_within_1s_lifetime() {
         let mut drv = FeetechArmDriver::new(SharedSerial(Arc::clone(&serial)), vec![1])
             .with_calibrated(true)
             .with_tx_echo(Some(false));
-        drv.set_stopped_disable_gate(make_gate(1));
+        set_feetech_rest_gate(&mut drv, make_gate(1));
 
         // Empty RX -> chunk timeout poisons the line.
         drv.read_joint_states().unwrap();
@@ -163,7 +163,7 @@ fn r10_feetech_defers_incomplete_rest_window_within_1s_lifetime() {
         let mut drv = FeetechArmDriver::new(SharedSerial(Arc::clone(&serial)), vec![1])
             .with_calibrated(true)
             .with_tx_echo(Some(false));
-        drv.set_stopped_disable_gate(make_gate(1));
+        set_feetech_rest_gate(&mut drv, make_gate(1));
         drv.read_joint_states().unwrap();
         let _ = serial.lock().unwrap().take_tx();
         let err = drv
@@ -174,7 +174,8 @@ fn r10_feetech_defers_incomplete_rest_window_within_1s_lifetime() {
         assert!(matches!(err, ArmDriverError::TorqueOffWouldDrop), "raised pose must refuse immediately: {err:?}");
         assert_eq!(spec_count_feetech_torque_off_writes(&serial.lock().unwrap().take_tx()), 0);
 
-        // Now switch to rest, start defer with 1 sample, then advance past 1 s -> DisableRequestExpired.
+        // Now switch to rest on a new release, then advance past 1 s -> DisableRequestExpired.
+        clock.advance(Duration::from_millis(20));
         {
             let mut ser = serial.lock().unwrap();
             ser.clear();

@@ -67,7 +67,7 @@ jobs:
             sh -n "$f" && echo "ok $f"
           done
       - name: Build script syntax
-        run: bash -n scripts/build_deb.sh && bash -n scripts/build_vision.sh && bash -n scripts/source_paths.sh
+        run: bash -n scripts/build_deb.sh && bash -n scripts/stage_model_assets.sh && bash -n scripts/build_vision.sh && bash -n scripts/source_paths.sh
       - name: build_vision.sh publication tests
         run: bash scripts/tests/build_vision_publish_test.sh
 

@@ -40,6 +40,9 @@ use super::ids::ArmId;
 use super::mailbox::MAX_DOF;
 use super::triple::{triple_buffer, Consumer, Producer};
 
+mod spares;
+pub(crate) use spares::AxisObservationSpares;
+
 /// Fixed-size, `Copy` owner state published alongside every observation on [`StateHub`].
 ///
 /// Zero heap allocations and zero locks on the RT control thread (`armd-control`); readers
@@ -966,6 +969,7 @@ struct Slot {
     owner: OwnerStateSnapshot,
     /// Preallocated string spares reused across state/fault/action transitions (0 alloc on RT).
     spares: ObservationSpares,
+    axis_spares: AxisObservationSpares,
     rt: RtSample,
 }
 
@@ -1247,43 +1251,6 @@ impl StatePublisher {
         (unused_back, unused_mid)
     }
 
-    /// Moves the preallocated string spares out of the back slot (0 alloc).
-    pub fn take_back_spares(&mut self) -> ObservationSpares {
-        std::mem::take(&mut self.producer.back_mut().spares)
-    }
-
-    /// Returns the string spares to the back slot before publishing (0 alloc, 0 drop).
-    pub fn restore_back_spares(&mut self, mut spares: ObservationSpares) {
-        let slot = self.producer.back_mut();
-        if spares.action_msg.capacity() > slot.spares.action_msg.capacity() {
-            slot.spares.action_msg = std::mem::take(&mut spares.action_msg);
-        }
-        if spares.prev_action_msg.capacity() > slot.spares.prev_action_msg.capacity() {
-            slot.spares.prev_action_msg = std::mem::take(&mut spares.prev_action_msg);
-        }
-        if spares.action_durability_warning.capacity()
-            > slot.spares.action_durability_warning.capacity()
-        {
-            slot.spares.action_durability_warning =
-                std::mem::take(&mut spares.action_durability_warning);
-        }
-        if spares.prev_action_durability_warning.capacity()
-            > slot.spares.prev_action_durability_warning.capacity()
-        {
-            slot.spares.prev_action_durability_warning =
-                std::mem::take(&mut spares.prev_action_durability_warning);
-        }
-        #[cfg(feature = "policy-runtime")]
-        {
-            if spares.policy_obs.is_some() && slot.spares.policy_obs.is_none() {
-                slot.spares.policy_obs = spares.policy_obs.take();
-            }
-            if spares.policy_shadow_vec.capacity() > slot.spares.policy_shadow_vec.capacity() {
-                slot.spares.policy_shadow_vec = std::mem::take(&mut spares.policy_shadow_vec);
-            }
-        }
-    }
-
     /// Puts `obs` into the back slot when it is empty (else back to the retire ring; never
     /// freed here when that ring has room). `ArmCore::publish`'s fallback for a displaced
     /// observation, which its encapsulation makes unreachable.
@@ -1314,6 +1281,7 @@ pub enum Poll {
 /// thread that forwards samples to subscribers.
 pub struct StateHub {
     state: super::rt_gate::RtGuardedMutex<HubState>,
+    feetech_qualification: OnceLock<bool>,
     /// `seq` of the newest publication (0: none yet).
     published: AtomicU64,
     dispatcher: OnceLock<std::thread::Thread>,
@@ -1386,6 +1354,7 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
         obs: None,
         owner: OwnerStateSnapshot::default(),
         spares: ObservationSpares::preallocated(),
+        axis_spares: AxisObservationSpares::new(dof.min(MAX_DOF)),
         rt: RtSample::with_dof(dof),
     };
     let (producer, consumer) = triple_buffer(slot(), slot(), slot());
@@ -1399,6 +1368,7 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
             last_action_diag_seq: 0,
         }),
         published: AtomicU64::new(0),
+        feetech_qualification: OnceLock::new(),
         dispatcher: OnceLock::new(),
         closed: AtomicBool::new(false),
         record: OnceLock::new(),
@@ -1557,6 +1527,15 @@ impl StateHub {
             .get()
             .copied()
             .unwrap_or(self.fallback_boot_instant)
+    }
+
+    /// Bind the process admission flag before constructing the first observation.
+    pub(crate) fn set_feetech_qualification(&self, admitted: bool) {
+        let _ = self.feetech_qualification.set(admitted);
+    }
+
+    pub(crate) fn feetech_qualification(&self) -> bool {
+        self.feetech_qualification.get().copied().unwrap_or_default()
     }
 
     /// Records the exact RT terminal edge for `action_id` (single-writer `armd-control`, zero

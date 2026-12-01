@@ -27,6 +27,7 @@ public:
 
     const std::vector<Detection>& getDetections() const { return detections_; }
     float last_mask_ms() const { return last_mask_ms_; }
+    rv::MaskStageMs last_mask_stage_ms() const { return mask_stage_ms_; }
     /** Last frame: input fill (letterbox) and postprocess (decode + NMS + masks), ms. */
     float last_pre_ms() const { return last_pre_ms_; }
     float last_post_ms() const { return last_post_ms_; }
@@ -58,6 +59,9 @@ private:
     float last_post_ms_ = -1.0f;
     const rv::ClassNames* class_names_ = nullptr;
     std::vector<float> scratch_;
+    rv::MaskStageMs mask_stage_ms_;
+    const bool proto_copy_enabled_ = rv::proto_copy_enabled();
+    std::vector<float> proto_buf_;
     std::vector<uint8_t> mask_buf_;
     std::vector<float> acc_buf_;
 };

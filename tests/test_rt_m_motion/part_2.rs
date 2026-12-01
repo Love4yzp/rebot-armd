@@ -879,6 +879,11 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
             fn clear_input_buffer(&mut self) { self.rx.clear(); }
         }
 
+        let mut config = parkable_2dof_config();
+        let rest = config.resting_pose.as_mut().unwrap();
+        rest.support_torque_limits.clear();
+        rest.support_load_limits = vec![(0, 0.25)];
+
         // Direct FeetechArmDriver checks
         {
             let clock = Arc::new(armd::transport::MockClock::new());
@@ -910,8 +915,9 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
                 arm_joints,
                 arm_joints_len: 2,
                 rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
-                rest_pose_tolerance_rad: 0.05,
+                rest_pose_tolerance_rad: 0.08,
             });
+            drv.set_rest_envelope(armd::driver::RestPoseEnvelope::from_config(&config));
             drv.read_joint_states().unwrap();
             drv.set_torque(true).unwrap();
             for _ in 0..3 {
@@ -994,12 +1000,7 @@ fn m3_client_park_first_disable_frame_rechecks_stop_at_driver_tx_gate() {
             let drv = FeetechArmDriver::new(transport, vec![1, 2])
                 .with_calibrated(true)
                 .with_tx_echo(Some(false));
-            let mut cfg = parkable_2dof_config();
-            if let Some(rp) = cfg.resting_pose.as_mut() {
-                rp.support_torque_limits.clear();
-                rp.support_load_limits = vec![(0, 1.0)];
-            }
-            let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+            let mut inner = SupervisorInner::new(config).with_driver(Box::new(drv));
             inner.attach_stop_requests(stops.clone());
             inner.tick(0.01);
             let stamp = inner.current_admission_stamp();

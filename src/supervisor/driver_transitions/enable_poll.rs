@@ -402,6 +402,9 @@ impl SupervisorInner {
                                 }
                             }
                         }
+                        if let Some(refusal) = self.try_feetech_preseed_refusal(&e, reducer) {
+                            return (refusal, rx);
+                        }
                         if reducer.origin == EnableOrigin::BrokerTransition {
                             if let Some(refusal) = self.try_disarmed_register_refusal(
                                 &e, budget.is_some() || reducer.budgeted,
@@ -628,9 +631,16 @@ impl SupervisorInner {
                 } else {
                     let has_loads = driver.joint_loads_into(&mut scratch_loads);
                     let loads_slice = has_loads.then_some(scratch_loads.as_slice());
+                    let recovery_ok = reducer.recovery_inhibit_mask == 0
+                        || crate::supervisor::position_inhibit::verify_driver_recovery_confirmation(
+                            &*driver,
+                            self.config.dof,
+                            self.config.gripper_index(),
+                        );
                     if !driver.is_feedback_valid()
                         || !Self::states_valid(&scratch_states, driver.capabilities(), self.config.dof, loads_slice)
                         || (driver.capabilities().enable_feedback && driver.enable_state() != EnableState::Enabled)
+                        || !recovery_ok
                     {
                         // Preserve any finite received temperatures for thermal enforcement
                         // even when another joint failed post-enable validation.
@@ -718,10 +728,15 @@ impl SupervisorInner {
                 let message = self.enter_failed_hold(was_torqued, |buf| {
                     buf.push_str(cause);
                 });
+                let recovery_fail = reducer.recovery_inhibit_mask != 0;
                 return EnableStepOutcome::Failed {
-                    rt_code: "FEEDBACK_UNAVAILABLE",
+                    rt_code: if recovery_fail {
+                        crate::supervisor::position_inhibit::CODE_RECOVERY_UNCONFIRMED
+                    } else {
+                        "FEEDBACK_UNAVAILABLE"
+                    },
                     message,
-                    feedback_unavailable: true,
+                    feedback_unavailable: !recovery_fail,
                     estop_interrupted: false,
                     timeout_unset: None,
                 };
@@ -947,6 +962,23 @@ impl SupervisorInner {
                 estop_interrupted: estop,
                 timeout_unset: None,
             };
+        }
+        if reducer.recovery_inhibit_mask != 0 {
+            if let Err(rt_code) = self.commit_recovery_inhibit_clear(
+                reducer.recovery_inhibit_mask,
+                budget.is_some() || reducer.budgeted,
+            ) {
+                let message = self.enter_failed_hold(was_torqued, |buf| {
+                    buf.push_str(rt_code);
+                });
+                return EnableStepOutcome::Failed {
+                    rt_code,
+                    message,
+                    feedback_unavailable: false,
+                    estop_interrupted: false,
+                    timeout_unset: None,
+                };
+            }
         }
         let armed_now = budget.map_or_else(Instant::now, |b| b.now);
         if use_cached {

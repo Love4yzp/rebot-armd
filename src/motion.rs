@@ -1912,6 +1912,12 @@ impl PathSource {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "supervisor/tick/reference/motion_step_state.rs"]
+mod accepted_step_state;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use accepted_step_state::{GripperStepState, PathStepState};
+
 #[derive(Debug, Clone)]
 pub struct PathTrajectory {
     source: PathSource,
@@ -2219,6 +2225,7 @@ pub struct GripperMotion {
     /// Which moves are recorded for learning ([`Self::take_learning`]).
     learn: LearnMode,
     samples: Option<MoveSamples>,
+    staged_learning: Option<accepted_step_state::GripperLearningStep>,
     /// Last contact verdict of this move.
     pub last_contact: Option<ContactInfo>,
     /// A contact verdict, a stall or a torque cap trip farther than holding_gap_rad from the
@@ -2325,7 +2332,7 @@ impl GripperMotion {
             contact_rad: None,
             contact_detector: GripperContactDetector::default(),
             lag_window: GripperProgressWindow::default(),
-            baseline: None, learn: LearnMode::Off, samples: None,
+            baseline: None, learn: LearnMode::Off, samples: None, staged_learning: None,
             last_contact: None, loaded: false, learned: None,
             extendable: false, hard_timeout_s: 0.0, progress_ref: (0.0, start),
             window_unloaded: true, cap_k: None,
@@ -2473,7 +2480,7 @@ impl GripperMotion {
             contact_rad: None,
             contact_detector: GripperContactDetector::default(),
             lag_window: GripperProgressWindow::default(),
-            baseline: None, learn: LearnMode::Off, samples: None,
+            baseline: None, learn: LearnMode::Off, samples: None, staged_learning: None,
             last_contact: None, loaded: false, learned: None,
             extendable: false, hard_timeout_s: 0.0, progress_ref: (0.0, start),
             window_unloaded: true, cap_k: None,
@@ -2597,9 +2604,7 @@ impl GripperMotion {
         if self.learn == LearnMode::Off || self.loaded || holding == Some(true) || !m_g.is_finite() { return; }
         let tol = if self.learn == LearnMode::Calibration { CALIBRATION_END_TOL_RAD } else { self.policy.holding_gap_rad.max(GRIPPER_STOP_SHORT_RAD) };
         if (self.target - m_g).abs() > tol { return; }
-        let Some(samples) = self.samples.take() else { return };
-        let direction = if (self.target - self.start) * self.close_dir() > 0.0 { Direction::Close } else { Direction::Open };
-        self.learned = Some(MoveRecord { direction, start_rad: self.start, end_rad: m_g, samples, calibration: self.learn == LearnMode::Calibration });
+        self.finish_learning_at(m_g);
     }
 
     fn squeeze_advance_s(&self) -> f64 {
@@ -2686,7 +2691,11 @@ impl GripperMotion {
     step_into_via_with!();
 
     /// One step, written into `positions` / `velocities` (their memory is reused).
-    fn step_with(&mut self, ctx: &StepCtx, mut positions: Vec<f32>, mut velocities: Vec<f32>) -> StepOut {
+    fn step_with(&mut self, ctx: &StepCtx, positions: Vec<f32>, velocities: Vec<f32>) -> StepOut {
+        self.step_with_contact(ctx, positions, velocities, true)
+    }
+
+    fn step_with_contact(&mut self, ctx: &StepCtx, mut positions: Vec<f32>, mut velocities: Vec<f32>, observe_contact: bool) -> StepOut {
         self.elapsed += ctx.dt;
         refill(&mut positions, ctx.commanded);
         zeros(&mut velocities, positions.len());
@@ -2884,75 +2893,11 @@ impl GripperMotion {
         if ctx.gripper_force_capped { self.loaded = true; }
         // a calibration stroke must not stall anywhere (near the target included)
         if self.learn == LearnMode::Calibration && (stalled || (ctx.gripper_force_capped && !clear)) { self.loaded = true; }
-        if ctx.feedback_fresh && ctx.torque_feedback {
-            if let Some(s) = self.samples.as_mut() { s.push_sample(m_g, tau_g.abs(), mv_g.abs(), Some(self.elapsed as f32)); }
-        }
+        if ctx.feedback_fresh && ctx.torque_feedback { self.offer_learning_sample(m_g, tau_g.abs(), mv_g.abs(), self.elapsed as f32); }
 
         let grasping = self.request.command == GripperCommand::Close && self.request.grasp;
-        // Unified grasp contact via shared `GripperContactDetector` + `GripperProgressWindow`:
-        // - Net-progress window (`progress_window_s <= 0.50 s`, watermark >= 0.002 rad) governs
-        //   both stopped torque contact and following-error `lag_hit`.
-        // - While moving, BOTH learned-baseline and uncalibrated branches enforce J7's measured
-        //   moving torque floors (`max(threshold, contact_torque_nm, 0.82 N·m, 0.9 * ceil)`)
-        //   sustained for GRIPPER_BASELINE_CONTACT_TICKS (3).
-        // - Once net progress stops, torque >= stopped threshold (`baseline + margin` when
-        //   calibrated, `contact_torque_nm` when uncalibrated) for GRIPPER_CONTACT_TICKS (2)
-        //   or `lag_hit` marks contact.
-        // Evaluate contact before an ordinary (non-cap) stall latch preempts it on the same tick:
-        // `SupervisorInner::tick` runs `gripper_stall_window` with the same net-progress window
-        // before stepping `GripperMotion`, so letting non-cap stalls run `contact_detector` keeps
-        // `contact_rad` and `last_contact` populated when a rigid stop reaches the window.
-        if grasping && self.contact_rad.is_none() && ctx.feedback_fresh && !(stalled && ctx.gripper_force_capped) {
-            let progress_window_s = gripper_progress_window_s(Some(self.planned_speed), 0.10);
-            let eval = self.contact_detector.step_with_baseline_data(&GripperContactInput {
-                baseline: None,
-                contact_torque_nm: self.policy.contact_torque_nm,
-                max_close_torque_nm: self.policy.max_close_torque_nm,
-                ceiling_torque_estimate_nm: self.ceiling_torque_estimate_nm,
-                stopped_stall_nm: None,
-                measured_pos: m_g,
-                dir,
-                baseline_speed: mv_g.abs(),
-                window_speed: Some(self.planned_speed),
-                tau_abs: tau_g.abs(),
-                dt: ctx.dt,
-                torque_feedback: ctx.torque_feedback,
-                active: self.moved,
-            }, self.baseline.as_ref());
-            let lag_hit = if (q_g - m_g) * dir >= GRIPPER_CONTACT_LAG_RAD && m_g.is_finite() {
-                self.lag_window.update(m_g, dir, ctx.dt, progress_window_s).1
-            } else {
-                self.lag_window.reset();
-                false
-            };
-            if lag_hit || eval.triggered {
-                self.contact_rad = Some(m_g);
-                self.contact_detector.reset();
-                self.lag_window.reset();
-                if let Some(raw) = self.planned_vel_raw {
-                    let contact_raw = crate::model::DamiaoGripperDrive::quantize_vel_raw(GRIPPER_CONTACT_SPEED).max(1);
-                    let next_raw = raw.min(contact_raw);
-                    self.planned_vel_raw = Some(next_raw);
-                    self.limit.max_velocity = crate::model::DamiaoGripperDrive::step_speed_f32(next_raw);
-                } else {
-                    self.limit.max_velocity = self.limit.max_velocity.min(GRIPPER_CONTACT_SPEED);
-                }
-                self.note_load(m_g);
-                let tau = tau_g.abs();
-                self.last_contact = Some(ContactInfo {
-                    at_rad: m_g,
-                    torque_nm: tau,
-                    threshold_nm: eval.threshold_nm,
-                    baseline_nm: eval.baseline_nm,
-                    margin_nm: eval.baseline_nm.map(|b| tau - b),
-                    source: if eval.triggered { ContactSource::Torque } else { ContactSource::Lag },
-                    threshold_source: eval.threshold_source,
-                });
-            }
-        } else {
-            self.contact_detector.reset();
-            self.lag_window.reset();
-        }
+        if observe_contact { self.observe_grasp_contact(ctx, stalled); }
+
         let stop = self.contact_stop();
         let target = stop.unwrap_or(self.target);
         // Step gripper toward the target unless the stall latch holds it.

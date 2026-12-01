@@ -105,6 +105,7 @@ function applyObservation(o, fromWs) {
   const st = parseState(o.safety_state), wasStopped = isStopped();
   S.state = st.name; S.fault = st.detail; S.faultCode = o.fault && typeof o.fault.code === 'string' ? o.fault.code : null;
   if (isStopped() && !wasStopped) { invalidateControlIntents(); resetPoseMode(); }
+  lgObserve(); // ledger events of this accepted observation (render only projects)
   if (S.presetRunning) {
     const presetAge = S.preset?.startedAt ? (Date.now() - S.preset.startedAt) : 0;
     // armd's state ends a preset: a slow velocity sample (real arm: 1-LSB velocity, stick-slip, the last velocity
@@ -125,7 +126,13 @@ function applyObservation(o, fromWs) {
 const BOOT_ID_RE = /^[0-9a-f]{16}$/;
 function noteBootId(id) {
   if (typeof id !== 'string' || !BOOT_ID_RE.test(id)) return 'unknown';
-  if (S.bootId == null) { S.bootId = id; return 'first'; }
+  if (S.bootId == null) {
+    // First known boot id: entries recorded on an earlier socket have no continuity with it (armd may have restarted).
+    S.bootId = id;
+    // Only entries and requests of other sockets are retired / fenced; this socket's continue.
+    LEDGER.sockFence = lgSockId(); lgRetireAll((e) => e.ws_id !== LEDGER.sockFence, 'boot_unbound');
+    return 'first';
+  }
   if (id === S.bootId) return 'same';
   S.bootId = id; S.leaseReleased = { reason: 'restart' };
   if (typeof msResetScope === 'function') msResetScope();
@@ -138,7 +145,7 @@ function acceptObservation(o, fromWs, ws = S.ws) {
   const ts = o.timestamp;
   if (fromWs) {
     if ((S.minObsTs !== -Infinity && ts <= S.minObsTs) || (S.obsTs !== -Infinity && ts <= S.obsTs)) return 'stale';
-    if (!ws.bootChecked) { ws.bootChecked = true; noteBootId(o.boot_id); }
+    if (!ws.bootChecked) ws.bootChecked = noteBootId(o.boot_id) !== 'unknown'; // a frame without boot_id decides nothing
     S.wsObsSeen = true; S.obsWs = ws; S.obsTs = ts; ws.lastValidAt = Date.now(); wsRetryN = 0; S.connLost = false; applyObservation(o, true); return 'applied';
   }
   S.minObsTs = Math.max(S.minObsTs, ts);
@@ -177,7 +184,6 @@ function connectWS() {
       syncEpoch(o.epoch_id);
       if (o.type === 'command_ack') {
         if (o.action_id != null) tkOwnAction(o.action_id);
-        if (pending.enable) msNoteEnableSucceeded(o);
         pending.resolve(o);
       } else pending.reject(rpcError(o));
       return;

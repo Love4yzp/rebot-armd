@@ -344,7 +344,13 @@ async function testEnableFailed(page, link, lang, width) {
 // 6 + 7. gripper panel gating and state labels
 async function testGripperPanel(page, link, lang) {
   link.patch = (o) => { o.is_torqued = false; o.lease_holder = 'rebot-mcp-other'; o.gripper_zero = { state: 'ok', j7: 0 }; o.gripper = Object.assign({}, o.gripper, { baseline: { state: 'learned', close_moves: 2, open_moves: 2 } }); };
-  await page.evaluate(() => { S.caps = S.caps || {}; S.caps.calibration_tools = Object.assign({}, S.caps.calibration_tools, { gripper: { zero_check: true } }); gtOpen(true); });
+  await page.evaluate(() => {
+    S.caps = S.caps || {};
+    S.caps.calibration_tools = Object.assign({}, S.caps.calibration_tools, {
+      gripper: { supported: true, zero_check: true, calibration: true },
+    });
+    gtOpen(true);
+  });
   // the page releases control (earlier steps may hold it); another client holds it, torque off
   await page.evaluate(() => sendReleaseLease());
   await waitFor(page, () => S.leaseGeneration == null && leaseOther() === 'rebot-mcp-other' && !!document.getElementById('gb-run'), null, 3000, 'gripper panel, other holder');
@@ -386,6 +392,64 @@ async function testLegendAndHint(page, lang, width) {
   pass(`legend has the saved-pose marker "${leg.t}"; video hint word-break ${ws} (${lang} ${width})`);
 }
 
+// Expert mode: the IK status lines of the hidden Cartesian panel follow a language switch; the lease pill, the
+// phone topbar badge, joint subtitles and jog labels fit their boxes (full text in a title); the video hint's
+// retry button stays inside the card; Stop / E-stop / Enable stay uncovered.
+async function testExpertFitAndIkLang(page, link, lang, width) {
+  link.patch = null;
+  if (!(await page.evaluate(() => document.body.classList.contains('ui-expert')))) { await page.click('[data-ui="expert"]'); await sleep(300); }
+  await waitFor(page, () => !$('lease-status').hidden && /is-readonly|is-own/.test($('lease-status').className), null, 5000, 'lease pill shown');
+  const ik = () => page.evaluate(() => ['ik-badge', 'ik-msg', 'ik-us'].map((id) => $(id).textContent));
+  const other = lang === 'zh' ? 'en' : 'zh';
+  const fitCheck = async (l) => {
+  const r = await page.evaluate(() => {
+    const vis = (e) => e && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+    const fits = (e) => e.scrollWidth <= e.clientWidth + 1 && e.scrollHeight <= e.clientHeight + 1;
+    const els = [$('lease-status-txt'), $('ex-ph-status'), ...document.querySelectorAll('#jog-list .jtitle .l2, #jog-list .jbtn span')].filter(vis);
+    const clipped = els.filter((e) => !fits(e)).map((e) => ({ t: e.textContent, sw: e.scrollWidth, cw: e.clientWidth, sh: e.scrollHeight, ch: e.clientHeight }));
+    const pill = $('lease-status').getBoundingClientRect(), txt = $('lease-status-txt').getBoundingClientRect();
+    const l2 = [...document.querySelectorAll('#jog-list .jtitle .l2')].map((e) => ({ t: e.textContent, title: e.title }));
+    const ph = $('ex-ph-status');
+    const top = (el, x, y) => { const e = document.elementFromPoint(x, y); return !!(e && (e === el || el.contains(e))); };
+    const c = (el) => { const q = el.getBoundingClientRect(); return [q.x + q.width / 2, q.y + q.height / 2]; };
+    const btns = Object.fromEntries(['btn-stop', 'btn-estop', 'btn-enable'].map((b) => [b, top($(b), ...c($(b)))]));
+    const rb = $('vhint-retry'); let retry = null;
+    if (vis(rb) && !$('vhint').classList.contains('hide')) {
+      const br = rb.getBoundingClientRect(); retry = { inside: true, b: Math.round(br.bottom) };
+      for (let a = rb.parentElement; a && a !== document.body; a = a.parentElement) {
+        const cs = getComputedStyle(a); if (cs.overflowY === 'visible' && cs.overflowX === 'visible') continue;
+        const ar = a.getBoundingClientRect(); if (br.bottom > ar.bottom + 0.5 || br.top < ar.top - 0.5) { retry = { inside: false, b: Math.round(br.bottom), clip: a.id || a.className, cb: Math.round(ar.bottom) }; break; }
+      }
+    }
+    return { clipped, pillIn: txt.right <= pill.right + 0.5, l2, ph: vis(ph) ? { t: ph.textContent, title: ph.title } : null, lsTitle: $('lease-status-txt').title, lsTxt: $('lease-status-txt').textContent, btns, retry };
+  });
+  assert.deepEqual(r.clipped, [], `expert texts fit (${l} ${width}): ${JSON.stringify(r.clipped)}`);
+  assert(r.pillIn, 'lease text inside its pill');
+  assert.equal(r.lsTitle, r.lsTxt, 'lease pill carries its full text as title');
+  assert(r.l2.length && r.l2.every((x) => x.title && !x.t.includes(x.title)) && r.l2.some((x) => /joint_\d/.test(x.title)), `joint subtitles without raw id, id in title: ${JSON.stringify(r.l2)}`);
+  if (r.ph) assert.equal(r.ph.title, r.ph.t, 'phone status badge carries its full text as title');
+  assert(Object.values(r.btns).every(Boolean), `Stop / E-stop / Enable not covered (${l} ${width}): ${JSON.stringify(r.btns)}`);
+  if (r.retry) assert(r.retry.inside, `video retry button inside its card (${l} ${width}): ${JSON.stringify(r.retry)}`);
+  return r;
+  };
+  const before = await ik();
+  await page.evaluate((l) => setLang(l), other); await sleep(400);
+  const after = await ik();
+  const rOther = await fitCheck(other);
+  await shot(page, `9-expert-fit-${other}-${width}-switched`);
+  const want = await page.evaluate(() => ({ ready: t('ik.ready'), per: t('ik.per_solve'), msgs: ['cart.enable_first', 'ready.readonly', 'ready.released', 'wait_telemetry'].map((k) => t(k)), follow: t('cart.following').split('{')[0] }));
+  await page.evaluate((l) => setLang(l), lang); await sleep(400);
+  const back = await ik();
+  assert.equal(after[0], want.ready, `IK badge in ${other} after the switch: ${JSON.stringify({ before, after })}`);
+  assert(want.msgs.includes(after[1]) || after[1].startsWith(want.follow), `IK message in ${other} after the switch: ${JSON.stringify({ before, after })}`);
+  assert(after[2] === '' || after[2].endsWith(want.per), `IK solve time in ${other}: ${after[2]}`);
+  assert.notDeepEqual(after.slice(0, 2), before.slice(0, 2), `IK lines changed with the language: ${JSON.stringify({ before, after })}`);
+  assert(back[0] === before[0] && back[1] !== after[1], `IK lines back in ${lang}: ${JSON.stringify({ before, after, back })}`);
+  const r = await fitCheck(lang);
+  await shot(page, `9-expert-fit-${lang}-${width}`);
+  pass(`expert fit + IK lines follow language (${lang} ${width}): "${before[1]}" -> "${after[1]}"; retry ${r.retry ? 'inside card' : 'not shown'}; lease ${JSON.stringify([r.lsTxt, rOther.lsTxt])}; topbar badge ${JSON.stringify([r.ph && r.ph.t, rOther.ph && rOther.ph.t])}`);
+}
+
 async function main() {
   const browser = await chromium.launch({ args: ['--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests'] });
   const port = await freePort();
@@ -404,6 +468,7 @@ async function main() {
       await testEnableFailed(page, link, 'en', 1024);
       await page.click('[data-ui="expert"]'); await sleep(300);
       await testEnableFailed(page, link, 'en', 1024);
+      await testExpertFitAndIkLang(page, link, 'en', 1024);
       assert.deepEqual(errors, [], 'no page errors');
       await context.close();
     }
@@ -414,6 +479,7 @@ async function main() {
       await testLegendAndHint(page, lang, width);
       await testEnableFailed(page, link, lang, width);
       if (width === 1024) { await page.click('[data-ui="expert"]'); await sleep(300); await testEnableFailed(page, link, lang, width); }
+      await testExpertFitAndIkLang(page, link, lang, width);
       assert.deepEqual(errors, [], 'no page errors');
       await context.close();
     }

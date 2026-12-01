@@ -426,6 +426,7 @@ impl SupervisorInner {
     }
 
     pub(crate) fn apply_stop_policy_in_tick(&mut self, policy: StopPolicy, in_tick: bool) {
+        let applied_stop_gen = self.stop_gen.load(Ordering::SeqCst);
         self.bump_motion_generation();
         #[cfg(not(target_arch = "wasm32"))]
         if policy == StopPolicy::NormalUnload {
@@ -621,6 +622,7 @@ impl SupervisorInner {
                         self.active_trajectory = Some(ActiveTrajectory::quintic(traj, None));
                         self.target_positions = home;
                         self.pending_normal_unload = true;
+                        self.stamp_installed_park_j7(applied_stop_gen);
                         self.unload_settle = None;
                         self.park_gripper_contact = false;
                         self.park_release = None;
@@ -755,8 +757,9 @@ impl SupervisorInner {
         }
         let now = Instant::now();
         if let Some(ref active) = self.active_lease {
-            let is_expired = active.generation <= self.fenced_lease_generation
-                || active.acquired_at.elapsed() >= self.lease_timeout;
+            let is_expired = active.generation <= self.effective_fenced_lease_generation()
+                || (self.active_lease_conn_id != 0 && self.is_connection_closed(self.active_lease_conn_id))
+                || now.saturating_duration_since(active.acquired_at) >= self.lease_timeout;
             if active.client_id == conn && !is_expired {
                 let gen = active.generation;
                 self.authorize_servo_stream_for_committed_lease(gen);
@@ -837,15 +840,15 @@ impl SupervisorInner {
                 return Err((active.client_id.clone(), active.generation));
             }
         }
-        // A new controller never inherits an expired controller's queued motion,
-        // nor a watchdog park started after the previous lease was released.
+        // Clear the old controller's queued motion and cancel any watchdog park.
+        // An installed client park survives lease loss even if acquire observes it first.
         self.cancel_watchdog_park_for_new_lease(client_id);
         #[cfg(feature = "policy-runtime")]
         if self.policy_run.is_some() {
             self.terminate_policy_run_static("LEASE_LOST", "cancelled", Some("LEASE_LOST"), Some("Control lease acquired by new controller"));
         }
         if let Some(old_gen) = self.active_lease.as_ref().map(|a| a.generation) {
-            self.fence_displaced_lease_generation(old_gen, true);
+            self.fence_displaced_lease_generation(old_gen, !self.lease_loss_preserves_park());
         }
         self.lease_generation_counter += 1;
         let gen = self.lease_generation_counter;
@@ -1140,8 +1143,8 @@ impl SupervisorInner {
     }
 
     /// Stops active motion FIRST if `client_id`/`generation` currently owns a valid lease, then
-    /// releases that lease (matching normal WS `release_lease` semantics). An expired lease is
-    /// dropped without cancelling a running watchdog park.
+    /// releases that lease (matching normal WS `release_lease` semantics). An installed park
+    /// continues to unload.
     pub fn release_lease_and_stop(&mut self, client_id: &str, generation: u64) -> bool {
         if self.detached {
             return false;
@@ -1151,7 +1154,7 @@ impl SupervisorInner {
                 && a.generation == generation
                 && a.acquired_at.elapsed() < self.lease_timeout
         });
-        if is_valid_owner {
+        if is_valid_owner && !self.lease_loss_preserves_park() {
             self.stop_motion();
         }
         self.release_lease(client_id, generation)

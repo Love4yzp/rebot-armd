@@ -10,6 +10,24 @@ use crate::rt_core::executor::driver_release::{
 };
 
 impl SupervisorInner {
+    pub(in crate::supervisor) fn scheduled_feetech(&self) -> bool {
+        self.feetech_motion_baseline.is_some() || self.pending_rx_poll.feetech_schedule.is_some()
+    }
+
+    pub(in crate::supervisor) fn feetech_native_fresh_with(&self, driver: &dyn ArmDriver, age: Duration) -> bool {
+        if !self.scheduled_feetech() { return true; }
+        Self::driver_native_fresh(driver, self.config.dof, age)
+    }
+
+    fn driver_native_fresh(driver: &dyn ArmDriver, dof: usize, age: Duration) -> bool {
+        let joints = core::array::from_fn::<_, { crate::model::MAX_MOTION_DOF }, _>(|i| i);
+        driver.fresh_joint_states_into(&joints[..dof], age, &mut [crate::model::JointState::default(); crate::model::MAX_MOTION_DOF])
+    }
+
+    pub(in crate::supervisor) fn feetech_native_fresh(&self, age: Duration) -> bool {
+        !self.scheduled_feetech() || self.read_driver_for_tick().is_some_and(|d| self.feetech_native_fresh_with(d.as_ref(), age))
+    }
+
 
     /// Shared Step-2 hardware poll implementation for [`crate::rt_core::ops::CoreOps::poll_hardware`]
     /// and [`crate::rt_core::ops::CoreOps::poll_hardware_for_release`].
@@ -67,6 +85,20 @@ impl SupervisorInner {
         let adapter_release = install_tx_cap
             && self.rt_executor_owned
             && crate::rt_core::executor::on_rt_control_thread();
+        // Tracking owns target generation and does not submit staged reference candidates.
+        // Filter the shared owner/driver grid before either side enters scheduled mode.
+        if budget.schedule.is_some()
+            && !(adapter_release
+                && self.config.feetech.is_some()
+                && !self.config.joint_tracking.as_ref().is_some_and(|tracking| tracking.enabled)
+                && self.driver.as_ref()
+                    .and_then(|slot| slot.as_exclusive_ref())
+                    .and_then(ArmDriver::rt_ext)
+                    .is_some_and(|rt| rt.supports_feetech_release_schedule()))
+        {
+            budget.schedule = None;
+        }
+        self.pending_rx_poll.feetech_schedule = budget.schedule;
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
             #[cfg(not(target_arch = "wasm32"))]
@@ -198,6 +230,11 @@ impl SupervisorInner {
             };
             let before_rx = self.sync_driver_budget_before(budget);
             let mut sb_rx = make_sb(budget, now_fn());
+            if let Some(slot) = self.pending_rx_poll.feetech_schedule.filter(|slot| slot.index % 2 != 0) {
+                // Ancillary RX owns the odd slot, including its full attribution window.
+                let cutoff = budget.deadline().checked_sub(self.tx_release_publish_margin()).unwrap_or(sb_rx.now);
+                sb_rx.deadline = slot.cutoff.min(cutoff);
+            }
             if before_rx.is_none() {
                 sb_rx.max_rx_frames = 0;
             }
@@ -367,8 +404,11 @@ impl SupervisorInner {
         executor_step2: bool,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> PendingRxPoll {
-        let mut out = PendingRxPoll { active: true, ..PendingRxPoll::default() };
+        let mut out = PendingRxPoll {
+            active: true, feetech_schedule: self.pending_rx_poll.feetech_schedule, ..PendingRxPoll::default()
+        };
         let mut new_motor_errors = None;
+        let mut startup_gripper_disarm = None;
         let mut sc = std::mem::take(&mut self.scratch);
         sc.recovered.clear();
         let margin = self.tx_release_publish_margin();
@@ -494,6 +534,7 @@ impl SupervisorInner {
                         let mut cap_cache = terminal_capture::CaptureDriverCache {
                             enable_state,
                             driver_caps: caps,
+                            supports_position_inhibits: driver.rt_ext().is_some_and(|ext| ext.supports_position_inhibits()),
                             feedback_valid: driver_valid && self.feedback_numeric_valid,
                             ..terminal_capture::CaptureDriverCache::default()
                         };
@@ -578,6 +619,9 @@ impl SupervisorInner {
                             }
                         }
                         if self.feedback_numeric_valid && all_fresh_age && driver_valid {
+                            if self.startup_gripper_feedback_pending && states_written {
+                                startup_gripper_disarm = Some(driver.is_hardware_disarmed_confirmed());
+                            }
                             if sc.rx.len() == self.config.dof && sc.rx.iter().all(Option::is_some) {
                                 sc.rx_vals.clear();
                                 sc.rx_vals.extend(sc.rx.iter().map(|t| t.unwrap()));
@@ -585,6 +629,7 @@ impl SupervisorInner {
                             }
                             let threshold = self.config.max_temperature - THERMAL_CLEAR_MARGIN_C;
                             let thermal_below = caps.temperature_feedback
+                                && (out.feetech_schedule.is_none() || Self::driver_native_fresh(driver, self.config.dof, THERMAL_FEEDBACK_FRESHNESS_LIMIT))
                                 && !self.temperatures.is_empty()
                                 && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold);
                             self.thermal_cooldown = Self::evaluate_thermal_cooldown_fields(
@@ -717,7 +762,13 @@ impl SupervisorInner {
                     .ok_or(crate::supervisor_lock::DriverTryError::Poisoned)
             };
             match poll_res {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(disarm_confirmed) = startup_gripper_disarm {
+                        if self.latch_wrapped_gripper_position() && disarm_confirmed {
+                            self.torque_intent = TorqueIntent::Off;
+                        }
+                    }
+                }
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => {
                     // M4: Never block on a contended legacy driver mutex during Step-2 RX poll.
                     self.driver_feedback_confirmed_cached = false;

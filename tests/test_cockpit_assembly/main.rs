@@ -155,6 +155,14 @@ fn make_deb_fixture() -> DebFixture {
     let repo = root.path().join("repo");
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     std::fs::copy(manifest.join("scripts/build_deb.sh"), repo.join("scripts/build_deb.sh")).unwrap();
+    std::fs::copy(manifest.join("scripts/stage_model_assets.sh"), repo.join("scripts/stage_model_assets.sh")).unwrap();
+    std::fs::create_dir_all(repo.join("profiles")).unwrap();
+    for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf"] {
+        std::fs::create_dir_all(repo.join(p).parent().unwrap()).unwrap();
+        std::fs::copy(manifest.join(p), repo.join(p)).unwrap();
+    }
+    copy_tree(&manifest.join("assets/so101_meshes"), &repo.join("assets/so101_meshes"));
+    copy_tree(&manifest.join("assets/b601rs_meshes"), &repo.join("assets/b601rs_meshes"));
     std::fs::copy(manifest.join("LICENSE"), repo.join("LICENSE")).unwrap();
     std::fs::copy(manifest.join("THIRD_PARTY_NOTICES.md"), repo.join("THIRD_PARTY_NOTICES.md")).unwrap();
     std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"armd\"\nversion = \"0.0.1-test\"\n").unwrap();
@@ -274,6 +282,13 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         assert!(text.contains("./usr/bin/armd"), "deb missing ./usr/bin/armd:\n{text}");
         assert!(text.contains("./usr/local/bin/armd -> /usr/bin/armd"), "deb missing symlink:\n{text}");
         assert!(!text.contains("index.html"), "deb must not ship standalone index.html:\n{text}");
+        for f in ["profile/rebot-b601dm.json", "profile/so_arm101.json", "profile/rebot_b601_rs.json",
+            "assets/reBot-DevArm_gripper.urdf", "assets/meshes/manifest.json", "assets/meshes/arm.bin", "assets/meshes/NOTICE.md",
+            "assets/so101_new_calib.urdf", "assets/so101_meshes/manifest.json", "assets/so101_meshes/arm.bin", "assets/so101_meshes/NOTICE.md",
+            "assets/ReBot_Arm_RS.urdf", "assets/b601rs_meshes/manifest.json", "assets/b601rs_meshes/arm.bin", "assets/b601rs_meshes/NOTICE.md",
+            "assets/b601rs_meshes/LICENSE-CERN-OHL-W-2.0.txt"] {
+            assert!(text.contains(&format!("./usr/share/rebot-teleop/{f}\n")), "deb missing {f}:\n{text}");
+        }
         let unpacked = tempfile::tempdir().unwrap();
         let ex = Command::new("dpkg-deb").arg("-x").arg(&deb_path).arg(unpacked.path()).output().expect("dpkg-deb -x");
         assert!(ex.status.success());
@@ -281,5 +296,12 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         assert!(armd_bytes.contains("fresh-armd-sentinel"), "deb usr/bin/armd is not fresh");
         assert!(!unpacked.path().join("usr/share/rebot-teleop/index.html").exists(), "standalone index.html must not exist");
         assert!(std::fs::read_dir(&fx.conflicting_target).unwrap().next().is_none(), "CARGO_TARGET_DIR must not be used");
+
+        // 4. A declared model asset missing from the checkout fails the build.
+        std::fs::remove_file(fx.repo.join("assets/so101_meshes/arm.bin")).unwrap();
+        let bad = run_build_deb(&fx, &["--flavor", "recamera", "0.0.1-test"]);
+        let err = String::from_utf8_lossy(&bad.stderr);
+        assert!(!bad.status.success(), "deb build must fail without so101_meshes/arm.bin");
+        assert!(err.contains("declared model asset missing") && err.contains("so101_meshes/arm.bin"), "{err}");
     }
 }

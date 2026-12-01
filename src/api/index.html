@@ -10,6 +10,7 @@
 <!-- @include cockpit/styles/base.css -->
 <!-- @include cockpit/styles/panels.css -->
 <!-- @include cockpit/styles/responsive.css -->
+<!-- @include cockpit/styles/position_inhibit.css -->
 <!-- @include cockpit/styles/motor_settings.css -->
 </style>
 </head>
@@ -67,6 +68,8 @@
     <button class="op-btn" id="btn-op" type="button" aria-label="操作员权限" title="操作员权限" data-i18n-aria="op.title" data-i18n-title="op.title" hidden></button>
     <button class="lang-btn" id="btn-lang" type="button" aria-label="Switch language">EN</button>
   </header>
+
+  <div class="qualification-notice" id="feetech-qualification-notice" role="status" data-i18n="feetech.qualification" hidden>资格验证版：SO-ARM101 支持正在验证中</div>
 
   <main class="main">
     <!-- ===== stage: live camera ===== -->
@@ -355,8 +358,8 @@
             </div>
             <div class="cart-side">
               <div class="tool-group"><span class="cap" data-i18n="step">步长</span><div class="seg seg-sm" id="step-seg" role="radiogroup" data-i18n-aria="step" aria-label="步长"></div></div>
-              <label class="grip-slider">
-                <span><b>J6</b><span data-i18n="grip">夹爪</span></span>
+              <label class="grip-slider armui-jaw">
+                <span><b class="armui-jaw-key">J6</b><span data-i18n="grip">夹爪</span></span>
                 <input type="range" id="grip-range" min="0" max="100" step="1" value="0" data-i18n-aria="grip.opening" aria-label="夹爪开度">
                 <output id="grip-pct">--%</output>
               </label>
@@ -365,6 +368,7 @@
         </div>
 
         <!-- joint jog -->
+        <p class="hint" id="armui-note" data-i18n="armui.jointOnly" hidden>Joint control only. This profile has no configured Cartesian controls.</p>
         <div class="jog-list" id="jog-list"></div>
 
         <!-- dual joystick -->
@@ -388,7 +392,7 @@
               </div>
               <div class="stick-cap"><span class="ttl" data-i18n="part.wrist">手腕</span>J4</div>
             </div>
-            <div class="grip-col" id="grip-col">
+            <div class="grip-col armui-jaw" id="grip-col">
               <div class="stick-cap"><span class="ttl" data-i18n="stick.grip6">夹爪 J6</span></div>
             </div>
           </div>
@@ -429,7 +433,7 @@
           </button>
           <button class="btn-estop" id="btn-estop" data-i18n-aria="estop.aria" aria-label="紧急停止">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M8 2.5h8l5.5 5.5v8L16 21.5H8L2.5 16V8z"/><path d="M8 12h8" stroke-linecap="round" stroke-width="2.6"/></svg>
-            <span><span data-i18n="estop">急停</span><small>E-STOP</small></span>
+            <span><span data-i18n="estop">急停</span><small lang="en" title="Emergency stop">E-STOP</small></span><!-- E-STOP: international safety marking, kept in both languages on purpose -->
           </button>
         </div>
         <div class="lease-status" id="lease-status" role="status" aria-live="polite" hidden>
@@ -481,6 +485,35 @@
         </div>
         <div class="owner-banner" id="owner-adapter-notice" role="status" hidden>
           <small data-i18n="owner.notice.doc_based">电机适配器尚未经过实机测试，无法确认扭矩状态。</small>
+        </div>
+        <div class="owner-banner is-danger pi-banner" id="pi-banner" role="alert" aria-live="polite" hidden>
+          <small class="pi-flash" id="pi-flash" role="status" data-i18n="pi.not_run_flash" hidden>使能没有执行。</small>
+          <b class="pi-title" id="pi-title"></b>
+          <ul class="pi-causes" id="pi-causes"></ul>
+          <small class="pi-safety" id="pi-safety"></small>
+          <small class="pi-iso" id="pi-iso" hidden></small>
+          <div class="pi-refusal" id="pi-refusal" role="status" hidden>
+            <b id="pi-refusal-h"></b>
+            <span id="pi-refusal-txt"></span>
+          </div>
+          <ul class="pi-reqs" id="pi-reqs">
+            <li id="pi-req-owner"></li><li id="pi-req-rest"></li><li id="pi-req-pin"></li><li id="pi-req-lease"></li><li id="pi-req-fresh"></li>
+          </ul>
+          <div class="pi-acts" id="pi-acts">
+            <button class="btn btn-primary pi-enable" id="pi-enable" type="button"><span id="pi-enable-txt"></span></button>
+            <button class="btn" id="pi-gate-act" type="button" hidden></button>
+            <button class="btn" id="pi-onsite" type="button"></button>
+          </div>
+          <small class="pi-why pi-why" id="pi-why" aria-live="polite"></small>
+          <details class="pi-details" id="pi-about">
+            <summary data-i18n="pi.about">关于此限制（剩余风险）</summary>
+            <p class="pi-about-txt" data-i18n="pi.about.txt"></p>
+          </details>
+          <details class="pi-details" id="pi-details">
+            <summary data-i18n="pi.details">技术详情</summary>
+            <pre class="mono" id="pi-details-pre"></pre>
+            <button class="btn" id="pi-copy" type="button"></button>
+          </details>
         </div>
         <div class="owner-banner" id="can-stall-msg" role="status" hidden></div>
         <div class="owner-banner ms-banner" id="ms-no-reply" role="alert" hidden></div>
@@ -598,14 +631,14 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/><path d="M12 11v10"/></svg><span class="pt"><span data-i18n="pre.park">收纳</span><small data-i18n="pre.park.d">折叠后断电</small></span>
             </button>
           </div>
-          <span class="grip-state"><span data-i18n="grip">夹爪</span> <em id="s-grip-state" style="font-style:normal">--</em><i class="gbar"><i id="s-grip-bar"></i></i><b id="s-grip-pct">--%</b></span>
+          <span class="grip-state armui-jaw"><span data-i18n="grip">夹爪</span> <em id="s-grip-state" style="font-style:normal">--</em><i class="gbar"><i id="s-grip-bar"></i></i><b id="s-grip-pct">--%</b></span>
         </div>
         <div class="ck-mid">
           <div class="ck-left">
-            <button class="pose-btn" id="btn-pose" type="button" aria-pressed="false" data-i18n-aria="pose.aria" aria-label="姿态模式（点击锁定，按住 Shift 临时切换）">
+            <button class="pose-btn armui-cart" id="btn-pose" type="button" aria-pressed="false" data-i18n-aria="pose.aria" aria-label="姿态模式（点击锁定，按住 Shift 临时切换）">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18l8-13 8 13z"/><path d="M12 5v13"/></svg><span data-i18n="pose.btn">姿态 / Pose</span>
             </button>
-            <div class="disc" id="pad-sxy" data-i18n-aria="pad.move" aria-label="移动摇杆">
+            <div class="disc armui-cart" id="pad-sxy" data-i18n-aria="pad.move" aria-label="移动摇杆">
               <span class="dir t" id="s-dir-t" data-ax="x" data-s="1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg><span class="lbl" data-i18n="d.fwd">前</span></span>
               <span class="dir b" id="s-dir-b" data-ax="x" data-s="-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg><span class="lbl" data-i18n="d.back">后</span></span>
               <span class="dir l" id="s-dir-l" data-ax="y" data-s="1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg><span class="lbl" data-i18n="d.left">左</span></span>
@@ -614,7 +647,7 @@
             </div>
           </div>
           <div class="ck-rot">
-            <div class="disc" id="pad-srot" data-i18n-aria="pad.rot" aria-label="视角摇杆（只动手腕：J4 抬头低头 / J5 左转右转）">
+            <div class="disc armui-cart" id="pad-srot" data-i18n-aria="pad.rot" aria-label="视角摇杆（只动手腕：J4 抬头低头 / J5 左转右转）">
               <span class="dir t" data-ax="p" data-s="-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg><span class="lbl" data-i18n="vr.up">抬头</span></span>
               <span class="dir b" data-ax="p" data-s="1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M6 13l6 6 6-6"/></svg><span class="lbl" data-i18n="vr.dn">低头</span></span>
               <span class="dir l" data-ax="r" data-s="-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6l-6 6 6 6"/></svg><span class="lbl" data-i18n="vr.l">左转</span></span>
@@ -623,16 +656,16 @@
             </div>
           </div>
           <div class="ck-right">
-            <div class="disc vslot" id="pad-sz" role="slider" aria-orientation="vertical" data-i18n-aria="pad.z" aria-label="升降滑杆" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
+            <div class="disc vslot armui-cart" id="pad-sz" role="slider" aria-orientation="vertical" data-i18n-aria="pad.z" aria-label="升降滑杆" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
               <span class="vz t" data-ax="z" data-s="1" aria-hidden="true" data-i18n="d.rise">升</span><span class="vz b" data-ax="z" data-s="-1" aria-hidden="true" data-i18n="d.lower">降</span>
               <i class="knob"></i>
             </div>
             <div class="cluster">
-              <div class="disc vslot" id="pad-sgrip" role="slider" aria-orientation="vertical" data-i18n-aria="pad.grip" aria-label="夹爪连续点动滑杆" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
+              <div class="disc vslot armui-jaw" id="pad-sgrip" role="slider" aria-orientation="vertical" data-i18n-aria="pad.grip" aria-label="夹爪连续点动滑杆" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
                 <span class="vz t" data-ax="grip" data-s="1" aria-hidden="true" data-i18n="d.open">开</span><span class="vz b" data-ax="grip" data-s="-1" aria-hidden="true" data-i18n="d.close">闭</span>
                 <i class="knob"></i>
               </div>
-              <div class="grip-jog-readout" id="s-grip-readout">
+              <div class="grip-jog-readout armui-jaw" id="s-grip-readout">
                 <span class="pct" id="s-grip-cmd-pct">--%</span>
                 <i class="gbar"><i id="s-grip-jog-bar"></i></i>
               </div>
@@ -706,19 +739,12 @@
         <div class="sc-card-title"><span data-i18n="kb.title">键盘快捷键</span></div>
         <div class="kbd-help">
           <span class="sub" data-i18n="mode.joint">关节点动</span>
-          <span><kbd>A</kbd><kbd>D</kbd></span><span data-i18n="kb.j1">J1 底座 逆 / 顺时针</span>
-          <span><kbd>S</kbd><kbd>W</kbd></span><span data-i18n="kb.j2">J2 大臂 后仰 / 前倾</span>
-          <span><kbd>↓</kbd><kbd>↑</kbd></span><span data-i18n="kb.j3">J3 小臂 下压 / 抬高</span>
-          <span><kbd>Q</kbd><kbd>E</kbd></span><span data-i18n="kb.j4">J4 手腕 下倾 / 上翘</span>
-          <span><kbd>←</kbd><kbd>→</kbd></span><span data-i18n="kb.j5">J5 手腕 旋左 / 旋右</span>
-          <span class="kb-dof7" hidden><kbd>R</kbd><kbd>F</kbd></span><span class="kb-dof7" data-i18n="kb.j6roll" hidden>J6 手腕 旋左 / 旋右</span>
-          <span><kbd>Z</kbd><kbd>X</kbd></span><span data-i18n="kb.j6">J6 夹爪 张开 / 夹紧（G 切换）</span>
-          <span class="sub" data-i18n="kb.cartsub">空间位姿 / 简化模式</span>
-          <span><kbd>W</kbd><kbd>S</kbd></span><span data-i18n="kb.x">X 前 / 后</span>
-          <span><kbd>A</kbd><kbd>D</kbd></span><span data-i18n="kb.y">Y 左 / 右</span>
-          <span><kbd>↑</kbd><kbd>↓</kbd></span><span data-i18n="kb.z">Z 升 / 降</span>
-          <span><kbd>E</kbd><kbd>Q</kbd></span><span data-i18n="kb.p">俯仰 上抬 / 下压</span>
-          <span><kbd>←</kbd><kbd>→</kbd></span><span data-i18n="kb.r">腕转 Roll</span>
+          <span class="sub kb-cartsub kb-cart" data-i18n="kb.cartsub">空间位姿 / 简化模式</span>
+          <span class="kb-cart"><kbd>W</kbd><kbd>S</kbd></span><span class="kb-cart" data-i18n="kb.x">X 前 / 后</span>
+          <span class="kb-cart"><kbd>A</kbd><kbd>D</kbd></span><span class="kb-cart" data-i18n="kb.y">Y 左 / 右</span>
+          <span class="kb-cart"><kbd>↑</kbd><kbd>↓</kbd></span><span class="kb-cart" data-i18n="kb.z">Z 升 / 降</span>
+          <span class="kb-cart"><kbd>E</kbd><kbd>Q</kbd></span><span class="kb-cart" data-i18n="kb.p">俯仰 上抬 / 下压</span>
+          <span class="kb-cart"><kbd>←</kbd><kbd>→</kbd></span><span class="kb-cart" data-i18n="kb.r">腕转 Roll</span>
           <span class="sub" data-i18n="kb.common">通用</span>
           <span><kbd>1</kbd>–<kbd>4</kbd></span><span data-i18n="kb.speed">速度 15 / 30 / 50 / 80 %（专家模式）</span>
           <span><kbd>H</kbd></span><span data-i18n="home">回零</span>
@@ -929,6 +955,35 @@
   <b id="col-title"></b><span id="col-sub"></span>
   <button class="btn" id="col-clear" type="button" data-i18n="en.clear_fault" hidden>⚠️ 点击清除故障</button>
 </div>
+<div class="calib-mask pid-mask" id="pid" hidden>
+  <aside class="calib-drawer pid-panel" role="dialog" aria-modal="false" aria-labelledby="pid-h">
+    <div class="calib-head">
+      <h3 id="pid-h" data-i18n="pid.title">现场恢复</h3>
+      <div class="cwiz-head-acts">
+        <button class="btn calib-x" id="pid-close" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+      </div>
+    </div>
+    <div class="pid-body">
+      <p class="pid-preface" data-i18n="pid.preface">先扶住机械臂。断电后电机不再出力，抬起的机械臂会下落。</p>
+      <ol class="pid-steps" id="pid-steps"></ol>
+      <div>
+        <b data-i18n="pid.verify">自动验证</b>
+        <ul class="pid-joints pid-verify">
+          <li id="pid-v-fresh" data-i18n="pid.v.fresh">电机反馈为最新（250 毫秒内）</li>
+          <li id="pid-v-owner" data-i18n="pid.v.owner">机械臂确认：在收纳位且力矩已关闭</li>
+          <li id="pid-v-clear" data-i18n="pid.v.clear">电机不再报告故障</li>
+        </ul>
+        <small class="pid-hint" id="pid-v-hint" hidden></small>
+      </div>
+      <p class="pid-final" id="pid-final" role="status" aria-live="polite" hidden></p>
+      <div class="pi-support" id="pid-support" hidden>
+        <span data-i18n="pid.support">把技术详情和发生前做了什么发给支持。机械臂保持断电或扶住状态，不要再次长按「使能」。</span>
+        <button class="btn" id="pid-copy" type="button" data-i18n="pi.copy_details">复制技术详情</button>
+      </div>
+      <button class="btn btn-primary" id="pid-done" type="button" data-i18n="op.close">关闭</button>
+    </div>
+  </aside>
+</div>
 <div class="calib-mask msd-mask" id="msd" hidden>
   <aside class="calib-drawer msd-panel" role="dialog" aria-modal="false" aria-labelledby="msd-h">
     <div class="calib-head">
@@ -1078,6 +1133,7 @@
 <!-- @include cockpit/i18n/en.js -->
 <!-- @include cockpit/i18n/i18n.js -->
 <!-- @include cockpit/shared/core.js -->
+<!-- @include cockpit/shared/arm_ui.js -->
 <!-- @include cockpit/shared/ws.js -->
 <!-- @include cockpit/panels/vision/detect.js -->
 <!-- @include cockpit/panels/calibration/handeye.js -->
@@ -1086,6 +1142,7 @@
 <!-- @include cockpit/panels/motion/input.js -->
 <!-- @include cockpit/panels/motion/teleop.js -->
 <!-- @include cockpit/panels/motion/safety.js -->
+<!-- @include cockpit/panels/motion/position_inhibit.js -->
 <!-- @include cockpit/panels/motion/motor_settings.js -->
 <!-- @include cockpit/panels/motion/motor_settings_drawer.js -->
 <!-- @include cockpit/panels/motion/simple.js -->

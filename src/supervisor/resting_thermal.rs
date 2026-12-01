@@ -145,7 +145,8 @@ impl SupervisorInner {
                     return RtRestingCheck::OffRest;
                 }
                 let fresh = self.feedback_numeric_valid
-                    && drv.feedback_all_within(dof, feedback_max_age);
+                    && drv.feedback_all_within(dof, feedback_max_age)
+                    && self.feetech_native_fresh_with(drv, feedback_max_age);
                 if !fresh {
                     return RtRestingCheck::OffRest;
                 }
@@ -262,7 +263,8 @@ impl SupervisorInner {
             if let Some(msg) = pre_violation {
                 return Some(msg);
             }
-            if !self.hardware_feedback_fresh(Duration::from_millis(policy.feedback_max_age_ms)) {
+            let age = Duration::from_millis(policy.feedback_max_age_ms);
+            if !self.hardware_feedback_fresh(age) || !self.feetech_native_fresh(age) {
                 return Some(format!("feedback older than {} ms", policy.feedback_max_age_ms));
             }
         }
@@ -331,6 +333,7 @@ impl SupervisorInner {
             if !self.feedback_numeric_valid
                 || ages.len() != dof
                 || !ages.iter().all(|a| a.is_some_and(|age| age <= max_age))
+                || !self.feetech_native_fresh_with(driver, max_age)
             {
                 return Some(format!("feedback older than {} ms", policy.feedback_max_age_ms));
             }
@@ -555,6 +558,7 @@ impl SupervisorInner {
                 || self.safety.state().is_stopped()
                 || !self.feedback_numeric_valid
                 || !self.last_poll_oldest_age.is_some_and(|age| age <= max_age)
+                || !self.feetech_native_fresh(max_age)
             { return false; }
         }
         let rest = self.config.resting_positions();
@@ -868,6 +872,7 @@ impl SupervisorInner {
                             .all(|a| a.is_some_and(|t| t <= THERMAL_FEEDBACK_FRESHNESS_LIMIT));
                     let threshold = self.config.max_temperature - THERMAL_CLEAR_MARGIN_C;
                     let thermal_below = fresh
+                        && self.feetech_native_fresh_with(drv, THERMAL_FEEDBACK_FRESHNESS_LIMIT)
                         && !self.temperatures.is_empty()
                         && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold);
                     let cd = Self::evaluate_thermal_cooldown_fields(

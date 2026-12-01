@@ -769,7 +769,7 @@ body.mode-stick .jog-list, body.mode-cart .jog-list { display: none; }
   font-size: 11px; color: var(--sc-color-text-secondary); touch-action: none; transition: background .1s, color .1s;
 }
 .jbtn svg { width: 18px; height: 18px; color: var(--sc-color-text); }
-.jbtn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.jbtn span { max-width: 100%; line-height: 1.15; text-align: center; overflow-wrap: anywhere; }
 .jbtn kbd { font: 600 10px var(--mono); color: var(--sc-color-text-tertiary); }
 .jbtn:hover { border-color: var(--sc-color-primary); }
 .jbtn.pressed { background: var(--sc-color-primary-dark); color: #fff; }
@@ -932,6 +932,7 @@ kbd { display: inline-block; min-width: 20px; padding: 1px 5px; margin-right: 2p
 .toast.err { border-color: #ffccc7; }
 .toast.err::before { background: #ff4d4f; }
 .toast code { font: 11px var(--mono); color: var(--sc-color-text-tertiary); }
+.toast.feetech-limit-refusal { flex-wrap: wrap; white-space: pre-line; overflow-wrap: anywhere; }
 .toast.warn { border-color: #ffd591; }
 .toast.warn::before { background: #faad14; }
 /* a toast with an action (Unlock): clickable, the cause on a second line */
@@ -989,3 +990,5 @@ body.op-locked .tool-item[data-op] > b::after { content: "\00a0🔒"; font-size:
 .preempt-actions .btn { min-width: 96px; justify-content: center; }
 @keyframes tin { from { opacity: 0; transform: translateY(-6px); } }
 
+/* descriptor-hidden controls (shared/arm_ui.js armUiApply): [hidden] wins over the control display rules */
+.armui-cart[hidden], .armui-jaw[hidden] { display: none !important; }

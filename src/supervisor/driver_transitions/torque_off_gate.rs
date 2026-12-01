@@ -575,6 +575,7 @@ impl SupervisorInner {
         allow_legacy_fallback: bool,
     ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
         use crate::rt_core::ops::TorqueProgress as Rt;
+        let recovery_inhibit_mask = self.check_position_inhibit_recovery_gate(origin)?;
         let use_rt_path = self.rt_executor_owned || matches!(origin, EnableOrigin::BrokerTransition);
         let prep_res: Result<(bool, Option<f32>, bool), &'static str> = if use_rt_path {
             self.enable_prepare_rt(Some(authority))
@@ -623,13 +624,14 @@ impl SupervisorInner {
             || self.driver.is_none()
             || self.driver_supports_rt_executor_nonblocking();
         Ok(
-            match self.start_enable_reducer(
+            match self.start_enable_reducer_with_recovery(
                 origin,
                 was_torqued,
                 prev_gripper_cmd,
                 Some(authority),
                 budgeted,
                 mit_qualified,
+                recovery_inhibit_mask,
             ) {
                 EnableStepOutcome::Armed(_) => Ok(Rt::Done),
                 EnableStepOutcome::Pending { wake } => Ok(Rt::Pending { wake }),
@@ -722,6 +724,26 @@ impl SupervisorInner {
         }
     }
 
+    /// A lost lease can release a post-reset hold only through the normal rest-pose gate.
+    pub(in crate::supervisor) fn service_holding_lease_loss(&mut self, now: Instant) {
+        if !self.lease_enabled
+            || self.lease_generation_counter == 0
+            || self.fenced_lease_generation < self.lease_generation_counter
+            || self.active_lease_gen_at(now) != 0
+            || !self.holding_after_clear()
+            || self.shutdown_committed
+            || self.estop_pending()
+            || self.internal_fault_lane.is_fenced()
+            || self.calibration_busy
+            || self.core.motion_inhibited_by_config()
+            || self.torque_transition.is_some()
+            || !self.is_resting_pose_static_ok()
+        {
+            return;
+        }
+        let _ = self.start_disable_torque_transition(DisableOrigin::Detached { deadline: None });
+    }
+
     /// Starts a torque-disable transition without waiting for its confirmation.
     ///
     /// Exempt from `Admitted` (Invariant 1c): torque disable is a stop-direction action that
@@ -729,6 +751,13 @@ impl SupervisorInner {
     /// governed by resting-pose and torque-off safety checks, zero-alloc on RT).
     pub(crate) fn begin_disable_torque_transition(
         &mut self,
+    ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
+        self.start_disable_torque_transition(DisableOrigin::BrokerTransition)
+    }
+
+    fn start_disable_torque_transition(
+        &mut self,
+        origin: DisableOrigin,
     ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
         use crate::rt_core::ops::TorqueProgress as Rt;
         if self.disable_is_noop() {
@@ -781,9 +810,16 @@ impl SupervisorInner {
         } else {
             let dof = self.config.dof;
             let feedback_numeric_valid = self.feedback_numeric_valid;
-            let active_lease_gen = (self.lease_enabled && !self.safety.state().is_stopped())
+            let broker_owned = origin == DisableOrigin::BrokerTransition;
+            let rt_executor_owned = self.rt_executor_owned;
+            let active_lease_gen = (broker_owned && self.lease_enabled && !self.safety.state().is_stopped())
                 .then(|| self.current_active_lease_gen())
                 .filter(|&g| g > 0);
+            let mint_spec = self.requested_disable_mint_spec(
+                active_lease_gen,
+                Some(self.current_stop_gen()),
+                None,
+            );
             let mut ages_buf = std::mem::take(&mut self.scratch.ages);
             let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
             let locked = {
@@ -816,8 +852,15 @@ impl SupervisorInner {
                     let disable_kind = crate::driver::DisableKind::DisableRequested {
                         started_at: requested_at,
                     };
+                    let ctx = mint_spec.mint_at(requested_at);
                     drv.tx_mut().set_disable_authority(None, active_lease_gen);
-                    let res = drv.begin_disable_torque_budgeted(disable_kind, 0);
+                    let res = with_requested_disable_context(drv, Some(ctx), |d| {
+                        if broker_owned || rt_executor_owned || d.supports_rt_executor().is_ok() {
+                            d.begin_disable_torque_budgeted(disable_kind, 0)
+                        } else {
+                            d.begin_disable_torque(disable_kind)
+                        }
+                    });
                     let frames_dispatched = drv.disable_frames_dispatched();
                     let dispatched_mask = drv.disable_dispatched_mask();
                     let post_now = drv.clock_now();
@@ -831,7 +874,7 @@ impl SupervisorInner {
                     );
                     #[cfg(not(target_arch = "wasm32"))]
                     shadow_rt.drain_from_driver(drv);
-                    (res, requested_at, post_now, disable_kind, frames_dispatched, dispatched_mask, snap)
+                    (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)
                 }) {
                     Ok(v) => Ok(v),
                     Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(true),
@@ -841,14 +884,14 @@ impl SupervisorInner {
             self.scratch.ages = ages_buf;
             self.scratch.fb.bounds = bounds_buf;
             match locked {
-                Ok((res, requested_at, post_now, disable_kind, frames_dispatched, dispatched_mask, snap)) => {
+                Ok((res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)) => {
                     self.reset_disable_lock_contention();
                     self.owner_driver_snapshot = snap;
                     self.stop_motion();
                     self.commanded_velocities.fill(0.0);
                     self.background_disable_retry = None;
                     self.disable_requested_at(requested_at);
-                    Some((res, post_now, disable_kind, frames_dispatched, dispatched_mask))
+                    Some((res, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask))
                 }
                 Err(true) => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -879,38 +922,39 @@ impl SupervisorInner {
                 }
             }
         };
-        if let Some((_, _, disable_kind, _, _)) = started {
+        if let Some((_, _, disable_kind, ctx, _, _)) = started {
             self.active_disable_kind = Some(disable_kind);
             self.active_disable_client_park = None;
+            self.requested_disable.commit_active(ctx);
         }
         Ok(match started {
             None => {
                 self.disable_accepted();
                 self.torque_off_finish_rt().map(|()| Rt::Done)
             }
-            Some((Ok(crate::driver::TorqueProgress::Pending { .. }), post_now, disable_kind, frames_dispatched, dispatched_mask)) => {
+            Some((Ok(crate::driver::TorqueProgress::Pending { .. }), post_now, disable_kind, _, frames_dispatched, dispatched_mask)) => {
                 if self.all_joints_dispatched_for_disable(frames_dispatched, dispatched_mask) {
                     self.disable_first_frame_accepted();
                 }
                 self.torque_transition = Some(TorqueTransition::Disable {
-                    origin: DisableOrigin::BrokerTransition,
+                    origin,
                     kind: disable_kind,
                 });
                 Ok(Rt::Pending { wake: post_now })
             }
-            Some((Ok(crate::driver::TorqueProgress::Done(_)), _, _, _, _)) => {
+            Some((Ok(crate::driver::TorqueProgress::Done(_)), _, _, _, _, _)) => {
                 self.disable_accepted();
                 self.torque_off_finish_rt().map(|()| Rt::Done)
             }
-            Some((Err(e @ crate::driver::ArmDriverError::PartialDisable { .. }), _, _, _, _)) => {
+            Some((Err(e @ crate::driver::ArmDriverError::PartialDisable { .. }), _, _, _, _, _)) => {
                 let (_, code) = self.handle_partial_disable_abort(e);
                 Err(code)
             }
-            Some((Err(crate::driver::ArmDriverError::LeaseFenced), _, _, _, _)) => {
+            Some((Err(crate::driver::ArmDriverError::LeaseFenced), _, _, _, _, _)) => {
                 self.clear_active_disable_retry_state();
                 Err("LEASE_LOST")
             }
-            Some((Err(e), post_now, disable_kind, frames_dispatched, dispatched_mask)) => {
+            Some((Err(e), post_now, disable_kind, _, frames_dispatched, dispatched_mask)) => {
                 let refused = matches!(
                     e,
                     crate::driver::ArmDriverError::TorqueOffWouldDrop

@@ -317,6 +317,17 @@ impl SupervisorInner {
         dt: f64,
         gravity_output_enabled: bool,
     ) -> crate::supervisor::TickOutput {
+        self.service_measured_hold(dt, gravity_output_enabled, false, 0, false)
+    }
+
+    pub(in crate::supervisor) fn service_measured_hold(
+        &mut self,
+        dt: f64,
+        gravity_output_enabled: bool,
+        keep_commanded_target: bool,
+        isolated: u64,
+        probe_isolated: bool,
+    ) -> crate::supervisor::TickOutput {
         use crate::driver::{JointHoldStatus, TxBatchOutcome};
         use crate::supervisor::TickOutput;
         if self.urgent_stop_unapplied() {
@@ -326,12 +337,23 @@ impl SupervisorInner {
             return TickOutput::None;
         }
         let dof = self.config.dof.min(crate::rt_core::mailbox::MAX_DOF);
-        let (mut hold_mask, invalidated_mask) = self.snapshot_measured_hold_with_invalidated();
+        let (captured_mask, invalidated_mask) = self.snapshot_measured_hold_with_invalidated();
+        let mut hold_mask = if isolated == 0 { captured_mask } else {
+            let all = (1u64 << dof) - 1;
+            if probe_isolated { all } else { all & !isolated }
+        };
 
         let mut targets = std::mem::take(&mut self.scratch.targets);
         targets.clear();
         for i in 0..self.config.dof {
-            let pos = if i < dof {
+            let measured_only = isolated != 0 && i < dof
+                && (isolated & (1u64 << i) != 0 || captured_mask & (1u64 << i) == 0
+                    || self.owner_driver_snapshot.fresh_samples[i].is_none());
+            let pos = if measured_only {
+                f32::NAN
+            } else if keep_commanded_target && i < dof && hold_mask & (1u64 << i) != 0 {
+                self.commanded_positions[i]
+            } else if i < dof {
                 self.measured_hold.captured_positions[i].unwrap_or(0.0)
             } else {
                 0.0
@@ -386,7 +408,7 @@ impl SupervisorInner {
         // L3: An empty mask with no owner-tracked queued holds takes NO driver lock at all.
         let keep_queued_mask = hold_mask & !invalidated_mask;
         let needs_prune = (self.measured_hold.owner_pending_hold_mask & !keep_queued_mask) != 0;
-        if hold_mask == 0 && !needs_prune {
+        if hold_mask == 0 && isolated == 0 && !needs_prune {
             self.measured_hold.consecutive_lock_contended = 0;
             self.measured_hold.lock_contended_escalated = false;
             self.scratch.targets = targets;
@@ -532,14 +554,37 @@ impl SupervisorInner {
         let mut shadow_stale_hm = crate::torque::ChannelMask::EMPTY;
 
         let out = match write_res {
-            Ok(report) => {
+            Ok(mut report) => {
+                let omitted = isolated & !effective_hold_mask;
+                let omitted_count = omitted.count_ones() as usize;
+                let sent_mask = if isolated == 0 { sent_mask } else {
+                    report.joint_status[..report.dof.min(dof)].iter().enumerate().fold(0, |mask, (j, status)| {
+                        if matches!(status, JointHoldStatus::Held | JointHoldStatus::HeldStaleTarget) {
+                            mask | (1u64 << j)
+                        } else { mask }
+                    })
+                };
+                if omitted_count != 0 {
+                    report.outcome = match report.outcome {
+                        TxBatchOutcome::Complete => TxBatchOutcome::Deferred { pending: omitted_count },
+                        TxBatchOutcome::Deferred { pending } => TxBatchOutcome::Deferred { pending: pending + omitted_count },
+                        TxBatchOutcome::Expired { dropped, pending } => TxBatchOutcome::Expired {
+                            dropped, pending: pending + omitted_count,
+                        },
+                    };
+                }
                 let n = report.dof.min(dof);
                 let mut next_pending_mask = 0u64;
                 for j in 0..n {
-                    self.measured_hold.joint_status[j] = report.joint_status[j];
+                    let status = if omitted & (1u64 << j) == 0 {
+                        report.joint_status[j]
+                    } else {
+                        JointHoldStatus::UnheldNoFreshFeedback
+                    };
+                    self.measured_hold.joint_status[j] = status;
                     #[cfg(not(target_arch = "wasm32"))]
                     if j < crate::torque::MAX_CHANNELS {
-                        match report.joint_status[j] {
+                        match status {
                             JointHoldStatus::Held | JointHoldStatus::Queued => {
                                 shadow_hm.insert(j as u8);
                             }
@@ -547,18 +592,19 @@ impl SupervisorInner {
                                 shadow_hm.insert(j as u8);
                                 shadow_stale_hm.insert(j as u8);
                             }
+                            JointHoldStatus::Inhibited => {}
                             _ => {}
                         }
                     }
-                    if report.joint_status[j] == JointHoldStatus::Queued
-                        || (report.joint_status[j] == JointHoldStatus::HeldStaleTarget
+                    if status == JointHoldStatus::Queued
+                        || (status == JointHoldStatus::HeldStaleTarget
                             && has_pending_holds)
                     {
                         next_pending_mask |= 1u64 << j;
                     }
                     // B2: Preserve captured hold targets while torque_intent == On; only clear
                     // when explicitly SkippedOff (UnheldNoVerifiedMode preserves captured_positions).
-                    if report.joint_status[j] == JointHoldStatus::SkippedOff {
+                    if status == JointHoldStatus::SkippedOff {
                         self.measured_hold.captured_positions[j] = None;
                         self.measured_hold.captured_continuity_epoch[j] = None;
                         self.measured_hold.last_seen_fresh_at[j] = None;
@@ -721,6 +767,7 @@ impl SupervisorInner {
         self.disable_pending = false;
         self.active_disable_kind = None;
         self.active_disable_client_park = None;
+        self.requested_disable.clear();
         self.last_disable_attempt = None;
         self.background_disable_retry = None;
     }
@@ -857,6 +904,17 @@ impl SupervisorInner {
                 return true;
             }
         }
+        let poll_ctx = self.active_requested_disable_context_for_kind(retry_kind);
+        let retry_base = self.active_requested_disable_context();
+        let mint_spec = self.requested_disable_mint_spec(
+            None,
+            Some(self.current_stop_gen()),
+            client_park.map(|expected_stop_gen| crate::driver::ext::RequestedDisablePark {
+                watchdog: false,
+                action_id: None,
+                expected_stop_gen,
+            }),
+        );
         let mut ages_buf = std::mem::take(&mut self.scratch.ages);
         let mut bounds_buf = std::mem::take(&mut self.scratch.fb.bounds);
         let dof = self.config.dof;
@@ -877,17 +935,21 @@ impl SupervisorInner {
                     drv.begin_control_release(control_release_seq);
                 }
                 let drv_now = drv.clock_now();
-                let poll_res = if pending_hs {
-                    drv.poll_torque(drv_now + per_tick_budget)
+                let (poll_res, updated_ctx) = if pending_hs {
+                    (with_requested_disable_context(drv, poll_ctx, |d| d.poll_torque(drv_now + per_tick_budget)), None)
                 } else {
                     let k = retry_kind.unwrap_or(crate::driver::DisableKind::DisableRequested {
                         started_at: drv_now,
                     });
-                    if let Some(expected_stop_gen) = client_park {
-                        drv.begin_client_park_disable_with_kind(k, None, expected_stop_gen)
-                    } else {
-                        drv.begin_disable_torque(k)
-                    }
+                    let retry_ctx = mint_spec.resolve_for_kind(retry_base, true, k, drv_now);
+                    let res = with_requested_disable_context(drv, retry_ctx, |drv| {
+                        if let Some(expected_stop_gen) = client_park {
+                            drv.begin_client_park_disable_with_kind(k, None, expected_stop_gen)
+                        } else {
+                            drv.begin_disable_torque(k)
+                        }
+                    });
+                    (res, retry_ctx)
                 };
                 let post_now = drv.clock_now();
                 let frames_dispatched = drv.disable_frames_dispatched();
@@ -900,7 +962,7 @@ impl SupervisorInner {
                     &mut ages_buf,
                     &mut bounds_buf,
                 );
-                Some((poll_res, post_now, frames_dispatched, dispatched_mask, snap))
+                Some((poll_res, updated_ctx, post_now, frames_dispatched, dispatched_mask, snap))
             })
             .flatten()
         };
@@ -909,7 +971,10 @@ impl SupervisorInner {
         let Some(step) = step else {
             return false;
         };
-        let (poll_res, post_now, frames_dispatched, dispatched_mask, snap) = step;
+        let (poll_res, updated_ctx, post_now, frames_dispatched, dispatched_mask, snap) = step;
+        if let Some(ctx) = updated_ctx {
+            self.requested_disable.commit_active(ctx);
+        }
         self.owner_driver_snapshot = snap;
         let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
         let active_kind = self.active_disable_kind.unwrap_or(
@@ -934,6 +999,7 @@ impl SupervisorInner {
                     if !partial_remaining {
                         self.disable_pending = false;
                         self.active_disable_kind = None;
+                        self.requested_disable.clear();
                         self.last_disable_attempt = None;
                     } else if let crate::driver::DisableKind::DisableRequested { started_at } = active_kind {
                         if post_now.saturating_duration_since(started_at)
@@ -949,12 +1015,14 @@ impl SupervisorInner {
                                 self.exhaust_background_disable_retry();
                                 self.disable_pending = false;
                                 self.active_disable_kind = None;
+                                self.requested_disable.clear();
                             }
                         }
                     }
                 } else {
                     self.disable_pending = false;
                     self.active_disable_kind = None;
+                    self.requested_disable.clear();
                     self.last_disable_attempt = None;
                     self.background_disable_retry = None;
                 }

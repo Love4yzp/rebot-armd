@@ -16,10 +16,13 @@ pub use motor_settings::{
 };
 
 mod observation;
+pub mod arm_ui;
 pub use observation::{ArmObservation, CanLinkState, CanObservation};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};
+mod feetech_limits; pub use feetech_limits::{FeetechLimitJoint, FeetechLimitRefusal, FeetechServoLimits, FeetechSetting, FeetechSettingMismatch, FEETECH_POSITION_OUTSIDE_LIMITS};
+mod position_inhibit; pub use position_inhibit::{BlockingLiveJointDetail, GoalWriteOverrunMetrics, IsolatedAxisRecord, PositionInhibitReason, PositionInhibitRecord, PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation, RecoveryNotReadyReason, RecoveryPrerequisites, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE};
 
 /// Hardware enable state confirmed by fresh telemetry, not by a successful write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1735,6 +1738,9 @@ pub struct ArmConfig {
     /// Optional local host ID override within `cell` (`hosts` key); None = auto-identify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_host: Option<String>,
+    /// Optional cockpit `ui` declaration, validated by [`arm_ui::ArmUi::resolve`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<serde_json::Value>,
     /// Arm model built from the fields above (not part of the profile JSON).
     #[serde(skip)]
     pub arm_model: crate::chain::ArmModel,
@@ -1833,6 +1839,7 @@ impl Default for ArmConfig {
             torque_shadow_enabled: true,
             cell: None,
             cell_host: None,
+            ui: None,
             arm_model: crate::chain::ArmModel::REBOT_DEV_ARM,
         }
     }
@@ -3741,6 +3748,7 @@ impl ArmConfig {
             torque_shadow_enabled: true,
             cell: None,
             cell_host: None,
+            ui: Some(arm_ui::b601_dm_decl()),
             arm_model: crate::chain::ArmModel::REBOT_DEV_ARM,
         }
     }
@@ -4751,21 +4759,14 @@ pub struct ObservationSchema {
     /// Physical resting contact point in `end_link` frame (m) for table datum derivation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_contact_end_m: Option<[f64; 3]>,
+    /// Validated profile `ui` declaration (joint-only when the profile declares none).
+    #[serde(default)]
+    pub ui: arm_ui::ArmUi,
 }
 
 impl ObservationSchema {
     pub fn from_config(config: &ArmConfig) -> Self {
-        let orientation_dof = if config.kinematics.is_some() {
-            if config.arm_dof() >= 6 {
-                3
-            } else if config.arm_dof() == 5 {
-                2
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let orientation_dof = match config.arm_dof() { _ if config.kinematics.is_none() => 0, d if d >= 6 => 3, 5 => 2, _ => 0 };
         Self {
             profile_id: config.profile_id.clone(),
             arm_dof: config.arm_dof(),
@@ -4863,6 +4864,7 @@ impl ObservationSchema {
                 config.active_tool.clone()
             },
             physical_contact_end_m: config.effective_physical_contact_end_m(),
+            ui: arm_ui::ArmUi::resolve(config),
         }
     }
 }

@@ -16,6 +16,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         rx_budget: &mut u16,
     ) -> Result<(u8, Instant), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
+        }
         if *rx_budget == 0 || deadline.is_some_and(|dl| self.clock_now() >= dl) {
             return Err(ArmDriverError::Timeout(id));
         }
@@ -24,14 +27,14 @@ impl<T: Transport> FeetechArmDriver<T> {
             if !self.poll_poisoned_line_idle() {
                 return Err(ArmDriverError::ProtocolStatic("FEETECH_LINE_BUSY"));
             }
-            self.transport.clear_input_buffer();
+            self.line.transport_mut().clear_input_buffer();
             self.clear_rx();
         } else {
             self.discard_pending_rx_for_request()?;
         }
         let req = feetech::build_read_array(id, reg, 1);
-        self.transport.write_all(&req)?;
-        self.transport.flush()?;
+        self.line.legacy_write_all(&req)?;
+        self.line.transport_mut().flush()?;
         let req_written_at = self.clock_now();
         let echo_drained = self.drain_tx_echo_until(&req, deadline)?;
 
@@ -119,7 +122,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 break;
             }
 
-            match self.transport.read(&mut temp) {
+            match self.line.transport_mut().read(&mut temp) {
                 Ok(n) if n > 0 => {
                     let rx_at = self.clock_now();
                     if rx_at < req_written_at || rx_at >= read_deadline {
@@ -158,11 +161,14 @@ impl<T: Transport> FeetechArmDriver<T> {
         len: u8,
     ) -> Result<(Vec<u8>, Instant), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
+        }
         self.invalidate_partial_pos_rx();
         self.discard_pending_rx_for_request()?;
         let req = feetech::build_read(id, reg, len);
-        self.transport.write_all(&req)?;
-        self.transport.flush()?;
+        self.line.legacy_write_all(&req)?;
+        self.line.transport_mut().flush()?;
         let req_written_at = self.clock_now();
         let echo_drained = self.drain_tx_echo(&req)?;
 
@@ -250,7 +256,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 break;
             }
 
-            match self.transport.read(&mut temp) {
+            match self.line.transport_mut().read(&mut temp) {
                 Ok(n) if n > 0 => {
                     let rx_at = self.clock_now();
                     if rx_at < req_written_at
@@ -287,25 +293,40 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub(in crate::driver::bus_servo) fn write_register_u8_cleanup(&mut self, id: u8, reg: u8, val: u8) -> Result<(), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
+        }
         self.invalidate_partial_pos_rx();
         self.discard_pending_rx_for_request()?;
         let pkt = feetech::build_write_u8(id, reg, val);
-        self.transport.write_all(&pkt)?;
-        self.transport.flush()?;
+        let lock_axis = (reg == feetech::REG_LOCK)
+            .then(|| self.servo_ids.iter().take(64).position(|&servo| servo == id))
+            .flatten();
+        if let Some(axis) = lock_axis {
+            self.relock_mask |= 1 << axis;
+        }
+        self.line.legacy_write_all(&pkt)?;
+        self.line.transport_mut().flush()?;
         self.drain_tx_echo(&pkt)?;
+        if let Some(axis) = lock_axis.filter(|_| val == 1) {
+            self.relock_mask &= !(1 << axis);
+        }
         Ok(())
     }
 
     pub(in crate::driver::bus_servo) fn write_register_u16_direct(&mut self, id: u8, reg: u8, val: u16) -> Result<(), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
+        }
         if self.is_aborted() {
             return Err(ArmDriverError::HardwareFault("Aborted by emergency stop".into()));
         }
         self.invalidate_partial_pos_rx();
         self.discard_pending_rx_for_request()?;
         let pkt = feetech::build_write_u16(id, reg, val);
-        self.transport.write_all(&pkt)?;
-        self.transport.flush()?;
+        self.line.legacy_write_all(&pkt)?;
+        self.line.transport_mut().flush()?;
         self.drain_tx_echo(&pkt)?;
         Ok(())
     }
@@ -313,6 +334,12 @@ impl<T: Transport> FeetechArmDriver<T> {
     /// Configure EEPROM and RAM registers for all servos based on `FeetechConfig`.
     pub fn configure_servos(&mut self) -> Result<(), ArmDriverError> {
         self.assert_clock_matches_transport();
+        if self.feetech_qualification {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_QUALIFICATION_READ_ONLY"));
+        }
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_COMMISSIONING_UNAVAILABLE"));
+        }
         self.invalidate_partial_pos_rx();
         if self.is_aborted() {
             return Err(ArmDriverError::HardwareFault("Aborted by emergency stop".into()));

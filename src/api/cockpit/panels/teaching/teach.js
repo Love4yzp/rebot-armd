@@ -4,7 +4,7 @@
    ================================================================= */
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PS = { list: [], loaded: false, rev: null, delArmed: null, delTimer: 0 };
-function posesOnCaps() { $('btn-pset').hidden = !(S.caps && S.caps.poses); }
+function posesOnCaps() { $('btn-pset').hidden = !armUi.allows('move_to_pose'); }
 function poseErr(e) {
   const k = 'pose.code.' + (e.code || '');
   return I18N.zh[k] !== undefined ? t(k, { m: e.message }) : e.message;
@@ -143,7 +143,8 @@ const TCH = {
   epSpeed: 0.5, epGrip: true, barKey: '',
   acked: new Map(),     // episode id -> { ep, at }: saved (record/stop ack) but not yet seen in a list fetched after the ack
 };
-const teachOn = () => !!(S.caps && S.caps.teach && Number(S.caps.teach.version) >= 1);
+// the panel edits and runs sequences: also needs capabilities.teach.sequences (armUi 'run_sequence')
+const teachOn = () => !!(S.caps && S.caps.teach && Number(S.caps.teach.version) >= 1) && armUi.allows('run_sequence');
 const TCH_SEQ_NAME = /^[A-Za-z0-9_\- \p{Script=Han}]{1,64}$/u;
 // "play ticked poses": one sequence slot under this name, overwritten by every play and listed nowhere in the panel
 // (armd's run_sequence takes the id of a saved sequence only)
@@ -164,6 +165,8 @@ function teachCmd(path, body, timeoutMs = 5000) {
   });
 }
 function teachCmdOnce(path, body, timeoutMs = 5000) {
+  const refused = armGate(path, body);
+  if (refused) return Promise.reject(refused);
   if (!S.ws || S.ws.readyState !== 1) return Promise.reject(Object.assign(new Error(t('gc.b.offline')), { code: 'CONNECTION' }));
   const request_id = ++nextRequestId, ws = S.ws;
   return new Promise((resolve, reject) => {

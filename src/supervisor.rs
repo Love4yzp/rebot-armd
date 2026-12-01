@@ -43,6 +43,7 @@ mod shutdown_park;
 mod diagnostics;
 mod shutdown;
 mod safe_hold_route;
+pub(crate) mod position_inhibit;
 pub(crate) use safe_hold_route::SafeHoldStopReceipts;
 mod ws_lease;
 mod ws_torque;
@@ -50,8 +51,7 @@ mod j7_output;
 mod hardware_poll;
 mod tick_io;
 mod tick;
-/// Broker side of the servo, teleop and policy latest-target path (track D); the WS loop
-/// and the policy runner submit through it once they route through the mailbox.
+/// Broker side of the servo, teleop and policy latest-target path (track D).
 pub use streams::targets;
 pub use driver_transitions::{
     run_with_panic_deadline_observer, EnableLifecycle, PanicDisableOutcome, TorqueIntent,
@@ -60,7 +60,7 @@ pub use driver_transitions::{
 };
 pub(crate) use driver_transitions::{
     ClearFaultCommit, ClearFaultLegacyInnerError, ClearFaultLegacyWithAuthError,
-    ClearFaultWithAuthError, ParkRearmStart,
+    ClearFaultWithAuthError, ParkRearmStart, RequestedDisableContextGuard,
 };
 pub(crate) use driver_transitions::{
     bounded_panic_disable_driver_until, panic_disable_deadlines,
@@ -169,6 +169,8 @@ pub struct SupervisorInner {
     pub(crate) last_tick_torque_ws_direction: Option<&'static str>,
     /// Persistent enable-lifecycle state owned by the single enable transition reducer.
     pub(crate) enable_lifecycle: driver_transitions::EnableLifecycle,
+    /// Inspect the first coherent gripper sample for a newly mounted Damiao driver.
+    pub(crate) startup_gripper_feedback_pending: bool,
     /// Owner-owned torque decision state (`On` by default on hardware until an accepted disable
     /// or `DisableProtective` sets `Off`; never inferred from feedback telemetry).
     pub torque_intent: driver_transitions::TorqueIntent,
@@ -187,7 +189,8 @@ pub struct SupervisorInner {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) shadow_enable_op_id: u64,
     /// Inline per-joint measured-position hold state (zero alloc on RT).
-    pub(crate) measured_hold: driver_transitions::MeasuredHoldTracker,
+    /// Keeps the per-joint hold and enable-refusal records out of by-value supervisor frames.
+    pub(crate) measured_hold: Box<driver_transitions::MeasuredHoldTracker>,
     /// Inline owner-held driver snapshot refreshed whenever the owner already holds the driver
     /// lock so stopped-hold capture and MIT stopped-hold preparation never re-lock `self.driver`
     /// or allocate (Rule R1).
@@ -200,10 +203,10 @@ pub struct SupervisorInner {
     pub last_disable_attempt: Option<Instant>,
     /// Active background/transition disable intent carried into driver sends and periodic retries.
     pub(crate) active_disable_kind: Option<crate::driver::DisableKind>,
-    /// When the active disable originated from a client-initiated park (`!watchdog`), carries its
-    /// captured `expected_stop_gen` so every retry preserves the Stop fence and never sends a
-    /// motor its first disable write after Stop.
+    /// Client-park `expected_stop_gen` when active disable came from `!watchdog` park.
     pub(crate) active_disable_client_park: Option<Option<u64>>,
+    /// Owner-minted requested-disable key and attempt authorization state (T2 A3).
+    pub(crate) requested_disable: driver_transitions::RequestedDisableOwnerState,
     pub(crate) last_stopped_torque_off_refusal: Option<StoppedTorqueOffRefusal>,
     /// Rate-limit timestamp for non-motion telemetry warnings when hardware reports `enable_state != Enabled`.
     pub(crate) last_reported_torque_loss_warn: Option<Instant>,
@@ -700,6 +703,7 @@ pub struct SupervisorInner {
     pub tool_commissioning_revision: u64,
     /// Single-pass Step-2 hardware poll state consumed once by `tick_control` in the same release.
     pub(crate) pending_rx_poll: PendingRxPoll,
+    feetech_motion_baseline: Option<tick::reference::accepted_step::MotionBaseline>,
     /// Active per-tick TX cutoff installed for the current control output pass (`None` outside tick).
     pub(crate) active_tx_cutoff: Option<EffectiveTxCutoff>,
     /// Authorized-stop generations wired into `estop_gate()` when owned by an RT executor.
@@ -1191,6 +1195,7 @@ impl SupervisorInner {
         } else {
             None
         };
+        self.begin_feetech_motion_release(rx.feetech_schedule);
         let invalid_feedback = rx.invalid_feedback;
         let driver_torque_lost = rx.driver_torque_lost;
         let driver_enable_confirmed_ok = rx.driver_enable_confirmed_ok;
@@ -1375,8 +1380,10 @@ impl SupervisorInner {
         if !dt_raw.is_finite() || dt_raw <= 0.0 || dt_raw > 0.25 {
             self.reset_table_stillness();
         }
+        let table_feedback_age = Duration::from_millis(250);
         let is_still_sample = self.feedback_numeric_valid
-            && (self.driver.is_none() || (self.hardware_feedback_fresh(Duration::from_millis(250)) && hw_rx))
+            && (self.driver.is_none() || (self.hardware_feedback_fresh(table_feedback_age) && hw_rx))
+            && self.feetech_native_fresh(table_feedback_age)
             && self.active_trajectory.is_none()
             && self.servo_target.is_none()
             && self.commanded_velocities.iter().all(|v| v.abs() <= 1e-3)
@@ -1424,7 +1431,8 @@ impl SupervisorInner {
 
         // 0.0 Apply any non-blocking socket-close lease fence, pending disconnect hold, and
         // lease-expiry fence BEFORE gripper, motion, or bus output runs.
-        self.sync_nonblocking_disconnect_fence(now_fn());
+        let lease_check_now = now_fn();
+        self.sync_nonblocking_disconnect_fence(lease_check_now);
 
         // 0.0b Output-boundary policy deadline & authorization recheck BEFORE the gripper
         // force/contact block reads `gripper_stream_target` (so an expired or revoked policy never
@@ -1511,7 +1519,8 @@ impl SupervisorInner {
                     let hw_err = if !self.safety.has_latched_fault_code(FaultCode::HardwareFault)
                         || !self.safety.has_latched_fault_kind(crate::safety::FaultKind::Other)
                     {
-                        driver.check_hardware_status().err()
+                        let mut detail = crate::safety::BoundedText::empty();
+                        driver.hardware_fault_detail_bounded(&mut detail).then_some(detail)
                     } else {
                         None
                     };
@@ -1555,13 +1564,10 @@ impl SupervisorInner {
                 if !self.safety.has_latched_fault_code(FaultCode::HardwareFault) {
                     self.safety.latch(
                         crate::safety::FaultKind::Other,
-                        crate::safety::FaultDetail::formatted(FaultCode::HardwareFault, |buf| {
-                            if let Some(ref e) = hw_err {
-                                e.write_bounded(buf);
-                            } else {
-                                buf.push_str("Hardware motor fault");
-                            }
-                        }),
+                        crate::safety::FaultDetail::Formatted {
+                            code: FaultCode::HardwareFault,
+                            message: hw_err.unwrap_or_else(|| crate::safety::BoundedText::new("Hardware motor fault")),
+                        },
                     );
                 }
             }
@@ -1570,6 +1576,8 @@ impl SupervisorInner {
         // 0.3 Gravity compensation: exits (to a hold) on any safety event before the
         // watchdog below may start a park, which then runs from position mode.
         self.gravity_comp_tick(dt);
+
+        self.service_holding_lease_loss(lease_check_now);
 
         // 1. Check lease watchdog (skip during autonomous stow/unload or un-armed Idle/Booting)
         if self.lease_enabled
@@ -1764,10 +1772,10 @@ impl SupervisorInner {
         let output_tx_cap_expired = output_tx_cap_outcome == DriverTxCapOutcome::Expired;
         self.active_tx_cutoff = tx_cutoff;
         let mut deferred_done: Option<DeferredActionDone> = None;
-        let tick::RefStep {
-            reference_stepped,
-            time_scale,
-        } = self.tick_step_reference(servo_dt, dt, driver_feedback_ok, &mut deferred_done);
+        let (tick::RefStep { reference_stepped, time_scale }, mut candidate) =
+            self.tick_reference_for_release(
+                rx.feetech_schedule, servo_dt, dt, driver_feedback_ok, &mut deferred_done,
+            );
 
         let feedback_fresh = self.feedback_numeric_valid && bus_feedback_fresh;
         if self.driver.is_some() && self.is_torqued {
@@ -2119,7 +2127,9 @@ impl SupervisorInner {
                 && !matches!(self.safety.state(), SafetyState::EStop)
                 && (self.tracking.fallback_ramp.is_some() || self.tracking.holding_fallback_pose);
 
-            if (is_stopped_or_failed_hold && !has_fallback_ramp) || pending_disable_hold {
+            if let Some(hold) = self.service_feetech_isolated_hold(rx.feetech_schedule, servo_dt, gravity_output_enabled) {
+                tick_output = hold;
+            } else if (is_stopped_or_failed_hold && !has_fallback_ramp) || pending_disable_hold {
                 self.tracking.invalidate();
                 if self.stopped_hold_eligible() {
                     if self.driver.is_some() {
@@ -2493,27 +2503,9 @@ impl SupervisorInner {
                         self.tracking.holding_fallback_pose = keep_fallback;
                     }
                     if self.driver.is_some() {
-                        // built in the tick's scratch (no allocation)
-                        let mut targets = std::mem::take(&mut self.scratch.targets);
-                        targets.clear();
-                        targets.extend(self
-                            .commanded_positions
-                            .iter()
-                            .zip(self.commanded_velocities.iter())
-                            .enumerate()
-                            .map(|(i, (&p, &v))| JointTarget {
-                                position: p,
-                                velocity: Some(v),
-                                torque: if gravity_output_enabled {
-                                    self.gravity_torques_ramped.get(i).copied()
-                                } else {
-                                    Some(0.0)
-                                },
-                                kp: None,
-                                kd: None,
-                            }));
-                        self.scratch.targets = targets;
-                        tick_output = self.write_output_scratch(servo_dt);
+                        tick_output = self.write_untracked_output(
+                            rx.feetech_schedule, candidate.as_mut(), servo_dt, gravity_output_enabled,
+                        );
                         if matches!(tick_output, TickOutput::Complete { .. }) {
                             allow_output_accepted = true;
                         }
@@ -2776,10 +2768,12 @@ impl SupervisorInner {
                 }
             }
         }
+        self.reconcile_feetech_step(rx.feetech_schedule, candidate, &tick_output, &mut deferred_done);
         self.tick_reconcile_output(
             servo_dt,
             tick_output,
             tick::OutputAccept {
+                feetech_release_index: rx.feetech_schedule.map(|release| release.index),
                 allow_output_accepted,
                 driverless_accepted,
                 gravity_exiting_or_failed,

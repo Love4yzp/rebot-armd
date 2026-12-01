@@ -3,9 +3,9 @@
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::driver::rt_contract::ReleaseIo;
+use crate::driver::rt_contract::{ReleaseIo, ReleaseSchedule};
 use crate::driver::{ArmDriver, ArmDriverError};
 use crate::supervisor::{translate_driver_cutoff_conservative, DriverTxCapOutcome};
 use crate::SupervisorInner;
@@ -32,6 +32,25 @@ pub(crate) struct AdapterRelease {
     unwind_cutoff: Instant,
     // Set after begin returns and consumed before invoking the hook.
     pub(crate) post_output_pending: bool,
+}
+
+/// Derive the Feetech slot from the original grid, including skipped grid points.
+pub(super) fn scheduled_release(
+    first_ns: u64,
+    scheduled_ns: u64,
+    period_ns: u64,
+    wake_at: Instant,
+    lateness_ns: u64,
+) -> Option<ReleaseSchedule> {
+    if period_ns != 20_000_000 {
+        return None;
+    }
+    let scheduled_at = wake_at.checked_sub(Duration::from_nanos(lateness_ns))?;
+    Some(ReleaseSchedule {
+        index: scheduled_ns.checked_sub(first_ns)? / period_ns,
+        scheduled_at,
+        cutoff: scheduled_at + Duration::from_millis(18),
+    })
 }
 
 /// Start an adapter with the intersection of the owner ledger and driver bounds.
@@ -72,7 +91,7 @@ pub(crate) fn begin_step2_adapter_release(
     let release_seq = core.control_release_seq;
     let drv = core.driver.as_mut()?.as_exclusive_mut()?;
     drv.rt_ext()?;
-    let Some((driver_now, _, tx_cutoff)) =
+    let Some((driver_now, owner_now, tx_cutoff)) =
         owner_cap.and_then(|cap| translate_driver_cutoff_conservative(drv, cap, now_fn).ok())
     else {
         // Feedback still runs in the publication margin. Preserve the legacy
@@ -93,6 +112,18 @@ pub(crate) fn begin_step2_adapter_release(
         driver_now,
         &mut core.core.adapter_release,
     );
+    let schedule = budget.schedule.and_then(|schedule| {
+        let scheduled_at = driver_now.checked_sub(owner_now.checked_duration_since(schedule.scheduled_at)?)?;
+        let cutoff = scheduled_at + schedule.cutoff.checked_duration_since(schedule.scheduled_at)?;
+        Some(ReleaseSchedule {
+            scheduled_at,
+            cutoff: cutoff.min(tx_cutoff),
+            ..schedule
+        })
+    });
+    if let Some(rt) = drv.rt_ext_mut() {
+        rt.set_release_schedule(schedule);
+    }
     Some(DriverTxCapOutcome::Installed)
 }
 
@@ -151,7 +182,7 @@ fn invoke_post_output(
     rt.service_post_output()
 }
 
-pub(super) fn end_executor_release(
+pub(crate) fn end_executor_release(
     core: &mut SupervisorInner,
     engine: &mut ReleaseEngine,
     clean: bool,
@@ -188,6 +219,7 @@ pub(super) fn end_executor_release(
             return Ok(());
         };
         if !clean || before.is_err() {
+            drv.tx_mut().set_requested_disable_context(None);
             return service_post_output_on_unwind(drv, &mut release);
         }
         let cutoff = owner_cap.and_then(|cap| {
@@ -201,6 +233,7 @@ pub(super) fn end_executor_release(
             || core.estop_state.is_latched()
             || core.sessions.is_safe_hold_requested()
             || core.internal_fault_lane.is_fenced();
+        let req_disable_ctx = core.active_requested_disable_context();
         let Some(drv) = core
             .driver
             .as_mut()
@@ -209,7 +242,14 @@ pub(super) fn end_executor_release(
             return Ok(());
         };
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
-        service_post_output(drv, &mut release, remaining, cutoff.filter(|_| !blocked))
+        let mut ctx_guard =
+            crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
+        service_post_output(
+            ctx_guard.driver_mut(),
+            &mut release,
+            remaining,
+            cutoff.filter(|_| !blocked),
+        )
     }));
 
     let Some(drv) = core
@@ -222,6 +262,7 @@ pub(super) fn end_executor_release(
     if clean && hook.is_err() && release.post_output_pending {
         // A panic staging the normal grant still leaves the hook pending.
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            drv.tx_mut().set_requested_disable_context(None);
             service_post_output_on_unwind(drv, &mut release)
         }));
     }

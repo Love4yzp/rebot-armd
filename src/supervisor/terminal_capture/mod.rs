@@ -108,13 +108,14 @@ impl CapturedSafetyState {
     }
 }
 
-/// Dedicated per-tick cached driver state owned exclusively by terminal capture so seeding at
-/// `install_driver` or failing closed on mutex/read errors never mutates hardware park/torque-off
-/// interlock fields (`last_poll_enable_state`, `last_poll_partial_enable`, `last_poll_oldest_age`).
+/// Cached driver state for terminal capture, including the mounted driver's static support for
+/// position inhibits used by Enable when the driver lock is busy. Seeding or invalidating
+/// feedback here leaves the hardware park/torque-off interlock fields independent.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CaptureDriverCache {
     pub(crate) enable_state: EnableState,
     pub(crate) driver_caps: DriverCapabilities,
+    pub(crate) supports_position_inhibits: bool,
     pub(crate) feedback_valid: bool,
     pub(crate) ages: [Option<Duration>; CAPTURE_MAX_DOF],
     pub(crate) ages_len: u8,
@@ -126,6 +127,7 @@ impl Default for CaptureDriverCache {
         Self {
             enable_state: EnableState::Unknown,
             driver_caps: DriverCapabilities::default(),
+            supports_position_inhibits: false,
             feedback_valid: false,
             ages: [None; CAPTURE_MAX_DOF],
             ages_len: 0,

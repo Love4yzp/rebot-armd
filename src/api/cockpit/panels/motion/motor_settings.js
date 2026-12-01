@@ -4,97 +4,67 @@
    /api/v1/calibration/mit_timeout with the backend's six TIMEOUT targets; armd's transaction stays authoritative.
    The banner only advises; the existing lease, PIN, Clear fault, Torque off and held Enable handlers act. */
 const MS_PATH = '/api/v1/calibration/mit_timeout';
-const MSR = { refusal: null, noReply: null, enableAck: 0, j7: null, op: null, confirm: false, fails: 0, seq: 0, scope: null, version: null, copiedAt: 0, copyFallback: false };
+// Refusals, typed J7 refusals and Restore results live in the incident ledger (shared/core.js); MSR keeps the pending
+// Restore, drawer/confirmation input and display caches only.
+const MSR = { pending: null, confirm: false, fails: 0, scope: null, version: null, copiedAt: 0, copyFallback: false };
 const msField = () => (S.obs && S.obs.motor_settings && typeof S.obs.motor_settings === 'object' ? S.obs.motor_settings : null);
 const msObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
-const msFlat = (r) => Object.assign({}, msObj(r && r.details), msObj(r));
 // armd has no idle scan: evidence comes from Enable refusals (mismatch rows) and Restore readbacks. All stamps are
 // armd uptime in ms; `ready_to_enable` carries the oldest of the six matching readbacks.
 const msUp = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : null);
 const msWm = (f) => msObj(f && f.watermark);
 const msHealthyAt = (f) => (f && f.state === 'ready_to_enable' ? msUp(msWm(f).oldest_sample_uptime_ms) : null);
 const msMismatchAt = (f) => (f && f.state === 'mismatch' ? msUp(msWm(f).last_mismatch_uptime_ms) : null);
-// A frame without `motor_settings` (an older armd, or a frame armd published without it) says nothing about the driver
-// generation: keep the last one seen in this armd boot, or the scope flips 0 -> null and wipes a refusal noted just before.
-let msLastGen = { boot: null, gen: null };
+// A frame without motor_settings says nothing about the driver generation: the last one seen in this armd run holds.
 const msDriverGeneration = () => {
   const w = msField() && msField().watermark;
-  if (w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0) { msLastGen = { boot: S.bootId || null, gen: w.driver_generation }; return w.driver_generation; }
-  return msLastGen.boot === (S.bootId || null) ? msLastGen.gen : null;
+  return w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0 ? w.driver_generation : LEDGER.gen;
 };
 const msScope = () => ({ boot: S.bootId || null, epoch: S.epoch ?? S.obs?.epoch_id, driverGeneration: msDriverGeneration() });
 const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.epoch && a.driverGeneration === b.driverGeneration);
 // A Restore request and its result belong to one armd run and driver generation, not to one safety epoch:
 // a partial Restore latches a fault and advances the epoch, and the operator must still see its per-axis result.
 const msSameRun = (a, b) => !!(a && b && a.boot === b.boot && a.driverGeneration === b.driverGeneration);
+// A new boot or driver generation (or a test reset) retires every ledger entry of the old run and the pending Restore.
 function msResetScope(scope = msScope()) {
-  MSR.refusal = null; MSR.noReply = null; MSR.enableAck = 0; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
+  lgRunChange();
+  MSR.pending = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
   MSR.scope = scope;
 }
-// A new epoch discards live evidence (refusal, J7 refusal, confirmation); a new boot or driver generation also
-// discards the Restore request, its result and the failure count.
+// A new epoch discards the confirmation and display caches (the ledger retires epoch-scoped refusals itself).
 function msSyncScope(scope = msScope()) {
   if (msSameScope(MSR.scope, scope)) return;
-  if (!msSameRun(MSR.scope, scope)) { msResetScope(scope); return; }
-  MSR.refusal = null; MSR.noReply = null; MSR.enableAck = 0; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null; // armd resets evidence per epoch
+  MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
   MSR.scope = scope;
 }
-
-// A MOTOR_TIMEOUT_UNSET reply (REST body, WS command_reject, older replies without details): opens L1.
-function msNoteRefusal(reply) {
-  const d = msFlat(reply);
-  const scope = msScope();
-  // A refusal stamped with an epoch older than the current scope belongs to evidence armd already reset.
-  if (Number.isSafeInteger(d.epoch_id) && Number.isSafeInteger(scope.epoch) && d.epoch_id < scope.epoch) return;
-  msSyncScope(scope);
-  MSR.refusal = {
-    id: ++MSR.seq, scope, at: new Date().toISOString(), resolved: false,
-    message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
+// Ledger selectors (shared/core.js): the current refusal, typed J7 refusal and Restore result of this banner.
+const msRefusal = () => lgLatest((e) => e.kind === 'timeout');
+const msJ7Entry = () => lgLatest((e) => e.kind === 'j7');
+const msRestoreEntry = () => lgLatest((e) => e.kind === 'restore');
+const msOp = () => MSR.pending || (msRestoreEntry() || {}).evidence || null;
+// Older armd or test injection of a MOTOR_TIMEOUT_UNSET / ENABLE_FAILED reply through the same reducer.
+const msNoteRefusal = (reply) => lgInject(null, reply);
+// Ledger evidence of a MOTOR_TIMEOUT_UNSET or typed J7 terminal (validated from the current reply only).
+function msEvidenceFor(e, d) {
+  if (e.kind === 'j7') return lgJ7(d);
+  if (e.kind === 'no_reply') return { joints: d.joints };
+  const op = msRestoreEntry();
+  return {
+    at: new Date(e.received_at).toISOString(), message: String(d.message || d.error || ''), repair: typeof d.repair === 'string' ? d.repair : '',
     action: typeof d.recovery_action === 'string' ? d.recovery_action : '',
     joints: Array.isArray(d.joints) ? d.joints.map(String) : [], expected: msObj(d.expected), observed: msObj(d.observed),
     // Telemetry at or below this stamp predates the refusal (queued frames, an earlier Restore) and cannot retire it.
-    floor: Math.max(MSR.healthyAt ?? -1, MSR.op?.retiredAt ?? -1), evidenceAt: null,
+    floor: Math.max(MSR.healthyAt ?? -1, op?.evidence.retiredAt ?? -1), evidenceAt: null,
   };
-  msFetchVersion();
 }
-// Motor power recovery has its own copy inside the same epoch-scoped ledger.
-function msNoteNoReply(reply, request = reply.request_id) {
-  const scope = msScope();
-  if (!Number.isSafeInteger(reply.epoch_id) || reply.epoch_id !== scope.epoch) return;
-  msSyncScope(scope);
-  if (!Number.isSafeInteger(request) || request <= MSR.enableAck || request < (MSR.noReply?.request ?? 0)) return;
-  MSR.noReply = { request, reply };
-  if (MSR.op?.receiptReady) MSR.op = null;
-}
-function msNoteEnableSucceeded(reply) {
-  const scope = msScope();
-  if (reply.epoch_id !== scope.epoch) return;
-  msSyncScope(scope);
-  MSR.enableAck = Math.max(MSR.enableAck, reply.request_id);
-  if (MSR.noReply && MSR.noReply.request < MSR.enableAck) MSR.noReply = null;
-}
-// L3 "Enable did not run." shown for 6 s at the top of the banner, next to its reason (not a floating toast).
-function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('ms.enable_not_run')); }
-// ENABLE_FAILED with details.ctrl_mode_readback_mismatch {joint, expected, observed}: typed Gripper (J7) copy.
-function msNoteEnableFailed(reply) {
-  const d = msFlat(reply), scope = msScope();
-  const m = msJ7(d.ctrl_mode_readback_mismatch);
-  // armd stamps the typed J7 refusal with its request's epoch: an unstamped or older one (delivered after an
-  // E-stop or a cleared fault advanced the epoch) is not current evidence.
-  if (m && (!Number.isSafeInteger(d.epoch_id) || (Number.isSafeInteger(scope.epoch) && d.epoch_id < scope.epoch))) return;
-  msSyncScope(scope);
-  MSR.j7 = m ? Object.assign(m, { scope }) : null;
-}
-// Typed J7 evidence only from integer register values (null or strings are not coerced to 0).
-function msJ7(m) {
-  if (!m || m.joint !== 7 || !Number.isSafeInteger(m.expected) || !Number.isSafeInteger(m.observed) || m.expected === m.observed) return null;
-  return { joint: 7, expected: m.expected, observed: m.observed };
-}
+// A successful Enable verified J7, so the refusal no longer applies once the arm is operational.
+const msJ7Refused = () => !!msJ7Entry() && !isOperational();
 function msJ7Fault() {
   const f = S.obs && S.obs.fault;
-  const m = msJ7(f && msObj(f.details).ctrl_mode_readback_mismatch);
+  const m = lgJ7(f && msObj(f.details));
   if (m) return m;
-  return MSR.j7 && msSameScope(MSR.j7.scope, msScope()) ? MSR.j7 : null;
+  const j = msJ7Entry();
+  return j ? j.evidence : null;
 }
 async function msFetchVersion() {
   if (MSR.version) return;
@@ -176,7 +146,7 @@ function msGate() {
   if (!f) return 'no_field';
   if (f.restore_gate === 'unsupported' || !msTarget()) return 'unsupported';
   if (isStopped()) return 'stopped';
-  if ((MSR.op && MSR.op.phase === 'pending') || S.state === 'Moving' || (S.obs && (S.obs.disable_pending || (S.obs.action && S.obs.action.state === 'running')))) return 'busy';
+  if (MSR.pending || S.state === 'Moving' || (S.obs && (S.obs.disable_pending || (S.obs.action && S.obs.action.state === 'running')))) return 'busy';
   if (!obsFresh()) return 'feedback_stale';
   return f.restore_gate;
 }
@@ -187,31 +157,43 @@ function msAccess(g = msGate()) {
   return opLocked() ? 'pin' : 'ready';
 }
 
-// Precedence 1: a mismatch or a current refusal not yet retired by newer matching readbacks or a Restore receipt.
+// Highest mismatch stamp already answered by a retired refusal: queued frames up to it do not reopen the incident.
+const msQuietAt = () => Math.max(-1, ...LEDGER.entries.filter((e) => e.kind === 'timeout' && e.run === LEDGER.run && (e.retired === 'readback' || e.retired === 'receipt' || e.retired === 'replaced')).map((e) => e.evidence.evidenceAt ?? -1));
+// Precedence 1: a mismatch or a current refusal (pure: the ledger changes only on events, see msObserve).
 function msIncident() {
-  const f = msField(), scope = msScope();
+  const f = isLive() || S.connLost ? msField() : null, rs = msRestoreEntry(), op = rs && rs.evidence;
+  if (msJ7Refused() || msRefusal()) return true; // the refusal stays visible before telemetry arrives
+  if (!f || f.state !== 'mismatch') return false;
+  const at = msMismatchAt(f);
+  // Queued telemetry from before this tab's Restore receipt or an answered refusal.
+  if (op?.receiptReady && op.retiredAt != null && at != null && at <= op.retiredAt) return false;
+  return !(at != null && at <= msQuietAt());
+}
+// Accepted observation: driver generation, receipt promotion, refusal evidence and retirement, rest-refusal clearing.
+function msObserve() {
+  const f = msField(), w = f && f.watermark;
+  const g = w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0 ? w.driver_generation : null;
+  if (g != null) { if (LEDGER.gen != null && g !== LEDGER.gen) msResetScope(); LEDGER.gen = g; }
+  const scope = msScope();
   if (isLive() && scope.epoch != null) msSyncScope(scope);
-  const op = MSR.op, r = MSR.refusal, healthyAt = msHealthyAt(f);
+  const healthyAt = msHealthyAt(f), rs = msRestoreEntry(), op = rs && rs.evidence, r = msRefusal();
   if (healthyAt != null) MSR.healthyAt = Math.max(MSR.healthyAt ?? -1, healthyAt);
-  const newerRefusal = !!(r && !r.resolved && op && r.id > op.id);
-  // A failed terminal whose rows all verified becomes a receipt only after readbacks taken after it retired.
-  if (op && op.phase === 'done' && op.terminalVerified && op.terminalFailure && !op.receiptReady && !newerRefusal
+  // A failed terminal whose rows all verified becomes a receipt only after readbacks taken after it retired, and
+  // only when it was dispatched after the latest invalidating refusal.
+  if (op && op.terminalVerified && op.terminalFailure && !op.receiptReady && rs.sent_seq > LEDGER.invalidAt
     && msSameRun(op.scope, scope) && healthyAt != null && healthyAt > op.retiredAt) {
     op.receiptReady = true; op.displayPersistent = false;
-    if (r && r.id < op.id) r.resolved = true;
+    lgRetireAll((x) => x.kind === 'timeout' && x.id < rs.sent_seq, 'receipt'); // Restore does not verify J7
   }
   if (f && f.state === 'mismatch') {
     const at = msMismatchAt(f);
-    // Queued telemetry from before this tab's Restore receipt; a newer refusal keeps the incident open.
-    if (!newerRefusal && op?.receiptReady && op.retiredAt != null && msSameScope(op.scope, scope) && at != null && at <= op.retiredAt) return false;
-    if (r && !r.resolved && msSameScope(r.scope, scope) && at != null && at > r.floor) r.evidenceAt = Math.max(r.evidenceAt ?? -1, at);
-    if (r && r.resolved && r.evidenceAt != null && at != null && at <= r.evidenceAt) return false;
-    return true;
+    if (r && at != null && at > r.evidence.floor) r.evidence.evidenceAt = Math.max(r.evidence.evidenceAt ?? -1, at);
+  } else if (r && healthyAt != null && r.evidence.evidenceAt != null && healthyAt > r.evidence.evidenceAt) {
+    lgRetire(r, 'readback'); // six matching readbacks newer than the refusal's own mismatch rows (any client's Restore)
   }
-  if (!r || r.resolved) return false;
-  // Six matching readbacks newer than the refusal's own mismatch rows (from any client's Restore) retire it.
-  if (healthyAt != null && r.evidenceAt != null && msSameScope(r.scope, scope) && healthyAt > r.evidenceAt) { r.resolved = true; return false; }
-  return true;
+  // A ready receipt ends when the arm is operational (any client's Enable) or newer mismatch rows disagree with it.
+  if (op && op.receiptReady && (isOperational() || msFreshDisagreement(op, f))) lgRetire(rs, 'superseded');
+  if (op && isLive()) msRestCleared(op, msEvidence());
 }
 
 function msSafetyLine(ev, verifies) {
@@ -235,7 +217,7 @@ function msWhy(a) {
 const msAxes = (list) => list.map((j) => 'J' + j).join(', ');
 
 function msDetailsText() {
-  const r = MSR.refusal, op = MSR.op, j7 = msJ7Fault();
+  const r = (msRefusal() || {}).evidence, op = msOp(), j7 = msJ7Fault();
   const lines = ['code: MOTOR_TIMEOUT_UNSET'];
   if (r) {
     lines.push('message: ' + (r.message || '-'), 'repair: ' + (r.repair || '-'), 'recovery_action: ' + (r.action || '-'), 'time (browser): ' + r.at);
@@ -243,7 +225,7 @@ function msDetailsText() {
   }
   const f = msField();
   lines.push('motor_settings: ' + (f ? JSON.stringify(f) : 'absent (this armd does not publish it)'));
-  if (op) lines.push(`restore #${op.id}: ${op.phase}, timeout_counts ${op.counts}, ` + op.joints.map((j) => `J${j}=${op.res[j] || 'pending'}`).join(' ') + (op.code ? `, ${op.code}: ${op.message}` : ''));
+  if (op) lines.push(`restore #${(msRestoreEntry() || {}).id ?? '-'}: ${op.phase}, timeout_counts ${op.counts}, ` + op.joints.map((j) => `J${j}=${op.res[j] || 'pending'}`).join(' ') + (op.code ? `, ${op.code}: ${op.message}` : ''));
   if (j7) lines.push(`ENABLE_FAILED ctrl_mode_readback_mismatch: J${j7.joint} expected ${j7.expected}, observed ${j7.observed}`);
   lines.push('armd: ' + (MSR.version || 'unknown') + ', boot ' + (S.bootId || '-') + ', epoch ' + (S.obs ? S.obs.epoch_id : '-') + ', profile ' + (S.profileId || '-'));
   return lines.join('\n');
@@ -286,17 +268,25 @@ async function msRun() {
   const requestUptime = Math.floor(S.obs?.timestamp * 1000); // armd uptime of the newest observation before the request
   if (msAccess() !== 'ready' || !tg || !Number.isSafeInteger(requestUptime) || requestUptime < 0) { renderMotorSettings(); return; }
   const op = {
-    id: ++MSR.seq, scope: msScope(), phase: 'pending', joints: tg.joints, counts: tg.counts, res: {}, code: '', message: '', refused: '', nextGate: '', doneAt: 0,
-    requestUptime, retiredAt: null, terminalVerified: false, terminalFailure: false, rowsVerified: false,
-    receiptReady: false, displayPersistent: false, retiredBySweep: false,
+    scope: msScope(), phase: 'pending', joints: tg.joints, counts: tg.counts, res: {}, code: '', message: '', refused: '', nextGate: '', doneAt: 0,
+    requestUptime, retiredAt: null, terminalVerified: false, terminalFailure: false, rowsVerified: false, receiptReady: false, displayPersistent: false,
   };
-  MSR.op = op;
+  lgRetireAll((e) => e.kind === 'restore', 'retry'); // Retry ends the previous result's rows
+  MSR.pending = op;
   renderMotorSettings();
-  let reply = null, err = null;
-  try { reply = await commandRPC(MS_PATH, { joints: tg.joints, timeout_counts: tg.counts, dry_run: false }, false, 15000, { keepAcrossEpoch: true }); }
-  catch (e) { err = e; reply = e && e.reply; }
+  // The ledger reduces the terminal (msRestoreResult) before this promise settles; nothing is presented here.
+  try { await commandRPC(MS_PATH, { joints: tg.joints, timeout_counts: tg.counts, dry_run: false }, false, 15000, { keepAcrossEpoch: true, ledger: 'restore', op }); } catch (_) {}
+  if (MSR.pending === op) MSR.pending = null;
+  renderMotorSettings();
+}
+// Restore terminal -> result evidence (ledger owner motor_settings), or null for an old-run or obsolete terminal.
+function msRestoreResult(req, reply, err) {
+  const op = req.op;
+  if (!op || MSR.pending !== op) return null;
+  MSR.pending = null;
   // An old-run reply never becomes a receipt; the watermark below binds the terminal to the request's epoch.
-  if (MSR.op !== op || !msSameRun(op.scope, msScope())) return;
+  if (!msSameRun(op.scope, msScope())) return null;
+  reply = reply || (err && err.reply);
   const rw = reply && reply.restore_watermark;
   const validWatermark = rw && Number.isSafeInteger(rw.epoch_id) && Number.isSafeInteger(rw.driver_generation)
     && Number.isSafeInteger(rw.retired_uptime_ms) && rw.retired_uptime_ms >= op.requestUptime
@@ -304,16 +294,14 @@ async function msRun() {
   // A request-correlated rest denial without per-axis results is a no-write refusal.
   const restDenied = err?.code === 'ARM_NOT_AT_RESTING_POSE' && !rw && !reply?.commissioning
     && msSameScope(op.scope, msScope());
-  if (!validWatermark && !restDenied) {
-    op.phase = 'done'; op.doneAt = Date.now(); op.code = 'RESTORE_WATERMARK_UNVERIFIED';
-    op.message = t('ms.watermark_unverified'); op.refused = op.message; op.displayPersistent = true;
-    for (const j of op.joints) op.res[j] = 'unconfirmed';
-    renderMotorSettings();
-    return;
-  }
-  op.terminalVerified = !!validWatermark; op.retiredAt = rw?.retired_uptime_ms ?? null; op.terminalFailure = !!err;
   op.phase = 'done'; op.doneAt = Date.now();
   for (const j of op.joints) op.res[j] = 'unconfirmed';
+  if (!validWatermark && !restDenied) {
+    op.code = 'RESTORE_WATERMARK_UNVERIFIED';
+    op.message = t('ms.watermark_unverified'); op.refused = op.message; op.displayPersistent = true;
+    return op;
+  }
+  op.terminalVerified = !!validWatermark; op.retiredAt = rw?.retired_uptime_ms ?? null; op.terminalFailure = !!err;
   const rows = reply && Array.isArray(reply.commissioning) ? reply.commissioning : null;
   let strictRows = !!rows, invalidRow = false;
   const seen = new Set();
@@ -337,11 +325,12 @@ async function msRun() {
       op.refused = msRefusalText(op.code, op.message);
     }
   }
+  // A refusal received after this Restore was dispatched makes its receipt obsolete: it never becomes Ready.
+  if (!err && op.rowsVerified && req.sent_seq < LEDGER.invalidAt) return null;
   op.receiptReady = !op.terminalFailure && op.rowsVerified;
   op.displayPersistent = !op.receiptReady;
-  // A refusal noted while this Restore was pending (a newer Enable) stays open.
-  if (op.receiptReady) { if (MSR.refusal && MSR.refusal.id < op.id) MSR.refusal.resolved = true; MSR.fails = 0; } else if (!op.refused) MSR.fails++;
-  renderMotorSettings();
+  if (op.receiptReady) MSR.fails = 0; else if (!op.refused) MSR.fails++;
+  return op;
 }
 // Restore transaction refusal -> the next action; other refusals keep armd's own diagnostic.
 function msRefusalText(code, message) {
@@ -389,28 +378,31 @@ function msRestCleared(op, ev) {
   if (ev.rest === 'off_rest') op.restSeenOff = true;
   if (op.restFinished || (op.restSeenOff && ev.rest === 'in_envelope' && msGate() !== 'off_rest')) { op.nextGate = ''; op.refused = ''; }
 }
-function msDrawerFinished() { if (MSR.op && MSR.op.nextGate === 'off_rest') MSR.op.restFinished = true; renderMotorSettings(); }
+function msDrawerFinished() { const op = msOp(); if (op && op.nextGate === 'off_rest') { op.restFinished = true; msRestCleared(op, msEvidence()); } renderMotorSettings(); }
 
 /* ---- render (render.js frame, ~16 Hz; text and state only, so focus is kept) ---- */
 function msSetReq(id, ok, txt) { const el = $(id); setText(el, txt); el.classList.toggle('ok', ok); }
 function renderMotorSettings() {
   const box = $('ms-banner');
   if (!box) return;
-  const live = isLive(), incident = live || S.connLost ? msIncident() : false, f = msField();
+  // Pure projection of the ledger (refusal, typed J7 refusal, Restore result) and the latest observation.
+  const incident = msIncident(), f = msField(), op = msOp(), rs = msRestoreEntry();
+  const noReply = (isLive() || S.connLost) && lgLatest((e) => e.kind === 'no_reply');
   const noReplyBanner = $('ms-no-reply');
-  const noReply = (live || S.connLost) && msSameScope(MSR.scope, msScope()) && MSR.noReply;
   noReplyBanner.hidden = !noReply;
-  if (noReply) setText(noReplyBanner, formatMotorNoReply(noReply.reply) + ' ' + t('ec.motor_no_reply'));
-  // Enable consumes a successful receipt; a later refusal or mismatch rows recorded after the terminal make it obsolete.
-  const ro = MSR.op && MSR.op.phase === 'done' && MSR.op.receiptReady ? MSR.op : null;
-  if (ro && (isOperational() || (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > ro.id) || msFreshDisagreement(ro, f))) MSR.op = null;
-  const op = MSR.op;
+  noReplyBanner.dataset.incident = noReply ? noReply.id : '';
+  if (noReply) setText(noReplyBanner, formatMotorNoReply(noReply.evidence) + ' ' + t('ec.motor_no_reply'));
   const showReady = !!(op && op.phase === 'done' && op.receiptReady && !isOperational());
   box.hidden = !(incident || showReady || (op && (op.phase === 'pending' || op.displayPersistent)));
   if (box.hidden) { MSR.confirm = false; return; }
+  if (!MSR.version) msFetchVersion();
+  // Presentations: a TIMEOUT refusal owns the title; a typed J7 refusal owns the J7 guidance line (also next to a receipt).
+  const owned = showReady ? null : msRefusal(), j7 = msJ7Refused() ? msJ7Entry() : null;
+  $('ms-title').dataset.incident = owned ? owned.id : '';
+  $('ms-next').dataset.incident = j7 ? j7.id : '';
+  $('ms-result').dataset.incident = rs && op === rs.evidence ? rs.id : '';
   const ev = msEvidence();
   if (obsFresh() && ev.rest !== 'unknown') MSR.lastRest = ev.rest;
-  msRestCleared(op, ev);
   const gate = msGate();
   const a = msAccess(gate);
   const pending = !!(op && op.phase === 'pending');
@@ -429,8 +421,14 @@ function renderMotorSettings() {
   const next = !showReady && !opRan && !MSR.confirm && !(op && op.phase === 'pending') && (a === 'ready' || a === 'pin');
   $('ms-next').hidden = !next;
   if (next) setText($('ms-next'), t(a === 'pin' ? 'ms.next.unlock' : 'ms.next.restore'));
+  // A current typed J7 refusal: the next step is the Gripper (J7) guidance.
+  if (j7) {
+    $('ms-next').hidden = false; setText($('ms-next'), t('ms.j7.fault'));
+  }
   const fl = $('ms-flash');
-  fl.hidden = showReady || !!op || !(MSR.flashAt && Date.now() - MSR.flashAt < 6000);
+  const nr = msRefusal(); // L3 "Enable did not run." for 6 s after an Enable (or REST) refusal, next to its reason
+  fl.hidden = showReady || !!op || !(nr && owned === nr && nr.source_control && Date.now() - nr.received_at < 6000);
+  if (!fl.hidden) setText(fl, t('ms.enable_not_run'));
   $('ms-reqs').hidden = showReady || noRestore;
   const rOk = !verifies && ev.rest === 'in_envelope', tOk = !verifies && ev.torque === 'off', lOk = S.leaseGeneration != null;
   msSetReq('ms-req-rest', rOk, t(verifies ? 'ms.req.verify_rest' : rOk ? 'ms.req.rest_ok' : 'ms.req.rest'));

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, FeetechArmDriver, JointTarget};
+use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, FeetechArmDriver, JointTarget, RestPoseEnvelope};
 use armd::model::{ArmConfig, GripperPolicy, HoldingMode, JointLimit, JointState, RestingPosePolicy};
 use armd::motion::{GripperCommand, GripperMotion, GripperRequest, StepCtx, StepStatus};
 use armd::protocol::feetech::{
@@ -17,6 +17,21 @@ use armd::protocol::feetech::{
 use armd::safety::{FaultCode, SafetyError, SafetyState};
 use armd::supervisor::{ArmError, ArmSupervisor};
 use armd::transport::{DriverClock, MockClock, MockTransport, SerialTransportConfig, Transport, TransportError};
+
+fn matching_rest_envelope(arm_joints: [usize; armd::rt_core::mailbox::MAX_DOF], arm_joints_len: usize, rest_positions: [f32; armd::rt_core::mailbox::MAX_DOF], tolerance: f32) -> RestPoseEnvelope {
+    let mut envelope = RestPoseEnvelope::from_config(&ArmConfig::default());
+    envelope.has_resting_pose = true;
+    envelope.policy_valid = true;
+    envelope.arm_joints = arm_joints;
+    envelope.arm_joints_len = arm_joints_len;
+    envelope.rest_positions = rest_positions;
+    envelope.position_tolerances.fill(tolerance);
+    envelope.max_total_deviation = tolerance * arm_joints_len as f32 + 0.001;
+    envelope.max_velocities.fill(100.0);
+    envelope.has_support_torque_limits = false;
+    envelope.has_support_load_limits = false;
+    envelope
+}
 
 #[derive(Clone, Default)]
 struct SharedTransport(Arc<Mutex<MockTransport>>);
@@ -178,6 +193,7 @@ fn test_feetech_torque_enable_rollback() {
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(arm_joints, 2, [0.0; armd::rt_core::mailbox::MAX_DOF], 0.05));
 
     // Provide feedback first
     let mut rx_fb = Vec::new();
@@ -655,6 +671,7 @@ fn test_feetech_set_torque_already_enabled_no_rollback_on_failure() {
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(arm_joints, 2, [0.0; armd::rt_core::mailbox::MAX_DOF], 0.05));
 
     // Provide feedback first
     let mut rx_fb = Vec::new();

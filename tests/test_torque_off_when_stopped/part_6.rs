@@ -1320,7 +1320,7 @@ fn r10_two_queued_samples_in_one_release_do_not_count_as_two_ticks() {
         let clock = MockClock::new();
         let mock = MockTransport::new_preserving().with_clock(clock.clone());
         let mut drv = FeetechArmDriver::new(mock, vec![1]).with_calibrated(true);
-        drv.set_stopped_disable_gate(make_gate());
+        set_feetech_rest_gate(&mut drv, make_gate());
 
         // Two reads inside the same control release count as 1 tick!
         drv.begin_control_release(1);
@@ -1329,14 +1329,14 @@ fn r10_two_queued_samples_in_one_release_do_not_count_as_two_ticks() {
         clock.advance(Duration::from_millis(25));
         drv.transport_mut().provide_rx(&ft_pos_reply(1, 2048));
         drv.read_joint_states().unwrap();
-        assert_ne!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
 
         // Release 2 -> still 2 ticks!
         clock.advance(Duration::from_millis(20));
         drv.begin_control_release(2);
         drv.transport_mut().provide_rx(&ft_pos_reply(1, 2048));
         drv.read_joint_states().unwrap();
-        assert_ne!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::PendingDrainOrWindow);
 
         // Release 3 -> Confirmed!
         clock.advance(Duration::from_millis(20));

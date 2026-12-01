@@ -75,6 +75,7 @@ fn damiao_survey_counts_failed_transport_submission_on_silent_bus() {
             rx: 0,
             complete: true,
             failure: None,
+            measured_motion: false,
         }
     );
     assert_eq!(axes, [AxisProbe::Silent]);

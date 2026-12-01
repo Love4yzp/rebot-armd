@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ArmDriver, ArmDriverError, JointTarget, TxBatchOutcome};
+use super::{ArmDriver, ArmDriverError, JointTarget, TorqueProgress, TxBatchOutcome};
 use crate::model::JointState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +11,17 @@ pub enum IoUnit {
     CanFrame,
     SerialTransaction,
     UdpPacket,
+}
+
+pub(crate) const RECOVERY_DISARM_REQUIRED: &str = "FEETECH_POSITION_INHIBITED_DISARM_REQUIRED";
+pub(crate) const RECOVERY_REST_REQUIRED: &str = "FEETECH_POSITION_INHIBITED_REST_REQUIRED";
+pub(crate) const RECOVERY_UNCONFIRMED: &str = "FEETECH_POSITION_INHIBITED_RECOVERY_UNCONFIRMED";
+
+/// Owner authorization for a whole-arm measured preseed during inhibit recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryPreseedAuthorization {
+    pub inhibit_mask: u64,
+    pub stop_generation: u64,
 }
 
 /// TX classes declared for release capacity analysis.
@@ -48,6 +59,14 @@ pub struct RtIoBounds {
     /// Indexed by `ExemptTxClass`. These are capacity declarations based on
     /// the driver paths, for use when sizing a release. Zero means unavailable.
     pub exempt_tx: [ExemptTxBound; ExemptTxClass::COUNT],
+}
+
+/// Original 50 Hz owner grid point in the receiving clock domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseSchedule {
+    pub index: u64,
+    pub scheduled_at: Instant,
+    pub cutoff: Instant,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +143,8 @@ pub struct ProbeReport {
     pub rx: u16,
     pub complete: bool,
     pub failure: Option<ProbeFailure>,
+    /// Attributable startup telemetry showed motion during this survey.
+    pub measured_motion: bool,
 }
 
 impl ProbeReport {
@@ -133,6 +154,7 @@ impl ProbeReport {
         rx: 0,
         complete: true,
         failure: None,
+        measured_motion: false,
     };
 }
 
@@ -158,6 +180,37 @@ impl TorqueEvidence {
         at: None,
         reads: 0,
     };
+}
+
+/// Bounded, zero-allocation driver snapshot of one per-axis position inhibit latch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisPositionInhibit {
+    pub joint: u8,
+    pub motor_id: u16,
+    pub reason: crate::model::PositionInhibitReason,
+    pub latched_status_bits: u8,
+    pub live_status_bits: u8,
+    pub last_attributable_torque: TorqueReg,
+    pub last_torque_at: Option<Instant>,
+    pub sample_source: crate::model::TorqueSampleSource,
+    pub triggering_release: u64,
+}
+
+/// Bounded, zero-allocation driver snapshot of one isolated (silent) axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AxisIsolationState {
+    pub joint: u8,
+    pub motor_id: u16,
+    pub consecutive_clean_misses: u8,
+    pub last_sample_at: Option<Instant>,
+}
+
+/// Admission metrics reported by a real-time driver (e.g. Feetech goal-write closure overruns).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtAdmissionMetrics {
+    pub goal_write_overruns: u64,
+    pub goal_write_overrun_limit: Option<u64>,
+    pub max_goal_acceptance_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +241,15 @@ pub trait RtDriverExt {
     /// RX unit processed or discarded consumes an allowance. A zero allowance
     /// permits no new budgeted I/O. Exempt classes follow existing driver arbitration.
     fn begin_release(&mut self, io: ReleaseIo);
+
+    /// Whether this adapter consumes Feetech grid slots and reports the
+    /// exact per-axis motion transmit mask for those slots.
+    fn supports_feetech_release_schedule(&self) -> bool {
+        false
+    }
+
+    /// Supplies the fixed owner grid point after opening the release.
+    fn set_release_schedule(&mut self, _schedule: Option<ReleaseSchedule>) {}
 
     /// Services adapter work after the owner's last output call and before
     /// end_release, including an idle release. The owner stages a cutoff no
@@ -266,6 +328,64 @@ pub trait RtDriverExt {
     /// Services stop output subject to the release allowance and the final
     /// transport authorization check.
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError>;
+
+    /// Static support for durable position inhibit latches, including when the mask is empty.
+    fn supports_position_inhibits(&self) -> bool {
+        false
+    }
+
+    /// Copies active per-axis position inhibit latches into `out` (no I/O, zero heap alloc).
+    fn position_inhibits_into(&self, out: &mut [Option<AxisPositionInhibit>]) -> usize {
+        out.fill(None);
+        0
+    }
+
+    /// Bitmask of axes with an active durable position inhibit latch.
+    fn position_inhibit_mask(&self) -> u64 {
+        0
+    }
+
+    /// Copies isolated (silent) axes into `out` (no I/O, zero heap alloc).
+    fn isolated_axes_into(&self, out: &mut [Option<AxisIsolationState>]) -> usize {
+        out.fill(None);
+        0
+    }
+
+    /// Bitmask of axes currently isolated due to consecutive clean silence.
+    fn isolated_axis_mask(&self) -> u64 {
+        0
+    }
+
+    /// Optional RT admission metrics (such as goal-write closure overrun counts).
+    fn rt_admission_metrics(&self) -> Option<RtAdmissionMetrics> {
+        None
+    }
+
+    /// Copies live motor status into bounded caller storage for inhibit reporting.
+    fn position_status_into(&self, _out: &mut [u8]) -> usize {
+        0
+    }
+
+    /// Begins an authorized recovery job. Implementations that defer preseed
+    /// retain this authorization with the job through physical egress.
+    fn begin_recovery_preseed(
+        &mut self,
+        _authorization: RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        None
+    }
+
+    /// Revalidates recovery prerequisites at preseed egress under the same owner authority.
+    /// Returns `Ok(())` when whole-arm measured-position preseed may proceed.
+    fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Clears inhibited axes ONLY after owner-authorized whole-arm recovery confirmation
+    /// (two distinct fresh attributable On samples per axis and no intervening adverse status).
+    fn confirm_recovery_clear_inhibits(&mut self, _expected_mask: u64) -> bool {
+        false
+    }
 }
 
 impl dyn ArmDriver + '_ {

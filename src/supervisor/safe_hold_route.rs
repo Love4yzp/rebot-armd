@@ -146,7 +146,7 @@ impl ArmSupervisor {
     ) -> ArmObservation {
         let hold = &route.control;
         let sample_valid = sample.is_some_and(|s| now <= s.at + s.period * 2);
-        let mut obs = ArmObservation::blank();
+        let mut obs = self.blank_observation();
         obs.timestamp = sample
             .map_or(now, |s| s.at)
             .saturating_duration_since(self.hub.boot_instant())
@@ -169,7 +169,10 @@ impl ArmSupervisor {
             ..SafeHoldObservation::default()
         };
         if let Some(sample) = sample {
-            Self::apply_hold_sample(&mut obs, &mut diag, sample, now);
+            let env = self.hub.prep_env();
+            let joint_names = env.as_ref().map(|e| e.config.joint_names.as_slice()).unwrap_or(&[]);
+            let gripper_index = env.as_ref().and_then(|e| e.config.gripper_index());
+            Self::apply_hold_sample(&mut obs, &mut diag, sample, now, joint_names, gripper_index);
         }
         obs.safe_hold = Some(diag);
         obs
@@ -283,6 +286,8 @@ impl ArmSupervisor {
         diag: &mut SafeHoldObservation,
         sample: SafeHoldSample,
         now: Instant,
+        joint_names: &[String],
+        gripper_index: Option<usize>,
     ) {
         use crate::driver::{rt_contract::TorqueReg, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
         obs.driver_capabilities = sample.capabilities;
@@ -318,6 +323,16 @@ impl ArmSupervisor {
         diag.bus_loss = sample.bus_loss;
         diag.stop_applied = sample.stop_applied;
         diag.estop_applied = sample.estop_applied;
+        diag.inhibited_axis_mask = sample.inhibited_mask;
+        diag.isolated_axis_mask = sample.isolated_mask;
+        diag.holding_unconfirmed = sample.holding_unconfirmed;
+        crate::supervisor::position_inhibit::populate_safe_hold_inhibit_fields(
+            obs,
+            &sample,
+            now,
+            joint_names,
+            gripper_index,
+        );
         obs.feedback_valid = diag.sample_valid
             && sample.feedback_valid
             && sample.ages[..sample.dof].iter().all(|age| {

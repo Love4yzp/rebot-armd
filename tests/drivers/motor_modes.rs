@@ -40,7 +40,9 @@ fn collect_shipped_profiles() -> Vec<PathBuf> {
         }
         for entry in std::fs::read_dir(profile_dir).unwrap() {
             let p = entry.unwrap().path();
-            if p.extension().is_some_and(|e| e == "json") {
+            // A kit may link to a profile under profiles/ (kits/recamera-soarm101): that is the same profile, not a new one.
+            let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+            if p.extension().is_some_and(|e| e == "json") && !is_link {
                 paths.push(p);
             }
         }

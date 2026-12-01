@@ -193,7 +193,7 @@ fn r12_b4_rt_thermal_cut_retries_every_release_after_first_contention() {
 ///    returning `TorqueOffWouldDrop`, and completes once fresh K=3 rest replies arrive within 1 s.
 #[test]
 fn r12_m1_feetech_disable_decodes_queued_rx_before_clear_and_defers_if_window_aged() {
-    use armd::driver::{ArmDriverError, DisableKind, FeetechArmDriver, StoppedDisableGate, TorqueProgress};
+    use armd::driver::{ArmDriverError, DisableKind, FeetechArmDriver, RestPoseGateStatus, StoppedDisableGate, TorqueProgress};
     use armd::transport::MockTransport;
 
     #[derive(Clone)]
@@ -274,7 +274,7 @@ fn r12_m1_feetech_disable_decodes_queued_rx_before_clear_and_defers_if_window_ag
         .with_calibrated(true)
         .with_tx_echo(Some(false))
         .with_gripper_index(Some(5));
-        drv.set_stopped_disable_gate(make_gate());
+        set_feetech_rest_gate(&mut drv, make_gate());
 
         // Establish K=3 confirmed at rest.
         for step in 0..3 {
@@ -288,6 +288,7 @@ fn r12_m1_feetech_disable_decodes_queued_rx_before_clear_and_defers_if_window_ag
             }
             drv.read_joint_states().unwrap();
         }
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
         // Now queue a fresh RAISED position reply for servo 1 (2600 steps >> rest 2048) directly in RX!
         clock.advance(Duration::from_millis(5));
         {
@@ -329,7 +330,7 @@ fn r12_m1_feetech_disable_decodes_queued_rx_before_clear_and_defers_if_window_ag
         .with_calibrated(true)
         .with_tx_echo(Some(false))
         .with_gripper_index(Some(5));
-        drv.set_stopped_disable_gate(make_gate());
+        set_feetech_rest_gate(&mut drv, make_gate());
 
         for step in 0..3 {
             if step > 0 {
@@ -342,6 +343,7 @@ fn r12_m1_feetech_disable_decodes_queued_rx_before_clear_and_defers_if_window_ag
             }
             drv.read_joint_states().unwrap();
         }
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
         let _ = serial_inner.lock().unwrap().take_tx();
 
         // Advance clock by 120 ms (> 100 ms feedback freshness, < 1000 ms request lifetime) ONCE

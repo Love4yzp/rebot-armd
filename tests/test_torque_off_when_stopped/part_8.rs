@@ -2,13 +2,13 @@
 /// R11 B4: Feetech `write_torque_off` must recheck stopped state, 1 s lifetime, and K=3 rest
 /// evidence IMMEDIATELY before transmitting `TORQUE_ENABLE = 0`, strictly AFTER any RX
 /// clear/drain inside the same function.
-/// 1. An E-stop latching during RX drain while the arm lacks rest evidence -> refuses with
-///    `TorqueOffWouldDrop` and writes ZERO `TORQUE_ENABLE = 0` packets.
+/// 1. A queued raised pose revokes rest evidence while an E-stop latches during RX drain.
+///    The write fails with `TorqueOffWouldDrop` and sends zero disable packets.
 /// 2. Request lifetime expiring during RX drain while stopped at rest -> refuses with
 ///    `DisableRequestExpired` and writes ZERO `TORQUE_ENABLE = 0` packets.
 #[test]
 fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain() {
-    use armd::driver::{ArmDriverError, DisableKind, FeetechArmDriver, StoppedDisableGate};
+    use armd::driver::{ArmDriverError, DisableKind, FeetechArmDriver, RestPoseGateStatus, StoppedDisableGate};
     use armd::transport::MockTransport;
 
     #[derive(Clone)]
@@ -70,8 +70,19 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
         rest_pose_tolerance_rad: cfg.rest_pose_tolerance_rad,
     };
 
-    // Case 1: Operational arm at raised pose (no rest evidence); E-stop latches DURING the RX
-    // clear/drain inside `write_torque_off` -> post-drain recheck MUST refuse with 0 writes!
+    let rest_steps = [2048; 6];
+    let stage_rest = |serial: &mut MockTransport| {
+        serial.stage_reply(
+            &sync_pos_req_1,
+            &feetech_feedback_bytes(&servo_ids[..3], &rest_steps[..3]),
+        );
+        serial.stage_reply(
+            &sync_pos_req_2,
+            &feetech_feedback_bytes(&servo_ids[3..], &rest_steps[3..]),
+        );
+    };
+
+    // Case 1: Establish rest before the request so the E-stop hook runs at the TX drain.
     {
         let clock = MockClock::new();
         let serial_inner = Arc::new(std::sync::Mutex::new(
@@ -80,18 +91,7 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
         let on_clear: Arc<std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let estop_state = Arc::new(armd::rt_core::urgent::EstopState::new());
-        let raised_steps: [u16; 6] = [2600, 2048, 2048, 2048, 2048, 2048];
-        {
-            let mut ser = serial_inner.lock().unwrap();
-            ser.stage_reply(
-                &sync_pos_req_1,
-                &feetech_feedback_bytes(&servo_ids[..3], &raised_steps[..3]),
-            );
-            ser.stage_reply(
-                &sync_pos_req_2,
-                &feetech_feedback_bytes(&servo_ids[3..], &raised_steps[3..]),
-            );
-        }
+        stage_rest(&mut serial_inner.lock().unwrap());
         let mut drv = FeetechArmDriver::new(
             DrainHookSerial {
                 inner: Arc::clone(&serial_inner),
@@ -103,9 +103,17 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
         .with_tx_echo(Some(false))
         .with_gripper_index(Some(5));
         drv.set_estop_state(Arc::clone(&estop_state));
-        drv.set_stopped_disable_gate(make_gate(false));
-        drv.read_joint_states().unwrap();
-        let _ = serial_inner.lock().unwrap().take_tx();
+        set_feetech_rest_gate(&mut drv, make_gate(false));
+        for _ in 0..3 {
+            drv.read_joint_states().unwrap();
+            clock.advance(Duration::from_millis(12));
+        }
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
+        {
+            let mut ser = serial_inner.lock().unwrap();
+            let _ = ser.take_tx();
+            ser.provide_rx(&feetech_feedback_bytes(&[1], &[2600]));
+        }
 
         // Latch E-stop during `clear_input_buffer()` (between pre-drain check and `write_all`).
         let estop_hook = Arc::clone(&estop_state);
@@ -121,6 +129,7 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
             matches!(res, Err(ArmDriverError::TorqueOffWouldDrop)),
             "B4: E-stop latching during RX drain without rest evidence must refuse with TorqueOffWouldDrop, got {res:?}"
         );
+        assert!(estop_state.is_latched(), "the E-stop hook must run during the drain");
         let tx = serial_inner.lock().unwrap().take_tx();
         assert_eq!(
             spec_count_feetech_torque_off_writes(&tx),
@@ -138,7 +147,6 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
         ));
         let on_clear: Arc<std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>> =
             Arc::new(std::sync::Mutex::new(None));
-        let rest_steps: [u16; 6] = [2048; 6];
         let mut drv = FeetechArmDriver::new(
             DrainHookSerial {
                 inner: Arc::clone(&serial_inner),
@@ -149,24 +157,13 @@ fn r11_b4_feetech_disable_rechecks_stopped_state_and_rest_evidence_after_drain()
         .with_calibrated(true)
         .with_tx_echo(Some(false))
         .with_gripper_index(Some(5));
-        drv.set_stopped_disable_gate(make_gate(true));
-        for step in 0..3 {
-            if step > 0 {
-                clock.advance(Duration::from_millis(12));
-            }
-            {
-                let mut ser = serial_inner.lock().unwrap();
-                ser.stage_reply(
-                    &sync_pos_req_1,
-                    &feetech_feedback_bytes(&servo_ids[..3], &rest_steps[..3]),
-                );
-                ser.stage_reply(
-                    &sync_pos_req_2,
-                    &feetech_feedback_bytes(&servo_ids[3..], &rest_steps[3..]),
-                );
-            }
+        set_feetech_rest_gate(&mut drv, make_gate(true));
+        stage_rest(&mut serial_inner.lock().unwrap());
+        for _ in 0..3 {
             drv.read_joint_states().unwrap();
+            clock.advance(Duration::from_millis(12));
         }
+        assert_eq!(drv.rest_pose_gate_status(), RestPoseGateStatus::Confirmed);
         let _ = serial_inner.lock().unwrap().take_tx();
 
         // Advance clock past 1 s request lifetime during `clear_input_buffer()`.

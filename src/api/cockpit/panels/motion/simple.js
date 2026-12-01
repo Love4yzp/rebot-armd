@@ -220,10 +220,15 @@ if ($('s-grip')) {
 
 const PRESET_NAME = { home: 'pn.home', inspect: 'pn.inspect', park: 'pn.park' };
 function presetName(n) { return PRESET_NAME[n] ? t(PRESET_NAME[n]) : ''; }
+// Client-computed preset target, or null when this arm declares no such preset (armPresetAvailable).
+// A declared ui.presets target moves the arm joints and keeps the jaw where it is.
 function presetTarget(name) {
+  if (!armPresetAvailable(name)) return null;
   const pos = (S.obs && Array.isArray(S.obs.positions)) ? S.obs.positions : [];
-  if (isSoArmProfile() && name === 'inspect') {
-    return clampTarget([0.0, -0.45, 0.45, 0.95, 0.0, pos[GRIP] ?? CFG.gripClosed]);
+  if (ARM.presets[name]) {
+    const q = ARM.presets[name].slice();
+    if (ARM.jaw && Number.isFinite(pos[GRIP])) q[GRIP] = pos[GRIP];
+    return clampTarget(q);
   }
   let t = pos.slice(0, S.dof);
   while (t.length < S.dof) t.push(0);
@@ -238,12 +243,16 @@ function presetTarget(name) {
   return clampTarget(t);
 }
 async function runPreset(name) {
+  if (!armUi.allows('preset', { name })) { armRefusal('preset', armUi.why('preset', { name })); return; } // the button is hidden too
   if (!canMove() || !isLive()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
   const snap = requireLeaseSyncOrPrompt((err) => toast(t('toast.preset_fail') + (err.message || err), 'err'));
   if (!snap) return;
   releaseAll();
   if (!isControlSnapValid(snap)) return;
+  const target = (name === 'home' || name === 'park') ? undefined : presetTarget(name);
+  const why = target === null ? 'preset' : armUi.why('preset', { name, targets: target });
+  if (why) { armRefusal('preset', why); return; }
   S.presetRunning = true;
   S.preset = { name, until: Date.now() + 15000, startedAt: Date.now() };
   // fallback end after 15 s; while armd still reports the motion, render() ends it once armd stops reporting it
@@ -261,15 +270,15 @@ async function runPreset(name) {
 
   try {
     if (S.ws && S.ws.readyState === 1 && S.leaseGeneration != null) {
-      S.lastIntentAt = Date.now();
-      S.ws.send(JSON.stringify({
+      if (!armSendFrame({
         type: 'preset',
         name: name,
-        positions: (name === 'home' || name === 'park') ? undefined : presetTarget(name),
+        positions: target,
         epoch_id: S.epoch,
         client_id: CLIENT_ID,
         generation: S.leaseGeneration,
-      }));
+      })) { resetPresetRunning(); return; }
+      S.lastIntentAt = Date.now();
       motionIntentSeq++;
     } else {
       if (name === 'home') {
@@ -278,7 +287,7 @@ async function runPreset(name) {
       } else if (name === 'park') {
         await controlledUnload();
       } else {
-        await api('/api/v1/motion/jog', { target_positions: presetTarget(name), epoch_id: S.epoch });
+        await api('/api/v1/motion/jog', { target_positions: target, epoch_id: S.epoch }, { arm: { via: 'preset', name } });
         toast(t('toast.goto', { name: presetName(name) }), 'ok');
       }
     }
@@ -314,7 +323,7 @@ function setUi(ui) {
   else $('side').insertBefore($('ext-banner'), $('gc-banner').nextSibling);
   if (ui === 'simple') $('ck-safety').appendChild($('pose-card'));
   else $('side').insertBefore($('pose-card'), $('ext-banner').nextSibling);
-  if (ui === 'simple') setMode('cart', 'btn');
+  if (ui === 'simple') setMode(armUi.allows('cart_mode') ? 'cart' : 'joint', 'btn'); // joint-only arms stay in joint mode
   else {
     const legacy = store('rebot.mode'); // pre-cartesian builds stored jog | stick
     setMode(store('rebot.ctl') || 'joint', store('rebot.input') || (legacy === 'stick' ? 'stick' : 'btn'));

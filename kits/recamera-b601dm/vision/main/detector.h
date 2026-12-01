@@ -10,6 +10,7 @@
 #include <sscma.h>
 #include "class_names.h"
 #include "mask_geom.h"
+#include "mask_stage.h"
 
 namespace yolo {
 
@@ -53,6 +54,7 @@ public:
 
     Kind getKind() const { return kind_; }
     float mask_ms() const;
+    rv::MaskStageMs mask_stage_ms() const;
     /** Last run: preprocess / inference / postprocess ms (sscma perf, whole ms; the 10-output seg model times
      *  pre- and postprocess to the microsecond). For the verbose frame log. */
     void stage_ms(float& pre, float& infer, float& post) const;

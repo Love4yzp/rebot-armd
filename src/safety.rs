@@ -79,6 +79,7 @@ fault_codes! {
         /// Collision guard: more trips than `collision.max_auto_resumes` within the window.
         Collision,
         Other,
+        GripperPositionWrapped,
     }
 }
 
@@ -447,6 +448,7 @@ pub const JOINT_LIMIT_ARC_POOL_CAPACITY: usize = 8;
 pub const SAFETY_LOG_CAPACITY: usize = 64;
 /// Maximum inline text bytes stored in a deferred safety log event's `FaultReason::Other`.
 pub const SAFETY_LOG_TEXT_CAPACITY: usize = 448;
+const FORMATTED_FAULT_STRING_CAPACITY: usize = SAFETY_LOG_TEXT_CAPACITY + '…'.len_utf8();
 /// Maximum inline bytes stored for a joint name in a deferred safety log event.
 pub const SAFETY_JOINT_NAME_CAPACITY: usize = 64;
 /// Fallback message recorded when a latched fault's detail storage is unavailable.
@@ -624,7 +626,7 @@ impl FaultKind {
             FaultCode::ThermalTrip => Self::ThermalTrip,
             FaultCode::BusLoss => Self::BusLoss,
             FaultCode::Collision => Self::CollisionLatched,
-            FaultCode::JointLimit => Self::JointLimit,
+            FaultCode::JointLimit | FaultCode::GripperPositionWrapped => Self::JointLimit,
             FaultCode::CanTxStalled => Self::CanTxStalled,
             FaultCode::J7FeedbackStale => Self::J7FeedbackStale,
             FaultCode::WatchdogTimeout => Self::WatchdogTimeout,
@@ -1643,7 +1645,7 @@ impl Clone for SafetyManager {
             fault_arc_pool_len: FAULT_ARC_POOL_CAPACITY,
             formatted_fault_arc_pool: std::array::from_fn(|_| {
                 Some(Arc::new(SafetyState::Fault(FaultReason::Other(
-                    String::with_capacity(SAFETY_LOG_TEXT_CAPACITY),
+                    String::with_capacity(FORMATTED_FAULT_STRING_CAPACITY),
                 ))))
             }),
             formatted_fault_arc_pool_len: FORMATTED_FAULT_ARC_POOL_CAPACITY,
@@ -1709,7 +1711,7 @@ impl Default for SafetyManager {
             fault_arc_pool_len: FAULT_ARC_POOL_CAPACITY,
             formatted_fault_arc_pool: std::array::from_fn(|_| {
                 Some(Arc::new(SafetyState::Fault(FaultReason::Other(
-                    String::with_capacity(SAFETY_LOG_TEXT_CAPACITY),
+                    String::with_capacity(FORMATTED_FAULT_STRING_CAPACITY),
                 ))))
             }),
             formatted_fault_arc_pool_len: FORMATTED_FAULT_ARC_POOL_CAPACITY,
@@ -1869,17 +1871,15 @@ impl SafetyManager {
         self.latch_count
     }
 
-    /// Resets a uniquely-owned retired `SafetyState` off-thread for recycling into either the
-    /// formatted-message pool (`Other(String::with_capacity(SAFETY_LOG_TEXT_CAPACITY))`), the
-    /// joint-limit pool (`JointLimitExceeded`), or the general pool (`Idle`).
+    /// Resets a uniquely owned retired state off-thread for reuse in its fault slot pool.
     pub fn reset_recycled_fault_arc(slot: &mut SafetyState) {
         match slot {
             SafetyState::Fault(FaultReason::Other(s)) => {
-                if s.capacity() >= SAFETY_LOG_TEXT_CAPACITY && s.capacity() <= SAFETY_LOG_TEXT_CAPACITY * 2 {
+                if s.capacity() >= FORMATTED_FAULT_STRING_CAPACITY && s.capacity() <= SAFETY_LOG_TEXT_CAPACITY * 2 {
                     s.clear();
                     return;
                 }
-                *slot = SafetyState::Fault(FaultReason::Other(String::with_capacity(SAFETY_LOG_TEXT_CAPACITY)));
+                *slot = SafetyState::Fault(FaultReason::Other(String::with_capacity(FORMATTED_FAULT_STRING_CAPACITY)));
             }
             SafetyState::Fault(FaultReason::JointLimitExceeded { joint_idx, joint_name, value, min, max }) => {
                 if joint_name.capacity() >= SAFETY_JOINT_NAME_CAPACITY
@@ -2192,7 +2192,7 @@ impl SafetyManager {
             }
             SafetyState::Fault(FaultReason::Other(s))
                 if s.is_empty()
-                    && s.capacity() >= SAFETY_LOG_TEXT_CAPACITY
+                    && s.capacity() >= FORMATTED_FAULT_STRING_CAPACITY
                     && self.formatted_fault_arc_pool_len < FORMATTED_FAULT_ARC_POOL_CAPACITY =>
             {
                 self.formatted_fault_arc_pool[self.formatted_fault_arc_pool_len] = Some(arc);
@@ -2320,9 +2320,9 @@ impl SafetyManager {
                     self.formatted_fault_arc_pool_len -= 1;
                     if let Some(mut arc) = self.formatted_fault_arc_pool[self.formatted_fault_arc_pool_len].take() {
                         if let Some(SafetyState::Fault(FaultReason::Other(s))) = Arc::get_mut(&mut arc) {
-                            if s.capacity() >= message.as_str().len() {
+                            if s.capacity() >= FORMATTED_FAULT_STRING_CAPACITY {
                                 s.clear();
-                                s.push_str(message.as_str());
+                                let _ = core::fmt::Write::write_fmt(s, format_args!("{message}"));
                                 return Some(arc);
                             }
                         }
@@ -2731,13 +2731,14 @@ impl SafetyManager {
         let mut message = BoundedText::empty();
         let code = if let Some(kind) = self.highest_severity_kind() {
             if let Some(detail) = self.latched_fault_details[kind as usize] {
-                detail.reason.write_message_into(&mut message);
-                if kind == FaultKind::BusLoss {
-                    if let Some(sync) = self.synchronized_bus_loss {
-                        if !matches!(detail.reason, BoundedFaultReason::BusLossAnnotated(_)) {
-                            let _ = core::fmt::Write::write_str(&mut message, " ");
-                            sync.write_annotation_suffix_into(&mut message);
-                        }
+                match detail.reason {
+                    BoundedFaultReason::Other(text) => message = text,
+                    reason => reason.write_message_into(&mut message),
+                }
+                if let (FaultKind::BusLoss, Some(sync)) = (kind, self.synchronized_bus_loss) {
+                    if !matches!(detail.reason, BoundedFaultReason::BusLossAnnotated(_)) {
+                        let _ = core::fmt::Write::write_str(&mut message, " ");
+                        sync.write_annotation_suffix_into(&mut message);
                     }
                 }
                 detail.code

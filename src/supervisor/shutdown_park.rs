@@ -412,7 +412,7 @@ impl SupervisorInner {
                 .map_or((false, false), |drv| (drv.capabilities().velocity_feedback, drv.is_feedback_valid()))
         };
 
-        if !is_valid {
+        if !is_valid || !self.feetech_native_fresh(Duration::from_millis(100)) {
             return false;
         }
 
@@ -459,9 +459,17 @@ impl SupervisorInner {
     /// gripper moves, servo streams, whole-arm references, gravity compensation), so a blocked
     /// jaw cannot build a large position error.
     pub(super) fn gripper_lead_cap(&mut self) {
+        let mut positions = std::mem::take(&mut self.commanded_positions);
+        let mut velocities = std::mem::take(&mut self.commanded_velocities);
+        self.gripper_lead_cap_into(&mut positions, &mut velocities);
+        self.commanded_positions = positions;
+        self.commanded_velocities = velocities;
+    }
+
+    pub(super) fn gripper_lead_cap_into(&mut self, positions: &mut [f32], velocities: &mut [f32]) {
         let (Some(g), Some(lead)) = (self.config.gripper_index(), self.config.gripper_policy.as_ref().and_then(|p| p.max_lead_rad)) else { return; };
         if self.driver.is_none() || !self.is_torqued || !self.hardware_feedback_fresh(Duration::from_millis(100)) { return; }
-        let (Some(&meas), Some(&cmd)) = (self.measured_positions.get(g), self.commanded_positions.get(g)) else { return; };
+        let (Some(&meas), Some(&cmd)) = (self.measured_positions.get(g), positions.get(g)) else { return; };
         if !meas.is_finite() || !cmd.is_finite() { return; }
         // closing direction only: an open ends on the open stop, nothing to crush there
         let dir = self.config.gripper_policy.as_ref().map_or(1.0, |p| if p.closed_rad >= p.open_rad { 1.0 } else { -1.0 });
@@ -469,18 +477,18 @@ impl SupervisorInner {
         let cmd = match self.gripper_stream_contact.filter(|c| self.gripper_stream_target.is_some() && c.limit_rad.is_finite()) {
             Some(c) if (cmd - c.limit_rad) * dir > 1e-6 => {
                 let l = &self.config.limits[g];
-                self.commanded_positions[g] = c.limit_rad.clamp(l.min_position, l.max_position);
+                positions[g] = c.limit_rad.clamp(l.min_position, l.max_position);
                 // the stepper restarts from rest at the limit (an open frame reverses at once)
-                if let Some(v) = self.commanded_velocities.get_mut(g) { *v = 0.0; }
+                if let Some(v) = velocities.get_mut(g) { *v = 0.0; }
                 self.note_motion_limit(MotionLimitReason::GripperForce, Some(g));
-                self.commanded_positions[g]
+                positions[g]
             }
             _ => cmd,
         };
         if (cmd - meas) * dir > lead {
             let capped = meas + dir * lead;
             let l = &self.config.limits[g];
-            self.commanded_positions[g] = capped.clamp(l.min_position, l.max_position);
+            positions[g] = capped.clamp(l.min_position, l.max_position);
         }
     }
 
@@ -607,17 +615,23 @@ impl SupervisorInner {
         self.gripper_hold_vel_ceiling = Some(wire_ceil);
         self.target_positions[gripper_idx] = target_rad;
         if self.watchdog_park.is_some() {
-            // Lease-watchdog park owns gripper release independent of client stops; stamp from
-            // local owner state (never `max(local, requested)`).
-            self.j7_admitted_stamp = Some(crate::driver::PosForceIntentStamp {
-                stop_gen: self.stop_gen.load(Ordering::SeqCst),
-                estop_epoch: self.safety.epoch_id(),
-                lease_gen: 0,
-            });
+            // The watchdog owns this new phase independently of a client Stop.
+            self.stamp_installed_park_j7(self.stop_gen.load(Ordering::SeqCst));
         }
         self.replace_active_trajectory(Some(ActiveTrajectory::new(None, Reference::Gripper(boxed))));
         self.park_release = Some(next);
         true
+    }
+
+    /// An installed park owns J7 through unload and its gripper release phases. Retain
+    /// the Stop generation from admission (or the applied owner generation for system
+    /// parks) and the verified safety epoch so a new Stop or E-stop still fences output.
+    pub(crate) fn stamp_installed_park_j7(&mut self, stop_gen: u64) {
+        self.j7_admitted_stamp = Some(crate::driver::PosForceIntentStamp {
+            stop_gen,
+            estop_epoch: self.safety.epoch_id(),
+            lease_gen: 0,
+        });
     }
 
     /// Replaces `self.active_trajectory`, retiring any previous trajectory without RT frees.

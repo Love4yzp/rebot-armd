@@ -8,6 +8,11 @@ use crate::driver::*;
 use crate::model::JointState;
 use crate::protocol::feetech;
 use crate::transport::{Transport, TransportError};
+use super::feetech::{line::Line, rt::FeetechRt};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod shadow;
+mod legacy_enable;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingFeetechDisable {
@@ -16,7 +21,9 @@ pub(super) struct PendingFeetechDisable {
 }
 
 pub struct FeetechArmDriver<T: Transport> {
-    pub(super) transport: T,
+    pub(super) line: Line<T>,
+    pub(super) rt: FeetechRt,
+    pub(super) relock_mask: u64,
     pub(super) clock: Option<Arc<dyn crate::transport::DriverClock>>,
     pub(super) servo_ids: Vec<u8>,
     pub(super) config: feetech::FeetechConfig,
@@ -49,10 +56,17 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) estop_gate: Option<crate::rt_core::urgent::EstopGate>,
     pub(super) estop_state: Option<Arc<crate::rt_core::urgent::EstopState>>,
     pub(super) stopped_disable_gate: Option<StoppedDisableGate>,
+    pub(super) scheduled_rest_envelope: Option<RestPoseEnvelope>,
     pub(super) tx_release_deadline: Option<Instant>,
     pub last_enable_poll: Option<Instant>,
     pub(super) gripper_index: Option<usize>,
     pub hw_angle_limits: Vec<Option<(u16, u16)>>,
+    /// Explicit opt-in for the bounded Feetech hardware qualification path.
+    pub(super) feetech_qualification: bool,
+    /// EEPROM limit snapshot consumed by every goal/enable egress.
+    pub(super) feetech_limits: [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF],
+    pub(super) feetech_startup_probe_complete: bool,
+    pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
     pub(super) incomplete_chunk_idx: Option<usize>,
@@ -86,11 +100,8 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) last_motion_write_at: Vec<Option<Instant>>,
     /// `(frames, exhausted)` summary of the most recent `poll_torque` pass.
     pub(super) last_poll_rx: Option<(u16, bool)>,
-    /// Per-servo K=3 causal confirmation window for the rest-pose gate.
-    pub(super) rest_pose_window: Vec<CausalWindow>,
-    /// Preallocated goal-position scratch buffer for zero-alloc `FailedHold` / stopped holds (R1).
+    pub(super) rest_evidence: super::rest::RestEvidence,
     pub(super) hold_positions_buf: Vec<(u8, u16)>,
-    /// Preallocated `SYNC_WRITE` packet buffer for zero-alloc `FailedHold` / stopped holds (R1).
     pub(super) hold_sync_pkt_buf: Vec<u8>,
     pub(super) consecutive_missed_echoes: u32,
     pub(super) warned_missed_echoes: bool,
@@ -118,7 +129,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             .collect();
         let effective_ranges = joints.iter().map(|j| j.effective_range_steps()).collect();
         Self {
-            transport,
+            line: Line::new(transport),
+            rt: FeetechRt::new(),
+            relock_mask: 0,
             clock,
             servo_ids,
             config: feetech::FeetechConfig {
@@ -147,10 +160,15 @@ impl<T: Transport> FeetechArmDriver<T> {
             estop_gate: None,
             estop_state: None,
             stopped_disable_gate: None,
+            scheduled_rest_envelope: None,
             tx_release_deadline: None,
             last_enable_poll: None,
             gripper_index: None,
             hw_angle_limits: vec![None; dof],
+            feetech_qualification: false,
+            feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
+            feetech_startup_probe_complete: false,
+            feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
             incomplete_chunk_idx: None,
@@ -167,7 +185,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             disable_dispatched_mask: 0,
             last_motion_write_at: vec![None; dof],
             last_poll_rx: None,
-            rest_pose_window: vec![CausalWindow::default(); dof],
+            rest_evidence: Default::default(),
             hold_positions_buf: Vec::with_capacity(hold_cap),
             hold_sync_pkt_buf: Vec::with_capacity(16 + hold_cap * 3),
             consecutive_missed_echoes: 0,
@@ -185,6 +203,12 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub fn with_gripper_index(mut self, gripper_index: Option<usize>) -> Self {
         self.gripper_index = gripper_index;
+        self
+    }
+
+    /// Opt in to the Feetech hardware qualification build.
+    pub fn with_feetech_qualification(mut self) -> Self {
+        self.feetech_qualification = true;
         self
     }
 
@@ -215,6 +239,11 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     pub fn with_config(mut self, cfg: feetech::FeetechConfig) -> Self {
+        if self.config != cfg {
+            self.feetech_limits.fill(None);
+            self.feetech_startup_probe_complete = false;
+            self.feetech_limits_verified_for_goals = false;
+        }
         if cfg.tx_echo.is_some() {
             self.tx_echo = cfg.tx_echo;
             self.tx_echo_auto = false;
@@ -308,11 +337,11 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     pub fn transport(&self) -> &T {
-        &self.transport
+        self.line.transport()
     }
 
     pub fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
+        self.line.transport_mut()
     }
 
     pub fn rx_buffer(&self) -> &[u8] {
@@ -430,7 +459,7 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub(super) fn assert_clock_matches_transport(&self) {
         let captured_id = self.clock.as_ref().map(|c| c.clock_id());
-        let transport_id = self.transport.clock().map(|c| c.clock_id());
+        let transport_id = self.line.transport().clock().map(|c| c.clock_id());
         assert_eq!(
             captured_id, transport_id,
             "FeetechArmDriver transport clock domain changed after construction (cannot replace transport with a different clock)"
@@ -499,7 +528,6 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
 }
-
 impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn motor_zero_support(&self) -> MotorZeroSupport {
         MotorZeroSupport::unsupported("Feetech: the zero is the profile's feetech.joints calibration (zero_step, \
@@ -509,6 +537,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.evaluate_rest_pose_gate()
     }
+
+    fn rest_pose_gate_violation(&self) -> Option<RestEnvelopeViolation> { self.rest_gate_result().1 }
 
     fn supports_budgeted_disable_await(&self) -> bool {
         true
@@ -562,6 +592,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn is_hardware_disarmed_confirmed(&self) -> bool {
+        if self.rt.active {
+            return self.rt_disarmed();
+        }
         !self.servo_ids.is_empty()
             && !self.torque_enable_commanded
             && self.pending_disable.is_none()
@@ -596,6 +629,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn set_tx_release_deadline(&mut self, deadline: Option<Instant>) {
         self.tx_release_deadline = deadline;
+        self.line.set_tx_release_deadline(deadline);
     }
 
     fn clock_now(&self) -> Instant {
@@ -613,17 +647,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             .collect()
     }
 
-    fn feedback_instants(&self) -> Vec<Option<Instant>> {
-        self.last_feedback_instant.clone()
-    }
+    fn feedback_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
 
-    fn feedback_seqs(&self) -> Vec<u64> {
-        self.feedback_seq.clone()
-    }
+    fn feedback_seqs(&self) -> Vec<u64> { self.feedback_seq.clone() }
 
-    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
-        self.last_feedback_instant.clone()
-    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { self.last_feedback_instant.clone() }
 
     fn fresh_joint_positions_into(
         &self,
@@ -659,6 +687,12 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         true
     }
 
+    fn fresh_joint_states_with_scratch(
+        &self, joints: &[usize], max_age: Duration, _: &mut Vec<JointState>, out: &mut [JointState],
+    ) -> bool {
+        self.rt_fresh_full_joint_states(joints, max_age, out)
+    }
+
     fn is_feedback_valid(&self) -> bool {
         if self.last_feedback_instant.is_empty() {
             return false;
@@ -679,6 +713,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         _deadline: Instant,
         _max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt.active {
+            return self.rt_receive_until(_out, _deadline, _max_rx_frames);
+        }
         Err(ArmDriverError::ProtocolStatic("UNSUPPORTED: serial driver does not support budgeted RX"))
     }
 
@@ -688,6 +725,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         _deadline: Instant,
         _max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
+        if self.rt.active {
+            return self.read_joint_states_budgeted(out, _deadline, _max_rx_frames);
+        }
         self.read_joint_states_into(out)?;
         Ok((out.len() as u16, false))
     }
@@ -699,21 +739,28 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn begin_torque_budgeted(&mut self, enabled: bool, _max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return if enabled { self.rt_start_torque(None, None) } else { self.rt_start_requested_disable_default() };
+        }
         if !enabled {
             let started_at = self.clock_now();
-            return self.begin_disable_torque_budgeted(
-                DisableKind::DisableRequested { started_at },
-                _max_rx_frames,
-            );
+            return self.begin_disable_torque_budgeted(DisableKind::DisableRequested { started_at }, _max_rx_frames);
         }
         Err(ArmDriverError::ProtocolStatic("UNSUPPORTED: serial driver does not support budgeted torque transitions"))
     }
 
     fn poll_torque(&mut self, deadline: Instant) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return self.rt_poll_torque(deadline);
+        }
         self.poll_disable_step(deadline, u16::MAX)
     }
 
     fn poll_torque_budgeted(&mut self, deadline: Instant, max_rx_frames: u16) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            self.line.tighten_rx(max_rx_frames);
+            return self.rt_poll_torque(deadline);
+        }
         if self.pending_disable.is_some() {
             return self.poll_disable_step(deadline, max_rx_frames);
         }
@@ -725,6 +772,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn torque_transition_pending(&self) -> bool {
+        if self.rt.active {
+            return self.rt.pending();
+        }
         self.pending_disable.is_some()
     }
 
@@ -737,6 +787,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn abort_pending_disable(&mut self) -> bool {
+        if self.rt.active {
+            return self.rt_abort_disable();
+        }
         match self.pending_disable {
             None => true,
             Some(ref p)
@@ -842,6 +895,22 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         Ok(())
     }
 
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>) -> bool {
+        use core::fmt::Write;
+        for (i, &status) in self.motor_status.iter().enumerate() {
+            if status == 0 || self.is_benign_gripper_overload(i, status) {
+                continue;
+            }
+            let id = self.servo_ids.get(i).copied().unwrap_or(0);
+            let _ = write!(out, "Hardware fault: Feetech joint {i} (ID {id}) fault 0x{status:02X}: ");
+            if !feetech::feetech_error_name_into(status, out) {
+                let _ = write!(out, "0x{status:02X}");
+            }
+            return true;
+        }
+        false
+    }
+
     fn clear_fault_disables_joints(&self) -> Vec<usize> {
         self.motor_status
             .iter()
@@ -875,15 +944,25 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn has_any_joint_enabled(&self) -> bool {
         self.reported_enable.contains(&Some(1))
     }
-
     fn set_abort_flag(&mut self, flag: Arc<AtomicBool>) {
         self.assert_clock_matches_transport();
         self.abort_flag = Some(flag);
     }
-
     fn set_estop_gate(&mut self, gate: crate::rt_core::urgent::EstopGate) {
         self.assert_clock_matches_transport();
         self.estop_gate = Some(gate);
+    }
+
+    fn begin_client_park_disable(
+        &mut self,
+        max_rx_frames: Option<u16>,
+        expected_stop_gen: Option<u64>,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return self.rt_start_client_park_default(max_rx_frames, expected_stop_gen);
+        }
+        let kind = DisableKind::DisableRequested { started_at: self.clock_now() };
+        self.begin_client_park_disable_with_kind(kind, max_rx_frames, expected_stop_gen)
     }
 
     fn begin_client_park_disable_with_kind(
@@ -892,6 +971,13 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         max_rx_frames: Option<u16>,
         expected_stop_gen: Option<u64>,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            let initial_estop_gen = self.estop_gate.as_ref().map(|g| g.generations().0);
+            if let Some(max) = max_rx_frames {
+                self.line.tighten_rx(max);
+            }
+            return self.rt_start_torque(Some(kind), Some((initial_estop_gen, expected_stop_gen)));
+        }
         self.assert_clock_matches_transport();
         let initial_estop_gen = self.estop_gate.as_ref().map(|g| g.generations().0);
         self.client_park_stop_check(initial_estop_gen, expected_stop_gen)?;
@@ -929,12 +1015,19 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.assert_clock_matches_transport();
         self.estop_state = Some(state);
     }
-
     fn set_stopped_disable_gate(&mut self, gate: StoppedDisableGate) {
         self.stopped_disable_gate = Some(gate);
     }
-
+    fn set_rest_envelope(&mut self, envelope: RestPoseEnvelope) {
+        if self.scheduled_rest_envelope != Some(envelope) {
+            self.scheduled_rest_envelope = Some(envelope);
+            self.reset_rest_evidence();
+        }
+    }
     fn refresh_enable_state(&mut self) -> Result<EnableState, ArmDriverError> {
+        if self.rt.active {
+            return Ok(self.enable_state());
+        }
         self.assert_clock_matches_transport();
         if self.servo_ids.is_empty() {
             return Ok(self.enable_state());
@@ -946,6 +1039,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> {
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_CLEAR_FAULT_UNAVAILABLE"));
+        }
         self.assert_clock_matches_transport();
         let faulted_ids: Vec<u8> = self
             .motor_status
@@ -993,209 +1089,16 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn set_torque(&mut self, enabled: bool) -> Result<(), ArmDriverError> {
-        self.assert_clock_matches_transport();
-        self.invalidate_partial_pos_rx();
-        let ids = self.servo_ids.clone();
-        if enabled {
-            self.pending_disable = None;
-            self.disable_dispatched_mask = 0;
-            self.check_hardware_status()?;
-            if self.is_aborted() {
-                return Err(ArmDriverError::HardwareFault("Aborted by emergency stop".into()));
-            }
-            if !self.config.calibrated {
-                return Err(ArmDriverError::HardwareFault(
-                    "Feetech arm is uncalibrated: calibrate servos and set feetech.calibrated=true".into(),
-                ));
-            }
-            if !self.is_feedback_valid() {
-                if self.last_feedback_instant.iter().any(Option::is_some) {
-                    return Err(ArmDriverError::HardwareFault(
-                        "Stale joint feedback (>250ms); refusing to enable torque with unverified/stale goal positions".into(),
-                    ));
-                }
-                return Err(ArmDriverError::HardwareFault(
-                    "No valid joint feedback received (<250ms); refusing to enable torque with unverified/stale goal positions".into(),
-                ));
-            }
-            let default_calib = feetech::FeetechJointCalib::default();
-            for (i, &raw) in self.cached_raw_steps.iter().enumerate() {
-                let calib = self.config.joints.get(i).unwrap_or(&default_calib);
-                let range = self.effective_ranges.get(i).copied().unwrap_or_else(|| calib.effective_range_steps());
-                let pos_rad = calib.steps_to_rad(raw);
-                calib.checked_rad_to_steps_in_range(pos_rad, range).map_err(|e| {
-                    ArmDriverError::HardwareFault(format!(
-                        "Joint {} (ID {}) raw position {} outside calibrated range: {}",
-                        i, self.servo_ids[i], raw, e
-                    ))
-                })?;
-            }
-
-            // Pre-seed measured goal positions for every servo that is not currently reporting enabled.
-            let mut positions_to_write = Vec::new();
-            for (i, s) in self.cached_states.iter().enumerate() {
-                if self.reported_enable.get(i).copied().flatten() == Some(1) {
-                    continue;
-                }
-                let calib = self.config.joints.get(i).unwrap_or(&default_calib);
-                let range = self.effective_ranges.get(i).copied().unwrap_or_else(|| calib.effective_range_steps());
-                let raw_steps = calib.checked_rad_to_steps_in_range(s.position, range)
-                    .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
-                positions_to_write.push((self.servo_ids[i], raw_steps));
-            }
-            if !positions_to_write.is_empty() {
-                self.discard_pending_rx_for_request()?;
-                let sync_pkt = feetech::build_sync_write_positions(&positions_to_write)
-                    .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
-                self.transport.write_all(&sync_pkt)?;
-                self.transport.flush()?;
-                self.drain_tx_echo(&sync_pkt)?;
-            }
-
-            let start_stamp = self.current_stop_stamp();
-            let mut write_err = None;
-            for (idx, &id) in ids.iter().enumerate() {
-                if let Err(e) = self.strict_stop_check(Some(start_stamp)) {
-                    write_err = Some(e);
-                    break;
-                }
-                // Invalidate this servo's reported enable telemetry and rest-pose window BEFORE
-                // the write reaches the transport.
-                self.reported_enable[idx] = None;
-                self.last_enable_confirmed[idx] = None;
-                self.rest_pose_window[idx].reset();
-                if let Err(e) = self.discard_pending_rx_for_request() {
-                    write_err = Some(e);
-                    break;
-                }
-                let pkt = feetech::build_set_torque(id, true);
-                if let Err(e) = self.transport.write_all(&pkt) {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
-                        let now = self.clock_now();
-                        let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                            crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = if matches!(
-                            e,
-                            TransportError::WouldBlock | TransportError::NoBufferSpace
-                        ) || matches!(
-                            &e,
-                            TransportError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock
-                        ) {
-                            crate::torque::MotorWriteOutcome::Deferred
-                        } else {
-                            crate::torque::MotorWriteOutcome::Failed
-                        };
-                        self.shadow_staging.push(
-                            crate::torque::shadow::ShadowDriverObs::WriteResult {
-                                device: 0,
-                                kind: crate::torque::WriteKind::Enable,
-                                write_done: now,
-                                now,
-                                target_mask: crate::torque::ChannelMask::bit(idx as u8),
-                                outcomes,
-                                ambiguous_gap: false,
-                            },
-                        );
-                    }
-                    write_err = Some(e.into());
-                    break;
-                }
-                self.torque_enable_commanded = true;
-                if let Err(e) = self.strict_stop_check(Some(start_stamp)) {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
-                        let now = self.clock_now();
-                        let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                            crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = crate::torque::MotorWriteOutcome::Ambiguous;
-                        self.shadow_staging.push(
-                            crate::torque::shadow::ShadowDriverObs::WriteResult {
-                                device: 0,
-                                kind: crate::torque::WriteKind::Enable,
-                                write_done: now,
-                                now,
-                                target_mask: crate::torque::ChannelMask::bit(idx as u8),
-                                outcomes,
-                                ambiguous_gap: true,
-                            },
-                        );
-                    }
-                    write_err = Some(e);
-                    break;
-                }
-                if let Err(e) = self.transport.flush() {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
-                        let now = self.clock_now();
-                        let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                            crate::torque::MAX_CHANNELS];
-                        outcomes[idx] = crate::torque::MotorWriteOutcome::Ambiguous;
-                        self.shadow_staging.push(
-                            crate::torque::shadow::ShadowDriverObs::WriteResult {
-                                device: 0,
-                                kind: crate::torque::WriteKind::Enable,
-                                write_done: now,
-                                now,
-                                target_mask: crate::torque::ChannelMask::bit(idx as u8),
-                                outcomes,
-                                ambiguous_gap: true,
-                            },
-                        );
-                    }
-                    write_err = Some(e.into());
-                    break;
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.shadow_staging.is_enabled() && idx < crate::torque::MAX_CHANNELS {
-                    let now = self.clock_now();
-                    let mut outcomes = [crate::torque::MotorWriteOutcome::NotTargeted;
-                        crate::torque::MAX_CHANNELS];
-                    outcomes[idx] = crate::torque::MotorWriteOutcome::Sent;
-                    self.shadow_staging
-                        .push(crate::torque::shadow::ShadowDriverObs::WriteResult {
-                            device: 0,
-                            kind: crate::torque::WriteKind::Enable,
-                            write_done: now,
-                            now,
-                            target_mask: crate::torque::ChannelMask::bit(idx as u8),
-                            outcomes,
-                            ambiguous_gap: false,
-                        });
-                }
-                if let Err(e) = self.drain_tx_echo(&pkt) {
-                    write_err = Some(e);
-                    break;
-                }
-            }
-
-            self.strict_stop_check(Some(start_stamp))?;
-
-            let (_, one_count, _, _, first_error) =
-                self.read_torque_enable_once_budgeted(&ids, Some(start_stamp), None, None)?;
-            let all_enabled = write_err.is_none() && one_count == ids.len();
-
-            if all_enabled && one_count == ids.len() {
-                self.last_enable_poll = Some(self.clock_now());
-                Ok(())
-            } else {
-                // No local rollback on Feetech enable failure: return the failure so the
-                // supervisor enters FailedHold and holds every joint.
-                if let Some(e) = write_err {
-                    Err(ArmDriverError::HardwareFault(e.to_string()))
-                } else if let Some((_, error_code)) = first_error {
-                    Err(ArmDriverError::HardwareFault(error_code.to_string()))
-                } else {
-                    Err(ArmDriverError::HardwareFault("FEETECH_ENABLE_UNCONFIRMED".to_string()))
-                }
-            }
-        } else {
-            let started_at = self.clock_now();
-            self.disable_torque(DisableKind::DisableRequested { started_at })
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_TORQUE_REQUIRES_TRANSITION"));
         }
+        self.set_torque_legacy(enabled)
     }
 
     fn disable_torque(&mut self, kind: DisableKind) -> Result<(), ArmDriverError> {
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_TORQUE_REQUIRES_TRANSITION"));
+        }
         let prev_managed = self.control_release_managed;
         self.control_release_managed = true;
         let mut last_release_at = self.clock_now();
@@ -1232,6 +1135,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         kind: DisableKind,
         max_rx_frames: u16,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return self.rt_start_torque(Some(kind), None);
+        }
         self.assert_clock_matches_transport();
         self.pending_disable = None;
         if let DisableKind::DisableRequested { started_at } = kind {
@@ -1293,6 +1199,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         hold_mask: u64,
         targets: &[JointTarget],
     ) -> Result<HoldPassReport, ArmDriverError> {
+        if self.rt.active {
+            return self.rt_output(hold_mask, targets, true);
+        }
         self.assert_clock_matches_transport();
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
@@ -1351,6 +1260,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             }
         }
         if !self.hold_positions_buf.is_empty() {
+            self.require_rt_for_qualification_write()?;
             let mut sync_pkt = std::mem::take(&mut self.hold_sync_pkt_buf);
             let build_res = feetech::write_sync_write_positions_into(
                 &self.hold_positions_buf,
@@ -1359,9 +1269,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             .map_err(|e| ArmDriverError::Protocol(e.to_string()));
             let tx_res = build_res.and_then(|()| {
                 self.pending_stop_check(Some(start_stamp))?;
-                self.transport.write_all(&sync_pkt)?;
+                self.line.legacy_write_all(&sync_pkt)?;
                 self.pending_stop_check(Some(start_stamp))?;
-                self.transport.flush()?;
+                self.line.transport_mut().flush()?;
                 self.drain_tx_echo(&sync_pkt)?;
                 Ok(())
             });
@@ -1413,6 +1323,15 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
+        if self.rt.active {
+            return self.write_joint_targets_bounded(targets).and_then(|outcome| {
+                if outcome == TxBatchOutcome::Complete {
+                    Ok(())
+                } else {
+                    Err(ArmDriverError::Transport(TransportError::WouldBlock))
+                }
+            });
+        }
         self.assert_clock_matches_transport();
         if targets.len() != self.servo_ids.len() {
             return Err(ArmDriverError::JointCountMismatch {
@@ -1421,6 +1340,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             });
         }
 
+        self.require_rt_for_qualification_write()?;
         let mut positions = Vec::with_capacity(targets.len());
         let default_calib = feetech::FeetechJointCalib::default();
         for (i, target) in targets.iter().enumerate() {
@@ -1434,11 +1354,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         let sync_pkt = feetech::build_sync_write_positions(&positions)
             .map_err(|e| ArmDriverError::Protocol(e.to_string()))?;
 
-        for w in &mut self.rest_pose_window {
-            w.reset();
-        }
-        self.transport.write_all(&sync_pkt)?;
-        self.transport.flush()?;
+        self.reset_rest_evidence();
+        self.line.legacy_write_all(&sync_pkt)?;
+        self.line.transport_mut().flush()?;
         self.drain_tx_echo(&sync_pkt)?;
         let write_done = self.clock_now();
         self.last_motion_write_at.fill(Some(write_done));
@@ -1474,36 +1392,64 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+        if self.rt.active {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_RT_REQUIRES_FEEDBACK_BUFFER"));
+        }
         self.read_joint_states_inner(true)
     }
+    fn abort_enable(&mut self) {
+        if self.rt.active {
+            self.rt_abort_enable();
+        }
+    }
+
+    fn enable_frames_dispatched(&self) -> bool {
+        (self.rt.active && self.rt.enable_dispatched)
+            || self.has_any_joint_enabled()
+            || self.has_known_partial_enable()
+    }
+
+    fn qualify_rt_executor(&self) -> Result<(), &'static str> {
+        if self.feetech_qualification && self.rt_available() {
+            Ok(())
+        } else {
+            Err("driver does not support non-blocking RT executor ownership: SO-ARM101 support is pending hardware qualification")
+        }
+    }
+
+    fn set_rt_mode(&mut self, active: bool) { self.rt_set_mode(active); }
+    fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
+        self.feetech_limits
+    }
+    fn rt_ext(&self) -> Option<&dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn rt_contract::RtDriverExt> { self.rt_available().then_some(self) }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { self.rt_available().then_some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { self.rt_available().then_some(self) }
+
+    fn begin_torque(&mut self, enabled: bool) -> Result<TorqueProgress, ArmDriverError> {
+        if self.rt.active {
+            return self.begin_torque_budgeted(enabled, u16::MAX);
+        }
+        self.set_torque(enabled).map(|()| {
+            let outcome = if self.capabilities().enable_feedback {
+                TorqueOutcome::Confirmed
+            } else {
+                TorqueOutcome::Unconfirmed
+            };
+            TorqueProgress::Done(outcome)
+        })
+    }
+
+    fn write_joint_targets_bounded(&mut self, targets: &[JointTarget]) -> Result<TxBatchOutcome, ArmDriverError> {
+        if self.rt.active {
+            self.rt_output(u64::MAX, targets, false).map(|out| out.outcome)
+        } else {
+            self.write_joint_targets(targets).map(|()| TxBatchOutcome::Complete)
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
     #[cfg(not(target_arch = "wasm32"))]
     fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Transport> ShadowExt for FeetechArmDriver<T> {
-    fn shadow_vendor_kind(&self) -> crate::torque::VendorKind {
-        crate::torque::VendorKind::Feetech
-    }
-
-    fn set_shadow_enabled(&mut self, enabled: bool) {
-        self.shadow_staging.set_enabled(enabled);
-    }
-
-    fn drain_shadow_observations(
-        &mut self,
-        out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
-        if self.pending_disable_shadow.is_some() {
-            let now = self.clock_now();
-            PendingDisableShadowBatch::flush_into(
-                &mut self.pending_disable_shadow,
-                &mut self.shadow_staging,
-                now,
-            );
-        }
-        self.shadow_staging.drain_into(out)
-    }
 }

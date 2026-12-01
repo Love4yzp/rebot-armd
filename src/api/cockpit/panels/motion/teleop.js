@@ -29,9 +29,9 @@ const IK_MSG = {
   reach: 'ik.reach', singular: 'ik.singular',
   limit: 'ik.limit', jump: 'ik.jump', floor: 'ik.floor', pose: 'ik.pose',
 };
-// camera-view frame: only on the 7-DOF arm (index 4 = URDF joint5, index 5 = joint6).
+// camera-view frame: only on the declared B601 client-IK family (index 4 = URDF joint5, index 5 = joint6).
 // Simple mode always uses it; the stored view/base choice applies to expert mode only.
-const viewActive = () => S.dof === 7 && (S.ui === 'simple' || C.frame === 'view');
+const viewActive = () => armUi.allows('view_frame') && (S.ui === 'simple' || C.frame === 'view');
 function cartSync(pos) {
   if (isSoArmProfile()) {
     const tcp = S.obs?.tcp;
@@ -202,6 +202,7 @@ function gripStreamStalled(pos) {
   return Math.abs(pos[GRIP] - ref[1]) < GRIP_STALL_RAD;
 }
 function cartGripVel() {
+  if (!ARM.jaw) return 0;
   const keyVel = (S.keys.has('KeyX') ? -1 : 0) + (S.keys.has('KeyZ') ? 1 : 0); // +1 = open, -1 = close
   return clamp(keyVel + (C.gripJog || 0), -1, 1);
 }
@@ -214,6 +215,7 @@ function clampJ5(x) {
 }
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
+  if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {
@@ -244,7 +246,7 @@ function cartStep(ax, s) {
       const nextPos = pos.slice(0, S.dof);
       while (nextPos.length < S.dof) nextPos.push(0);
       nextPos[jIdx] = (nextPos[jIdx] || 0) + s * n / DEG;
-      commandRPC('/api/v1/motion/jog', { target_positions: clampTarget(nextPos) }).catch(toastOnce);
+      commandRPC('/api/v1/motion/jog', { target_positions: clampTarget(nextPos) }, true, 2000, { arm: { via: 'so' } }).catch(toastOnce);
     }
     cartKick();
     return;
@@ -267,34 +269,41 @@ function cartStep(ax, s) {
   cartKick();
 }
 
-function cartSend(t) {
+// Cartesian servo target of the active family ('b601' client IK, 'so' wrist / jaw joints of move_relative).
+function cartSend(t, via = armCartPath()) {
   if (leaseModalOrPending() || S.leaseGeneration == null) return;
+  const why = via ? armUi.why('servo', { via, targets: t }) : 'family'; // validated before either transport
+  if (why) { S.servoTarget = null; armRefusal('servo', why); return; }
   if (CFG.cart.tx === 'rest') {
     if (C.restInflight) return;
     C.restInflight = true; S.streamActive = true;
-    api('/api/v1/motion/servo', { targets: t, epoch_id: S.epoch }, { quiet: true })
+    api('/api/v1/motion/servo', { targets: t, epoch_id: S.epoch }, { quiet: true, arm: { via } })
       .catch((e) => { if (e.code && e.code !== 'EPOCH_MISMATCH') toastOnce(e); })
       .finally(() => { C.restInflight = false; });
     return;
   }
-  sendServoFrame(t);
+  sendServoFrame(t, via);
 }
 
-// The only WS servo sender. Never sends without a granted lease generation.
-function sendServoFrame(positions) {
+// WS servo stream. Never sends without a granted lease generation; armSendFrame checks the frame against the
+// descriptor (via: 'joint' for joint jog, the family for Cartesian streams).
+function sendServoFrame(positions, via = 'joint') {
   if (gcOn() || leaseModalOrPending()) return false; // the server would answer MOTION_BUSY
+  const why = armUi.why('servo', { via, targets: positions });
+  if (why) { S.servoTarget = null; armRefusal('servo', why); return false; }
   if (!S.ws || S.ws.readyState !== 1) return false;
   if (S.leaseGeneration == null) { promptTakeControl(); return false; }
-  S.streamActive = true;
-  S.lastIntentAt = Date.now();
-  S.ws.send(JSON.stringify({
+  const sent = armSendFrame({
     type: 'servo',
     client_id: CLIENT_ID,
     generation: S.leaseGeneration,
     sequence_id: ++S.sequenceId,
     epoch_id: S.epoch,
     positions,
-  }));
+  }, { via });
+  if (!sent) return false;
+  S.streamActive = true;
+  S.lastIntentAt = Date.now();
   motionIntentSeq++;
   return true;
 }
@@ -307,6 +316,7 @@ function cartTick() {
     C.tailUntil = 0; return;
   }
   if (S.mode !== 'cart' || !S.obs || S.obs.positions.length < 5) return;
+  if (!armUi.allows('cart_mode')) { setMode('joint'); return; } // never run Cartesian geometry for an undeclared family
   if (viewActive() && S.obs.positions.length >= 6) { cartTickView(); return; }
   const pos = S.obs.positions;
   const now = performance.now();
@@ -737,6 +747,7 @@ function cartButton(parent, ax, s, label, sub, arrow) {
     gr.style.setProperty('--v', g + '%');
   };
   gr.addEventListener('pointerdown', (e) => {
+    if (!ARM.jaw) { e.preventDefault(); return; }
     if (isLocked()) { e.preventDefault(); toast(lockReason(), 'err'); flashLock(); return; }
     if (leaseModalOrPending()) { e.preventDefault(); return; }
     if (S.leaseGeneration == null) { e.preventDefault(); promptTakeControl(); return; }
@@ -758,6 +769,7 @@ function cartButton(parent, ax, s, label, sub, arrow) {
   });
   for (const ev of ['pointerup', 'pointercancel', 'blur']) gr.addEventListener(ev, () => { C.gripDrag = false; });
   gr.addEventListener('input', () => {
+    if (!ARM.jaw) { gr.value = '0'; return; }
     if (isLocked() || leaseModalOrPending() || S.leaseGeneration == null || C.gripGestureBlocked) {
       snapGripRange();
       if (!isLocked() && !leaseModalOrPending() && S.leaseGeneration == null && !C.gripGestureBlocked) promptTakeControl();
@@ -830,7 +842,7 @@ for (const ev of ['touchstart', 'mousedown']) {
 }
 // frame toggle (view = camera frame, base = base frame); expert mode on the 7-DOF arm only
 function applyFrame() {
-  const dof7 = S.dof === 7, view = viewActive();
+  const dof7 = armUi.allows('view_frame'), view = viewActive();
   document.body.classList.toggle('cart-view', view);
   $('frame-seg-e').hidden = !dof7;
   $('frame-row-e').hidden = !dof7;
@@ -865,7 +877,7 @@ function jogTo(target) {
   return api('/api/v1/motion/jog', { target_positions: clampTarget(target), epoch_id: S.epoch }).catch(() => {});
 }
 function commandGrip() {
-  if (leaseModalOrPending()) return;
+  if (!ARM.jaw || leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (gcOn()) { gcGrip(S.grip > 0.5 ? -1 : 1); return; }
   if (!S.obs || !canMove()) { flashLock(); return; }
@@ -1063,17 +1075,18 @@ function setSpeed(i) {
 /* control mode */
 // ctl: joint | cart (top segmented control); input: btn | stick (panel toggle, shared by both)
 const PH_TITLE = {
-  joint: () => '<b>J1–J6</b>' + t('ph.joint'),
+  joint: () => '<b>' + (ARM.dof > 1 ? 'J1–J' + ARM.dof : 'J1') + '</b>' + t('ph.joint'),
   cart: () => '<b>X Y Z · Roll · Pitch</b>' + t('ph.cart'),
 };
 function setMode(ctl, input = S.input) {
-  ctl = ctl === 'cart' ? 'cart' : 'joint';
+  const asked = ctl === 'cart' ? 'cart' : 'joint';
+  ctl = asked === 'cart' && armUi.allows('cart_mode') ? 'cart' : 'joint'; // the declared mode wins over callers and stored choices
   input = input === 'stick' ? 'stick' : 'btn';
   if (ctl !== S.ctl || input !== S.input) releaseAll();
   const enteringCart = ctl === 'cart' && S.mode !== 'cart';
   S.ctl = ctl; S.input = input;
   S.mode = ctl === 'cart' ? 'cart' : input === 'stick' ? 'stick' : 'jog';
-  if (S.ui === 'expert') { store('rebot.ctl', ctl); store('rebot.input', input); }
+  if (S.ui === 'expert') { store('rebot.ctl', asked); store('rebot.input', input); }
   const body = document.body;
   body.classList.toggle('mode-cart', ctl === 'cart');
   body.classList.toggle('mode-stick', S.mode === 'stick');

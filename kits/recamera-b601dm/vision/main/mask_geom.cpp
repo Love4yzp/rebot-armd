@@ -15,7 +15,8 @@ constexpr double kPi = 3.141592653589793238462643383279502884;
 constexpr double kDegToRad = kPi / 180.0;
 constexpr double kRadToDeg = 180.0 / kPi;
 
-void extract_points_from_mask(const MaskView& mask, std::vector<double>& xs, std::vector<double>& ys) {
+void extract_points_from_mask(const MaskView& mask, std::vector<double>& xs, std::vector<double>& ys,
+                              std::vector<size_t>* row_ends = nullptr) {
     if (mask.m == nullptr || mask.w <= 0 || mask.h <= 0) {
         return;
     }
@@ -29,6 +30,7 @@ void extract_points_from_mask(const MaskView& mask, std::vector<double>& xs, std
                 ys.push_back(static_cast<double>(y));
             }
         }
+        if (row_ends && xs.size() > row_ends->back()) row_ends->push_back(xs.size());
     }
 }
 
@@ -105,8 +107,40 @@ Moments mask_moments(const MaskView& mask) {
     return mask_moments(xs.data(), ys.data(), xs.size(), sx, sy);
 }
 
-CrossSection mask_cross_section(const double* xs, const double* ys, size_t n, int step_deg, double band_px,
-                               double scale_x, double scale_y) {
+namespace {
+
+// Raster points are sorted by x within each row. Both projections are monotone there,
+// so the first and last foreground points inside the band give its projected extrema.
+void project_mask_rows(const std::vector<size_t>& row_ends, const double* px, const double* py,
+                       double gx, double gy, double cos_t, double sin_t, double half_band,
+                       bool normal_increases, double& proj_min, double& proj_max) {
+    const double enter = normal_increases ? -half_band : half_band;
+    const double leave = -enter;
+    const auto before_band = [&](double v) { return normal_increases ? v < enter : v > enter; };
+    const auto after_band = [&](double v) { return normal_increases ? v > leave : v < leave; };
+    for (size_t row = 1; row < row_ends.size(); ++row) {
+        const double* begin = px + row_ends[row - 1];
+        const double* end = px + row_ends[row];
+        const double dy = py[row_ends[row - 1]] - gy;
+        const auto normal = [&](double x) { return -sin_t * (x - gx) + cos_t * dy; };
+        const double first = normal(*begin), last = normal(end[-1]);
+        if (before_band(last) || after_band(first)) continue;
+        if (before_band(first)) {
+            begin = std::partition_point(begin, end, [&](double x) { return before_band(normal(x)); });
+        }
+        if (after_band(last)) {
+            end = std::partition_point(begin, end, [&](double x) { return !after_band(normal(x)); });
+        }
+        if (begin == end) continue;
+        const double a = cos_t * (*begin - gx) + sin_t * dy;
+        const double b = cos_t * (end[-1] - gx) + sin_t * dy;
+        proj_min = std::min({proj_min, a, b});
+        proj_max = std::max({proj_max, a, b});
+    }
+}
+
+CrossSection cross_section(const double* xs, const double* ys, size_t n, int step_deg, double band_px,
+                           double scale_x, double scale_y, const std::vector<size_t>* row_ends) {
     if (n == 0 || xs == nullptr || ys == nullptr) {
         return {0.0, 0.0, 0.0, false};
     }
@@ -172,15 +206,21 @@ CrossSection mask_cross_section(const double* xs, const double* ys, size_t n, in
         double proj_max = -std::numeric_limits<double>::infinity();
         bool any_in_band = false;
 
-        for (size_t i = 0; i < n; ++i) {
-            const double dx = px[i] - gx;
-            const double dy = py[i] - gy;
-            const double n_dot = -sin_t * dx + cos_t * dy;
-            if (std::abs(n_dot) <= half_band) {
-                const double proj = cos_t * dx + sin_t * dy;
-                if (proj < proj_min) proj_min = proj;
-                if (proj > proj_max) proj_max = proj;
-                any_in_band = true;
+        if (row_ends && std::isfinite(scale_x) && std::isfinite(scale_y) && !std::isnan(half_band)) {
+            project_mask_rows(*row_ends, px.data(), py.data(), gx, gy, cos_t, sin_t, half_band,
+                              scale_x < 0.0, proj_min, proj_max);
+            any_in_band = proj_min != std::numeric_limits<double>::infinity();
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                const double dx = px[i] - gx;
+                const double dy = py[i] - gy;
+                const double n_dot = -sin_t * dx + cos_t * dy;
+                if (std::abs(n_dot) <= half_band) {
+                    const double proj = cos_t * dx + sin_t * dy;
+                    if (proj < proj_min) proj_min = proj;
+                    if (proj > proj_max) proj_max = proj;
+                    any_in_band = true;
+                }
             }
         }
         if (any_in_band) {
@@ -277,16 +317,25 @@ CrossSection mask_cross_section(const double* xs, const double* ys, size_t n, in
     return {rounded_angle, rounded_conf, rounded_width, true};
 }
 
+}  // namespace
+
+CrossSection mask_cross_section(const double* xs, const double* ys, size_t n, int step_deg, double band_px,
+                               double scale_x, double scale_y) {
+    return cross_section(xs, ys, n, step_deg, band_px, scale_x, scale_y, nullptr);
+}
+
 CrossSection mask_cross_section(const MaskView& mask, int step_deg, double band_px) {
     if (mask.m == nullptr || mask.w <= 0 || mask.h <= 0) {
         return {0.0, 0.0, 0.0, false};
     }
     std::vector<double> xs;
     std::vector<double> ys;
-    extract_points_from_mask(mask, xs, ys);
+    std::vector<size_t> row_ends{0};
+    row_ends.reserve(static_cast<size_t>(mask.h) + 1);
+    extract_points_from_mask(mask, xs, ys, &row_ends);
     const double sx = (mask.scale_x != 0.0f) ? static_cast<double>(mask.scale_x) : 1.0;
     const double sy = (mask.scale_y != 0.0f) ? static_cast<double>(mask.scale_y) : 1.0;
-    return mask_cross_section(xs.data(), ys.data(), xs.size(), step_deg, band_px, sx, sy);
+    return cross_section(xs.data(), ys.data(), xs.size(), step_deg, band_px, sx, sy, &row_ends);
 }
 
 void decode_crop_mask(
@@ -483,11 +532,9 @@ Contour simplify_closed(const Contour& in, double eps, int max_vertices) {
     dp_mark(wrap, 0, wrap.size() - 1, std::max(eps, 1e-6), keep2);
     for (size_t k = 0; k + 1 < wrap.size(); ++k)
         if (keep2[k]) keep[far + k] = 1;
-    Contour out;
-    for (size_t k = 0; k < poly.size(); ++k)
-        if (keep[k]) out.push_back(poly[k]);
+    size_t kept = std::count(keep.begin(), keep.end(), 1);
     // a thin outline can lose all but its two extremes: add the vertex farthest from their chord
-    if (out.size() < 3) {
+    if (kept < 3) {
         size_t bi = 0;
         double bd = -1;
         for (size_t k = 0; k < poly.size(); ++k) {
@@ -497,11 +544,25 @@ Contour simplify_closed(const Contour& in, double eps, int max_vertices) {
                 bi = k;
             }
         }
-        out.clear();
-        for (size_t k = 0; k < poly.size(); ++k)
-            if (k == 0 || k == far || k == bi) out.push_back(poly[k]);
+        if (!keep[bi]) {
+            keep[bi] = 1;
+            ++kept;
+        }
     }
-    return subsample(out, cap);
+
+    // Select the same indices as subsample, without materializing an uncapped contour.
+    const size_t count = std::min(kept, cap);
+    Contour out;
+    out.reserve(count);
+    size_t seen = 0;
+    size_t next = 0;
+    for (size_t k = 0; k < poly.size() && out.size() < count; ++k) {
+        if (keep[k] && seen++ == next) {
+            out.push_back(poly[k]);
+            next = out.size() * kept / count;
+        }
+    }
+    return out;
 }
 
 }  // namespace

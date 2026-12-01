@@ -63,7 +63,8 @@ const INIT_SCRIPT: &str = include_str!("../../kits/recamera-b601dm/packaging/roo
 fn init_script_passes_kit_profile_to_rebot_dm_and_mock_only() {
     assert!(INIT_SCRIPT.contains("PROFILE=/usr/share/$NAME/profile/rebot-b601dm.json"));
     assert!(include_str!("../../scripts/build_deb.sh")
-        .contains("/usr/share/rebot-teleop/profile/rebot-b601dm.json\""));
+        .contains("stage_model_assets.sh\" \"${REPO_ROOT}\" \"${STAGING_DIR}/usr/share/rebot-teleop\""));
+    assert!(include_str!("../../scripts/stage_model_assets.sh").contains("\"${SHARE}/profile/rebot-b601dm.json\""));
     let start = INIT_SCRIPT.find("    set -- --follower \"$FOLLOWER_MODEL\"").unwrap();
     // The snippet ends with the `fi` that closes the `--config` block.
     let config_at = start + INIT_SCRIPT[start..].find("set -- \"$@\" --config \"$PROFILE\"").unwrap();

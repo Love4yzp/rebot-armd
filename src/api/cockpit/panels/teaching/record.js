@@ -47,7 +47,7 @@ $('btn-discard').addEventListener('click', async () => {
    ================================================================= */
 const EP = { list: [], loaded: false, info: null, delArmed: null, delTimer: 0, speed: 0.5, actionId: null, toasted: null, playing: null };
 function epOnCaps() {
-  const on = !!(S.caps && S.caps.replay);
+  const on = armUi.allows('replay');
   $('ep').hidden = !on;
   if (on && !EP.loaded) epLoad(true);
 }

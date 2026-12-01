@@ -80,6 +80,7 @@ impl SupervisorInner {
                 pre_ctx.thermal_sensor_available = caps.temperature_feedback;
                 let threshold = self.config.max_temperature - THERMAL_CLEAR_MARGIN_C;
                 let thermal_below = pre_ctx.feedback_fresh
+                    && self.feetech_native_fresh_with(drv.as_ref(), THERMAL_FEEDBACK_FRESHNESS_LIMIT)
                     && caps.temperature_feedback
                     && !self.temperatures.is_empty()
                     && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold);
@@ -427,6 +428,8 @@ impl SupervisorInner {
                         && !self.temperatures.is_empty()
                         && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold)
                 };
+                let thermal_below = thermal_below
+                    && self.feetech_native_fresh_with(drv.as_ref(), THERMAL_FEEDBACK_FRESHNESS_LIMIT);
                 post_cd = Self::evaluate_thermal_cooldown_fields(
                     self.config.dof,
                     self.thermal_cooldown,
@@ -635,6 +638,7 @@ impl SupervisorInner {
             // mutating `self.thermal_cooldown` until clear commits (or ThermalCooldownNotElapsed).
             let threshold = self.config.max_temperature - THERMAL_CLEAR_MARGIN_C;
             let thermal_below = fb_fresh
+                && self.feetech_native_fresh_with(drv.as_ref(), THERMAL_FEEDBACK_FRESHNESS_LIMIT)
                 && temp_fb
                 && !self.temperatures.is_empty()
                 && self.temperatures.iter().all(|t| t.is_finite() && *t <= threshold);

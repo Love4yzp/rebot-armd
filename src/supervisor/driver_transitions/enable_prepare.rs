@@ -17,15 +17,19 @@ impl SupervisorInner {
         }
         // Torque changes and re-arming are refused in gravity compensation: exit first.
         self.gravity_comp_servo_busy()?;
+        let recovery_inhibit_mask = self
+            .check_position_inhibit_recovery_gate(EnableOrigin::BrokerTransition)
+            .map_err(|code| SafetyError::ClearFaultRejected(code.into()))?;
         let (was_torqued, prev_gripper_cmd) = self.enable_prepare()?;
         let mit_qualified = self.config.joint_tracking.as_ref().is_some_and(|jt| jt.mit_requested());
-        let mut outcome = self.start_enable_reducer(
+        let mut outcome = self.start_enable_reducer_with_recovery(
             EnableOrigin::BrokerTransition,
             was_torqued,
             prev_gripper_cmd,
             None,
             false,
             mit_qualified,
+            recovery_inhibit_mask,
         );
         let mut first = true;
         let res = loop {
@@ -502,6 +506,30 @@ impl SupervisorInner {
             budgeted,
             false,
             mit_qualified,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_enable_reducer_with_recovery(
+        &mut self,
+        origin: EnableOrigin,
+        was_torqued: bool,
+        prev_gripper_cmd: Option<f32>,
+        authority: Option<EnableAuthority>,
+        budgeted: bool,
+        mit_qualified: bool,
+        recovery_inhibit_mask: u64,
+    ) -> EnableStepOutcome {
+        self.start_enable_reducer_inner(
+            origin,
+            was_torqued,
+            prev_gripper_cmd,
+            authority,
+            budgeted,
+            false,
+            mit_qualified,
+            recovery_inhibit_mask,
         )
     }
 
@@ -533,6 +561,7 @@ impl SupervisorInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_enable_reducer_inner(
         &mut self,
         origin: EnableOrigin,
@@ -542,21 +571,47 @@ impl SupervisorInner {
         budgeted: bool,
         retry_unverified_ranges: bool,
         mit_qualified: bool,
+        recovery_inhibit_mask: u64,
     ) -> EnableStepOutcome {
         use crate::driver::{TorqueOutcome, TorqueProgress as Drv};
+        let recovery = (recovery_inhibit_mask != 0).then(|| {
+            crate::driver::rt_contract::RecoveryPreseedAuthorization {
+                inhibit_mask: recovery_inhibit_mask,
+                stop_generation: authority.map_or_else(|| self.current_stop_gen(), |a| a.stop_gen),
+            }
+        });
+        if recovery.is_some() {
+            let egress = self.read_driver_for_tick().ok_or("DRIVER_BUSY").and_then(
+                |drv| self.revalidate_recovery_at_preseed_egress(&*drv, recovery_inhibit_mask),
+            );
+            if let Err(rt_code) = egress {
+                return EnableStepOutcome::Failed {
+                    rt_code,
+                    message: crate::safety::BoundedText::new(rt_code),
+                    feedback_unavailable: false,
+                    estop_interrupted: false,
+                    timeout_unset: None,
+                };
+            }
+        }
         let reducer = EnableReducer {
             origin,
             phase: EnableReducerPhase::Enable,
-            was_torqued,
-            prev_gripper_cmd,
+            was_torqued: if recovery_inhibit_mask != 0 { false } else { was_torqued },
+            prev_gripper_cmd: if recovery_inhibit_mask != 0 { None } else { prev_gripper_cmd },
+            before_enable: (self.enable_lifecycle, self.torque_intent),
+            start_stop_gen: self.current_stop_gen(),
             authority,
             budgeted,
             mit_qualified,
+            recovery_inhibit_mask,
         };
         self.measured_hold.pending_motor_no_reply = None;
+        self.measured_hold.pending_feetech_limit_refusal = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
+        self.startup_gripper_feedback_pending = false;
         self.torque_intent = TorqueIntent::On;
         self.enable_lifecycle = EnableLifecycle::Enabling;
         #[cfg(not(target_arch = "wasm32"))]
@@ -606,7 +661,13 @@ impl SupervisorInner {
                 let drv_now = drv.clock_now();
                 let tx_dl = owner_dl.map(|dl| drv_now + dl.saturating_duration_since(owner_now));
                 drv.tx_mut().set_enable_authority(tx_dl, expected_lease_gen);
-                let started = if budgeted && retry_unverified_ranges {
+                let started = if let Some(authorization) = recovery {
+                    drv.rt_ext_mut()
+                        .and_then(|ext| ext.begin_recovery_preseed(authorization))
+                        .unwrap_or(Err(crate::driver::ArmDriverError::ProtocolStatic(
+                            crate::supervisor::position_inhibit::CODE_RECOVERY_UNCONFIRMED,
+                        )))
+                } else if budgeted && retry_unverified_ranges {
                     drv.begin_torque_budgeted_with_range_retry(true, 0)
                 } else if budgeted {
                     drv.begin_torque_budgeted(true, 0)
@@ -703,6 +764,9 @@ impl SupervisorInner {
                 }
             }
             Err(e) => {
+                if let Some(refusal) = self.try_feetech_preseed_refusal(&e, reducer) {
+                    return refusal;
+                }
                 if origin == EnableOrigin::BrokerTransition {
                     if let Some(refusal) = self.try_disarmed_register_refusal(&e, budgeted) {
                         return refusal;
@@ -859,9 +923,12 @@ impl SupervisorInner {
                 phase: EnableReducerPhase::Cancelling,
                 was_torqued,
                 prev_gripper_cmd: None,
+                before_enable: (self.enable_lifecycle, self.torque_intent),
+                start_stop_gen: self.current_stop_gen(),
                 authority: None,
                 budgeted: true,
                 mit_qualified: false,
+                recovery_inhibit_mask: 0,
             }));
         }
         self.sync_detached_torque_flag();

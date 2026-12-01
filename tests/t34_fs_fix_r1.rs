@@ -827,6 +827,7 @@ fn startup_status_six_silent_axes_complete_at_300ms() {
         rx: 0,
         complete: true,
         failure: None,
+        measured_motion: false,
     });
     assert_eq!(axes, [AxisProbe::Silent; 6]);
     assert_eq!(clock.now(), deadline);

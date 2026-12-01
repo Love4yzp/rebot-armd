@@ -188,6 +188,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.rest_pose_gate_status()
     }
+    fn rest_pose_gate_violation(&self) -> Option<crate::driver::RestEnvelopeViolation> {
+        self.inner.rest_pose_gate_violation()
+    }
     fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.scalar_rest_pose_gate_status()
     }
@@ -337,6 +340,10 @@ impl ArmDriver for ZeroOffsetDriver {
     fn abort_pending_disable(&mut self) -> bool { self.inner.abort_pending_disable() }
     fn unconfirmed_disable_joints(&self) -> Vec<usize> { self.inner.unconfirmed_disable_joints() }
     fn supports_rt_executor(&self) -> Result<(), &'static str> { self.inner.supports_rt_executor() }
+    fn feetech_servo_limits(&self) -> [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF] {
+        self.inner.feetech_servo_limits()
+    }
+
     fn qualify_rt_executor(&self) -> Result<(), &'static str> { self.inner.qualify_rt_executor() }
 
     fn startup_pre_owner_io(&mut self, deadline: std::time::Instant) -> bool {
@@ -351,6 +358,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn clock_pause(&self, d: Duration) { self.inner.clock_pause(d) }
     fn is_feedback_valid(&self) -> bool { self.inner.is_feedback_valid() }
     fn check_hardware_status(&self) -> Result<(), ArmDriverError> { self.inner.check_hardware_status() }
+    fn hardware_fault_detail_bounded(&self, out: &mut crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>) -> bool {
+        self.inner.hardware_fault_detail_bounded(out)
+    }
     fn clear_fault(&mut self) -> Result<(), ArmDriverError> { self.inner.clear_fault() }
     fn clear_fault_budgeted(&mut self, deadline: Instant) -> Result<(), ArmDriverError> { self.inner.clear_fault_budgeted(deadline) }
     fn clear_fault_disables_joints(&self) -> Vec<usize> { self.inner.clear_fault_disables_joints() }
@@ -681,6 +691,14 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext_mut().expect("RT adapter").begin_release(io);
     }
 
+    fn supports_feetech_release_schedule(&self) -> bool {
+        self.inner.rt_ext().is_some_and(|rt| rt.supports_feetech_release_schedule())
+    }
+
+    fn set_release_schedule(&mut self, schedule: Option<rt_contract::ReleaseSchedule>) {
+        self.inner.rt_ext_mut().expect("RT adapter").set_release_schedule(schedule);
+    }
+
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
         self.inner.rt_ext_mut().expect("RT adapter").service_post_output()
     }
@@ -755,5 +773,50 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.with_motor_targets(hold, |inner, motor_hold| {
             inner.rt_ext_mut().expect("RT adapter").write_stop_hold(motor_hold)
         })
+    }
+
+    fn supports_position_inhibits(&self) -> bool {
+        self.inner.rt_ext().is_some_and(rt_contract::RtDriverExt::supports_position_inhibits)
+    }
+
+    fn position_inhibits_into(&self, out: &mut [Option<rt_contract::AxisPositionInhibit>]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.position_inhibits_into(out))
+    }
+
+    fn position_inhibit_mask(&self) -> u64 {
+        self.inner.rt_ext().map_or(0, rt_contract::RtDriverExt::position_inhibit_mask)
+    }
+
+    fn isolated_axes_into(&self, out: &mut [Option<rt_contract::AxisIsolationState>]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.isolated_axes_into(out))
+    }
+
+    fn isolated_axis_mask(&self) -> u64 {
+        self.inner.rt_ext().map_or(0, rt_contract::RtDriverExt::isolated_axis_mask)
+    }
+
+    fn rt_admission_metrics(&self) -> Option<rt_contract::RtAdmissionMetrics> {
+        self.inner.rt_ext().and_then(rt_contract::RtDriverExt::rt_admission_metrics)
+    }
+
+    fn position_status_into(&self, out: &mut [u8]) -> usize {
+        self.inner.rt_ext().map_or(0, |ext| ext.position_status_into(out))
+    }
+
+    fn begin_recovery_preseed(
+        &mut self,
+        authorization: rt_contract::RecoveryPreseedAuthorization,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        self.inner.rt_ext_mut()?.begin_recovery_preseed(authorization)
+    }
+
+    fn check_recovery_preseed_egress(&self) -> Result<(), &'static str> {
+        self.inner.rt_ext().map_or(Ok(()), rt_contract::RtDriverExt::check_recovery_preseed_egress)
+    }
+
+    fn confirm_recovery_clear_inhibits(&mut self, expected_mask: u64) -> bool {
+        self.inner
+            .rt_ext_mut()
+            .is_some_and(|ext| ext.confirm_recovery_clear_inhibits(expected_mask))
     }
 }

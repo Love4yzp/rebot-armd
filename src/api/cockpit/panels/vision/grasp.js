@@ -33,7 +33,8 @@ function graspRunningAction() {
   const a = S.obs && S.obs.action;
   return a && a.kind === 'grasp' && a.state === 'running' ? a : null;
 }
-const graspDetOn = () => (S.dof === 7 || isSoArmProfile()) && DET.avail && (DET.enabled || detHeld());
+// Object selection serves the grasp and measure actions: only when armd offers one of them (schema.capabilities via armUi).
+const graspDetOn = () => armUi.allows('cart_mode') && (armUi.allows('grasp') || armUi.allows('measure')) && DET.avail && (DET.enabled || detHeld());
 function graspRPC(path, body) {
   return commandRPC(path, body).then((d) => { syncEpoch(d.epoch_id); return d; }, (e) => {
     if (!isCancelledErr(e)) toast(e.code && e.code !== 'LEASE_REQUIRED' && e.code !== 'COMMAND_TIMEOUT' ? graspCodeText(e.code, e.message, e.reply) : e.message, 'err', e.code || '');
@@ -207,6 +208,7 @@ function graspDraw(g, rect, fresh) {
 async function graspGo() {
   const s = GR.sel;
   if (!s || GR.sending) return;
+  if (!armUi.allows('grasp')) { armRefusal('grasp', armUi.why('grasp')); renderGrasp(); return; } // the button is hidden too
   if (isLocked()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
@@ -240,7 +242,7 @@ function renderGrasp() {
     setText($('grasp-src'), VM.kind === 'segment' && selContour(GR.sel) ? t('oc.src.seg') : VM.kind === 'segment' ? '' : t('oc.src.box'));
   }
   // simple: measuring note under the measure button, the grasp task row (Settings opens the grasp settings)
-  const measOk = !!(S.caps && S.caps.measure_multiview);
+  const measOk = armUi.allows('measure'), graspOk = armUi.allows('grasp');
   $('grasp-sub').hidden = !!run || !measOk;
   setText($('meas-sub'), t('oc.meas.sub', { cm: (MS_REQ.baseline_m * 50).toFixed(0) }));
   $('grasp-task').hidden = !!run || !(GR.supported || (S.caps && S.caps.grasp));
@@ -248,14 +250,14 @@ function renderGrasp() {
   setText($('grasp-task-name'), tk || t('oc.task.def'));
   $('grasp-orient').hidden = $('grasp-task').hidden;
   setText($('grasp-orient-name'), t(GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive'));
-  bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk);
+  bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk || !graspOk);
   $('grasp-prog').hidden = !run;
-  $('grasp-go').hidden = !!run;
+  $('grasp-go').hidden = !!run || !graspOk;
   $('grasp-cancel').hidden = !!run;
   $('grasp-stop').hidden = !run;
-  $('grasp-go').disabled = GR.sending || !GR.sel;
+  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk;
   const mg = $('meas-go');
-  mg.hidden = !!run || !(S.caps && S.caps.measure_multiview);
+  mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
   if (run) {
     const ph = run.phase || 'start';
@@ -1153,12 +1155,14 @@ function renderExpertLive(live, dets, detAge) {
     const retryS = reconnectInS();
     setCls(ph, 'sc-status-badge only-expert is-danger');
     setText(ph, retryS != null ? t('lease.t.lost') + ' · ' + t('lease.retry_in', { s: retryS }) : t('lease.conn_lost'));
+    if (ph.title !== ph.textContent) ph.title = ph.textContent;
   } else if (ph) {
     const lsTxt = $('lease-status-txt')?.textContent?.trim() || t('st.Offline');
     const isOwn = $('lease-status')?.classList.contains('is-own');
     const isOther = $('lease-status')?.classList.contains('is-other') || $('lease-status')?.classList.contains('is-released');
     setCls(ph, 'sc-status-badge only-expert ' + (!live ? '' : isOwn ? 'is-ok' : isOther ? 'is-warn' : ''));
     setText(ph, live ? `${lsTxt} · ${S.hz} Hz` : t('st.Offline'));
+    if (ph.title !== ph.textContent) ph.title = ph.textContent;
   }
   // Empty object card state
   const detOn = !!DET.avail && svOn();

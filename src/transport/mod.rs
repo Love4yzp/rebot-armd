@@ -242,12 +242,185 @@ pub trait DriverClock: Send + Sync {
     fn yield_now(&self);
 }
 
+/// Allocation-free, `Copy` error returned by bounded serial/byte-stream I/O primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedIoError {
+    /// Transport does not implement bounded raw I/O (default; renders driver RT-ineligible).
+    Unsupported,
+    /// Remaining time before `deadline` cannot fit packet wire time plus FIFO/turnaround
+    /// allowance, or `now >= deadline` before the syscall.
+    BudgetExhausted,
+    /// Kernel/mock TX output queue is non-empty (`TIOCOUTQ > 0`) or non-blocking write returned
+    /// `EAGAIN`/`EWOULDBLOCK`.
+    QueueNotEmpty,
+    /// Non-blocking write accepted `0 < written < buf.len()` bytes into the kernel. The
+    /// half-duplex line must enter quarantine because the prefix may reach the wire.
+    ShortWrite { written: usize },
+    /// Non-blocking write transferred `0` bytes.
+    WriteZero,
+    /// Live safety/authority fence tripped immediately before the write syscall (0 bytes written).
+    Fenced,
+    /// Raw OS `errno` without allocating `std::io::Error` or `String`.
+    OsError(i32),
+    /// Synthetic mock/transport error tag (zero allocation).
+    TransportFault(&'static str),
+}
+
+impl BoundedIoError {
+    /// Static error tag suitable for zero-allocation diagnostics and `ArmDriverError::ProtocolStatic`.
+    #[inline]
+    pub const fn static_code(self) -> &'static str {
+        match self {
+            Self::Unsupported => "FEETECH_BOUNDED_IO_UNSUPPORTED",
+            Self::BudgetExhausted => "FEETECH_TX_BUDGET_EXHAUSTED",
+            Self::QueueNotEmpty => "FEETECH_TX_QUEUE_NOT_EMPTY",
+            Self::ShortWrite { .. } => "FEETECH_TX_SHORT_WRITE",
+            Self::WriteZero => "FEETECH_TX_WRITE_ZERO",
+            Self::Fenced => "FEETECH_TX_FENCED",
+            Self::OsError(_) => "FEETECH_TRANSPORT_OS_ERROR",
+            Self::TransportFault(code) => code,
+        }
+    }
+}
+
+impl fmt::Display for BoundedIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("bounded I/O unsupported by transport"),
+            Self::BudgetExhausted => f.write_str("bounded I/O budget exhausted"),
+            Self::QueueNotEmpty => f.write_str("TX output queue not empty (would block)"),
+            Self::ShortWrite { written } => write!(f, "bounded write short transfer ({written} bytes)"),
+            Self::WriteZero => f.write_str("bounded write transferred 0 bytes"),
+            Self::Fenced => f.write_str("bounded write refused by live safety/authority fence"),
+            Self::OsError(code) => write!(f, "bounded I/O os error {code}"),
+            Self::TransportFault(tag) => write!(f, "bounded I/O fault: {tag}"),
+        }
+    }
+}
+
+impl std::error::Error for BoundedIoError {}
+
+impl From<BoundedIoError> for TransportError {
+    fn from(err: BoundedIoError) -> Self {
+        match err {
+            BoundedIoError::BudgetExhausted => TransportError::Timeout,
+            BoundedIoError::QueueNotEmpty => TransportError::WouldBlock,
+            BoundedIoError::Fenced => TransportError::Protocol(err.static_code().to_string()),
+            BoundedIoError::OsError(code) => {
+                TransportError::Io(std::io::Error::from_raw_os_error(code))
+            }
+            BoundedIoError::Unsupported => {
+                TransportError::Protocol("bounded I/O unsupported".to_string())
+            }
+            BoundedIoError::ShortWrite { .. } | BoundedIoError::WriteZero => {
+                TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    err.static_code(),
+                ))
+            }
+            BoundedIoError::TransportFault(tag) => TransportError::Protocol(tag.to_string()),
+        }
+    }
+}
+
 /// Synchronous byte-stream hardware transport trait
 pub trait Transport: Send {
     /// Optional deterministic clock supplied by mock/test transports.
     /// Production transports return `None` to use the real system clock.
     fn clock(&self) -> Option<std::sync::Arc<dyn DriverClock>> {
         None
+    }
+
+    /// True when [`Self::write_bounded_fenced`], [`Self::read_bounded`], and
+    /// [`Self::try_read_nonblocking`] use deadline-bounded waits and no heap allocation,
+    /// and [`Self::write_bounded_fenced`] evaluates `pre_write_check` AFTER transport
+    /// preparation immediately before every write attempt. Defaults to `false`.
+    fn supports_bounded_io(&self) -> bool {
+        false
+    }
+
+    /// Non-blocking, allocation-free bounded write. A partial transfer is returned as an error
+    /// carrying the byte count and must not be retried as a complete packet.
+    ///
+    /// Admitted ONLY when the output queue is empty (`TIOCOUTQ == 0`) AND
+    /// `now + self.tx_wire_budget(buf.len()) <= deadline`. Never waits on `POLLOUT`, never calls
+    /// `tcdrain`/`flush`, and never allocates. Delegates to [`Self::write_bounded_fenced`] by
+    /// default so transports implementing the fenced write contract automatically satisfy both.
+    fn write_bounded(
+        &mut self,
+        buf: &[u8],
+        deadline: std::time::Instant,
+    ) -> Result<(), BoundedIoError> {
+        self.write_bounded_fenced(buf, deadline, &mut || true)
+    }
+
+    /// Bounded write that invokes `pre_write_check` AFTER transport preparation (`TIOCOUTQ`
+    /// check, `O_NONBLOCK` setup, and on every `EINTR` retry) immediately before the write
+    /// syscall so Stop/E-stop/lease mutations during preparation cannot cross onto the wire.
+    ///
+    /// Capable transports (`supports_bounded_io() == true`) MUST implement this method directly;
+    /// the default returns [`BoundedIoError::Unsupported`] so no transport can bypass post-prep
+    /// fence enforcement by overriding only [`Self::write_bounded`].
+    fn write_bounded_fenced(
+        &mut self,
+        _buf: &[u8],
+        _deadline: std::time::Instant,
+        _pre_write_check: &mut dyn FnMut() -> bool,
+    ) -> Result<(), BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
+    }
+
+    /// Allocation-free bounded read requesting waits up to `deadline`, recomputing remaining
+    /// time on every syscall retry. Kernel and scheduling latency can delay the return.
+    /// `Ok(0)` permits a deadline expiry and cannot establish that
+    /// the input queue was drained. Use a nonempty buffer with [`Self::try_read_nonblocking`]
+    /// to sample the current queue.
+    fn read_bounded(
+        &mut self,
+        _buf: &mut [u8],
+        _deadline: std::time::Instant,
+    ) -> Result<usize, BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
+    }
+
+    /// Bounded read that rechecks the live fence before each read and wait syscall.
+    /// A transport that cannot fence reads returns `Unsupported` without reading.
+    fn read_bounded_fenced(
+        &mut self,
+        _buf: &mut [u8],
+        _deadline: std::time::Instant,
+        _pre_read_check: &mut dyn FnMut() -> bool,
+    ) -> Result<usize, BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
+    }
+
+    /// Single non-blocking read returning immediately with `Ok(0)` on `EAGAIN` / empty queue
+    /// without sleeping or advancing mock clocks. Used for quarantine final drain to `EAGAIN`.
+    fn try_read_nonblocking(&mut self, _buf: &mut [u8]) -> Result<usize, BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
+    }
+
+    /// Estimated wire transmission time plus qualified hardware FIFO / turnaround allowance for a
+    /// `len`-byte packet on this transport.
+    fn tx_wire_budget(&self, len: usize) -> std::time::Duration {
+        std::time::Duration::from_micros((len as u64).saturating_mul(10))
+    }
+
+    /// Minimum physical TX wire serialization time (`len * 10 us` at 1 Mbaud 8N1 by default, T1).
+    /// Instantaneous in-memory test doubles that do not advance their mock clock on TX may override
+    /// to `Duration::ZERO`; real serial transports always return physical serialization time.
+    fn tx_wire_min_time(&self, len: usize) -> std::time::Duration {
+        std::time::Duration::from_micros((len as u64).saturating_mul(10))
+    }
+
+    /// Instantaneous kernel/mock TX output queue occupancy in bytes (`None` if unavailable).
+    fn tx_outq_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Allocation-free input buffer discard (`tcflush(TCIFLUSH)` on Linux).
+    fn clear_input_nonblocking(&mut self) -> Result<(), BoundedIoError> {
+        Err(BoundedIoError::Unsupported)
     }
 
     /// Read incoming bytes into buffer

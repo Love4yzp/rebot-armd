@@ -771,5 +771,15 @@
   "calibration_tool": {
     "tool_id": "b601dm_gripper",
     "edge_to_low_m": 0.0023
+  },
+  "ui": {
+    "cartesian": "client_ik_b601",
+    "calibration": ["inspect", "wizard", "hand_eye"],
+    "jog_sign": [-1, 1, -1, -1, 1, 1, 1],
+    "model": {
+      "urdf": "reBot-DevArm_gripper.urdf", "mesh_manifest": "meshes/manifest.json",
+      "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"], "tip_link": "end_link",
+      "jaw": { "kind": "prismatic_pair", "joints": ["left_finger_joint", "right_finger_joint"] }
+    }
   }
 }

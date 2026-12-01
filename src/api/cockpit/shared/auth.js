@@ -257,6 +257,7 @@ function closeOperatorModal(ok = false) {
   $('op-pin').value = '';
   OP.why = null; OP.retry = false; OP.skip = false; OP.renew = false;
   suppressHeldConfirmKeys();
+  lgPresentationEnd('pin'); // the PIN dialog presented an OPERATOR_REQUIRED refusal
   const f = OP.lastFocus; OP.lastFocus = null;
   if (f && typeof f.focus === 'function' && document.contains(f)) { try { f.focus({ preventScroll: true }); } catch (_) {} }
   opSettle(ok);

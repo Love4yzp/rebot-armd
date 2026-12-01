@@ -2477,9 +2477,8 @@ pub struct ReleaseEngine {
     /// The driver transition in flight.
     transition: Option<Installed>,
     releases: u64,
-    /// Single per-release mutable resource ledger shared across Step 2 poll, Step 2b sessions,
-    /// Step 3 transition commit, Step 5 output, and Window 2 sub-release wakes.
     release_budget: Option<ReleaseBudget>,
+    pub(super) next_release_schedule: Option<crate::driver::rt_contract::ReleaseSchedule>,
     /// Per-release RX frame allowance cap (`RX_FRAME_BUDGET` by default; tests may tighten).
     rx_budget_limit: u16,
     /// Optional per-release TX attempt allowance cap override (`None` queries `core.release_tx_budget_limit()`).
@@ -2509,6 +2508,7 @@ impl ReleaseEngine {
                 transition: None,
                 releases: 0,
                 release_budget: None,
+                next_release_schedule: None,
                 rx_budget_limit: RX_FRAME_BUDGET,
                 tx_budget_limit: None,
                 hook: None,
@@ -2832,8 +2832,8 @@ impl ReleaseEngine {
             self.rx_budget_limit,
             tx_limit,
         );
+        ledger.schedule = self.next_release_schedule.take();
         self.release_budget = Some(ledger); // Available to writer cleanup after unwind.
-        // 1. Urgent requests (E-stop + urgent Stop handoff + authorized stop), independent of command ring capacity
         if self.apply_pending_urgent_at(core, now_fn()) { report.stopped = true; }
         core.expire_park_continuation(&self.ctx(now_fn()));
         // 2. Single budgeted hardware poll drawing from `ledger` (frees `self.transition`, defers

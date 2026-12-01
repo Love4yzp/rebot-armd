@@ -249,6 +249,10 @@ body::before {
     padding: 0 6px; gap: 8px; border-radius: 17px;
     background: rgba(255,255,255,0.35); border: 1px solid rgba(255,255,255,0.45); box-shadow: 0 4px 16px rgba(0,0,0,0.15);
   }
+  body.ui-simple .qualification-notice {
+    position: fixed; z-index: 200; top: 46px; left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: calc(100vw - 16px); border-radius: var(--sc-radius-md);
+  }
   body.ui-simple .brand { display: none; }
   body.ui-simple.tb-compact-1 #state-badge, body.ui-simple.tb-compact-2 #link-badge { display: none !important; }
   body.ui-simple.tb-compact-3 .op-btn .op-lbl { display: none; }
@@ -933,10 +937,11 @@ body.ui-expert #safety .btn-estop { min-height: 58px; padding: 4px 7px; }
 body.ui-expert #safety .sw-text small { font-size: 10px; line-height: 1.15; }
 body.ui-expert #safety .btn-stop, body.ui-expert #safety .btn-estop { flex-direction: column; gap: 2px; font-size: 14px; }
 body.ui-expert #safety .btn-stop span, body.ui-expert #safety .btn-estop span { align-items: center; }
-body.ui-expert .ex-sline { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; margin-top: 2px; font-size: 11.5px; min-width: 0; }
+body.ui-expert .ex-sline { display: flex; align-items: center; gap: 2px 6px; flex-wrap: wrap; margin-top: 2px; font-size: 11.5px; min-width: 0; }
 body.ui-expert .ex-sline .lease-status { padding: 3px 7px; min-width: 0; flex: 0 1 auto; font-size: 11.5px; }
+body.ui-expert .ex-sline .lease-status #lease-status-txt { white-space: normal; overflow: visible; }
 body.ui-expert .ex-sline .ex-link { font-family: var(--mono); color: var(--sc-color-text-secondary); white-space: nowrap; flex: none; font-size: 11px; }
-body.ui-expert .ex-sline .pwr { margin-left: auto; flex: 0 1 116px; min-width: 72px; gap: 4px; font-size: 11px; }
+body.ui-expert .ex-sline .pwr { margin-left: auto; flex: 1 1 72px; max-width: 116px; min-width: 72px; gap: 4px; font-size: 11px; }
 body.ui-expert .ex-sline .pwr-bar { min-width: 24px; }
 body.ui-expert .ex-sline .pwr-pct { min-width: 2.4em; }
 body.ui-expert #safety .btn-park-off, body.ui-expert #safety .op-inline, body.ui-expert #safety .btn-preempt { min-height: 44px; }
@@ -1058,13 +1063,21 @@ body.ui-expert .ops .ex-presets .gc-sw { grid-column: 1 / -1; min-height: 44px; 
   }
   body.ui-expert .topbar .brand-text { display: none; }
   body.ui-expert .topbar #ex-ph-status {
-    display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    line-height: 24px; padding: 0 7px; font-size: 11px;
+    /* one or two lines inside the same 26 px as #ui-seg (header controls share one height) */
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-box-pack: center; -webkit-line-clamp: 2; flex: 0 1 auto; min-width: 0; overflow: hidden;
+    white-space: normal; overflow-wrap: anywhere; box-sizing: border-box; height: 26px; max-height: 26px;
+    line-height: 11px; padding: 2px 7px; font-size: 10px;
   }
   body.ui-expert .topbar #ex-ph-status::before {
     display: inline-block; vertical-align: middle; margin-right: 5px;
   }
   body.ui-expert .topbar .ex-top-grow { flex: 1 1 0; min-width: 0; }
+  /* compact camera hint so the retry button stays inside the short phone video card */
+  body.ui-expert .vhint { padding: 8px; }
+  body.ui-expert .vhint-inner { gap: 4px; }
+  body.ui-expert .vhint-icon { width: 40px; height: 40px; }
+  body.ui-expert .vhint-icon svg { width: 22px; height: 22px; }
+  body.ui-expert .vhint-btn { margin-top: 2px; min-height: 34px; }
   body.ui-expert .topbar #btn-pset { display: none !important; }
   body.ui-expert .topbar .ui-mode-btn { height: 38px; min-height: 38px; padding: 0 8px; font-size: 12px; }
   body.ui-expert .topbar .ui-mode-btn svg { display: none; }

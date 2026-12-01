@@ -63,12 +63,11 @@ function bindHold(btn, j, s) {
 function jogButton(j, s, label, key) {
   const b = document.createElement('button');
   b.className = 'jbtn ' + (s > 0 ? 'pos' : 'neg');
-  const list = activeJoints();
-  const name = list[j]?.key ?? ('J' + (j + 1));
-  b.setAttribute('aria-label', `${name} ${label}`);
-  b.innerHTML = s > 0
-    ? `<kbd>${key}</kbd>${CHEV_R}<span>${label}</span>`
-    : `<kbd>${key}</kbd>${CHEV_L}<span>${label}</span>`;
+  b.setAttribute('aria-label', `${ARM.joints[j]?.key ?? 'J' + (j + 1)} ${label}`);
+  b.innerHTML = `${key ? '<kbd></kbd>' : ''}${s > 0 ? CHEV_R : CHEV_L}<span></span>`;
+  if (key) b.querySelector('kbd').textContent = key;
+  b.querySelector('span').textContent = label;
+  b.title = label;
   bindHold(b, j, s);
   return b;
 }
@@ -92,7 +91,41 @@ const JOINTS_SO_ARM = [
   { key: 'J6', part: 'jd.grip.part', motion: 'jd.grip.motion', en: 'Gripper', neg: 'jd.grip.neg', pos: 'jd.grip.pos', kn: 'Z', kp: 'X' },
 ];
 
-const activeJoints = () => (S.dof === 7) ? JOINTS_7DOF : isSoArmProfile() ? JOINTS_SO_ARM : CFG.joints;
+const JAW_META = JOINTS_7DOF[6];
+// Part / motion text for the declared control families' joint layouts (B601 client IK: 7 axes with the jaw at J7;
+// move_relative with 6 axes and the jaw at J6: SO-ARM names); null otherwise (rows show schema names).
+const jointMeta = (i) => {
+  if (ARM.joints[i]?.jaw) return JAW_META;
+  if (ARM.family === 'b601') return JOINTS_7DOF[i];
+  return ARM.family === 'so' && ARM.dof === 6 && ARM.jaw?.index === 5 ? JOINTS_SO_ARM[i] : null;
+};
+// One row per schema joint; names come from the schema and are inserted as text.
+const activeJoints = () => ARM.joints.map((j, i) => ({ ...j, meta: jointMeta(i) }));
+// UI direction -> joint rad sign: the profile's declared ui.jog_sign, +1 (motor coordinates) when undeclared.
+function jogSignFor(i) { return ARM.joints[i]?.sign ?? 1; }
+
+// Keyboard help, joint section: one line per keyed joint of the descriptor (B601 keeps its texts).
+function renderKbHelp() {
+  const box = document.querySelector('.kbd-help');
+  if (!box) return;
+  for (const el of box.querySelectorAll('.kb-jrow')) el.remove();
+  const anchor = box.querySelector('.kb-cartsub');
+  const b601 = ARM.family === 'b601';
+  for (const j of activeJoints()) {
+    if (!j.kn) continue;
+    const keys = document.createElement('span'), text = document.createElement('span');
+    keys.className = text.className = 'kb-jrow';
+    for (const k of [j.kn, j.kp]) { const kb = document.createElement('kbd'); kb.textContent = k; keys.append(kb); }
+    const m = j.meta;
+    let s;
+    if (b601) s = t(['kb.j1', 'kb.j2', 'kb.j3', 'kb.j4', 'kb.j5', 'kb.j6roll', 'kb.j6'][j.index]);
+    else s = `${j.key} ${m ? t(m.part) : j.name} ${m ? t(m.neg) : t('armui.neg')} / ${m ? t(m.pos) : t('armui.pos')}`;
+    if (j.jaw && !b601) s += ' ' + t('armui.kbG');
+    text.textContent = s;
+    box.insertBefore(keys, anchor); box.insertBefore(text, anchor);
+  }
+}
+i18nHooks.push(renderKbHelp);
 
 /* ---------- jog rows (dynamically rendered) ---------- */
 let rows = [];
@@ -103,18 +136,24 @@ function renderJogRows() {
   holdButtons.length = 0;
   const list = activeJoints();
   rows = list.map((jd, i) => {
-    const row = document.createElement('div');
-    row.className = 'jrow' + (i === GRIP ? ' grip' : '');
+    const row = document.createElement('div'), m = jd.meta;
+    row.className = 'jrow' + (jd.jaw ? ' grip' : '');
+    row.dataset.joint = jd.name;
     const mid = document.createElement('div');
     mid.className = 'jmid';
     mid.innerHTML = `<div class="jtop">
-        <span class="jicon">${partIcon(Math.min(i, 5))}</span>
-        <span class="jtitle"><span class="l1"><b>${jd.key}</b>${t(jd.part)}</span><span class="l2">${LANG === 'zh' ? t(jd.motion) + ' · ' + jd.en : jd.en}</span></span>
-        <span class="jval"><span class="n">--</span><small>${i === GRIP ? '%' : '°'}</small></span>
+        <span class="jicon">${m ? partIcon(jd.jaw ? 5 : Math.min(i, 5)) : ''}</span>
+        <span class="jtitle"><span class="l1"><b></b></span><span class="l2"></span></span>
+        <span class="jval"><span class="n">--</span><small>${jd.jaw ? '%' : '°'}</small></span>
       </div>
       <div class="jgauge"><i class="fill"></i><i class="zero"></i><i class="mark"></i></div>`;
-    const neg = jogButton(i, -1, t(jd.neg), jd.kn);
-    const pos = jogButton(i, 1, t(jd.pos), jd.kp);
+    mid.querySelector('.l1 b').textContent = jd.key;
+    if (m) mid.querySelector('.l1').append(t(m.part));
+    const l2 = mid.querySelector('.l2');
+    l2.textContent = m ? (LANG === 'zh' ? t(m.motion) : m.en) : jd.name;
+    l2.title = jd.name; // raw joint id for diagnostics, not in the visible subtitle
+    const neg = jogButton(i, -1, m ? t(m.neg) : t('armui.neg'), jd.kn);
+    const pos = jogButton(i, 1, m ? t(m.pos) : t('armui.pos'), jd.kp);
     row.append(neg, mid, pos);
     container.appendChild(row);
     return {
@@ -131,7 +170,10 @@ renderJogRows();
 function renderGripCol() {
   const col = $('grip-col');
   if (!col) return;
-  col.innerHTML = `<div class="stick-cap"><span class="ttl">${t('grip')} ${S.dof === 7 ? 'J7' : 'J6'}</span></div>`;
+  col.hidden = !ARM.jaw;
+  col.innerHTML = `<div class="stick-cap"><span class="ttl"></span></div>`;
+  if (!ARM.jaw) return;
+  col.querySelector('.ttl').textContent = `${t('grip')} J${GRIP + 1}`;
   const open = jogButton(GRIP, -1, t('jd.grip.neg'), 'Z');
   const close = jogButton(GRIP, 1, t('jd.grip.pos2'), 'X');
   const val = document.createElement('div');
@@ -225,16 +267,9 @@ const cartDirs = Array.from(document.querySelectorAll('.cart-sticks .pad .dir, #
    Keyboard: [joint, direction] keyed by e.code for OS/layout immunity
    ================================================================= */
 function getCodeMap() {
-  const cm = {
-    KeyA: [0, -1], KeyD: [0, 1], KeyS: [1, -1], KeyW: [1, 1],
-    ArrowDown: [2, -1], ArrowUp: [2, 1],
-    KeyQ: [3, -1], KeyE: [3, 1],
-    ArrowLeft: [4, -1], ArrowRight: [4, 1],
-    KeyZ: [GRIP, -1], KeyX: [GRIP, 1],
-  };
-  if (S.dof > 6) {
-    cm['KeyR'] = [5, -1]; cm['KeyF'] = [5, 1];
-  }
+  // From the descriptor: arm joints get A/D, S/W, arrows, Q/E, arrows, R/F in order; Z/X only for a jaw.
+  const cm = {};
+  for (const j of ARM.joints) if (j.codes) { cm[j.codes[0]] = [j.index, -1]; cm[j.codes[1]] = [j.index, 1]; }
   return cm;
 }
 window.addEventListener('keydown', (e) => {
@@ -261,7 +296,7 @@ window.addEventListener('keydown', (e) => {
     if (S.leaseGeneration == null) { promptTakeControl(); return; }
     S.keys.add(e.code); return;
   }
-  if (e.code === 'KeyG') {
+  if (e.code === 'KeyG' && ARM.jaw) {
     if (!S.obs || !canMove()) { flashLock(); return; }
     if (leaseModalOrPending()) return;
     if (S.leaseGeneration == null) { promptTakeControl(); return; }
@@ -407,7 +442,7 @@ setInterval(() => {
   }
   let t = S.servoTarget.map((x, i) => {
     if (i === GRIP) return gripRad();
-    const sign = CFG.jogSign[i] ?? 1;
+    const sign = jogSignFor(i);
     const nx = x + v[i] * sign * (S.limits[i]?.max_velocity ?? 1) * scale * dt;
     return clamp(nx, pos[i] - CFG.maxLead, pos[i] + CFG.maxLead);
   });

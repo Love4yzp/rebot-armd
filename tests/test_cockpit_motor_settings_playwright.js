@@ -289,6 +289,15 @@ async function shotSeries(browser, port, lang, width) {
     await waitTxt(page, '#ms-title', c.ready);
     if (lang === 'en') await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.'); // armd publishes no J7 row
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-5-restored`);
+    // J7 after Ready: the typed refusal replaces the receipt in the same terminal; exactly one owner, no toast.
+    link.hook = (cmd) => (isEnable(cmd) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', epoch_id: cmd.epoch_id, message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
+    await holdEnable(page);
+    await waitTxt(page, '#ms-title', lang === 'zh' ? ZH.l1 : EN.l1);
+    const j7 = await page.evaluate(() => ({ live: LEDGER.entries.filter((e) => !e.retired).map((e) => e.kind), result: $('ms-result').hidden, owner: $('ms-next').dataset.incident === String(msJ7Entry().id) }));
+    assert.deepEqual(j7, { live: ['j7'], result: true, owner: true }, `${tag}: J7 after Ready`);
+    assert(!(await toasts(page)).some((x) => x.includes('CTRL_MODE')), `${tag}: no J7 toast`);
+    await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-6-j7-after-ready`);
+    link.hook = null;
     if (width === 390) {
       link.hook = (cmd) => (isEnable(cmd) ? {
         type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', safety_state: 'Idle',
@@ -305,14 +314,14 @@ async function shotSeries(browser, port, lang, width) {
       assert.ok(!copy.includes('unheld(no_mode)'), copy);
       assert.equal(await noReply.locator('button').count(), 0);
       assert.ok(!(await toasts(page)).some((text) => text.includes(cause) || text.includes('MOTOR_NO_REPLY')));
-      assert.deepEqual(await page.evaluate(() => MSR.noReply.reply.joints), ['J2', 'J6']);
+      assert.deepEqual(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply').evidence.joints), ['J2', 'J6']);
       link.hook = (cmd) => (cmd.path === '/api/v1/motion/stop' ? { type: 'command_ack' } : null);
       await page.evaluate(() => commandRPC('/api/v1/motion/stop', {}));
       assert.equal(await noReply.isVisible(), true, 'unrelated ack leaves the refusal visible');
       link.hook = (cmd) => (cmd.path === '/api/v1/arm' && cmd.body.enable ? { type: 'command_ack' } : null);
       await page.evaluate(() => commandRPC('/api/v1/arm', { enable: true }));
       await noReply.waitFor({ state: 'hidden' });
-      assert.equal(await page.evaluate(() => MSR.noReply), null, 'newer Enable ack through the arm alias retires the refusal');
+      assert.equal(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply')), null, 'newer Enable ack through the arm alias retires the refusal');
 
       link.hook = (cmd) => (isEnable(cmd) ? {
         type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
@@ -322,7 +331,7 @@ async function shotSeries(browser, port, lang, width) {
       const oldEpoch = link.epoch;
       link.epochOffset += 1;
       await noReply.waitFor({ state: 'hidden' });
-      assert.equal(await page.evaluate(() => MSR.noReply), null, 'epoch change retires the refusal');
+      assert.equal(await page.evaluate(() => lgLatest((e) => e.kind === 'no_reply')), null, 'epoch change retires the refusal');
       link.hook = (cmd) => (isEnable(cmd) ? {
         type: 'command_reject', epoch_id: oldEpoch, status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
       } : null);
@@ -391,7 +400,7 @@ async function idleRestore(browser, port) {
       stamps: [msField().watermark.first_seen_uptime_ms, msField().watermark.last_mismatch_uptime_ms],
     }));
     assert.deepEqual(recovered, { rows: [3, 4, 5, 6].map((j) => [j, 0]), stamps: [mismatchAt, mismatchAt] });
-    assert.equal(await page.evaluate(() => MSR.refusal), null, 'reconnected cockpit opens from the observation');
+    assert.equal(await page.evaluate(() => msRefusal()), null, 'reconnected cockpit opens from the observation');
     await page.evaluate(() => (S.leaseGeneration == null ? acquireLeaseDirect() : null));
     const message = 'TIMEOUT commissioning requires fresh confirmed rest-pose evidence';
     link.hook = (cmd) => (isRestore(cmd) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', message, restore_watermark: restoreWatermark(link, cmd) } : null);
@@ -463,6 +472,14 @@ async function main() {
       link.patch = pendingJ7;
       await waitTxt(page, '#ms-result-sub', 'Hold “Enable” to continue.');
       await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.');
+      // a newer typed J7 refusal retires the J1-J6 receipt: the banner shows the refusal, not "Ready to enable"
+      link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
+      await holdEnable(page);
+      await waitTxt(page, '#ms-next', 'Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.');
+      await waitTxt(page, '#ms-title', EN.l1);
+      assert.equal(await page.evaluate(() => [$('ms-result').hidden, $('ms-banner').classList.contains('is-ok')].join()), 'true,false', 'the old receipt is retired');
+      assert(!(await toasts(page)).some((x) => x.includes('Gripper') || x.includes('CTRL_MODE')), 'no J7 toast while the banner owns it');
+      pass('a J7 refusal after a Restore receipt retires the receipt and shows the J7 guidance');
       link.hook = null;
       await holdEnable(page);
       await page.waitForFunction(() => S.state === 'Armed' && S.obs?.is_torqued === true, null, { timeout: 6000 });
@@ -678,19 +695,19 @@ async function main() {
       pass('reject with all rows waits for strictly newer same-scope readbacks before ready');
       // queued telemetry: an older mismatch frame and the previous Restore's readbacks must not retire a newer refusal
       const healthy = await page.evaluate(() => S.obs.motor_settings.watermark.oldest_sample_uptime_ms);
-      await page.evaluate(() => { MSR.op = null; MSR.refusal = null; });
+      await page.evaluate(() => lgRetireAll(() => true, 'test'));
       await page.evaluate((r) => msNoteRefusal(r), refusal());
       const queued = link.atRest();
       link.patch = (o) => { queued(o); Object.assign(o.motor_settings, { state: 'mismatch', rows: [{ joint: 1, register: 'TIMEOUT', expected: 2000, observed: 0, status: 'mismatch' }] }); Object.assign(o.motor_settings.watermark, { last_mismatch_uptime_ms: healthy - 10, first_seen_uptime_ms: healthy - 10 }); };
       await sleep(300); link.patch = queued; await sleep(300);
-      assert.equal(await page.evaluate(() => [MSR.refusal.resolved, $('ms-title').textContent].join()), 'false,' + EN.l1);
+      assert.equal(await page.evaluate(() => [!msRefusal(), $('ms-title').textContent].join()), 'false,' + EN.l1);
       pass('queued older mismatch and readback telemetry do not clear a newer refusal');
       await page.evaluate(() => msResetScope()); link.patch = link.atRest(); await sleep(200); await noteRefusal();
       link.hook = (c) => (isRestore(c) ? { delayMs: 600, ...restoreOk(link, c) } : null);
       await page.click('#ms-restore'); await page.click('#ms-confirm-ok');
       await sleep(150); await page.evaluate((r) => msNoteRefusal(r), refusal()); // a newer Enable refusal while Restore is pending
       await sleep(1000); // the ack arrived; its receipt is obsolete next to the newer refusal
-      assert.equal(await page.evaluate(() => [MSR.refusal.resolved, MSR.op, $('ms-banner').hidden, $('ms-title').textContent].join()), 'false,,false,' + EN.l1);
+      assert.equal(await page.evaluate(() => [!msRefusal(), msOp(), $('ms-banner').hidden, $('ms-title').textContent, $('ms-title').dataset.incident === String(msRefusal().id)].join()), 'false,,false,' + EN.l1 + ',true');
       pass('a refusal noted while Restore is pending is not marked resolved by its receipt');
       await page.evaluate(() => msResetScope());
       const mismatch = link.atRest();
@@ -725,20 +742,17 @@ async function main() {
       pass('partial Restore result survives the epoch advance of its own fault latch and the Clear fault, until Retry');
       await page.evaluate(() => msResetScope());
       const typed = await page.evaluate(() => {
-        rpcError({ code: 'ENABLE_FAILED', message: 'unstamped', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
-        const unstamped = msJ7Fault();
-        rpcError({ code: 'ENABLE_FAILED', message: 'older', epoch_id: S.epoch - 1, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
-        const older = msJ7Fault();
-        rpcError({ code: 'CLEAR_FAULT_REJECTED', message: 'legacy', epoch_id: S.epoch, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
-        const legacy = msJ7Fault();
-        rpcError({ code: 'ENABLE_FAILED', message: 'J3', details: { ctrl_mode_readback_mismatch: { joint: 3, expected: 4, observed: 2 } } });
-        const nonJ7 = msJ7Fault();
-        rpcError({ code: 'ENABLE_FAILED', message: 'equal', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 4 } });
-        const equal = msJ7Fault();
-        rpcError({ code: 'ENABLE_FAILED', message: 'null', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: null } });
-        const nul = msJ7Fault();
-        rpcError({ code: 'ENABLE_FAILED', message: 'string', ctrl_mode_readback_mismatch: { joint: '7', expected: '4', observed: '2' } });
-        return { unstamped, older, legacy: legacy && legacy.joint, nonJ7, equal, nul, str: msJ7Fault() };
+        // Each reply alone through the ledger reducer (older entries retired first).
+        const one = (r) => { lgRetireAll(() => true, 'test'); msNoteRefusal(r); return msJ7Fault(); };
+        const unstamped = one({ code: 'ENABLE_FAILED', message: 'unstamped', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        const older = one({ code: 'ENABLE_FAILED', message: 'older', epoch_id: S.epoch - 1, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        const legacy = one({ code: 'CLEAR_FAULT_REJECTED', message: 'legacy', epoch_id: S.epoch, ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } });
+        const nonJ7 = one({ code: 'ENABLE_FAILED', message: 'J3', details: { ctrl_mode_readback_mismatch: { joint: 3, expected: 4, observed: 2 } } });
+        const equal = one({ code: 'ENABLE_FAILED', message: 'equal', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 4 } });
+        const nul = one({ code: 'ENABLE_FAILED', message: 'null', ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: null } });
+        const str = one({ code: 'ENABLE_FAILED', message: 'string', ctrl_mode_readback_mismatch: { joint: '7', expected: '4', observed: '2' } });
+        lgRetireAll(() => true, 'test');
+        return { unstamped, older, legacy: legacy && legacy.joint, nonJ7, equal, nul, str };
       });
       assert.deepEqual(typed, { unstamped: null, older: null, legacy: 7, nonJ7: null, equal: null, nul: null, str: null });
       pass('flattened legacy J7 evidence is typed; unstamped, older-epoch, non-J7, equal, null and string readbacks stay generic');
@@ -754,22 +768,24 @@ async function main() {
       const oldEpoch = await page.evaluate(() => S.epoch);
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', epoch_id: oldEpoch - 1, status: 409, code: 'MOTOR_TIMEOUT_UNSET', message: 'stale refusal', joints: ['J3'], expected: { J3: 2000 } } : null);
       await holdEnable(page); await sleep(200);
-      assert.equal(await page.evaluate(() => MSR.refusal), null, 'lower-epoch refusal must not mutate MSR');
+      assert.equal(await page.evaluate(() => msRefusal()), null, 'lower-epoch refusal must not create an incident');
       pass('lower-epoch refusal is rejected before the motor-settings parser');
       const currentBoot = await page.evaluate(() => S.bootId);
       const rebootId = currentBoot === '1111111111111111' ? '2222222222222222' : '1111111111111111';
       const rebootBase = link.patch || link.atRest(); link.patch = (o) => { rebootBase(o); o.boot_id = rebootId; };
-      await page.evaluate(() => { MSR.op = { phase: 'done', ready: true }; MSR.refusal = { id: 99 }; S.ws.close(); });
-      await page.waitForFunction((id) => S.bootId === id && MSR.op === null && MSR.refusal === null, rebootId, { timeout: 15000 });
+      await page.evaluate((r) => { msNoteRefusal(r); if (!msRefusal()) throw new Error('refusal not recorded'); S.ws.close(); }, refusal());
+      await page.waitForFunction((id) => S.bootId === id && msOp() === null && msRefusal() === null, rebootId, { timeout: 15000 });
       pass('actual same-tab WS reconnect with a new armd boot clears retained receipts and refusals');
-      const generationCleared = await page.evaluate(() => {
-        const old = S.obs.motor_settings;
-        S.obs.motor_settings = { state: 'unknown', restore_gate: 'ready', watermark: { driver_generation: 1 } }; MSR.scope = msScope(); MSR.refusal = { id: 100 };
-        S.obs.motor_settings.watermark.driver_generation = 2; msIncident();
-        const cleared = MSR.refusal === null; S.obs.motor_settings = old; msResetScope(); return cleared;
-      });
-      assert.equal(generationCleared, true);
-      pass('driver-generation change clears old recovery evidence');
+      const generation = await page.evaluate((r) => {
+        const old = S.obs.motor_settings, gen = (g) => { S.obs.motor_settings = { state: 'unknown', restore_gate: 'ready', watermark: { driver_generation: g } }; };
+        msResetScope(); gen(1); msObserve(); msNoteRefusal(r);
+        delete S.obs.motor_settings; msObserve(); msObserve(); // frames without motor_settings carry no generation
+        const keptOnGap = !!msRefusal() && msIncident() && LEDGER.gen === 1;
+        gen(2); msObserve();
+        const cleared = msRefusal() === null; S.obs.motor_settings = old; msResetScope(); return { keptOnGap, cleared };
+      }, refusal());
+      assert.deepEqual(generation, { keptOnGap: true, cleared: true });
+      pass('a frame without motor_settings keeps the refusal; a driver-generation change retires it');
       await page.evaluate((r) => msNoteRefusal(r), refusal());
       link.patch = link.atRest();
       link.hook = (c) => (isRestore(c) ? { type: 'command_reject', status: 409, code: 'ARM_NOT_AT_RESTING_POSE', error: 'ARM_NOT_AT_RESTING_POSE', message: 'canonical rest evidence incomplete', restore_watermark: restoreWatermark(link, c) } : null);
@@ -798,7 +814,7 @@ async function main() {
       // the pending rest refusal (op.nextGate off_rest) yields to live settling samples: wait, no action, no drawer
       link.fail = { check: 'velocity', joint: 1 }; link.patch = link.atRest();
       await waitTxt(page, '#ms-why', 'J1 is moving. Wait until it stops; if it keeps moving, check that nothing is pushing the arm.');
-      assert.equal(await page.evaluate(() => MSR.op && MSR.op.nextGate), 'off_rest', 'the rest refusal is still pending');
+      assert.equal(await page.evaluate(() => msOp() && msOp().nextGate), 'off_rest', 'the rest refusal is still pending');
       assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, $('ms-drawer-open').hidden].join()), 'true,true');
       assert.equal(await txt(page, '#ms-result-h'), 'J1 is moving. Wait until it stops; if it keeps moving, check that nothing is pushing the arm.');
       await page.evaluate(() => msdOpen());
@@ -806,12 +822,14 @@ async function main() {
       await showBanner(page); await shot(page, 'en-390-settling-after-rest-refusal');
       link.fail = null; // settled at rest: armd's fresh in-envelope evidence retires the rest refusal
       await waitTxt(page, '#ms-retry', 'Retry');
-      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, MSR.op.nextGate].join()), 'true,');
+      assert.equal(await page.evaluate(() => [$('ms-gate-act').hidden, msOp().nextGate].join()), 'true,');
       pass('pending rest refusal + live settling: wait text, no Start recovery, no drawer; settling at rest offers Retry');
       await page.evaluate(() => { MSD.saved = null; MSD.open = false; $('msd').hidden = true; msResetScope(); });
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'joint 7 CTRL_MODE readback 2, expected 4', details: { ctrl_mode_readback_mismatch: { joint: 7, expected: 4, observed: 2 } } } : null);
       await holdEnable(page);
-      await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.')), null, { timeout: 5000 }).catch(async (e) => { console.error('toasts', await toasts(page), link.sent.slice(-3).map((c) => c.path + JSON.stringify(c.body))); throw e; });
+      // the typed J7 refusal opens the banner with the Gripper (J7) guidance; the banner owns it, so no toast
+      await waitTxt(page, '#ms-next', 'Clear the fault, then hold “Enable” to verify the Gripper (J7) settings.').catch(async (e) => { console.error('toasts', await toasts(page), link.sent.slice(-3).map((c) => c.path + JSON.stringify(c.body))); throw e; });
+      assert(!(await toasts(page)).some((x) => x.includes('Gripper') || x.includes('CTRL_MODE')), 'no J7 toast while the banner owns it');
       link.hook = (c) => (isEnable(c) ? { type: 'command_reject', status: 409, code: 'ENABLE_FAILED', error: 'ENABLE_FAILED', message: 'motor 3 did not confirm enable' } : null);
       await holdEnable(page);
       await page.waitForFunction(() => [...document.querySelectorAll('#toasts .toast')].some((x) => x.textContent.includes('motor 3 did not confirm enable') && !x.textContent.includes('Gripper')), null, { timeout: 5000 });
@@ -827,7 +845,7 @@ async function main() {
       await page.waitForFunction(() => S.obs && S.state === 'Idle', null, { timeout: 3000 });
       await sleep(2600); // the delayed reply has arrived
       assert.ok(link.sent.filter(isEnable).length > 0);
-      assert.deepEqual(await page.evaluate(() => [MSR.j7, msJ7Fault()]), [null, null], 'delayed older-epoch J7 refusal must not mutate MSR');
+      assert.deepEqual(await page.evaluate(() => [msJ7Entry(), msJ7Fault()]), [null, null], 'delayed older-epoch J7 refusal must not create an incident');
       assert.equal((await toasts(page)).slice(toastsBefore).some((x) => x.includes('Gripper (J7)')), false);
       pass('delayed J7 ctrl_mode mismatch stamped with the older epoch is dropped after an epoch advance');
       link.hook = null;
@@ -841,7 +859,7 @@ async function main() {
       assert.equal(await obsr.page.evaluate(() => document.getElementById('ms-banner').hidden), true, 'field absent, no refusal: no banner');
       // older armd: no observation.motor_settings; the WS refusal still opens L1, which explains and offers copy-details
       await obsr.page.waitForFunction(() => S.bootId && S.obs && S.obs.epoch_id === S.epoch, null, { timeout: 5000 }); // a boot change resets MSR
-      await obsr.page.evaluate((r) => rpcError(r), refusal());
+      await obsr.page.evaluate((r) => msNoteRefusal(r), refusal());
       await waitTxt(obsr.page, '#ms-title', EN.l1);
       await waitTxt(obsr.page, '#ms-why', 'This armd does not report motor settings');
       await waitTxt(obsr.page, '#ms-restore', 'Copy technical details');
@@ -876,7 +894,7 @@ async function main() {
       const restEpoch = await page.evaluate(() => S.epoch);
       let restReply = null;
       await page.route('**/api/v1/msr_probe', (r) => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify(restReply) }));
-      const probe = (reply) => { restReply = reply; return page.evaluate(async () => { msResetScope(); try { await api('/api/v1/msr_probe', {}, { quiet: true }); } catch (_) {} return !!MSR.refusal; }); };
+      const probe = (reply) => { restReply = reply; return page.evaluate(async () => { msResetScope(); try { await api('/api/v1/msr_probe', {}, { quiet: true }); } catch (_) {} return !!msRefusal(); }); };
       assert.equal(await probe({ ...refusal(), epoch_id: restEpoch - 1 }), false, 'older-epoch REST refusal dropped');
       assert.equal(await probe(refusal()), false, 'REST refusal without epoch_id dropped');
       assert.equal(await probe({ ...refusal(), epoch_id: restEpoch }), true, 'current-epoch REST refusal recorded');

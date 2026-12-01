@@ -1028,6 +1028,7 @@ async function loadOwnerDiagnostics() {
         owner_reason: typeof d.owner_reason === 'string' ? d.owner_reason : '',
         alias_reason: d.alias_reason,
         startup_notice: d.startup_notice,
+        feetech_qualification: d.feetech_qualification === true,
         start_state: d.start_state,
         safe_hold_reason: d.safe_hold_reason,
         detached_safe_hold: !!d.detached_safe_hold,
@@ -1066,6 +1067,8 @@ function renderOwnerStatus() {
   const banner = $('owner-banner');
   const aliasNotice = $('owner-alias-notice');
   const adapterNotice = $('owner-adapter-notice');
+  const qualification = $('feetech-qualification-notice');
+  if (qualification) qualification.hidden = !(S.obs?.feetech_qualification === true || S.ownerDiag?.feetech_qualification === true);
   if (aliasNotice) aliasNotice.hidden = S.ownerDiag?.alias_reason !== 'saved_legacy';
   if (adapterNotice) adapterNotice.hidden = !S.ownerDiag?.startup_notice;
   const { owner, reason, detachedSafeHold } = effectiveOwnerState();
@@ -1174,12 +1177,12 @@ async function loadSchema() {
     const sc = await api('/api/v1/observation/schema', undefined, { quiet: true, method: 'GET' });
     if (seq !== schemaLoadSeq) return;
     const oldProfile = S.profileId;
-    const oldClosed = CFG.gripClosed;
-    const oldOpen = CFG.gripOpen;
+    const desc = armUiFromSchema(sc), armChanged = armUiInstall(desc);
+    if (!desc.valid) return; // motion stays disabled; Stop does not need the descriptor
     if (sc) {
       S.profileId = sc.profile_id || null;
       S.armDof = sc.arm_dof || (sc.dof ? (sc.dof === 7 ? 6 : sc.dof - 1) : 6);
-      S.gripperJoint = Number.isInteger(sc.gripper_joint) ? sc.gripper_joint : (sc.dof ? sc.dof - 1 : 6);
+      S.gripperJoint = desc.jaw ? desc.jaw.index : null;
       S.orientationDof = sc.orientation_dof != null ? sc.orientation_dof : (S.armDof >= 6 ? 3 : 2);
       S.jointNames = sc.joint_names || null;
       S.caps = sc.capabilities || {};
@@ -1206,14 +1209,6 @@ async function loadSchema() {
       S.rest = Array.isArray(sc.resting_pose?.positions) ? sc.resting_pose.positions : S.home;
       S.restTol = Array.isArray(sc.resting_pose?.position_tolerances) ? sc.resting_pose.position_tolerances : null;
       S.restMaxDev = Number.isFinite(sc.resting_pose?.max_total_deviation) ? sc.resting_pose.max_total_deviation : null;
-      if (sc.gripper_policy && Number.isFinite(sc.gripper_policy.closed_rad) && Number.isFinite(sc.gripper_policy.open_rad)) {
-        CFG.gripClosed = sc.gripper_policy.closed_rad;
-        CFG.gripOpen = sc.gripper_policy.open_rad;
-        if (oldClosed !== CFG.gripClosed || oldOpen !== CFG.gripOpen) {
-          S.grip = null;
-          PCARD.key = '';
-        }
-      }
       if (sc.workspace && Number.isFinite(sc.workspace.max_reach_m)) {
         CFG.cart.reachMax = sc.workspace.max_reach_m;
         const rmaxEl = $('c-rmax');
@@ -1232,12 +1227,9 @@ async function loadSchema() {
       if (S.obs && !isCompleteObservation(S.obs)) { S.obs = null; S.wsObsSeen = false; S.obsWs = null; }
       // mirror the server's Cartesian floor so the cockpit stops at the same height
       if (sc.workspace && Number.isFinite(sc.workspace.floor_z_m)) CFG.cart.zMin = sc.workspace.floor_z_m;
-      GRIP = Number.isInteger(sc.gripper_joint) ? sc.gripper_joint : S.dof - 1;
-      S.hold = Array.from({ length: S.dof }, () => [0, 0]);
       // S.dof defaults to 7, so the 7-DOF text variant is set on every schema load, not only on a DOF change.
       const variant = S.dof === 7 ? '@7' : '';
-      document.querySelectorAll('.kb-dof7').forEach((el) => { el.hidden = S.dof !== 7; });
-      if (oldDof !== S.dof || oldProfile !== S.profileId || variant !== I18N_VARIANT) {
+      if (armChanged || oldDof !== S.dof || oldProfile !== S.profileId || variant !== I18N_VARIANT) {
         I18N_VARIANT = variant;
         renderJogRows();
         renderGripCol();
@@ -1256,6 +1248,7 @@ async function loadSchema() {
       applyFrame();
     }
   } catch (_) {
+    if (seq === schemaLoadSeq) armUiInstall(armUiInvalid('unavailable')); // a failed refresh drops held inputs and targets
     if (seq === schemaLoadSeq && !schemaRetryTimer) {
       schemaRetryTimer = setTimeout(() => { schemaRetryTimer = null; loadSchema(); }, 3000);
     }
@@ -1286,7 +1279,8 @@ function faultText() {
   if (c === 'ENABLE_FAILED') { const js = faultJoints(S.fault); if (js.length) title = t('fc.ENABLE_FAILED.joints', { j: js.map((j) => 'J' + j).join(', ') }); }
   const j7 = c === 'ENABLE_FAILED' && msJ7Fault();
   if (j7) title += LANG === 'zh' ? `（J${j7.joint} CTRL_MODE ${j7.observed}，应为 ${j7.expected}）` : ` (J${j7.joint} CTRL_MODE ${j7.observed}, expected ${j7.expected})`;
-  return { title, todo: t('fc.' + c + '.do'), j7: !!j7 };
+  const guided = c === 'GRIPPER_POSITION_WRAPPED' || c === 'SERVO_NO_BRAKE';
+  return { title, todo: t('fc.' + c + '.do'), j7: !!j7, guided };
 }
 function reportedMotorErrors() {
   const errs = S.obs && Array.isArray(S.obs.motor_errors) ? S.obs.motor_errors : [];
@@ -1315,12 +1309,13 @@ function mitFaultKey() {
   return errs.length ? 'motor:' + errs.map((e) => `${e.joint}:${e.code}`).join(',') : '';
 }
 function lockReason() {
+  if (!ARM.valid) return t('armui.invalid');
   if (!isLive()) return t('lock.offline');
   if (!obsFresh()) return t('lease.checking');
   const other = leaseOther();
   if (other != null) return t('lock.observer_who', { who: leaseHolderDetail(other) });
   if (S.state === 'EStop') return t('lock.estop');
-  if (S.state === 'Fault') { const ft = faultText(); return ft ? t('lock.fault_coded', ft) : t('lock.fault'); }
+  if (S.state === 'Fault') { const ft = faultText(); return ft ? t(ft.guided ? 'fm.guided_fault' : 'lock.fault_coded', ft) : t('lock.fault'); }
   if (isOperational() && colHold()) return t('lock.col_hold');
   if (hasCarriedOverMotorErrors()) return t('lock.motor_err', { d: motorErrorSummary() });
   return t('lock.disabled');

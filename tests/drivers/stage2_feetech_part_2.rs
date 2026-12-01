@@ -164,6 +164,7 @@ fn test_feetech_partial_fault_disables_only_faulted_and_detects_partial_enable()
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(arm_joints, 2, [0.0; armd::rt_core::mailbox::MAX_DOF], 0.05));
 
     let mut rx_fb = Vec::new();
     for &id in &[1u8, 2u8] {
@@ -612,6 +613,7 @@ fn test_feetech_partial_enable_holding_preservation() {
         rest_positions,
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(arm_joints, 2, rest_positions, 0.05));
 
     // 1. Simulate joint feedback so driver has valid feedback for both servos
     let pos_1 = 2048u16.to_le_bytes(); // 0 rad
@@ -857,6 +859,7 @@ fn test_feetech_missing_rollback_readback_leaves_state_unknown() {
         rest_positions: [0.0; armd::rt_core::mailbox::MAX_DOF],
         rest_pose_tolerance_rad: 0.05,
     });
+    driver.set_rest_envelope(matching_rest_envelope(arm_joints, 2, [0.0; armd::rt_core::mailbox::MAX_DOF], 0.05));
 
     // Provide feedback first
     let mut rx_fb = Vec::new();

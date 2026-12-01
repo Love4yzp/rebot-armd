@@ -106,6 +106,10 @@ async fn faults_list_every_code_with_its_recovery() {
     let by_code = |c: &str| faults.iter().find(|f| f["code"] == c).unwrap().clone();
     assert_eq!(by_code("WATCHDOG_TIMEOUT")["recoverable"], true);
     assert_eq!(by_code("FOLLOWING_ERROR")["recoverable"], false);
+    let wrapped = by_code("GRIPPER_POSITION_WRAPPED");
+    assert_eq!(wrapped["recovery"], json!(["close_gripper_with_torque_off", "cycle_motor_power", "clear_fault"]));
+    assert!(wrapped["message"]["en"].as_str().unwrap().contains("close the gripper by hand"));
+    assert!(wrapped["message"]["zh"].as_str().unwrap().contains("手动合上夹爪"));
     assert_eq!(by_code("THERMAL_TRIP")["recovery"], json!(["wait_cooldown", "clear_fault", "torque_on"]));
     // Each faulting stop's clear steps are those of its fault code.
     for s in d["stops"].as_array().unwrap().iter().filter(|s| !s["fault_code"].is_null()) {

@@ -8,6 +8,8 @@
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_whole_release_and_wake_zero_alloc_lock_stalled_consumers_gravity_mit() {
+    // Boxed: the merged observation/torque state made this future overflow the 2 MiB test-thread stack.
+    Box::pin(async move {
     let mut cfg = mit_config_j4();
     let rest = rest_pose_of(&cfg);
     let qual = valid_mit_qualification_j4(&cfg);
@@ -1063,6 +1065,8 @@ async fn executor_whole_release_and_wake_zero_alloc_lock_stalled_consumers_gravi
             stop_jh.await.unwrap();
         }
     }
+    })
+    .await
 }
 
 // ============================================================================

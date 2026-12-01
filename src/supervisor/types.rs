@@ -566,6 +566,7 @@ pub(super) fn sync_action_obs(
 /// without allocating or re-reading the bus.
 #[derive(Debug, Default)]
 pub(crate) struct PendingRxPoll {
+    pub feetech_schedule: Option<crate::driver::rt_contract::ReleaseSchedule>,
     pub active: bool,
     pub invalid_feedback: bool,
     pub driver_torque_lost: bool,

@@ -1,5 +1,7 @@
 use super::*;
-use crate::driver::rt_contract::{TorqueEvidence, TorqueReg};
+use crate::driver::rt_contract::{
+    AxisIsolationState, AxisPositionInhibit, RtAdmissionMetrics, TorqueEvidence, TorqueReg,
+};
 use crate::driver::RestPoseGateStatus;
 use std::cell::UnsafeCell;
 use std::sync::atomic::AtomicUsize;
@@ -19,6 +21,12 @@ pub(crate) struct SafeHoldSample {
     pub torque: [TorqueEvidence; MAX_DOF],
     pub feedback_valid: bool,
     pub held_mask: u64,
+    pub inhibited_mask: u64,
+    pub isolated_mask: u64,
+    pub holding_unconfirmed: bool,
+    pub inhibits: [Option<AxisPositionInhibit>; MAX_DOF],
+    pub isolated: [Option<AxisIsolationState>; MAX_DOF],
+    pub admission_metrics: Option<RtAdmissionMetrics>,
     pub thermal: bool,
     pub thermal_disable_confirmed: bool,
     pub bus_loss: bool,
@@ -29,6 +37,18 @@ pub(crate) struct SafeHoldSample {
     pub rest_pose_gate: Option<RestPoseGateStatus>,
     pub release_refusal: Option<OperatorReleaseStatus>,
     pub rest_valid_until: Option<Instant>,
+}
+
+impl SafeHoldControl {
+    #[inline]
+    pub fn inhibited_axis_mask(&self) -> u64 {
+        self.inhibited_axis_mask.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn isolated_axis_mask(&self) -> u64 {
+        self.isolated_axis_mask.load(Ordering::Acquire)
+    }
 }
 
 impl SafeHoldSample {
@@ -171,6 +191,8 @@ impl SafeHoldBuffers {
         let mut ages = [None; MAX_DOF];
         let mut sequences = [0; MAX_DOF];
         let mut torque = [TorqueEvidence::UNKNOWN; MAX_DOF];
+        let mut inhibits = [None; MAX_DOF];
+        let mut isolated = [None; MAX_DOF];
         if rx_ok {
             for (axis, state) in self.rx_states.iter().take(dof).enumerate() {
                 states[axis] = *state;
@@ -183,8 +205,17 @@ impl SafeHoldBuffers {
                 *dst = *src;
             }
         }
+        let (mut inhibited_mask, mut isolated_mask, admission_metrics) =
+            (ctrl.inhibited_axis_mask(), ctrl.isolated_axis_mask(), None);
+        let mut admission_metrics = admission_metrics;
         if let Some(ext) = drv.rt_ext() {
             ext.torque_evidence_into(&mut torque[..dof]);
+            ext.position_inhibits_into(&mut inhibits[..dof]);
+            ext.isolated_axes_into(&mut isolated[..dof]);
+            let all = if dof >= 64 { u64::MAX } else { (1u64 << dof) - 1 };
+            inhibited_mask |= ext.position_inhibit_mask() & all;
+            isolated_mask |= ext.isolated_axis_mask() & all;
+            admission_metrics = ext.rt_admission_metrics();
         }
         let capabilities = drv.capabilities();
         let loads = if rx_ok
@@ -218,6 +249,12 @@ impl SafeHoldBuffers {
                     .all(|age| age.is_some_and(|a| a <= STOPPED_DISABLE_FEEDBACK_MAX_AGE))
                 && states[..dof].iter().all(|state| state.position.is_finite()),
             held_mask: ((1u64 << dof) - 1) & !ctrl.unheld_axis_mask(),
+            inhibited_mask,
+            isolated_mask,
+            holding_unconfirmed: ctrl.holding_unconfirmed() || inhibited_mask != 0 || isolated_mask != 0,
+            inhibits,
+            isolated,
+            admission_metrics,
             thermal: ctrl.thermal_tripped(),
             thermal_disable_confirmed,
             bus_loss: ctrl.bus_loss_latched(),

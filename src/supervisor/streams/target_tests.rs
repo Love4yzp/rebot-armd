@@ -731,6 +731,8 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
             phase: crate::supervisor::driver_transitions::EnableReducerPhase::Enable,
             was_torqued: false,
             prev_gripper_cmd: None,
+            before_enable: (fx.core.enable_lifecycle, fx.core.torque_intent),
+            start_stop_gen: fx.core.current_stop_gen(),
             authority: Some(EnableAuthority {
                 lease_generation: g1,
                 owner_conn_id: 1,
@@ -738,8 +740,7 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
                 admission_request_id: 0,
                 stop_gen: 0,
             }),
-            budgeted: true,
-            mit_qualified: false,
+            budgeted: true, mit_qualified: false, recovery_inhibit_mask: 0,
         },
     ));
 

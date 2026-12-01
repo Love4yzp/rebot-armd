@@ -111,6 +111,7 @@ impl SupervisorInner {
             detached_cancel_restore_intent: None,
             last_tick_torque_ws_direction: None,
             enable_lifecycle: driver_transitions::EnableLifecycle::Disarmed,
+            startup_gripper_feedback_pending: false,
             torque_intent: driver_transitions::TorqueIntent::Off,
             process_exit_authorized: false,
             control_release_seq: 0,
@@ -119,12 +120,13 @@ impl SupervisorInner {
             torque_shadow,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_enable_op_id: 0,
-            measured_hold: driver_transitions::MeasuredHoldTracker::new(dof),
+            measured_hold: Box::new(driver_transitions::MeasuredHoldTracker::new(dof)),
             owner_driver_snapshot: driver_transitions::OwnerDriverSnapshot::new(dof),
             background_disable_retry: None,
             last_disable_attempt: None,
             active_disable_kind: None,
             active_disable_client_park: None,
+            requested_disable: driver_transitions::RequestedDisableOwnerState::new(),
             last_stopped_torque_off_refusal: None,
             last_reported_torque_loss_warn: None,
             reported_torque_loss_count: 0,
@@ -387,6 +389,7 @@ impl SupervisorInner {
             tool_commissioning_confirmed_at: None,
             tool_commissioning_revision: 1,
             pending_rx_poll: PendingRxPoll::default(),
+            feetech_motion_baseline: None,
             active_tx_cutoff: None,
             stop_requests: None,
             detached: false,
@@ -580,8 +583,7 @@ impl SupervisorInner {
         let mut fenced_any = false;
         let atomic_fenced = self.atomic_fenced_lease_gen.load(Ordering::SeqCst);
         if atomic_fenced > self.fenced_lease_generation {
-            let stop_client_motion =
-                self.watchdog_park.is_none() && !self.pending_normal_unload;
+            let stop_client_motion = !self.lease_loss_preserves_park();
             self.fence_displaced_lease_generation(atomic_fenced, stop_client_motion);
             fenced_any = true;
         }
@@ -592,8 +594,7 @@ impl SupervisorInner {
             (conn_closed || gen_fenced).then_some((a.generation, conn_closed))
         });
         if let Some((gen, conn_closed)) = closed_active {
-            let stop_client_motion =
-                self.watchdog_park.is_none() && !self.pending_normal_unload;
+            let stop_client_motion = !self.lease_loss_preserves_park();
             self.fence_displaced_lease_generation(gen, stop_client_motion);
             if conn_closed {
                 let cid = self.active_lease_conn_id;
@@ -633,18 +634,17 @@ impl SupervisorInner {
                 if self.gripper_stream_lease == Some(expired_gen) {
                     self.end_gripper_stream();
                 }
-                if self.watchdog_park.is_none() && !self.pending_normal_unload {
+                if !self.lease_loss_preserves_park() {
                     self.stop_motion();
                 }
             } else {
-                let stop_client_motion =
-                    self.watchdog_park.is_none() && !self.pending_normal_unload;
+                let stop_client_motion = !self.lease_loss_preserves_park();
                 self.fence_displaced_lease_generation(expired_gen, stop_client_motion);
             }
             fenced_any = true;
         }
         if self.pending_disconnect_hold.load(Ordering::SeqCst) > 0 {
-            if self.watchdog_park.is_none() && !self.pending_normal_unload {
+            if !self.lease_loss_preserves_park() {
                 self.stop_motion();
                 self.core.revoke_stream();
             }
@@ -666,6 +666,12 @@ impl SupervisorInner {
             }
         }
         fenced_any
+    }
+
+    /// An installed park can finish unloading with no client lease. A park waiting to
+    /// rearm or install its trajectory still requires the original lease.
+    pub(crate) fn lease_loss_preserves_park(&self) -> bool {
+        self.pending_normal_unload || self.watchdog_park.is_some() || self.park_disable_in_flight()
     }
 
     /// Prunes any expired, cancelled, disconnected, lease-fenced, epoch/stop-diverged, or
@@ -1038,7 +1044,12 @@ impl SupervisorInner {
         if self.gripper_stream_lease == Some(displaced_gen) {
             self.end_gripper_stream();
         }
-        if self.action_lease_generation == Some(displaced_gen) {
+        if self.action_lease_generation == Some(displaced_gen)
+            && !self.pending_deferred_done.as_ref().is_some_and(|done| {
+                matches!(done.target, DeferredCompletionTarget::ParkRelease(phase)
+                    if self.pending_normal_unload && self.park_release == Some(phase))
+            })
+        {
             self.pending_deferred_done = None;
         }
         self.sync_lease_gen_mirror();

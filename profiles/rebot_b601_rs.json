@@ -162,5 +162,12 @@
         0.035
       ]
     ]
+  },
+  "ui": {
+    "cartesian": "joint_only",
+    "model": {
+      "urdf": "ReBot_Arm_RS.urdf", "mesh_manifest": "b601rs_meshes/manifest.json",
+      "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"], "tip_link": "gripper_end"
+    }
   }
 }

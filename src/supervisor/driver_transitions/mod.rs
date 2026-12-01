@@ -16,11 +16,15 @@ mod enable_poll;
 mod torque_off_gate;
 mod legacy_torque;
 mod park_disable;
+mod requested_disable_ctx;
 mod service_transition;
 mod clear_fault_legacy;
 mod clear_fault_support;
 mod clear_fault_executor;
 mod panic_disable;
+pub(crate) use requested_disable_ctx::{
+    with_requested_disable_context, RequestedDisableContextGuard, RequestedDisableOwnerState,
+};
 
 /// Interval between service polls in bounded panic-disable teardown.
 pub const PANIC_DISABLE_SERVICE: Duration = Duration::from_millis(2);
@@ -490,7 +494,7 @@ pub const UNVERIFIED_MODE_READBACK_TIMEOUT: Duration = Duration::from_millis(200
 /// a counted warning and latching a non-recoverable [`FaultCode::HardwareFault`].
 pub const STOPPED_HOLD_CONTENTION_ESCALATE_SKIPS: u32 = 25;
 
-/// Inline per-joint measured-position hold state (0 heap allocations on RT).
+/// Per-joint measured-position hold state allocated at supervisor setup.
 #[derive(Debug, Clone, Copy)]
 pub struct MeasuredHoldTracker {
     /// Fixed captured target position per joint while feedback stays fresh (<= 100 ms).
@@ -520,6 +524,7 @@ pub struct MeasuredHoldTracker {
     pub enable_failed_cause: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
     /// Joint mask for the current request's zero-frame `MOTOR_NO_REPLY` witness.
     pub(super) pending_motor_no_reply: Option<u32>,
+    pub(super) pending_feetech_limit_refusal: Option<crate::model::FeetechLimitRefusal>,
     /// Fixed-size zero-alloc slot for a typed `CtrlModeReadbackMismatch` witness on `ENABLE_FAILED`.
     pub pending_ctrl_mode_mismatch: Option<crate::driver::CtrlModeReadbackMismatchInfo>,
     /// Consecutive stopped-hold TX ticks skipped due to `driver.try_lock()` contention.
@@ -543,6 +548,7 @@ impl MeasuredHoldTracker {
             joint_status: [crate::driver::JointHoldStatus::SkippedOff; crate::rt_core::mailbox::MAX_DOF],
             enable_failed_cause: crate::safety::BoundedText::empty(),
             pending_motor_no_reply: None,
+            pending_feetech_limit_refusal: None,
             pending_ctrl_mode_mismatch: None,
             consecutive_lock_contended: 0,
             lock_contended_escalated: false,
@@ -562,6 +568,7 @@ impl MeasuredHoldTracker {
         self.joint_status.fill(crate::driver::JointHoldStatus::SkippedOff);
         self.enable_failed_cause = crate::safety::BoundedText::empty();
         self.pending_motor_no_reply = None;
+        self.pending_feetech_limit_refusal = None;
         self.pending_ctrl_mode_mismatch = None;
         self.consecutive_lock_contended = 0;
         self.lock_contended_escalated = false;
@@ -727,7 +734,7 @@ pub enum DisableOrigin {
         slot: u8,
         deadline: Instant,
     },
-    /// Legacy WS disable whose waiter timed out or was detached on owner handoff.
+    /// Owner-side disable with no waiting client, including a detached legacy WS disable.
     /// Carries `deadline: Some(dl)` while undispatched so an expired undispatched request aborts
     /// cleanly under a single driver lock; `deadline: None` once frames are dispatched or protective.
     Detached { deadline: Option<Instant> },
@@ -1037,21 +1044,22 @@ pub enum EnableReducerPhase {
     Cancelling,
 }
 
-/// State of the single enable transition reducer shared by blocking `set_torque(true)`, RT
-/// `begin_enable_torque_transition` / `service_torque_transition`, and park `holding_after_clear`
-/// rearm (`EnableOrigin::ParkRearm`).
+/// State of the single enable transition reducer shared by `set_torque(true)`, RT transitions, and park rearm.
 #[derive(Debug, Clone, Copy)]
 pub struct EnableReducer {
     pub origin: EnableOrigin,
     pub phase: EnableReducerPhase,
     pub was_torqued: bool,
     pub prev_gripper_cmd: Option<f32>,
+    pub(crate) before_enable: (EnableLifecycle, TorqueIntent),
+    pub(crate) start_stop_gen: u64,
     pub authority: Option<EnableAuthority>,
     pub budgeted: bool,
     /// True iff this exact enable admission passed MIT qualification (sync `mit_gate` on legacy
-    /// or admission-bound `MitGateProof` consumed on RT executor). Only this reducer's successful
-    /// arming may set `mit.armed_ok`.
+    /// or admission-bound `MitGateProof` consumed on RT executor).
     pub mit_qualified: bool,
+    /// Non-zero when this enable is an explicit whole-arm recovery of inhibited axes.
+    pub recovery_inhibit_mask: u64,
 }
 
 /// Result of one step of the unified enable reducer (stack-only, 0 heap allocs on RT).
@@ -1214,13 +1222,10 @@ impl SupervisorInner {
         if refused && !committed_partial {
             self.disable_pending = false;
             self.active_disable_kind = None;
+            self.requested_disable.clear();
             self.last_disable_attempt = None;
             self.background_disable_retry = None;
-            if self.torque_off_stopped() {
-                // Non-blocking refresh of refusal details so refusal handling never stalls on a
-                // contended driver mutex under `SupervisorLock::write()` or `armd-control`.
-                let _ = self.eval_stopped_torque_off_nonblocking();
-            }
+            if self.torque_off_stopped() { let _ = self.eval_stopped_torque_off_nonblocking(); }
         }
         let already_stopped = self.torque_off_stopped();
         let detail = (!already_stopped && !refused).then(|| {
@@ -1229,15 +1234,10 @@ impl SupervisorInner {
                 e.write_bounded(buf);
             })
         });
-        let code = crate::driver::handshake::rt_progress(false, Err(e))
-            .err()
-            .unwrap_or("HARDWARE_FAULT");
-        if let Some(detail) = detail {
-            self.safety.latch(crate::safety::FaultKind::Other, detail);
-        }
+        let code = crate::driver::handshake::rt_progress(false, Err(e)).err().unwrap_or("HARDWARE_FAULT");
+        if let Some(detail) = detail { self.safety.latch(crate::safety::FaultKind::Other, detail); }
         code
     }
-
 }
 
 fn clear_fault_driver_error(e: &crate::driver::ArmDriverError) -> crate::safety::ClearFaultDriverError {

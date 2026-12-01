@@ -245,6 +245,22 @@ fn feetech_6dof_config() -> ArmConfig {
     cfg
 }
 
+fn set_feetech_rest_gate(driver: &mut dyn ArmDriver, gate: armd::driver::StoppedDisableGate) {
+    let mut cfg = feetech_6dof_config();
+    let policy = cfg.resting_pose.as_mut().unwrap();
+    policy.support_load_limits = gate.arm_joints[..gate.arm_joints_len]
+        .iter()
+        .map(|&axis| (axis, 0.25))
+        .collect();
+    let mut envelope = armd::driver::RestPoseEnvelope::from_config(&cfg);
+    envelope.arm_joints = gate.arm_joints;
+    envelope.arm_joints_len = gate.arm_joints_len;
+    envelope.rest_positions = gate.rest_positions;
+    envelope.position_tolerances.fill(gate.rest_pose_tolerance_rad);
+    driver.set_rest_envelope(envelope);
+    driver.set_stopped_disable_gate(gate);
+}
+
 /// Helper: build raw Feetech SYNC_READ feedback responses for 6 servos at `steps_per_servo`.
 fn feetech_feedback_bytes(servo_ids: &[u8], steps_per_servo: &[u16]) -> Vec<u8> {
     let mut rx = Vec::new();

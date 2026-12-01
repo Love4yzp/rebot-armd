@@ -96,6 +96,8 @@ pub struct SafeHoldControl {
     holding_unconfirmed: AtomicBool,
     startup_worker_overdue: AtomicBool,
     unheld_axis_mask: AtomicU64,
+    inhibited_axis_mask: AtomicU64,
+    isolated_axis_mask: AtomicU64,
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
     startup_unqualified: AtomicBool,
@@ -147,6 +149,8 @@ impl SafeHoldControl {
             holding_unconfirmed: AtomicBool::new(false),
             startup_worker_overdue: AtomicBool::new(false),
             unheld_axis_mask: AtomicU64::new(0),
+            inhibited_axis_mask: AtomicU64::new(0),
+            isolated_axis_mask: AtomicU64::new(0),
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
             startup_unqualified: AtomicBool::new(false),
@@ -972,130 +976,94 @@ impl SafeHoldBuffers {
         let mut sent_arm_hold_mask = 0u64;
         let mut stale_hold_mask = 0u64;
         let mut unverified_mask = 0u64;
-        // A required arm axis whose hold frame failed/deferred (write error or unheld/queued).
+        let mut inhibited_mask = drv.rt_ext().map_or(0, |e| e.position_inhibit_mask()) & all_axes;
+        let isolated_mask = drv.rt_ext().map_or(0, |e| e.isolated_axis_mask()) & all_axes;
         let mut hold_tx_failed = false;
         let mut hold_outcome_incomplete = false;
         let mut estop_hold_sent = false;
         let mut stopped_this_release = false;
         if hold_mask != 0 || (release_affected == 0 && self.gripper_is_pos_force && self.startup_hold_mask.is_none()) {
             let before_hold = drv.release_budget_consumed();
-            // Retire normal-owner requests. Detached E-stop receipts are published
-            // only after the captured generation has a confirmed hold output.
             stopped_this_release |= self.acknowledge_stops_for_safe_hold();
             drv.pos_force_mut().set_pending_pos_force_hold_hint(true);
             let hold_res = drv.write_measured_hold_masked(hold_mask, &self.hold_targets[..dof]);
             hold_tx_failed = hold_res.is_err();
             if let Ok(report) = hold_res {
-                let outcome_complete =
-                    matches!(report.outcome, crate::driver::TxBatchOutcome::Complete);
-                if !outcome_complete {
-                    hold_outcome_incomplete = true;
-                }
-                if report.sent_any {
-                    ctrl.hold_tx_count.fetch_add(1, Ordering::Release);
-                }
+                let outcome_complete = matches!(report.outcome, crate::driver::TxBatchOutcome::Complete);
+                if !outcome_complete { hold_outcome_incomplete = true; }
+                if report.sent_any { ctrl.hold_tx_count.fetch_add(1, Ordering::Release); }
                 for j in 0..dof.min(report.dof) {
                     let is_j7 = self.gripper_index == Some(j);
-                    if startup_first_release
-                        && report.joint_status[j] == crate::driver::JointHoldStatus::UnheldNoFreshFeedback
-                    {
+                    if startup_first_release && report.joint_status[j] == crate::driver::JointHoldStatus::UnheldNoFreshFeedback {
                         startup_waiting_for_position |= hold_mask & (1u64 << j);
                     }
                     match report.joint_status[j] {
                         crate::driver::JointHoldStatus::Held => {
                             sent_hold_mask |= 1u64 << j;
-                            if !is_j7 {
-                                sent_arm_hold_mask |= 1u64 << j;
-                            }
+                            if !is_j7 { sent_arm_hold_mask |= 1u64 << j; }
                         }
                         crate::driver::JointHoldStatus::HeldStaleTarget => {
                             sent_hold_mask |= 1u64 << j;
                             stale_hold_mask |= 1u64 << j;
-                            if !is_j7 {
-                                sent_arm_hold_mask |= 1u64 << j;
-                            }
+                            if !is_j7 { sent_arm_hold_mask |= 1u64 << j; }
                         }
-                        crate::driver::JointHoldStatus::UnheldNoVerifiedMode if j < 64 => {
-                            unverified_mask |= 1u64 << j;
-                        }
+                        crate::driver::JointHoldStatus::UnheldNoVerifiedMode if j < 64 => { unverified_mask |= 1u64 << j; }
+                        crate::driver::JointHoldStatus::Inhibited if j < 64 => { inhibited_mask |= 1u64 << j; }
                         crate::driver::JointHoldStatus::UnheldTxFailed
                         | crate::driver::JointHoldStatus::UnheldNoFreshFeedback
                         | crate::driver::JointHoldStatus::Queued
-                            if j < 64 && !is_j7 && (arm_hold_mask & (1u64 << j)) != 0 =>
-                        {
-                            hold_tx_failed = true;
-                        }
+                            if j < 64 && !is_j7 && (arm_hold_mask & (1u64 << j)) != 0 => { hold_tx_failed = true; }
                         _ => {}
                     }
                 }
-                // A completed report must attest to an actual arm hold frame
-                // when the arm has axes apart from the gripper.
-                let held_relevant_axis = if has_arm_axes {
-                    sent_arm_hold_mask != 0
-                } else {
-                    sent_hold_mask != 0
-                };
+                let held_relevant_axis = if has_arm_axes { sent_arm_hold_mask != 0 } else { sent_hold_mask != 0 };
+                let partial_latch = inhibited_mask != 0 || isolated_mask != 0;
                 estop_hold_sent = report.sent_any
                     && outcome_complete
                     && held_relevant_axis
-                    && (unverified_mask & arm_hold_mask) == 0;
-                // Fallback only for minimal drivers that do not populate `joint_status` when the
-                // batch completed with frames transmitted; never mask a deferred/expired outcome.
-                if sent_hold_mask == 0 && report.sent_any && outcome_complete {
+                    && (unverified_mask & arm_hold_mask) == 0
+                    && !partial_latch;
+                if sent_hold_mask == 0 && report.sent_any && outcome_complete && !partial_latch {
                     sent_hold_mask = hold_mask;
                     sent_arm_hold_mask = arm_hold_mask;
                 }
                 if let Some(j7) = self.gripper_index {
                     if self.gripper_is_pos_force
                         && j7 < report.dof
-                        && matches!(
-                            report.joint_status[j7],
-                            crate::driver::JointHoldStatus::Held
-                                | crate::driver::JointHoldStatus::HeldStaleTarget
-                        )
+                        && matches!(report.joint_status[j7], crate::driver::JointHoldStatus::Held | crate::driver::JointHoldStatus::HeldStaleTarget)
                     {
                         ctrl.j7_tx_count.fetch_add(1, Ordering::Release);
                         sent_hold_mask |= 1u64 << j7;
-                        if report.joint_status[j7]
-                            == crate::driver::JointHoldStatus::HeldStaleTarget
-                        {
-                            stale_hold_mask |= 1u64 << j7;
-                        }
+                        if report.joint_status[j7] == crate::driver::JointHoldStatus::HeldStaleTarget { stale_hold_mask |= 1u64 << j7; }
                     }
                 }
             }
             if unverified_mask != 0 {
-                // Causally probe CTRL_MODE for any mode-uncertain joint (e.g. lost REG_WRITE ACK)
-                // so SAFE-HOLD can resume holding it in its verified mode without ever sending a
-                // guessed-mode frame or letting the 100 ms motor watchdog expire.
                 let _ = drv.joint_mode_mut().request_mode_readback_budgeted(unverified_mask);
             }
             let after_hold = drv.release_budget_consumed();
             ledger.charge_rx(after_hold.0.saturating_sub(before_hold.0), false);
             ledger.charge_tx(after_hold.1.saturating_sub(before_hold.1));
-            if let Some(ref mut sh) = shadow {
-                sh.drain_from_driver(drv);
-            }
+            if let Some(ref mut sh) = shadow { sh.drain_from_driver(drv); }
         }
-        let hold_coverage = if self.startup_hold_mask.is_some() {
+        inhibited_mask |= drv.rt_ext().map_or(0, |e| e.position_inhibit_mask()) & all_axes;
+        ctrl.inhibited_axis_mask.store(inhibited_mask, Ordering::Release);
+        ctrl.isolated_axis_mask.store(isolated_mask, Ordering::Release);
+        let hold_coverage = (if self.startup_hold_mask.is_some() {
             sent_hold_mask & !stale_hold_mask
         } else {
             sent_hold_mask
-        };
-        ctrl.unheld_axis_mask.store(((1u64 << dof) - 1) & !hold_coverage, Ordering::Release);
+        }) & !(inhibited_mask | isolated_mask);
+        ctrl.unheld_axis_mask.store(all_axes & !hold_coverage, Ordering::Release);
         let has_hold_evidence = if all_bus_fresh {
-            // Fresh feedback confirms holding only when:
-            // - no required axis lacks verified hold output (`UnheldNoVerifiedMode`),
-            // - no required arm axis failed/deferred (`hold_tx_failed`),
-            // - the hold batch outcome is `TxBatchOutcome::Complete` (not `Deferred`/`Expired`),
-            // - and non-J7 arm-axis continuity actually transmitted at least one arm frame
-            //   (J7 gripper traffic alone never confirms arm holding).
             let zero_arm_frames = has_arm_axes && sent_arm_hold_mask == 0;
             let unconfirmed = unverified_mask != 0
+                || inhibited_mask != 0
+                || isolated_mask != 0
                 || hold_tx_failed
                 || hold_outcome_incomplete
                 || zero_arm_frames
-                || (self.startup_hold_mask.is_some() && hold_coverage != (1u64 << dof) - 1);
+                || (self.startup_hold_mask.is_some() && hold_coverage != all_axes);
             ctrl.holding_unconfirmed.store(unconfirmed, Ordering::Release);
             !unconfirmed && sent_hold_mask != 0
         } else {

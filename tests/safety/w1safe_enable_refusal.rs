@@ -891,7 +891,8 @@ const ctx = {{
   performance: {{ now: () => 0 }},
   setTimeout, clearTimeout,
 }};
-vm.runInNewContext(coreSrc, ctx);
+vm.createContext(ctx);
+vm.runInContext(coreSrc, ctx);
 const r1 = ctx.rpcError({full});
 if (!r1.message.includes('joint_2=0') || !r1.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
   throw new Error('rpcError dropped new repair hint on full reply: ' + r1.message);
@@ -904,11 +905,18 @@ const r2 = ctx.rpcError({sep});
 if (!r2.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
   throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
 }}
-if (ctx.msRefusals.length !== 2 || ctx.msRefusals[0].code !== 'MOTOR_TIMEOUT_UNSET' || ctx.msRefusals[1].joints[0] !== 'joint_2') {{
-  throw new Error('rpcError did not forward both refusal inputs to msNoteRefusal: ' + JSON.stringify(ctx.msRefusals));
+// rpcError only formats; the incident ledger routes MOTOR_TIMEOUT_UNSET from either Enable control to the
+// motor-settings banner (no toast).
+if (ctx.msRefusals.length !== 0) throw new Error('rpcError must not record refusals itself: ' + JSON.stringify(ctx.msRefusals));
+for (const src of ['main', 'latch']) {{
+  const e = vm.runInContext(`lgInject(${{JSON.stringify(src)}}, ${{JSON.stringify({full})}})`, ctx);
+  const inc = vm.runInContext('LEDGER.entries.find((x) => x.id === ' + e.incident + ')', ctx);
+  if (!inc || inc.owner !== 'motor_settings' || inc.kind !== 'timeout' || inc.source_control !== src) {{
+    throw new Error('MOTOR_TIMEOUT_UNSET from ' + src + ' Enable is not owned by the motor-settings banner: ' + JSON.stringify(inc));
+  }}
 }}
 if (!safetySrc.includes('MOTOR_TIMEOUT_UNSET')) {{
-  throw new Error('safety.js must explicitly handle MOTOR_TIMEOUT_UNSET enable failure toast');
+  throw new Error('safety.js must document the MOTOR_TIMEOUT_UNSET enable failure routing');
 }}
 console.log('COCKPIT_M5_OK');
 "#,

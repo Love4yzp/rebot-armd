@@ -31,7 +31,8 @@ impl SupervisorInner {
         if !self.feedback_numeric_valid {
             return Err("table_z_from_tcp requires valid joint feedback");
         }
-        if self.driver.is_some() && !self.hardware_feedback_fresh(Duration::from_millis(250)) {
+        let max_age = Duration::from_millis(250);
+        if self.driver.is_some() && !(self.hardware_feedback_fresh(max_age) && self.feetech_native_fresh(max_age)) {
             return Err("table_z_from_tcp requires fresh joint feedback");
         }
         if self.active_trajectory.is_some()

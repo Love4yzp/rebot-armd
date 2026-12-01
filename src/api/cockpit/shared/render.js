@@ -70,17 +70,18 @@ function frame(ts) {
   const ctrl = pageHasControl();
   const torqued = !!(S.obs && S.obs.is_torqued);
   const act = v.map((x) => ctrl && x !== 0);
-  if (S.mode === 'cart' && ctrl && C.sending) { for (let i = 0; i < 4; i++) act[i] = true; act[GRIP] = Date.now() - S.gripCmdAt < 400; }
+  if (S.mode === 'cart' && ctrl && C.sending) { for (let i = 0; i < 4; i++) act[i] = true; if (ARM.jaw) act[GRIP] = Date.now() - S.gripCmdAt < 400; }
   poseTick(ts);
   drawOverlay();
   graspCheckInput(v);
   if (ts - lastUi < 60) return; // DOM updates at ~16 Hz
   lastUi = ts;
   renderGrasp();
+  renderPositionInhibit();
 
   const body = document.body;
   body.classList.toggle('offline', !live);
-  body.classList.toggle('locked', !op);
+  body.classList.toggle('locked', !op || !ARM.valid);
   body.classList.toggle('stopped', live && isStopped());
   syncControlInputsUi(ctrl);
   const cartHeld = Object.values(C.hold).some((h) => h[0] || h[1]);
@@ -120,6 +121,8 @@ function frame(ts) {
       : ['is-readonly', t('lease.readonly')];
     setCls(ls, 'lease-status ' + cls); setText($('lease-status-txt'), txt);
   }
+  const lst = $('lease-status-txt');
+  if (lst.title !== lst.textContent) lst.title = lst.textContent; // full text where the pill is ellipsized
   if (typeof toolsRenderRelease === 'function' && !$('sset').hidden) toolsRenderRelease();
   const showReleased = fresh && !leaseOp && S.leaseGeneration == null && S.leaseReleased != null;
   $('lease-released').hidden = !showReleased;
@@ -180,7 +183,7 @@ function frame(ts) {
         const near = f < 0.05 || f > 0.95;
         r.row.classList.toggle('near', live && near);
         // which UI direction pushes toward each limit
-        const sign = CFG.jogSign[i] ?? 1;
+        const sign = jogSignFor(i);
         const atMin = f < 0.03, atMax = f > 0.97;
         r.pos.classList.toggle('at-limit', live && (sign > 0 ? atMax : atMin));
         r.neg.classList.toggle('at-limit', live && (sign > 0 ? atMin : atMax));
@@ -189,7 +192,7 @@ function frame(ts) {
     r.row.classList.toggle('active', act[i]);
   });
   for (const d of padDirs) d.classList.toggle('hot', ctrl && Math.sign(v[Number(d.dataset.j)]) === Number(d.dataset.s));
-  if (S.mode === 'cart') renderCart(live, op, ctrl);
+  if (S.mode === 'cart') renderCart(live, op, ctrl); else renderIkStatus(live, op, ctrl);
 
   // video HUD
   const cam = $('cam-chip');
@@ -280,20 +283,24 @@ function frame(ts) {
   const fm = $('fault-msg');
   const msIssue = !$('ms-banner').hidden && !$('ms-banner').classList.contains('is-ok') ? t('ms.l1') : '';
   const showFault = live && (isStopped() || carriedErrs);
-  fm.classList.toggle('show', showFault || !!msIssue);
+  const piMsg = live && !showFault ? piShortText() : ''; // Feetech position latch: short form of the L1 banner
+  fm.classList.toggle('show', showFault || !!msIssue || !!piMsg);
+  fm.dataset.incident = showFault ? lgLive((e) => e.owner === 'fault' && e.kind === 'stopped').map((e) => e.id).join(' ') : '';
   if (showFault) {
     let txt, raw = '';
     if (isStopped()) {
       const ft = S.state === 'Fault' && faultText();
       raw = S.state === 'Fault' ? faultRawDetail() : '';
-      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t('fm.coded', ft) : t('fm.fault', { d: raw ? t('fm.fault.generic') : S.fault || t('unknown') });
+      txt = S.state === 'EStop' ? t('fm.estop') : ft && ft.j7 ? ft.title + '. ' + t('ms.j7.fault') : ft ? t(ft.guided ? 'fm.guided_fault' : 'fm.coded', ft) : t('fm.fault', { d: raw ? t('fm.fault.generic') : S.fault || t('unknown') });
     } else {
       txt = t(opLocked() ? 'fm.motor_err_op' : 'fm.motor_err', { d: motorErrorSummary() });
     }
     setText($('fault-msg-txt'), msIssue ? txt + ' · ' + msIssue : txt);
     fmSetDetails(raw);
-  } else if (msIssue) { setText($('fault-msg-txt'), '⚠️ ' + msIssue); fmSetDetails(''); }
-  else fmSetDetails('');
+  } else {
+    setText($('fault-msg-txt'), [piMsg, msIssue && '⚠️ ' + msIssue].filter(Boolean).join(' · '));
+    fmSetDetails('');
+  }
   renderCanStall(live);
 
   if (S.rec.active) {
@@ -362,11 +369,23 @@ function renderSimple(live, op, ctrl) {
   hint.classList.toggle('lock', !(live && op && bad));
 }
 
+// IK status lines of the Cartesian panel. Rendered every UI tick, also while the panel is hidden, so a
+// language switch never leaves text of the old language there.
+function renderIkStatus(live, op, ctrl, view = viewActive()) {
+  const bad = C.status !== 'ok' && C.status !== 'idle';
+  const badge = $('ik-badge');
+  setText(badge, !live ? 'IK --' : bad ? t('ik.blocked') : C.sending ? t('ik.stream', { hz: CFG.cart.hz }) : t('ik.ready'));
+  setCls(badge, 'sc-status-badge ' + (!live ? '' : bad ? 'is-warn' : C.sending ? 'is-info' : 'is-ok'));
+  const msg = $('ik-msg');
+  setText(msg, !live ? t('wait_telemetry') : bad ? ikText(C.msg) : !op ? t('cart.enable_first') : !ctrl ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : t('cart.following', { branch: view ? 'DLS' : (C.branch ?? '-'), tx: CFG.cart.tx === 'ws' ? t('cart.tx_ws') : t('cart.tx_rest') }));
+  msg.classList.toggle('bad', bad);
+  setText($('ik-us'), C.solveUs == null ? '' : 'IK ' + (C.solveUs < 1 ? C.solveUs.toFixed(2) : C.solveUs.toFixed(1)) + t('ik.per_solve'));
+}
 function renderCart(live, op, ctrl) {
   // readouts from daemon obs.tcp for measured state; local targets apply active_tool.tcp_offset_m once
   const view = viewActive();
   const pos6 = S.obs && S.obs.positions;
-  const isSoArm = S.profileId && S.profileId.startsWith('so_arm');
+  const isSoArm = isSoArmProfile();
   const isCoupledYaw = S.orientationDof === 2 || isSoArm;
   const hasObsTcp = S.obs && S.obs.tcp && Array.isArray(S.obs.tcp.xyz_m) && Array.isArray(S.obs.tcp.rpy_rad);
   let p = null;
@@ -398,14 +417,7 @@ function renderCart(live, op, ctrl) {
   if ($('c-yaw')) {
     $('c-yaw').title = isCoupledYaw ? (LANG === 'zh' ? '5自由度机械臂偏航角跟随径向方位角' : '5-DOF yaw follows radial azimuth') : '';
   }
-  const bad = C.status !== 'ok' && C.status !== 'idle';
-  const badge = $('ik-badge');
-  setText(badge, !live ? 'IK --' : bad ? t('ik.blocked') : C.sending ? t('ik.stream', { hz: CFG.cart.hz }) : t('ik.ready'));
-  setCls(badge, 'sc-status-badge ' + (!live ? '' : bad ? 'is-warn' : C.sending ? 'is-info' : 'is-ok'));
-  const msg = $('ik-msg');
-  setText(msg, !live ? t('wait_telemetry') : bad ? ikText(C.msg) : !op ? t('cart.enable_first') : !ctrl ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : t('cart.following', { branch: view ? 'DLS' : (C.branch ?? '-'), tx: CFG.cart.tx === 'ws' ? t('cart.tx_ws') : t('cart.tx_rest') }));
-  msg.classList.toggle('bad', bad);
-  setText($('ik-us'), C.solveUs == null ? '' : 'IK ' + (C.solveUs < 1 ? C.solveUs.toFixed(2) : C.solveUs.toFixed(1)) + t('ik.per_solve'));
+  renderIkStatus(live, op, ctrl, view);
   const gr = $('grip-range');
   if (S.grip != null && !C.gripDrag) {
     const g = Math.round(S.grip * 100);
