@@ -73,9 +73,9 @@ pub(super) fn stop_and_join_persist_bounded(
 /// `EnableState::Enabled`, `EnableState::Unknown`, unconfirmed disable, or probe panic all return
 /// `false` (fail-closed -> retain sole ownership in SAFE-HOLD).
 pub(crate) fn core_is_confirmed_disarmed(core: &SupervisorInner) -> bool {
-    let Some(slot) = core.driver.as_ref() else {
+    if core.driver.is_none() {
         return true;
-    };
+    }
     if core.is_torqued
         || core.disable_pending
         || core.gravity_comp.is_some()
@@ -83,12 +83,7 @@ pub(crate) fn core_is_confirmed_disarmed(core: &SupervisorInner) -> bool {
     {
         return false;
     }
-    matches!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            slot.try_with_ref(|drv| drv.is_hardware_disarmed_confirmed())
-        })),
-        Ok(Ok(true))
-    )
+    core.cached_disarm_proof_holds()
 }
 
 /// Like [`core_is_confirmed_disarmed`], but when an idle/never-enabled driver lacks fresh causal

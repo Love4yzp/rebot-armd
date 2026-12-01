@@ -37,6 +37,16 @@ impl ScriptedClock {
         self.cv.notify_all();
     }
 
+    /// Move the clock between release boundaries without waking the executor.
+    #[allow(dead_code)]
+    pub fn elapse_while_parked(&self, elapsed: Duration) {
+        let mut state = self.state.lock().unwrap();
+        let next = state.waiting_for_ns.expect("executor parked between releases");
+        let now = state.now_ns + u64::try_from(elapsed.as_nanos()).unwrap();
+        assert!(now < next);
+        state.now_ns = now;
+    }
+
     pub fn run_steps(&self, period_ns: u64, steps: u64) {
         let mut s = self.state.lock().unwrap();
         let target = s.limit_ns + period_ns * steps;

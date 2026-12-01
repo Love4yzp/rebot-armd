@@ -3,6 +3,8 @@ use super::*;
 mod scheduled_authority;
 #[cfg(feature = "testing")]
 mod accepted_reference;
+#[cfg(feature = "testing")]
+mod deferred_shutdown;
 
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;

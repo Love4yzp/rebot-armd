@@ -14,6 +14,15 @@ impl SupervisorInner {
         self.feetech_motion_baseline.is_some() || self.pending_rx_poll.feetech_schedule.is_some()
     }
 
+    pub(crate) fn supports_scheduled_feetech(&self) -> bool {
+        self.config.feetech.is_some()
+            && !self.config.joint_tracking.as_ref().is_some_and(|tracking| tracking.enabled)
+            && self.driver.as_ref()
+                .and_then(|slot| slot.as_exclusive_ref())
+                .and_then(ArmDriver::rt_ext)
+                .is_some_and(|rt| rt.supports_feetech_release_schedule())
+    }
+
     pub(in crate::supervisor) fn feetech_native_fresh_with(&self, driver: &dyn ArmDriver, age: Duration) -> bool {
         if !self.scheduled_feetech() { return true; }
         Self::driver_native_fresh(driver, self.config.dof, age)
@@ -87,15 +96,7 @@ impl SupervisorInner {
             && crate::rt_core::executor::on_rt_control_thread();
         // Tracking owns target generation and does not submit staged reference candidates.
         // Filter the shared owner/driver grid before either side enters scheduled mode.
-        if budget.schedule.is_some()
-            && !(adapter_release
-                && self.config.feetech.is_some()
-                && !self.config.joint_tracking.as_ref().is_some_and(|tracking| tracking.enabled)
-                && self.driver.as_ref()
-                    .and_then(|slot| slot.as_exclusive_ref())
-                    .and_then(ArmDriver::rt_ext)
-                    .is_some_and(|rt| rt.supports_feetech_release_schedule()))
-        {
+        if budget.schedule.is_some() && !(adapter_release && self.supports_scheduled_feetech()) {
             budget.schedule = None;
         }
         self.pending_rx_poll.feetech_schedule = budget.schedule;

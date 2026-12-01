@@ -231,6 +231,7 @@ pub(super) fn run(
                                 step_num,
                                 &mut release_flags,
                                 &mut maint_req_id,
+                                cfg.period,
                             );
                             if !progress.tripped() && !control_stop.load(Ordering::Acquire) && !core.internal_fault_lane.is_fenced() {
                                 core.service_sessions_release_with_budget(ctx, release_budget, &now_inst);

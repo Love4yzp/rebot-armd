@@ -77,8 +77,39 @@ pub fn forward_deferred_safety_logs(
     drained
 }
 
+const SHUTDOWN_REPLY_RESERVE: Duration = Duration::from_millis(50);
+
+pub(super) struct DeferredShutdown {
+    req_id: u64,
+    deadline: Instant,
+    stop: ShutdownStopStamp,
+}
+
+/// Compare edges so an already latched Fault does not bypass the deferral.
+#[derive(PartialEq, Eq)]
+struct ShutdownStopStamp {
+    stop_gen: u64,
+    estop: (u64, bool),
+    lease_gen: Option<u64>,
+    lease_fence: u64,
+    fault_latches: u64,
+}
+
+impl ShutdownStopStamp {
+    fn capture(core: &SupervisorInner) -> Self {
+        Self {
+            stop_gen: core.current_stop_gen(),
+            estop: core.estop_state.snapshot(),
+            lease_gen: core.active_lease.as_ref().map(|lease| lease.generation),
+            lease_fence: core.effective_fenced_lease_generation(),
+            fault_latches: core.safety.latch_count(),
+        }
+    }
+}
+
 pub(super) struct ControlState {
     pub(super) shutdown_committed: bool,
+    pub(super) deferred_shutdown: Option<DeferredShutdown>,
     pub(super) control_stop: Arc<AtomicBool>,
     pub(super) lifecycle: Arc<LifecycleControl>,
     pub(super) stop_requests: StopRequests,
@@ -492,6 +523,15 @@ impl ControlState {
         }
     }
 
+    fn resolve_shutdown(&mut self, core: &mut SupervisorInner, id: u64, deadline: Instant) {
+        let confirmed = core.request_shutdown_until(deadline);
+        self.shutdown_committed = confirmed;
+        let mut reply = MaintReply::without_payload(id, MaintenanceResult::ShutdownRequested(confirmed));
+        reply.returned_driver_config_error = core.retired_driver_config_error.take();
+        self.pending_maint_reply = Some(reply);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn service_one_maintenance(
         &mut self,
         core: &mut SupervisorInner,
@@ -500,8 +540,23 @@ impl ControlState {
         step_num: u64,
         release_flags: &mut u32,
         maint_req_id: &mut u64,
+        period: Duration,
     ) {
         if self.pending_maint_reply.is_some() || self.maint_rep_tx.is_full() {
+            return;
+        }
+        if let Some(deferred) = &self.deferred_shutdown {
+            if core.shutdown_ready()
+                || !core.eligible_for_readonly_disarm_proof()
+                || deferred.stop != ShutdownStopStamp::capture(core)
+                || core.urgent_stop_unapplied()
+                || deferred.deadline.saturating_duration_since(ctx.now) <= SHUTDOWN_REPLY_RESERVE + period
+                || core.cached_disarm_proof_holds()
+            {
+                let deferred = self.deferred_shutdown.take().unwrap();
+                *maint_req_id = deferred.req_id;
+                self.resolve_shutdown(core, deferred.req_id, deferred.deadline);
+            }
             return;
         }
         let Ok(req) = self.maint_req_rx.pop() else { return; };
@@ -513,18 +568,34 @@ impl ControlState {
         let mut returned_baseline = None;
         let result = match req.op {
             MaintenanceOp::RequestShutdown { deadline } => {
-                // Reserve a small reply margin so a silent-axis probe returns `false` cleanly
-                // before `call_async_until` times out on `deadline`.
-                let now = Instant::now();
-                let rem = deadline.saturating_duration_since(now);
+                // Leave the existing reply margin for active disarm probes. Scheduled Feetech
+                // already refreshes torque evidence in idle slots, so it can wait for that proof.
+                let rem = deadline.saturating_duration_since(ctx.now);
                 let probe_deadline = if rem > Duration::from_millis(20) {
                     deadline - Duration::from_millis(10)
                 } else {
                     deadline
                 };
-                let confirmed = core.request_shutdown_until(probe_deadline);
-                self.shutdown_committed = confirmed;
-                MaintenanceResult::ShutdownRequested(confirmed)
+                if release_budget.schedule.is_some()
+                    && core.supports_scheduled_feetech()
+                    && !core.shutdown_ready()
+                    && core.eligible_for_readonly_disarm_proof()
+                    && !core.shutdown_refused_unknown
+                    && probe_deadline.saturating_duration_since(ctx.now)
+                        > SHUTDOWN_REPLY_RESERVE + 2 * period
+                {
+                    let stop = ShutdownStopStamp::capture(core);
+                    if !core.urgent_stop_unapplied() && !core.cached_disarm_proof_holds() {
+                        self.deferred_shutdown = Some(DeferredShutdown {
+                            req_id: req.id,
+                            deadline: probe_deadline,
+                            stop,
+                        });
+                        return;
+                    }
+                }
+                self.resolve_shutdown(core, req.id, probe_deadline);
+                return;
             }
             MaintenanceOp::CommitShutdown { token } => {
                 if let Some(hook) = self.hooks.on_commit_shutdown.as_ref() {
@@ -816,6 +887,11 @@ impl ControlState {
     }
 
     pub(super) fn drain_maintenance_stopped(&mut self) {
+        if let Some(deferred) = self.deferred_shutdown.take() {
+            self.push_maint_reply_or_offload(MaintReply::without_payload(
+                deferred.req_id, MaintenanceResult::Stopped,
+            ));
+        }
         if let Some(reply) = self.pending_maint_reply.take() {
             let mut returned_planning = reply.returned_planning;
             let (result, returned_pending) = match reply.result {

@@ -179,6 +179,22 @@ pub(super) struct MaintReply {
     pub(super) returned_planning: Option<PlanningSnapshot>,
 }
 
+impl MaintReply {
+    pub(super) fn without_payload(id: u64, result: MaintenanceResult) -> Self {
+        Self {
+            id,
+            result,
+            returned_offsets: None,
+            returned_probe: None,
+            returned_driver_config_error: None,
+            returned_pending: None,
+            returned_samples: None,
+            returned_baseline: None,
+            returned_planning: None,
+        }
+    }
+}
+
 pub(super) enum MaintWaiter {
     Sync(mpsc::SyncSender<Result<MaintenanceResult, OwnerError>>),
     Async(tokio::sync::oneshot::Sender<Result<MaintenanceResult, OwnerError>>),
