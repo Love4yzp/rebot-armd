@@ -9,6 +9,11 @@
 rustflags = [
     "-C", "linker=rust-lld",
     "-C", "target-feature=+crt-static",
+    # The LLVM RISC-V machine outliner miscompiled armd 1.6.3 (rustc 1.97.1, opt-level "z"):
+    # an outlined tail call used t1 as scratch while t1 still held a live argument, so
+    # OwnerDriverSnapshot::capture_from_driver received a code address as its driver pointer
+    # and armd crashed at startup on the real arm. Keep the outliner off.
+    "-C", "llvm-args=-enable-machine-outliner=never",
 ]
 
 # Host builds on aarch64 Linux (tests, clippy build scripts, cargo run) link with rust-lld through
