@@ -91,6 +91,7 @@ I18N.en = {
   'rec.chip0': 'REC 00:00', 'rec.chip': 'REC ',
   'v3.aria': '3D view', 'vs.label': 'View', 'vs.video': 'Video', 'v3.loading': 'Loading 3D view…', 'v3.err': '3D view failed to load: {m}', 'v3.stick': 'Arm meshes not installed; showing the joint skeleton', 'v3.offline': 'No telemetry; showing the last pose', 'v3.hint': 'Drag to rotate · pinch to zoom', 'v3.wasm': 'WASM physics sandbox', 'v3.wasm_pol': 'WASM sandbox · policy {p}', 'v3.sim_scene': 'Backend sim scene',
   'v3.leg.meas': 'Measured', 'v3.leg.cmd': 'Commanded', 'v3.leg.ws': 'Workspace', 'v3.leg.ko': 'Keep-out',
+  'v3.none': '3D model unavailable for this profile.',
   'pc.title': 'Pose · side view', 'pc.hint': 'Tap for 3D', 'pc.aria': 'Arm pose side view; tap to open the 3D view', 'pc.collapse': 'Collapse pose view', 'pc.expand': 'Expand pose view', 'pc.cmd': 'Commanded', 'banner.lock': 'Telemetry lost · controls locked',
   'ctl.mode': 'Control mode', 'mode.joint': 'Joint jog', 'mode.cart': 'Cartesian', 'home': 'Home',
   'input.mode': 'Input type', 'input.btn': 'Buttons', 'input.stick': 'Sticks',

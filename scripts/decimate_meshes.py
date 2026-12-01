@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simplify the B601-DM visual meshes for the cockpit 3D view and pack them into one binary file.
+"""Simplify the B601-DM (or B601-RS) visual meshes for the cockpit 3D view and pack them into one binary file.
 
     uv run --with trimesh --with meshoptimizer==0.2.30a0 --with rtree --with scipy \
         python scripts/decimate_meshes.py \
@@ -13,6 +13,15 @@ first-use order, then written to arm.bin in the layout below. manifest.json maps
 assets/reBot-DevArm_gripper.urdf to their parts. The arm chain and end_link frame of both URDFs are
 identical, so the parts need no transform. The script prints, per part, the faces before and after and
 the measured deviation (99th percentile and maximum distance between the surfaces, both directions).
+
+B601-RS (several visual meshes per link, links named as in assets/ReBot_Arm_RS.urdf):
+
+    uv run --with trimesh --with meshoptimizer==0.2.30a0 --with rtree --with scipy \
+        python scripts/decimate_meshes.py --rs \
+        /path/to/reBot-DevArm/Rebot_Arm_description/RS assets/b601rs_meshes
+
+reads RS/urdf/ReBot_Arm_RS.urdf; manifest.json then maps each mesh file name (without extension, the
+key the cockpit looks up per visual) to its part, since one link has several visuals.
 
 arm.bin, little-endian, one block per part at manifest offset (a multiple of 4):
     Uint16 position[verts][3]   q = round((x - min) / (max - min) * 65535) per axis, min/max = part bbox
@@ -62,9 +71,9 @@ def deviation_mm(a, b, n: int = 8000) -> tuple[float, float]:
     return float(np.percentile(d, 99)), float(d.max())
 
 
-def main(src: Path, dst: Path) -> None:
+def main(src: Path, dst: Path, rs: bool = False) -> None:
     import trimesh
-    urdf = ET.parse(src / "urdf" / "ReBot_Arm_DM.urdf").getroot()
+    urdf = ET.parse(src / "urdf" / ("ReBot_Arm_RS.urdf" if rs else "ReBot_Arm_DM.urdf")).getroot()
     colours = {}
     for m in urdf.iter("material"):
         c = m.find("color")
@@ -96,8 +105,8 @@ def main(src: Path, dst: Path) -> None:
             blob += s.faces.astype(itype).tobytes()
             blob += b"\0" * (-len(blob) % 4)
             p99, dmax = deviation_mm(m, s)
-            part = path.name.replace("colored_", "").removesuffix(".stl")
-            links.setdefault(name, []).append({
+            part = path.stem.replace("colored_", "")
+            links.setdefault(part if rs else name, []).append({
                 "part": part, "rgb": rgb, "offset": offset, "verts": len(q), "faces": len(s.faces),
                 "index_bytes": 2 if itype == "<u2" else 4,
                 "bbox": [round(float(x), 7) for x in (*lo, *hi)],
@@ -107,7 +116,7 @@ def main(src: Path, dst: Path) -> None:
             print(f"{name:14s} {part:34s} {len(m.faces):6d} -> {len(s.faces):5d} faces  deviation p99 {p99:.2f} max {dmax:.2f} mm")
     (dst / BIN).write_bytes(bytes(blob))
     manifest = {
-        "source": "Seeed-Projects/reBot-DevArm Rebot_Arm_description/DM (CERN-OHL-W-2.0)",
+        "source": f"Seeed-Projects/reBot-DevArm Rebot_Arm_description/{'RS' if rs else 'DM'} (CERN-OHL-W-2.0)",
         "note": f"visual meshes simplified to an absolute error of {TOL_MM} mm by scripts/decimate_meshes.py "
                 "(meshoptimizer); layout of the binary file in that script's docstring",
         "format": "rbm1",
@@ -211,5 +220,7 @@ if __name__ == "__main__":
         src = Path(sys.argv[2]) if len(sys.argv) > 2 else Path("assets/so101")
         dst = Path(sys.argv[3]) if len(sys.argv) > 3 else Path("assets/so101_meshes")
         decimate_so101(src, dst)
+    elif len(sys.argv) > 1 and sys.argv[1] == "--rs":
+        main(Path(sys.argv[2]), Path(sys.argv[3]), rs=True)
     else:
         main(Path(sys.argv[1]), Path(sys.argv[2]))

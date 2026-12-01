@@ -62,6 +62,9 @@ DEALINGS IN THE SOFTWARE.
 - Files:
   - `assets/so101_new_calib.urdf`
   - `assets/so101/*.stl`
+  - `assets/so101_meshes/` (`arm.bin`, `manifest.json`, `NOTICE.md`: the STL meshes welded and packed
+    for the cockpit 3D view by `scripts/decimate_meshes.py --so101`; installed by the `.deb` to
+    `/usr/share/rebot-teleop/assets/so101_meshes/`)
 - Upstream: https://github.com/TheRobotStudio/SO-ARM100 and https://github.com/huggingface/lerobot
 - License: Apache License, Version 2.0. Copyright (c) 2024 TheRobotStudio and Hugging Face contributors. Full text: http://www.apache.org/licenses/LICENSE-2.0
 - Modifications: `assets/so101_new_calib.urdf` rewires mesh package URIs to relative paths `so101/<name>.stl`, incorporates calibrated joint limits and links for 5-DOF arm + gripper kinematic chain, and sets `gripper_frame_link` tip frame.
@@ -134,7 +137,23 @@ without specific prior written permission.
   `Rebot_Arm_description/RS/urdf/ReBot_Arm_RS.urdf` at commit `a3155aa`, unmodified
   (sha256 `3838ca8f9d586be22a89b33c7cbdd4abd43d4a92a2de377b294eef4c5bd7654d`).
 - License: CERN-OHL-W-2.0, as the B601-DM URDF above. Not covered by the MIT License of this
-  repository. The meshes it refers to are not included.
+  repository. armd does not load the meshes it refers to; the cockpit 3D view replaces them with
+  the decimated RS meshes listed below.
+
+## reBot B601-RS visual meshes (cockpit 3D view)
+
+- Files: `assets/b601rs_meshes/` (25 parts packed in `arm.bin`, `manifest.json`, `NOTICE.md`,
+  `LICENSE-CERN-OHL-W-2.0.txt`; 749 KB), installed by the `.deb` to
+  `/usr/share/rebot-teleop/assets/b601rs_meshes/` and served by armd at
+  `/assets/model/b601rs_meshes/`. Not embedded in the binary and not part of the lite tarball.
+- Upstream: https://github.com/Seeed-Projects/reBot-DevArm, `Rebot_Arm_description/RS/meshes/visual`
+  and `meshes/shared` (the visual meshes named by `RS/urdf/ReBot_Arm_RS.urdf`, without the `wrist_*`
+  camera meshes), commit `b2287b6`. Copyright 2026 Seeed Studio Co., Ltd.
+- License: CERN-OHL-W-2.0; the full text is installed next to the meshes.
+- Modifications (2026-12-01): simplified to a surface deviation of at most 0.5 mm (meshoptimizer)
+  and packed with quantized 16-bit positions into `arm.bin` by `scripts/decimate_meshes.py --rs`;
+  `manifest.json` added (mesh file to part mapping, colours from the upstream URDF materials,
+  offsets). See `NOTICE.md` in that directory.
 
 ## reBot B601-DM MuJoCo scene (simulator)
 
