@@ -610,7 +610,11 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
   if (!evidence) {
     const hook = owner === 'motor_settings' ? (typeof msEvidenceFor === 'function' ? msEvidenceFor : null) : owner === 'latch' ? (typeof piEvidenceFor === 'function' ? piEvidenceFor : null) : null;
     const msg = String(d.message || d.error || (err && err.message) || '');
-    e.evidence = hook ? hook(e, d, err) : { message: msg, text: kind === 'inline' && typeof formatTorqueOffWouldDrop === 'function' ? formatTorqueOffWouldDrop(err) : e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
+    if (e.code === 'FEETECH_POSITION_OUTSIDE_LIMITS') {
+      e.evidence = { message: msg, text: t('toast.enable_fail') + formatFeetechLimitRefusal(d.joints, d.unreadable_joints) };
+    } else {
+      e.evidence = hook ? hook(e, d, err) : { message: msg, text: kind === 'inline' && typeof formatTorqueOffWouldDrop === 'function' ? formatTorqueOffWouldDrop(err) : e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
+    }
   }
   const ready = kind === 'restore' && e.evidence.receiptReady;
   if (owner === 'motor_settings' && kind !== 'restore') LEDGER.invalidAt = e.id; // an older Restore can no longer become Ready
@@ -631,7 +635,9 @@ function lgPresent(e) {
   // or the caller opens it now (a first attempt: commandRPC and api do); the final attempt after an unlock opens
   // nothing, so a toast owns it.
   if (e.code === 'OPERATOR_REQUIRED' && ((typeof opIsOpen === 'function' && opIsOpen()) || !e.retried)) { e.presented = 'pin'; lgPinMark(); return; }
-  const el = toast(e.evidence.text, 'err', e.code, { incident: e.id });
+  const feetechLimits = e.code === 'FEETECH_POSITION_OUTSIDE_LIMITS';
+  const el = toast(e.evidence.text, 'err', e.code, feetechLimits ? { incident: e.id, ms: 9000 } : { incident: e.id });
+  if (feetechLimits && el) el.classList.add('feetech-limit-refusal');
   if (el) e.presented = 'toast'; else lgRetire(e, 'unpresented');
 }
 function lgPinMark() { const m = lgEl('op-modal'); if (m) m.dataset.incident = lgLive((x) => x.presented === 'pin').map((x) => x.id).join(' '); }
@@ -706,6 +712,26 @@ function formatMotorNoReply(response) {
   return Array.isArray(joints) && joints.length
     ? t('err.motor_no_reply_joints', { joints: joints.join(LANG === 'zh' ? '、' : ', ') })
     : t('err.motor_no_reply');
+}
+function formatFeetechLimitRefusal(joints, unreadableJoints) {
+  const validJoint = (joint) => Number.isInteger(joint) && joint > 0 && joint <= 255;
+  const rows = Array.isArray(joints) ? joints.filter((row) => row && validJoint(row.joint)
+    && [row.present, row.min, row.max, row.mode].every(Number.isInteger)) : [];
+  const unreadable = Array.isArray(unreadableJoints) ? unreadableJoints.filter(validJoint) : [];
+  if (!rows.length && !unreadable.length) return t('feetech.limits.repair_unknown');
+  const name = (joint) => {
+    const label = `J${joint}`, part = jointMeta(joint - 1)?.part;
+    return part ? `${label} (${t(part)})` : label;
+  };
+  const names = (group) => group.map(name).join(LANG === 'zh' ? '、' : ', ');
+  const position = rows.filter((row) => row.present < row.min || row.present > row.max).map((row) => row.joint);
+  const wrongMode = rows.filter((row) => row.mode !== 0).map((row) => row.joint);
+  return [
+    position.length ? t('feetech.limits.repair', { joints: names(position) }) : '',
+    wrongMode.length ? t('feetech.limits.mode', { joints: names(wrongMode) }) : '',
+    unreadable.length ? t('feetech.limits.unreadable', { joints: names(unreadable) }) : '',
+    ...rows.map((row) => t('feetech.limits.row', { ...row, joint: name(row.joint) })),
+  ].filter(Boolean).join('\n');
 }
 /* A command refused with OPERATOR_REQUIRED opens the operator dialog with the reason for `path`. The few
    user-initiated, repeatable ones (opCanRetry) run once more after the unlock; every other one fails as before. */

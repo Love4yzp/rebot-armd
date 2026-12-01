@@ -249,6 +249,10 @@ body::before {
     padding: 0 6px; gap: 8px; border-radius: 17px;
     background: rgba(255,255,255,0.35); border: 1px solid rgba(255,255,255,0.45); box-shadow: 0 4px 16px rgba(0,0,0,0.15);
   }
+  body.ui-simple .qualification-notice {
+    position: fixed; z-index: 200; top: 46px; left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: calc(100vw - 16px); border-radius: var(--sc-radius-md);
+  }
   body.ui-simple .brand { display: none; }
   body.ui-simple.tb-compact-1 #state-badge, body.ui-simple.tb-compact-2 #link-badge { display: none !important; }
   body.ui-simple.tb-compact-3 .op-btn .op-lbl { display: none; }
