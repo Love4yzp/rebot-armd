@@ -668,6 +668,65 @@ fn w1safe_second_enable_rechecks_timeout_after_idle_power_cycle() {
 }
 
 #[test]
+fn mixed_enable_timeout_readback_clears_only_the_repaired_joint_after_estop_reset() {
+    use armd::model::MotorSettingsRowStatus;
+
+    let cfg = ArmConfig::rebot_dm();
+    let (bus, clock) = W1Bus::with_mock_clock();
+    let driver = make_dm_driver(bus.clone(), &cfg);
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(driver));
+    inner.lease_enabled = false;
+    bus.with(|state| {
+        state.motors[2].timeout_counts = 0;
+        state.motors[3].timeout_counts = 0;
+    });
+
+    let mismatch_rows = |inner: &SupervisorInner| {
+        inner.current_observation().motor_settings.unwrap().rows.as_slice().iter()
+            .filter(|row| row.status == MotorSettingsRowStatus::Mismatch)
+            .map(|row| (row.joint, row.expected, row.observed))
+            .collect::<Vec<_>>()
+    };
+    let try_enable = |inner: &mut SupervisorInner| {
+        for _ in 0..3 {
+            clock.advance(ms(20));
+            bus.with(|state| state.push_all_fb());
+            inner.tick(0.02);
+        }
+        let stamp = inner.current_admission_stamp();
+        let refusal = inner.check_admission(stamp)
+            .and_then(SupervisorInner::enable_torque)
+            .expect_err("TIMEOUT mismatch must refuse enable");
+        let api = armd::api::rest::ApiError::from(armd::ArmError::Safety(refusal));
+        assert_eq!(api.code.as_deref(), Some("MOTOR_TIMEOUT_UNSET"), "{api:?}");
+        api
+    };
+
+    let first = try_enable(&mut inner);
+    assert_eq!(first.details.unwrap()["joints"], json!(["joint_3", "joint_4"]));
+    assert_eq!(mismatch_rows(&inner), [(3, 2000, Some(0)), (4, 2000, Some(0))]);
+
+    assert!(inner.request_and_consume_estop_for_test());
+    assert_eq!(*inner.safety.state(), SafetyState::EStop);
+    assert_eq!(inner.clear_fault().unwrap(), SafetyState::Idle);
+    assert_eq!(mismatch_rows(&inner), [(3, 2000, Some(0)), (4, 2000, Some(0))]);
+
+    bus.with(|state| {
+        state.motors[2].timeout_counts = 2000;
+        state.tx_log.clear();
+    });
+    let second = try_enable(&mut inner);
+    assert_eq!(second.details.unwrap()["joints"], json!(["joint_4"]));
+    assert_eq!(mismatch_rows(&inner), [(4, 2000, Some(0))]);
+    let observation = inner.current_observation().motor_settings.unwrap();
+    let repaired = observation.rows.as_slice().iter().find(|row| row.joint == 3).unwrap();
+    assert_eq!(repaired.status, MotorSettingsRowStatus::Match);
+    assert_eq!(repaired.observed, Some(2000));
+    assert_eq!(bus.enable_tx_count(), 0);
+    assert_eq!(inner.enable_lifecycle(), EnableLifecycle::Disarmed);
+}
+
+#[test]
 fn w1safe_j7_post_hold_failure_counts_as_possibly_energized() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,

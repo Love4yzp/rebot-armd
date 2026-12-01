@@ -1273,6 +1273,7 @@ pub enum ClearRefusal {
     MotorErrorClearRequiresDisarmed,
     MotorErrorNotAtRestPose(RestingSupportViolation),
     MotorErrorPersists { joint: u8, code: u8, name: Option<&'static str> },
+    MotorErrorClearStatusStale { joint: usize },
     MotorErrorClearUnconfirmed { joint: u8 },
     MotorErrorClearMotorEnabled { joint: u8 },
     BudgetExpired,
@@ -1363,6 +1364,8 @@ impl std::fmt::Display for ClearRefusal {
                 let label = name.unwrap_or("Motor Hardware Fault");
                 write!(f, "Motor J{j} hardware error 0x{code:X} ({label}) persisted after clear; power-cycle the motor")
             }
+            Self::MotorErrorClearStatusStale { joint } =>
+                write!(f, "Fresh feedback is required from J{} before clearing a motor hardware error", joint + 1),
             Self::MotorErrorClearUnconfirmed { joint } =>
                 write!(f, "Motor J{} did not confirm fault clear with a fresh status reply; check CAN wiring or power-cycle the motor", usize::from(*joint) + 1),
             Self::MotorErrorClearMotorEnabled { joint } =>

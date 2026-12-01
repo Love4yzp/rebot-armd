@@ -108,6 +108,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_stop_stamp = None;
         self.enable_frames_sent_any = false;
         self.last_timeout_unset = None;
+        self.enable_timeout_readbacks.fill(None);
         self.attempt_verified_modes_mask = 0;
         self.enable_estop_inhibited()?;
         let budgeted_disarmed = max_rx_frames == Some(0)
@@ -901,17 +902,22 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
         }
+        let complete_match = mismatch.is_empty() && missing == 0;
+        for (joint, observed) in observations.into_iter().enumerate() {
+            if let Some(observed) = observed {
+                if complete_match {
+                    self.record_enable_timeout_reply(joint, observed);
+                } else {
+                    self.stage_enable_timeout_reply(joint, observed);
+                }
+            }
+        }
         if let Some(error) = self.enable_timeout_mismatch(mismatch) {
             return Err(error);
         }
         if missing != 0 {
             self.enable_failed();
             return Err(ArmDriverError::MotorNoReply { joint_mask: missing });
-        }
-        for (joint, observed) in observations.into_iter().enumerate() {
-            if let Some(observed) = observed {
-                self.record_enable_timeout_reply(joint, observed);
-            }
         }
         self.enable_timeout_order = EnableTimeoutOrder::Prechecked;
         self.continue_enable_after_drain(true)
@@ -923,6 +929,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     fn record_enable_timeout_reply(&mut self, joint: usize, observed: u32) -> bool {
+        self.stage_enable_timeout_reply(joint, observed);
         #[cfg(not(target_arch = "wasm32"))]
         if self.shadow_staging.is_enabled() && joint < crate::torque::MAX_CHANNELS {
             let now = self.now();
@@ -935,6 +942,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         let matches = observed == self.expected_timeout_counts[joint];
         self.timeout_verified[joint] = matches;
         matches
+    }
+
+    fn stage_enable_timeout_reply(&mut self, joint: usize, observed: u32) {
+        if let Some(sample) = self.enable_timeout_readbacks.get_mut(joint) {
+            *sample = Some((self.expected_timeout_counts[joint], observed));
+        }
     }
 
     fn enable_timeout_mismatch(&mut self, info: MotorTimeoutUnsetInfo) -> Option<ArmDriverError> {

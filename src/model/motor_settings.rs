@@ -373,6 +373,12 @@ pub(crate) struct MotorSettingsSample {
     pub(crate) epoch: u64,
     pub(crate) generation: u64,
     pub(crate) startup_restore_interrupted: bool,
-    pub(crate) counts: [Option<(u32, u64)>; 6],
-    pub(crate) first_seen: Option<u64>,
+    pub(crate) counts: [Option<MotorSettingsReadback>; 6],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MotorSettingsReadback {
+    pub(crate) expected: u32,
+    pub(crate) observed: u32,
+    pub(crate) sampled_uptime_ms: u64,
 }

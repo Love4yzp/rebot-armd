@@ -623,7 +623,8 @@ impl SupervisorInner {
                 );
                 #[cfg(not(target_arch = "wasm32"))]
                 shadow_rt.drain_from_driver(drv);
-                (started, enable_fb, drv_now, snap)
+                let timeout_readbacks = drv.take_enable_timeout_readbacks();
+                (started, enable_fb, drv_now, snap, timeout_readbacks)
             };
             if budgeted {
                 d.try_with_mut(run_start).ok()
@@ -633,7 +634,7 @@ impl SupervisorInner {
         };
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
-        let Some((started, enable_fb, drv_now, snap)) = res else {
+        let Some((started, enable_fb, drv_now, snap, timeout_readbacks)) = res else {
             self.owner_driver_snapshot.invalidate();
             let message = self.enter_failed_hold(was_torqued, |buf| {
                 buf.push_str("driver mutex unavailable during enable");
@@ -647,6 +648,7 @@ impl SupervisorInner {
             };
         };
         self.owner_driver_snapshot = snap;
+        self.record_enable_timeout_readbacks(timeout_readbacks);
         match started {
             Ok(Drv::Pending { wake }) => {
                 self.torque_transition = Some(TorqueTransition::Enable(reducer));

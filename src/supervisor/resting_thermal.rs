@@ -483,6 +483,7 @@ impl SupervisorInner {
     }
 
     pub fn bump_motion_config_revision(&mut self) {
+        self.invalidate_changed_motor_settings_targets();
         self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
     }
 

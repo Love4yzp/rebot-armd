@@ -212,6 +212,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_lease_gen: None,
             enable_frames_sent_any: false,
             last_timeout_unset: None,
+            enable_timeout_readbacks: [None; crate::rt_core::mailbox::MAX_DOF],
             tx_probe: None,
             last_tx_pf_status: PosForceTxStatus::Unobserved,
             pf_fresh_gen: 0,
@@ -1326,6 +1327,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.
     pub(in crate::driver::can_servo) last_timeout_unset: Option<MotorTimeoutUnsetInfo>,
+    pub(in crate::driver::can_servo) enable_timeout_readbacks:
+        [Option<(u32, u32)>; crate::rt_core::mailbox::MAX_DOF],
     /// Active/confirmed CAN transmit probe recorded for clearing `CAN_TX_STALLED` (zero alloc).
     pub(in crate::driver::can_servo) tx_probe: Option<TxProbeState>,
     /// Attempt-scoped J7 position-force freshness status observed in the most recent bounded TX pass.

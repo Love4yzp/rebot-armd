@@ -1361,6 +1361,27 @@ async fn msr_executor_enable_shortened_deadline_and_mit_unqualified_preserved() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn msr_executor_repeated_idle_disable_ws_aliases_emit_no_disable_frames() {
+    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |_, _| {}).await;
+    let generation = ws_acquire_lease(&mut ws, "idle_disable").await;
+    let epoch = rig.epoch().await;
+    let refusal = ws_cmd(&mut ws, 1, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
+    assert_eq!(refusal["code"], "MOTOR_TIMEOUT_UNSET", "{refusal}");
+    rig.bus.clear_log();
+    for (request, path) in ["/api/v1/torque", "/api/v1/arm", "/api/v1/torque"]
+        .into_iter()
+        .enumerate()
+    {
+        let reply = ws_cmd(&mut ws, request as u64 + 2, generation, epoch, path,
+            json!({"enable": false})).await;
+        assert_eq!(reply["type"], "command_ack", "{reply}");
+        assert_eq!(reply["is_torqued"], false, "{reply}");
+    }
+    assert!(rig.bus.tx_log().iter().all(|frame| frame.data != damiao::CMD_DISABLE));
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn msr_executor_observation_projects_refusal_and_restore_without_scan() {
     use armd::model::{MotorSettingsRestoreGate as Gate, MotorSettingsRowStatus as Row, MotorSettingsState as State};
 
