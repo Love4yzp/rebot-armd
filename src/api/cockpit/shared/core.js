@@ -618,7 +618,7 @@ function lgTerminal(req, reply, err) {
 function lgAdd({ owner, kind, req, d, err, evidence = null }) {
   const e = { id: ++LEDGER.seq, kind, owner, source_control: req.src, flow: lgFlow(req.src), request_id: req.request_id ?? null, sent_seq: req.sent_seq,
     received_at: Date.now(), code: String((err && err.code) || (lgUnknown(err) ? 'NO_REPLY' : '')), epoch: Number.isSafeInteger(d.epoch_id) ? d.epoch_id : LEDGER.epoch,
-    run: LEDGER.run, ws_id: req.ws_id, latch_key: req.latch_key, evidence, retired: null, presented: null };
+    run: LEDGER.run, ws_id: req.ws_id, latch_key: req.latch_key, retried: !!req.retried, evidence, retired: null, presented: null };
   if (!evidence) {
     const hook = owner === 'motor_settings' ? (typeof msEvidenceFor === 'function' ? msEvidenceFor : null) : owner === 'latch' ? (typeof piEvidenceFor === 'function' ? piEvidenceFor : null) : null;
     const msg = String(d.message || d.error || (err && err.message) || '');
@@ -638,9 +638,10 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
 function lgPresent(e) {
   if (e.owner === 'fault' && e.kind === 'inline' && typeof showTorqueOffInline === 'function') { showTorqueOffInline(e.evidence.text); e.presented = 'inline'; }
   if (e.owner !== 'toast') return;
-  // Presented in the same task as the reply. OPERATOR_REQUIRED: every caller opens the PIN dialog (commandRPC and api),
-  // which is then the sole presentation.
-  if (e.code === 'OPERATOR_REQUIRED') { e.presented = 'pin'; lgPinMark(); return; }
+  // Presented in the same task as the reply. OPERATOR_REQUIRED: the PIN dialog is the sole presentation when it is open
+  // or the caller opens it now (a first attempt: commandRPC and api do); the final attempt after an unlock opens
+  // nothing, so a toast owns it.
+  if (e.code === 'OPERATOR_REQUIRED' && ((typeof opIsOpen === 'function' && opIsOpen()) || !e.retried)) { e.presented = 'pin'; lgPinMark(); return; }
   const el = toast(e.evidence.text, 'err', e.code, { incident: e.id });
   if (el) e.presented = 'toast'; else lgRetire(e, 'unpresented');
 }

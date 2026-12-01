@@ -871,6 +871,21 @@ const REVIEW = {
     await onePresentation(page, 'M4pin');
     return 'checked';
   },
+  // N5b: OPERATOR_REQUIRED again on the final attempt after an unlock: the dialog is closed, so a toast owns it.
+  N5b: async (page, link) => {
+    link.obs = READY; await sleep(500);
+    let n = 0;
+    link.onCommand = (j) => (j.path !== '/api/v1/safety/clear_fault' ? null : (n++, { ...rj('OPERATOR_REQUIRED', j.epoch_id), request_id: j.request_id }));
+    const done = page.evaluate(() => { lgRunChange(); return clearFault({ directLease: true }); });
+    await page.waitForSelector('#op-modal:not([hidden])', { timeout: 5000 });
+    await page.evaluate(() => closeOperatorModal(true)); await done; await sleep(300);
+    assert.equal(n, 2, 'N5b: one retry after the unlock');
+    assert.equal(await page.evaluate(() => opIsOpen()), false, 'N5b: nobody reopens the dialog');
+    const live = await liveIds(page);
+    assert.deepEqual(live.map((x) => x.owner), ['toast'], 'N5b: the final OPERATOR_REQUIRED is owned by a toast');
+    await onePresentation(page, 'N5b');
+    return 'checked';
+  },
   // M6/N3: the first boot binding retires only other sockets' entries; this socket's entries and requests continue.
   M6b: async (page, link) => {
     const rep = rj('MOTOR_TIMEOUT_UNSET', null), gen = rj('ENABLE_FAILED', null);
