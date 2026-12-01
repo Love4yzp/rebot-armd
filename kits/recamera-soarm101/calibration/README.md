@@ -8,6 +8,42 @@ on one unit (2026-12-01) and the camera calibration status.
 Intrinsics, tool-to-camera transform, frame and sign conventions, method and validation error:
 TBD (to be supplied). The B601-DM mount presets and grasp defaults do not apply to this arm.
 
+## Homing (zero) and the per-unit profile
+
+The `so_arm101` profile uses the LeRobot convention: each servo reads 2048 counts at the joint's
+URDF zero, and `feetech.joints[].zero_step` is 2048. armd converts counts to radians as
+`(counts - 2048) * 2π / 4096` (sign inverted for a joint with `drive_mode_invert: true`).
+
+Homing writes each servo's OFFSET (`0x1F`, sign-magnitude, sign bit 11) so that the homing pose
+reads 2048 (present = raw − offset):
+
+1. Torque off on all servos; back up MIN, MAX, OFFSET, MODE and present position.
+2. Set OFFSET 0, MIN 0, MAX 4095 on every servo (EEPROM unlocked with `0x37` = 0, locked again
+   with `0x37` = 1), so the offset change cannot leave a position outside its limits.
+3. Pose the arm by hand: J1 pointing straight ahead in the middle of its travel, J2 upper arm
+   vertical, J3 forearm level pointing forward, J4 wrist in line with the forearm, J5 middle of
+   its roll travel, **J6 jaws closed** (the URDF gripper zero is closed).
+4. Per servo: read the raw position, write OFFSET = raw − 2048, read back and check 2048 ± 3.
+5. Record the servo limits (next section) and the folded rest position.
+
+The profile must then match the unit:
+
+- `limits[]`: each joint's recorded range in radians, inside the servo limits. The limit must
+  include the folded rest pose; J2 rests on its mechanical stop. A rest position outside the
+  profile limit latches `SERVO_NO_BRAKE` at startup ("Joint '…' reads … rad, outside its profile
+  limits …").
+- `resting_pose.positions`: the measured folded rest pose. Park and the end of a program move
+  to this pose.
+- `feetech.joints[].range_min_steps` / `range_max_steps`: the servo limits.
+- J6: when the recorded gripper range lies below 2048 (opening reads negative), set
+  `drive_mode_invert: true` for servo 6 so that opening reads positive.
+
+Install a per-unit profile at `/userdata/rebot-teleop/profile/so_arm101.json`; armd prefers it
+over the packaged profile. A relative `urdf` path is resolved from the profile's directory, so set
+`urdf` to the absolute `/usr/share/rebot-teleop/assets/so101_new_calib.urdf` and keep `urdf_sha256`.
+
+Status: the procedure above runs on the bench unit on 2026-12-02; results are added below.
+
 ## Servo EEPROM limits
 
 Each STS3215 stores a minimum and maximum angle limit in EEPROM. armd refuses Enable with
