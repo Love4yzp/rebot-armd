@@ -67,6 +67,7 @@ function jogButton(j, s, label, key) {
   b.innerHTML = `${key ? '<kbd></kbd>' : ''}${s > 0 ? CHEV_R : CHEV_L}<span></span>`;
   if (key) b.querySelector('kbd').textContent = key;
   b.querySelector('span').textContent = label;
+  b.title = label;
   bindHold(b, j, s);
   return b;
 }
@@ -148,7 +149,9 @@ function renderJogRows() {
       <div class="jgauge"><i class="fill"></i><i class="zero"></i><i class="mark"></i></div>`;
     mid.querySelector('.l1 b').textContent = jd.key;
     if (m) mid.querySelector('.l1').append(t(m.part));
-    mid.querySelector('.l2').textContent = m ? (LANG === 'zh' ? t(m.motion) : m.en) + ' · ' + jd.name : jd.name;
+    const l2 = mid.querySelector('.l2');
+    l2.textContent = m ? (LANG === 'zh' ? t(m.motion) : m.en) : jd.name;
+    l2.title = jd.name; // raw joint id for diagnostics, not in the visible subtitle
     const neg = jogButton(i, -1, m ? t(m.neg) : t('armui.neg'), jd.kn);
     const pos = jogButton(i, 1, m ? t(m.pos) : t('armui.pos'), jd.kp);
     row.append(neg, mid, pos);

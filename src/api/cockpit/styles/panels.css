@@ -769,7 +769,7 @@ body.mode-stick .jog-list, body.mode-cart .jog-list { display: none; }
   font-size: 11px; color: var(--sc-color-text-secondary); touch-action: none; transition: background .1s, color .1s;
 }
 .jbtn svg { width: 18px; height: 18px; color: var(--sc-color-text); }
-.jbtn span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.jbtn span { max-width: 100%; line-height: 1.15; text-align: center; overflow-wrap: anywhere; }
 .jbtn kbd { font: 600 10px var(--mono); color: var(--sc-color-text-tertiary); }
 .jbtn:hover { border-color: var(--sc-color-primary); }
 .jbtn.pressed { background: var(--sc-color-primary-dark); color: #fff; }
