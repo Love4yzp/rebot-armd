@@ -275,7 +275,7 @@ impl Drop for ArmSupervisor {
 
 impl ArmSupervisor {
     pub fn feetech_qualification(&self) -> bool {
-        self.feetech_qualification
+        self.hub.feetech_qualification()
     }
 
     #[inline(never)]
@@ -315,7 +315,7 @@ impl ArmSupervisor {
         let (terminal_capture_tx, terminal_capture_channel) =
             terminal_capture::TerminalCaptureChannel::new();
         let mut inner = SupervisorInner::new(config);
-        inner.feetech_qualification = feetech_qualification;
+        inner.core.hub().set_feetech_qualification(feetech_qualification);
         inner.internal_fault_lane = Arc::clone(&internal_fault_lane);
         #[cfg(not(target_arch = "wasm32"))]
         let torque_shadow = inner
@@ -372,7 +372,6 @@ impl ArmSupervisor {
         Self {
             inner: Arc::new(SupervisorLock::new(inner)),
             telemetry_tx: tx,
-            feetech_qualification,
             terminals,
             terminal_capture_channel,
             estop_state,

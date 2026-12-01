@@ -384,7 +384,6 @@ impl SupervisorInner {
             #[cfg(feature = "policy-runtime")]
             pending_policy_qual_persist: None,
             retired_zero_check_ctx: std::collections::VecDeque::with_capacity(4),
-            feetech_qualification: false,
             operator_auth_enforced: false,
             tool_commissioning_path: None,
             tool_commissioning_confirmed_at: None,

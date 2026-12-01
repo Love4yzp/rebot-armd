@@ -774,7 +774,7 @@ impl SupervisorInner {
         } else {
             None
         };
-        out.feetech_qualification = self.feetech_qualification;
+        out.feetech_qualification = self.core.hub().feetech_qualification();
         if !out.feetech_qualification || self.driver.is_none() {
             out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
         }
@@ -998,7 +998,7 @@ impl ArmSupervisor {
                         self.apply_observation_overlays_off_rt(&mut obs);
                         return obs;
                     }
-                    return ArmObservation::blank();
+                    return self.blank_observation();
                 }
                 let inner = self.inner.read().await;
                 if self.check_legacy_under_guard(&inner).is_ok() {
@@ -1016,11 +1016,20 @@ impl ArmSupervisor {
                         return obs;
                     }
                 }
-                let mut obs = self.hub.latest().map_or_else(ArmObservation::blank, |s| s.obs.clone());
+                let mut obs = self.hub.latest().map_or_else(
+                    || self.blank_observation(),
+                    |s| s.obs.clone(),
+                );
                 self.apply_observation_overlays_off_rt(&mut obs);
                 obs
             }
         }
+    }
+
+    pub(super) fn blank_observation(&self) -> ArmObservation {
+        let mut obs = ArmObservation::blank();
+        obs.feetech_qualification = self.feetech_qualification();
+        obs
     }
 
     pub(super) fn wait_bound(&self) -> Duration { Duration::from_micros(2 * self.control_period_us.load(Ordering::Relaxed)) }

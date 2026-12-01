@@ -693,7 +693,6 @@ pub struct SupervisorInner {
     )>,
     /// Retired `ZeroCheckPersistContext` payloads waiting for off-thread drop (never dropped on RT).
     pub(crate) retired_zero_check_ctx: std::collections::VecDeque<Box<ZeroCheckPersistContext>>,
-    pub(crate) feetech_qualification: bool,
     /// Whether operator auth is enforced (exposed in GET /api/v1/safety/describe).
     pub operator_auth_enforced: bool,
     /// Path to persisted tool commissioning confirmations (`tool_commissioning.json`).

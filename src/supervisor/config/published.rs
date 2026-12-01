@@ -318,7 +318,7 @@ impl PublishedConfigCapture {
             workspace_revision: inner.workspace_revision,
             joint_zero_offsets: inner.joint_zero_offsets.clone(),
             zero_convention: inner.zero_convention,
-            feetech_qualification: inner.feetech_qualification,
+            feetech_qualification: inner.core.hub().feetech_qualification(),
             operator_auth_enforced: inner.operator_auth_enforced,
             driver_caps,
             cached_driver_caps: inner.driver_caps,
