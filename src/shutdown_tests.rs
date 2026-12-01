@@ -501,17 +501,17 @@ fn cli_owner_flag_and_follower_gate() {
     assert_eq!(auto_dm.effective, armd::rt_core::executor::RtOwner::Executor);
     assert_eq!(auto_dm.reason, armd::OwnerReason::AutoQualified);
 
-    let auto_so101 = armd::rt_core::executor::resolve_startup_owner(
+    let auto_so100 = armd::rt_core::executor::resolve_startup_owner(
         None,
         None,
         None,
-        "so-arm101",
+        "so-arm100",
         &ArmConfig::default(),
     )
     .unwrap_err();
-    assert!(auto_so101.contains("Follower `so-arm101` cannot start"));
-    assert!(auto_so101.contains("Nothing was opened or sent to the arm."));
-    assert!(auto_so101.contains("Fix:"));
+    assert!(auto_so100.contains("Follower `so-arm100` cannot start"));
+    assert!(auto_so100.contains("Nothing was opened or sent to the arm."));
+    assert!(auto_so100.contains("Fix:"));
 
     // Explicit --owner auto overrides env/config.
     let cli_auto = parse_cli_args_from(["--follower", "rebot-dm", "--owner", "auto"]).unwrap();
@@ -529,10 +529,20 @@ fn cli_owner_flag_and_follower_gate() {
     // Unqualified real followers refuse explicit executor with clear error.
     let err = armd::rt_core::executor::validate_startup_owner(
         armd::rt_core::executor::RtOwner::Executor,
-        "so-arm101",
+        "so-arm100",
     )
     .unwrap_err();
-    assert!(err.contains("so-arm101"), "{err}");
+    assert!(err.contains("so-arm100"), "{err}");
+
+    let so101 = armd::rt_core::executor::validate_startup_owner(
+        armd::rt_core::executor::RtOwner::Executor,
+        "so-arm101",
+    );
+    if cfg!(target_os = "linux") {
+        assert!(so101.is_ok(), "{so101:?}");
+    } else {
+        assert!(so101.unwrap_err().contains("requires Linux bounded serial I/O"));
+    }
 
     // App config lookup reads arm.armd_owner, falls back to top-level armd_owner, and fails
     // closed on non-string/malformed values (while unrecognized strings are rejected by resolver).

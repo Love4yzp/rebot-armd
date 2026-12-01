@@ -231,6 +231,7 @@ async fn cli_startup_gate_allows_mock_and_rejects_non_mock_and_invalid_env() {
         let out = Command::new(env!("CARGO_BIN_EXE_armd"))
             .args(["--follower", follower, "--port", "0", "--no-operator-auth"])
             .env("ARMD_RT_OWNER", env_val)
+            .env_remove("ARMD_FEETECH_QUALIFICATION")
             .env_remove("PORT")
             .output()
             .unwrap();
@@ -241,8 +242,8 @@ async fn cli_startup_gate_allows_mock_and_rejects_non_mock_and_invalid_env() {
     use armd::rt_core::executor::{validate_startup_owner, RtOwner};
 
     assert!(validate_startup_owner(RtOwner::Executor, "sim").is_ok());
-    let so101_err = run_fail("executor", "so-arm101");
-    assert!(so101_err.contains("Nothing was opened or sent to the arm"), "{so101_err}");
+    let so100_err = run_fail("executor", "so-arm100");
+    assert!(so100_err.contains("Nothing was opened or sent to the arm"), "{so100_err}");
     assert!(run_fail("invalid_owner", "mock").contains("ARMD_RT_OWNER"));
 
     // Positive smoke: `ARMD_RT_OWNER=executor --follower mock` starts on an ephemeral port,

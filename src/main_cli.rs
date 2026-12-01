@@ -34,8 +34,8 @@ where
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             println!("armd - Robotic arm daemon\n\nUSAGE: armd [OPTIONS]\n\n\
-                --follower <MODEL>           rebot-rs, rebot-dm, sim, mock (default)\n\
-                                             Pending: so-arm100, so-arm101, fashionstar, star-arm102\n\
+                --follower <MODEL>           rebot-rs, rebot-dm, so-arm101 (Linux), sim, mock (default)\n\
+                                             Opt-in: so-arm100 (Linux). Pending: fashionstar, star-arm102\n\
                 --follower-port <PORT>       CAN interface, serial device, or udp://HOST:PORT for sim (default udp://127.0.0.1:47600)\n\
                 --owner <OWNER>              auto (default) or executor (precedence: CLI > ARMD_RT_OWNER > arm.armd_owner > auto)\n\
                 --config <JSON>              ArmConfig profile (must match follower joint count)\n\
@@ -51,7 +51,8 @@ where
                 --operator-pin <PIN>         operator unlock PIN (or ARMD_OPERATOR_PIN; enforces operator auth)\n\
                 --operator-pin-file <PATH>   path to write generated PIN with 0600 permissions (or ARMD_OPERATOR_PIN_FILE; default /userdata/rebot-teleop/operator.pin)\n\
                 --no-operator-auth           disable operator auth (unsafe on real hardware; mock/sim default is disabled)\n\
-                --feetech-qualification     enable SO-ARM100/101 hardware qualification on Linux (or ARMD_FEETECH_QUALIFICATION=1)\n\
+                --feetech-qualification     enable SO-ARM100 startup checks on Linux (or ARMD_FEETECH_QUALIFICATION=1)\n\
+                                             Both options are no-ops for SO-ARM101, which always uses the startup checks\n\
                 --test-fail-executor-startup ATTENDED TEST ONLY: fail the RT executor's control-thread spawn before locking or opening the hardware device (rebot-dm with owner executor only; never in a service config)\n\
                 --help                       Print help\n\n\
                 Leader-following is not implemented. Hardware failures never fall back to mock.");

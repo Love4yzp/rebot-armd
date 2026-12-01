@@ -128,7 +128,7 @@ fn invalid_sub_release_margin_exits_before_hardware_open() {
 fn pending_followers_refuse_before_transport_open() {
     const MISSING_DEVICE: &str = "/nonexistent/armd-c8-serial";
     const FASHIONSTAR: &str = "FashionStar arms are not supported by this armd version yet: the real-time serial transport is not qualified. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device.";
-    for follower in ["so-arm100", "so-arm101", "fashionstar", "star-arm102"] {
+    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
         let output = run_armd(&["--follower", follower, "--follower-port", MISSING_DEVICE]);
         let out = text(&output);
         let expected = if follower.starts_with("so-") {
@@ -146,25 +146,28 @@ fn pending_followers_refuse_before_transport_open() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn feetech_qualification_flag_and_environment_pass_admission_before_transport_open() {
+fn feetech_default_and_opt_in_pass_admission_before_transport_open() {
     for (args, env) in [
+        (&[
+            "--follower", "so-arm101",
+            "--config", concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json"),
+        ][..], None),
         (&[
             "--follower", "so-arm101", "--feetech-qualification",
             "--config", concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json"),
-        ][..], "0"),
+        ][..], Some("0")),
         (&[
             "--follower", "so-arm100",
             "--config", concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm100.json"),
-        ][..], "1"),
+        ][..], Some("1")),
     ] {
         // The margin check is after both admission checks and before the listener and device.
-        let output = run_armd_with_env(args, &[
-            ("ARMD_FEETECH_QUALIFICATION", env),
-            ("ARMD_SUB_RELEASE_MARGIN_MS", "invalid"),
-        ]);
+        let mut vars = vec![("ARMD_SUB_RELEASE_MARGIN_MS", "invalid")];
+        vars.extend(env.map(|value| ("ARMD_FEETECH_QUALIFICATION", value)));
+        let output = run_armd_with_env(args, &vars);
         let out = text(&output);
         assert!(!output.status.success(), "{out}");
-        assert!(out.contains("Feetech hardware qualification enabled"), "{out}");
+        assert!(out.contains("Feetech startup checks active"), "{out}");
         assert!(out.contains("ARMD_SUB_RELEASE_MARGIN_MS must be a non-negative integer"), "{out}");
     }
 }
@@ -175,7 +178,7 @@ fn feetech_qualification_does_not_admit_other_pending_followers() {
     let out = text(&output);
     assert_eq!(output.status.code(), Some(2), "{out}");
     assert!(out.contains("FashionStar arms are not supported"), "{out}");
-    assert!(!out.contains("Feetech hardware qualification enabled"), "{out}");
+    assert!(!out.contains("Feetech startup checks active"), "{out}");
 }
 
 #[test]
