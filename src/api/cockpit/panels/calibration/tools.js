@@ -105,6 +105,27 @@ function gtOpen(open) {
   $('gtool').hidden = !open;
   if (open) { GT.status = ''; GT.res = null; gtRender(); gtLoad(); $('gtool-close').focus({ preventScroll: true }); }
 }
+/* The gripper actions move the jaws: like every other motion control they need live telemetry, no fault, no other
+   client holding control (a click takes the lease when nobody holds it), torque on and no other motion.
+   Operator-only steps (store, calibrate) also carry data-op (shared/auth.js).
+   gtGate -> null or the reason key shown above the buttons. The panel re-renders when the gate changes. */
+function gtGate(o = S.obs || {}) {
+  if (!isLive()) return 'offline';
+  if (isStopped()) return 'stopped';
+  if (!S.ws || S.ws.readyState !== 1) return 'offline';
+  if (leaseOther() != null) return 'lease';
+  if (!o.is_torqued) return 'torque';
+  if (!GT.busy && !GB.busy && (o.action?.state === 'running' || S.state === 'Moving' || S.presetRunning || S.streamActive)) return 'busy';
+  return null;
+}
+const GT_STATES = new Set(['ok', 'out_of_range', 'checked', 'calib_invalid']);
+const gtStateLabel = (s) => (GT_STATES.has(s) ? t('gt.st.' + s) : String(s));
+let gtGateShown;
+setInterval(() => {
+  if (!$('gtool') || $('gtool').hidden) { gtGateShown = undefined; return; }
+  const g = gtGate() + '|' + opLocked() + '|' + (S.obs?.gripper_zero?.state || '');
+  if (g !== gtGateShown) { gtGateShown = g; gtRender(); }
+}, 250);
 function gtRender() {
   const body = $('gtool-body'), c = toolsCaps()?.gripper || {}, o = S.obs || {};
   body.textContent = '';
@@ -114,15 +135,15 @@ function gtRender() {
   const off = GT.cal && Number.isFinite(GT.cal.offset_rad) ? GT.cal.offset_rad : o.gripper_zero?.offset_rad;
   row(t('gt.cur'), Number.isFinite(off) ? off.toFixed(4) + ' rad' : '--');
   row(t('gt.calibrated'), GT.cal ? t(GT.cal.calibrated ? 'gt.yes' : 'gt.no') : '--');
-  if (o.gripper_zero?.state) row(t('gt.state'), o.gripper_zero.state);
+  if (o.gripper_zero?.state) row(t('gt.state'), gtStateLabel(o.gripper_zero.state));
   body.appendChild(box);
   if (!c.zero_check) { body.appendChild(cwEl('div', 'cwiz-msg', t('gt.noz'))); gbRender(body, o); return; }
-  const torqued = !!o.is_torqued;
-  if (!torqued) body.appendChild(cwEl('div', 'cwiz-msg', t('gt.torque')));
+  const why = gtGate(o);
+  if (why) body.appendChild(cwEl('div', 'cwiz-msg', why === 'torque' ? t('gt.torque') : t('gt.why.' + why)));
   const acts = cwEl('div', 'cwiz-acts');
   const armed = Date.now() < GT.armedUntil;
-  acts.append(cwBtn(t('gt.check'), () => gtRun(false), { disabled: GT.busy || GB.busy || !torqued, id: 'gt-check' }),
-    cwBtn(t(armed ? 'gt.store.confirm' : 'gt.store'), () => gtRun(true), { cls: armed ? 'btn-primary' : '', disabled: GT.busy || GB.busy || !torqued, id: 'gt-store', op: '/api/v1/gripper/calibration' }));
+  acts.append(cwBtn(t('gt.check'), () => gtRun(false), { disabled: GT.busy || GB.busy || !!why, id: 'gt-check' }),
+    cwBtn(t(armed ? 'gt.store.confirm' : 'gt.store'), () => gtRun(true), { cls: armed ? 'btn-primary' : '', disabled: GT.busy || GB.busy || !!why, id: 'gt-store', op: '/api/v1/gripper/calibration' }));
   body.appendChild(acts);
   if (GT.res) body.appendChild(cwEl('div', 'cwiz-msg' + (GT.res.pass ? ' ok' : ''), t('gt.res', { s: cwFmt(GT.res.stop_rad, 4), o: cwFmt(GT.res.offset_rad, 4), p: t(GT.res.pass ? 'gt.pass' : 'gt.fail') })));
   if (GT.status) body.appendChild(cwEl('div', 'cwiz-msg', GT.status));
@@ -142,11 +163,11 @@ function gbRender(body, o) {
   body.appendChild(cwEl('p', '', t('gb.lead')));
   row(t('gb.state'), t('gb.st.' + b.state) + ' · ' + t('gb.moves', { c: b.close_moves, o: b.open_moves }));
   body.appendChild(sec);
-  const torqued = !!o.is_torqued;
-  if (!torqued) body.appendChild(cwEl('div', 'cwiz-msg', t('gb.torque')));
+  const why = gtGate(o);
+  if (why) body.appendChild(cwEl('div', 'cwiz-msg', why === 'torque' ? t('gb.torque') : t('gt.why.' + why)));
   const armed = Date.now() < GB.armedUntil;
   const acts = cwEl('div', 'cwiz-acts');
-  const runBtn = cwBtn(t(armed ? 'gb.confirm' : 'gb.run'), gbRun, { cls: armed ? 'btn-primary' : '', disabled: GB.busy || GT.busy || !torqued, id: 'gb-run', op: '/api/v1/action/gripper_calibrate' });
+  const runBtn = cwBtn(t(armed ? 'gb.confirm' : 'gb.run'), gbRun, { cls: armed ? 'btn-primary' : '', disabled: GB.busy || GT.busy || !!why, id: 'gb-run', op: '/api/v1/action/gripper_calibrate' });
   acts.append(runBtn);
   body.appendChild(acts);
   if (GB.status) body.appendChild(cwEl('div', 'cwiz-msg' + (GB.ok ? ' ok' : ''), GB.status));

@@ -246,7 +246,9 @@ async function runPreset(name) {
   if (!isControlSnapValid(snap)) return;
   S.presetRunning = true;
   S.preset = { name, until: Date.now() + 15000, startedAt: Date.now() };
+  // fallback end after 15 s; while armd still reports the motion, render() ends it once armd stops reporting it
   const timer = setTimeout(() => {
+    if (presetArmdBusy()) return;
     if (S.preset && S.preset.name === name) S.preset = null;
     S.presetRunning = false;
   }, 15000);
@@ -308,7 +310,7 @@ function setUi(ui) {
   else $('side').insertBefore($('safety'), $('side').firstChild);
   if (ui === 'simple') $('cockpit').insertBefore($('gc-banner'), $('cockpit').firstChild);
   else $('side').insertBefore($('gc-banner'), $('safety').nextSibling);
-  if (ui === 'simple') $('cockpit').insertBefore($('ext-banner'), $('s-ready'));
+  if (ui === 'simple') $('cockpit').insertBefore($('ext-banner'), $('cockpit').querySelector('.ck-top'));
   else $('side').insertBefore($('ext-banner'), $('gc-banner').nextSibling);
   if (ui === 'simple') $('ck-safety').appendChild($('pose-card'));
   else $('side').insertBefore($('pose-card'), $('ext-banner').nextSibling);

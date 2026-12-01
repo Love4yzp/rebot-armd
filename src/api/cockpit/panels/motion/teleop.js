@@ -183,6 +183,24 @@ function cartVelocity() {
   }
   return v;
 }
+/* Gripper stream end. The stream stays active until |command - position| < GRIP_DONE_RAD. It also ends when the jaw
+   is stalled: no new command for GRIP_STALL_AFTER_MS and the jaw position moved less than GRIP_STALL_RAD over the last
+   GRIP_STALL_WINDOW_MS (an object between the jaws). Velocity samples do not decide it: on the real B601-DM the J7
+   velocity jitters 0.04..0.52 rad/s (stick-slip, 1 LSB = 0.0147 rad/s) while the position tracks the command. */
+const GRIP_DONE_RAD = 0.015, GRIP_STALL_AFTER_MS = 1200, GRIP_STALL_WINDOW_MS = 1000, GRIP_STALL_RAD = 0.01;
+const GRIP_HIST = [];
+function gripStreamStalled(pos) {
+  const now = Date.now();
+  if (!(S.gripCmdAt > 0) || !Array.isArray(pos) || pos.length <= GRIP || !Number.isFinite(pos[GRIP])) { GRIP_HIST.length = 0; return false; }
+  const last = GRIP_HIST[GRIP_HIST.length - 1];
+  if (!last || last[0] !== S.obsAt) GRIP_HIST.push([S.obsAt, pos[GRIP]]);
+  while (GRIP_HIST.length > 1 && GRIP_HIST[1][0] <= now - GRIP_STALL_WINDOW_MS) GRIP_HIST.shift();
+  if (Math.abs(gripRad() - pos[GRIP]) < GRIP_DONE_RAD) return false; // reached: the stream ends as done
+  if (now - S.gripCmdAt <= GRIP_STALL_AFTER_MS) return false;
+  const ref = GRIP_HIST[0]; // the newest sample at least the window old
+  if (!ref || ref[0] > now - GRIP_STALL_WINDOW_MS) return false;
+  return Math.abs(pos[GRIP] - ref[1]) < GRIP_STALL_RAD;
+}
 function cartGripVel() {
   const keyVel = (S.keys.has('KeyX') ? -1 : 0) + (S.keys.has('KeyZ') ? 1 : 0); // +1 = open, -1 = close
   return clamp(keyVel + (C.gripJog || 0), -1, 1);
@@ -315,7 +333,7 @@ function cartTick() {
     const gv = cartGripVel();
     const scale = speedScale();
     const gripErr = pos.length > GRIP ? Math.abs(gripRad() - pos[GRIP]) : 0;
-    const gripStalled = S.gripCmdAt > 0 && Date.now() - S.gripCmdAt > 1200 && Math.abs(S.obs.velocities?.[GRIP] ?? 0) < 0.05;
+    const gripStalled = gripStreamStalled(pos);
     if (gripStalled) S.gripCmdAt = 0;
     const gripMoving = (S.gripCmdAt > 0 && gripErr > 0.015 && !gripStalled) || gv !== 0;
     const hasInput = v.x || v.y || v.z || v.p || v.r || gripMoving;
@@ -387,8 +405,8 @@ function cartTick() {
   const v = cartVelocity();
   const gv = cartGripVel();
   const gripErr = pos.length > GRIP ? Math.abs(gripRad() - pos[GRIP]) : 0;
-  // stopped = no new command for 1.2 s AND the jaw is no longer moving (a full stroke takes ~4 s)
-  const gripStalled = S.gripCmdAt > 0 && Date.now() - S.gripCmdAt > 1200 && Math.abs(S.obs.velocities?.[GRIP] ?? 0) < 0.05;
+  // stopped: see gripStreamStalled (position progress, not one velocity sample)
+  const gripStalled = gripStreamStalled(pos);
   if (gripStalled) S.gripCmdAt = 0;
   const gripMoving = (S.gripCmdAt > 0 && gripErr > 0.015 && !gripStalled) || gv !== 0;
   const input = v.x || v.y || v.z || v.p || v.r || gripMoving;
@@ -543,7 +561,7 @@ function cartTickView() {
   const v = cartVelocity();
   const gv = cartGripVel();
   const gripErr = pos.length > GRIP ? Math.abs(gripRad() - pos[GRIP]) : 0;
-  const gripStalled = S.gripCmdAt > 0 && Date.now() - S.gripCmdAt > 1200 && Math.abs(S.obs.velocities?.[GRIP] ?? 0) < 0.05;
+  const gripStalled = gripStreamStalled(pos);
   if (gripStalled) S.gripCmdAt = 0;
   const gripMoving = (S.gripCmdAt > 0 && gripErr > 0.015 && !gripStalled) || gv !== 0;
   const motion = v.x || v.y || v.z || v.p || v.r;
@@ -1008,7 +1026,8 @@ function estopPinSync() {
   document.addEventListener('webkitfullscreenchange', sync);
   sync();
 })();
-$('fault-msg').addEventListener('click', () => { if (isStopped() || (!S.obs?.is_torqued && hasCarriedOverMotorErrors())) clearFault({ directLease: true }); });
+// a tap on the technical details opens them; it does not clear the fault
+$('fault-msg').addEventListener('click', (e) => { if (e.target.closest && e.target.closest('#fm-details')) return; if (isStopped() || (!S.obs?.is_torqued && hasCarriedOverMotorErrors())) clearFault({ directLease: true }); });
 
 /* speed */
 (() => {
