@@ -1063,8 +1063,10 @@ body.ui-expert .ops .ex-presets .gc-sw { grid-column: 1 / -1; min-height: 44px; 
   }
   body.ui-expert .topbar .brand-text { display: none; }
   body.ui-expert .topbar #ex-ph-status {
-    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; flex: 0 1 auto; min-width: 0; overflow: hidden;
-    white-space: normal; overflow-wrap: anywhere; line-height: 13px; padding: 3px 7px; font-size: 10.5px; height: auto; max-height: 34px;
+    /* one or two lines inside the same 26 px as #ui-seg (header controls share one height) */
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-box-pack: center; -webkit-line-clamp: 2; flex: 0 1 auto; min-width: 0; overflow: hidden;
+    white-space: normal; overflow-wrap: anywhere; box-sizing: border-box; height: 26px; max-height: 26px;
+    line-height: 11px; padding: 2px 7px; font-size: 10px;
   }
   body.ui-expert .topbar #ex-ph-status::before {
     display: inline-block; vertical-align: middle; margin-right: 5px;
