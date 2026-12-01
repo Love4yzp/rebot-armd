@@ -1,11 +1,15 @@
 //! Attempt-local Feetech qualification reads, using the owner's release budget.
 
 use super::*;
-use crate::model::{FeetechLimitJoint, FeetechLimitRefusal, FeetechServoLimits};
+use crate::model::{
+    FeetechLimitJoint, FeetechLimitRefusal, FeetechServoLimits, FeetechSettingMismatch,
+};
 
 use super::super::line_shapes::{ClosureOutcome, PumpBudget, TxRequest};
 use super::super::line_types::RxFrame;
-use super::super::qualification::{SETTINGS_LEN, SETTINGS_START};
+use super::super::qualification::{
+    qualification_mode_mismatch, qualification_range, SETTINGS_LEN, SETTINGS_START,
+};
 
 // With vision on, first RX took up to 13.6 ms and the RX tail was about 12 ms.
 // Wait past that combined bound from TX end or any more recent RX activity.
@@ -45,13 +49,31 @@ impl EnableSurvey {
         FeetechLimitRefusal {
             joints: [None; MAX_DOF],
             unreadable_mask: mask,
+            setting_mismatch: None,
         }
+    }
+
+    fn mismatch(setting: FeetechSettingMismatch) -> FeetechLimitRefusal {
+        FeetechLimitRefusal {
+            setting_mismatch: Some(setting),
+            ..Self::failed(0)
+        }
+    }
+
+    fn with_mode_mismatch(&self, mut refusal: FeetechLimitRefusal) -> FeetechLimitRefusal {
+        refusal.setting_mismatch = refusal.setting_mismatch.or_else(|| {
+            self.limits
+                .iter()
+                .flatten()
+                .find_map(|limits| qualification_mode_mismatch(limits.id, limits.mode))
+        });
+        refusal
     }
 
     pub(super) fn expired(&self, mask: u8) -> FeetechLimitRefusal {
         // On expiry even a complete survey is no longer usable for preseed.
         let remaining = mask & !((1u16 << self.pose_axis) - 1) as u8;
-        Self::failed(if remaining == 0 { mask } else { remaining })
+        self.with_mode_mismatch(Self::failed(if remaining == 0 { mask } else { remaining }))
     }
 }
 
@@ -65,11 +87,14 @@ impl<T: Transport> FeetechArmDriver<T> {
             .enable_survey
             .take()
             .expect("qualification Enable survey");
-        let result = self.qualification_step(job, &mut survey);
-        if result
-            .as_ref()
-            .is_err_and(|refusal| refusal.unreadable_mask != 0)
-        {
+        let result = self
+            .qualification_step(job, &mut survey)
+            .map_err(|refusal| survey.with_mode_mismatch(refusal));
+        if result.as_ref().is_err_and(|refusal| {
+            // An incomplete survey has no pose rows. Keep the snapshot for a
+            // completed survey whose mode or position disallows preseed.
+            refusal.joints.iter().all(Option::is_none)
+        }) {
             self.feetech_limits.fill(None);
         }
         self.rt.enable_survey = Some(survey);
@@ -145,7 +170,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if let Some((min, max)) = survey.range.take() {
             let (offset, mode) = self
                 .qualification_verified_settings(axis, &frame)
-                .map_err(|_| EnableSurvey::failed(mask))?;
+                .map_err(EnableSurvey::mismatch)?;
             survey.limits[axis] = Some(FeetechServoLimits {
                 id,
                 min,
@@ -155,12 +180,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             });
             survey.settings_axis += 1;
         } else {
-            let first = u16::from_le_bytes([frame.params[0], frame.params[1]]);
-            let max = u16::from_le_bytes([frame.params[2], frame.params[3]]);
-            if first > max || max > 4095 {
-                return Err(EnableSurvey::failed(mask));
-            }
-            survey.range = Some((first, max));
+            survey.range = Some(qualification_range(id, &frame).map_err(EnableSurvey::mismatch)?);
         }
         Ok(())
     }

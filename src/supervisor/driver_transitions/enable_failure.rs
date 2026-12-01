@@ -445,7 +445,9 @@ mod feetech_preseed_tests {
         };
         let error = crate::driver::ArmDriverError::FeetechPositionOutsideLimits(
             crate::model::FeetechLimitRefusal {
-                unreadable_mask: 0,                joints: [None; crate::rt_core::mailbox::MAX_DOF],
+                setting_mismatch: None,
+                unreadable_mask: 0,
+                joints: [None; crate::rt_core::mailbox::MAX_DOF],
             },
         );
         assert!(matches!(

@@ -146,7 +146,7 @@ impl ArmSupervisor {
     ) -> ArmObservation {
         let hold = &route.control;
         let sample_valid = sample.is_some_and(|s| now <= s.at + s.period * 2);
-        let mut obs = ArmObservation::blank();
+        let mut obs = self.blank_observation();
         obs.timestamp = sample
             .map_or(now, |s| s.at)
             .saturating_duration_since(self.hub.boot_instant())

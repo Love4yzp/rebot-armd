@@ -441,7 +441,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if recovery.is_none() && self.position_inhibit_mask() != 0 {
                 return Err(ArmDriverError::ProtocolStatic(crate::model::FEETECH_POSITION_INHIBITED_CODE));
             }
-            if self.feetech_qualification && !self.feetech_qualification_startup_verified {
+            if self.feetech_qualification && !self.feetech_startup_probe_complete {
                 return Err(ArmDriverError::FeetechPositionOutsideLimits(
                     EnableSurvey::new().expired(self.axis_mask() as u8),
                 ));

@@ -1,6 +1,8 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::driver::rt_contract::{AxisProbe, ProbeReport};
+use crate::model::{FeetechSetting, FeetechSettingMismatch};
 use crate::rt_core::executor::{executor_admission, AdmissionRefusal};
 use crate::transport::{DriverClock, MockClock};
 
@@ -9,6 +11,7 @@ use super::*;
 struct QualificationBus {
     clock: MockClock,
     present: Vec<u16>,
+    speed: Vec<u16>,
     min: Vec<u16>,
     max: Vec<u16>,
     offset: Vec<u16>,
@@ -25,6 +28,7 @@ struct QualificationBus {
     delayed_reply: Option<(Instant, Vec<u8>)>,
     reads: Vec<(u8, u8, usize, u8)>,
     writes: Vec<Vec<u8>>,
+    live_motion_writes: Option<Arc<AtomicUsize>>,
     torque: Vec<u8>,
 }
 
@@ -33,6 +37,7 @@ impl QualificationBus {
         Self {
             clock: MockClock::default(),
             present: present.to_vec(),
+            speed: vec![0; N],
             min: vec![856; N],
             max: vec![3000; N],
             offset: vec![42; N],
@@ -49,6 +54,7 @@ impl QualificationBus {
             delayed_reply: None,
             reads: Vec::new(),
             writes: Vec::new(),
+            live_motion_writes: None,
             torque: vec![0; N],
         }
     }
@@ -79,6 +85,7 @@ impl QualificationBus {
             }
             feetech::REG_PRESENT_POSITION => {
                 params[..2].copy_from_slice(&self.present[axis].to_le_bytes());
+                params[2..4].copy_from_slice(&self.speed[axis].to_le_bytes());
             }
             feetech::REG_TORQUE_ENABLE => params[0] = self.torque[axis],
             _ => panic!("unexpected register {register:#x}"),
@@ -105,7 +112,11 @@ impl QualificationBus {
 
 impl Transport for QualificationBus {
     fn clock(&self) -> Option<Arc<dyn DriverClock>> {
-        Some(Arc::new(self.clock.clone()))
+        if self.live_motion_writes.is_some() {
+            None
+        } else {
+            Some(Arc::new(self.clock.clone()))
+        }
     }
 
     fn supports_bounded_io(&self) -> bool {
@@ -131,6 +142,11 @@ impl Transport for QualificationBus {
             return Err(BoundedIoError::Fenced);
         }
         if matches!(packet[4], feetech::INST_SYNC_WRITE | feetech::INST_WRITE) {
+            if matches!(packet[5], feetech::REG_GOAL_POSITION | feetech::REG_TORQUE_ENABLE) {
+                if let Some(writes) = &self.live_motion_writes {
+                    writes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             if packet[5] == feetech::REG_GOAL_POSITION && self.short_goal_write {
                 self.writes.push(packet[..packet.len() - 1].to_vec());
                 return Err(BoundedIoError::ShortWrite {
@@ -301,8 +317,9 @@ fn release(
 fn enable_until_write_or_refusal(
     driver: &mut FeetechArmDriver<QualificationBus>,
 ) -> Result<(), ArmDriverError> {
-    for seq in 1..=40 {
-        let result = release(driver, seq, seq == 1)?;
+    let first = driver.control_release_id + 1;
+    for seq in first..first + 40 {
+        let result = release(driver, seq, seq == first)?;
         if !driver.transport().writes.is_empty() {
             return Ok(());
         }
@@ -375,6 +392,15 @@ fn feetech_qualification_refuses_outside_pose_and_wrong_mode_before_any_write() 
     assert_eq!(
         (rows[1].joint.get(), rows[1].present, rows[1].mode),
         (2, 2048, 1)
+    );
+    assert_eq!(
+        info.setting_mismatch,
+        Some(FeetechSettingMismatch {
+            servo_id: 2,
+            setting: FeetechSetting::Mode,
+            expected: 0,
+            observed: 1,
+        }),
     );
     assert!(driver.transport().writes.is_empty());
     assert_eq!(driver.transport().torque, [0; 2]);
@@ -565,22 +591,20 @@ fn feetech_qualification_legacy_target_and_hold_cannot_energize_off_servo() {
     assert_eq!(driver.transport().torque, [0]);
 }
 
-fn assert_protection_mismatch_rejected(
+fn assert_setting_mismatch_rejected(
     driver: &mut FeetechArmDriver<QualificationBus>,
-    axis: usize,
+    expected: FeetechSettingMismatch,
 ) {
     let mut axes = [AxisProbe::Unknown; 6];
     let report = driver.startup_probe(driver.clock_now() + Duration::from_millis(250), &mut axes);
-    assert!(
-        report.queried && !report.complete && report.failure.is_some(),
-        "{report:?}"
-    );
-    assert!(matches!(axes[axis], AxisProbe::Unknown), "{axes:?}");
+    crate::rt_core::executor::start_state::assert_feetech_startup_disarmed(&axes, report);
+    assert_eq!(report.tx, 30);
+    assert_eq!(driver.startup_survey_hold_mask(), 0);
     assert!(driver.feetech_servo_limits().iter().all(Option::is_none));
-    let result = driver.rt_start_torque(None, None);
+    let result = enable_until_write_or_refusal(driver);
     assert!(
         matches!(result, Err(ArmDriverError::FeetechPositionOutsideLimits(info))
-            if info.unreadable_mask == 0b11_1111),
+            if info.setting_mismatch == Some(expected) && info.unreadable_mask == 0),
         "{result:?}"
     );
     assert!(driver.transport().writes.is_empty());
@@ -592,7 +616,12 @@ fn feetech_qualification_rejects_wrong_signed_homing_offset() {
     let mut driver = qualified([2048; 6], [0; 6]);
     driver.config.joints[0].expected_homing_offset_steps = Some(5);
     driver.line.transport_mut().offset[0] = 0x0805;
-    assert_protection_mismatch_rejected(&mut driver, 0);
+    assert_setting_mismatch_rejected(&mut driver, FeetechSettingMismatch {
+        servo_id: 1,
+        setting: FeetechSetting::HomingOffset,
+        expected: 5,
+        observed: -5,
+    });
 }
 
 #[test]
@@ -601,7 +630,12 @@ fn feetech_qualification_checks_joint_six_current_and_overload() {
     driver.config.joints[5].protection_current_raw = Some(250);
     driver.config.joints[5].overload_torque_raw = Some(30);
     driver.line.transport_mut().overload_torque[5] = 30;
-    assert_protection_mismatch_rejected(&mut driver, 5);
+    assert_setting_mismatch_rejected(&mut driver, FeetechSettingMismatch {
+        servo_id: 6,
+        setting: FeetechSetting::ProtectionCurrent,
+        expected: 250,
+        observed: 500,
+    });
 
     driver
         .line
@@ -610,7 +644,12 @@ fn feetech_qualification_checks_joint_six_current_and_overload() {
         .advance(Duration::from_millis(20));
     driver.line.transport_mut().protection_current[5] = 250;
     driver.line.transport_mut().overload_torque[5] = 31;
-    assert_protection_mismatch_rejected(&mut driver, 5);
+    assert_setting_mismatch_rejected(&mut driver, FeetechSettingMismatch {
+        servo_id: 6,
+        setting: FeetechSetting::OverloadTorque,
+        expected: 30,
+        observed: 31,
+    });
 
     driver
         .line
@@ -619,6 +658,188 @@ fn feetech_qualification_checks_joint_six_current_and_overload() {
         .advance(Duration::from_millis(20));
     driver.line.transport_mut().overload_torque[5] = 30;
     assert_eq!(probe(&mut driver).tx, 30);
+}
+
+#[test]
+fn feetech_startup_overload_mismatch_preserves_torque_proof() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    driver.config.joints[5].overload_torque_raw = Some(40);
+    driver.line.transport_mut().overload_torque[5] = 25;
+    assert_setting_mismatch_rejected(&mut driver, FeetechSettingMismatch {
+        servo_id: 6,
+        setting: FeetechSetting::OverloadTorque,
+        expected: 40,
+        observed: 25,
+    });
+
+    driver.line.transport_mut().torque[0] = 1;
+    let mut axes = [AxisProbe::Unknown; 6];
+    let report = driver.startup_probe(driver.clock_now() + Duration::from_millis(250), &mut axes);
+    assert!(report.complete && report.failure.is_none(), "{report:?}");
+    assert!(matches!(axes[0], AxisProbe::Answered { torque: TorqueReg::On, .. }), "{axes:?}");
+    assert_eq!(driver.startup_survey_hold_mask(), 0);
+    assert!(driver.transport().writes.is_empty());
+}
+
+#[test]
+fn feetech_startup_mismatch_cannot_hide_a_missing_torque_reply() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    driver.config.joints[5].overload_torque_raw = Some(40);
+    let bus = driver.line.transport_mut();
+    bus.overload_torque[5] = 25;
+    bus.drop_read = Some((6, feetech::REG_TORQUE_ENABLE));
+    let mut axes = [AxisProbe::Unknown; 6];
+    let report = driver.startup_probe(driver.clock_now() + Duration::from_millis(250), &mut axes);
+    assert!(!report.complete && report.failure.is_some(), "{report:?}");
+    assert!(matches!(axes[5], AxisProbe::Unknown), "{axes:?}");
+    assert_eq!(driver.startup_survey_hold_mask(), 0);
+    assert!(driver.transport().writes.is_empty());
+}
+
+#[tokio::test]
+async fn feetech_startup_overload_mismatch_keeps_executor_idle_and_refuses_enable() {
+    use crate::auth::OperatorGrant;
+    use crate::rt_core::executor::ExecutorConfig;
+    use crate::rt_core::requests::lease::{LeaseOutcome, OwnerAuthPolicy, TorqueWsOutcome};
+    use crate::model::ArmConfig;
+    use crate::ArmSupervisor;
+    use axum::extract::State;
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let mut bus = QualificationBus::new([2048; 6], [0; 6]);
+    bus.live_motion_writes = Some(Arc::clone(&writes));
+    bus.overload_torque[5] = 25;
+    let mut driver = FeetechArmDriver::new(bus, (1..=6).collect())
+        .with_calibrated(true)
+        .with_tx_echo(Some(false))
+        .with_feetech_qualification();
+    driver.config.joints[5].overload_torque_raw = Some(40);
+    let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(config, true));
+    supervisor.try_set_driver(Box::new(driver)).await.unwrap();
+    let handle = supervisor
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .unwrap();
+    let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.start_state, "disarmed_confirmed");
+    let connection = supervisor.try_claim_ws_slot().unwrap();
+    supervisor.register_ws_connection_for_slot(connection.id()).await.unwrap();
+    let LeaseOutcome::Granted { generation, .. } =
+        supervisor.acquire_lease_ws(connection, "feetech-qualification", 1).await.unwrap()
+    else {
+        panic!("expected lease grant");
+    };
+    let before = supervisor.observation().await.unwrap();
+    assert_eq!(before.safety_state, crate::safety::SafetyState::Idle);
+    assert!(before.feetech_qualification && status.feetech_qualification);
+    let result = supervisor.torque_ws(
+        connection, generation, Some(before.epoch_id), true, 1, Ok(true),
+        OwnerAuthPolicy::None, OperatorGrant::unenforced(), supervisor.capture_admission_stamp(),
+    ).await.unwrap();
+    let TorqueWsOutcome::Rejected { error, epoch_id } = result else {
+        panic!("expected typed Enable refusal, got {result:?}");
+    };
+    assert_eq!(epoch_id, before.epoch_id);
+    assert_eq!(error.code.as_deref(), Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS));
+    let details = error.details.expect("typed setting evidence");
+    assert_eq!(details["recoverable"], true);
+    assert_eq!(details["setting_mismatch"], serde_json::json!({
+        "servo_id": 6, "setting": "overload torque", "expected": 40, "observed": 25,
+    }));
+    let after = supervisor.observation().await.unwrap();
+    assert_eq!(after.safety_state, crate::safety::SafetyState::Idle);
+    assert!(!after.is_torqued);
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    handle.stop_and_join();
+}
+
+async fn assert_motion_with_torque_off_enters_safe_hold(overload_torque: u8) {
+    use crate::model::ArmConfig;
+    use crate::rt_core::executor::ExecutorConfig;
+    use crate::ArmSupervisor;
+    use axum::extract::State;
+
+    let moving_driver = |live_motion_writes| {
+        let mut bus = QualificationBus::new([2048; 6], [0; 6]);
+        bus.live_motion_writes = live_motion_writes;
+        bus.overload_torque[5] = overload_torque;
+        // Negative speed, well above the stationary threshold in magnitude.
+        bus.speed[0] = 0x8000 | 100;
+        let mut driver = FeetechArmDriver::new(bus, (1..=6).collect())
+            .with_calibrated(true)
+            .with_tx_echo(Some(false))
+            .with_feetech_qualification();
+        driver.config.joints[5].overload_torque_raw = Some(40);
+        driver
+    };
+    let mut survey_driver = moving_driver(None);
+    survey_driver.set_estop_gate(crate::rt_core::urgent::EstopGate::new(
+        Arc::new(Default::default()),
+        Arc::new(Default::default()),
+    ));
+    assert!(probe(&mut survey_driver).measured_motion);
+    assert!(survey_driver.transport().writes.is_empty());
+
+    let writes = Arc::new(AtomicUsize::new(0));
+    let driver = moving_driver(Some(Arc::clone(&writes)));
+    let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(config, true));
+    supervisor.try_set_driver(Box::new(driver)).await.unwrap();
+
+    assert!(supervisor
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .is_err());
+    let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.start_state, "contradictory");
+    assert_eq!(status.safe_hold_state, "active");
+    assert!(status.detached_safe_hold);
+    assert_eq!(writes.load(Ordering::Relaxed), 0, "goal position or torque enable write");
+    // This mock can leave ProcessExit disable unconfirmed. The test runs in its own nextest process.
+    let shutdown = supervisor
+        .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(2))
+        .await;
+    use crate::supervisor::PanicDisableOutcome::{Confirmed, Unconfirmed};
+    assert!(matches!(shutdown, Confirmed | Unconfirmed), "{shutdown:?}");
+}
+
+#[tokio::test]
+async fn feetech_startup_mismatch_with_motion_enters_safe_hold() {
+    assert_motion_with_torque_off_enters_safe_hold(25).await;
+}
+
+#[tokio::test]
+async fn feetech_startup_without_mismatch_with_motion_enters_safe_hold() {
+    assert_motion_with_torque_off_enters_safe_hold(40).await;
+}
+
+#[test]
+fn feetech_startup_invalid_angle_limit_preserves_torque_proof() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    driver.line.transport_mut().max[5] = 4096;
+    assert_setting_mismatch_rejected(&mut driver, FeetechSettingMismatch {
+        servo_id: 6,
+        setting: FeetechSetting::MaximumAngleLimit,
+        expected: 4095,
+        observed: 4096,
+    });
+}
+
+#[test]
+fn feetech_enable_reports_verified_mode_mismatch_with_missing_pose() {
+    let mut driver = qualified([2048; 2], [0, 1]);
+    probe(&mut driver);
+    driver.line.transport_mut().drop_read = Some((2, feetech::REG_PRESENT_POSITION));
+    let result = enable_until_write_or_refusal(&mut driver);
+    assert!(matches!(result, Err(ArmDriverError::FeetechPositionOutsideLimits(info))
+        if info.unreadable_mask == 1 << 1 && info.setting_mismatch == Some(FeetechSettingMismatch {
+            servo_id: 2,
+            setting: FeetechSetting::Mode,
+            expected: 0,
+            observed: 1,
+        })), "{result:?}");
+    assert!(driver.transport().writes.is_empty());
 }
 
 #[test]
@@ -633,10 +854,16 @@ fn feetech_qualification_refuses_protection_changes_after_startup() {
 
         driver.line.transport_mut().protection_current[5] = current;
         driver.line.transport_mut().overload_torque[5] = overload;
+        let (setting, expected, observed) = if current == 500 {
+            (FeetechSetting::ProtectionCurrent, 250, 500)
+        } else {
+            (FeetechSetting::OverloadTorque, 30, 31)
+        };
+        let mismatch = FeetechSettingMismatch { servo_id: 6, setting, expected, observed };
         let result = enable_until_write_or_refusal(&mut driver);
         assert!(
             matches!(result, Err(ArmDriverError::FeetechPositionOutsideLimits(info))
-                if info.unreadable_mask == 1 << 5),
+                if info.unreadable_mask == 0 && info.setting_mismatch == Some(mismatch)),
             "{result:?}"
         );
         assert!(driver.transport().writes.is_empty());

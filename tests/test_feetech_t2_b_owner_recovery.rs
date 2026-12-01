@@ -14,7 +14,7 @@ use armd::driver::{
     TxBatchOutcome,
 };
 use armd::model::{
-    ArmConfig, FeetechLimitJoint, FeetechLimitRefusal, IsolatedAxisRecord, JointState, PositionInhibitReason,
+    ArmConfig, FeetechLimitJoint, FeetechLimitRefusal, FeetechSetting, FeetechSettingMismatch, IsolatedAxisRecord, JointState, PositionInhibitReason,
     PositionInhibitRefusalDetails, PositionInhibitRefusalKind, PositionInhibitsObservation,
     GoalWriteOverrunMetrics, TorqueSampleSource, FEETECH_POSITION_INHIBITED_CODE, FEETECH_POSITION_OUTSIDE_LIMITS,
 };
@@ -399,6 +399,12 @@ async fn executor_enable_limit_refusal_keeps_idle_and_preserves_per_request_witn
     };
     let epoch = sup.observation().await.unwrap().epoch_id;
 
+    let mismatch = FeetechSettingMismatch {
+        servo_id: 6,
+        setting: FeetechSetting::OverloadTorque,
+        expected: 40,
+        observed: 25,
+    };
     for (req_id, joint, present, min, max) in [(1, 2, 800, 856, 3900), (2, 6, 320, 1332, 2048)] {
         let mut joints = [None; MAX_DOF];
         joints[usize::from(joint) - 1] = Some(FeetechLimitJoint { joint: std::num::NonZeroU8::new(joint).unwrap(), present, min, max, mode: 0 });
@@ -407,7 +413,11 @@ async fn executor_enable_limit_refusal_keeps_idle_and_preserves_per_request_witn
             // The startup survey classified the driver as off. Periodic proof
             // can still be unavailable when the first Enable is rejected.
             state.disarmed_confirmed = req_id == 2;
-            state.limit_refusal = Some(FeetechLimitRefusal { joints, unreadable_mask: 0 });
+            state.limit_refusal = Some(FeetechLimitRefusal {
+                joints: if req_id == 1 { joints } else { [None; MAX_DOF] },
+                unreadable_mask: 0,
+                setting_mismatch: (req_id == 2).then_some(mismatch),
+            });
         }
         let outcome = sup.torque_ws(
             conn, generation, Some(epoch), true, req_id, Ok(true),
@@ -421,11 +431,21 @@ async fn executor_enable_limit_refusal_keeps_idle_and_preserves_per_request_witn
         assert_eq!(error.code.as_deref(), Some(FEETECH_POSITION_OUTSIDE_LIMITS));
         assert_eq!(
             *error.details.expect("structured Feetech limits"),
-            serde_json::json!({
-                "recoverable": true,
-                "joints": [{"joint": joint, "present": present, "min": min, "max": max, "mode": 0}],
-                "unreadable_joints": [],
-            }),
+            if req_id == 1 {
+                serde_json::json!({
+                    "recoverable": true,
+                    "joints": [{"joint": joint, "present": present, "min": min, "max": max, "mode": 0}],
+                    "unreadable_joints": [],
+                })
+            } else {
+                assert!(error.message.contains("Servo 6 overload torque (expected 40, observed 25)"));
+                serde_json::json!({
+                    "recoverable": true, "joints": [], "unreadable_joints": [],
+                    "setting_mismatch": {
+                        "servo_id": 6, "setting": "overload torque", "expected": 40, "observed": 25,
+                    },
+                })
+            },
         );
         let obs = sup.observation().await.unwrap();
         assert_eq!(obs.safety_state, SafetyState::Idle);

@@ -611,7 +611,7 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
     const hook = owner === 'motor_settings' ? (typeof msEvidenceFor === 'function' ? msEvidenceFor : null) : owner === 'latch' ? (typeof piEvidenceFor === 'function' ? piEvidenceFor : null) : null;
     const msg = String(d.message || d.error || (err && err.message) || '');
     if (e.code === 'FEETECH_POSITION_OUTSIDE_LIMITS') {
-      e.evidence = { message: msg, text: t('toast.enable_fail') + formatFeetechLimitRefusal(d.joints, d.unreadable_joints) };
+      e.evidence = { message: msg, text: t('toast.enable_fail') + formatFeetechLimitRefusal(d.joints, d.unreadable_joints, d.setting_mismatch) };
     } else {
       e.evidence = hook ? hook(e, d, err) : { message: msg, text: kind === 'inline' && typeof formatTorqueOffWouldDrop === 'function' ? formatTorqueOffWouldDrop(err) : e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
     }
@@ -713,12 +713,19 @@ function formatMotorNoReply(response) {
     ? t('err.motor_no_reply_joints', { joints: joints.join(LANG === 'zh' ? '、' : ', ') })
     : t('err.motor_no_reply');
 }
-function formatFeetechLimitRefusal(joints, unreadableJoints) {
+function formatFeetechLimitRefusal(joints, unreadableJoints, mismatch) {
   const validJoint = (joint) => Number.isInteger(joint) && joint > 0 && joint <= 255;
   const rows = Array.isArray(joints) ? joints.filter((row) => row && validJoint(row.joint)
     && [row.present, row.min, row.max, row.mode].every(Number.isInteger)) : [];
   const unreadable = Array.isArray(unreadableJoints) ? unreadableJoints.filter(validJoint) : [];
-  if (!rows.length && !unreadable.length) return t('feetech.limits.repair_unknown');
+  const setting = mismatch && Number.isInteger(mismatch.servo_id)
+    && mismatch.servo_id >= 0 && mismatch.servo_id <= 253
+    && ['homing offset', 'protection current', 'overload torque', 'mode', 'minimum angle limit', 'maximum angle limit'].includes(mismatch.setting)
+    && [mismatch.expected, mismatch.observed].every(Number.isInteger)
+    ? t(mismatch.setting.endsWith('angle limit') ? 'feetech.limits.bound' : 'feetech.limits.mismatch',
+      { ...mismatch, setting: t('feetech.setting.' + mismatch.setting) })
+    : '';
+  if (!rows.length && !unreadable.length && !setting) return t('feetech.limits.repair_unknown');
   const name = (joint) => {
     const label = `J${joint}`, part = jointMeta(joint - 1)?.part;
     return part ? `${label} (${t(part)})` : label;
@@ -727,6 +734,7 @@ function formatFeetechLimitRefusal(joints, unreadableJoints) {
   const position = rows.filter((row) => row.present < row.min || row.present > row.max).map((row) => row.joint);
   const wrongMode = rows.filter((row) => row.mode !== 0).map((row) => row.joint);
   return [
+    setting,
     position.length ? t('feetech.limits.repair', { joints: names(position) }) : '',
     wrongMode.length ? t('feetech.limits.mode', { joints: names(wrongMode) }) : '',
     unreadable.length ? t('feetech.limits.unreadable', { joints: names(unreadable) }) : '',

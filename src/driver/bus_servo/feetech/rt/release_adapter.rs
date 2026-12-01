@@ -5,6 +5,18 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.qualification_startup_probe(deadline, out)
     }
 
+    fn startup_survey_hold_mask(&self) -> u64 {
+        if self.feetech_qualification
+            && (!self.feetech_startup_probe_complete
+                || !self.feetech_limits[..self.servo_ids.len()]
+                    .iter()
+                    .all(|limits| limits.is_some_and(|limits| limits.mode == 0)))
+        {
+            return 0;
+        }
+        u64::MAX
+    }
+
     fn min_tx_per_release(&self) -> u32 {
         u32::from(MAX_TX)
     }

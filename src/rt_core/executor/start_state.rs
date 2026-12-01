@@ -120,7 +120,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         StartState::Silent
     } else if answered == count && survey.fault.is_some() {
         StartState::Faulted
-    } else if off == count {
+    } else if off == count && !report.measured_motion {
         StartState::Disarmed
     } else if unqualified
         && survey.fault.is_none()
@@ -131,6 +131,13 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         StartState::Contradictory
     };
     survey
+}
+
+#[cfg(test)]
+pub(crate) fn assert_feetech_startup_disarmed(axes: &[AxisProbe], report: ProbeReport) {
+    let survey = classify(axes, report, false);
+    assert_eq!(survey.state.as_str(), "disarmed_confirmed");
+    assert_eq!(survey.hold_mask, 0);
 }
 
 pub(super) enum Commissioning {
@@ -225,6 +232,56 @@ pub(super) fn commission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn feetech_qualification_is_shared_by_owner_status_and_observation() {
+        use crate::api::rest::get_owner_status;
+        use crate::model::{ArmConfig, SafeHoldReason};
+        use axum::extract::State;
+        use std::sync::Arc;
+
+        for admitted in [false, true] {
+            let supervisor = Arc::new(crate::ArmSupervisor::new_with_feetech_qualification(
+                ArmConfig::default(),
+                admitted,
+            ));
+            let status = get_owner_status(State(supervisor.clone())).await.0;
+            assert_eq!(status.feetech_qualification, admitted);
+            assert_eq!(supervisor.get_observation().await.feetech_qualification, admitted);
+
+            supervisor
+                .legacy_safe_hold_control()
+                .mark_active(SafeHoldReason::StartupEnergized);
+            let obs = supervisor.safe_hold_observation().expect("active SAFE-HOLD route");
+            assert_eq!(obs.safety_state, crate::safety::SafetyState::EStop);
+            assert_eq!(obs.feetech_qualification, admitted);
+            let obs = supervisor.observation().await.expect("SAFE-HOLD observation");
+            assert_eq!(obs.feetech_qualification, admitted);
+        }
+    }
+
+    #[tokio::test]
+    async fn feetech_qualification_survives_owner_failure_before_first_snapshot() {
+        use crate::api::rest::get_owner_status;
+        use axum::extract::State;
+        use std::sync::Arc;
+
+        for admitted in [false, true] {
+            let supervisor = Arc::new(crate::ArmSupervisor::new_with_feetech_qualification(
+                crate::model::ArmConfig::default(),
+                admitted,
+            ));
+            supervisor.force_owner_failed_for_mock_test().await.unwrap();
+            assert!(supervisor.hub().latest().is_none());
+            assert!(supervisor.observation().await.is_err());
+
+            let status = get_owner_status(State(Arc::clone(&supervisor))).await.0;
+            assert_eq!(status.owner_state, "failed");
+            assert_eq!(status.feetech_qualification, admitted);
+            let obs = supervisor.get_observation().await;
+            assert_eq!(obs.feetech_qualification, status.feetech_qualification);
+        }
+    }
 
     #[tokio::test]
     async fn owner_status_keeps_unqualified_notice_through_every_start_state() {
