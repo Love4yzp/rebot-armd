@@ -1093,13 +1093,17 @@ function depthSchedule(ms = 0) {
   DEPTH.timer = setTimeout(() => { DEPTH.timer = null; depthShot(); }, wait);
 }
 async function depthFetch(retried = false) {
+  const recognizing = !!(OVSUB.id || CALSUB.id) || (!VM.subs && DET.enabled);
   const ctl = new AbortController();
-  const tm = setTimeout(() => ctl.abort(), 4500); // armd gives the detector 3 s
+  const tm = setTimeout(() => ctl.abort(), 7500); // armd allows 6000 ms for its upstream exchange
   try {
     const res = await fetch('/api/v1/vision/depth', { signal: ctl.signal, cache: 'no-store' });
-    if (res.ok) return { map: depthParse(await res.arrayBuffer()) };
+    if (res.ok) {
+      const body = await res.arrayBuffer();
+      try { return { map: depthParse(body) }; } catch (_) { return { status: 0, key: 'depth.st.fail' }; }
+    }
     let data = null;
-    try { data = await res.json(); } catch (_) {}
+    try { data = await res.json(); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
     if (res.status === 403 && data && data.code === 'OPERATOR_REQUIRED') {
       clearTimeout(tm);
       if (!retried && await opRequire('/api/v1/vision/depth')) return depthFetch(true);
@@ -1108,10 +1112,13 @@ async function depthFetch(retried = false) {
     const ra = Number(res.headers.get('retry-after'));
     const err = data && data.error;
     const key = res.status === 429 ? 'depth.st.rate' : err === 'depth busy' ? 'depth.st.busy'
+      : res.status === 504 && err === 'depth timeout' && (data.recognition_active ?? recognizing) ? 'depth.st.recognitionTimeout'
+      : res.status === 504 && err === 'detector timed out' ? 'depth.st.detectorTimeout'
+      : res.status === 502 && err === 'detector unreachable' ? 'depth.st.network'
       : err === 'depth unavailable' || err === 'depth not metric' || res.status === 404 ? 'depth.st.na' : 'depth.st.fail';
     return { status: res.status, key, retryMs: (data && Number(data.retry_after_ms)) || (ra > 0 ? ra * 1000 : DEPTH_MIN_GAP_MS) };
-  } catch (_) {
-    return { status: 0, key: 'depth.st.fail' };
+  } catch (e) {
+    return { status: 0, key: e.name === 'AbortError' ? 'depth.st.browserTimeout' : 'depth.st.network' };
   } finally { clearTimeout(tm); }
 }
 async function depthShot() {

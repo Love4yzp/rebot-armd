@@ -531,7 +531,8 @@ fn trigger_body_wait_ms(body: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(body).ok()?.get("wait_ms")?.as_u64().map(|w| w.min(MAX_WAIT_MS))
 }
 
-/// Upstream `/api/depth` waits this long for its frame; armd gives the exchange [`DEPTH_TIMEOUT`].
+/// Upstream `/api/depth` waits this long for its frame. The armd exchange deadline
+/// [`DEPTH_TIMEOUT`] leaves time for the reply, and the cockpit allows 7500 ms.
 const DEPTH_WAIT_MS: u64 = 4500;
 const DEPTH_TIMEOUT: Duration = Duration::from_millis(6000);
 
