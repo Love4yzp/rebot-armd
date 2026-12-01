@@ -1,9 +1,11 @@
 /* =================================================================
    3D arm view, loaded on first open: three.js + urdf-loader (/assets/three-urdf.min.js, embedded),
-   URDF and decimated meshes from the kit asset directory (/assets/model/). Without meshes it draws a
-   stick figure through the URDF joint frames (VIK). Angles: motor angle = URDF angle for J1..J6; J7 maps
-   to the finger travel via the profile gripper_policy (CFG.gripClosed / gripOpen). Renders at most
-   ~30 fps and only when the pose, the scene or the camera changed.
+   the connected arm's URDF and decimated meshes from the kit asset directory (/assets/model/), chosen by
+   v3ModelSpec. Each armd joint drives a named URDF joint (model angle = sign * joint + offset from the
+   schema's model_joint_map); the B601-DM jaw maps to the finger travel via the profile gripper_policy
+   (CFG.gripClosed / gripOpen). Without its meshes the B601-DM draws a stick figure through the VIK joint
+   frames; any other arm without a valid model bundle shows no figure and a note. Renders at most ~30 fps
+   and only when the pose, the scene or the camera changed.
    ================================================================= */
 const V3 = window.V3 = { open: false, init: null, T: null, r: null, scene: null, cam: null, ctl: null, root: null, solid: null, ghost: null,
   extras: null, sandboxGroup: null, sandboxMeshes: null, simSceneGroup: null, simFreeMap: null, simModeActive: false, simSceneKey: '',
@@ -11,6 +13,33 @@ const V3 = window.V3 = { open: false, init: null, T: null, r: null, scene: null,
 const V3_FINGER_M = 0.0425; // URDF left/right_finger_joint upper limit (m)
 const V3_LINK_OF = { gripper_body: 'end_link', finger_L: 'left_finger', finger_R: 'right_finger' };
 const v3Geo = new Map();
+// The cockpit models armd ships (scripts/stage_model_assets.sh): URDF and mesh folder under /assets/model/,
+// the URDF joints driven by armd joints 0..n-1, the jaw joint, the tip link. `cartMap`: angles from
+// toModel6 (the B601-DM model offsets, URL overrides and VIK share it); `stick`: VIK stick figure fallback.
+const V3_MODELS = {
+  b601dm: { urdf: 'reBot-DevArm_gripper.urdf', dir: 'meshes/', joints: ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6'],
+    fingers: ['left_finger_joint', 'right_finger_joint'], tip: 'end_link', cartMap: true, stick: true },
+  so101: { urdf: 'so101_new_calib.urdf', dir: 'so101_meshes/', joints: ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll'],
+    jaw: 'gripper', tip: 'gripper_frame_link' },
+  b601rs: { urdf: 'ReBot_Arm_RS.urdf', dir: 'b601rs_meshes/', joints: ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6'], tip: 'gripper_end' },
+};
+// The model of the arm the schema describes, or null (no figure, "3D model unavailable"). The only place that
+// picks a model: the arm UI descriptor's model declaration replaces the lookup below.
+function v3ModelSpec(sc) {
+  if (!sc) return null;
+  const id = String(sc.profile_id || '');
+  const key = sc.kinematics === 'RebotDevArm' || (!sc.kinematics && id === 'rebot_b601dm') ? 'b601dm'
+    : sc.kinematics === 'Urdf' && /^so_arm10[01]$/.test(id) ? 'so101'
+    : sc.kinematics === 'Urdf' && id === 'rebot_b601_rs' ? 'b601rs' : null;
+  const m = key && V3_MODELS[key];
+  const dof = Array.isArray(sc.limits) ? sc.limits.length : sc.dof;
+  if (!m || sc.arm_dof !== m.joints.length) return null;
+  const map = Array.isArray(sc.model_joint_map) ? sc.model_joint_map : [];
+  const bind = m.joints.map((name, i) => ({ name, i, sign: map[i] ? map[i].sign : 1, off: map[i] ? map[i].offset_rad : 0 }));
+  if (bind.some((b) => (b.sign !== 1 && b.sign !== -1) || !Number.isFinite(b.off))) return null;
+  const g = Number.isInteger(sc.gripper_joint) && sc.gripper_joint >= m.joints.length && sc.gripper_joint < dof ? sc.gripper_joint : null;
+  return { key, ...m, bind, grip: (m.jaw || m.fingers) && g !== null ? g : null };
+}
 function v3Toggle(open) {
   V3.open = open;
   $('view3d').hidden = !open;
@@ -34,6 +63,17 @@ async function v3Init() {
   setText($('v3-status'), t('v3.loading'));
   if (schemaReady) await Promise.race([schemaReady, new Promise((r) => setTimeout(r, 1500))]);
   const T = V3.T = await import('/assets/three-urdf.min.js');
+  if (!V3.r) v3Scene(T);
+  const seq = V3.loadSeq = (V3.loadSeq || 0) + 1; // a profile change starts a new load; older loads are dropped
+  const fig = await v3LoadModel(T);
+  if (seq !== V3.loadSeq) return;
+  for (const f of [V3.solid, V3.ghost]) if (f) V3.root.remove(f.obj);
+  V3.solid = fig.solid; V3.ghost = fig.ghost; V3.spec = fig.spec; V3.mode = fig.mode;
+  $('view3d').dataset.model = V3.mode;
+  if (V3.solid) { V3.ghost.obj.renderOrder = 2; V3.root.add(V3.solid.obj, V3.ghost.obj); }
+  V3.key = ''; V3.framed = false; V3.dirty = true;
+}
+function v3Scene(T) {
   const cv = $('v3-canvas');
   V3.r = new T.WebGLRenderer({ canvas: cv, antialias: true, preserveDrawingBuffer: true });
   V3.r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -43,33 +83,38 @@ async function v3Init() {
   const sun = new T.DirectionalLight(0xffffff, 1.8); sun.position.set(1.2, 2.0, 1.0); scene.add(sun);
   V3.cam = new T.PerspectiveCamera(42, 1, 0.01, 20);
   V3.ctl = new T.OrbitControls(V3.cam, cv);
+  V3.cam.position.set(0.62, 0.62, 0.66); // v3Frame aims at the arm; without a figure the floor stays in this view
   V3.ctl.target.set(0.05, 0.22, 0); V3.ctl.minDistance = 0.25; V3.ctl.maxDistance = 4; V3.ctl.update();
   V3.ctl.addEventListener('change', () => { V3.dirty = true; });
   // URDF base_link (z up) -> three.js (y up)
   V3.root = new T.Group(); V3.root.rotation.x = -Math.PI / 2; scene.add(V3.root);
   V3.ghostMat = new T.MeshBasicMaterial({ color: 0x3b82f6, transparent: true, opacity: 0.28, depthWrite: false });
+  new ResizeObserver(() => { if (V3.open) v3Resize(); }).observe($('view3d'));
+}
+// measured + ghost figures of the current arm: meshes ('mesh'), the B601-DM stick figure ('stick') or none ('none')
+async function v3LoadModel(T) {
+  let sc = null;
+  try { const r = await fetch('/api/v1/observation/schema'); if (r.ok) sc = await r.json(); } catch (_) {}
+  const spec = v3ModelSpec(sc);
+  if (!spec) return { spec, mode: 'none', solid: null, ghost: null };
   let urdf = null, man = null;
-  const isSoArm = S.profileId && S.profileId.startsWith('so_arm');
-  const urdfFile = isSoArm ? '/assets/model/so101_new_calib.urdf' : '/assets/model/reBot-DevArm_gripper.urdf';
-  const manFile = isSoArm ? '/assets/model/so101_meshes/manifest.json' : '/assets/model/meshes/manifest.json';
-  const binDir = isSoArm ? '/assets/model/so101_meshes/' : '/assets/model/meshes/';
   try {
-    const [u, m] = await Promise.all([fetch(urdfFile), fetch(manFile)]);
+    const [u, m] = await Promise.all([fetch('/assets/model/' + spec.urdf), fetch('/assets/model/' + spec.dir + 'manifest.json')]);
     if (u.ok && m.ok) { urdf = await u.text(); man = await m.json(); }
     if (man && man.format === 'rbm1' && /^[\w.-]+$/.test(man.file || '')) {
-      const b = await fetch(binDir + man.file);
+      const b = await fetch('/assets/model/' + spec.dir + man.file);
       man.buf = b.ok ? await b.arrayBuffer() : null;
     } else man = null;
-  } catch (_) { man = null; /* stick figure */ }
+  } catch (_) { man = null; }
   if (urdf && man && man.links && man.buf && man.buf.byteLength === man.bytes) {
-    try { V3.solid = await v3Robot(T, urdf, man, false); V3.ghost = await v3Robot(T, urdf, man, true); V3.mode = 'mesh'; }
-    catch (e) { console.warn('3D meshes', e); V3.solid = V3.ghost = null; }
+    try {
+      v3Geo.clear();
+      const solid = await v3Robot(T, urdf, man, false, spec), ghost = await v3Robot(T, urdf, man, true, spec);
+      return { spec, mode: 'mesh', solid, ghost };
+    } catch (e) { console.warn('3D meshes', e); }
   }
-  if (!V3.solid) { V3.solid = v3Stick(T, false); V3.ghost = v3Stick(T, true); V3.mode = 'stick'; }
-  V3.ghost.obj.renderOrder = 2;
-  V3.root.add(V3.solid.obj, V3.ghost.obj);
-  new ResizeObserver(() => { if (V3.open) v3Resize(); }).observe($('view3d'));
-  V3.key = '';
+  if (spec.stick) return { spec, mode: 'stick', solid: v3Stick(T, false), ghost: v3Stick(T, true) };
+  return { spec, mode: 'none', solid: null, ghost: null };
 }
 // One part of meshes/arm.bin (layout: scripts/decimate_meshes.py): Uint16 positions quantized to the
 // part's bbox, then Uint16/Uint32 triangle indices. Returns a non-indexed geometry whose normals are
@@ -111,7 +156,7 @@ function v3Part(T, buf, pt) {
   geo.setAttribute('normal', new T.Float32BufferAttribute(nor, 3));
   return geo;
 }
-function v3Robot(T, urdf, man, ghost) {
+function v3Robot(T, urdf, man, ghost, spec) {
   const loader = new T.URDFLoader();
   loader.packages = (pkg) => '/assets/model/' + pkg;
   loader.loadMeshCb = (path, _mgr, _mat, done) => {
@@ -127,20 +172,17 @@ function v3Robot(T, urdf, man, ghost) {
     done(g);
   };
   const robot = loader.parse(urdf);
+  const missing = [...spec.joints, ...(spec.jaw ? [spec.jaw] : []), ...(spec.fingers || [])].filter((n) => !robot.joints[n]);
+  if (missing.length || !robot.links[spec.tip]) throw new Error('URDF lacks ' + (missing.join(', ') || spec.tip));
+  for (const b of spec.bind) robot.joints[b.name].ignoreLimits = true; // draw the measured pose; armd owns the limits
   return Promise.resolve({
     obj: robot,
     set(q) {
-      const isSoArm = S.profileId && S.profileId.startsWith('so_arm');
-      if (isSoArm) {
-        const jNames = S.jointNames || ['shoulder_pan', 'shoulder_lift', 'elbow_flex', 'wrist_flex', 'wrist_roll', 'gripper'];
-        for (let i = 0; i < Math.min(q.length, jNames.length); i++) {
-          robot.setJointValue(jNames[i], q[i]);
-        }
-      } else {
-        const m = toModel6(q);
-        for (let i = 0; i < 6; i++) robot.setJointValue('joint' + (i + 1), m[i]);
-        if (q.length > 6) { const d = gripFrac(q[6]) * V3_FINGER_M; robot.setJointValue('left_finger_joint', d); robot.setJointValue('right_finger_joint', d); }
-      }
+      const m = spec.cartMap ? toModel6(q) : null;
+      for (const b of spec.bind) robot.setJointValue(b.name, m ? m[b.i] : b.sign * (Number(q[b.i]) || 0) + b.off);
+      if (spec.grip === null || !Number.isFinite(q[spec.grip])) return;
+      if (spec.jaw) robot.setJointValue(spec.jaw, q[spec.grip]);
+      else { const d = gripFrac(q[spec.grip]) * V3_FINGER_M; for (const n of spec.fingers) robot.setJointValue(n, d); }
     },
     setHideFingers(hide) {
       for (const k of ['left_finger', 'right_finger', 'left_finger_link', 'right_finger_link', 'finger_left', 'finger_right']) {
@@ -148,15 +190,13 @@ function v3Robot(T, urdf, man, ghost) {
       }
     },
     end() {
-      const link = robot.links.end_link || robot.links.gripper_frame_link || robot.links.moving_jaw_so101_v1_link || robot.links.gripper_link;
-      if (!link) return [0, 0, 0];
-      const v = link.getWorldPosition(new T.Vector3());
+      const v = robot.links[spec.tip].getWorldPosition(new T.Vector3());
       V3.root.worldToLocal(v);
       return [v.x, v.y, v.z];
     },
   });
 }
-// stick figure through the URDF joint frames: base, J1..J6 origins, end_link
+// B601-DM stick figure through the VIK joint frames: base, J1..J6 origins, end_link
 function v3Stick(T, ghost) {
   const obj = new T.Group();
   const bone = ghost ? V3.ghostMat : new T.MeshStandardMaterial({ color: 0x3a3f3b, roughness: 0.6 });
@@ -168,9 +208,6 @@ function v3Stick(T, ghost) {
   return {
     obj,
     set(q) {
-      if (S.armDof !== 6 || (S.profileId && S.profileId.startsWith('so_arm'))) {
-        return;
-      }
       const f = VIK.frames(toModel6(q));
       const pts = [[0, 0, 0], ...f.o, f.p];
       pts.forEach((p, i) => balls[i].position.set(p[0], p[1], p[2]));
@@ -464,7 +501,13 @@ function v3Frame() {
 }
 function v3Tick(ts) {
   V3.raf = V3.open ? requestAnimationFrame(v3Tick) : 0;
-  if (!V3.open || !V3.solid || ts - V3.last < 33) return;
+  if (!V3.open || !V3.r || ts - V3.last < 33) return;
+  if (!V3.solid) { // no model for this profile: the floor, workspace and keep-out boxes stay, with a note
+    const st = V3.mode === 'none' ? t('v3.none') : '';
+    if ($('v3-status').textContent !== st) setText($('v3-status'), st);
+    if (V3.dirty) { V3.dirty = false; V3.last = ts; V3.renders++; V3.r.render(V3.scene, V3.cam); }
+    return;
+  }
   const o = S.obs, live = isLive(), wasm = window.WASM_SIM;
   let st = '';
   if (wasm && wasm.ready && Array.isArray(wasm.positions)) {
