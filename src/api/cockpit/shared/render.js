@@ -175,7 +175,7 @@ function frame(ts) {
         const near = f < 0.05 || f > 0.95;
         r.row.classList.toggle('near', live && near);
         // which UI direction pushes toward each limit
-        const sign = CFG.jogSign[i] ?? 1;
+        const sign = jogSignFor(i);
         const atMin = f < 0.03, atMax = f > 0.97;
         r.pos.classList.toggle('at-limit', live && (sign > 0 ? atMax : atMin));
         r.neg.classList.toggle('at-limit', live && (sign > 0 ? atMin : atMax));

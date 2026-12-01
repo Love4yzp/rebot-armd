@@ -149,10 +149,20 @@ async function caseSix(browser) {
     check(rows[5]?.unit === '°', `six/no jaw: J6 shows degrees (${rows[5]?.unit})`);
     check(rows.every((r, i) => r.l2.includes(`joint_${i + 1}`)), `six/no jaw: rows show schema names (${rows.map((r) => r.l2).join(' | ')})`);
     // Hidden in every control mode (joystick column, Cartesian slider and pad), not only in the current one.
-    for (const sel of ['#grip-col', '.grip-slider', '#pad-sgrip']) check(await c.page.evaluate((q) => { const e = document.querySelector(q); return !e || !!e.closest('[hidden]'); }, sel), `six/no jaw: no jaw widget ${sel}`);
+    for (const sel of ['#grip-col', '.grip-slider', '#pad-sgrip', '#s-grip-readout']) check(await c.page.evaluate((q) => { const e = document.querySelector(q); return !e || !!e.closest('[hidden]'); }, sel), `six/no jaw: no jaw widget ${sel}`);
     const note = await c.page.evaluate(() => { const n = document.getElementById('armui-note'); return n && !n.hidden ? n.textContent : ''; });
     check(note === '仅支持关节控制。此配置没有可用的空间位姿控制。', `six/no jaw: joint-only note (${JSON.stringify(note)})`);
     await shot(c.page, 'zh-390-six-no-jaw-rows');
+    const ui = await c.page.evaluate(() => ({
+      heading: document.getElementById('ph-title').querySelector('b')?.textContent,
+      kb: [...document.querySelectorAll('.kbd-help .kb-jrow')].filter((e) => !e.querySelector('kbd')).map((e) => e.textContent),
+      cartHelp: [...document.querySelectorAll('.kbd-help .kb-cart')].every((e) => e.hidden),
+      inspect: [...document.querySelectorAll('[data-preset="inspect"], [data-ex-preset="inspect"]')].map((e) => e.hidden),
+    }));
+    check(ui.heading === 'J1–J6', `six/no jaw: joint heading from the descriptor (${ui.heading})`);
+    check(ui.kb.length === 6 && ui.kb.every((x, i) => x.includes(`joint_${i + 1}`) && x.includes('负向 / 正向')), `six/no jaw: keyboard help lists the schema joints (${ui.kb.join(' | ')})`);
+    check(ui.cartHelp, 'six/no jaw: Cartesian keyboard help hidden');
+    check(ui.inspect.length > 0 && ui.inspect.every(Boolean), `six/no jaw: Inspect hidden without a declared preset (${JSON.stringify(ui.inspect)})`);
     await enable(c.page);
     const j60 = (await measured(c.page))[5];
     check(j60 > 0.3, `six/no jaw: J6 starts above zero (${j60})`);
@@ -161,16 +171,68 @@ async function caseSix(browser) {
     check(c.servo(m).length === 0 && c.http.slice(h).filter((p) => p.startsWith('/api/v1/motion') || p.startsWith('/api/v1/action')).length === 0,
       `six/no jaw: Z/X send nothing (servo ${c.servo(m).length}, http ${JSON.stringify(c.http.slice(h))})`);
     m = c.sent.length;
-    await holdKey(c.page, 'KeyD', 700); // J1 +
+    const p0 = await measured(c.page);
+    await holdKey(c.page, 'KeyD', 700); // J1 + (Positive)
     let frames = c.servo(m);
     check(frames.length > 0 && frames.every((f) => Math.abs(f[5] - j60) < 0.01), `six/no jaw: jogging J1 keeps J6 at ${j60.toFixed(3)} (J6 sent ${[...new Set(frames.map((f) => f[5].toFixed(3)))].join(',') || 'none'})`);
-    check(frames.length > 0 && frames.some((f) => Math.abs(f[0]) > 0.01), 'six/no jaw: J1 moved in the frames');
+    const j1max = frames.length ? Math.max(...frames.map((f) => f[0])) : NaN, j1min = frames.length ? Math.min(...frames.map((f) => f[0])) : NaN;
+    check(frames.length > 0 && j1max > p0[0] + 0.01 && j1min > p0[0] - 0.005, `six/no jaw: Positive J1 (D) drives J1 positive in motor coordinates (start ${p0[0].toFixed(3)}, sent ${j1min.toFixed(3)}..${j1max.toFixed(3)})`);
+    // J3 and J4 carry a B601 inversion in CFG.jogSign; on generic rows Positive is +rad as well.
+    for (const [code, j] of [['ArrowUp', 2], ['KeyE', 3]]) {
+      await sleep(300);
+      const q0 = (await measured(c.page))[j]; m = c.sent.length;
+      await holdKey(c.page, code, 500);
+      const fr = c.servo(m), hi = fr.length ? Math.max(...fr.map((f) => f[j])) : NaN, lo = fr.length ? Math.min(...fr.map((f) => f[j])) : NaN;
+      check(fr.length > 0 && hi > q0 + 0.01 && lo > q0 - 0.005, `six/no jaw: Positive J${j + 1} (${code}) sends +rad (start ${q0.toFixed(3)}, sent ${lo.toFixed(3)}..${hi.toFixed(3)})`);
+    }
     await sleep(500);
     m = c.sent.length;
     const j6b = (await measured(c.page))[5];
     await holdKey(c.page, 'KeyF', 700); // J6 + (the R/F wrist keys)
     frames = c.servo(m);
     check(frames.length > 0 && Math.max(...frames.map((f) => f[5])) > j6b + 0.02, `six/no jaw: F jogs J6 positively from ${j6b.toFixed(3)} (${frames.length} frames)`);
+    await sleep(300);
+
+    // Inspect without a declared preset: nothing leaves the page even when the sender is called directly.
+    m = c.sent.length; let h0 = c.http.length;
+    await c.page.evaluate(async () => { for (const b of document.querySelectorAll('[data-preset="inspect"], [data-ex-preset="inspect"]')) b.click(); await runPreset('inspect'); });
+    await sleep(400);
+    check(c.sent.slice(m).filter((f) => f.type === 'preset').length === 0 && c.http.slice(h0).filter((p) => p === '/api/v1/motion/jog').length === 0,
+      `six/no jaw: Inspect sends no preset frame and no /motion/jog (${JSON.stringify(c.sent.slice(m).map((f) => f.type))}, ${JSON.stringify(c.http.slice(h0))})`);
+
+    // REST servo writer validates first: [999] sends nothing, a valid 6-value target sends one request.
+    // api() carries actuator paths over the socket RPC or HTTP: count both.
+    const servoReq = (h, w) => c.http.slice(h).filter((p) => p === '/api/v1/motion/servo').length + c.sent.slice(w).filter((f) => JSON.stringify(f).includes('/api/v1/motion/servo')).length;
+    h0 = c.http.length; m = c.sent.length;
+    const rest = await c.page.evaluate(() => { const tx = CFG.cart.tx; CFG.cart.tx = 'rest'; try { cartSend([999]); } finally { CFG.cart.tx = tx; } return tx; });
+    await sleep(300);
+    check(servoReq(h0, m) === 0, `six/no jaw: REST cartSend([999]) sends no /motion/servo (${JSON.stringify(c.http.slice(h0))}; tx was ${rest})`);
+    h0 = c.http.length; m = c.sent.length;
+    await c.page.evaluate(() => { const tx = CFG.cart.tx; CFG.cart.tx = 'rest'; try { cartSend(S.obs.positions.slice(0, S.dof)); } finally { CFG.cart.tx = tx; } });
+    await sleep(500);
+    check(servoReq(h0, m) === 1, `six/no jaw: REST cartSend(valid) sends one /motion/servo (positive control, http ${JSON.stringify(c.http.slice(h0))}, ws ${JSON.stringify(c.sent.slice(m).map((f) => f.type + (f.path ? ':' + f.path : '')))})`);
+    await sleep(300);
+
+    // Expert -> Simple -> Expert -> Simple on a joint-only arm: joint mode throughout; the translation pad sends no Cartesian command.
+    const modes = [];
+    for (const u of ['simple', 'expert', 'simple']) {
+      await c.page.click(`#ui-seg [data-ui="${u}"]`); await sleep(200);
+      modes.push(await c.page.evaluate(() => `${S.ui}:${S.ctl}:${S.mode}`));
+    }
+    check(modes.every((x) => !x.includes('cart')), `six/no jaw: mode switches stay in joint control (${modes.join(' ')})`);
+    m = c.sent.length; h0 = c.http.length;
+    const pad = await c.page.$('#pad-sxy'), box = pad && await pad.boundingBox();
+    if (box && box.width > 0) {
+      await c.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await c.page.mouse.down();
+      await c.page.mouse.move(box.x + box.width / 2, box.y + 2, { steps: 5 }); await sleep(700); await c.page.mouse.up();
+    } else {
+      await c.page.evaluate(() => { C.axes.sxy = [0, 1]; }); await sleep(700); await c.page.evaluate(() => { C.axes.sxy = [0, 0]; });
+    }
+    await sleep(300);
+    const after = await c.page.evaluate(() => S.mode);
+    const cartHttp = c.http.slice(h0).filter((p) => p.startsWith('/api/v1/motion') || p.startsWith('/api/v1/action'));
+    check(after !== 'cart' && c.servo(m).length === 0 && cartHttp.length === 0,
+      `six/no jaw: translation pad (${box ? 'pointer' : 'axes'}) sends no Cartesian command (mode ${after}, servo ${c.servo(m).length}, http ${JSON.stringify(cartHttp)})`);
   } finally { await c.ctx.close(); await armd.stop(); }
 }
 
@@ -181,6 +243,12 @@ async function caseDm(browser) {
     const rows = await rowInfo(c.page);
     check(rows.length === 7 && rows[6].grip && rows.filter((r) => r.grip).length === 1, 'DM: seven rows, J7 is the jaw');
     check(await visible(c.page, '#mode-seg [data-mode="cart"]'), 'DM: Cartesian mode offered');
+    const dmUi = await c.page.evaluate(() => ({ heading: document.getElementById('ph-title').querySelector('b')?.textContent,
+      inspect: [...document.querySelectorAll('[data-preset="inspect"], [data-ex-preset="inspect"]')].every((e) => !e.hidden),
+      kb: [...document.querySelectorAll('.kbd-help .kb-jrow')].filter((e) => !e.querySelector('kbd')).map((e) => e.textContent) }));
+    check(dmUi.heading === 'J1–J7', `DM: joint heading J1–J7 (${dmUi.heading})`);
+    check(dmUi.inspect, 'DM: Inspect offered (B601 family)');
+    check(dmUi.kb.length === 7 && dmUi.kb[6].startsWith('J7'), `DM: keyboard help has seven joint lines (${dmUi.kb.join(' | ')})`);
     await enable(c.page);
     const jaw0 = (await measured(c.page))[6];
     let m = c.sent.length;

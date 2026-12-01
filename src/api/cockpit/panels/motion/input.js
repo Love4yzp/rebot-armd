@@ -99,6 +99,32 @@ const jointMeta = (i) => {
 };
 // One row per schema joint; names come from the schema and are inserted as text.
 const activeJoints = () => ARM.joints.map((j, i) => ({ ...j, meta: jointMeta(i) }));
+// UI direction -> joint rad sign. CFG.jogSign belongs to the known layouts' labelled directions; generic rows
+// are labelled Negative / Positive in motor coordinates, so their sign is +1.
+function jogSignFor(i) { return jointMeta(i) ? (CFG.jogSign[i] ?? 1) : 1; }
+
+// Keyboard help, joint section: one line per keyed joint of the descriptor (B601 keeps its texts).
+function renderKbHelp() {
+  const box = document.querySelector('.kbd-help');
+  if (!box) return;
+  for (const el of box.querySelectorAll('.kb-jrow')) el.remove();
+  const anchor = box.querySelector('.kb-cartsub');
+  const b601 = ARM.dof === 7 && ARM.jaw?.index === 6;
+  for (const j of activeJoints()) {
+    if (!j.kn) continue;
+    const keys = document.createElement('span'), text = document.createElement('span');
+    keys.className = text.className = 'kb-jrow';
+    for (const k of [j.kn, j.kp]) { const kb = document.createElement('kbd'); kb.textContent = k; keys.append(kb); }
+    const m = j.meta;
+    let s;
+    if (b601) s = t(['kb.j1', 'kb.j2', 'kb.j3', 'kb.j4', 'kb.j5', 'kb.j6roll', 'kb.j6'][j.index]);
+    else s = `${j.key} ${m ? t(m.part) : j.name} ${m ? t(m.neg) : t('armui.neg')} / ${m ? t(m.pos) : t('armui.pos')}`;
+    if (j.jaw && !b601) s += ' ' + t('armui.kbG');
+    text.textContent = s;
+    box.insertBefore(keys, anchor); box.insertBefore(text, anchor);
+  }
+}
+i18nHooks.push(renderKbHelp);
 
 /* ---------- jog rows (dynamically rendered) ---------- */
 let rows = [];
@@ -413,7 +439,7 @@ setInterval(() => {
   }
   let t = S.servoTarget.map((x, i) => {
     if (i === GRIP) return gripRad();
-    const sign = CFG.jogSign[i] ?? 1;
+    const sign = jogSignFor(i);
     const nx = x + v[i] * sign * (S.limits[i]?.max_velocity ?? 1) * scale * dt;
     return clamp(nx, pos[i] - CFG.maxLead, pos[i] + CFG.maxLead);
   });

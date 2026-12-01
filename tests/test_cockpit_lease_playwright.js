@@ -432,6 +432,11 @@ async function assertControlInputsState(page, expectedState, label) {
       '#pad-sxy', '#pad-srot', '#pad-sz', '#pad-sgrip',
       'button.preset[data-preset="home"]', 'button.preset[data-preset="inspect"]', 'button.preset[data-preset="park"]',
     ];
+    // Controls this arm has: the jaw slider needs a jaw, Inspect a declared preset; the view stick is hidden outside the camera view.
+    const declared = (sel) => (sel !== '#pad-sgrip' || !!ARM.jaw) && (!sel.includes('inspect') || armPresetAvailable('inspect'))
+      && (sel !== '#pad-srot' || document.body.classList.contains('cart-view'));
+    const needSimple = simpleSelectors.filter(declared).length;
+    const needKnobs = ['#pad-sxy', '#pad-srot', '#pad-sz', '#pad-sgrip'].filter(declared).length;
     let simpleChecked = 0;
     for (const sel of simpleSelectors) {
       const el = document.querySelector(sel);
@@ -439,7 +444,7 @@ async function assertControlInputsState(page, expectedState, label) {
       simpleChecked++;
       checkOpacity(el, sel);
     }
-    if (isSimple && simpleChecked < 6) errs.push(`expected >= 6 visible simple controls, checked ${simpleChecked}`);
+    if (isSimple && simpleChecked < needSimple) errs.push(`expected >= ${needSimple} visible simple controls, checked ${simpleChecked}`);
 
     let knobsChecked = 0;
     for (const sel of ['#pad-sxy', '#pad-srot', '#pad-sz', '#pad-sgrip']) {
@@ -447,7 +452,7 @@ async function assertControlInputsState(page, expectedState, label) {
       if (!pad || !isVisible(pad)) continue;
       if (checkKnobBg(pad, sel)) knobsChecked++;
     }
-    if (isSimple && knobsChecked < 3) errs.push(`expected >= 3 visible pad knobs, checked ${knobsChecked}`);
+    if (isSimple && knobsChecked < needKnobs) errs.push(`expected >= ${needKnobs} visible pad knobs, checked ${knobsChecked}`);
 
     if (isExpert) {
       const expertEls = [...new Set([...document.querySelectorAll('.pad, .grip-slider, #btn-home, .jbtn')])];

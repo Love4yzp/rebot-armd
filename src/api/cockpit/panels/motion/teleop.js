@@ -197,6 +197,7 @@ function clampJ5(x) {
 }
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
+  if (!armCartPath()) return; // declared Cartesian family only
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {
@@ -252,6 +253,7 @@ function cartStep(ax, s) {
 
 function cartSend(t) {
   if (leaseModalOrPending() || S.leaseGeneration == null) return;
+  if (!armUiTargetOk(t)) { S.servoTarget = null; return; } // validated before either transport
   if (CFG.cart.tx === 'rest') {
     if (C.restInflight) return;
     C.restInflight = true; S.streamActive = true;
@@ -291,6 +293,7 @@ function cartTick() {
     C.tailUntil = 0; return;
   }
   if (S.mode !== 'cart' || !S.obs || S.obs.positions.length < 5) return;
+  if (!armCartPath()) { setMode('joint'); return; } // never run Cartesian geometry for an undeclared family
   if (viewActive() && S.obs.positions.length >= 6) { cartTickView(); return; }
   const pos = S.obs.positions;
   const now = performance.now();
@@ -1048,17 +1051,18 @@ function setSpeed(i) {
 /* control mode */
 // ctl: joint | cart (top segmented control); input: btn | stick (panel toggle, shared by both)
 const PH_TITLE = {
-  joint: () => '<b>J1–J6</b>' + t('ph.joint'),
+  joint: () => '<b>' + (ARM.dof > 1 ? 'J1–J' + ARM.dof : 'J1') + '</b>' + t('ph.joint'),
   cart: () => '<b>X Y Z · Roll · Pitch</b>' + t('ph.cart'),
 };
 function setMode(ctl, input = S.input) {
-  ctl = ctl === 'cart' ? 'cart' : 'joint';
+  const asked = ctl === 'cart' ? 'cart' : 'joint';
+  ctl = asked === 'cart' && armCartPath() ? 'cart' : 'joint'; // the declared mode wins over callers and stored choices
   input = input === 'stick' ? 'stick' : 'btn';
   if (ctl !== S.ctl || input !== S.input) releaseAll();
   const enteringCart = ctl === 'cart' && S.mode !== 'cart';
   S.ctl = ctl; S.input = input;
   S.mode = ctl === 'cart' ? 'cart' : input === 'stick' ? 'stick' : 'jog';
-  if (S.ui === 'expert') { store('rebot.ctl', ctl); store('rebot.input', input); }
+  if (S.ui === 'expert') { store('rebot.ctl', asked); store('rebot.input', input); }
   const body = document.body;
   body.classList.toggle('mode-cart', ctl === 'cart');
   body.classList.toggle('mode-stick', S.mode === 'stick');
