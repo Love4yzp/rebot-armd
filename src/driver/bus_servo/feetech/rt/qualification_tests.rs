@@ -696,7 +696,6 @@ fn feetech_startup_mismatch_cannot_hide_a_missing_torque_reply() {
     assert!(driver.transport().writes.is_empty());
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn feetech_startup_overload_mismatch_keeps_executor_idle_and_refuses_enable() {
     use crate::auth::OperatorGrant;
@@ -716,13 +715,17 @@ async fn feetech_startup_overload_mismatch_keeps_executor_idle_and_refuses_enabl
         .with_feetech_qualification();
     driver.config.joints[5].overload_torque_raw = Some(40);
     let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
-    let resolved = crate::rt_core::executor::resolve_startup_owner(None, None, None, "so-arm101", &config)
-        .unwrap();
-    assert_eq!(resolved.effective, crate::rt_core::executor::RtOwner::Executor);
-    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(
-        config,
-        resolved.feetech_qualification,
-    ));
+    // Linux: default admission resolves the checks on; elsewhere the fake bus runs them explicitly.
+    #[cfg(target_os = "linux")]
+    let checks_on = {
+        let resolved = crate::rt_core::executor::resolve_startup_owner(None, None, None, "so-arm101", &config)
+            .unwrap();
+        assert_eq!(resolved.effective, crate::rt_core::executor::RtOwner::Executor);
+        resolved.feetech_qualification
+    };
+    #[cfg(not(target_os = "linux"))]
+    let checks_on = true;
+    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(config, checks_on));
     supervisor.try_set_driver(Box::new(driver)).await.unwrap();
     let handle = supervisor
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
