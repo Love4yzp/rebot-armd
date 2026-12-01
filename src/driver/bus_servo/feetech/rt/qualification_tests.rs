@@ -696,6 +696,7 @@ fn feetech_startup_mismatch_cannot_hide_a_missing_torque_reply() {
     assert!(driver.transport().writes.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn feetech_startup_overload_mismatch_keeps_executor_idle_and_refuses_enable() {
     use crate::auth::OperatorGrant;
@@ -715,13 +716,20 @@ async fn feetech_startup_overload_mismatch_keeps_executor_idle_and_refuses_enabl
         .with_feetech_qualification();
     driver.config.joints[5].overload_torque_raw = Some(40);
     let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
-    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(config, true));
+    let resolved = crate::rt_core::executor::resolve_startup_owner(None, None, None, "so-arm101", &config)
+        .unwrap();
+    assert_eq!(resolved.effective, crate::rt_core::executor::RtOwner::Executor);
+    let supervisor = Arc::new(ArmSupervisor::new_with_feetech_qualification(
+        config,
+        resolved.feetech_qualification,
+    ));
     supervisor.try_set_driver(Box::new(driver)).await.unwrap();
     let handle = supervisor
         .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
         .await
         .unwrap();
     let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.effective_owner, "executor");
     assert_eq!(status.start_state, "disarmed_confirmed");
     let connection = supervisor.try_claim_ws_slot().unwrap();
     supervisor.register_ws_connection_for_slot(connection.id()).await.unwrap();

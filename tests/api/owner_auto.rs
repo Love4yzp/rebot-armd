@@ -65,6 +65,7 @@ fn spawn_armd_and_wait_port(
         ])
         .env_remove("PORT")
         .env_remove("ARMD_RT_OWNER")
+        .env_remove("ARMD_FEETECH_QUALIFICATION")
         .env("RUST_LOG", "armd=info")
         .env("ARMD_APP_CONFIG", "off")
         .stdout(Stdio::piped())
@@ -142,6 +143,7 @@ fn run_armd_expect_fail(args: &[&str], envs: &[(&str, &str)]) -> String {
         ])
         .env_remove("PORT")
         .env_remove("ARMD_RT_OWNER")
+        .env_remove("ARMD_FEETECH_QUALIFICATION")
         .env("RUST_LOG", "armd=info")
         .env("ARMD_APP_CONFIG", "off")
         .stdout(Stdio::piped())
@@ -172,7 +174,7 @@ fn startup_owner_matrix_cli_env_config_auto_by_follower_and_profile() {
     over_dof.dof = armd::rt_core::mailbox::MAX_DOF + 1;
 
     let admitted = ["rebot-dm", "mock", "sim", "rebot-rs"];
-    let pending = ["so-arm101", "so-arm100", "fashionstar", "star-arm102"];
+    let pending = ["so-arm100", "fashionstar", "star-arm102"];
 
     for follower in admitted {
         let cfg = if follower == "rebot-dm" {
@@ -424,7 +426,7 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
 
     // (f) Pending adapters are refused before serial open under explicit selection too.
     let absent_serial = tmp.path().join("missing-serial");
-    for follower in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
+    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
         let args = [
             "--follower",
             follower,
@@ -504,20 +506,30 @@ async fn binary_startup_precedence_auto_resolution_and_diagnostics() {
         );
     }
 
-    // (h) Omitted owner on a pending adapter is refused before serial open.
-    let out_so101 = run_armd_expect_fail(
-        &[
-            "--follower",
-            "so-arm101",
-            "--follower-port",
-            absent_serial.to_str().unwrap(),
-        ],
-        &[],
-    );
-    assert!(
-        out_so101.contains("Nothing was opened or sent to the arm"),
-        "expected pre-open Feetech refusal on so-arm101:\n{out_so101}"
-    );
+    // (h) Omitted owner and opt-in on SO-ARM101 pass preflight on Linux.
+    #[cfg(target_os = "linux")]
+    {
+        let out_so101 = run_armd_expect_fail(
+            &[
+                "--follower",
+                "so-arm101",
+                "--config",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json"),
+                "--follower-port",
+                absent_serial.to_str().unwrap(),
+            ],
+            &[("ARMD_SUB_RELEASE_MARGIN_MS", "invalid")],
+        );
+        assert!(
+            out_so101.contains("Startup owner resolved: effective=executor reason=auto_qualified follower=so-arm101"),
+            "{out_so101}"
+        );
+        assert!(out_so101.contains("Feetech startup checks active"), "{out_so101}");
+        assert!(
+            out_so101.contains("ARMD_SUB_RELEASE_MARGIN_MS must be a non-negative integer"),
+            "{out_so101}"
+        );
+    }
 
     // (i) Forced OWNER_FAILED on mock: GET / and GET /api/v1/owner/status remain 200 OK while
     //     /api/v1/observation and /api/v1/diagnostics return 503 EXECUTOR_UNAVAILABLE.

@@ -224,7 +224,7 @@ fn owner_env_and_startup_gate_fail_closed() {
         assert_eq!(res.reason, OwnerReason::AutoQualified, "{follower}");
         assert_eq!(res.alias_reason, None);
     }
-    for follower in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
+    for follower in ["so-arm100", "fashionstar", "star-arm102"] {
         let error = resolve_startup_owner(None, None, None, follower, &dm).unwrap_err();
         assert!(error.contains("Nothing was opened or sent to the arm."), "{error}");
         assert!(error.contains("Fix:"), "{error}");
