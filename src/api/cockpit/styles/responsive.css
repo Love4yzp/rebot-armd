@@ -318,6 +318,14 @@ body::before {
   body.ui-simple .pwr-pct, body.ui-simple .pwr.na .pwr-pct { color: #fff; min-width: 2.8em; }
   body.ui-simple .pwr.warn .pwr-pct { color: #ffd591; }
   body.ui-simple .pwr.over .pwr-pct { color: #ffccc7; }
+  /* 3D view open: the capsule sits on the light 3D scene, so the white video-HUD text becomes dark (legible label, no glow) */
+  body.ui-simple.v3-open .pwr { color: #374151; text-shadow: none; }
+  body.ui-simple.v3-open .pwr-bar { background: rgba(15, 23, 42, 0.14); }
+  body.ui-simple.v3-open .pwr-tick { background: rgba(15, 23, 42, 0.35); }
+  body.ui-simple.v3-open .pwr-peak { background: #1f2937; }
+  body.ui-simple.v3-open .pwr-pct, body.ui-simple.v3-open .pwr.na .pwr-pct { color: #1f2937; }
+  body.ui-simple.v3-open .pwr.warn .pwr-pct { color: #ad6800; }
+  body.ui-simple.v3-open .pwr.over .pwr-pct { color: #c73c3e; }
   body.ui-simple .sw { min-height: 40px; padding: 0 10px 0 6px; gap: 8px; border-radius: 20px; background: rgba(255,255,255,0.55); border-color: transparent; }
   body.ui-simple .sw-text small { display: none; }
   body.ui-simple .sw-text b { font-size: 13px; }

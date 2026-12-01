@@ -97,6 +97,7 @@ I18N.zh = {
   'rec.chip0': '录制 00:00', 'rec.chip': '录制 ',
   'v3.aria': '3D 视图', 'vs.label': '画面', 'vs.video': '视频', 'v3.loading': '正在加载 3D 视图…', 'v3.err': '3D 视图加载失败：{m}', 'v3.stick': '未安装机械臂网格，显示关节骨架', 'v3.offline': '无遥测，显示最后姿态', 'v3.hint': '拖动旋转 · 双指缩放', 'v3.wasm': 'WASM 物理沙箱', 'v3.wasm_pol': 'WASM 物理沙箱 · 策略 {p}', 'v3.sim_scene': '后端仿真场景',
   'v3.leg.meas': '实测', 'v3.leg.cmd': '指令', 'v3.leg.ws': '工作空间', 'v3.leg.ko': '禁入区',
+  'v3.leg.pose': '已存点位',
   'pc.title': '姿态 · 侧视', 'pc.hint': '点按查看 3D', 'pc.aria': '机械臂姿态侧视图，点按打开 3D 视图', 'pc.collapse': '收起姿态图', 'pc.expand': '展开姿态图', 'pc.cmd': '指令', 'banner.lock': '遥测断开 · 控制已锁定',
   'ctl.mode': '控制方式', 'mode.joint': '关节点动', 'mode.cart': '空间位姿', 'home': '回零',
   'input.mode': '输入方式', 'input.btn': '按键', 'input.stick': '摇杆',
