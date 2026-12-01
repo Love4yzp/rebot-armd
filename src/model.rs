@@ -16,7 +16,7 @@ pub use motor_settings::{
 };
 
 mod observation;
-pub use observation::ArmObservation;
+pub use observation::{ArmObservation, CanLinkState, CanObservation};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};

@@ -770,7 +770,9 @@ impl SupervisorInner {
         } else {
             None
         };
-        let driver_capabilities = self.read_driver_for_tick().map(|drv| drv.capabilities()).unwrap_or_default();
+        let (driver_capabilities, can) = self.read_driver_for_tick()
+            .map(|drv| (drv.capabilities(), drv.can_observation()))
+            .unwrap_or_default();
         out.timestamp = timestamp;
         out.positions.clone_from(&self.measured_positions);
         out.velocities.clone_from(&self.measured_velocities);
@@ -795,6 +797,7 @@ impl SupervisorInner {
         out.gravity_compensated = self.gravity_output_enabled();
         out.gravity_torques.clone_from(&self.gravity_torques);
         out.driver_capabilities = driver_capabilities;
+        out.can = can;
         out.enable_state = if self.driver.is_none() {
             if self.is_torqued { EnableState::Enabled } else { EnableState::Disabled }
         } else {

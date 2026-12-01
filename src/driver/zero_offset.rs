@@ -64,6 +64,8 @@ impl ZeroOffsetDriver {
 }
 
 impl ArmDriver for ZeroOffsetDriver {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> { self.inner.can_observation() }
+
     fn capabilities(&self) -> DriverCapabilities { self.inner.capabilities() }
     fn enable_state(&self) -> EnableState { self.inner.enable_state() }
     fn is_hardware_disarmed_confirmed(&self) -> bool {

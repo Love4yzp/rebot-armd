@@ -747,6 +747,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 Err(_) => crate::diagnostics::tick::TxAttemptKind::Error,
             };
             crate::diagnostics::tick::record_tx_attempt(attempt_kind, wall_ns, cpu_ns);
+            if let Some(monitor) = self.can.can_stall_monitor() {
+                monitor.record_attempt(res.as_ref().is_err_and(|err| err.is_tx_backpressure()));
+            }
             let final_res = match res {
                 Ok(()) => {
                     // Record the same-clock boundary + CLOCK_REALTIME - CLOCK_MONOTONIC offset AFTER

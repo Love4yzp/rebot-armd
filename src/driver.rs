@@ -469,6 +469,8 @@ pub enum CarryoverMotorClearOutcome {
 }
 
 pub trait ArmDriver: Send {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> { None }
+
     fn capabilities(&self) -> DriverCapabilities { DriverCapabilities::default() }
 
     /// One-time read-only commissioning on the executor writer before the startup survey.

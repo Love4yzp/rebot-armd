@@ -57,7 +57,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         Self::new_inner(can, motor_ids)
     }
 
-    fn new_inner(can: C, motor_ids: Vec<u16>) -> Self {
+    fn new_inner(mut can: C, motor_ids: Vec<u16>) -> Self {
+        can.enable_can_stall_monitor();
         let dof = motor_ids.len();
         let clock = can.clock();
         let acquired_at = clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
