@@ -408,6 +408,7 @@ impl SupervisorInner {
             active: true, feetech_schedule: self.pending_rx_poll.feetech_schedule, ..PendingRxPoll::default()
         };
         let mut new_motor_errors = None;
+        let mut startup_gripper_disarm = None;
         let mut sc = std::mem::take(&mut self.scratch);
         sc.recovered.clear();
         let margin = self.tx_release_publish_margin();
@@ -618,6 +619,9 @@ impl SupervisorInner {
                             }
                         }
                         if self.feedback_numeric_valid && all_fresh_age && driver_valid {
+                            if self.startup_gripper_feedback_pending && states_written {
+                                startup_gripper_disarm = Some(driver.is_hardware_disarmed_confirmed());
+                            }
                             if sc.rx.len() == self.config.dof && sc.rx.iter().all(Option::is_some) {
                                 sc.rx_vals.clear();
                                 sc.rx_vals.extend(sc.rx.iter().map(|t| t.unwrap()));
@@ -758,7 +762,13 @@ impl SupervisorInner {
                     .ok_or(crate::supervisor_lock::DriverTryError::Poisoned)
             };
             match poll_res {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(disarm_confirmed) = startup_gripper_disarm {
+                        if self.latch_wrapped_gripper_position() && disarm_confirmed {
+                            self.torque_intent = TorqueIntent::Off;
+                        }
+                    }
+                }
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => {
                     // M4: Never block on a contended legacy driver mutex during Step-2 RX poll.
                     self.driver_feedback_confirmed_cached = false;

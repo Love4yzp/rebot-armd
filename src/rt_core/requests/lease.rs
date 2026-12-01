@@ -165,7 +165,7 @@ pub struct LeaseRelease {
     pub generation: u64,
 }
 
-/// Close `connection`, fence its lease generation, stop active motion if valid owner, and release.
+/// Close `connection`, fence its lease generation, stop active client motion, and release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseDisconnect {
     pub connection: ConnectionHandle,
@@ -1530,7 +1530,9 @@ pub fn install_lease_acquire(
         );
     }
     if let Some(old_gen) = inner.active_lease.as_ref().map(|a| a.generation) {
-        inner.fence_displaced_lease_generation(old_gen, true);
+        // This acquire can be the first observation that the old lease expired.
+        // The same installed park survives that loss as it would at a tick fence.
+        inner.fence_displaced_lease_generation(old_gen, !inner.lease_loss_preserves_park());
     }
     inner.lease_generation_counter += 1;
     let gen = inner.lease_generation_counter;
@@ -1713,12 +1715,9 @@ pub fn install_lease_release(
         inner.cancel_active_commissioning_on_stop("LEASE_LOST");
         inner.revoke_sessions_for_connection(req.connection.id(), "LEASE_LOST");
     }
-    // Fence and stop active motion when valid OR when this release first observes expiry while
-    // no autonomous watchdog park is active (preserving any running watchdog park explicitly).
-    let stop_client_motion = valid
-        || (inner.fenced_lease_generation < req.generation
-            && inner.watchdog_park.is_none()
-            && !inner.pending_normal_unload);
+    // Stop client motion if this is the first fence. A committed park still unloads.
+    let stop_client_motion = inner.fenced_lease_generation < req.generation
+        && !inner.lease_loss_preserves_park();
     inner.fence_displaced_lease_generation(req.generation, stop_client_motion);
     let _ = inner.clear_active_lease_in_place();
     Ok(LeaseOutcome::Released {
@@ -1731,8 +1730,8 @@ pub fn install_lease_release(
 /// teardown, priority [`ConnLifecycleIntake`], and broker `LeaseRequest::Disconnect`).
 ///
 /// Marks the connection closed and removes it from `live_connections`, fences its lease
-/// generation, stops active motion if it held a valid lease (preserving any running watchdog
-/// park for an already-expired lease), and releases the lease with zero allocations.
+/// generation, stops active client motion while preserving an installed park, and releases
+/// the lease with zero allocations.
 pub fn install_lease_disconnect(
     inner: &mut SupervisorInner,
     req: &LeaseDisconnect,
@@ -1788,10 +1787,8 @@ pub fn install_lease_disconnect(
             Some("Control lease released on disconnect"),
         );
     }
-    let stop_client_motion = valid
-        || (inner.fenced_lease_generation < gen
-            && inner.watchdog_park.is_none()
-            && !inner.pending_normal_unload);
+    let stop_client_motion = inner.fenced_lease_generation < gen
+        && !inner.lease_loss_preserves_park();
     inner.fence_displaced_lease_generation(gen, stop_client_motion);
     let _ = inner.clear_active_lease_in_place();
     LeaseOutcome::Disconnected {

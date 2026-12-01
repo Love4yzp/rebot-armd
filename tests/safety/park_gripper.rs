@@ -2,8 +2,10 @@
 //! it, and at the resting pose the jaw opens to drop it, closes, then torque goes off.
 
 use armd::model::ArmConfig;
+use armd::rt_core::requests::lease::{ConnectionHandle, LeaseDisconnect, LeaseOutcome, install_lease_disconnect};
 use armd::supervisor::GRIPPER_STALL_LATCH_NM;
 use armd::{StopPolicy, SupervisorInner};
+use std::time::Instant;
 
 const DT: f64 = 0.02;
 /// Object in the jaw: J7 stops here while closing (policy closed 0.0, open -5.7).
@@ -72,4 +74,46 @@ fn park_with_an_empty_gripper_does_not_open() {
     assert!(r.max_open >= -3.0 - 1e-4, "no release move: {:.2}", r.max_open);
     assert!(r.torque_off);
     assert!(inner.park_release.is_none() && !inner.park_gripper_contact);
+}
+
+#[test]
+fn valid_lease_disconnect_mid_park_completes_the_gripper_close_and_unload() {
+    let config = ArmConfig::rebot_dm();
+    let rest = config.resting_positions().to_vec();
+    let mut q: [f32; 7] = config.home_positions.try_into().unwrap();
+    q[0] = 0.4;
+    q[6] = -3.8;
+    let mut inner = sim_holding(q);
+    inner.mock_gripper_object = None;
+    inner.lease_enabled = true;
+    let client = "cockpit";
+    let generation = inner.acquire_lease(client).unwrap();
+    let stamp = inner.current_admission_stamp();
+    let park_id = SupervisorInner::unload_action(inner.check_admission(stamp).unwrap())
+        .unwrap().expect("park installed");
+    let obs = inner.tick(DT);
+    assert!(obs.positions[6] < -3.0 && obs.is_torqued);
+    assert!(inner.pending_normal_unload && inner.active_trajectory.is_some());
+
+    let req = LeaseDisconnect { connection: ConnectionHandle::try_new(0, client).unwrap() };
+    assert_eq!(
+        install_lease_disconnect(&mut inner, &req, Instant::now()),
+        LeaseOutcome::Disconnected { released: true, displaced_generation: generation }
+    );
+    assert_eq!(inner.current_active_lease_gen(), 0);
+    assert!(inner.check_admission(stamp).is_err(), "the disconnected owner is fenced");
+
+    for _ in 0..3000 {
+        let obs = inner.tick(DT);
+        if !obs.is_torqued {
+            assert!(obs.fault.is_none());
+            assert!(obs.positions.iter().zip(&rest).all(|(q, r)| (q - r).abs() < 0.01),
+                "torque off at rest with closed gripper: {:?}", obs.positions);
+            let action = inner.last_action.as_ref().unwrap();
+            assert_eq!(action.id, park_id);
+            assert_eq!(action.state, "done");
+            return;
+        }
+    }
+    panic!("park failed to disable torque after lease disconnect");
 }

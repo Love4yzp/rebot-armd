@@ -1276,7 +1276,8 @@ function faultText() {
   if (c === 'ENABLE_FAILED') { const js = faultJoints(S.fault); if (js.length) title = t('fc.ENABLE_FAILED.joints', { j: js.map((j) => 'J' + j).join(', ') }); }
   const j7 = c === 'ENABLE_FAILED' && msJ7Fault();
   if (j7) title += LANG === 'zh' ? `（J${j7.joint} CTRL_MODE ${j7.observed}，应为 ${j7.expected}）` : ` (J${j7.joint} CTRL_MODE ${j7.observed}, expected ${j7.expected})`;
-  return { title, todo: t('fc.' + c + '.do'), j7: !!j7 };
+  const guided = c === 'GRIPPER_POSITION_WRAPPED' || c === 'SERVO_NO_BRAKE';
+  return { title, todo: t('fc.' + c + '.do'), j7: !!j7, guided };
 }
 function reportedMotorErrors() {
   const errs = S.obs && Array.isArray(S.obs.motor_errors) ? S.obs.motor_errors : [];
@@ -1311,7 +1312,7 @@ function lockReason() {
   const other = leaseOther();
   if (other != null) return t('lock.observer_who', { who: leaseHolderDetail(other) });
   if (S.state === 'EStop') return t('lock.estop');
-  if (S.state === 'Fault') { const ft = faultText(); return ft ? t('lock.fault_coded', ft) : t('lock.fault'); }
+  if (S.state === 'Fault') { const ft = faultText(); return ft ? t(ft.guided ? 'fm.guided_fault' : 'lock.fault_coded', ft) : t('lock.fault'); }
   if (isOperational() && colHold()) return t('lock.col_hold');
   if (hasCarriedOverMotorErrors()) return t('lock.motor_err', { d: motorErrorSummary() });
   return t('lock.disabled');

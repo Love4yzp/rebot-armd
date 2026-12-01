@@ -615,17 +615,23 @@ impl SupervisorInner {
         self.gripper_hold_vel_ceiling = Some(wire_ceil);
         self.target_positions[gripper_idx] = target_rad;
         if self.watchdog_park.is_some() {
-            // Lease-watchdog park owns gripper release independent of client stops; stamp from
-            // local owner state (never `max(local, requested)`).
-            self.j7_admitted_stamp = Some(crate::driver::PosForceIntentStamp {
-                stop_gen: self.stop_gen.load(Ordering::SeqCst),
-                estop_epoch: self.safety.epoch_id(),
-                lease_gen: 0,
-            });
+            // The watchdog owns this new phase independently of a client Stop.
+            self.stamp_installed_park_j7(self.stop_gen.load(Ordering::SeqCst));
         }
         self.replace_active_trajectory(Some(ActiveTrajectory::new(None, Reference::Gripper(boxed))));
         self.park_release = Some(next);
         true
+    }
+
+    /// An installed park owns J7 through unload and its gripper release phases. Retain
+    /// the Stop generation from admission (or the applied owner generation for system
+    /// parks) and the verified safety epoch so a new Stop or E-stop still fences output.
+    pub(crate) fn stamp_installed_park_j7(&mut self, stop_gen: u64) {
+        self.j7_admitted_stamp = Some(crate::driver::PosForceIntentStamp {
+            stop_gen,
+            estop_epoch: self.safety.epoch_id(),
+            lease_gen: 0,
+        });
     }
 
     /// Replaces `self.active_trajectory`, retiring any previous trajectory without RT frees.

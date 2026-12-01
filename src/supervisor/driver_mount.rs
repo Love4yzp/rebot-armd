@@ -46,14 +46,17 @@ impl ArmSupervisor {
         if caps.load_feedback {
             inner.loads = vec![f32::NAN; inner.config.dof];
         }
-        if poll {
-            if let Some(feedback) = InitialFeedback::read(drv.as_mut()) {
-                feedback.sync_into(&mut inner, caps);
-            }
-        }
         inner.driver_caps = caps;
         inner.apply_driver_limits(drv.as_ref());
+        inner.startup_gripper_feedback_pending = inner.config.gripper_index().is_some()
+            && inner.config.infer_vendor_binding() == Some(crate::model::VendorBinding::Damiao);
+        let wrapped_and_disarmed = poll
+            && InitialFeedback::read(drv.as_mut())
+                .is_some_and(|feedback| feedback.sync_into(&mut inner, caps));
         inner.install_driver(drv);
+        if wrapped_and_disarmed {
+            inner.torque_intent = TorqueIntent::Off;
+        }
         self.startup_feedback_pending.store(!poll, Ordering::Relaxed);
         inner.bump_motion_config_revision();
         inner.refresh_schema_cache();
@@ -84,9 +87,9 @@ impl ArmSupervisor {
                 })
             })
             .ok_or_else(|| ArmError::Internal("Legacy startup driver is unavailable".into()))?;
-        if let Some(feedback) = feedback {
-            let caps = inner.driver_caps;
-            feedback.sync_into(&mut inner, caps);
+        let caps = inner.driver_caps;
+        if feedback.is_some_and(|feedback| feedback.sync_into(&mut inner, caps)) {
+            inner.torque_intent = TorqueIntent::Off;
         }
         self.startup_feedback_pending.store(false, Ordering::Relaxed);
         Ok(())
@@ -94,6 +97,36 @@ impl ArmSupervisor {
 }
 
 impl SupervisorInner {
+    /// Classify a confirmed reading without treating a shifted angle as a motion reference.
+    pub(crate) fn latch_wrapped_gripper_position(&mut self) -> bool {
+        if !std::mem::take(&mut self.startup_gripper_feedback_pending) {
+            return false;
+        }
+        let Some(joint) = self.config.gripper_index() else {
+            return false;
+        };
+        let limit = &self.config.limits[joint];
+        let q = self.measured_positions[joint];
+        let range = limit.min_position..=limit.max_position;
+        if !q.is_finite() || range.contains(&q)
+            || !(range.contains(&(q - std::f32::consts::TAU)) || range.contains(&(q + std::f32::consts::TAU)))
+        {
+            return false;
+        }
+        let code = FaultCode::GripperPositionWrapped;
+        let detail = crate::safety::FaultDetail::formatted(code, |buf| {
+            let _ = core::fmt::write(
+                buf,
+                format_args!(
+                    "Joint '{}' startup position {q} rad lies outside [{}, {}] rad and is in range modulo one turn",
+                    limit.name, limit.min_position, limit.max_position,
+                ),
+            );
+        });
+        self.safety.latch(crate::safety::FaultKind::from_code(code), detail);
+        true
+    }
+
     /// Copy commissioning feedback into the initial observation without issuing more bus queries.
     /// Called only for new mounts that skipped feedback at installation.
     pub(crate) fn seed_startup_feedback_from_cache(&mut self) {
@@ -103,10 +136,12 @@ impl SupervisorInner {
             (!states.is_empty() && driver.is_feedback_valid()).then(|| InitialFeedback {
                 states,
                 loads: driver.joint_loads_snapshot(),
+                disarm_confirmed: driver.is_hardware_disarmed_confirmed(),
             })
         })).flatten();
-        if let Some(feedback) = feedback {
-            feedback.sync_into(self, self.driver_caps);
+        let caps = self.driver_caps;
+        if feedback.is_some_and(|feedback| feedback.sync_into(self, caps)) {
+            self.torque_intent = TorqueIntent::Off;
         }
     }
 }
@@ -114,30 +149,40 @@ impl SupervisorInner {
 struct InitialFeedback {
     states: Vec<crate::model::JointState>,
     loads: Option<Vec<f32>>,
+    disarm_confirmed: bool,
 }
 
 impl InitialFeedback {
     fn read(driver: &mut dyn ArmDriver) -> Option<Self> {
         let states = driver.read_joint_states().ok()?;
         let loads = driver.joint_loads_snapshot();
-        (!states.is_empty() && driver.is_feedback_valid()).then_some(Self { states, loads })
+        (!states.is_empty() && driver.is_feedback_valid()).then(|| Self {
+            states,
+            loads,
+            disarm_confirmed: driver.is_hardware_disarmed_confirmed(),
+        })
     }
 
-    fn sync_into(self, inner: &mut SupervisorInner, caps: DriverCapabilities) {
+    /// Reports whether this wrapped startup may remain disarmed, without a hold command.
+    fn sync_into(self, inner: &mut SupervisorInner, caps: DriverCapabilities) -> bool {
         if !SupervisorInner::states_valid(
             &self.states,
             caps,
             inner.config.dof,
             self.loads.as_deref(),
         ) {
-            return;
+            return false;
         }
         inner.sync_driver_feedback(&self.states, self.loads.as_deref());
+        if inner.latch_wrapped_gripper_position() {
+            return self.disarm_confirmed;
+        }
         for (index, state) in self.states.iter().enumerate().take(inner.config.dof) {
             if state.position.is_finite() {
                 inner.commanded_positions[index] = state.position;
                 inner.target_positions[index] = state.position;
             }
         }
+        false
     }
 }

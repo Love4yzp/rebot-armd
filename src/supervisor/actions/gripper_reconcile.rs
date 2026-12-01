@@ -229,7 +229,9 @@ impl SupervisorInner {
             _ if !is_park && self.watchdog_park.is_some() => {
                 Some(ReconcileCause::Static("failed", "WATCHDOG", "Lease watchdog expired; parking"))
             }
-            _ if lease_now != self.action_lease_generation => {
+            _ if lease_now != self.action_lease_generation
+                && !(is_park && (self.pending_normal_unload || self.park_disable_in_flight_for(id))) =>
+            {
                 Some(ReconcileCause::Static("cancelled", "LEASE_LOST", "Control lease lost or released"))
             }
             _ => None,

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
 use armd::model::{ArmConfig, JointLimit, JointState, RestingPosePolicy};
 use armd::safety::FaultReason;
-use armd::{ArmSupervisor, SafetyState};
+use armd::{ArmSupervisor, SafetyState, StopPolicy, SupervisorInner};
 
 const LEASE_MS: u64 = 50;
 
@@ -38,6 +38,43 @@ async fn sim_torqued_away_from_home(resting_pose: bool) -> ArmSupervisor {
 async fn expire_lease(supervisor: &ArmSupervisor) -> armd::ArmObservation {
     tokio::time::sleep(Duration::from_millis(LEASE_MS + 30)).await;
     supervisor.tick(0.02).await
+}
+
+fn verify_holding_lease_expiry(position: f32, expected_torque: bool) {
+    let mut inner = SupervisorInner::new(sim_config(true));
+    inner.acquire_lease("cockpit").unwrap();
+    let stamp = inner.current_admission_stamp();
+    SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
+    inner.commanded_positions[0] = position;
+    inner.measured_positions[0] = position;
+    inner.target_positions[0] = position;
+    inner.apply_stop_policy(StopPolicy::EStopLatch);
+    assert_eq!(inner.clear_fault().unwrap(), SafetyState::Idle);
+    assert!(inner.holding_after_clear());
+
+    // A live lease keeps the arm in the post-reset hold, even at the rest pose.
+    assert!(inner.tick(0.02).is_torqued);
+    inner.active_lease.as_mut().unwrap().acquired_at = Instant::now() - inner.lease_timeout;
+    for _ in 0..5 {
+        let obs = inner.tick(0.02);
+        assert_eq!(obs.safety_state, SafetyState::Idle);
+        assert_eq!(obs.is_torqued, expected_torque, "position {position}");
+        assert_eq!(obs.positions, vec![position, 0.0]);
+        assert!(obs.fault.is_none());
+    }
+    assert!(!inner.is_lease_active());
+    assert_eq!(inner.holding_after_clear(), expected_torque);
+    assert!(!inner.pending_normal_unload);
+}
+
+#[test]
+fn holding_lease_expiry_at_rest_disables_torque() {
+    verify_holding_lease_expiry(0.0, false);
+}
+
+#[test]
+fn holding_lease_expiry_away_from_rest_preserves_torque() {
+    verify_holding_lease_expiry(0.5, true);
 }
 
 #[tokio::test]

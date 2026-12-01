@@ -731,7 +731,7 @@ pub enum DisableOrigin {
         slot: u8,
         deadline: Instant,
     },
-    /// Legacy WS disable whose waiter timed out or was detached on owner handoff.
+    /// Owner-side disable with no waiting client, including a detached legacy WS disable.
     /// Carries `deadline: Some(dl)` while undispatched so an expired undispatched request aborts
     /// cleanly under a single driver lock; `deadline: None` once frames are dispatched or protective.
     Detached { deadline: Option<Instant> },

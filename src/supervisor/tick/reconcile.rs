@@ -79,7 +79,8 @@ impl SupervisorInner {
             let done_still_valid = self.pending_deferred_done.as_ref().is_some_and(|done| {
                 !self.safety.state().is_stopped()
                     && done.epoch_id == current_epoch
-                    && done.lease_generation == current_lease
+                    && (done.lease_generation == current_lease
+                        || matches!(done.target, DeferredCompletionTarget::ParkRelease(_)))
                     && self.active_trajectory.is_none()
                     && self.servo_target.is_none()
                     && match done.target {

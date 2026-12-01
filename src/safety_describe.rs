@@ -30,8 +30,11 @@ pub const HEARTBEAT_RECOMMENDED_MS: u64 = 150;
 /// - `remove_obstruction`: free the arm from whatever stopped it.
 /// - `inspect_message`: read `observation.fault.message` for the cause.
 /// - `clear_fault_again`: the first clear_fault sends a hardware reset; repeat after fresh feedback.
+/// - `close_gripper_with_torque_off`: confirm torque is off, then close the gripper by hand.
+/// - `cycle_motor_power`: switch motor power off and on.
 pub const RECOVERY_STEPS: &[&str] = &[
     "clear_fault", "torque_on", "wait_cooldown", "restore_bus", "remove_obstruction", "inspect_message", "clear_fault_again",
+    "close_gripper_with_torque_off", "cycle_motor_power",
 ];
 
 /// One `faults[]` entry.
@@ -43,6 +46,14 @@ pub struct FaultDescription {
     pub recovery: &'static [&'static str],
     /// armd never clears a fault by itself.
     pub auto_clear: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<FaultMessage>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct FaultMessage {
+    pub en: &'static str,
+    pub zh: &'static str,
 }
 
 /// Recovery steps for `code`. The match is exhaustive: a new [`FaultCode`] variant does not
@@ -52,6 +63,7 @@ pub fn fault_recovery(code: FaultCode) -> &'static [&'static str] {
     match code {
         Estop | WatchdogTimeout | ControlDeadline | JointLimit | EnableFailed | ServoNoBrake | HandoverUnsettled
         | GravityCompFailed => &["clear_fault", "torque_on"],
+        GripperPositionWrapped => &["close_gripper_with_torque_off", "cycle_motor_power", "clear_fault"],
         BusLoss | InvalidTelemetry | DriverWriteFailed | CanTxStalled | J7FeedbackStale => &["restore_bus", "clear_fault", "torque_on"],
         ThermalTrip => &["wait_cooldown", "clear_fault", "torque_on"],
         FollowingError | Collision => &["remove_obstruction", "clear_fault", "torque_on"],
@@ -67,6 +79,17 @@ pub fn faults() -> Vec<FaultDescription> {
         recoverable: code.recoverable(),
         recovery: fault_recovery(code),
         auto_clear: false,
+        message: match code {
+            FaultCode::GripperPositionWrapped => Some(FaultMessage {
+                en: "The gripper reads outside its range, probably because power was cut while it was open. With torque off, close the gripper by hand, switch the motor power off and on, then clear the fault.",
+                zh: "夹爪的位置读数超出范围，可能是因为夹爪张开时电机断电。确认力矩已关闭后，手动合上夹爪，关闭并重新打开电机电源，然后清除故障。",
+            }),
+            FaultCode::ServoNoBrake => Some(FaultMessage {
+                en: "A joint is outside its permitted range or cannot stop within it. Check the joint position and clear the fault when the arm is safe. Resume at a lower speed.",
+                zh: "有一个关节超出限位，或无法在限位内停住。请检查关节位置，确认机械臂安全后清除故障，再以较低速度操作。",
+            }),
+            _ => None,
+        },
     }).collect()
 }
 

@@ -1120,7 +1120,7 @@ pub fn install_park_at(inner: &mut SupervisorInner, stamp: AdmissionStamp, slot:
         this.park_continuation = Some(ParkContinuation { action_id: id, phase: ParkContinuationPhase::WaitingMitHandback, broker: None, epoch, stop_gen, lease_gen, workspace_revision: ws_rev, motion_config_revision: mc_rev, deadline: slot.authority.deadline });
         return Ok(MotionInstalled::DeferredContinuation { epoch, action_id: id, expected_duration_s: MotionKind::Park.expected_duration(PARK_DURATION_S) });
     }
-    install_park_trajectory(this, ParkActionMode::New, slot, heap_traj)
+    install_park_trajectory(this, ParkActionMode::New, stop_gen, slot, heap_traj)
 }
 
 pub fn install_park_continuation(inner: &mut SupervisorInner, action_id: u64, slot: &PreparedMotionSlot, heap_traj: Option<MultiJointQuinticTrajectory>, expected_epoch: Option<u64>, require_fresh_feedback: bool) -> Result<MotionInstalled, MotionInstallError> {
@@ -1170,7 +1170,7 @@ pub fn install_park_continuation_at(inner: &mut SupervisorInner, action_id: u64,
     let _ = verify_motion_freshness(inner, slot)?;
     verify_motion_measured_terminal(inner, slot)?;
     inner.park_continuation = None;
-    install_park_trajectory(inner, ParkActionMode::Existing(action_id), slot, heap_traj)
+    install_park_trajectory(inner, ParkActionMode::Existing(action_id), cont.stop_gen, slot, heap_traj)
 }
 
 /// System stop-direction watchdog park install (exempt from client `Admitted` / lease, still
@@ -1229,7 +1229,8 @@ pub fn install_watchdog_park(
         }
     }
     inner.watchdog_park_pending = None;
-    let installed = install_park_trajectory(inner, ParkActionMode::Watchdog, slot, heap_traj)?;
+    let applied_stop_gen = inner.stop_gen.load(Ordering::SeqCst);
+    let installed = install_park_trajectory(inner, ParkActionMode::Watchdog, applied_stop_gen, slot, heap_traj)?;
     let budget = inner.watchdog_park_timeout();
     if let Some(park) = inner.watchdog_park.as_mut() {
         park.budget_s = budget.as_secs_f64();
@@ -1267,7 +1268,7 @@ pub fn fail_park_continuation(inner: &mut SupervisorInner, action_id: u64, code:
 
 enum ParkActionMode { New, Existing(u64), Watchdog }
 
-fn install_park_trajectory(this: &mut SupervisorInner, mode: ParkActionMode, slot: &PreparedMotionSlot, heap_traj: Option<MultiJointQuinticTrajectory>) -> Result<MotionInstalled, MotionInstallError> {
+fn install_park_trajectory(this: &mut SupervisorInner, mode: ParkActionMode, stop_gen: u64, slot: &PreparedMotionSlot, heap_traj: Option<MultiJointQuinticTrajectory>) -> Result<MotionInstalled, MotionInstallError> {
     let dof = usize::from(slot.dof);
     this.release_servo_target();
     this.servo_settled_ticks.fill(0);
@@ -1285,6 +1286,7 @@ fn install_park_trajectory(this: &mut SupervisorInner, mode: ParkActionMode, slo
     this.replace_active_trajectory(Some(slot.active_trajectory(action_id, heap_traj)));
     copy_into(&mut this.target_positions, &slot.target[..dof]);
     this.pending_normal_unload = true;
+    this.stamp_installed_park_j7(stop_gen);
     this.clear_unload_settle();
     this.park_gripper_contact = false;
     this.park_release = None;
