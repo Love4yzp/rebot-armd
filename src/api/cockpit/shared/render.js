@@ -190,7 +190,7 @@ function frame(ts) {
     r.row.classList.toggle('active', act[i]);
   });
   for (const d of padDirs) d.classList.toggle('hot', ctrl && Math.sign(v[Number(d.dataset.j)]) === Number(d.dataset.s));
-  if (S.mode === 'cart') renderCart(live, op, ctrl);
+  if (S.mode === 'cart') renderCart(live, op, ctrl); else renderIkStatus(live, op, ctrl);
 
   // video HUD
   const cam = $('cam-chip');
@@ -367,6 +367,18 @@ function renderSimple(live, op, ctrl) {
   hint.classList.toggle('lock', !(live && op && bad));
 }
 
+// IK status lines of the Cartesian panel. Rendered every UI tick, also while the panel is hidden, so a
+// language switch never leaves text of the old language there.
+function renderIkStatus(live, op, ctrl, view = viewActive()) {
+  const bad = C.status !== 'ok' && C.status !== 'idle';
+  const badge = $('ik-badge');
+  setText(badge, !live ? 'IK --' : bad ? t('ik.blocked') : C.sending ? t('ik.stream', { hz: CFG.cart.hz }) : t('ik.ready'));
+  setCls(badge, 'sc-status-badge ' + (!live ? '' : bad ? 'is-warn' : C.sending ? 'is-info' : 'is-ok'));
+  const msg = $('ik-msg');
+  setText(msg, !live ? t('wait_telemetry') : bad ? ikText(C.msg) : !op ? t('cart.enable_first') : !ctrl ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : t('cart.following', { branch: view ? 'DLS' : (C.branch ?? '-'), tx: CFG.cart.tx === 'ws' ? t('cart.tx_ws') : t('cart.tx_rest') }));
+  msg.classList.toggle('bad', bad);
+  setText($('ik-us'), C.solveUs == null ? '' : 'IK ' + (C.solveUs < 1 ? C.solveUs.toFixed(2) : C.solveUs.toFixed(1)) + t('ik.per_solve'));
+}
 function renderCart(live, op, ctrl) {
   // readouts from daemon obs.tcp for measured state; local targets apply active_tool.tcp_offset_m once
   const view = viewActive();
@@ -403,14 +415,7 @@ function renderCart(live, op, ctrl) {
   if ($('c-yaw')) {
     $('c-yaw').title = isCoupledYaw ? (LANG === 'zh' ? '5自由度机械臂偏航角跟随径向方位角' : '5-DOF yaw follows radial azimuth') : '';
   }
-  const bad = C.status !== 'ok' && C.status !== 'idle';
-  const badge = $('ik-badge');
-  setText(badge, !live ? 'IK --' : bad ? t('ik.blocked') : C.sending ? t('ik.stream', { hz: CFG.cart.hz }) : t('ik.ready'));
-  setCls(badge, 'sc-status-badge ' + (!live ? '' : bad ? 'is-warn' : C.sending ? 'is-info' : 'is-ok'));
-  const msg = $('ik-msg');
-  setText(msg, !live ? t('wait_telemetry') : bad ? ikText(C.msg) : !op ? t('cart.enable_first') : !ctrl ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : t('cart.following', { branch: view ? 'DLS' : (C.branch ?? '-'), tx: CFG.cart.tx === 'ws' ? t('cart.tx_ws') : t('cart.tx_rest') }));
-  msg.classList.toggle('bad', bad);
-  setText($('ik-us'), C.solveUs == null ? '' : 'IK ' + (C.solveUs < 1 ? C.solveUs.toFixed(2) : C.solveUs.toFixed(1)) + t('ik.per_solve'));
+  renderIkStatus(live, op, ctrl, view);
   const gr = $('grip-range');
   if (S.grip != null && !C.gripDrag) {
     const g = Math.round(S.grip * 100);
