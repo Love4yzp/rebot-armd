@@ -343,9 +343,25 @@ async function waitCommandAck(rec, cmdPath, markIdx, recvIdx, label = cmdPath, t
 
 async function holdButton(page, sel, holdMs = 750) {
   await waitFn(page, (s) => { const e = document.querySelector(s); return !!e && !e.hidden && !e.disabled; }, sel, 5000);
-  const b = await (await page.waitForSelector(sel, { state: 'visible', timeout: 5000 })).boundingBox();
-  assert(b && b.width > 0 && b.height > 0, `${sel} has no bounding box`);
-  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
+  await page.waitForSelector(sel, { state: 'visible', timeout: 5000 });
+  // The button's width follows its label, which the render loop (60 ms cadence) updates after the state
+  // changes. A box read mid-transition puts the pointer on the neighbouring row, so wait until the
+  // centre point hits the button and the box has not moved for three reads before pressing.
+  const probe = (s) => {
+    const e = document.querySelector(s), r = e.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2, h = document.elementFromPoint(x, y);
+    return { x, y, key: [r.left, r.top, r.width, r.height].join(','), hit: !!h && (h === e || e.contains(h)) };
+  };
+  let prev = null, same = 0, p;
+  const deadline = Date.now() + 5000;
+  do {
+    p = await page.evaluate(probe, sel);
+    same = p.hit && prev === p.key ? same + 1 : 0; prev = p.key;
+    if (same < 3) await page.waitForTimeout(80);
+  } while (same < 3 && Date.now() < deadline);
+  assert(same >= 3, `${sel} geometry did not settle (last ${JSON.stringify(p)})`);
+  await page.mouse.move(p.x, p.y);
+  assert((await page.evaluate(probe, sel)).hit, `${sel} moved under the pointer before press`);
   await page.mouse.down(); await page.waitForTimeout(holdMs); await page.mouse.up();
 }
 
