@@ -381,6 +381,8 @@ Object.assign(I18N.en, {
   'tools.stale': 'The camera calibration is stale: the joint zero changed at {at}. Grasp still uses the old calibration; redo the camera or fine calibration.', 'tools.stale.chip': '⚠ Redo the camera calibration (zero changed)',
   'gt.title': 'Gripper calibration', 'gt.lead': 'Gripper zero = fully closed. The zero check closes the gripper slowly onto its mechanical stop and measures the difference to the configured closed angle.',
   'gt.cur': 'Current offset', 'gt.calibrated': 'Opening table', 'gt.yes': 'calibrated', 'gt.no': 'not calibrated', 'gt.state': 'Boot check',
+  'gt.why.lease': 'Another client controls the arm: wait until it releases control, or take control.', 'gt.why.offline': 'Telemetry offline.', 'gt.why.stopped': 'Clear the fault or E-stop first.', 'gt.why.busy': 'Wait until the arm has stopped moving.',
+  'gt.st.ok': 'OK', 'gt.st.out_of_range': 'out of range', 'gt.st.checked': 'checked', 'gt.st.calib_invalid': 'calibration invalid',
   'gt.check': 'Check zero (do not store)', 'gt.store': 'Check and store offset', 'gt.store.confirm': 'Tap again: check and store', 'gt.torque': 'The zero check needs the arm enabled and nothing between the jaws.',
   'gt.running': 'Checking…', 'gt.res': 'Stop angle {s} rad · offset {o} rad · {p}', 'gt.pass': 'pass', 'gt.fail': 'outside the threshold', 'gt.err': 'Failed: {m}', 'gt.noz': 'This gripper has no zero check.',
   'gb.title': 'Calibrate empty gripper', 'gb.lead': 'With nothing between the jaws, the gripper opens and closes 14 times to learn the torque it needs to move empty; grasps then detect contact above that torque. The closing strokes run slowly; about 3–4 minutes.',

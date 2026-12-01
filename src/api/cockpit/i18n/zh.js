@@ -388,6 +388,8 @@ Object.assign(I18N.zh, {
   'tools.stale': '相机标定已过期：{at} 改过零位。抓取仍按旧标定运行，请重新做相机标定或精校。', 'tools.stale.chip': '⚠ 相机标定需重做（零位已改）',
   'gt.title': '夹爪标定', 'gt.lead': '夹爪零位 = 完全闭合。零位检查让夹爪慢慢闭合到机械限位，测出与配置的闭合角之差。',
   'gt.cur': '当前偏差', 'gt.calibrated': '开度表', 'gt.yes': '已标定', 'gt.no': '未标定', 'gt.state': '开机检查',
+  'gt.why.lease': '其他客户端正在控制机械臂：等对方释放控制权，或接管控制权。', 'gt.why.offline': '遥测未连接。', 'gt.why.stopped': '请先清除故障或急停。', 'gt.why.busy': '请等待机械臂停止运动。',
+  'gt.st.ok': '正常', 'gt.st.out_of_range': '超出范围', 'gt.st.checked': '已检查', 'gt.st.calib_invalid': '标定无效',
   'gt.check': '检查零位（不保存）', 'gt.store': '检查并保存偏差', 'gt.store.confirm': '再点一次：检查并保存', 'gt.torque': '零位检查需要先使能机械臂，并确保夹爪之间没有物体。',
   'gt.running': '正在检查…', 'gt.res': '停止角 {s} rad · 偏差 {o} rad · {p}', 'gt.pass': '通过', 'gt.fail': '超出阈值', 'gt.err': '失败：{m}', 'gt.noz': '此夹爪不支持零位检查。',
   'gb.title': '空夹校准', 'gb.lead': '夹爪内无物体时，夹爪张开、闭合 14 次，学习空夹移动所需的力矩；之后抓取在该力矩之上判断接触。闭合行程以慢速运行，约 3–4 分钟。',
