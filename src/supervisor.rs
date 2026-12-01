@@ -169,6 +169,8 @@ pub struct SupervisorInner {
     pub(crate) last_tick_torque_ws_direction: Option<&'static str>,
     /// Persistent enable-lifecycle state owned by the single enable transition reducer.
     pub(crate) enable_lifecycle: driver_transitions::EnableLifecycle,
+    /// Inspect the first coherent gripper sample for a newly mounted Damiao driver.
+    pub(crate) startup_gripper_feedback_pending: bool,
     /// Owner-owned torque decision state (`On` by default on hardware until an accepted disable
     /// or `DisableProtective` sets `Off`; never inferred from feedback telemetry).
     pub torque_intent: driver_transitions::TorqueIntent,
@@ -1428,7 +1430,8 @@ impl SupervisorInner {
 
         // 0.0 Apply any non-blocking socket-close lease fence, pending disconnect hold, and
         // lease-expiry fence BEFORE gripper, motion, or bus output runs.
-        self.sync_nonblocking_disconnect_fence(now_fn());
+        let lease_check_now = now_fn();
+        self.sync_nonblocking_disconnect_fence(lease_check_now);
 
         // 0.0b Output-boundary policy deadline & authorization recheck BEFORE the gripper
         // force/contact block reads `gripper_stream_target` (so an expired or revoked policy never
@@ -1572,6 +1575,8 @@ impl SupervisorInner {
         // 0.3 Gravity compensation: exits (to a hold) on any safety event before the
         // watchdog below may start a park, which then runs from position mode.
         self.gravity_comp_tick(dt);
+
+        self.service_holding_lease_loss(lease_check_now);
 
         // 1. Check lease watchdog (skip during autonomous stow/unload or un-armed Idle/Booting)
         if self.lease_enabled

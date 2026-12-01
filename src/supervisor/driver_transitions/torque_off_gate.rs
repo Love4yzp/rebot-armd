@@ -724,6 +724,26 @@ impl SupervisorInner {
         }
     }
 
+    /// A lost lease can release a post-reset hold only through the normal rest-pose gate.
+    pub(in crate::supervisor) fn service_holding_lease_loss(&mut self, now: Instant) {
+        if !self.lease_enabled
+            || self.lease_generation_counter == 0
+            || self.fenced_lease_generation < self.lease_generation_counter
+            || self.active_lease_gen_at(now) != 0
+            || !self.holding_after_clear()
+            || self.shutdown_committed
+            || self.estop_pending()
+            || self.internal_fault_lane.is_fenced()
+            || self.calibration_busy
+            || self.core.motion_inhibited_by_config()
+            || self.torque_transition.is_some()
+            || !self.is_resting_pose_static_ok()
+        {
+            return;
+        }
+        let _ = self.start_disable_torque_transition(DisableOrigin::Detached { deadline: None });
+    }
+
     /// Starts a torque-disable transition without waiting for its confirmation.
     ///
     /// Exempt from `Admitted` (Invariant 1c): torque disable is a stop-direction action that
@@ -731,6 +751,13 @@ impl SupervisorInner {
     /// governed by resting-pose and torque-off safety checks, zero-alloc on RT).
     pub(crate) fn begin_disable_torque_transition(
         &mut self,
+    ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
+        self.start_disable_torque_transition(DisableOrigin::BrokerTransition)
+    }
+
+    fn start_disable_torque_transition(
+        &mut self,
+        origin: DisableOrigin,
     ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
         use crate::rt_core::ops::TorqueProgress as Rt;
         if self.disable_is_noop() {
@@ -783,7 +810,9 @@ impl SupervisorInner {
         } else {
             let dof = self.config.dof;
             let feedback_numeric_valid = self.feedback_numeric_valid;
-            let active_lease_gen = (self.lease_enabled && !self.safety.state().is_stopped())
+            let broker_owned = origin == DisableOrigin::BrokerTransition;
+            let rt_executor_owned = self.rt_executor_owned;
+            let active_lease_gen = (broker_owned && self.lease_enabled && !self.safety.state().is_stopped())
                 .then(|| self.current_active_lease_gen())
                 .filter(|&g| g > 0);
             let mint_spec = self.requested_disable_mint_spec(
@@ -826,7 +855,11 @@ impl SupervisorInner {
                     let ctx = mint_spec.mint_at(requested_at);
                     drv.tx_mut().set_disable_authority(None, active_lease_gen);
                     let res = with_requested_disable_context(drv, Some(ctx), |d| {
-                        d.begin_disable_torque_budgeted(disable_kind, 0)
+                        if broker_owned || rt_executor_owned || d.supports_rt_executor().is_ok() {
+                            d.begin_disable_torque_budgeted(disable_kind, 0)
+                        } else {
+                            d.begin_disable_torque(disable_kind)
+                        }
                     });
                     let frames_dispatched = drv.disable_frames_dispatched();
                     let dispatched_mask = drv.disable_dispatched_mask();
@@ -904,7 +937,7 @@ impl SupervisorInner {
                     self.disable_first_frame_accepted();
                 }
                 self.torque_transition = Some(TorqueTransition::Disable {
-                    origin: DisableOrigin::BrokerTransition,
+                    origin,
                     kind: disable_kind,
                 });
                 Ok(Rt::Pending { wake: post_now })
