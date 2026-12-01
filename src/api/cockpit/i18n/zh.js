@@ -77,6 +77,8 @@ I18N.zh = {
   'calib.reset': '重置', 'calib.reset.confirm': '再点一次确认重置',
   'calib.live.none': '未识别到带 3D 位姿的标记 · 采集时会自动单次识别', 'calib.live.ok': '标记 ID {id} · Z {z} m',
   'calib.e.offline': '遥测未连接，无法读取关节状态', 'calib.e.moving': '机械臂仍在运动，请静止后再采集', 'calib.e.shifted': '识别期间机械臂位置有变化，请保持静止后重试', 'calib.e.nomarker': '未识别到带 3D 位姿的 ArUco 标记',
+  'calib.e.fb.invalid': '关节读数不是最新的（armd 标记反馈无效）。正在等待最新读数；若一直如此，请检查机械臂电源和 CAN 线。',
+  'calib.e.fb.old': '关节读数已过期（有关节超过 250 ms 未上报）。正在等待最新读数；若一直如此，请检查机械臂电源和 CAN 线。',
   'calib.e.dup': '与第 {i} 个点位距离不足 1 cm，请移到新位置', 'calib.e.few': '至少需要 3 个点位', 'calib.e.degenerate': '点位共线或过于集中，请扩大分布',
   'calib.ok.cap': '已采集第 {n} 个点位', 'calib.ok.solve': '标定完成，RMSE {rmse} mm', 'calib.rmse.warn': '残差偏大，检查标记是否与 TCP 重合、点位是否静止',
   'calib.r.t': '平移 T (mm)', 'calib.r.e': '欧拉角 RPY (°)', 'calib.r.rmse': '残差 RMSE', 'calib.r.n': '样本数', 'calib.r.max': '最大残差',

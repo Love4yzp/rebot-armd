@@ -565,7 +565,7 @@ function calRender() {
   const isSoArm = isSoArmProfile() || (S.armDof != null && S.armDof !== 6);
   $('calib-solve').disabled = n < calMin() || CAL.busy || isSoArm;
   $('calib-export').disabled = n === 0;
-  $('calib-cap').disabled = CAL.busy || isSoArm;
+  calFbRender();
   if (isSoArm) {
     setText($('calib-cap'), 'Hand-Eye FK calibration supports 6-arm-DOF B601 only');
   } else {
@@ -604,6 +604,21 @@ function calLive() {
   el.classList.toggle('ok', !!m);
   setText(el, m ? t('calib.live.ok', { id: m.aruco.id ?? '?', z: m.aruco.t[2].toFixed(3) }) : t(calEih() ? 'calib.live.none.eih' : 'calib.live.none'));
 }
+// capture needs current joint feedback (jointFeedbackState); the reason shows under the button while it is disabled
+function calFbWhy() {
+  const st = jointFeedbackState();
+  return st === 'ok' || st === 'offline' ? '' : t('calib.e.fb.' + st);
+}
+function calFbRender() {
+  const cap = $('calib-cap'), why = $('calib-cap-why');
+  if (!cap || !why) return;
+  const isSoArm = isSoArmProfile() || (S.armDof != null && S.armDof !== 6);
+  const msg = isSoArm ? '' : calFbWhy();
+  cap.disabled = CAL.busy || isSoArm || !!msg;
+  why.hidden = !msg;
+  setText(why, msg);
+}
+setInterval(() => { const c = $('calib-cap'); if (c && c.getClientRects().length) calFbRender(); }, 250);
 async function calCapture() {
   if (CAL.busy) return;
   if (isSoArmProfile() || (S.armDof != null && S.armDof !== 6)) {
@@ -611,6 +626,8 @@ async function calCapture() {
     return;
   }
   if (!isLive() || !S.obs || !Array.isArray(S.obs.positions) || S.obs.positions.length < 4) { toast(t('calib.e.offline'), 'warn'); return; }
+  const fb0 = calFbWhy();
+  if (fb0) { toast(fb0, 'warn'); calFbRender(); return; }
   if (Array.isArray(S.obs.velocities) && S.obs.velocities.some((v) => Math.abs(v) > 0.02)) { toast(t('calib.e.moving'), 'warn'); return; }
   const eih = calEih();
   CAL.busy = true; calRender();
@@ -629,6 +646,8 @@ async function calCapture() {
     }
     // Re-verify telemetry validity and velocity after async detection trigger
     if (!isLive() || !S.obs || !Array.isArray(S.obs.positions) || S.obs.positions.length < 4) { toast(t('calib.e.offline'), 'warn'); return; }
+    const fb1 = calFbWhy();
+    if (fb1) { toast(fb1, 'warn'); return; }
     if (Array.isArray(S.obs.velocities) && S.obs.velocities.some((v) => Math.abs(v) > 0.02)) { toast(t('calib.e.moving'), 'warn'); return; }
     if (pos.slice(0, 6).some((v, i) => !Number.isFinite(S.obs.positions[i]) || Math.abs(S.obs.positions[i] - v) > 0.003)) { toast(t('calib.e.shifted'), 'warn'); return; }
     const G = calGripper(pos), p_base = CALM.posOf(G);

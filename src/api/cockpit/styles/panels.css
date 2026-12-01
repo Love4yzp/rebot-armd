@@ -31,6 +31,7 @@
 .calib-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: auto; padding-top: 4px; }
 .calib-actions .btn { min-height: 52px; font-size: 15px; touch-action: manipulation; }
 .calib-actions #calib-cap { grid-column: 1 / -1; }
+.calib-actions .calib-cap-why { grid-column: 1 / -1; margin-top: -4px; font-size: 12px; color: var(--sc-status-warning-fg, #92400e); }
 .calib-actions .calib-reset { color: var(--sc-status-danger-fg); }
 .calib-actions .calib-reset.armed { background: var(--sc-status-danger-bg); border-color: #ffccc7; }
 @keyframes cfade { from { background: rgba(15, 23, 42, 0); } }

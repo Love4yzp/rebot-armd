@@ -786,7 +786,8 @@
     <ol class="calib-list mono" id="calib-list"></ol>
     <div class="calib-result mono" id="calib-result" hidden></div>
     <div class="calib-actions">
-      <button class="btn btn-primary" id="calib-cap" type="button" data-i18n="calib.cap">采集当前点位</button>
+      <button class="btn btn-primary" id="calib-cap" type="button" data-i18n="calib.cap" aria-describedby="calib-cap-why">采集当前点位</button>
+      <small class="calib-cap-why" id="calib-cap-why" role="status" aria-live="polite" hidden></small>
       <button class="btn" id="calib-solve" type="button" data-i18n="calib.solve">求解标定</button>
       <button class="btn" id="calib-export" type="button" data-i18n="calib.export">导出配置</button>
       <button class="btn calib-reset" id="calib-reset" type="button" data-i18n="calib.reset">重置</button>

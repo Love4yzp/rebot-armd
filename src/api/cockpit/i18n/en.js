@@ -73,6 +73,8 @@ I18N.en = {
   'calib.reset': 'Reset', 'calib.reset.confirm': 'Tap again to reset',
   'calib.live.none': 'No marker with a 3D pose · capture will run a snapshot', 'calib.live.ok': 'Marker ID {id} · Z {z} m',
   'calib.e.offline': 'Telemetry offline, joint state unavailable', 'calib.e.moving': 'Arm is still moving, wait until it stops', 'calib.e.shifted': 'Arm pose changed during detection, hold still and retry', 'calib.e.nomarker': 'No ArUco marker with a 3D pose detected',
+  'calib.e.fb.invalid': 'Joint readings are not current (armd marks the feedback invalid). Waiting for current readings; if this stays, check the arm power and the CAN cable.',
+  'calib.e.fb.old': 'Joint readings are stale (a joint has not reported for over 250 ms). Waiting for current readings; if this stays, check the arm power and the CAN cable.',
   'calib.e.dup': 'Less than 1 cm from pose {i}, move to a new position', 'calib.e.few': 'At least 3 poses are required', 'calib.e.degenerate': 'Poses are collinear or too close together, spread them out',
   'calib.ok.cap': 'Captured pose {n}', 'calib.ok.solve': 'Calibration solved, RMSE {rmse} mm', 'calib.rmse.warn': 'High residual: check the marker sits on the TCP and the arm was still',
   'calib.r.t': 'Translation T (mm)', 'calib.r.e': 'Euler RPY (°)', 'calib.r.rmse': 'Residual RMSE', 'calib.r.n': 'Samples', 'calib.r.max': 'Max residual',
