@@ -4,6 +4,10 @@
 //! capabilities, and the supported subset is published in `/api/v1/observation/schema` as `ui`.
 //! A missing declaration grants joint-only operation; a malformed optional feature disables
 //! only that feature and is listed in `dropped`. Startup never fails on this block.
+//! The cockpit derives every control it offers from this subset alone (no profile-id or joint-count
+//! guesses): the control family (`cartesian`), calibration operations (`inspect` = the family's built-in
+//! Inspect target, `wizard` / `hand_eye` = B601 client-IK calibration), named presets and per-joint
+//! jog signs.
 
 use std::collections::BTreeMap;
 
@@ -16,7 +20,7 @@ use super::ArmConfig;
 pub const CARTESIAN_MODES: [&str; 3] = ["client_ik_b601", "move_relative", "joint_only"];
 /// Calibration operations the cockpit implements.
 pub const CALIBRATION_OPS: [&str; 3] = ["inspect", "wizard", "hand_eye"];
-const KEYS: [&str; 4] = ["cartesian", "calibration", "presets", "model"];
+const KEYS: [&str; 5] = ["cartesian", "calibration", "presets", "model", "jog_sign"];
 
 /// Published, validated subset of the profile `ui` declaration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +35,9 @@ pub struct ArmUi {
     /// Named motor-space presets (rad, one value per joint, inside the joint limits).
     #[serde(default)]
     pub presets: BTreeMap<String, Vec<f64>>,
+    /// Jog direction per joint (+1 / -1, one per joint): UI "positive" -> joint rad sign. Empty = +1 for all.
+    #[serde(default)]
+    pub jog_sign: Vec<i8>,
     /// Visual model binding; None = no model.
     #[serde(default)]
     pub model: Option<ArmUiModel>,
@@ -41,7 +48,7 @@ pub struct ArmUi {
 
 impl Default for ArmUi {
     fn default() -> Self {
-        Self { declared: false, cartesian: "joint_only".into(), calibration: Vec::new(), presets: BTreeMap::new(), model: None, dropped: Vec::new() }
+        Self { declared: false, cartesian: "joint_only".into(), calibration: Vec::new(), presets: BTreeMap::new(), jog_sign: Vec::new(), model: None, dropped: Vec::new() }
     }
 }
 
@@ -70,6 +77,7 @@ pub fn b601_dm_decl() -> Value {
     json!({
         "cartesian": "client_ik_b601",
         "calibration": ["inspect", "wizard", "hand_eye"],
+        "jog_sign": [-1, 1, -1, -1, 1, 1, 1],
         "model": {
             "urdf": "reBot-DevArm_gripper.urdf", "mesh_manifest": "meshes/manifest.json",
             "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6"], "tip_link": "end_link",
@@ -124,6 +132,16 @@ fn cartesian(v: &Value, config: &ArmConfig) -> Result<String, String> {
     }
 }
 
+/// The control family a calibration operation runs on: the wizard and hand-eye capture use the B601
+/// client IK model; the built-in Inspect target exists for every Cartesian family.
+fn calibration_family(op: &str, cartesian: &str) -> Result<(), String> {
+    match (op, cartesian) {
+        (_, "joint_only") => Err("needs Cartesian control".into()),
+        ("wizard" | "hand_eye", c) if c != "client_ik_b601" => Err("needs cartesian client_ik_b601".into()),
+        _ => Ok(()),
+    }
+}
+
 impl ArmUi {
     /// Validate `config.ui` and return the supported subset.
     pub fn resolve(config: &ArmConfig) -> Self {
@@ -148,8 +166,11 @@ impl ArmUi {
                 Some(ops) => {
                     for op in ops {
                         match op.as_str() {
-                            Some(s) if CALIBRATION_OPS.contains(&s) && ui.cartesian != "joint_only" && !ui.calibration.iter().any(|c| c == s) => ui.calibration.push(s.into()),
-                            Some(s) if CALIBRATION_OPS.contains(&s) && ui.cartesian == "joint_only" => drop(&mut ui, &format!("calibration.{s}"), "needs Cartesian control".into()),
+                            Some(s) if CALIBRATION_OPS.contains(&s) && ui.calibration.iter().any(|c| c == s) => drop(&mut ui, "calibration", format!("{s} repeats")),
+                            Some(s) if CALIBRATION_OPS.contains(&s) => match calibration_family(s, &ui.cartesian) {
+                                Ok(()) => ui.calibration.push(s.into()),
+                                Err(e) => drop(&mut ui, &format!("calibration.{s}"), e),
+                            },
                             _ => drop(&mut ui, "calibration", format!("{op} is not one of {CALIBRATION_OPS:?} or repeats")),
                         }
                     }
@@ -160,6 +181,13 @@ impl ArmUi {
             None => {}
             Some(None) => drop(&mut ui, "presets", "not an object".into()),
             Some(Some(p)) => Self::presets(&mut ui, p, config),
+        }
+        if let Some(v) = o.get("jog_sign") {
+            let signs: Option<Vec<i8>> = v.as_array().and_then(|a| a.iter().map(|x| x.as_i64().filter(|x| *x == 1 || *x == -1).map(|x| x as i8)).collect());
+            match signs {
+                Some(s) if s.len() == config.dof => ui.jog_sign = s,
+                _ => drop(&mut ui, "jog_sign", format!("needs {} values, each 1 or -1", config.dof)),
+            }
         }
         if let Some(v) = o.get("model") {
             match model(v, config, gripper) { Ok(m) => ui.model = Some(m), Err(e) => drop(&mut ui, "model", e) }
@@ -201,6 +229,7 @@ mod tests {
         assert!(ui.declared && ui.dropped.is_empty(), "{:?}", ui.dropped);
         assert_eq!(ui.cartesian, "client_ik_b601");
         assert_eq!(ui.calibration, ["inspect", "wizard", "hand_eye"]);
+        assert_eq!(ui.jog_sign, [-1, 1, -1, -1, 1, 1, 1]);
         assert_eq!(ui.model.unwrap().jaw.unwrap().joints.len(), 2);
     }
 
@@ -216,6 +245,9 @@ mod tests {
         let ui = ArmUi::resolve(&so());
         assert!(ui.dropped.is_empty(), "{:?}", ui.dropped);
         assert_eq!(ui.cartesian, "move_relative");
+        assert!(ui.calibration.is_empty());
+        assert_eq!(ui.presets.keys().collect::<Vec<_>>(), ["inspect"]);
+        assert_eq!(ui.jog_sign, [-1, 1, -1, -1, 1, 1]);
         let m = ui.model.unwrap();
         assert_eq!((m.joint_names.len(), m.tip_link.as_str(), m.jaw.unwrap().kind.as_str()), (5, "gripper_frame_link", "revolute"));
     }
@@ -231,6 +263,34 @@ mod tests {
         assert_eq!(ui.cartesian, "joint_only");
         let ui = with(so(), json!({ "cartesian": "teleport" }));
         assert!(ui.declared && ui.cartesian == "joint_only" && ui.dropped[0].starts_with("cartesian"));
+    }
+
+    #[test]
+    fn shipped_profiles_declare_what_they_use() {
+        let load = |f: &str| ArmUi::resolve(&ArmConfig::from_profile_file(&format!("{}/profiles/{f}", env!("CARGO_MANIFEST_DIR"))).unwrap());
+        let so100 = load("so_arm100.json");
+        assert!(so100.declared && so100.dropped.is_empty(), "{:?}", so100.dropped);
+        assert_eq!((so100.cartesian.as_str(), so100.presets.len(), so100.jog_sign.len()), ("move_relative", 1, 6));
+        let rs = load("rebot_b601_rs.json");
+        assert!(rs.declared && rs.dropped.is_empty(), "{:?}", rs.dropped);
+        assert_eq!(rs.cartesian, "joint_only");
+        assert!(rs.calibration.is_empty() && rs.presets.is_empty() && rs.jog_sign.is_empty());
+    }
+
+    #[test]
+    fn wizard_and_hand_eye_need_the_b601_family() {
+        let ui = with(so(), json!({ "cartesian": "move_relative", "calibration": ["inspect", "wizard", "hand_eye"] }));
+        assert_eq!(ui.calibration, ["inspect"]);
+        assert_eq!(ui.dropped.len(), 2, "{:?}", ui.dropped);
+    }
+
+    #[test]
+    fn jog_sign_needs_one_unit_value_per_joint() {
+        assert_eq!(with(so(), json!({ "jog_sign": [1, -1, 1, 1, 1, 1] })).jog_sign, [1, -1, 1, 1, 1, 1]);
+        for bad in [json!([1, 1]), json!([1, 2, 1, 1, 1, 1]), json!([1.0, 1, 1, 1, 1, 1]), json!("x")] {
+            let ui = with(so(), json!({ "jog_sign": bad }));
+            assert!(ui.jog_sign.is_empty() && ui.dropped.len() == 1, "{:?}", ui.dropped);
+        }
     }
 
     #[test]

@@ -231,6 +231,9 @@
     ]
   },
   "ui": {
+    "cartesian": "move_relative",
+    "presets": { "inspect": [0.0, -0.45, 0.45, 0.95, 0.0, 0.0] },
+    "jog_sign": [-1, 1, -1, -1, 1, 1],
     "model": {
       "urdf": "so101_new_calib.urdf", "mesh_manifest": "so101_meshes/manifest.json",
       "joint_names": ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"], "tip_link": "gripper_frame_link",
