@@ -346,6 +346,7 @@ body.ui-expert .main {
 .dp-sub { font-size: 11px; color: var(--sc-color-text-secondary); }
 .dp-sub.is-warn { color: var(--sc-status-warning-fg); }
 .dp-status { margin-left: auto; white-space: nowrap; }
+.dp-status.is-warn { white-space: normal; }
 .depth-read { position: absolute; z-index: 6; pointer-events: none; padding: 2px 7px; border-radius: 8px; white-space: nowrap; transform: translate(12px, -50%);
   background: rgba(17,24,39,0.85); color: #fff; font: 600 12px var(--mono); }
 .det-btn.det-trig::before { background: var(--sc-color-primary-dark); border-radius: 2px; }

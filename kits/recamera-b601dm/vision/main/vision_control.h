@@ -236,10 +236,13 @@ public:
 
     enum class Status { Ok, BadFps, YoloUnavailable, DepthUnavailable, Full, NotFound, SwapBusy, IonBudget, NotOwner, InstanceChanged };
 
+    enum class TriggerKind { Explicit, DepthMap };
+
     class TriggerScope {
     public:
-        TriggerScope(VisionControl& c, uint64_t request_ms, Pipelines p, const MaskFocus* focus = nullptr)
-            : c_(&c), handle_(c_->trigger_begin(request_ms, p, focus)) {}
+        TriggerScope(VisionControl& c, uint64_t request_ms, Pipelines p, const MaskFocus* focus = nullptr,
+                     TriggerKind kind = TriggerKind::Explicit)
+            : c_(&c), handle_(c_->trigger_begin(request_ms, p, focus, kind)) {}
         ~TriggerScope() { release(); }
         TriggerScope(const TriggerScope&) = delete;
         TriggerScope& operator=(const TriggerScope&) = delete;
@@ -378,10 +381,14 @@ public:
 
     /** A trigger without pipelines: the default subscription's, else the last active mode's. */
     Pipelines default_trigger_pipelines() const;
-    uint64_t trigger_begin(uint64_t request_ms, Pipelines p, const MaskFocus* focus = nullptr);
+    uint64_t trigger_begin(uint64_t request_ms, Pipelines p, const MaskFocus* focus = nullptr,
+                           TriggerKind kind = TriggerKind::Explicit);
     void trigger_end(uint64_t handle);
     TriggerScope trigger_scope(uint64_t request_ms, Pipelines p, const MaskFocus* focus = nullptr) {
         return TriggerScope(*this, request_ms, p, focus);
+    }
+    TriggerScope depth_map_scope(uint64_t request_ms) {
+        return TriggerScope(*this, request_ms, Pipelines{false, false, true}, nullptr, TriggerKind::DepthMap);
     }
     /** GET /api/depth: one map request at a time, at most one per second. */
     DepthMapGate& depth_map_gate() noexcept { return depth_map_gate_; }
@@ -429,6 +436,7 @@ private:
         uint64_t handle = 0;
         uint64_t request_ms = 0;
         Pipelines pipelines;
+        TriggerKind kind = TriggerKind::Explicit;
         bool has_focus = false;
         MaskFocus focus;
     };
