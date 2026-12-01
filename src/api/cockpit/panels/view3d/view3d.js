@@ -23,15 +23,32 @@ const V3_MODELS = {
     jaw: 'gripper', tip: 'gripper_frame_link' },
   b601rs: { urdf: 'ReBot_Arm_RS.urdf', dir: 'b601rs_meshes/', joints: ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6'], tip: 'gripper_end' },
 };
-// The model of the arm the schema describes, or null (no figure, "3D model unavailable"). The only place that
-// picks a model: the arm UI descriptor's model declaration replaces the lookup below.
+// The model of the arm the schema describes, or null (no figure, "3D model unavailable"). The only place that picks a model.
+// armd with the profile `ui` block (M1) publishes the validated binding as schema.ui.model: that declaration is used and
+// nothing else (a profile without one gets no packaged model). An armd without `ui` in its schema falls back to the
+// packaged model of the three known profile ids only.
+const V3_FALLBACK = { rebot_b601dm: 'b601dm', so_arm100: 'so101', so_arm101: 'so101', rebot_b601_rs: 'b601rs' };
 function v3ModelSpec(sc) {
   if (!sc) return null;
-  const id = String(sc.profile_id || '');
-  const key = sc.kinematics === 'RebotDevArm' || (!sc.kinematics && id === 'rebot_b601dm') ? 'b601dm'
-    : sc.kinematics === 'Urdf' && /^so_arm10[01]$/.test(id) ? 'so101'
-    : sc.kinematics === 'Urdf' && id === 'rebot_b601_rs' ? 'b601rs' : null;
-  const m = key && V3_MODELS[key];
+  let key = null, m = null;
+  if (sc.ui && typeof sc.ui === 'object') {
+    const d = sc.ui.model;
+    if (!d || typeof d !== 'object' || typeof d.urdf !== 'string' || typeof d.mesh_manifest !== 'string') return null;
+    // Only packaged bundles: the declaration must name one of them, with the same joints and tip.
+    key = Object.keys(V3_MODELS).find((k) => V3_MODELS[k].urdf === d.urdf && V3_MODELS[k].dir + 'manifest.json' === d.mesh_manifest) || null;
+    m = key && V3_MODELS[key];
+    if (!m || JSON.stringify(d.joint_names) !== JSON.stringify(m.joints) || d.tip_link !== m.tip) return null;
+    const jaw = d.jaw && typeof d.jaw === 'object' ? d.jaw : null;
+    const want = m.jaw ? { kind: 'revolute', joints: [m.jaw] } : m.fingers ? { kind: 'prismatic_pair', joints: m.fingers } : null;
+    // A declared jaw must be the bundle's jaw; an undeclared jaw draws the bundle without jaw motion.
+    if (jaw && (!want || jaw.kind !== want.kind || JSON.stringify(jaw.joints) !== JSON.stringify(want.joints))) return null;
+    if (!jaw) m = { ...m, jaw: undefined, fingers: undefined };
+    if (key === 'b601dm' && sc.kinematics !== 'RebotDevArm') m = { ...m, cartMap: false, stick: false }; // toModel6 / VIK are the B601-DM model
+  } else {
+    key = V3_FALLBACK[String(sc.profile_id || '')] || null;
+    m = key && V3_MODELS[key];
+    if (m && (key === 'b601dm' ? (sc.kinematics && sc.kinematics !== 'RebotDevArm') : sc.kinematics !== 'Urdf')) return null;
+  }
   const dof = Array.isArray(sc.limits) ? sc.limits.length : sc.dof;
   if (!m || sc.arm_dof !== m.joints.length) return null;
   const map = Array.isArray(sc.model_joint_map) ? sc.model_joint_map : [];
@@ -93,8 +110,11 @@ function v3Scene(T) {
 }
 // measured + ghost figures of the current arm: meshes ('mesh'), the B601-DM stick figure ('stick') or none ('none')
 async function v3LoadModel(T) {
-  let sc = null;
-  try { const r = await fetch('/api/v1/observation/schema'); if (r.ok) sc = await r.json(); } catch (_) {}
+  // A failed schema read throws: v3Start then clears V3.init, so the next open (or profile change) reads it again
+  // instead of keeping "no model" for the session.
+  const r = await fetch('/api/v1/observation/schema');
+  if (!r.ok) throw new Error('schema HTTP ' + r.status);
+  const sc = await r.json();
   const spec = v3ModelSpec(sc);
   if (!spec) return { spec, mode: 'none', solid: null, ghost: null };
   let urdf = null, man = null;
@@ -156,13 +176,22 @@ function v3Part(T, buf, pt) {
   geo.setAttribute('normal', new T.Float32BufferAttribute(nor, 3));
   return geo;
 }
+// A manifest part whose vertex and index ranges lie inside arm.bin.
+function v3PartFits(buf, pt) {
+  if (!pt || !Number.isInteger(pt.offset) || !Number.isInteger(pt.verts) || !Number.isInteger(pt.faces) || pt.offset < 0 || pt.verts < 3 || pt.faces < 1) return false;
+  if (!Array.isArray(pt.bbox) || pt.bbox.length !== 6 || !Array.isArray(pt.rgb) || pt.rgb.length < 3) return false;
+  const end = pt.offset + Math.ceil(pt.verts * 6 / 4) * 4 + pt.faces * 3 * (pt.index_bytes === 4 ? 4 : 2);
+  return pt.offset % 2 === 0 && end <= buf.byteLength;
+}
 function v3Robot(T, urdf, man, ghost, spec) {
   const loader = new T.URDFLoader();
   loader.packages = (pkg) => '/assets/model/' + pkg;
+  const lost = []; // visuals the URDF requests that the bundle cannot draw
   loader.loadMeshCb = (path, _mgr, _mat, done) => {
     const base = path.split('/').pop().replace(/\.stl$/i, '');
-    const parts = man.links[V3_LINK_OF[base] || base] || [];
+    const parts = man.links[V3_LINK_OF[base] || base];
     const g = new T.Group();
+    if (!Array.isArray(parts) || !parts.length || !parts.every((pt) => v3PartFits(man.buf, pt))) { lost.push(base); done(g); return; }
     for (const pt of parts) {
       if (!v3Geo.has(pt.part)) v3Geo.set(pt.part, v3Part(T, man.buf, pt));
       const mat = ghost ? V3.ghostMat
@@ -172,6 +201,7 @@ function v3Robot(T, urdf, man, ghost, spec) {
     done(g);
   };
   const robot = loader.parse(urdf);
+  if (lost.length) throw new Error('mesh bundle lacks ' + lost.join(', ')); // a partial arm is not drawn as a complete one
   const missing = [...spec.joints, ...(spec.jaw ? [spec.jaw] : []), ...(spec.fingers || [])].filter((n) => !robot.joints[n]);
   if (missing.length || !robot.links[spec.tip]) throw new Error('URDF lacks ' + (missing.join(', ') || spec.tip));
   for (const b of spec.bind) robot.joints[b.name].ignoreLimits = true; // draw the measured pose; armd owns the limits

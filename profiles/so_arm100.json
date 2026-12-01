@@ -229,5 +229,12 @@
       { "id": 5, "zero_step": 2048 },
       { "id": 6, "zero_step": 2048, "protection_current_raw": 250, "overload_torque_raw": 40 }
     ]
+  },
+  "ui": {
+    "model": {
+      "urdf": "so101_new_calib.urdf", "mesh_manifest": "so101_meshes/manifest.json",
+      "joint_names": ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"], "tip_link": "gripper_frame_link",
+      "jaw": { "kind": "revolute", "joints": ["gripper"] }
+    }
   }
 }

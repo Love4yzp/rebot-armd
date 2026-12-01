@@ -10,7 +10,8 @@
 #   assets/so101_new_calib.urdf      + assets/so101_meshes/    SO-ARM101
 #   assets/ReBot_Arm_RS.urdf         + assets/b601rs_meshes/   B601-RS
 # and fails when a declared file is missing, a profile's "urdf" does not resolve inside <share dir>
-# or its "urdf_sha256" does not match, or a manifest's "bytes" differs from its arm.bin.
+# or its "urdf_sha256" does not match, a profile's ui.model names an unstaged URDF or manifest, or a
+# manifest's "bytes" differs from its arm.bin. Profiles are parsed as JSON (python3).
 # Called by scripts/build_deb.sh; the cockpit 3D view test stages a package layout with it.
 # ==============================================================================
 set -euo pipefail
@@ -48,15 +49,40 @@ stage_model so101_new_calib.urdf so101_meshes "${REPO_ROOT}/assets/so101_new_cal
 stage_model ReBot_Arm_RS.urdf b601rs_meshes "${REPO_ROOT}/assets/ReBot_Arm_RS.urdf" "${REPO_ROOT}/assets/b601rs_meshes" \
     manifest.json arm.bin NOTICE.md LICENSE-CERN-OHL-W-2.0.txt
 
-# every staged profile that names a URDF must find it (with the declared hash) inside the package
-for p in "${SHARE}"/profile/*.json; do
-    rel="$(sed -n -E 's/^ *"urdf": *"([^"]+)",?$/\1/p' "$p" | head -n1)"
-    [ -n "${rel}" ] || continue
-    u="${SHARE}/profile/${rel}"
-    [ -f "${u}" ] || fail "$(basename "$p") names urdf ${rel}, not in the package"
-    case "$(cd "$(dirname "${u}")" && pwd -P)/" in "$(cd "${SHARE}" && pwd -P)/"*) ;; *) fail "$(basename "$p") urdf ${rel} is outside the package" ;; esac
-    sha="$(sed -n -E 's/^ *"urdf_sha256": *"([0-9a-f]+)",?$/\1/p' "$p" | head -n1)"
-    if [ -n "${sha}" ]; then
-        [ "$(sha256sum "${u}" | awk '{print $1}')" = "${sha}" ] || fail "$(basename "$p") urdf_sha256 does not match ${rel}"
-    fi
-done
+# every staged profile that names a URDF must find it (with the declared hash) inside the package, and a declared
+# ui.model must name a staged URDF and mesh manifest. The JSON is parsed (top-level fields only), so the layout of
+# the file (one line or pretty-printed) does not matter.
+command -v python3 >/dev/null || fail "python3 is needed to check the staged profiles"
+python3 - "${SHARE}" <<'PY' || fail "staged profile check failed"
+import hashlib, json, os, sys
+share = os.path.realpath(sys.argv[1])
+bad = []
+for name in sorted(os.listdir(os.path.join(share, "profile"))):
+    if not name.endswith(".json"):
+        continue
+    path = os.path.join(share, "profile", name)
+    try:
+        p = json.load(open(path, encoding="utf-8"))
+    except ValueError as e:
+        bad.append(f"{name}: not valid JSON ({e})"); continue
+    if not isinstance(p, dict):
+        bad.append(f"{name}: not a JSON object"); continue
+    rel = p.get("urdf")
+    if rel is not None:
+        u = os.path.realpath(os.path.join(share, "profile", str(rel)))
+        if not u.startswith(share + os.sep):
+            bad.append(f"{name} urdf {rel} is outside the package")
+        elif not os.path.isfile(u):
+            bad.append(f"{name} names urdf {rel}, not in the package")
+        elif p.get("urdf_sha256") and hashlib.sha256(open(u, "rb").read()).hexdigest() != p["urdf_sha256"]:
+            bad.append(f"{name} urdf_sha256 does not match {rel}")
+    model = (p.get("ui") or {}).get("model") if isinstance(p.get("ui"), dict) else None
+    if isinstance(model, dict):
+        for key in ("urdf", "mesh_manifest"):
+            f = os.path.realpath(os.path.join(share, "assets", str(model.get(key, ""))))
+            if not f.startswith(share + os.sep) or not os.path.isfile(f):
+                bad.append(f"{name} ui.model.{key} {model.get(key)} is not a staged asset")
+for b in bad:
+    print("Error: " + b, file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
