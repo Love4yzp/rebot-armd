@@ -1066,6 +1066,12 @@ body.ui-expert .ops .ex-presets .gc-sw { grid-column: 1 / -1; min-height: 44px; 
     display: inline-block; vertical-align: middle; margin-right: 5px;
   }
   body.ui-expert .topbar .ex-top-grow { flex: 1 1 0; min-width: 0; }
+  /* compact camera hint so the retry button stays inside the short phone video card */
+  body.ui-expert .vhint { padding: 8px; }
+  body.ui-expert .vhint-inner { gap: 4px; }
+  body.ui-expert .vhint-icon { width: 40px; height: 40px; }
+  body.ui-expert .vhint-icon svg { width: 22px; height: 22px; }
+  body.ui-expert .vhint-btn { margin-top: 2px; min-height: 34px; }
   body.ui-expert .topbar #btn-pset { display: none !important; }
   body.ui-expert .topbar .ui-mode-btn { height: 38px; min-height: 38px; padding: 0 8px; font-size: 12px; }
   body.ui-expert .topbar .ui-mode-btn svg { display: none; }
