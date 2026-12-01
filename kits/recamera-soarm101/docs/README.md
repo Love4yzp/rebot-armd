@@ -11,8 +11,8 @@ Status: qualification.
 3. Set `arm.follower_model` to `so-arm101` and `arm.serial_port` to `/dev/ttySC0` in
    `/userdata/local/apps/rebot-teleop.config.json`.
 4. Calibrate the servo limits: [../calibration/](../calibration/README.md).
-5. For a supervised run, start armd with `--feetech-qualification` (or
-   `ARMD_FEETECH_QUALIFICATION=1`) from a build that contains it. The arm has no physical E-stop.
+5. For a supervised run, start armd 1.6.3 with the SO-ARM101 follower. Feetech startup
+   checks are enabled by default. The arm has no physical E-stop.
 
 ### 启动步骤
 
@@ -20,7 +20,7 @@ Status: qualification.
 2. 安装 `rebot-teleop` deb（见 [B601-DM 套件](../../recamera-b601dm/README.md)）。
 3. 在 `/userdata/local/apps/rebot-teleop.config.json` 中将 `arm.follower_model` 设为 `so-arm101`，`arm.serial_port` 设为 `/dev/ttySC0`。
 4. 标定舵机限位：[../calibration/](../calibration/README.md)。
-5. 受监督运行时，用包含该入口的 armd 构建，加 `--feetech-qualification`（或 `ARMD_FEETECH_QUALIFICATION=1`）启动。机械臂没有物理急停。
+5. 受监督运行时，使用 SO-ARM101 从臂配置启动 armd 1.6.3。Feetech 启动检查默认开启。机械臂没有物理急停。
 
 ## Measured on the bench (2026-12-01)
 

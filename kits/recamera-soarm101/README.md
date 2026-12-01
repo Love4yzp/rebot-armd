@@ -1,10 +1,9 @@
 # Kit: reCamera + SO-ARM101 (qualification)
 
 Status: **qualification**. SO-ARM101 support is being qualified on this hardware combination.
-armd admits the Feetech driver only with `--feetech-qualification` or
-`ARMD_FEETECH_QUALIFICATION=1`, for supervised runs. This kit makes no statement on production
-admission, safe default limits, supply adequacy, control rate, payload, accuracy, repeatability
-or grasp success; none of these has been measured.
+armd 1.6.3 admits SO-ARM101 to the real-time executor with Feetech startup checks enabled.
+Keep runs supervised while this hardware combination is being qualified. Safe default limits,
+supply adequacy, control rate, payload, accuracy, repeatability and grasp success remain unmeasured.
 
 Controller: Seeed reCamera (SG2002) on an expansion board (`B4_v0.3-arm`, rev2 schematic). Arm:
 SO-ARM101, 6 Feetech STS3215 servos (IDs 1-6, J6 = gripper) on a serial bus. Camera: the
@@ -45,10 +44,9 @@ looked up at `/userdata/rebot-teleop/profile/so_arm101.json`, then
 `/usr/share/rebot-teleop/profile/so_arm101.json`. A per-unit override must also resolve the
 profile's relative `../assets/so101_new_calib.urdf` and match the digest the profile declares.
 
-Selecting the follower does not enable the RT admission. For a supervised qualification run,
-start armd from a build that contains the Feetech qualification entry point with
-`--feetech-qualification` (or `ARMD_FEETECH_QUALIFICATION=1`). Do not put the opt-in into
-shared boot defaults.
+For a supervised qualification run with armd 1.6.3, select the SO-ARM101 follower and use
+a profile with a `feetech` block. Builds that still gate SO-ARM101 admission require
+`--feetech-qualification` or `ARMD_FEETECH_QUALIFICATION=1`.
 
 ## Commissioning
 

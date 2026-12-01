@@ -14,6 +14,5 @@ Settings that select this kit, in `/userdata/local/apps/rebot-teleop.config.json
 Profile lookup order in `K92rebot-teleop`: `/userdata/rebot-teleop/profile/so_arm101.json`,
 then `/usr/share/rebot-teleop/profile/so_arm101.json`.
 
-Feetech RT admission is a separate, explicit opt-in (`--feetech-qualification` or
-`ARMD_FEETECH_QUALIFICATION=1`) for supervised qualification runs. It is not set by the
-package.
+armd 1.6.3 starts SO-ARM101 on the real-time executor with Feetech startup checks enabled.
+The selected profile must contain the `feetech` block. Keep qualification runs supervised.
