@@ -286,6 +286,7 @@ impl ArmSupervisor {
     ) {
         use crate::driver::{rt_contract::TorqueReg, STOPPED_DISABLE_FEEDBACK_MAX_AGE};
         obs.driver_capabilities = sample.capabilities;
+        obs.can = if diag.sample_valid { sample.can } else { None };
         obs.loads = sample.loads.map(|loads| loads[..sample.dof].to_vec());
         for (i, s) in sample.states[..sample.dof].iter().enumerate() {
             obs.positions.push(s.position);

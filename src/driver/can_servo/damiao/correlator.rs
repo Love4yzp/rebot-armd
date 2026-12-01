@@ -415,6 +415,14 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
     }
 
+    fn note_can_stall_reply(&self, received: Instant, decoded: Instant) {
+        if let Some(monitor) = self.can.can_stall_monitor() {
+            if decoded.saturating_duration_since(received) < Duration::from_secs(1) {
+                monitor.record_reply();
+            }
+        }
+    }
+
     /// Decode one received CAN frame into the driver's feedback cache and, when
     /// `record_register_replies` is true, into the register reply buffers.
     pub(in crate::driver::can_servo) fn process_rx_frame(&mut self, frame: &CanFrame, record_register_replies: bool, rx_time: Option<CanRxTime>) {
@@ -458,6 +466,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 return;
             };
             let motor_idx = self.motor_ids.iter().position(|&id| id == reply.motor_id);
+            if motor_idx.is_some_and(|idx| self.valid_register_reply_id(idx, frame.id)) {
+                self.note_can_stall_reply(rx_at, decode_now);
+            }
             // L2: Accept causal post-boundary on-tick `RID_CTRL_MODE` readback replies even during
             // ordinary `read_joint_states` (`record_register_replies == false`).
             if !reply.write && reply.rid == damiao::RID_CTRL_MODE {
@@ -646,6 +657,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         return;
                     }
                 };
+                self.note_can_stall_reply(rx_at, decode_now);
                 // Per-motor rest-pose causal boundary check (after last motion command):
                 // - OffsetDrifted (> 1 ms CLOCK_REALTIME step): discard completely and restart window.
                 // - InSettle (<= write_done + 20 ms): reset rest window & do NOT refresh pose_feedback_instant.

@@ -347,6 +347,10 @@ pub fn build_safety_describe(pub_cfg: &crate::rt_core::requests::config::Publish
             (None, None) => Value::Null,
         };
         let hardware = json!({
+            "can_diagnostics": {
+                "observation": "can.suspected_tx_stall",
+                "recovery": "CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).",
+            },
             "physical_estop": hw.physical_estop,
             "torque_off_on_fault": false,
             "operator_auth_enforced": pub_cfg.operator_auth_enforced,

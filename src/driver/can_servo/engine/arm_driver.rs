@@ -12,6 +12,10 @@ use crate::protocol::damiao;
 use crate::transport::{CanTransport, TransportError};
 
 impl<C: CanTransport> ArmDriver for DamiaoArmDriver<C> {
+    fn can_observation(&self) -> Option<crate::model::CanObservation> {
+        self.can.can_stall_monitor()?.observation()
+    }
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,
