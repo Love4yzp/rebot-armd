@@ -265,14 +265,20 @@ fn handshake_frames(bus: &FakeBus) -> Vec<(u32, [u8; 8])> {
 }
 
 #[test]
-fn the_rt_enable_sends_the_j7_position_force_handshake_like_the_blocking_enable() {
+fn the_rt_enable_refreshes_j7_after_mode_readback_and_before_enabling() {
     let is_write = |f: &(u32, [u8; 8])| f.0 == 0x7FF && f.1[2] == damiao::REG_WRITE && f.1[3] == damiao::RID_CTRL_MODE;
     let is_read = |f: &(u32, [u8; 8])| f.0 == 0x7FF && f.1[2] == damiao::REG_READ && f.1[3] == damiao::RID_CTRL_MODE;
     // the blocking path (legacy set_torque) as the reference
     let mut blocking = rig_with(pos_force);
     blocking.bus.clear_log();
     { let __s = blocking.fx.core.current_admission_stamp(); blocking.fx.core.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.expect("blocking enable");
-    let reference = handshake_frames(&blocking.bus);
+    let mut expected = handshake_frames(&blocking.bus);
+    let first_enable = |f: &(u32, [u8; 8])| f.1 == damiao::CMD_ENABLE;
+    let refresh_index = expected.iter().position(first_enable).expect("blocking enable frame");
+    // The RT preflight can age out J7 feedback. Refresh it after CTRL_MODE readback
+    // and before energizing any joint.
+    let refresh = damiao::build_refresh_frame(7);
+    expected.insert(refresh_index, (refresh.id, refresh.data));
     // the RT transition path
     let mut r = rig_with(pos_force);
     r.bus.clear_log();
@@ -280,11 +286,11 @@ fn the_rt_enable_sends_the_j7_position_force_handshake_like_the_blocking_enable(
     assert!(r.step().command.unwrap().1.is_ok());
     assert_eq!(r.until_ended(20).1, Outcome::Completed);
     let frames = handshake_frames(&r.bus);
-    assert_eq!(frames, reference, "same handshake frames, same order");
+    assert_eq!(frames, expected, "RT handshake frames and order");
     let write = frames.iter().position(is_write).expect("mode-4 write");
     let read = frames.iter().position(is_read).expect("mode readback");
-    let enable = frames.iter().position(|f| f.1 == damiao::CMD_ENABLE).expect("enable frame");
-    assert!(write < read && read < enable, "write {write} < read {read} < enable {enable}: {frames:?}");
+    let enable = frames.iter().position(first_enable).expect("enable frame");
+    assert!(write < read && read < refresh_index && refresh_index < enable, "{frames:?}");
     assert_eq!(frames[write].1[4..8], damiao::CTRL_MODE_POS_FORCE.to_le_bytes());
     assert_eq!(r.bus.with(|s| s.motors[6].ctrl_mode()), damiao::CTRL_MODE_POS_FORCE);
     // the cap is visible through the supervisor's (joint-zero wrapped) driver
