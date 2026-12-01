@@ -258,7 +258,7 @@ I18N.en = {
   'fc.HARDWARE_FAULT': 'A motor reported a hardware fault', 'fc.HARDWARE_FAULT.do': 'Check motor power and LEDs; contact support if it repeats',
   'fc.ENABLE_FAILED': 'Motors failed to enable', 'fc.ENABLE_FAILED.do': 'Check the power supply and the E-stop switch',
   'fc.ENABLE_FAILED.joints': 'Motors failed to enable: {j}', 'fm.fault.generic': 'see technical details',
-  'fc.SERVO_NO_BRAKE': 'A joint is outside its permitted range or cannot stop within it', 'fc.SERVO_NO_BRAKE.do': 'Check the joint position and clear the fault when the arm is safe. Resume at a lower speed.',
+  'fc.SERVO_NO_BRAKE': 'A joint is outside its permitted range or cannot stop within it', 'fc.SERVO_NO_BRAKE.do': 'Check the joint position. If the arm is still and a joint is outside its profile limits, check the servo calibration or the profile limits and restart armd. In other cases, clear the fault when the arm is safe and resume at a lower speed.',
   'fc.GRIPPER_POSITION_WRAPPED': 'The gripper reads outside its range, probably because power was cut while it was open', 'fc.GRIPPER_POSITION_WRAPPED.do': 'With torque off, close the gripper by hand, switch the motor power off and on, then clear the fault.',
   'fc.HANDOVER_UNSETTLED': 'Arm did not settle after a handover', 'fc.HANDOVER_UNSETTLED.do': 'Wait until the arm is completely still',
   'fc.GRAVITY_COMP_FAILED': 'Hand-guiding mode switch failed', 'fc.GRAVITY_COMP_FAILED.do': 'Support the arm with your hand',
