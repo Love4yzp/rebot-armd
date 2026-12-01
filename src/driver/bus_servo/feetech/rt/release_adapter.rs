@@ -156,6 +156,19 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         }
     }
 
+    fn service_shutdown_disarm_reads(&mut self) -> Result<(), ArmDriverError> {
+        if self.rt.schedule.enabled()
+            && !self.rt.pending()
+            && !self.torque_enable_commanded
+            && self.relock_mask == 0
+            && self.rt_pump(true)?
+            && !self.line.has_exchange()
+        {
+            return self.rt_scheduled_idle_reads();
+        }
+        Ok(())
+    }
+
     fn read_executor_step2_feedback(
         &mut self,
         out: &mut Vec<JointState>,

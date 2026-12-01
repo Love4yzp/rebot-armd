@@ -161,6 +161,16 @@ impl LifecycleControl {
         token
     }
 
+    pub(super) fn commit_token_is_current(&self, token: u64) -> bool {
+        self.commit_token.load(Ordering::Acquire) == token
+    }
+
+    pub(super) fn commit_pending(&self, token: u64) -> bool {
+        self.commit_state.load(Ordering::Acquire) == COMMIT_PENDING
+            && self.commit_token_is_current(token)
+            && self.current_request() == LC_REQ_NONE
+    }
+
     /// Owner-side lock-free arbitration of a token-bound `CommitShutdown` request.
     /// Rejects stale tokens and expired deadlines BEFORE mutating `core.commit_shutdown()`.
     pub(crate) fn arbitrate_commit_shutdown(
@@ -168,7 +178,7 @@ impl LifecycleControl {
         token: u64,
         ready_and_commit: impl FnOnce() -> bool,
     ) -> bool {
-        if self.commit_token.load(Ordering::Acquire) != token {
+        if !self.commit_pending(token) {
             return false;
         }
         let dl_ns = self.commit_deadline_ns.load(Ordering::Acquire);
@@ -179,6 +189,9 @@ impl LifecycleControl {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
+            return false;
+        }
+        if !self.commit_pending(token) {
             return false;
         }
         if !ready_and_commit() {

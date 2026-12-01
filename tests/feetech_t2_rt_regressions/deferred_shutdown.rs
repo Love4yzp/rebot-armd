@@ -2,7 +2,9 @@ use super::*;
 use crate::scripted_clock::ScriptedClock;
 use armd::diagnostics::alloc::AllocCounts;
 use armd::model::ArmConfig;
-use armd::rt_core::executor::{ExecutorClock, ExecutorConfig, PersistTestHooks};
+use armd::rt_core::executor::{
+    ExecutorClock, ExecutorConfig, OwnerError, PersistTestHooks, RtExecutorHandle,
+};
 use armd::safety::{FaultCode, FaultDetail, FaultKind};
 use armd::{ArmSupervisor, TorqueIntent};
 use std::future::Future;
@@ -17,7 +19,48 @@ enum Reply {
     On,
 }
 
-async fn exercise(phase_ms: u64, fault: bool, reply: Reply, interrupt: bool) -> u64 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Interrupt {
+    None,
+    Estop,
+    Supersede,
+}
+
+async fn enqueue_commit(
+    handle: &RtExecutorHandle,
+    deadline: Instant,
+    expected_in_flight: usize,
+) -> tokio::task::JoinHandle<Result<(), OwnerError>> {
+    let commit_handle = handle.clone();
+    let commit =
+        tokio::task::spawn_blocking(move || commit_handle.shutdown_and_join_until(deadline));
+    while handle.maintenance_in_flight_for_test() < expected_in_flight {
+        assert!(
+            !commit.is_finished(),
+            "commit ended before reaching maintenance"
+        );
+        assert!(Instant::now() < deadline, "commit did not enqueue");
+        tokio::task::yield_now().await;
+    }
+    commit
+}
+
+fn set_reply(bus: &Bus, reply: Reply) {
+    let mut wire = bus.wire.lock().unwrap();
+    match reply {
+        Reply::Off => {}
+        Reply::Silent => wire.silent_mask = 1 << 5,
+        Reply::On => wire.regs[5][TORQUE] = 1,
+    }
+}
+
+async fn exercise(
+    phase_ms: u64,
+    fault: bool,
+    admission_reply: Reply,
+    commit_reply: Reply,
+    interrupt: Interrupt,
+) -> (u64, u64) {
     let clock = ScriptedClock::new();
     let mut bus = Bus::new(true);
     bus.clock = Arc::new(Clock {
@@ -73,18 +116,12 @@ async fn exercise(phase_ms: u64, fault: bool, reply: Reply, interrupt: bool) -> 
     clock.run_steps(PERIOD_NS, 1);
     assert!(installed.load(Ordering::Relaxed));
     let writes_before = bus.wire.lock().unwrap().register_writes;
-    {
-        let mut wire = bus.wire.lock().unwrap();
-        match reply {
-            Reply::Off => {}
-            Reply::Silent => wire.silent_mask = 1 << 5,
-            Reply::On => wire.regs[5][TORQUE] = 1,
-        }
-    }
+    set_reply(&bus, admission_reply);
     clock.run_steps(PERIOD_NS, 25 + phase_ms / 20);
     // A signal between two release boundaries is first serviced in the following slot.
     clock.elapse_while_parked(Duration::from_millis(phase_ms % 20));
-    let deadline = clock.now() + Duration::from_millis(500);
+    let deadline =
+        clock.now() + armd::supervisor::PANIC_DISABLE_TIMEOUT + Duration::from_millis(100);
     let allocs_before = handle.stats().total_allocs();
     let mut request = std::pin::pin!(handle.request_shutdown_until(deadline));
     let mut cx = Context::from_waker(Waker::noop());
@@ -94,12 +131,18 @@ async fn exercise(phase_ms: u64, fault: bool, reply: Reply, interrupt: bool) -> 
     let confirmed = loop {
         clock.run_steps(PERIOD_NS, 1);
         releases += 1;
-        assert!(clock.now() < deadline, "phase {phase_ms}, {reply:?}");
-        // The caller polls the shared maintenance reply ring on its 2 ms async timer.
-        tokio::time::sleep(Duration::from_millis(3)).await;
+        assert!(
+            clock.now() < deadline,
+            "phase {phase_ms}, {admission_reply:?}"
+        );
+        handle.maintenance_in_flight_for_test();
         match request.as_mut().poll(&mut cx) {
             Poll::Ready(result) => break result.unwrap(),
-            Poll::Pending if interrupt && releases == 1 => {
+            Poll::Pending
+                if interrupt == Interrupt::Estop
+                    && admission_reply != Reply::Off
+                    && releases == 1 =>
+            {
                 estop.get().unwrap().request_and_latch();
             }
             Poll::Pending => {}
@@ -107,47 +150,118 @@ async fn exercise(phase_ms: u64, fault: bool, reply: Reply, interrupt: bool) -> 
     };
     assert_eq!(
         confirmed,
-        reply == Reply::Off,
-        "phase {phase_ms}, {reply:?}"
+        admission_reply == Reply::Off,
+        "phase {phase_ms}, {admission_reply:?}"
     );
-    if interrupt {
+    if interrupt == Interrupt::Estop && admission_reply != Reply::Off {
         assert_eq!(
             releases, 2,
             "E-stop must resolve by the next maintenance slot"
         );
-    } else if reply != Reply::Off {
+    } else if admission_reply != Reply::Off {
         assert!(releases > 1, "missing proof must exercise deferral");
+        assert!(deadline - clock.now() >= Duration::from_millis(250));
+    }
+    let admission_slots = releases;
+    let mut commit_slots = 0;
+    if confirmed {
+        set_reply(&bus, commit_reply);
+        // Match the daemon's split of the remaining deadline with ProcessExit.
+        let now = clock.now();
+        let commit_deadline = now + deadline.saturating_duration_since(now) / 2;
+        let mut commit = enqueue_commit(&handle, commit_deadline, 1).await;
+        let mut superseded = None;
+        while !commit.is_finished() {
+            clock.run_steps_until(PERIOD_NS, 1, || handle.is_exited());
+            commit_slots += 1;
+            assert!(
+                clock.now() < commit_deadline,
+                "phase {phase_ms}, {commit_reply:?}"
+            );
+            // The owner flushes the reply before parking. Once the caller has
+            // drained it, await the result without granting another release.
+            if handle.is_exited() || handle.maintenance_in_flight_for_test() == 0 {
+                break;
+            }
+            if interrupt == Interrupt::Supersede && commit_slots == 1 {
+                let successor = enqueue_commit(&handle, commit_deadline, 2).await;
+                superseded = Some(std::mem::replace(&mut commit, successor));
+            }
+            if interrupt == Interrupt::Estop && commit_slots == 1 {
+                estop.get().unwrap().request_and_latch();
+            }
+        }
+        let result = commit.await.unwrap();
+        if let Some(old) = superseded {
+            assert!(matches!(old.await.unwrap(), Err(OwnerError::TimedOut)));
+        }
+
+        assert!(Instant::now() < commit_deadline);
+        if commit_reply == Reply::Off {
+            assert!(result.is_ok(), "phase {phase_ms}, commit: {result:?}");
+        } else {
+            assert!(
+                matches!(result, Err(OwnerError::ShutdownNotConfirmed)),
+                "{result:?}"
+            );
+            assert!(!handle.is_exited());
+            if interrupt == Interrupt::Estop {
+                assert_eq!(
+                    commit_slots, 2,
+                    "E-stop must resolve by the next commit slot"
+                );
+            } else {
+                assert!(commit_slots > 1, "missing proof must defer commit");
+                assert!(commit_deadline - clock.now() >= Duration::from_millis(50));
+            }
+        }
     }
     assert_eq!(bus.wire.lock().unwrap().register_writes, writes_before);
     assert_eq!(
         handle.stats().total_allocs().delta_since(allocs_before),
         AllocCounts::ZERO,
-        "phase {phase_ms}, {reply:?}",
+        "phase {phase_ms}, admission={admission_reply:?}, commit={commit_reply:?}",
     );
     handle.stop_and_join();
-    releases
+    (admission_slots, commit_slots)
 }
 
 #[tokio::test]
 async fn idle_shutdown_at_every_rotation_phase() {
     for fault in [false, true] {
-        let mut waits = [0; 33];
-        for (index, phase_ms) in (0..=160).step_by(5).enumerate() {
-            waits[index] = exercise(phase_ms, fault, Reply::Off, false).await;
+        let mut admission_deferred = false;
+        let mut commit_deferred = false;
+        for phase_ms in (0..=160).step_by(5) {
+            let (admission, commit) =
+                exercise(phase_ms, fault, Reply::Off, Reply::Off, Interrupt::None).await;
+            admission_deferred |= admission > 1;
+            commit_deferred |= commit > 1;
+            eprintln!("{fault},{phase_ms},{admission},{commit}");
         }
-        assert!(waits.iter().any(|&releases| releases > 1));
-        eprintln!("fault={fault}, request-to-reply releases by 5 ms phase: {waits:?}");
+        assert!(admission_deferred);
+        assert!(commit_deferred);
     }
 }
 
 #[tokio::test]
 async fn shutdown_refuses_silent_and_torqued_axes_without_writes() {
     for reply in [Reply::Silent, Reply::On] {
-        exercise(15, true, reply, false).await;
+        exercise(15, true, reply, Reply::Off, Interrupt::None).await;
+        // The next release after admission at 60 ms has no fresh cached proof.
+        exercise(60, true, Reply::Off, reply, Interrupt::None).await;
     }
 }
 
 #[tokio::test]
 async fn estop_resolves_deferred_shutdown_in_next_slot() {
-    exercise(15, true, Reply::Silent, true).await;
+    exercise(15, true, Reply::Silent, Reply::Off, Interrupt::Estop).await;
+    exercise(60, true, Reply::Off, Reply::Silent, Interrupt::Estop).await;
+}
+
+#[tokio::test]
+async fn superseded_deferred_commit_preserves_admission_for_successor() {
+    let (admission, commit) =
+        exercise(60, true, Reply::Off, Reply::Off, Interrupt::Supersede).await;
+    assert_eq!(admission, 1);
+    assert!(commit > 2);
 }

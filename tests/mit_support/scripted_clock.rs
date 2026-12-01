@@ -48,13 +48,19 @@ impl ScriptedClock {
     }
 
     pub fn run_steps(&self, period_ns: u64, steps: u64) {
+        self.run_steps_until(period_ns, steps, || false);
+    }
+
+    /// Wait for a release to finish or for its operation to stop the control loop.
+    #[allow(dead_code)]
+    pub fn run_steps_until(&self, period_ns: u64, steps: u64, finished: impl Fn() -> bool) {
         let mut s = self.state.lock().unwrap();
         let target = s.limit_ns + period_ns * steps;
         s.limit_ns = target;
         let expect_park = target + period_ns;
         self.cv.notify_all();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while s.waiting_for_ns != Some(expect_park) {
+        while s.waiting_for_ns != Some(expect_park) && !finished() {
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !rem.is_zero(),
@@ -63,7 +69,7 @@ impl ScriptedClock {
                 s.limit_ns,
                 s.waiting_for_ns
             );
-            let (next, _) = self.cv.wait_timeout(s, rem).unwrap();
+            let (next, _) = self.cv.wait_timeout(s, rem.min(Duration::from_millis(2))).unwrap();
             s = next;
         }
     }

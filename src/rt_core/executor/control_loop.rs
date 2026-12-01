@@ -728,9 +728,10 @@ pub(super) fn run(
         let step_res = if core.core.adapter_release.is_some() {
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
+                let deferred_commit_can_read = state.deferred_commit_can_read(core);
                 driver_release::end_executor_release(
                     core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
-                    &control_stop, &mut || now_inst(),
+                    deferred_commit_can_read, &control_stop, &mut || now_inst(),
                 )
             }));
             match end_res.and_then(|result| result) {
