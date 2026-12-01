@@ -2,7 +2,7 @@
 I18N.en = {
   'doc.title': 'reBot Teleop',
   'brand.sub': ' Arm Teleop',
-  'feetech.qualification': 'Feetech startup checks verify stored servo settings and confirm joint positions are within servo limits.',
+  'feetech.qualification': 'Feetech checks are active: startup verifies the stored servo settings, and Enable checks joint positions against the servo limits before sending a goal.',
   'feetech.limits.repair': 'Move {joints} inside their servo limits by hand with torque off, or recalibrate the servo limits.',
   'feetech.limits.repair_unknown': 'With torque off, move the affected joints inside their servo limits by hand, or recalibrate the servo limits.',
   'feetech.limits.mode': 'Check the servo mode for {joints}. Position mode (mode 0) is required.',
@@ -613,7 +613,7 @@ Object.assign(I18N.en, {
   'owner.reason.explicit_cli': 'explicit --owner CLI flag',
   'owner.reason.explicit_env': 'explicit ARMD_RT_OWNER env var',
   'owner.reason.explicit_config': 'explicit arm.armd_owner config',
-  'owner.reason.auto_qualified': 'auto: qualified follower & profile',
+  'owner.reason.auto_qualified': 'auto: the executor was selected for this follower and profile',
   'owner.reason.auto_fallback_unqualified_follower': 'older armd: follower was unqualified for the RT executor',
   'owner.reason.auto_fallback_mit_profile': 'older armd: MIT-configured profile used the previous control loop',
   'owner.reason.auto_fallback_dof_limit': 'older armd: profile exceeded the RT executor axis limit',

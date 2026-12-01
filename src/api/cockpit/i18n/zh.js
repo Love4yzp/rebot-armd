@@ -6,7 +6,7 @@ const I18N = {};
 I18N.zh = {
   'doc.title': 'reBot Teleop · 机械臂遥控',
   'brand.sub': ' 机械臂遥控',
-  'feetech.qualification': 'Feetech 启动检查会核验舵机存储设置，并确认关节位置在舵机限位范围内。',
+  'feetech.qualification': 'Feetech 检查已启用：启动时核验舵机存储设置，使能时在发送目标前检查关节位置是否在舵机限位范围内。',
   'feetech.limits.repair': '请在扭矩关闭时手动将 {joints} 移入舵机限位范围，或重新校准舵机限位。',
   'feetech.limits.repair_unknown': '请在扭矩关闭时手动将受影响的关节移入舵机限位范围，或重新校准舵机限位。',
   'feetech.limits.mode': '请确认 {joints} 已设置为位置模式（模式 0）。',
@@ -620,7 +620,7 @@ Object.assign(I18N.zh, {
   'owner.reason.explicit_cli': '命令行 --owner 指定',
   'owner.reason.explicit_env': '环境变量 ARMD_RT_OWNER 指定',
   'owner.reason.explicit_config': '配置 arm.armd_owner 指定',
-  'owner.reason.auto_qualified': '自动选择：已认证从手与配置',
+  'owner.reason.auto_qualified': '自动选择：此从手与配置使用实时执行器',
   'owner.reason.auto_fallback_unqualified_follower': '旧版 armd：从手未通过实时执行器认证',
   'owner.reason.auto_fallback_mit_profile': '旧版 armd：MIT 配置使用了原控制循环',
   'owner.reason.auto_fallback_dof_limit': '旧版 armd：配置的轴数超过实时执行器上限',
