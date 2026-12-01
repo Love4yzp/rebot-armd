@@ -444,6 +444,7 @@ fn exit_drain_returns_persist_payloads_without_mutating_live_state() {
     let (_, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
     let mut state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::new(AtomicBool::new(true)),
         lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
         stop_requests,
@@ -555,6 +556,7 @@ fn drain_retired_states_conserves_hold_error_counts_and_retries_immediately_on_o
     let (_, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
     let mut state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::new(AtomicBool::new(false)),
         lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
         stop_requests,
@@ -814,6 +816,7 @@ fn saturated_estop_and_reclaim_rings_retain_retired_fault_and_offload_on_drain_o
     let (_, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
     let mut state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::new(AtomicBool::new(false)),
         lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
         stop_requests,
@@ -996,6 +999,7 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
     let ctx = engine.ctx(Instant::now());
     let mut state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::new(AtomicBool::new(false)),
         lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
         stop_requests,
@@ -1043,7 +1047,7 @@ fn saturated_persist_and_maint_reply_rings_backpressure_and_hand_off_at_exit() {
         maint_now,
         maint_now + Duration::from_millis(20),
     );
-    state.service_one_maintenance(&mut core, &ctx, &mut maint_budget, 1, &mut flags, &mut req_id);
+    state.service_one_maintenance(&mut core, &ctx, &mut maint_budget, 1, &mut flags, &mut req_id, Duration::from_millis(20));
     state.service_persistence(&mut core, &ctx);
     assert!(!maint_probe_dropped.load(Ordering::SeqCst), "maint payload must not drop under full reply ring");
     assert!(!persist_probe_dropped.load(Ordering::SeqCst), "persist payload must not drop when slots() < 2");
@@ -1171,6 +1175,7 @@ async fn saturated_shutdown_retires_excess_samples_in_the_reserved_reply_slot() 
     let (_engine, _, _, stop_requests) = ReleaseEngine::new(BootId(1), Capacities::default());
     let mut state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::new(AtomicBool::new(false)),
         lifecycle: Arc::new(LifecycleControl::new(Arc::new(crate::rt_core::safe_hold::SafeHoldControl::new()))),
         stop_requests,

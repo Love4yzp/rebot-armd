@@ -128,6 +128,7 @@ pub enum MaintenanceResult {
     ShutdownRequested(bool),
     ShutdownCommitted(bool),
     ShutdownReady(bool),
+    TimedOut,
     PlanningSnapshot(PlanningSnapshot),
     Observation(Box<ArmObservation>),
     FaultCleared(Result<SafetyState, ClearFaultError>),
@@ -154,16 +155,21 @@ pub enum MaintenanceResult {
 pub(super) struct MaintRequest {
     pub(super) id: u64,
     pub(super) op: MaintenanceOp,
+    pub(super) caller_deadline: Option<Instant>,
     pub(super) planning_storage: Option<PlanningSnapshot>,
 }
 
 impl MaintRequest {
     pub(super) fn new(id: u64, op: MaintenanceOp) -> Self {
+        Self::with_deadline(id, op, None)
+    }
+
+    fn with_deadline(id: u64, op: MaintenanceOp, caller_deadline: Option<Instant>) -> Self {
         // Executor admission bounds DOF to MAX_DOF and topology is fixed while it owns the arm.
         let planning_storage = matches!(op, MaintenanceOp::PlanningSnapshot).then(|| {
             PlanningSnapshot::with_joint_capacity(Instant::now(), super::mailbox::MAX_DOF)
         });
-        Self { id, op, planning_storage }
+        Self { id, op, caller_deadline, planning_storage }
     }
 }
 
@@ -177,6 +183,22 @@ pub(super) struct MaintReply {
     pub(super) returned_samples: Option<Vec<crate::gripper_baseline::MoveSamples>>,
     pub(super) returned_baseline: Option<crate::gripper_baseline::FreeTorqueBaseline>,
     pub(super) returned_planning: Option<PlanningSnapshot>,
+}
+
+impl MaintReply {
+    pub(super) fn without_payload(id: u64, result: MaintenanceResult) -> Self {
+        Self {
+            id,
+            result,
+            returned_offsets: None,
+            returned_probe: None,
+            returned_driver_config_error: None,
+            returned_pending: None,
+            returned_samples: None,
+            returned_baseline: None,
+            returned_planning: None,
+        }
+    }
 }
 
 pub(super) enum MaintWaiter {
@@ -224,6 +246,7 @@ impl MaintClientInner {
                     | MaintenanceResult::StoppedWithCalibrationStroke(_) => {
                         Err(OwnerError::Stopped)
                     }
+                    MaintenanceResult::TimedOut => Err(OwnerError::TimedOut),
                     MaintenanceResult::Observation(mut obs) => {
                         self.hub.attach_policy_diag(&mut obs);
                         self.hub.attach_action_diag(&mut obs);
@@ -341,7 +364,7 @@ impl MaintClient {
             }
             let id = g.next_id;
             g.next_id += 1;
-            if g.req_tx.push(MaintRequest::new(id, op)).is_err() {
+            if g.req_tx.push(MaintRequest::with_deadline(id, op, deadline)).is_err() {
                 return Err(OwnerError::QueueFull);
             }
             g.in_flight += 1;
@@ -410,7 +433,7 @@ impl MaintClient {
             }
             let id = g.next_id;
             g.next_id += 1;
-            if g.req_tx.push(MaintRequest::new(id, op)).is_err() {
+            if g.req_tx.push(MaintRequest::with_deadline(id, op, deadline)).is_err() {
                 return Err(OwnerError::QueueFull);
             }
             g.in_flight += 1;

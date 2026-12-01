@@ -1065,6 +1065,7 @@ fn control_thread_main_inner(
     let [disconnect_code, disconnect_msg, saturation_msg] = notices;
     let state = ControlState {
         shutdown_committed: false,
+        deferred_shutdown: None,
         control_stop: Arc::clone(&control_stop),
         lifecycle: Arc::clone(&lifecycle),
         stop_requests,

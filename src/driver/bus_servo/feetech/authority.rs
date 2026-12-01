@@ -445,6 +445,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         if self.relock_mask != 0 {
             return self.rt_relock_step();
         }
+        self.rt_scheduled_idle_reads()
+    }
+
+    pub(super) fn rt_scheduled_idle_reads(&mut self) -> Result<(), ArmDriverError> {
         let now = self.clock_now();
         let Some(slot) = self.rt.schedule.claim(now, Lane::Transition) else {
             return Ok(());

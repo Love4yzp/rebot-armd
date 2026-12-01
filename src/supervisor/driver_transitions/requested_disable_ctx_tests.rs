@@ -152,7 +152,7 @@ fn owner_scopes_mint_install_clear_and_retry_requested_disable_context() {
     let ledger = ReleaseBudget::new(1, clock.now(), clock.now() + Duration::from_millis(20), 64, 3);
     assert!(driver_release::begin_step2_adapter_release(&mut inner, &ledger, &mut || clock.now()).is_some());
     let stop = AtomicBool::new(false);
-    driver_release::end_executor_release(&mut inner, &mut engine, true, false, &stop, &mut || clock.now()).unwrap().unwrap();
+    driver_release::end_executor_release(&mut inner, &mut engine, true, false, false, &stop, &mut || clock.now()).unwrap().unwrap();
     assert!(trace.lock().unwrap().installed.is_none());
 
     trace.lock().unwrap().finish_next_poll = true;

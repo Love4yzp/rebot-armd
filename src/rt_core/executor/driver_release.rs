@@ -143,6 +143,16 @@ pub(crate) fn service_post_output(
     remaining: (u16, u16),
     cutoff: Option<Instant>,
 ) -> Result<(), ArmDriverError> {
+    stage_post_output_allowance(drv, release, remaining, cutoff);
+    invoke_post_output(drv, release)
+}
+
+fn stage_post_output_allowance(
+    drv: &mut dyn ArmDriver,
+    release: &AdapterRelease,
+    remaining: (u16, u16),
+    cutoff: Option<Instant>,
+) {
     let grant = release.grant;
     // Zero-bound test adapters have no I/O grant. Preserve their legacy
     // deadline callback trace while still invoking their release hook.
@@ -159,7 +169,6 @@ pub(crate) fn service_post_output(
             remaining.1.min(grant.tx_remaining),
         );
     }
-    invoke_post_output(drv, release)
 }
 
 pub(crate) fn service_post_output_on_unwind(
@@ -187,6 +196,7 @@ pub(crate) fn end_executor_release(
     engine: &mut ReleaseEngine,
     clean: bool,
     stopped_this_release: bool,
+    deferred_shutdown_can_read: bool,
     control_stop: &AtomicBool,
     now_fn: &mut dyn FnMut() -> Instant,
 ) -> Result<Result<(), ArmDriverError>, Box<dyn Any + Send>> {
@@ -230,9 +240,9 @@ pub(crate) fn end_executor_release(
         let blocked = stopped_this_release
             || control_stop.load(Ordering::Acquire)
             || engine.has_pending_urgent(core)
-            || core.estop_state.is_latched()
             || core.sessions.is_safe_hold_requested()
             || core.internal_fault_lane.is_fenced();
+        let estop_latched = core.estop_state.is_latched();
         let req_disable_ctx = core.active_requested_disable_context();
         let Some(drv) = core
             .driver
@@ -244,11 +254,18 @@ pub(crate) fn end_executor_release(
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
+        if deferred_shutdown_can_read && estop_latched && !blocked && cutoff.is_some() {
+            let drv = ctx_guard.driver_mut();
+            stage_post_output_allowance(drv, &release, remaining, cutoff);
+            let rt = drv.rt_ext_mut().expect("adapter release started");
+            release.post_output_pending = false;
+            return rt.service_shutdown_disarm_reads();
+        }
         service_post_output(
             ctx_guard.driver_mut(),
             &mut release,
             remaining,
-            cutoff.filter(|_| !blocked),
+            cutoff.filter(|_| !blocked && !estop_latched),
         )
     }));
 

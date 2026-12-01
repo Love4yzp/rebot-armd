@@ -1,6 +1,6 @@
 //! Allocation and I/O accounting across the Feetech executor release phases.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ thread_local! {
 
 struct CountingAllocator;
 
+const TIMED_ALLOC: armd::diagnostics::alloc::TimedAlloc = armd::diagnostics::alloc::TimedAlloc;
+
 fn track(allocated: usize, freed: usize) {
     let _ = HEAP.try_with(|counts| {
         if let Some((old_alloc, old_free)) = counts.get() {
@@ -46,27 +48,27 @@ fn track(allocated: usize, freed: usize) {
     });
 }
 
-// SAFETY: all operations delegate to System with their original arguments. The
+// SAFETY: all operations delegate to TimedAlloc with their original arguments. The
 // tracking cell has no destructor and never allocates.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         track(1, 0);
-        unsafe { System.alloc(layout) }
+        unsafe { TIMED_ALLOC.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         track(1, 0);
-        unsafe { System.alloc_zeroed(layout) }
+        unsafe { TIMED_ALLOC.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         track(0, 1);
-        unsafe { System.dealloc(ptr, layout) }
+        unsafe { TIMED_ALLOC.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         track(1, 1);
-        unsafe { System.realloc(ptr, layout, new_size) }
+        unsafe { TIMED_ALLOC.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -93,6 +95,8 @@ fn no_alloc<R>(f: impl FnOnce() -> R) -> R {
 #[derive(Default)]
 struct Clock {
     inner: MockClock,
+    #[cfg(feature = "testing")]
+    executor: Option<Arc<dyn armd::rt_core::executor::ExecutorClock>>,
     sleeps: AtomicUsize,
 }
 
@@ -102,6 +106,10 @@ impl DriverClock for Clock {
     }
 
     fn now(&self) -> Instant {
+        #[cfg(feature = "testing")]
+        if let Some(executor) = &self.executor {
+            self.inner.advance(executor.now().saturating_duration_since(self.inner.now()));
+        }
         self.inner.now()
     }
 
@@ -129,6 +137,7 @@ struct RegisterBus {
     goals: u16,
     goals_by_axis: [u16; AXES],
     reads: u16,
+    register_writes: u16,
     flushes: u16,
     stop_during_prepare: bool,
     fail_legacy_relock: Option<u8>,
@@ -169,6 +178,7 @@ impl RegisterBus {
             goals: 0,
             goals_by_axis: [0; AXES],
             reads: 0,
+            register_writes: 0,
             flushes: 0,
             stop_during_prepare: false,
             fail_legacy_relock: None,
@@ -267,6 +277,7 @@ impl RegisterBus {
     }
 
     fn write_regs(&mut self, id: u8, addr: u8, data: &[u8]) {
+        self.register_writes += 1;
         if addr == REG_LOCK && data == [1] {
             self.relock_attempts += 1;
             if self.ignored_relocks != 0 {
@@ -1278,6 +1289,10 @@ fn silent_relock_axis_cannot_starve_peer_relock_or_pose_polling() {
         .fresh_measured_position_for(0, RELEASE_PERIOD * 3)
         .is_none());
 }
+
+#[cfg(feature = "testing")]
+#[path = "mit_support/scripted_clock.rs"]
+mod scripted_clock;
 
 #[path = "feetech_t2_rt_regressions/mod.rs"]
 mod regressions;

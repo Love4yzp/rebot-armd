@@ -264,6 +264,13 @@ pub trait RtDriverExt {
         Ok(())
     }
 
+    /// Refreshes cached disarm evidence for a deferred shutdown commit under the same
+    /// release-tail allowance and cutoff as `service_post_output`. Only read transactions
+    /// are permitted, including when an E-stop is already latched.
+    fn service_shutdown_disarm_reads(&mut self) -> Result<(), ArmDriverError> {
+        Ok(())
+    }
+
     /// Reports consumption and clears the TX cutoff.
     fn end_release(&mut self) -> ReleaseIoUsed;
 

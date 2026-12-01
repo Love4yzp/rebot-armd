@@ -243,6 +243,18 @@ impl SupervisorInner {
             && self.enable_lifecycle == driver_transitions::EnableLifecycle::Disarmed
     }
 
+    /// Read the driver's current proof without sending any bus traffic.
+    pub(crate) fn cached_disarm_proof_holds(&self) -> bool {
+        self.driver.as_ref().is_some_and(|slot| {
+            matches!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    slot.try_with_ref(|drv| drv.is_hardware_disarmed_confirmed())
+                })),
+                Ok(Ok(true))
+            )
+        })
+    }
+
     /// Actively probe causal hardware disarm proof within `deadline` using ONLY read-only
     /// driver status polls (`0xCC` on Damiao; never enables or disables motors).
     pub(crate) fn probe_driver_disarmed_until(&mut self, deadline: Instant) -> bool {
@@ -286,7 +298,9 @@ impl SupervisorInner {
     pub fn request_shutdown_until(&mut self, deadline: Instant) -> bool {
         if self.driver.is_none() || self.shutdown_ready() {
             self.shutdown_refused_unknown = false;
-            tracing::info!("shutdown: latching EStop so the control loop stops before exit (in memory only, not persisted; the next start is Idle)");
+            if !self.rt_executor_owned {
+                tracing::info!("shutdown: latching EStop so the control loop stops before exit (in memory only, not persisted; the next start is Idle)");
+            }
             self.estop_state.latch();
             return true;
         }
@@ -301,9 +315,11 @@ impl SupervisorInner {
         {
             self.record_cold_boot_disarm_proof();
             self.shutdown_refused_unknown = false;
-            tracing::info!(
-                "shutdown: hardware disarm causally confirmed on all axes; latching EStop in memory before exit (not persisted; the next start is Idle)"
-            );
+            if !self.rt_executor_owned {
+                tracing::info!(
+                    "shutdown: hardware disarm causally confirmed on all axes; latching EStop in memory before exit (not persisted; the next start is Idle)"
+                );
+            }
             self.estop_state.latch();
             return true;
         }
@@ -340,7 +356,9 @@ impl SupervisorInner {
             }
             if self.shutdown_ready() {
                 self.shutdown_refused_unknown = false;
-                tracing::info!("shutdown: latching EStop so the control loop stops before exit (in memory only, not persisted; the next start is Idle)");
+                if !self.rt_executor_owned {
+                    tracing::info!("shutdown: latching EStop so the control loop stops before exit (in memory only, not persisted; the next start is Idle)");
+                }
                 self.estop_state.latch();
                 return true;
             }

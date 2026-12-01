@@ -613,6 +613,14 @@ impl RtExecutorHandle {
     pub fn stop_requests(&self) -> &StopRequests { &self.shared.stop_requests }
     pub fn stats(&self) -> &Arc<ExecutorStats> { &self.shared.stats }
     pub fn executor_thread_id(&self) -> ThreadId { self.shared.executor_thread_id }
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn maintenance_in_flight_for_test(&self) -> usize {
+        let mut queue = self.shared.maint_client.inner.lock().unwrap();
+        queue.drain_replies();
+        queue.in_flight
+    }
+
     pub fn is_exited(&self) -> bool { self.shared.exited.load(Ordering::Acquire) }
     pub fn is_in_safe_hold(&self) -> bool {
         self.shared.lifecycle.owner_state() == LC_OWNER_SAFE_HOLD
