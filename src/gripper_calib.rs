@@ -575,10 +575,10 @@ pub const CALIBRATION_TARGET_TOL_RAD: f32 = crate::motion::CALIBRATION_END_TOL_R
 /// Calibration strokes run between these opening fractions.
 pub const CALIBRATION_CLOSED_FRACTION: f64 = 0.05;
 pub const CALIBRATION_OPEN_FRACTION: f64 = 0.95;
-/// Free motion: away from the start and the end (LEARN_*_GUARD_RAD), at most this share of a
-/// stroke's samples may move slower than CALIBRATION_MIN_SPEED_FRACTION of the stroke speed.
+/// Slow-sample share used by the former pointwise calibration speed check.
 pub const CALIBRATION_SLOW_SHARE_MAX: f32 = 0.1;
 pub const CALIBRATION_MIN_SPEED_FRACTION: f32 = 0.5;
+const CALIBRATION_PROGRESS_WINDOW_S: f32 = 0.4;
 /// |τ| p95 of a stroke above this fraction of `max_close_torque_nm` is not free motion.
 pub const CALIBRATION_MAX_TORQUE_FRACTION: f32 = 0.85;
 /// Without a torque cap: |τ| p95 limit of a stroke (N·m).
@@ -771,17 +771,11 @@ fn check_calibration_stroke(
     let Some(rec) = rec else {
         return Err(obstructed(format!("stroke {n}: a stall or torque cap trip on the way; check that nothing is in or against the jaws")));
     };
-    // free motion: the jaw kept up with the stroke speed away from its ends
-    let sign = if rec.end_rad >= rec.start_rad { 1.0 } else { -1.0 };
-    let (mut mid, mut slow) = (0usize, 0usize);
-    for &(q, _, v) in rec.samples.iter() {
-        let (from_start, to_end) = ((q - rec.start_rad) * sign, (rec.end_rad - q) * sign);
-        if from_start < crate::gripper_baseline::LEARN_START_GUARD_RAD || to_end < crate::gripper_baseline::LEARN_END_GUARD_RAD { continue; }
-        mid += 1;
-        if v < CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32 { slow += 1; }
-    }
-    if mid > 0 && slow as f32 > CALIBRATION_SLOW_SHARE_MAX * mid as f32 {
-        return Err(obstructed(format!("stroke {n}: the jaw moved slower than {:.2} rad/s for {slow} of {mid} samples", CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32)));
+    let min_speed = CALIBRATION_MIN_SPEED_FRACTION * stroke_speed as f32;
+    if let Some((speed, duration)) = slow_progress(rec, min_speed) {
+        return Err(obstructed(format!(
+            "stroke {n}: the jaw advanced at {speed:.2} rad/s over {duration:.2} s (expected at least {min_speed:.2} rad/s); check that nothing is in or against the jaws"
+        )));
     }
     let p95 = torque_quantile(rec, 0.95);
     if p95 > limit_nm {
@@ -794,9 +788,108 @@ fn check_calibration_stroke(
     Ok(())
 }
 
+/// Check signed net progress over the shortest retained window of at least 400 ms.
+/// Short strokes without a full mid-stroke window still use the endpoint and load checks.
+fn slow_progress(rec: &crate::gripper_baseline::MoveRecord, min_speed: f32) -> Option<(f32, f32)> {
+    use crate::gripper_baseline::{LEARN_END_GUARD_RAD, LEARN_START_GUARD_RAD};
+
+    let sign = if rec.end_rad >= rec.start_rad { 1.0 } else { -1.0 };
+    let samples = rec.samples.as_slice();
+    let mut start = 0;
+    for (end, sample) in samples.iter().enumerate() {
+        let q = sample.values.0;
+        let Some(t) = sample.elapsed_s.filter(|_| {
+            (q - rec.start_rad) * sign >= LEARN_START_GUARD_RAD
+                && (rec.end_rad - q) * sign >= LEARN_END_GUARD_RAD
+        }) else {
+            start = end + 1;
+            continue;
+        };
+        while start < end && samples[start + 1].elapsed_s.is_some_and(|s| t - s >= CALIBRATION_PROGRESS_WINDOW_S) {
+            start += 1;
+        }
+        let duration = t - samples[start].elapsed_s.expect("window start is a timed sample");
+        if duration >= CALIBRATION_PROGRESS_WINDOW_S {
+            let speed = (q - samples[start].values.0) * sign / duration;
+            if speed < min_speed {
+                return Some((speed, duration));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gripper_baseline::{Direction, FreeTorqueBaseline, MoveRecord, MoveSamples};
+    use crate::macro_action::Stop;
+
+    fn check_test_stroke(rec: &MoveRecord, planned_speed: f64) -> Result<(), Stop> {
+        let mut baseline = FreeTorqueBaseline::new(0.0, -5.7, None, None, None);
+        check_calibration_stroke(&mut baseline, 3, rec.end_rad, rec.end_rad, Some(rec), planned_speed, 0.85)
+    }
+
+    #[test]
+    fn calibration_stroke_accepts_stick_slip_with_steady_progress() {
+        let mut rec = MoveRecord {
+            direction: Direction::Close,
+            start_rad: -5.4,
+            end_rad: -0.29,
+            samples: MoveSamples::default(),
+            calibration: true,
+        };
+        // Like the B601-DM trace, the jaw tracks the 0.30 rad/s command
+        // while the instantaneous velocity repeatedly crosses 0.15 rad/s.
+        for i in 0..=345 {
+            let t = i as f32 * 0.05;
+            let (lag, velocity) = if i % 2 == 0 { (0.06, 0.04) } else { (0.05, 0.50) };
+            let q = (rec.start_rad + 0.30 * t - lag).clamp(rec.start_rad, rec.end_rad);
+            rec.samples.push_sample(q, 0.29, velocity, Some(t));
+        }
+        assert!(check_test_stroke(&rec, 0.30).is_ok());
+    }
+
+    #[test]
+    fn calibration_stroke_rejects_half_second_stall_even_after_recovery() {
+        let mut rec = MoveRecord {
+            direction: Direction::Open,
+            start_rad: -0.3,
+            end_rad: -5.4,
+            samples: MoveSamples::default(),
+            calibration: true,
+        };
+        for i in 0..=885 {
+            let t = i as f32 * 0.02;
+            let stopped_for = (t - 8.013).clamp(0.0, 0.5);
+            let q = (rec.start_rad - 0.30 * (t - stopped_for)).max(rec.end_rad);
+            rec.samples.push_sample(q, 0.20, 0.30, Some(t));
+        }
+        assert!(rec.samples.len() < 886, "the stall trace must exercise decimation");
+        match check_test_stroke(&rec, 0.30) {
+            Err(Stop::Fail(code, message)) => {
+                assert_eq!(code, "CALIBRATION_OBSTRUCTED");
+                assert!(message.contains("jaw advanced at") && message.contains("expected at least 0.15 rad/s"), "{message}");
+            }
+            _ => panic!("expected the mid-stroke progress check to reject the stall"),
+        }
+    }
+
+    #[test]
+    fn calibration_stroke_accepts_slow_steady_progress() {
+        let mut rec = MoveRecord {
+            direction: Direction::Open,
+            start_rad: -0.3,
+            end_rad: -2.3,
+            samples: MoveSamples::default(),
+            calibration: true,
+        };
+        for i in 0..=500 {
+            let t = i as f32 * 0.05;
+            rec.samples.push_sample(rec.start_rad - 0.08 * t, 0.20, 0.08, Some(t));
+        }
+        assert!(check_test_stroke(&rec, 0.10).is_ok());
+    }
 
     #[test]
     fn cleanup_staged_artifacts_sweeps_pending_and_tmp_leftovers_without_touching_official() {

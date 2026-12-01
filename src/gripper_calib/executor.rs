@@ -23,7 +23,7 @@ impl PartialEq for CalibrationStroke {
             && self.record.start_rad == other.record.start_rad
             && self.record.end_rad == other.record.end_rad
             && self.record.calibration == other.record.calibration
-            && self.record.samples.iter().eq(other.record.samples.iter())
+            && self.record.samples.as_slice() == other.record.samples.as_slice()
     }
 }
 

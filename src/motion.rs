@@ -2885,7 +2885,7 @@ impl GripperMotion {
         // a calibration stroke must not stall anywhere (near the target included)
         if self.learn == LearnMode::Calibration && (stalled || (ctx.gripper_force_capped && !clear)) { self.loaded = true; }
         if ctx.feedback_fresh && ctx.torque_feedback {
-            if let Some(s) = self.samples.as_mut() { s.push(m_g, tau_g.abs(), mv_g.abs()); }
+            if let Some(s) = self.samples.as_mut() { s.push_sample(m_g, tau_g.abs(), mv_g.abs(), Some(self.elapsed as f32)); }
         }
 
         let grasping = self.request.command == GripperCommand::Close && self.request.grasp;
