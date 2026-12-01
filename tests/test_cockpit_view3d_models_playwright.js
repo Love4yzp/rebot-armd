@@ -213,6 +213,7 @@ const modelState = (page) => page.evaluate(() => ({ model: document.getElementBy
 async function checkSelection(browser, share) {
   const custom = JSON.parse(fs.readFileSync(path.join(share, 'profile', 'rebot-b601dm.json'), 'utf8'));
   custom.profile_id = 'custom_six_axis'; // six arm axes, RebotDevArm kinematics, no model declaration
+  delete custom.ui; // the B601-DM kit profile declares its ui block (model included) since the descriptor merge
   fs.writeFileSync(path.join(share, 'profile', 'custom_six.json'), JSON.stringify(custom));
   const w = { width: 1024, lang: 'en' };
   let armd = await startArmd(share, 'custom_six.json');
