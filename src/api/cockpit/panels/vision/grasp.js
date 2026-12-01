@@ -1155,12 +1155,14 @@ function renderExpertLive(live, dets, detAge) {
     const retryS = reconnectInS();
     setCls(ph, 'sc-status-badge only-expert is-danger');
     setText(ph, retryS != null ? t('lease.t.lost') + ' · ' + t('lease.retry_in', { s: retryS }) : t('lease.conn_lost'));
+    if (ph.title !== ph.textContent) ph.title = ph.textContent;
   } else if (ph) {
     const lsTxt = $('lease-status-txt')?.textContent?.trim() || t('st.Offline');
     const isOwn = $('lease-status')?.classList.contains('is-own');
     const isOther = $('lease-status')?.classList.contains('is-other') || $('lease-status')?.classList.contains('is-released');
     setCls(ph, 'sc-status-badge only-expert ' + (!live ? '' : isOwn ? 'is-ok' : isOther ? 'is-warn' : ''));
     setText(ph, live ? `${lsTxt} · ${S.hz} Hz` : t('st.Offline'));
+    if (ph.title !== ph.textContent) ph.title = ph.textContent;
   }
   // Empty object card state
   const detOn = !!DET.avail && svOn();

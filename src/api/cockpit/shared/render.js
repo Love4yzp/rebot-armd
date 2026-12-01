@@ -121,6 +121,8 @@ function frame(ts) {
       : ['is-readonly', t('lease.readonly')];
     setCls(ls, 'lease-status ' + cls); setText($('lease-status-txt'), txt);
   }
+  const lst = $('lease-status-txt');
+  if (lst.title !== lst.textContent) lst.title = lst.textContent; // full text where the pill is ellipsized
   if (typeof toolsRenderRelease === 'function' && !$('sset').hidden) toolsRenderRelease();
   const showReleased = fresh && !leaseOp && S.leaseGeneration == null && S.leaseReleased != null;
   $('lease-released').hidden = !showReleased;
