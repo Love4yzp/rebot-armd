@@ -235,11 +235,11 @@ impl ApiError {
 }
 
 impl ApiError {
-    /// `MOTOR_TIMEOUT_UNSET`, or `ENABLE_FAILED` with a typed J7 `ctrl_mode_readback_mismatch`:
+    /// `MOTOR_TIMEOUT_UNSET`, `MOTOR_NO_REPLY`, or `ENABLE_FAILED` with a typed J7 `ctrl_mode_readback_mismatch`:
     /// stamped with the request's epoch on REST and WS.
     pub fn is_typed_motor_settings_refusal(&self) -> bool {
         match self.code.as_deref() {
-            Some("MOTOR_TIMEOUT_UNSET") => true,
+            Some("MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY") => true,
             Some("ENABLE_FAILED") => self
                 .details
                 .as_deref()
@@ -632,7 +632,7 @@ pub async fn get_owner_status(
         timeout_restore: restore.map(|report| {
             let outcome = if !report.uncertain.is_empty() {
                 "delivery_uncertain"
-            } else if !report.failed.is_empty() {
+            } else if report.interrupted || !report.failed.is_empty() {
                 "interrupted"
             } else if report.skipped_reason.is_some() {
                 "skipped"

@@ -400,6 +400,13 @@ impl SupervisorInner {
                                 }
                             }
                         }
+                        if reducer.origin == EnableOrigin::BrokerTransition {
+                            if let Some(refusal) = self.try_disarmed_register_refusal(
+                                &e, budget.is_some() || reducer.budgeted,
+                            ) {
+                                return (refusal, rx);
+                            }
+                        }
                         let mut rt_code = enable_driver_err_code(&e);
                         if matches!(e, crate::driver::ArmDriverError::EnableAuthorityExpired) {
                             if let EnableOrigin::LegacyWs { deadline, .. } = reducer.origin {

@@ -11,6 +11,7 @@
 // - at-arm drawer: manual variant with live placement hints, power-cycle variant restored after a same-tab reload,
 //   a new tab after the power cycle shows no banner and no drawer;
 // - J7 typed failure copy (ctrl_mode_readback_mismatch) and the generic copy without it;
+// - motor no-reply refusal shows the affected joints and the Enable retry action in English and Chinese;
 // - observation.motor_settings in armd's serialized shape (src/supervisor/motor_settings.rs: no idle scan, states
 //   unknown / mismatch / ready_to_enable, evidence reset per epoch) and absent (older armd: copy-details, no dead button).
 // Screenshots go to SHOT_DIR (default: a temp dir). Run: cargo build --bin armd && node tests/test_cockpit_motor_settings_playwright.js
@@ -280,6 +281,47 @@ async function shotSeries(browser, port, lang, width) {
     await waitTxt(page, '#ms-title', c.ready);
     if (lang === 'en') await waitTxt(page, '#ms-j7', 'Gripper (J7) will be verified on Enable.'); // armd publishes no J7 row
     await showBanner(page); await assertNoCover(page); await shot(page, `${tag}-5-restored`);
+    if (width === 390) {
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', safety_state: 'Idle',
+        message: 'unheld(no_mode)', joints: ['J2', 'J6'], recovery_action: 'check_motor_power_and_retry_enable',
+      } : null);
+      await holdEnable(page);
+      const cause = lang === 'zh' ? 'J2、J6 的电机未响应。' : 'No reply from the motors on J2, J6.';
+      const action = lang === 'zh' ? '检查电机电源，然后再次长按「使能」。' : 'Check motor power, then hold “Enable” again.';
+      const noReply = page.locator('#ms-no-reply');
+      await noReply.waitFor();
+      const copy = await noReply.textContent();
+      assert.ok(copy.includes(cause), copy);
+      assert.equal(copy.split(action).length, 2, copy);
+      assert.ok(!copy.includes('unheld(no_mode)'), copy);
+      assert.equal(await noReply.locator('button').count(), 0);
+      assert.ok(!(await toasts(page)).some((text) => text.includes(cause) || text.includes('MOTOR_NO_REPLY')));
+      assert.deepEqual(await page.evaluate(() => MSR.noReply.reply.joints), ['J2', 'J6']);
+      link.hook = (cmd) => (cmd.path === '/api/v1/motion/stop' ? { type: 'command_ack' } : null);
+      await page.evaluate(() => commandRPC('/api/v1/motion/stop', {}));
+      assert.equal(await noReply.isVisible(), true, 'unrelated ack leaves the refusal visible');
+      link.hook = (cmd) => (cmd.path === '/api/v1/arm' && cmd.body.enable ? { type: 'command_ack' } : null);
+      await page.evaluate(() => commandRPC('/api/v1/arm', { enable: true }));
+      await noReply.waitFor({ state: 'hidden' });
+      assert.equal(await page.evaluate(() => MSR.noReply), null, 'newer Enable ack through the arm alias retires the refusal');
+
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
+      } : null);
+      await holdEnable(page);
+      await noReply.waitFor();
+      const oldEpoch = link.epoch;
+      link.epochOffset += 1;
+      await noReply.waitFor({ state: 'hidden' });
+      assert.equal(await page.evaluate(() => MSR.noReply), null, 'epoch change retires the refusal');
+      link.hook = (cmd) => (isEnable(cmd) ? {
+        type: 'command_reject', epoch_id: oldEpoch, status: 409, code: 'MOTOR_NO_REPLY', joints: ['J2', 'J6'],
+      } : null);
+      await holdEnable(page);
+      assert.equal(await noReply.isVisible(), false, 'older-epoch refusal does not reopen the banner');
+      pass(`motor no-reply refusal lists joints and offers Enable retry in ${lang}`);
+    }
     assert.deepEqual(errors, []);
     pass(`screenshot series ${tag}: locked, ready-to-restore, off-rest, partial, restored; chips show state; no cover`);
   } finally { await context.close(); await sleep(3000); }

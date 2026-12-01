@@ -1151,7 +1151,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         // Blocker 1 & Major 1: while a `ModeSwitch` transaction owns the bus (`mode_switch_active_mask != 0`),
         // Step 2 RX MUST NOT consume release TX slots on optional refresh/recovery frames or emit
         // control frames before `ModeSwitch::step` runs watchdog-first holds.
-        if !self.is_enabling && self.mode_switch_active_mask == 0 {
+        if (!self.is_enabling || self.enable_register_preflight_active()) && self.mode_switch_active_mask == 0 {
             match self.service_refresh_scheduler(rx_stop_stamp, None, true, u64::MAX) {
                 Ok(_) | Err(ArmDriverError::EstopInhibited) => {}
                 Err(e) => return Err(e),

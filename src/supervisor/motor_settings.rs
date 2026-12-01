@@ -23,6 +23,10 @@ pub(super) struct MotorSettingsProjection {
 }
 
 impl SupervisorInner {
+    pub(crate) fn record_startup_timeout_restore_interruption(&mut self) {
+        self.motor_settings_evidence().startup_restore_interrupted = true;
+    }
+
     fn motor_settings_evidence(&mut self) -> &mut MotorSettingsSample {
         self.motor_settings_projection = None;
         if self.motor_settings_sample.epoch != self.safety.epoch_id()
@@ -165,6 +169,7 @@ impl SupervisorInner {
                 && is_j7_position_force(config)
         });
         let mut result = MotorSettingsObservation {
+            startup_restore_interrupted: sample.startup_restore_interrupted,
             restore_target: count.map(|timeout_counts| MotorSettingsRestoreTarget {
                 joints: JOINTS,
                 timeout_counts,

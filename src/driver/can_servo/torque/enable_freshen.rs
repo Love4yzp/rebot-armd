@@ -385,187 +385,249 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.readback_or_enable()
     }
 
-    /// Budgeted legacy mapping-range retry for joints that were `RangeCheckStatus::Unverified` at
-    /// startup: sends read-only CTRL_MODE / PMAX / VMAX / TMAX requests after an observed-empty
-    /// RX boundary, validates causal replies, updates `self.range_check` in place (zero heap
-    /// allocation), refuses with `RangeCheckMismatch` on any mismatch, and proceeds into enable
-    /// once every unverified joint has been checked.
-    pub(in crate::driver::can_servo) fn poll_range_check(&mut self, mut rc: RangeCheckPhase) -> Result<TorqueProgress, ArmDriverError> {
+    /// Retries unverified startup ranges using an empty RX boundary and per-read TX evidence.
+    pub(in crate::driver::can_servo) fn poll_range_check(
+        &mut self,
+        mut rc: RangeCheckPhase,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        self.enable_estop_inhibited()?;
+        self.check_enable_tx_authority()?;
+        self.check_enable_preflight_disarm()?;
+        if !rc.log_cleared {
+            if self.staged_range_reads {
+                self.check_enable_register_flush_cutoff("prior mapping range read flush cutoff exceeded")?;
+                if let Err(error) = self.flush_can_and_commit() {
+                    return Err(self.fail_enable_register_read(
+                        error.into(),
+                        "prior mapping range read flush failed",
+                    ));
+                }
+            }
+            let ready_at = rc.quiet_until.max(self.enable_range_quiet_until);
+            if let Some(ready_at) = ready_at.filter(|&ready| self.now() < ready) {
+                rc.deadline = Deadline::after(ready_at, DAMIAO_RX_PASS);
+                return self.wait_for_range_check(rc, ready_at);
+            }
+        }
+        let expired_before_read = rc.deadline.passed(self.now());
+        let _ = self.receive_feedback();
+        self.enable_estop_inhibited()?;
+        self.check_enable_tx_authority()?;
+        self.check_enable_preflight_disarm()?;
+        let preflight = self.enable_register_preflight_active();
+        let j = rc.pending_mask.trailing_zeros() as usize;
+        if !self.last_read_drained {
+            if rc.deadline.passed(self.now()) {
+                self.awaiting_rx_boundary = true;
+                return Err(self.fail_enable_register_read(
+                    ArmDriverError::RxDrainTimeout,
+                    "mapping range receive queue did not drain",
+                ));
+            }
+            let wake = rc.deadline.at;
+            return self.wait_for_range_check(rc, wake);
+        }
+        if !rc.log_cleared {
+            self.commissioning_clear_register_log();
+            rc.log_cleared = true;
+            rc.deadline = Deadline::after(self.now(), TICKED_RANGE_CHECK_REPLY_TIMEOUT);
+        }
+
         const RIDS: [u8; 4] = [
             damiao::RID_CTRL_MODE,
             damiao::RID_PMAX,
             damiao::RID_VMAX,
             damiao::RID_TMAX,
         ];
-        self.enable_estop_inhibited()?;
-        let _ = self.receive_feedback();
-        self.enable_estop_inhibited()?;
-
-        let j = match rc.active_joint {
-            Some(j) => usize::from(j),
-            None => {
-                let Some(next) = handshake::mask_joints(rc.pending_mask).next() else {
-                    return self.continue_enable_after_drain(self.last_read_drained);
-                };
-                rc.active_joint = Some(next as u8);
-                rc.boundary = None;
-                rc.sent_rids = 0;
-                rc.deadline = Deadline::after(self.now(), DAMIAO_RX_PASS);
-                next
-            }
-        };
-
-        if rc.boundary.is_none() {
-            if self.last_read_drained {
-                rc.boundary = Some(self.rx_empty_seq);
-                self.register_reply_log.clear();
-                rc.deadline = Deadline::after(self.now(), TICKED_RANGE_CHECK_REPLY_TIMEOUT);
-            } else if rc.deadline.passed(self.now()) {
-                self.awaiting_rx_boundary = true;
-                self.enable_failed();
-                return Err(ArmDriverError::RxDrainTimeout);
-            } else {
-                let wake = rc.deadline.at;
-                self.torque_hs = Some(DamiaoTorque::RangeCheck(rc));
-                return Ok(TorqueProgress::Pending { wake });
-            }
+        if self.send_range_reads(j, &RIDS, &mut rc)? {
+            // Even immediate replies have to pass through a subsequent closed RX pass.
+            let wake = self.now();
+            return self.wait_for_range_check(rc, wake);
         }
-
-        let boundary = rc.boundary.expect("set above");
-        let id = self.motor_ids[j];
-        let base_mode = self.base_mode(j);
-        let base = Self::mode_value(base_mode);
-        let expected_id = self.expected_reply_id(j);
-
-        if rc.sent_rids != 0x0F && !rc.deadline.passed(self.now()) {
-            let mut sent_any = false;
-            for (k, &rid) in RIDS.iter().enumerate() {
-                if (rc.sent_rids & (1u8 << k)) != 0 {
-                    continue;
-                }
-                match self.send_plain(TxKind::Handshake, self.enable_stop_stamp, Some(rc.deadline), false, |_| {
-                    Some(damiao::build_read_register_frame(id, rid))
-                }) {
-                    Ok(_) => {
-                        rc.sent_rids |= 1u8 << k;
-                        sent_any = true;
-                    }
-                    Err(TxRefusal::DeadlinePassed | TxRefusal::Deferred) => break,
-                    Err(TxRefusal::StopInhibited | TxRefusal::StopStampChanged) => {
-                        self.abort_enable_for_estop();
-                        return Err(ArmDriverError::EstopInhibited);
-                    }
-                    Err(TxRefusal::Transport(e)) if e.is_tx_backpressure() => break,
-                    Err(TxRefusal::Transport(e)) => {
-                        self.enable_failed();
-                        return Err(ArmDriverError::Transport(e));
-                    }
-                    Err(r_err) => {
-                        self.enable_failed();
-                        return Err(Self::refusal_to_driver_err(r_err));
-                    }
-                }
-            }
-            if sent_any {
-                self.enable_estop_inhibited()?;
-                if let Err(e) = self.flush_can_and_commit() {
-                    self.enable_failed();
-                    return Err(ArmDriverError::Transport(e));
-                }
-                if self.remaining_rx_frame_limit() > 0 {
-                    let _ = self.receive_feedback();
-                    self.enable_estop_inhibited()?;
+        let all_sent = rc.tx_evidence.iter().all(Option::is_some);
+        if preflight && !expired_before_read {
+            // Keep the full reply window open for conflicting duplicates.
+            let wake = if all_sent { rc.deadline.at } else { self.now() };
+            return self.wait_for_range_check(rc, wake);
+        }
+        if preflight && !all_sent {
+            return Err(self.fail_enable_register_read(
+                ArmDriverError::ProtocolStatic("motor range reads were not submitted"),
+                "mapping range reads were not submitted",
+            ));
+        }
+        let mut values = [None; 4];
+        for (idx, &rid) in RIDS.iter().enumerate() {
+            let Some((seq, at, offset)) = rc.tx_evidence[idx] else { continue };
+            match self.find_enable_readback_reply(j, rid, seq, at, Some(rc.deadline.at), offset) {
+                crate::mit::CommissioningRegMatch::Matched(reply) => values[idx] = Some(reply.value),
+                crate::mit::CommissioningRegMatch::Pending => {}
+                crate::mit::CommissioningRegMatch::Ambiguous => {
+                    return Err(self.fail_enable_register_read(
+                        ArmDriverError::ProtocolStatic("ambiguous motor range reply"),
+                        "conflicting mapping range readback",
+                    ));
                 }
             }
         }
-
-        let find_reply = |rid: u8, require_expected_id: bool| {
-            self.register_reply_log
-                .iter()
-                .rev()
-                .find(|(r, fid, _, seq, _)| {
-                    r.motor_id == id
-                        && !r.write
-                        && r.rid == rid
-                        && *seq > boundary
-                        && (!require_expected_id || *fid == expected_id)
-                })
-                .map(|(r, ..)| *r)
-        };
-        let r_mode = find_reply(damiao::RID_CTRL_MODE, base_mode == DamiaoControlMode::PosForce);
-        let r_mode_any = find_reply(damiao::RID_CTRL_MODE, false);
-        let r_p = find_reply(damiao::RID_PMAX, false);
-        let r_v = find_reply(damiao::RID_VMAX, false);
-        let r_t = find_reply(damiao::RID_TMAX, false);
-
-        let all_replied = r_mode_any.is_some() && r_p.is_some() && r_v.is_some() && r_t.is_some();
-        if !all_replied && !rc.deadline.passed(self.now()) {
-            let wake = if rc.sent_rids != 0x0F { self.now() } else { rc.deadline.at };
-            self.torque_hs = Some(DamiaoTorque::RangeCheck(rc));
-            return Ok(TorqueProgress::Pending { wake });
+        let missing = values.iter().any(Option::is_none);
+        if missing && !rc.deadline.passed(self.now()) {
+            let wake = if all_sent { rc.deadline.at } else { self.now() };
+            return self.wait_for_range_check(rc, wake);
         }
+        let status = self.cache_retried_range(j, values, preflight);
+        if preflight && status == RangeCheckStatus::Mismatch {
+            self.enable_failed();
+            return Err(ArmDriverError::RangeCheckMismatch);
+        }
+        if preflight && missing {
+            rc.missing_mask |= 1u32 << j;
+        }
+        rc.pending_mask &= !(1u32 << j);
+        if rc.pending_mask != 0 {
+            let now = self.now();
+            rc.log_cleared = false;
+            rc.tx_evidence = [None; 4];
+            rc.deadline = Deadline::after(now, DAMIAO_RX_PASS);
+            return self.wait_for_range_check(rc, now);
+        }
+        let status = self.range_check.as_ref().map(|check| check.status);
+        if status == Some(RangeCheckStatus::Mismatch) {
+            self.enable_failed();
+            return Err(ArmDriverError::RangeCheckMismatch);
+        }
+        if preflight && rc.missing_mask != 0 {
+            self.enable_failed();
+            return Err(ArmDriverError::MotorNoReply { joint_mask: rc.missing_mask });
+        }
+        if preflight && status != Some(RangeCheckStatus::Passed) {
+            return Err(self.fail_enable_register_read(
+                ArmDriverError::RangeCheckUnverified,
+                "mapping range readback was incomplete",
+            ));
+        }
+        self.continue_enable_after_drain(true)
+    }
 
-        let l = self.limits[j];
-        let configured = [l.p_max, l.v_max, l.t_max];
-        let ctrl_mode = r_mode_any.map(|r| r.as_u32());
-        let (status, reported) = Self::evaluate_range_reading(
-            r_p.map(|r| r.as_f32()),
-            r_v.map(|r| r.as_f32()),
-            r_t.map(|r| r.as_f32()),
-            &configured,
+    fn wait_for_range_check(
+        &mut self,
+        rc: RangeCheckPhase,
+        wake: Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        let wake = self.enable_tx_deadline.map_or(wake, |authority| wake.min(authority));
+        self.torque_hs = Some(DamiaoTorque::RangeCheck(rc));
+        Ok(TorqueProgress::Pending { wake })
+    }
+
+    fn send_range_reads(
+        &mut self,
+        joint: usize,
+        rids: &[u8; 4],
+        rc: &mut RangeCheckPhase,
+    ) -> Result<bool, ArmDriverError> {
+        let id = self.motor_ids[joint];
+        let mut sent_any = false;
+        for (&rid, evidence) in rids.iter().zip(&mut rc.tx_evidence) {
+            if evidence.is_some() || rc.deadline.passed(self.now()) {
+                continue;
+            }
+            self.check_enable_tx_authority()?;
+            match self.send(
+                TxKind::Handshake,
+                self.enable_stop_stamp,
+                Some(rc.deadline),
+                false,
+                ContinuityBypass::None,
+                None,
+                &mut None,
+                |_| Some(damiao::build_read_register_frame(id, rid)),
+            ) {
+                Ok((_, seq, at, offset)) => {
+                    *evidence = Some((seq, at, offset));
+                    sent_any = true;
+                }
+                Err(TxRefusal::DeadlinePassed | TxRefusal::Deferred) => break,
+                Err(TxRefusal::Transport(e)) if e.is_tx_backpressure() => break,
+                Err(TxRefusal::StopInhibited | TxRefusal::StopStampChanged) => {
+                    self.abort_enable_for_estop();
+                    return Err(ArmDriverError::EstopInhibited);
+                }
+                Err(err) => {
+                    return Err(self.fail_enable_register_read(
+                        Self::refusal_to_driver_err(err),
+                        "mapping range read transmit failed",
+                    ));
+                }
+            }
+        }
+        if sent_any {
+            self.enable_estop_inhibited()?;
+            self.check_enable_tx_authority()?;
+            self.check_enable_register_flush_cutoff("mapping range read flush cutoff exceeded")?;
+            if let Err(e) = self.flush_can_and_commit() {
+                return Err(self.fail_enable_register_read(
+                    e.into(),
+                    "mapping range read flush failed",
+                ));
+            }
+            let reply_cutoff = self.now() + TICKED_RANGE_CHECK_REPLY_TIMEOUT;
+            if self.enable_register_preflight_active() && rc.tx_evidence.iter().all(Option::is_some) {
+                rc.deadline = Deadline { at: reply_cutoff };
+            }
+        }
+        Ok(sent_any)
+    }
+
+    fn cache_retried_range(&mut self, j: usize, values: [Option<[u8; 4]>; 4], preflight: bool) -> RangeCheckStatus {
+        let [ctrl_mode, pmax, vmax, tmax] = values;
+        let ctrl_mode = ctrl_mode.map(u32::from_le_bytes);
+        let limits = self.limits[j];
+        let (mut status, reported) = Self::evaluate_range_reading(
+            pmax.map(f32::from_le_bytes),
+            vmax.map(f32::from_le_bytes),
+            tmax.map(f32::from_le_bytes),
+            &[limits.p_max, limits.v_max, limits.t_max],
         );
+        if preflight && status == RangeCheckStatus::Passed && ctrl_mode.is_none() {
+            status = RangeCheckStatus::Unverified;
+        }
         self.mit_limits_verified[j] = status == RangeCheckStatus::Passed;
-        let verified_ctrl = r_mode.map(|r| r.as_u32());
-        let verified_mode = verified_ctrl.and_then(Self::mode_from_u32);
-        if verified_ctrl == Some(base) && verified_mode == Some(base_mode) {
-            if base_mode == DamiaoControlMode::PosForce {
-                self.joint_modes[j] = Some(DamiaoControlMode::PosForce);
+        let base_mode = self.base_mode(j);
+        if ctrl_mode == Some(Self::mode_value(base_mode)) {
+            if preflight || base_mode == DamiaoControlMode::PosForce {
+                self.joint_modes[j] = Some(base_mode);
             }
             self.verified_modes[j] = Some(base_mode);
-        } else if verified_ctrl.or(ctrl_mode).is_some() {
+        } else if ctrl_mode.is_some() {
             self.joint_modes[j] = None;
             self.verified_modes[j] = None;
         } else {
             self.verified_modes[j] = None;
         }
-        if let Some(ref mut check) = self.range_check {
-            if let Some(entry) = check.joints.get_mut(j) {
-                entry.status = status;
-                entry.ctrl_mode = ctrl_mode;
-                entry.reported = reported;
-            }
-        }
+        if let Some(check) = self.range_check.as_mut() {
+            let entry = &mut check.joints[j];
+            entry.status = status;
+            entry.ctrl_mode = ctrl_mode;
+            entry.reported = reported;
 
-        rc.pending_mask &= !(1u32 << j);
-        rc.active_joint = None;
-        rc.boundary = None;
-        rc.sent_rids = 0;
-
-        if rc.pending_mask != 0 {
-            let now = self.now();
-            rc.deadline = Deadline::after(now, DAMIAO_RX_PASS);
-            self.torque_hs = Some(DamiaoTorque::RangeCheck(rc));
-            return Ok(TorqueProgress::Pending { wake: now });
-        }
-
-        let final_status = if let Some(ref mut check) = self.range_check {
-            let st = if check.joints.iter().any(|jj| jj.status == RangeCheckStatus::Mismatch) {
+            check.status = if check.joints.iter().any(|entry| entry.status == RangeCheckStatus::Mismatch) {
                 RangeCheckStatus::Mismatch
-            } else if check.joints.iter().any(|jj| jj.status == RangeCheckStatus::Unverified) {
+            } else if check.joints.iter().any(|entry| entry.status == RangeCheckStatus::Unverified) {
                 RangeCheckStatus::Unverified
             } else {
                 RangeCheckStatus::Passed
             };
-            check.status = st;
-            st
-        } else {
-            RangeCheckStatus::Passed
-        };
-        if final_status == RangeCheckStatus::Mismatch {
-            self.enable_failed();
-            return Err(ArmDriverError::RangeCheckMismatch);
+            let message = match check.status {
+                RangeCheckStatus::Passed => "Motor mapping ranges verified",
+                RangeCheckStatus::Unverified => "Motor mapping ranges unverified",
+                RangeCheckStatus::Mismatch => "Motor mapping range mismatch",
+            };
+            if check.message.capacity() >= message.len() {
+                check.message.clear();
+                check.message.push_str(message);
+            }
         }
-        self.continue_enable_after_drain(self.last_read_drained)
+        status
     }
 
     /// Budgeted enable pre-drain: waits under `poll_torque_budgeted`'s budget until a receive
@@ -574,13 +636,16 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_estop_inhibited()?;
         let _ = self.receive_feedback();
         self.enable_estop_inhibited()?;
+        self.check_enable_preflight_disarm()?;
         if self.last_read_drained {
             return self.continue_enable_after_drain(true);
         }
         if deadline.passed(self.now()) {
             self.awaiting_rx_boundary = true;
-            self.enable_failed();
-            return Err(ArmDriverError::RxDrainTimeout);
+            return Err(self.fail_enable_register_read(
+                ArmDriverError::RxDrainTimeout,
+                "enable preflight receive queue did not drain",
+            ));
         }
         let wake = deadline.at;
         self.torque_hs = Some(DamiaoTorque::DrainBeforeEnable(deadline));

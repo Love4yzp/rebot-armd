@@ -553,6 +553,7 @@ impl SupervisorInner {
             budgeted,
             mit_qualified,
         };
+        self.measured_hold.pending_motor_no_reply = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
@@ -700,6 +701,11 @@ impl SupervisorInner {
                 }
             }
             Err(e) => {
+                if origin == EnableOrigin::BrokerTransition {
+                    if let Some(refusal) = self.try_disarmed_register_refusal(&e, budgeted) {
+                        return refusal;
+                    }
+                }
                 let rt_code = enable_driver_err_code(&e);
                 let estop_interrupted = crate::driver::is_estop_inhibited(&e);
                 let message = self.enter_enable_driver_error_failed_hold(

@@ -390,11 +390,13 @@ function rejectPendingCommands(message, epochChange = false) {
 function syncEpoch(epoch) {
   if (!Number.isSafeInteger(epoch) || epoch < 0) return;
   if (S.epoch != null && epoch < S.epoch) return;
-  if (S.epoch != null && S.epoch !== epoch) {
+  const changed = S.epoch !== epoch;
+  if (S.epoch != null && changed) {
     rejectPendingCommands(t('err.epoch'), true);
     invalidateControlIntents();
   }
   S.epoch = epoch;
+  if (changed) msSyncScope();
 }
 function formatWorkspaceViolation(o) {
   if (!o || typeof o !== 'object') return '';
@@ -541,6 +543,9 @@ function rpcError(response) {
   } else if (response.code === 'MOTOR_TIMEOUT_UNSET') {
     message = formatMotorTimeoutUnset(response);
     msNoteRefusal(response);
+  } else if (response.code === 'MOTOR_NO_REPLY') {
+    message = formatMotorNoReply(response);
+    msNoteNoReply(response);
   } else if (response.code === 'ENABLE_FAILED' || response.code === 'CLEAR_FAULT_REJECTED') {
     msNoteEnableFailed(response);
     message = response.message || response.error || t('err.rejected');
@@ -548,6 +553,12 @@ function rpcError(response) {
     message = response.message || response.error || t('err.rejected');
   }
   return Object.assign(new Error(message), { code: response.code, status: response.status, reply: response });
+}
+function formatMotorNoReply(response) {
+  const joints = response.joints ?? response.details?.joints;
+  return Array.isArray(joints) && joints.length
+    ? t('err.motor_no_reply_joints', { joints: joints.join(LANG === 'zh' ? '、' : ', ') })
+    : t('err.motor_no_reply');
 }
 /* A command refused with OPERATOR_REQUIRED opens the operator dialog with the reason for `path`. The few
    user-initiated, repeatable ones (opCanRetry) run once more after the unlock; every other one fails as before. */
@@ -612,13 +623,14 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
     return Promise.reject(Object.assign(new Error(t('err.nolease')), { code: 'LEASE_REQUIRED' }));
   }
   const request_id = ++nextRequestId, ws = S.ws;
+  const enable = (path === '/api/v1/torque' || path === '/api/v1/arm') && body?.enable === true;
   if (path !== '/api/v1/motion/stop') S.lastIntentAt = Date.now();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingCommands.delete(request_id);
       reject(Object.assign(new Error(t('err.cmdtimeout')), { code: 'COMMAND_TIMEOUT' }));
     }, timeoutMs);
-    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
+    pendingCommands.set(request_id, { resolve, reject, timer, ws, epoch: S.epoch, enable, keepAcrossEpoch: !!(opts && opts.keepAcrossEpoch) });
     try { ws.send(JSON.stringify({ type: 'command', request_id, path, body: body || {}, generation: S.leaseGeneration, epoch_id: S.epoch, client_id: CLIENT_ID })); if (isMotionStartingCommand(path, body)) motionIntentSeq++; }
     catch (error) { clearTimeout(timer); pendingCommands.delete(request_id); reject(error); }
   });
@@ -626,9 +638,9 @@ function commandRPCOnce(path, body, acquire = true, timeoutMs = 2000, opts = nul
 async function api(path, body, { quiet = false, method = 'POST', directLease = false } = {}) {
   if (method === 'POST' && actuatorPaths.has(path)) {
     try { const data = await commandRPC(path, body, true, 2000, directLease ? { directLease: true } : null); syncEpoch(data.epoch_id); return data; }
-    catch (error) { if (!quiet && !isCancelledErr(error)) toast(error.message, 'err', error.code); throw error; }
+    catch (error) { if (!quiet && !isCancelledErr(error) && error.code !== 'MOTOR_NO_REPLY') toast(error.message, 'err', error.code); throw error; }
   }
-  const t0 = performance.now(), reqWs = S.ws;
+  const t0 = performance.now(), reqWs = S.ws, requestOrder = ++nextRequestId;
   S.lastReqAt = Date.now();
   let res;
   const controller = new AbortController();
@@ -659,11 +671,15 @@ async function api(path, body, { quiet = false, method = 'POST', directLease = f
       // armd stamps REST rest/TIMEOUT refusals with the request's epoch: one without it, or from an older epoch, is dropped.
       if (current && Number.isSafeInteger(data.epoch_id)) msNoteRefusal(data);
     }
+    if (err.code === 'MOTOR_NO_REPLY' && data) {
+      err.message = formatMotorNoReply(data);
+      if (current) msNoteNoReply(data, requestOrder);
+    }
     if (err.code === 'ENABLE_FAILED' && data && current) msNoteEnableFailed(data);
     err.reply = data;
     if (err.code === 'OPERATOR_REQUIRED') { err.message = t('err.operator_required'); opRequire(path, body); }
     else if (err.code === 'MOTOR_TIMEOUT_UNSET') { if (!quiet) msFlashNotRun(); }
-    else if (!quiet) toast(err.message, 'err', err.code);
+    else if (!quiet && err.code !== 'MOTOR_NO_REPLY') toast(err.message, 'err', err.code);
     throw err;
   }
   if (data && method !== 'GET' && S.ws === reqWs) syncEpoch(data.epoch_id);

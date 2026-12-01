@@ -57,7 +57,7 @@ use mit::recovery::{
 };
 use modes::{ModeReadback, ModeWritePolicy, ReadbackStage};
 use torque::{
-    DamiaoTorque, EnableFreshen, FeedbackRefresh, RangeCheckPhase, RefreshCapture,
+    DamiaoTorque, EnableFreshen, EnableTimeoutOrder, FeedbackRefresh, RangeCheckPhase, RefreshCapture,
     RefreshSample, RefreshStep, ENABLE_FRESHEN_ENTRY_ARM_MAX_AGE,
     ENABLE_FRESHEN_ENTRY_PF_MAX_AGE, ENABLE_FRESHEN_EXIT_ARM_MAX_AGE,
     ENABLE_FRESHEN_EXIT_PF_MAX_AGE, ENABLE_FRESHEN_RETRY_INTERVAL,

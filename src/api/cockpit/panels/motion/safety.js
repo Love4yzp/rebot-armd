@@ -174,6 +174,7 @@ async function disableTorque({ fallback = true } = {}) {
           .catch((err) => {
             if (isCancelledErr(err)) return;
             if (err.code === 'MOTOR_TIMEOUT_UNSET') { msFlashNotRun(); return; }
+            if (err.code === 'MOTOR_NO_REPLY') return;
             const j7 = (err.code === 'ENABLE_FAILED' || err.code === 'CLEAR_FAULT_REJECTED') && msJ7Fault();
             toast(t('toast.enable_fail') + (j7 ? t('ms.j7.fault') : (err.message || t('toast.enable_fail_def'))), 'err', err.code);
           });

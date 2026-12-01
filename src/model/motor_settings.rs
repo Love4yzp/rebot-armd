@@ -282,6 +282,8 @@ impl MotorSettingsRestoreWatermark {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MotorSettingsObservation {
     pub state: MotorSettingsState,
+    /// Startup reconciliation stopped early. Only observed register values determine `state`.
+    pub startup_restore_interrupted: bool,
     pub restore_gate: MotorSettingsRestoreGate,
     pub torque_evidence: MotorSettingsTorqueEvidence,
     pub rest_evidence: MotorSettingsRestEvidence,
@@ -298,6 +300,8 @@ pub struct MotorSettingsObservation {
 #[derive(Serialize, Deserialize)]
 struct MotorSettingsObservationWire {
     state: MotorSettingsState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup_restore_interrupted: Option<bool>,
     restore_gate: MotorSettingsRestoreGate,
     torque_evidence: MotorSettingsTorqueEvidence,
     rest_evidence: MotorSettingsRestEvidence,
@@ -324,6 +328,7 @@ impl Serialize for MotorSettingsObservation {
         });
         MotorSettingsObservationWire {
             state: self.state,
+            startup_restore_interrupted: self.startup_restore_interrupted.then_some(true),
             restore_gate: self.restore_gate,
             torque_evidence: self.torque_evidence,
             rest_evidence: self.rest_evidence,
@@ -348,6 +353,7 @@ impl<'de> Deserialize<'de> for MotorSettingsObservation {
         });
         Ok(Self {
             state: w.state,
+            startup_restore_interrupted: w.startup_restore_interrupted.unwrap_or(false),
             restore_gate: w.restore_gate,
             torque_evidence: w.torque_evidence,
             rest_evidence: w.rest_evidence,
@@ -366,6 +372,7 @@ impl<'de> Deserialize<'de> for MotorSettingsObservation {
 pub(crate) struct MotorSettingsSample {
     pub(crate) epoch: u64,
     pub(crate) generation: u64,
+    pub(crate) startup_restore_interrupted: bool,
     pub(crate) counts: [Option<(u32, u64)>; 6],
     pub(crate) first_seen: Option<u64>,
 }

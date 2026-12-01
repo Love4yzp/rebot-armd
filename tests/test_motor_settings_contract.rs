@@ -61,6 +61,7 @@ fn motor_settings_types_are_copy_and_fieldwise_clone_preserves_them() {
     let mut src = ArmObservation::blank();
     src.motor_settings = Some(MotorSettingsObservation {
         state: MotorSettingsState::Mismatch,
+        startup_restore_interrupted: true,
         restore_gate: MotorSettingsRestoreGate::Ready,
         torque_evidence: MotorSettingsTorqueEvidence::Off,
         rest_evidence: MotorSettingsRestEvidence::InEnvelope,
@@ -89,6 +90,10 @@ fn motor_settings_types_are_copy_and_fieldwise_clone_preserves_them() {
     let mut dst = ArmObservation::blank();
     dst.clone_from(&src);
     assert_eq!(dst.motor_settings, src.motor_settings);
+    let wire = serde_json::to_value(src.motor_settings.unwrap()).unwrap();
+    assert_eq!(wire["startup_restore_interrupted"], true);
+    let decoded: MotorSettingsObservation = serde_json::from_value(wire).unwrap();
+    assert!(decoded.startup_restore_interrupted);
     println!("OBS_WITH_MOTOR_SETTINGS={}", serde_json::to_string(&src).unwrap());
 }
 
@@ -170,6 +175,7 @@ fn motor_settings_rows_sorted_by_one_based_joint_bounded_and_compact_when_health
 
     let mismatch = MotorSettingsObservation {
         state: MotorSettingsState::Mismatch,
+        startup_restore_interrupted: false,
         restore_gate: MotorSettingsRestoreGate::Ready,
         torque_evidence: MotorSettingsTorqueEvidence::Off,
         rest_evidence: MotorSettingsRestEvidence::InEnvelope,
@@ -189,6 +195,7 @@ fn motor_settings_rows_sorted_by_one_based_joint_bounded_and_compact_when_health
         }),
     };
     let v = serde_json::to_value(mismatch).expect("serialize mismatch");
+    assert!(v.get("startup_restore_interrupted").is_none());
     let wire_rows = v["rows"].as_array().expect("rows present in mismatch");
     let joints: Vec<u64> = wire_rows.iter().map(|r| r["joint"].as_u64().unwrap()).collect();
     assert_eq!(joints, vec![1, 2, 3, 4, 5, 6, 7]);

@@ -329,6 +329,8 @@ pub struct StartupTimeoutJointWrite {
 /// Outcome of startup Damiao RAM `RID_TIMEOUT` reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StartupTimeoutRestoreReport {
+    /// True when a deadline or definitive failure interrupted startup reconciliation.
+    pub interrupted: bool,
     /// Submitted RAM `0x55` writes with advisory observations. Enable re-verifies TIMEOUT.
     pub written: Vec<StartupTimeoutJointWrite>,
     /// Submitted overwrites of an advisory nonzero mismatch, as (joint, requested, observed).
@@ -576,6 +578,12 @@ pub enum ArmDriverError {
 
     #[error("Hardware fault: mapping range check unverified before budgeted enable")]
     RangeCheckUnverified,
+
+    #[error("No motor register reply (affected joint mask: {joint_mask:#x}). Check motor power and press Enable again.")]
+    MotorNoReply { joint_mask: u32 },
+
+    #[error("Motor register verification could not be completed: {0}")]
+    EnableRegisterPreflight(&'static str),
 
     #[error("WATCHDOG_BUDGET_INSUFFICIENT: tx_budget.max_frames ({max_frames}) < required ({required}) for energized watchdog continuity")]
     WatchdogBudgetInsufficient { max_frames: usize, required: usize },
