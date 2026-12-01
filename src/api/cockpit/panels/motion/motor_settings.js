@@ -328,7 +328,9 @@ async function msRun() {
     op.code = String(err.code || ''); op.message = String(err.message || '');
     const perAxis = reply && ('applied' in reply || 'not_attempted' in reply || 'uncertain' in reply);
     if (perAxis) { for (const j of reply.not_attempted || []) if (op.res[j] !== 'verified') op.res[j] = 'not_attempted'; }
-    else if (reply && !/COMMAND_TIMEOUT|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
+    // A pre-send refusal names the next action. A failure after rows were read back (MIT_TIMEOUT_FAILED,
+    // or any reply carrying readback rows) leaves the per-axis result unconfirmed instead.
+    else if (reply && !(rows && rows.length) && !/COMMAND_TIMEOUT|MIT_TIMEOUT_FAILED|CONNECTION|CANCEL|LEASE_LOST/.test(op.code)) {
       for (const j of op.joints) op.res[j] = 'not_attempted';
       // armd's rest check is authoritative: the drawer (or fresh evidence that the arm went back to rest) clears it.
       op.nextGate = /REST/.test(op.code) ? 'off_rest' : '';
