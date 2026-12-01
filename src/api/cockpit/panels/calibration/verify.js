@@ -224,7 +224,7 @@ async function cwvStart(confirm = false, resume = null) {
     const id = ack.job_id;
     if (confirm) { CWV.confirmJob = { id, state: 'running' }; CWV.confirm = null; } else { CWV.job = { id, state: 'running' }; CWV.eval = null; CWV.confirm = null; }
     cwvPoll();
-  } catch (e) { CWV.phase = ''; if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
+  } catch (e) { CWV.phase = ''; if (isCancelledErr(e) || e.code === 'MOTOR_NO_REPLY') { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
   finally { CWZ.busy = false; CWZ.controlSnap = null; cwRender(); }
 }
 const CALIB_HOVER_PATH = '/api/v1/action/calib_hover';

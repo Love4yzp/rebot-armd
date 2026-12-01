@@ -4,7 +4,7 @@
    /api/v1/calibration/mit_timeout with the backend's six TIMEOUT targets; armd's transaction stays authoritative.
    The banner only advises; the existing lease, PIN, Clear fault, Torque off and held Enable handlers act. */
 const MS_PATH = '/api/v1/calibration/mit_timeout';
-const MSR = { refusal: null, j7: null, op: null, confirm: false, fails: 0, seq: 0, scope: null, version: null, copiedAt: 0, copyFallback: false };
+const MSR = { refusal: null, noReply: null, enableAck: 0, j7: null, op: null, confirm: false, fails: 0, seq: 0, scope: null, version: null, copiedAt: 0, copyFallback: false };
 const msField = () => (S.obs && S.obs.motor_settings && typeof S.obs.motor_settings === 'object' ? S.obs.motor_settings : null);
 const msObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 const msFlat = (r) => Object.assign({}, msObj(r && r.details), msObj(r));
@@ -22,13 +22,13 @@ const msDriverGeneration = () => {
   if (w && Number.isSafeInteger(w.driver_generation) && w.driver_generation >= 0) { msLastGen = { boot: S.bootId || null, gen: w.driver_generation }; return w.driver_generation; }
   return msLastGen.boot === (S.bootId || null) ? msLastGen.gen : null;
 };
-const msScope = () => ({ boot: S.bootId || null, epoch: S.obs ? S.obs.epoch_id : S.epoch, driverGeneration: msDriverGeneration() });
+const msScope = () => ({ boot: S.bootId || null, epoch: S.epoch ?? S.obs?.epoch_id, driverGeneration: msDriverGeneration() });
 const msSameScope = (a, b) => !!(a && b && a.boot === b.boot && a.epoch === b.epoch && a.driverGeneration === b.driverGeneration);
 // A Restore request and its result belong to one armd run and driver generation, not to one safety epoch:
 // a partial Restore latches a fault and advances the epoch, and the operator must still see its per-axis result.
 const msSameRun = (a, b) => !!(a && b && a.boot === b.boot && a.driverGeneration === b.driverGeneration);
 function msResetScope(scope = msScope()) {
-  MSR.refusal = null; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
+  MSR.refusal = null; MSR.noReply = null; MSR.enableAck = 0; MSR.op = null; MSR.j7 = null; MSR.fails = 0; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null;
   MSR.scope = scope;
 }
 // A new epoch discards live evidence (refusal, J7 refusal, confirmation); a new boot or driver generation also
@@ -36,7 +36,7 @@ function msResetScope(scope = msScope()) {
 function msSyncScope(scope = msScope()) {
   if (msSameScope(MSR.scope, scope)) return;
   if (!msSameRun(MSR.scope, scope)) { msResetScope(scope); return; }
-  MSR.refusal = null; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null; // armd resets evidence per epoch
+  MSR.refusal = null; MSR.noReply = null; MSR.enableAck = 0; MSR.j7 = null; MSR.confirm = false; MSR.lastRest = null; MSR.healthyAt = null; // armd resets evidence per epoch
   MSR.scope = scope;
 }
 
@@ -56,6 +56,22 @@ function msNoteRefusal(reply) {
     floor: Math.max(MSR.healthyAt ?? -1, MSR.op?.retiredAt ?? -1), evidenceAt: null,
   };
   msFetchVersion();
+}
+// Motor power recovery has its own copy inside the same epoch-scoped ledger.
+function msNoteNoReply(reply, request = reply.request_id) {
+  const scope = msScope();
+  if (!Number.isSafeInteger(reply.epoch_id) || reply.epoch_id !== scope.epoch) return;
+  msSyncScope(scope);
+  if (!Number.isSafeInteger(request) || request <= MSR.enableAck || request < (MSR.noReply?.request ?? 0)) return;
+  MSR.noReply = { request, reply };
+  if (MSR.op?.receiptReady) MSR.op = null;
+}
+function msNoteEnableSucceeded(reply) {
+  const scope = msScope();
+  if (reply.epoch_id !== scope.epoch) return;
+  msSyncScope(scope);
+  MSR.enableAck = Math.max(MSR.enableAck, reply.request_id);
+  if (MSR.noReply && MSR.noReply.request < MSR.enableAck) MSR.noReply = null;
 }
 // L3 "Enable did not run." shown for 6 s at the top of the banner, next to its reason (not a floating toast).
 function msFlashNotRun() { MSR.flashAt = Date.now(); setText($('ms-flash'), t('ms.enable_not_run')); }
@@ -369,6 +385,10 @@ function renderMotorSettings() {
   const box = $('ms-banner');
   if (!box) return;
   const live = isLive(), incident = live || S.connLost ? msIncident() : false, f = msField();
+  const noReplyBanner = $('ms-no-reply');
+  const noReply = (live || S.connLost) && msSameScope(MSR.scope, msScope()) && MSR.noReply;
+  noReplyBanner.hidden = !noReply;
+  if (noReply) setText(noReplyBanner, formatMotorNoReply(noReply.reply) + ' ' + t('ec.motor_no_reply'));
   // Enable consumes a successful receipt; a later refusal or mismatch rows recorded after the terminal make it obsolete.
   const ro = MSR.op && MSR.op.phase === 'done' && MSR.op.receiptReady ? MSR.op : null;
   if (ro && (isOperational() || (MSR.refusal && !MSR.refusal.resolved && MSR.refusal.id > ro.id) || msFreshDisagreement(ro, f))) MSR.op = null;

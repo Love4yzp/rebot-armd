@@ -167,9 +167,12 @@ function connectWS() {
         pending.reject(cancelledError());
         return;
       }
-      if (o.type === 'command_ack') { if (o.action_id != null) tkOwnAction(o.action_id); pending.resolve(o); }
-      else pending.reject(rpcError(o));
       syncEpoch(o.epoch_id);
+      if (o.type === 'command_ack') {
+        if (o.action_id != null) tkOwnAction(o.action_id);
+        if (pending.enable) msNoteEnableSucceeded(o);
+        pending.resolve(o);
+      } else pending.reject(rpcError(o));
       return;
     }
     if (o.type === 'lease_granted' || o.type === 'lease_rejected') {
