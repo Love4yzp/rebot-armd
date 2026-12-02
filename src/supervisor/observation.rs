@@ -7,6 +7,13 @@ use super::*;
 mod driver_mount;
 mod startup_restore;
 
+#[derive(Default)]
+pub(crate) struct PublishTestHooks {
+    pub(crate) before_publish: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) after_obs_fill: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 pub(super) const OBSERVATION_FEEDBACK_MAX_AGE: Duration = Duration::from_millis(250);
 
 /// How often a reader that waits for the next sample looks again.
@@ -261,7 +268,7 @@ impl SupervisorInner {
     /// before `owner_state_snapshot_with_lease`.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_after_obs_fill_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.after_obs_fill_hook = hook;
+        self.publish_hooks.after_obs_fill = hook;
     }
 
     /// Publishes an observation filled in place at `timestamp` with lock/release generation
@@ -283,7 +290,7 @@ impl SupervisorInner {
             self.fill_published_motor_settings(obs_ref, hardware_disarmed);
         }
         #[cfg(any(test, feature = "testing"))]
-        if let Some(ref hook) = self.after_obs_fill_hook {
+        if let Some(ref hook) = self.publish_hooks.after_obs_fill {
             hook();
         }
         self.tick_phase(4);
@@ -292,7 +299,7 @@ impl SupervisorInner {
         let (sampled_at, valid_until) = self.observation_valid_until(&obs, Duration::from_secs_f64(2.0 / f64::from(control_hz.max(1))));
         let owner_state = self.owner_state_snapshot_with_lease(pub_now, lease_sample);
         let kept = keep.then(|| (*obs).clone());
-        if let Some(ref hook) = self.before_publish_hook {
+        if let Some(ref hook) = self.publish_hooks.before_publish {
             hook();
         }
         let clock_now = self.last_clock_now.unwrap_or(sampled_at);

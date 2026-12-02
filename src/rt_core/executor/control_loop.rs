@@ -1281,7 +1281,7 @@ pub(super) fn run(
             let _ = core_ref.jog_gen_now();
             core_ref.fence_stale_model_target();
             core_ref.core.hub().kin_model().publish_active_kin_hash(0);
-            core_ref.before_publish_hook = None;
+            core_ref.publish_hooks.before_publish = None;
             core_ref.safety.set_off_thread_reclaim(false);
             true
         }));

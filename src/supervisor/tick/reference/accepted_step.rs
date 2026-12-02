@@ -10,8 +10,6 @@ pub(in crate::supervisor) const SERVED_INTERVAL: f64 = 0.040;
 pub(in crate::supervisor) struct MotionBaseline {
     positions: [f32; crate::model::MAX_MOTION_DOF],
     velocities: [f32; crate::model::MAX_MOTION_DOF],
-    settled_ticks: [u32; crate::model::MAX_MOTION_DOF],
-    echo: Option<crate::model::JogEcho>,
 }
 
 impl MotionBaseline {
@@ -19,14 +17,10 @@ impl MotionBaseline {
         let mut baseline = Self {
             positions: [0.0; crate::model::MAX_MOTION_DOF],
             velocities: [0.0; crate::model::MAX_MOTION_DOF],
-            settled_ticks: [0; crate::model::MAX_MOTION_DOF],
-            echo: owner.jog_rt.echo,
         };
         let n = owner.config.dof;
         baseline.positions[..n].copy_from_slice(&owner.commanded_positions);
         baseline.velocities[..n].copy_from_slice(&owner.commanded_velocities);
-        let sn = n.min(owner.servo_settled_ticks.len());
-        baseline.settled_ticks[..sn].copy_from_slice(&owner.servo_settled_ticks[..sn]);
         baseline
     }
 }
@@ -115,16 +109,9 @@ impl AcceptedStep {
 }
 
 impl SupervisorInner {
-    fn is_jog_stream(&self) -> bool {
-        self.jog_rt.target_armed != 0
-            || self.jog_rt.gripper_armed != 0
-            || self.jog_rt.active_inactivity.is_some()
-    }
-
     pub(in crate::supervisor) fn begin_feetech_motion_release(&mut self, schedule: Option<ReleaseSchedule>) {
         if !self.is_torqued || self.torque_transition.is_some() || self.disable_pending || !self.rt_executor_owned {
             self.feetech_motion_baseline = None;
-            self.jog_rt.pending_feetech_gripper_hold = None;
         }
         if schedule.is_some() && self.feetech_motion_baseline.is_none() {
             self.feetech_motion_baseline = Some(MotionBaseline::from_owner(self));
@@ -148,18 +135,6 @@ impl SupervisorInner {
             return (RefStep { reference_stepped, time_scale: self.motion_time_scale() }, None);
         };
         if self.active_trajectory.is_none() {
-            if self.is_jog_stream() {
-                if schedule.index % 2 != 0 {
-                    #[cfg(feature = "policy-runtime")]
-                    self.recheck_live_policy_authorization_rt();
-                    self.fence_jog_targets_rt();
-                    return (
-                        RefStep { reference_stepped: false, time_scale: self.motion_time_scale() },
-                        None,
-                    );
-                }
-                return (self.tick_step_reference(SERVED_INTERVAL, dt, feedback_fresh, done), None);
-            }
             return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
         }
         if self.pending_normal_unload {
@@ -350,24 +325,13 @@ impl SupervisorInner {
         self.commanded_accelerations.fill(0.0);
     }
 
-    pub(in crate::supervisor) fn clear_feetech_baseline_settled_ticks(&mut self) {
-        if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
-            accepted.settled_ticks.fill(0);
-        }
-    }
-
     fn restore_feetech_stream(&mut self) {
         self.restore_feetech_anchor();
         if let Some(accepted) = &self.feetech_motion_baseline {
             self.commanded_velocities.copy_from_slice(&accepted.velocities[..self.config.dof]);
-            let n = self.config.dof.min(self.servo_settled_ticks.len());
-            self.servo_settled_ticks[..n].copy_from_slice(&accepted.settled_ticks[..n]);
-            self.jog_rt.echo = accepted.echo;
-        } else {
-            self.servo_settled_ticks.fill(0);
-            self.jog_rt.echo = None;
         }
         copy_into(&mut self.last_commanded_velocities, &self.commanded_velocities);
+        self.servo_settled_ticks.fill(0);
     }
 
     pub(in crate::supervisor) fn retire_feetech_inhibited_motion(&mut self) {
@@ -444,9 +408,7 @@ impl SupervisorInner {
                     {
                         if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
                             accepted.velocities.fill(0.0);
-                            accepted.settled_ticks.fill(0);
                         }
-                        self.jog_rt.pending_feetech_gripper_hold = None;
                     }
                     return output;
                 }
@@ -460,11 +422,6 @@ impl SupervisorInner {
             return TickOutput::None;
         }
         let served = candidate.is_some();
-        let output_dt = if served || (schedule.is_some() && self.is_jog_stream()) {
-            SERVED_INTERVAL
-        } else {
-            servo_dt
-        };
         let mut targets = std::mem::take(&mut self.scratch.targets);
         targets.clear();
         let (q, v) = candidate.map_or((&self.commanded_positions[..], &self.commanded_velocities[..]), |step| {
@@ -479,32 +436,15 @@ impl SupervisorInner {
             kd: None,
         }));
         self.scratch.targets = targets;
-        let mut output = self.write_output_scratch(output_dt);
+        let mut output = self.write_output_scratch(if served { SERVED_INTERVAL } else { servo_dt });
         if schedule.is_some() {
             if let TickOutput::Complete { is_hold: false, sent_mask, .. } = &mut output {
                 *sent_mask = self.read_driver_for_tick().map_or(0, |drv| drv.tx().last_target_tx_sent_mask());
                 if *sent_mask == (1u64 << self.config.dof) - 1 {
-                    let committed_echo = if !served && self.is_jog_stream() {
-                        self.jog_rt.echo
-                    } else {
-                        self.jog_rt.echo = None;
-                        None
-                    };
                     if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
                         for (i, target) in self.scratch.targets.iter().enumerate() {
                             accepted.positions[i] = target.position;
                             accepted.velocities[i] = target.velocity.unwrap_or(0.0);
-                        }
-                        let n = self.config.dof.min(self.servo_settled_ticks.len());
-                        accepted.settled_ticks[..n].copy_from_slice(&self.servo_settled_ticks[..n]);
-                        accepted.echo = committed_echo;
-                    }
-                    if let Some((g_idx, hold)) = self.jog_rt.pending_feetech_gripper_hold {
-                        let reached = self.scratch.targets.get(g_idx).is_some_and(|t| {
-                            (t.position - hold).abs() <= 1e-4 && t.velocity.unwrap_or(0.0).abs() <= 1e-4
-                        });
-                        if reached || !self.gripper_stalled {
-                            self.jog_rt.pending_feetech_gripper_hold = None;
                         }
                     }
                 }
@@ -535,8 +475,6 @@ impl SupervisorInner {
             } else if self.servo_target.is_some() && self.servo_settled_ticks.iter().all(|&ticks| ticks >= 2) {
                 self.finish_servo_reference();
             }
-        } else if candidate.is_none() && schedule.is_some_and(|release| release.index % 2 == 0) {
-            self.jog_rt.echo = self.feetech_motion_baseline.as_ref().and_then(|b| b.echo);
         }
         let Some(candidate) = candidate else { return };
         let mask = (1u64 << self.config.dof) - 1;
@@ -620,237 +558,5 @@ impl SupervisorInner {
             driver_release::end_driver_release(drv);
         }
         timestamp
-    }
-}
-
-#[cfg(all(test, feature = "testing"))]
-mod so_arm101_40ms_jog_tests {
-    use super::*;
-    use crate::driver::ext::BoundedTxExt;
-    use crate::driver::rt_contract::{
-        ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, RtDriverExt, RtIoBounds,
-        StopOutput, TorqueEvidence,
-    };
-    use crate::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState};
-    use crate::model::{ArmConfig, JointState};
-    use crate::rt_core::broker::{Authority, BootId};
-    use crate::rt_core::ids::ArmId;
-    use crate::rt_core::mailbox::{TargetAuthority, TargetFrame, MAX_DOF};
-    use crate::rt_core::ops::CommitCtx;
-    use crate::supervisor::targets::servo_stream;
-    use crate::supervisor_lock::DriverSlot;
-
-    struct LaggingFeetechDriver {
-        q: Vec<f32>,
-        freeze_measured: bool,
-    }
-
-    impl BoundedTxExt for LaggingFeetechDriver {
-        fn last_target_tx_sent_mask(&self) -> u64 {
-            (1u64 << self.q.len()) - 1
-        }
-    }
-
-    impl RtDriverExt for LaggingFeetechDriver {
-        fn rt_io_bounds(&self) -> RtIoBounds {
-            RtIoBounds {
-                unit: IoUnit::SerialTransaction,
-                max_tx_per_release: 16,
-                max_rx_per_release: 16,
-                worst_unit_time: Duration::from_micros(500),
-                axis_watchdog: None,
-                stall_limit: Duration::from_millis(50),
-                evidence_reads_required: 1,
-                exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
-            }
-        }
-        fn begin_release(&mut self, _io: ReleaseIo) {}
-        fn supports_feetech_release_schedule(&self) -> bool { true }
-        fn end_release(&mut self) -> ReleaseIoUsed {
-            ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
-        }
-        fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
-            let n = self.q.len().min(out.len());
-            out[..n].fill(TorqueEvidence::UNKNOWN);
-            n
-        }
-        fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
-            Ok(StopOutput::Sent { mask: (1u64 << hold.len()) - 1 })
-        }
-    }
-
-    impl ArmDriver for LaggingFeetechDriver {
-        fn capabilities(&self) -> DriverCapabilities {
-            DriverCapabilities {
-                temperature_feedback: true,
-                load_feedback: false,
-                torque_feedback: false,
-                velocity_feedback: true,
-                torque_feedforward: false,
-                enable_feedback: true,
-            }
-        }
-        fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
-        fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
-        fn rt_ext(&self) -> Option<&dyn RtDriverExt> { Some(self) }
-        fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> { Some(self) }
-        fn enable_state(&self) -> EnableState { EnableState::Enabled }
-        fn is_feedback_valid(&self) -> bool { true }
-        fn is_enabled(&self) -> bool { true }
-        fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::ZERO); self.q.len()] }
-        fn feedback_receive_instants(&self) -> Vec<Option<Instant>> { vec![Some(Instant::now()); self.q.len()] }
-        fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-            Ok(self.q.iter().map(|&position| JointState {
-                position, velocity: 0.0, torque: 0.0, temperature: 30.0,
-            }).collect())
-        }
-        fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
-            if !self.freeze_measured {
-                for (i, t) in targets.iter().enumerate() {
-                    if i < self.q.len() { self.q[i] = t.position; }
-                }
-            }
-            Ok(())
-        }
-        fn set_torque(&mut self, _enabled: bool) -> Result<(), ArmDriverError> { Ok(()) }
-    }
-
-    fn setup_so101(max_jerk: Option<f32>, freeze_measured: bool) -> SupervisorInner {
-        let mut cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
-        cfg.max_jerk = max_jerk;
-        let dof = cfg.dof;
-        let drv = LaggingFeetechDriver { q: vec![0.0; dof], freeze_measured };
-        let mut core = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-        core.rt_executor_owned = true;
-        core.lease_enabled = false;
-        core.tick(0.02);
-        let raw_drv = core.driver.take().unwrap().into_driver_recover_for_safe_hold();
-        core.driver = Some(DriverSlot::exclusive(raw_drv));
-        core.is_torqued = true;
-        core.torque_intent = TorqueIntent::On;
-        core.safety.set_torque(true).unwrap();
-        core.commanded_positions.fill(0.0);
-        core.measured_positions.fill(0.0);
-        core.target_positions.fill(0.0);
-        core.prewarm_rt_buffers();
-        core.prewarm_observation_slots();
-        core.bump_motion_config_revision();
-        core.core.authorize_stream(TargetAuthority {
-            stream: Some(servo_stream(0)),
-            ..TargetAuthority::default()
-        });
-        core
-    }
-
-    fn tick_idx(core: &mut SupervisorInner, index: u64) {
-        let now = Instant::now();
-        core.testing_tick_feetech_release(
-            ReleaseSchedule { index, scheduled_at: now, cutoff: now + Duration::from_millis(18) },
-            &mut Instant::now,
-        );
-    }
-
-    fn install(core: &mut SupervisorInner, armed: u64, seq: u32, q0: f32) {
-        let kin_hash = core.core.hub().kin_model().active_kin_hash();
-        let now = Instant::now();
-        let mut q = [0.0f32; MAX_DOF];
-        q[0] = q0;
-        let frame = TargetFrame {
-            arm: ArmId::LOCAL,
-            boot: BootId(1),
-            stream: servo_stream(0),
-            seq: u64::from(seq),
-            authority: Authority {
-                lease_generation: 0,
-                epoch: core.safety.epoch_id(),
-                stop_generation: 0,
-                config_revision: core.workspace_revision,
-                parent_generation: 0,
-            },
-            policy_generation: 0,
-            input_at: now,
-            vision_at: None,
-            vision_frame_id: None,
-            deadline: now + Duration::from_secs(1),
-            dof: core.config.dof as u8,
-            q,
-            replaceable: true,
-            kin_hash,
-            jog_armed: armed,
-            jog_seq: seq,
-        };
-        let ctx = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 0 };
-        assert_eq!(core.consume_target_frame(&frame, &ctx), Ok(()));
-    }
-
-    #[test]
-    fn so_arm101_40ms_jog_steps_respect_lead_cap_and_jerk_limit() {
-        // 1. Lead cap check (measured held at 0.0, target = 0.30 > servo_max_lead_rad = 0.20):
-        //    40 ms even steps must converge smoothly up to meas + lead without exceeding lead cap
-        //    or tripping feetech_step_within_limits, while odd slots stay stationary.
-        let mut core = setup_so101(None, true);
-        let lead = core.config.servo_max_lead_rad;
-        let armed = core.current_observation().jog_gen;
-        tick_idx(&mut core, 0);
-        install(&mut core, armed, 1, 0.30);
-        for k in 1..=12u64 {
-            let even = k * 2;
-            tick_idx(&mut core, even);
-            let q_even = core.commanded_positions[0];
-            assert!(core.safety.state().is_operational());
-            assert!(
-                q_even <= lead + 1e-4,
-                "40 ms step {k} exceeded lead cap: q={q_even} > lead={lead}"
-            );
-            let echo_even = core.current_observation().jog_echo.expect("paid even echo");
-            assert_eq!(echo_even.driven_seq, 1);
-            assert!(!echo_even.driven_reached, "lead-capped step must report driven_reached=false");
-            tick_idx(&mut core, even + 1);
-            assert_eq!(core.commanded_positions[0], q_even, "odd slot must not step");
-        }
-        assert!(core.commanded_positions[0] > 0.15, "lead-capped jog must advance toward lead cap");
-
-        // 2. Jerk limit check (max_jerk = 50 rad/s^3 on SO-ARM101 at 40 ms served interval):
-        //    ramp-up acceleration increments stay within jerk * SERVED_INTERVAL, braking overrides
-        //    comfort jerk to stay inside the stopping envelope (same contract as 20 ms), and
-        //    every 40 ms step passes feetech_step_within_limits without overshooting or faulting.
-        let mut core_j = setup_so101(Some(50.0), false);
-        let armed_j = core_j.current_observation().jog_gen;
-        tick_idx(&mut core_j, 0);
-        install(&mut core_j, armed_j, 1, 0.25);
-        let max_da = 50.0 * SERVED_INTERVAL as f32;
-        let max_a = core_j.config.limits[0].max_acceleration;
-        let mut prev_a = 0.0f32;
-        let mut saw_jerk_ramp = false;
-        for k in 1..=12u64 {
-            let even = k * 2;
-            let prev_q = core_j.commanded_positions[0];
-            tick_idx(&mut core_j, even);
-            assert!(core_j.safety.state().is_operational());
-            let a = core_j.commanded_accelerations[0];
-            assert!(
-                a.abs() <= max_a + 1e-3,
-                "40 ms step {k} accel exceeded max_acceleration: a={a}, max_a={max_a}"
-            );
-            if a > prev_a {
-                assert!(
-                    a - prev_a <= max_da + 1e-3,
-                    "40 ms step {k} ramp-up jerk exceeded bound: prev_a={prev_a}, a={a}"
-                );
-                saw_jerk_ramp = true;
-            }
-            assert!(core_j.commanded_positions[0] >= prev_q - 1e-6);
-            assert!(
-                core_j.commanded_positions[0] <= 0.25 + 1e-4,
-                "40 ms step {k} overshot target: q={}",
-                core_j.commanded_positions[0]
-            );
-            prev_a = a;
-            let q_even = core_j.commanded_positions[0];
-            tick_idx(&mut core_j, even + 1);
-            assert_eq!(core_j.commanded_positions[0], q_even);
-        }
-        assert!(saw_jerk_ramp, "expected jerk-limited ramp-up at 40 ms served interval");
-        assert!(core_j.commanded_positions[0] > 0.24, "jerk-limited 40 ms jog must converge to target");
     }
 }

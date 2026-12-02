@@ -444,9 +444,7 @@ impl SupervisorInner {
             #[cfg(any(test, feature = "testing"))]
             terminal_capture_test_hook: None,
             safety_log_ring_dropped: 0,
-            before_publish_hook: None,
-            #[cfg(any(test, feature = "testing"))]
-            after_obs_fill_hook: None,
+            publish_hooks: observation::PublishTestHooks::default(),
             tx_joint_no_progress_ticks: vec![0; dof],
             tx_joint_no_progress_since: vec![None; dof],
             hold_tx_no_progress_ticks: vec![0; dof.saturating_mul(2)],

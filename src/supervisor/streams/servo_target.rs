@@ -28,10 +28,6 @@ pub(crate) struct JogTargetState {
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
     pub(crate) active_inactivity: Option<(u64, Instant)>,
     pub(crate) echo: Option<crate::model::JogEcho>,
-    /// Deferred scheduled-Feetech gripper hold `(joint_idx, hold_pos)` armed on odd (non-write)
-    /// slots or stepped cleanly on even write slots so `commanded_positions` stays paired with
-    /// the accepted bus write and `jog_echo`.
-    pub(crate) pending_feetech_gripper_hold: Option<(usize, f32)>,
 }
 
 impl Default for JogTargetState {
@@ -49,7 +45,6 @@ impl Default for JogTargetState {
             gripper_armed: 0,
             active_inactivity: None,
             echo: None,
-            pending_feetech_gripper_hold: None,
         }
     }
 }
@@ -260,7 +255,6 @@ impl SupervisorInner {
         self.jog_rt.target_armed = 0;
         self.jog_rt.target_seq = 0;
         self.jog_rt.target_lease_gen = 0;
-        self.clear_feetech_baseline_settled_ticks();
         if let Some(v) = self.servo_target.take() {
             self.bump_motion_generation();
             // the spare is empty (capacity 0) while a target holds the buffer: nothing is freed
@@ -273,7 +267,6 @@ impl SupervisorInner {
         if !self.has_tagged_servo_intent() {
             self.servo_target = None;
             self.jog_rt.active_inactivity = None;
-            self.clear_feetech_baseline_settled_ticks();
         } else {
             self.release_servo_target();
         }
@@ -306,7 +299,6 @@ impl SupervisorInner {
         if jog_armed == 0 {
             self.jog_rt.active_inactivity = None;
         }
-        self.clear_feetech_baseline_settled_ticks();
         self.servo_target_kin_hash = kin_hash;
         self.jog_rt.target_armed = jog_armed;
         self.jog_rt.target_seq = jog_seq;
