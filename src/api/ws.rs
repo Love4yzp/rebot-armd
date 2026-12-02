@@ -1811,7 +1811,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     if let Some((evicted_conn, evicted_gen)) = evicted_notify {
                         lease::notify_evicted(&evicted_conn, evicted_gen);
                     }
-                    if let Some(response) = response {
+                    if let Some(mut response) = response {
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                         if response.get("type").and_then(Value::as_str) == Some("lease_granted") {
                             if let Some(g) = response.get("generation").and_then(Value::as_u64) {
                                 streaming_servo.lease_granted(g);
@@ -1853,8 +1854,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             ) else {
                                 let req_id_val = value.get("request_id").unwrap_or(&Value::Null);
                                 let epoch_id = lease::current_reject_epoch(&recv_supervisor).await;
-                                let response =
+                                let mut response =
                                     lease::format_command_lease_lost(req_id_val, epoch_id);
+                                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                                 if !worker_writer.send_ordinary_control(response).await {
                                     break;
                                 }
@@ -1871,7 +1873,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     let operator = ws_auth.operator_grant();
                     #[cfg(any(test, feature = "testing"))]
                     maybe_pause_worker_before_lock(&recv_connection).await;
-                    let response = handler(dispatch::CommandAsyncCtx {
+                    let mut response = handler(dispatch::CommandAsyncCtx {
                         supervisor: &recv_supervisor,
                         value: &value,
                         stamp,
@@ -1882,6 +1884,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         last_ordinary_request: &mut last_ordinary_request,
                     })
                     .await;
+                    servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                     if !worker_writer.send_ordinary_control(response).await {
                         break;
                     }
@@ -1902,7 +1905,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     if request_id.is_none()
                         || last_ordinary_request.is_some_and(|last| request_id.unwrap() <= last)
                     {
-                        let reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                        let mut reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                         if !worker_writer.send_ordinary_control(reply).await {
                             break;
                         }
@@ -1917,6 +1921,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             .map_or_else(|_| recv_supervisor.estop_epoch(), |s| s.obs.epoch_id);
                         let mut reply = rejection(error, "command_reject", reject_epoch);
                         reply["request_id"] = value["request_id"].clone();
+                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                         if !worker_writer.send_ordinary_control(reply).await {
                             break;
                         }
@@ -1990,7 +1995,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 )
                                 .await
                                 {
-                                    if let Some(reply) = opt_reply {
+                                    if let Some(mut reply) = opt_reply {
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2046,10 +2052,11 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 if let Some(action_disp) = motion_or_action {
                                     match action_disp {
                                         actions::ExecutorActionDispatch::Reply {
-                                            reply,
+                                            mut reply,
                                             gate,
                                             ack_guard,
                                         } => {
+                                            servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                             if matches!(
                                                 reply.get("type").and_then(Value::as_str),
                                                 Some("command_ack" | "preset_ack")
@@ -2129,7 +2136,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                 )
                                 .await
                                 {
-                                    if let Some(reply) = opt_reply {
+                                    if let Some(mut reply) = opt_reply {
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2147,7 +2155,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                         || last_ordinary_request
                                             .is_some_and(|last| request_id.unwrap() <= last)
                                     {
-                                        let reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                                        let mut reply = json!({"type":"command_reject", "request_id":value.get("request_id"), "status":400, "code":"INVALID_COMMAND", "message":"request_id must be present and strictly increase", "error":"INVALID_COMMAND"});
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2168,6 +2177,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                         let mut reply =
                                             rejection(error, "command_reject", reject_epoch);
                                         reply["request_id"] = value["request_id"].clone();
+                                        servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                                         if !worker_writer.send_ordinary_control(reply).await {
                                             break;
                                         }
@@ -2382,13 +2392,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // enqueue it onto `ordinary_tx` while `reply_gate_guard` stays active so any terminal
             // caused by this command cannot overtake its ACK on the wire.
             response = lock1_reply.map(|r| {
-                r.into_value(
+                let mut reply = r.into_value(
                     raw_kind,
                     frame_kind,
                     &value,
                     #[cfg(feature = "policy-runtime")]
                     &pending_policy_loads,
-                )
+                );
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
+                reply
             });
             if evicted_notify.is_none()
                 && response
@@ -2573,7 +2585,8 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 }
             }
             // Control replies are never silently dropped: saturation closes the connection with an error.
-            if let Some(response) = response {
+            if let Some(mut response) = response {
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut response);
                 if response.get("type").and_then(Value::as_str) == Some("lease_granted") {
                     #[cfg(any(test, feature = "testing"))]
                     {

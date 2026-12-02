@@ -1281,11 +1281,18 @@ fn non_jog_static_load_refusal_advances_retained_jog_gen() {
 /// (d) valid `seq: 7` under SAFE-HOLD / `INTERNAL_FAULT`
 /// (e) valid `seq: 8` under `BACKLOG_FULL`
 /// (f) missing `seq` under `BACKLOG_FULL`
+/// (g) non-servo command (`/api/v1/safety/clear_fault`) lease rejection carrying top-level `jog.armed`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_reject_of_parseable_armed_is_tagged() {
     let mut rig = WsJogRig::default_dm().await;
     let q = rig.pose_offset(0.04);
     let mut failures: Vec<String> = Vec::new();
+    let mut check_tag = |name: &str, reply: &Value, armed: u64, seq: Option<u32>| {
+        let want = json!({ "armed": armed, "seq": seq });
+        if reply["jog"] != want {
+            failures.push(format!("{name}: expected reply.jog={want}, got {}", reply["jog"]));
+        }
+    };
 
     // Cases (a), (b), (c): invalid/missing `jog.seq` at WS ingress.
     let ingress_cases: [(&str, Option<Value>); 3] = [
@@ -1311,10 +1318,7 @@ async fn every_reject_of_parseable_armed_is_tagged() {
         )
         .await;
         assert_eq!(reply["reason"], "invalid_jog", "{name}: {reply}");
-        let want = json!({ "armed": armed, "seq": Value::Null });
-        if reply["jog"] != want {
-            failures.push(format!("{name}: expected reply.jog={want}, got {}", reply["jog"]));
-        }
+        check_tag(name, &reply, armed, None);
         wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen > armed).await;
     }
 
@@ -1351,13 +1355,7 @@ async fn every_reject_of_parseable_armed_is_tagged() {
         )
         .await;
         assert_eq!(reply_e["code"], "BACKLOG_FULL", "e_backlog_valid_seq: {reply_e}");
-        let want_e = json!({ "armed": armed_e, "seq": 8 });
-        if reply_e["jog"] != want_e {
-            failures.push(format!(
-                "e_backlog_valid_seq: expected reply.jog={want_e}, got {}",
-                reply_e["jog"]
-            ));
-        }
+        check_tag("e_backlog_valid_seq", &reply_e, armed_e, Some(8));
 
         // (f) missing `seq` under `BACKLOG_FULL`
         let armed_f = rig.latest().obs.jog_gen;
@@ -1373,13 +1371,7 @@ async fn every_reject_of_parseable_armed_is_tagged() {
         )
         .await;
         assert_eq!(reply_f["code"], "BACKLOG_FULL", "f_backlog_missing_seq: {reply_f}");
-        let want_f = json!({ "armed": armed_f, "seq": Value::Null });
-        if reply_f["jog"] != want_f {
-            failures.push(format!(
-                "f_backlog_missing_seq: expected reply.jog={want_f}, got {}",
-                reply_f["jog"]
-            ));
-        }
+        check_tag("f_backlog_missing_seq", &reply_f, armed_f, None);
 
         drop(guard);
         let (mut saw_blocker, mut saw_last) = (false, false);
@@ -1394,6 +1386,24 @@ async fn every_reject_of_parseable_armed_is_tagged() {
             }
         }
         assert!(saw_blocker && saw_last, "ordinary queue must drain cleanly");
+    }
+
+    // Case (g): non-servo `/api/v1/safety/clear_fault` lease rejection carrying top-level `jog.armed`.
+    for (name, seq_in, seq_want) in [("g_non_servo_seq9", 9u64, Some(9)), ("g_non_servo_seq0", 0u64, None)] {
+        let s = rig.latest();
+        let (armed_g, ep) = (s.obs.jog_gen, s.obs.epoch_id);
+        let reply_g = ws_reply(
+            &mut rig.ws,
+            json!({
+                "type": "command", "request_id": next_req(), "generation": 999_999u64, "epoch_id": ep,
+                "path": "/api/v1/safety/clear_fault", "body": {},
+                "jog": { "armed": armed_g, "seq": seq_in },
+            }),
+            &["command_reject"],
+        )
+        .await;
+        assert_eq!(reply_g["code"], "LEASE_LOST", "{name}: {reply_g}");
+        check_tag(name, &reply_g, armed_g, seq_want);
     }
 
     // Case (d): valid `seq: 7` under SAFE-HOLD / `INTERNAL_FAULT`.
@@ -1415,13 +1425,7 @@ async fn every_reject_of_parseable_armed_is_tagged() {
         )
         .await;
         assert_eq!(reply_d["code"], "INTERNAL_FAULT", "d_safe_hold_valid_seq: {reply_d}");
-        let want_d = json!({ "armed": armed_d, "seq": 7 });
-        if reply_d["jog"] != want_d {
-            failures.push(format!(
-                "d_safe_hold_valid_seq: expected reply.jog={want_d}, got {}",
-                reply_d["jog"]
-            ));
-        }
+        check_tag("d_safe_hold_valid_seq", &reply_d, armed_d, Some(7));
     }
 
     rig.shutdown().await;

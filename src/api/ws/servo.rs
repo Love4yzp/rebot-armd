@@ -96,6 +96,29 @@ pub(super) fn attach_jog_reply_tag(reply: &mut Value, tag: JogReplyTag) {
     reply["jog"] = json!({"armed": tag.armed, "seq": tag.seq});
 }
 
+/// Attaches `JogReplyTag` to non-servo WS rejection replies without requesting an off-RT abort
+/// (e.g., unauthorized or wrong-generation requests must not abort the active lease holder).
+pub(super) fn tag_ws_reject_if_needed(tag: Option<JogReplyTag>, reply: &mut Value) {
+    let Some(tag) = tag else { return };
+    if reply.get("jog").is_some() {
+        return;
+    }
+    let ty = reply.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_reject = matches!(
+        ty,
+        "servo_reject"
+            | "command_reject"
+            | "preset_reject"
+            | "lease_lost"
+            | "lease_rejected"
+            | "epoch_sync"
+    ) || (ty == "lease_released"
+        && reply.get("success").and_then(Value::as_bool) == Some(false));
+    if is_reject {
+        attach_jog_reply_tag(reply, tag);
+    }
+}
+
 /// Tags a WS refusal reply with `JogReplyTag` and publishes a snapshot-gated off-RT abort intent.
 pub(super) fn apply_ws_jog_reject(
     supervisor: &ArmSupervisor,
