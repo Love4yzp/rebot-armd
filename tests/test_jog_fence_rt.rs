@@ -1,23 +1,31 @@
 //! RT / mailbox / property / observation tests for the `jog_gen` gesture fence
 //! (wasm-jog-spec §2.1, §3.3, §5 A6: T4, T5, T6, T10, T14, T15).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use armd::driver::ext::BoundedTxExt;
+use armd::driver::rt_contract::{
+    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
+    RtIoBounds, StopOutput, TorqueEvidence,
+};
 use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
 use armd::model::{ArmConfig, ArmObservation, JointState, KeepoutBox, MotionLimitReason};
+use armd::motion::CapRamp;
 use armd::power::predict_static_holding_current_a;
 use armd::rt_core::broker::{Authority, BootId, Broker, Capacities};
 use armd::rt_core::config_iface::ConfigDomain;
 use armd::rt_core::ids::ArmId;
 use armd::rt_core::jog_fence::{JogCauseCode, JogFence};
-use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetFrame, MAX_DOF};
+use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetAuthority, TargetFrame, MAX_DOF};
 use armd::rt_core::ops::{CommitCtx, PlanSlot, ReleaseFixture};
 use armd::rt_core::urgent::StopRequests;
 use armd::supervisor::targets::{
-    policy_stream, servo_stream, PolicyStamp, PolicyTarget, ServoStream, TargetPort,
+    policy_stream, servo_stream, PolicyStamp, PolicyTarget, ServoMessage, ServoStream, TargetPort,
 };
-use armd::SupervisorInner;
+use armd::supervisor_lock::DriverSlot;
+use armd::{SupervisorInner, TorqueIntent};
 
 const CONN: &str = "connection:1";
 const BOOT: BootId = BootId(0xB101);
@@ -947,7 +955,7 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
 
 /// T14 (RT): Inactivity deadline cap with injected delay between RT TTL check and `servo_slice_rt`.
 /// When `frame.deadline` is `ctx_now + 20ms` (receipt ~180ms before TTL check) and an injected
-/// delay elapses before `servo_slice_rt`, `servo_target_inactivity_deadline` is capped at
+/// delay elapses before `servo_slice_rt`, `jog_rt.active_inactivity` is capped at
 /// `frame.deadline + 200ms` (strictly earlier than `now + 200ms`), releasing the target and
 /// advancing `jog_gen` (`MOTION_TIMEOUT`) once past that capped deadline.
 #[test]
@@ -1162,4 +1170,485 @@ fn t15_mailbox_coalesce_busy_stale_replace_and_non_jog_supersede() {
     // Subsequent jog frame naming the old `armed_cur` is refused `JOG_ENDED`.
     let stale_jog = r.build_jog_frame(&q_jog, armed_cur, 2, now, now + Duration::from_secs(1));
     assert_eq!(r.consume_at(&stale_jog, now), Err("JOG_ENDED"));
+}
+
+/// Major 2: An aborted jog gesture's retained gripper target is fenced BEFORE `tick_gripper_stall`
+/// runs, so zero jaw movement occurs on the next tick after abort.
+#[test]
+fn aborted_jog_gripper_target_is_fenced_before_tick_gripper_stall() {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 600_000,
+        ..ArmConfig::rebot_dm()
+    };
+    let mut r = RtJogRig::new(cfg, None, Some(&INSPECT));
+    let g = r.fx.core.config.gripper_index().unwrap();
+    let (jaw_mid, dir) = {
+        let gp = r.fx.core.config.gripper_policy.as_mut().unwrap();
+        gp.max_close_torque_nm = Some(0.5);
+        ((gp.open_rad + gp.closed_rad) * 0.5, (gp.closed_rad - gp.open_rad).signum())
+    };
+    r.fx.core.commanded_positions[g] = jaw_mid;
+    r.fx.core.measured_positions[g] = jaw_mid;
+    r.fx.core.target_positions[g] = jaw_mid;
+    let jaw0 = jaw_mid;
+    let armed = r.jog_snapshot().0;
+    let now = r.fx.now();
+
+    let mut q = r.fx.core.commanded_positions.clone();
+    let lim = &r.fx.core.config.limits[g];
+    q[g] = (jaw0 + 0.2 * dir).clamp(lim.min_position, lim.max_position);
+    let frame = r.build_jog_frame(&q, armed, 1, now, now + Duration::from_secs(1));
+    assert_eq!(r.consume_at(&frame, now), Ok(()));
+
+    // Settle the arm target while leaving the force-cap gripper ramp regulating on the tagged jaw.
+    r.fx.core.gripper_stream_lease = Some(r.gen);
+    r.fx.core.gripper_stream_target = Some(q[g]);
+    r.fx.core.gripper_stalled = true;
+    r.fx.core.gripper_force_capped = true;
+    r.fx.core.gripper_stall_sign = dir;
+    r.fx.core.gripper_cap_ramp = Some(CapRamp::from_trip(0.7, 0.1));
+
+    // While still armed, one tick regulates the jaw forward.
+    r.fx.core.tick_control(0.02);
+    let jaw_after_armed = r.fx.core.commanded_positions[g];
+    assert!(
+        (jaw_after_armed - jaw0) * dir > 0.0,
+        "armed jog gripper ramp must regulate jaw before abort"
+    );
+
+    // Abort the jog gesture; on the very next tick, `fence_jog_targets_rt()` runs BEFORE
+    // `tick_gripper_stall`, so `gripper_stream_target` is cleared and the jaw moves 0 rad.
+    assert_eq!(r.fence().abort(armed, JogCauseCode::Stop), Ok(armed + 1));
+    r.fx.core.tick_control(0.02);
+    assert!(
+        r.fx.core.gripper_stream_target.is_none(),
+        "aborted jog gripper target must be cleared before tick_gripper_stall"
+    );
+    assert_eq!(
+        r.fx.core.commanded_positions[g], jaw_after_armed,
+        "zero jaw movement allowed after jog abort"
+    );
+}
+
+/// Major 3: A zero-change jog target settles after 2 ticks (`servo_target == None`, `jog_gen`
+/// unchanged), yet gesture-level inactivity tracking survives settle and advances `jog_gen`
+/// with `MOTION_TIMEOUT` once past `frame.deadline + 200ms`.
+#[test]
+fn settled_zero_change_jog_still_times_out_after_capped_inactivity_deadline() {
+    let mut r = RtJogRig::default_dm();
+    let armed = r.jog_snapshot().0;
+
+    // Receipt ~100ms in the past with `frame.deadline = real_now - 100ms` ->
+    // capped inactivity deadline = `frame.deadline + 200ms = real_now + 100ms`.
+    let real_now = Instant::now();
+    let ctx_now = real_now - Duration::from_millis(120);
+    let frame_deadline = ctx_now + Duration::from_millis(20);
+    let capped_deadline = frame_deadline + Duration::from_millis(200);
+
+    let q_same = r.fx.core.commanded_positions.clone();
+    let frame = r.build_jog_frame(&q_same, armed, 1, ctx_now, frame_deadline);
+    assert_eq!(r.consume_at(&frame, ctx_now), Ok(()));
+    assert!(r.fx.core.servo_target.is_some());
+
+    // 2 ticks settle the zero-change target (`servo_target == None`) without ending `jog_gen`.
+    r.fx.core.tick_control(0.02);
+    r.fx.core.tick_control(0.02);
+    assert!(
+        r.fx.core.servo_target.is_none(),
+        "zero-change jog target must settle after 2 ticks"
+    );
+    assert_eq!(
+        r.jog_snapshot().0,
+        armed,
+        "settling a single target must not prematurely advance jog_gen"
+    );
+    let obs_settled = r.fill_obs(0.04);
+    assert_eq!(
+        obs_settled.jog_echo.map(|e| (e.armed, e.driven_seq, e.driven_reached)),
+        Some((armed, 1, true))
+    );
+
+    // Wait just past `frame.deadline + 200ms` with no further frames; next tick fires MOTION_TIMEOUT.
+    while Instant::now() <= capped_deadline + Duration::from_millis(2) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    r.fx.core.tick_control(0.02);
+    assert_eq!(
+        r.jog_snapshot(),
+        (armed + 1, JogCauseCode::MotionTimeout),
+        "settled zero-change jog must still time out past gesture inactivity deadline"
+    );
+}
+
+/// Minimal scheduled Feetech driver whose `last_target_tx_sent_mask()` is test-controlled.
+struct MockFeetechTxDriver {
+    q: Arc<Mutex<Vec<f32>>>,
+    sent_mask: Arc<AtomicU64>,
+}
+
+impl BoundedTxExt for MockFeetechTxDriver {
+    fn last_target_tx_sent_mask(&self) -> u64 {
+        self.sent_mask.load(Ordering::Acquire)
+    }
+}
+
+impl RtDriverExt for MockFeetechTxDriver {
+    fn rt_io_bounds(&self) -> RtIoBounds {
+        RtIoBounds {
+            unit: IoUnit::SerialTransaction,
+            max_tx_per_release: 16,
+            max_rx_per_release: 16,
+            worst_unit_time: Duration::from_micros(500),
+            axis_watchdog: None,
+            stall_limit: Duration::from_millis(50),
+            evidence_reads_required: 1,
+            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
+        }
+    }
+    fn begin_release(&mut self, _io: ReleaseIo) {}
+    fn supports_feetech_release_schedule(&self) -> bool { true }
+    fn end_release(&mut self) -> ReleaseIoUsed {
+        ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+    }
+    fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
+        let n = self.q.lock().unwrap().len().min(out.len());
+        out[..n].fill(TorqueEvidence::UNKNOWN);
+        n
+    }
+    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
+        let mask = (1u64 << hold.len()) - 1;
+        Ok(StopOutput::Sent { mask })
+    }
+}
+
+impl ArmDriver for MockFeetechTxDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            temperature_feedback: true,
+            load_feedback: false,
+            torque_feedback: false,
+            velocity_feedback: true,
+            torque_feedforward: false,
+            enable_feedback: true,
+        }
+    }
+    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
+    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
+    fn rt_ext(&self) -> Option<&dyn RtDriverExt> { Some(self) }
+    fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> { Some(self) }
+    fn enable_state(&self) -> EnableState { EnableState::Enabled }
+    fn is_feedback_valid(&self) -> bool { true }
+    fn is_enabled(&self) -> bool { true }
+    fn feedback_ages(&self) -> Vec<Option<Duration>> {
+        vec![Some(Duration::ZERO); self.q.lock().unwrap().len()]
+    }
+    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
+        vec![Some(Instant::now()); self.q.lock().unwrap().len()]
+    }
+    fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+        Ok(self.q.lock().unwrap().iter().map(|&position| JointState {
+            position,
+            velocity: 0.0,
+            torque: 0.0,
+            temperature: 30.0,
+        }).collect())
+    }
+    fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
+        let mask = self.sent_mask.load(Ordering::Acquire);
+        let mut q = self.q.lock().unwrap();
+        for (i, t) in targets.iter().enumerate() {
+            if i < q.len() && (mask & (1u64 << i)) != 0 {
+                q[i] = t.position;
+            }
+        }
+        Ok(())
+    }
+    fn set_torque(&mut self, _enabled: bool) -> Result<(), ArmDriverError> { Ok(()) }
+}
+
+/// Major 4: Scheduled Feetech `jog_echo` acceptance boundary:
+/// - Odd slot does NOT advance `jog_echo`.
+/// - Unpaid even slot restores `jog_echo` to the last paid `feetech_accepted_echo`.
+/// - Paid even slot commits `jog_echo`, which subsequent odd/unpaid slots preserve.
+#[test]
+fn scheduled_feetech_jog_echo_only_commits_on_paid_even_slot() {
+    let cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    let dof = cfg.dof;
+    let all_mask = (1u64 << dof) - 1;
+    let q_state = Arc::new(Mutex::new(vec![0.0f32; dof]));
+    let sent_mask = Arc::new(AtomicU64::new(all_mask));
+    let drv = MockFeetechTxDriver {
+        q: Arc::clone(&q_state),
+        sent_mask: Arc::clone(&sent_mask),
+    };
+
+    let mut core = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+    core.rt_executor_owned = true;
+    core.lease_enabled = false;
+    core.tick(0.02);
+    let raw_drv = core.driver.take().unwrap().into_driver_recover_for_safe_hold();
+    core.driver = Some(DriverSlot::exclusive(raw_drv));
+    core.is_torqued = true;
+    core.torque_intent = TorqueIntent::On;
+    core.safety.set_torque(true).unwrap();
+    core.commanded_positions.fill(0.0);
+    core.measured_positions.fill(0.0);
+    core.target_positions.fill(0.0);
+    core.prewarm_rt_buffers();
+    core.prewarm_observation_slots();
+    core.bump_motion_config_revision();
+    core.core.authorize_stream(TargetAuthority {
+        stream: Some(servo_stream(0)),
+        ..TargetAuthority::default()
+    });
+
+    let armed = core.core.hub().jog_fence().current();
+
+    let tick_slot = |c: &mut SupervisorInner, index: u64| {
+        let now = Instant::now();
+        let sched = ReleaseSchedule {
+            index,
+            scheduled_at: now,
+            cutoff: now + Duration::from_millis(18),
+        };
+        c.testing_tick_feetech_release(sched, &mut Instant::now);
+    };
+    let install_jog = |c: &mut SupervisorInner, q0: f32, jog_seq: u32| {
+        let kin_hash = c.core.hub().kin_model().active_kin_hash();
+        assert_ne!(kin_hash, 0);
+        let now = Instant::now();
+        let mut q = [0.0f32; MAX_DOF];
+        q[0] = q0;
+        let frame = TargetFrame {
+            arm: ArmId::LOCAL,
+            boot: BOOT,
+            stream: servo_stream(0),
+            seq: u64::from(jog_seq),
+            authority: Authority {
+                lease_generation: 0,
+                epoch: c.safety.epoch_id(),
+                stop_generation: 0,
+                config_revision: c.workspace_revision,
+                parent_generation: 0,
+            },
+            policy_generation: 0,
+            input_at: now,
+            vision_at: None,
+            vision_frame_id: None,
+            deadline: now + Duration::from_secs(1),
+            dof: dof as u8,
+            q,
+            replaceable: true,
+            kin_hash,
+            jog_armed: armed,
+            jog_seq,
+        };
+        let ctx = CommitCtx {
+            arm: ArmId::LOCAL,
+            boot: BOOT,
+            now,
+            stop_generation: 0,
+        };
+        assert_eq!(c.consume_target_frame(&frame, &ctx), Ok(()));
+    };
+
+    // Initialize Feetech baseline on idle even slot 0.
+    tick_slot(&mut core, 0);
+    assert!(core.current_observation().jog_echo.is_none());
+
+    // Install jog seq = 1.
+    install_jog(&mut core, 0.05, 1);
+
+    // Odd slot (index 1) must NOT advance jog_echo even if sent_mask == all_mask.
+    sent_mask.store(all_mask, Ordering::Release);
+    tick_slot(&mut core, 1);
+    assert!(
+        core.current_observation().jog_echo.is_none(),
+        "odd Feetech slot must not advance jog_echo"
+    );
+
+    // Unpaid even slot (index 2, sent_mask == 0) must restore jog_echo to None.
+    sent_mask.store(0, Ordering::Release);
+    tick_slot(&mut core, 2);
+    assert!(
+        core.current_observation().jog_echo.is_none(),
+        "unpaid even Feetech slot must restore jog_echo to last paid echo (None)"
+    );
+
+    // Paid even slot (index 4, sent_mask == all_mask) must commit seq = 1.
+    sent_mask.store(all_mask, Ordering::Release);
+    tick_slot(&mut core, 4);
+    assert_eq!(
+        core.current_observation().jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 1)),
+        "paid even Feetech slot must commit jog_echo"
+    );
+
+    // Install jog seq = 2.
+    install_jog(&mut core, 0.08, 2);
+
+    // Odd slot (index 5) must retain seq = 1 (not leak seq = 2).
+    sent_mask.store(all_mask, Ordering::Release);
+    tick_slot(&mut core, 5);
+    assert_eq!(
+        core.current_observation().jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 1)),
+        "odd Feetech slot must preserve last paid echo (seq 1)"
+    );
+
+    // Unpaid even slot (index 6, partial sent_mask) must restore seq = 1.
+    sent_mask.store(0b00_0111, Ordering::Release);
+    tick_slot(&mut core, 6);
+    assert_eq!(
+        core.current_observation().jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 1)),
+        "partial-tx unpaid even slot must restore jog_echo to last paid echo (seq 1)"
+    );
+
+    // Paid even slot (index 8) commits seq = 2.
+    sent_mask.store(all_mask, Ordering::Release);
+    tick_slot(&mut core, 8);
+    assert_eq!(
+        core.current_observation().jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 2)),
+        "paid even slot must commit jog_echo seq 2"
+    );
+}
+
+/// Major 8 + Minor 1 + un-leased abort guard:
+/// - Mailbox with unconsumed `jog_seq = 2` rejects `jog_seq = 1` and `jog_seq = 2` of the same
+///   `armed` with `Submitted::Busy`, leaving `jog_seq = 2` intact and consumed.
+/// - `TargetPort::submit_servo` reports `"a jog target is waiting to be applied"` when blocked by
+///   an active jog frame, and `"a policy target is waiting to be applied"` when blocked by policy.
+/// - An un-leased caller (`lease_generation == 0`) hitting refusal in `TargetPort::submit_servo`
+///   cannot abort an active lease holder's `jog_gen`.
+#[test]
+fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
+    let mut r = RtJogRig::default_dm();
+    let armed = r.jog_snapshot().0;
+    let now = r.fx.now();
+    let auth = r.authority();
+
+    // Minor 1 (jog pending): submit a jog frame through `TargetPort::submit_servo`, then submit
+    // a non-jog servo frame on the same port -> gets jog-specific `MOTION_BUSY` message.
+    let q2 = r.pose_offset(0.05);
+    let q1 = r.pose_offset(0.02);
+    let mut servo_stream_a = ServoStream::new();
+    servo_stream_a.lease_granted(r.gen);
+    let jog_msg = ServoMessage {
+        sequence_id: Some(10),
+        positions: &q2,
+        authority: auth,
+        received_at: now,
+        calibration_busy: false,
+        kin_hash: r.kin_hash(),
+        jog_armed: armed,
+        jog_seq: 1,
+    };
+    assert!(
+        r.port.submit_servo(&mut servo_stream_a, &jog_msg).is_none(),
+        "jog frame via TargetPort must be accepted"
+    );
+    let non_jog_msg = ServoMessage {
+        sequence_id: Some(11),
+        positions: &q1,
+        authority: auth,
+        received_at: now,
+        calibration_busy: false,
+        kin_hash: 0,
+        jog_armed: 0,
+        jog_seq: 0,
+    };
+    let busy_jog = r
+        .port
+        .submit_servo(&mut servo_stream_a, &non_jog_msg)
+        .expect("must return MOTION_BUSY");
+    assert_eq!(busy_jog["code"], "MOTION_BUSY", "{busy_jog}");
+    assert_eq!(
+        busy_jog["message"], "a jog target is waiting to be applied",
+        "{busy_jog}"
+    );
+    // Drain the pending jog frame.
+    let _ = r.fx.step();
+
+    // Minor 1 (policy pending): non-jog servo gets policy-specific Busy message.
+    let p_target = PolicyTarget {
+        action_id: 91,
+        stamp: PolicyStamp {
+            authority: auth,
+            authorization: 1,
+            max_input_age: Duration::from_secs(1),
+        },
+        targets: &q1,
+        input_at: now,
+        vision_at: None,
+        vision_frame_id: None,
+    };
+    assert_eq!(r.port.submit_policy(&p_target), Submitted::Accepted);
+    let non_jog_msg2 = ServoMessage {
+        sequence_id: Some(12),
+        ..non_jog_msg
+    };
+    let busy_pol = r
+        .port
+        .submit_servo(&mut servo_stream_a, &non_jog_msg2)
+        .expect("must return MOTION_BUSY");
+    assert_eq!(busy_pol["code"], "MOTION_BUSY", "{busy_pol}");
+    assert_eq!(
+        busy_pol["message"], "a policy target is waiting to be applied",
+        "{busy_pol}"
+    );
+    let _ = r.fx.step();
+
+    // Major 8: unconsumed `jog_seq = 2` rejects `jog_seq = 1` and duplicate `jog_seq = 2`
+    // via `TargetWriter::submit`, leaving `jog_seq = 2` intact and consumed.
+    r.next_seq = r.port.last_seq() + 10;
+    let f2 = r.build_jog_frame(&q2, armed, 2, now, now + Duration::from_secs(1));
+    let f1 = r.build_jog_frame(&q1, armed, 1, now, now + Duration::from_secs(1));
+    let f2_dup = r.build_jog_frame(&q1, armed, 2, now, now + Duration::from_secs(1));
+    assert_eq!(r.port.writer_mut().submit(f2), Submitted::Accepted);
+    assert_eq!(
+        r.port.writer_mut().submit(f1),
+        Submitted::Busy,
+        "older jog_seq = 1 must not overwrite unconsumed jog_seq = 2"
+    );
+    assert_eq!(
+        r.port.writer_mut().submit(f2_dup),
+        Submitted::Busy,
+        "duplicate jog_seq = 2 must not overwrite unconsumed jog_seq = 2"
+    );
+    let rep = r.fx.step();
+    assert_eq!(rep.target, Some((f2.seq, Ok(()))));
+    assert_eq!(
+        r.fill_obs(0.02).jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 2))
+    );
+
+    // Un-leased caller (`lease_generation == 0`) cannot abort an active lease holder's `jog_gen`.
+    let armed_active = r.jog_snapshot().0;
+    assert_eq!(r.fence().active_lease(), r.gen);
+    let mut unleased_stream = ServoStream::new();
+    let unleased_msg = ServoMessage {
+        sequence_id: None, // forces immediate `missing_sequence_id` refusal
+        positions: &q1,
+        authority: Authority {
+            lease_generation: 0,
+            ..auth
+        },
+        received_at: now,
+        calibration_busy: false,
+        kin_hash: r.kin_hash(),
+        jog_armed: armed_active,
+        jog_seq: 9,
+    };
+    let rej = r
+        .port
+        .submit_servo(&mut unleased_stream, &unleased_msg)
+        .expect("missing_sequence_id refusal");
+    assert_eq!(rej["reason"], "missing_sequence_id", "{rej}");
+    assert_eq!(
+        r.jog_snapshot().0,
+        armed_active,
+        "un-leased submit_servo refusal must never abort active lease holder's jog_gen"
+    );
 }

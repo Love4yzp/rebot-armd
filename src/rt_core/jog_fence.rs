@@ -391,4 +391,49 @@ mod tests {
         assert_eq!(fence.advance(JogCauseCode::Stop), 3);
         assert_eq!(fence.snapshot(), (3, JogCauseCode::Stop));
     }
+
+    #[test]
+    fn lease_bound_set_clear_and_abort_linearize_atomically() {
+        let fence = JogFence::new();
+        assert_eq!(fence.active_lease(), 0);
+
+        // set_lease(1) advances jog_gen and packs lease 1; repeat is a no-op.
+        assert_eq!(fence.set_lease(1), Some(2));
+        assert_eq!(fence.active_lease(), 1);
+        assert_eq!(fence.snapshot(), (2, JogCauseCode::Lease));
+        assert_eq!(fence.set_lease(1), None);
+        assert_eq!(fence.current(), 2);
+
+        // Preemption: set_lease(2) advances jog_gen and packs lease 2.
+        assert_eq!(fence.set_lease(2), Some(3));
+        assert_eq!(fence.active_lease(), 2);
+        assert_eq!(fence.snapshot(), (3, JogCauseCode::Lease));
+
+        // Major 1: late clear_lease_if(1) from displaced socket is a strict no-op.
+        assert_eq!(fence.clear_lease_if(1), None);
+        assert_eq!(fence.clear_lease_if(0), None);
+        assert_eq!(fence.active_lease(), 2);
+        assert_eq!(fence.snapshot(), (3, JogCauseCode::Lease));
+
+        // Blocker 1: abort_for_lease with stale lease (1) or un-leased (0) is a strict no-op.
+        assert_eq!(fence.abort_for_lease(1, 3, JogCauseCode::BacklogFull), Err(3));
+        assert_eq!(fence.abort_for_lease(0, 3, JogCauseCode::BacklogFull), Err(3));
+        assert_eq!(fence.active_lease(), 2);
+        assert_eq!(fence.snapshot(), (3, JogCauseCode::Lease));
+
+        // Active lease holder (2) aborting current gen (3) succeeds and preserves packed lease 2.
+        assert_eq!(fence.abort_for_lease(2, 3, JogCauseCode::BacklogFull), Ok(4));
+        assert_eq!(fence.active_lease(), 2);
+        assert_eq!(fence.snapshot(), (4, JogCauseCode::BacklogFull));
+
+        // Duplicate abort for old gen (3) is a no-op.
+        assert_eq!(fence.abort_for_lease(2, 3, JogCauseCode::ModelStale), Err(4));
+        assert_eq!(fence.snapshot(), (4, JogCauseCode::BacklogFull));
+
+        // Current lease holder disconnect clears lease and advances jog_gen with Lease cause.
+        assert_eq!(fence.clear_lease_if(2), Some(5));
+        assert_eq!(fence.active_lease(), 0);
+        assert_eq!(fence.snapshot(), (5, JogCauseCode::Lease));
+        assert_eq!(fence.clear_lease_if(2), None);
+    }
 }

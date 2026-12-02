@@ -857,3 +857,252 @@ async fn t14_ws_frames_and_stop_dropped_stays_unarmable_until_higher_gen() {
     wait_snap(&rig.sup, Duration::from_secs(2), |s| s.obs.jog_echo.is_some_and(|e| e.armed == new_armed && e.driven_seq == 1)).await;
     rig.shutdown().await;
 }
+
+/// Blocker 1 (WS): A displaced socket A (preempted by B while A's cached `reader_generation` is
+/// still non-zero) hitting `BACKLOG_FULL` with B's current `armed` MUST NOT abort B's `jog_gen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn displaced_socket_backlog_full_does_not_abort_new_lease_holder_jog() {
+    let mut rig = WsJogRig::start(dm_cfg(Some(0.20)), None, PersistTestHooks::default()).await;
+    let s0 = rig.latest();
+    let ep0 = s0.obs.epoch_id;
+
+    // 1. Park socket A's ordinary worker and fill A's bounded ordinary queue (cap = 64)
+    //    while A's `reader_generation` is still `rig.gen != 0`.
+    let (guard_a, _blocker_req) =
+        park_worker_on_noop_clear(&mut rig.ws, &rig.conn_id, rig.gen, ep0).await;
+    for _ in 0..64 {
+        send(
+            &mut rig.ws,
+            json!({
+                "type": "command", "request_id": next_req(), "generation": rig.gen,
+                "epoch_id": ep0, "path": "/api/v1/safety/clear_fault", "body": {}
+            }),
+        )
+        .await;
+    }
+
+    // 2. Socket B preempts the lease and starts a live jog gesture (`armed_b`).
+    let (mut ws_b, _) = connect_async(format!("ws://{}/api/v1/ws", rig.addr))
+        .await
+        .unwrap();
+    let granted = ws_reply(
+        &mut ws_b,
+        json!({"type": "acquire_lease", "client_id": "holder_b", "force": true}),
+        &["lease_granted"],
+    )
+    .await;
+    let gen_b = granted["generation"].as_u64().unwrap();
+    let s_b = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.owner.lease_generation == gen_b
+    })
+    .await;
+    let (armed_b, sg_b, ep_b) = (s_b.obs.jog_gen, s_b.obs.stop_generation, s_b.obs.epoch_id);
+    let q_b1 = rig.pose_offset(0.05);
+    send(
+        &mut ws_b,
+        json!({
+            "type": "servo", "generation": gen_b, "epoch_id": ep_b, "sequence_id": next_seq(),
+            "model_rev": rig.model_rev,
+            "jog": { "armed": armed_b, "stop_generation": sg_b, "seq": 1 },
+            "positions": q_b1,
+        }),
+    )
+    .await;
+    wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs
+            .jog_echo
+            .is_some_and(|e| e.lease_generation == gen_b && e.armed == armed_b && e.driven_seq == 1)
+    })
+    .await;
+
+    // 3. Displaced socket A (whose reader still holds cached `rig.gen != 0`) overflows its queue
+    //    with a jog frame naming B's active `armed_b`. Reader returns BACKLOG_FULL to A, but
+    //    `abort_for_lease(rig.gen, armed_b, BacklogFull)` MUST be a no-op against B's lease `gen_b`.
+    send(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": rig.gen, "epoch_id": ep_b, "sequence_id": next_seq(),
+            "model_rev": rig.model_rev,
+            "jog": { "armed": armed_b, "stop_generation": sg_b, "seq": 99 },
+            "positions": q_b1,
+        }),
+    )
+    .await;
+    let bf = next_of(&mut rig.ws, &["servo_reject"]).await;
+    assert_eq!(
+        (bf["code"].as_str(), bf["reason"].as_str()),
+        (Some("BACKLOG_FULL"), Some("backlog_full")),
+        "{bf}"
+    );
+    assert_eq!(bf["jog"], json!({"armed": armed_b, "seq": 99}), "{bf}");
+
+    // 4. B's gesture is completely undisturbed: `jog_gen == armed_b` and seq 2 steps cleanly.
+    assert_eq!(
+        rig.sup.hub().jog_fence().current(),
+        armed_b,
+        "displaced socket BACKLOG_FULL must not abort new holder's jog_gen"
+    );
+    let q_b2 = rig.pose_offset(0.10);
+    let before = rig.latest().obs.commanded_positions[0];
+    send(
+        &mut ws_b,
+        json!({
+            "type": "servo", "generation": gen_b, "epoch_id": ep_b, "sequence_id": next_seq(),
+            "model_rev": rig.model_rev,
+            "jog": { "armed": armed_b, "stop_generation": sg_b, "seq": 2 },
+            "positions": q_b2,
+        }),
+    )
+    .await;
+    let echoed_b2 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs
+            .jog_echo
+            .is_some_and(|e| e.lease_generation == gen_b && e.armed == armed_b && e.driven_seq == 2)
+            && s.obs.commanded_positions[0] > before + 0.005
+    })
+    .await;
+    assert_eq!(echoed_b2.obs.jog_gen, armed_b);
+
+    drop(guard_a);
+    rig.shutdown().await;
+}
+
+/// Major 5 (WS): Malformed `jog.seq` (`0` and `u32::MAX + 1`) with valid `jog.armed` from the
+/// active lease holder gets `invalid_jog` AND advances `jog_gen` (`INVALID_JOG`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_jog_seq_zero_and_overflow_still_aborts_active_lease_gesture() {
+    let mut rig = WsJogRig::default_dm().await;
+    let q = rig.pose_offset(0.04);
+
+    // Case 1: `seq: 0`
+    let s1 = rig.latest();
+    let (armed1, sg1, ep1) = (s1.obs.jog_gen, s1.obs.stop_generation, s1.obs.epoch_id);
+    let rej_zero = ws_reply(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": rig.gen, "epoch_id": ep1, "sequence_id": next_seq(),
+            "model_rev": rig.model_rev,
+            "jog": { "armed": armed1, "stop_generation": sg1, "seq": 0 },
+            "positions": q,
+        }),
+        &["servo_reject"],
+    )
+    .await;
+    assert_eq!(rej_zero["reason"], "invalid_jog", "{rej_zero}");
+    let post1 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_gen == armed1 + 1
+    })
+    .await;
+    assert_eq!(post1.obs.jog_cause.code.as_str(), "INVALID_JOG");
+    assert_eq!(post1.obs.stop_generation, sg1);
+
+    // Case 2: `seq: u64::from(u32::MAX) + 1`
+    let armed2 = post1.obs.jog_gen;
+    let overflow_seq = u64::from(u32::MAX) + 1;
+    let rej_ovf = ws_reply(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": rig.gen, "epoch_id": ep1, "sequence_id": next_seq(),
+            "model_rev": rig.model_rev,
+            "jog": { "armed": armed2, "stop_generation": sg1, "seq": overflow_seq },
+            "positions": q,
+        }),
+        &["servo_reject"],
+    )
+    .await;
+    assert_eq!(rej_ovf["reason"], "invalid_jog", "{rej_ovf}");
+    let post2 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_gen == armed2 + 1
+    })
+    .await;
+    assert_eq!(post2.obs.jog_cause.code.as_str(), "INVALID_JOG");
+    assert_eq!(post2.obs.stop_generation, sg1);
+
+    rig.shutdown().await;
+}
+
+/// Major 6 (WS): SAFE-HOLD / internal-fault refusal of a jog frame attaches `jog: { armed, seq }`
+/// and aborts the active lease holder's `jog_gen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn safe_hold_and_internal_fault_refusal_tags_jog_and_aborts_active_lease() {
+    let mut rig = WsJogRig::default_dm().await;
+    let s0 = rig.latest();
+    let (armed0, sg0) = (s0.obs.jog_gen, s0.obs.stop_generation);
+    let q = rig.pose_offset(0.04);
+
+    // Latch the internal-fault / SAFE-HOLD mutation fence on the supervisor.
+    rig.sup.internal_fault_lane().latch_control_safe_hold_fence();
+    assert!(rig.sup.internal_fault_fenced());
+
+    let rej = rig.reply_jog(&q, armed0, 5, sg0, &["command_reject"]).await;
+    assert_eq!(rej["code"], "INTERNAL_FAULT", "{rej}");
+    assert_eq!(rej["jog"], json!({"armed": armed0, "seq": 5}), "{rej}");
+    assert_eq!(
+        rig.sup.hub().jog_fence().current(),
+        armed0 + 1,
+        "SAFE-HOLD / internal-fault refusal must abort active lease holder's jog_gen"
+    );
+
+    rig.shutdown().await;
+}
+
+/// Major 7 (WS): While an off-RT `stop_requests().request()` is pending (`current == 1`,
+/// `applied == 0`), WS ingress refuses BOTH the old applied `stop_generation == 0` AND the
+/// requested-but-unapplied `stop_generation == 1` with `STOPPED` before RT applies the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation() {
+    let delay = Arc::new(Mutex::new(None));
+    let mut rig = WsJogRig::start(
+        dm_cfg(None),
+        None,
+        PersistTestHooks {
+            release_delay_once: Some(Arc::clone(&delay)),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let s0 = rig.latest();
+    let (armed0, q0) = (s0.obs.jog_gen, s0.obs.commanded_positions[0]);
+    let q_move = rig.pose_offset(0.08);
+
+    // Hold the RT thread so the requested stop stays pending (`current == 1, applied == 0`).
+    *delay.lock().unwrap() = Some(Duration::from_millis(250));
+    wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
+
+    assert_eq!(rig.handle.stop_requests().request(), 1);
+    assert!(rig.handle.stop_requests().pending());
+    assert_eq!(rig.handle.stop_requests().applied(), 0);
+
+    // 1. Requested-but-unapplied `stop_generation == 1` MUST be refused with `STOPPED`.
+    let rej_req = rig.reply_jog(&q_move, armed0, 1, 1, &["servo_reject"]).await;
+    assert_eq!(
+        (rej_req["code"].as_str(), rej_req["reason"].as_str()),
+        (Some("STOPPED"), Some("stopped")),
+        "{rej_req}"
+    );
+    assert_eq!(rej_req["jog"], json!({"armed": armed0, "seq": 1}), "{rej_req}");
+    assert_eq!(
+        rig.handle.stop_requests().applied(),
+        0,
+        "requested stop_generation must be refused before RT applies stop"
+    );
+
+    // 2. Old applied `stop_generation == 0` MUST also be refused with `STOPPED`.
+    let armed_mid = rig.sup.hub().jog_fence().current();
+    let rej_old = rig.reply_jog(&q_move, armed_mid, 2, 0, &["servo_reject"]).await;
+    assert_eq!(
+        (rej_old["code"].as_str(), rej_old["reason"].as_str()),
+        (Some("STOPPED"), Some("stopped")),
+        "{rej_old}"
+    );
+    assert_eq!(rej_old["jog"], json!({"armed": armed_mid, "seq": 2}), "{rej_old}");
+    assert_eq!(
+        rig.handle.stop_requests().applied(),
+        0,
+        "old stop_generation must also be refused before RT applies stop"
+    );
+    assert!((rig.latest().obs.commanded_positions[0] - q0).abs() < 1e-5);
+
+    rig.shutdown().await;
+}
