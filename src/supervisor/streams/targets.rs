@@ -598,7 +598,7 @@ impl SupervisorInner {
         if policy { return self.consume_policy_target(frame, ctx.now); }
         if self.calibration_busy { return Err(Refusal::code("CALIBRATION_BUSY")); }
         // computed with another jog model than the one in force (wasm-jog-spec 2 "Token path")
-        if frame.model_generation != 0 && frame.model_generation != self.core.hub().kin_model().generation() {
+        if frame.model_generation != 0 && frame.model_generation != self.model_generation {
             return Err(Refusal::code("MODEL_STALE"));
         }
         self.sync_stop_generation(ctx.stop_generation);

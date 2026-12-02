@@ -67,7 +67,7 @@ pub fn probe_poses(cfg: &ArmConfig) -> Vec<[f64; MAX_CHAIN_JOINTS]> {
 /// Owner state outside `ArmConfig` that the snapshot must match.
 #[derive(Debug, Clone, Copy)]
 pub struct LiveState<'a> {
-    /// Period the live reference path serves targets at ([`crate::jog::live_served_period_s`]).
+    /// Period the live reference path serves targets at (`KinModelHub::live_served_period`; NaN when not seen yet).
     pub served_period_s: f64,
     /// Joint zero offsets in effect.
     pub joint_zero_offsets: &'a [f32],

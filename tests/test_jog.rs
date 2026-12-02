@@ -3,7 +3,7 @@
 //! Set `ARMD_JOG_VECTORS_OUT=<file>` to write the vectors.
 
 use armd::jog::selftest::probe_poses;
-use armd::jog::snapshot::{live_served_period_s, served_period_s, JogModel, KinModelSpec, KinSnapshot};
+use armd::jog::snapshot::{served_period_s, JogModel, KinModelSpec, KinSnapshot};
 use armd::jog::step::{status, FRAME_BASE, FRAME_CAMERA, FRAME_TOOL};
 use armd::jog::{self_test, JogInput, JogState, LiveState};
 use armd::kinematics::{self as k, JointCorrection};
@@ -43,7 +43,7 @@ fn so101_modified() -> ArmConfig {
 fn snapshot(cfg: &ArmConfig) -> KinSnapshot { KinSnapshot::from_config(cfg, Vec::new(), served_period_s(cfg), Vec::new()).unwrap() }
 
 /// Live owner state of an RT-executor-owned arm without a joint zero.
-fn live(cfg: &ArmConfig) -> LiveState<'static> { LiveState { served_period_s: live_served_period_s(cfg, true), joint_zero_offsets: &[] } }
+fn live(cfg: &ArmConfig) -> LiveState<'static> { LiveState { served_period_s: served_period_s(cfg), joint_zero_offsets: &[] } }
 
 fn model(cfg: &ArmConfig) -> JogModel { JogModel::from_snapshot(&snapshot(cfg)).unwrap() }
 
@@ -116,14 +116,16 @@ fn self_test_rejects_each_altered_row() {
 
 #[test]
 fn self_test_compares_with_the_live_reference_period() {
-    // SO-ARM101 (Feetech): the 40 ms grid is served only while the RT executor owns the arm;
-    // otherwise the reference path uses the control period and the snapshot's 40 ms is wrong.
+    // SO-ARM101 (Feetech): the snapshot expects the 40 ms grid; a reference path that serves
+    // at servo_dt (no release schedule) fails the row, as does one not seen yet (NaN)
     let cfg = so101();
     let s = snapshot(&cfg);
     assert_eq!(s.served_period_s, 0.040);
-    let not_rt = LiveState { served_period_s: live_served_period_s(&cfg, false), joint_zero_offsets: &[] };
-    assert_eq!(self_test(&cfg, &s, &not_rt).unwrap_err().check, "served_period");
-    self_test(&cfg, &s, &live(&cfg)).unwrap();
+    for live_period in [0.020, f64::NAN] {
+        let l = LiveState { served_period_s: live_period, joint_zero_offsets: &[] };
+        assert_eq!(self_test(&cfg, &s, &l).unwrap_err().check, "served_period");
+    }
+    self_test(&cfg, &s, &LiveState { served_period_s: 0.040, joint_zero_offsets: &[] }).unwrap();
 }
 
 #[test]

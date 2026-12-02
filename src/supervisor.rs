@@ -241,6 +241,10 @@ pub struct SupervisorInner {
     pub(crate) servo_target_spare: Vec<f32>,
     /// Jog model generation of the installed servo target (0: none); a model commit releases it.
     pub(crate) servo_target_model_gen: u64,
+    /// Jog model generation of the configuration in force (wasm-jog-spec 2): advanced in the
+    /// operation that activates a model-affecting change; servo frames and retained targets of
+    /// another generation are refused / released. Mirrored to `KinModelHub` for off-RT readers.
+    pub(crate) model_generation: u64,
     /// True while a servo/policy stream owns output, including its braking tail after
     /// `servo_target` is cleared by stop, timeout, or dirty-jump discard.
     pub servo_stream_active: bool,

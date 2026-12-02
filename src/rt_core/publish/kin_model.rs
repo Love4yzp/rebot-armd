@@ -14,7 +14,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::jog::{live_served_period_s, self_test, served_period_s, KinSnapshot, LiveState, SelfTestFailure, WasmJogCapability, KIN_ABI};
+use crate::jog::{self_test, served_period_s, KinSnapshot, LiveState, SelfTestFailure, WasmJogCapability, KIN_ABI};
 use crate::model::HolderLabel;
 use crate::rt_core::requests::config::{PublishedConfig, PublishedConfigHub};
 
@@ -39,18 +39,25 @@ pub struct PublishedKinModel {
 #[derive(Default)]
 struct Built {
     source: Weak<PublishedConfig>,
-    rt_executor_owned: bool,
+    live_period_bits: u64,
     model: Option<Arc<PublishedKinModel>>,
     error: Option<String>,
 }
 
 /// Owner of the published model (one per arm, on `StateHub`).
+///
+/// The generation is the owner's (`SupervisorInner::model_generation`), advanced in the RT
+/// operation that activates a model-affecting change and carried with the committed config
+/// into the build. A model is exposed (endpoint, observation, servo ingress) only while its
+/// generation equals the owner's, so between activation and publication no token is valid.
 pub struct KinModelHub {
     boot: u64,
-    /// `generation << 32 | sha256[0..8]` of the current model; 0 = no model.
+    /// `generation << 32 | sha256[0..8]` of the installed model; 0 = none.
     packed: AtomicU64,
-    /// Last generation issued; never reset, so a revision is never reissued within a boot.
-    issued: AtomicU64,
+    /// Mirror of the owner's model generation.
+    owner_generation: AtomicU64,
+    /// `f64` bits of the period the live reference path served targets at (0: not seen yet).
+    live_period_bits: AtomicU64,
     current: RwLock<Built>,
     build: Mutex<()>,
 }
@@ -89,59 +96,92 @@ pub fn parse_rev(rev: &str) -> Option<(u64, u64, u32)> {
 
 impl KinModelHub {
     pub fn new(boot: u64) -> Self {
-        Self { boot, packed: AtomicU64::new(0), issued: AtomicU64::new(0), current: RwLock::new(Built::default()), build: Mutex::new(()) }
+        Self {
+            boot,
+            packed: AtomicU64::new(0),
+            owner_generation: AtomicU64::new(1),
+            live_period_bits: AtomicU64::new(0),
+            current: RwLock::new(Built::default()),
+            build: Mutex::new(()),
+        }
     }
 
-    /// `model_rev` for the observation (RT-safe: no allocation, no lock).
-    pub fn observation_rev(&self) -> Option<HolderLabel> {
+    /// Owner side (RT-safe): the model generation now in force.
+    pub fn set_owner_generation(&self, generation: u64) { self.owner_generation.store(generation, Ordering::Release); }
+
+    pub fn owner_generation(&self) -> u64 { self.owner_generation.load(Ordering::Acquire) }
+
+    /// Owner side (RT-safe): the period the reference path just served targets at.
+    pub fn set_live_served_period(&self, period_s: f64) {
+        let bits = period_s.to_bits();
+        if self.live_period_bits.load(Ordering::Relaxed) != bits {
+            self.live_period_bits.store(bits, Ordering::Release);
+        }
+    }
+
+    /// The served period last reported by the reference path, None before the first tick.
+    pub fn live_served_period(&self) -> Option<f64> {
+        let b = self.live_period_bits.load(Ordering::Acquire);
+        (b != 0).then(|| f64::from_bits(b))
+    }
+
+    /// `model_rev` of the installed model when its generation is `owner_generation` (the RT
+    /// passes its own generation, sampled with the positions); no allocation, no lock.
+    pub fn rev_for(&self, owner_generation: u64) -> Option<HolderLabel> {
         let p = self.packed.load(Ordering::Acquire);
-        (p != 0).then(|| format_rev(self.boot, p >> 32, p as u32))
+        (p != 0 && p >> 32 == owner_generation).then(|| format_rev(self.boot, p >> 32, p as u32))
     }
 
-    /// Test hook: install a model generation without building one.
+    /// `model_rev` exposed off-RT: the installed model while it is the owner's generation.
+    pub fn observation_rev(&self) -> Option<HolderLabel> { self.rev_for(self.owner_generation()) }
+
+    /// Test hook: install a model generation (and make it the owner's) without building one.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn set_generation_for_test(&self, generation: u64, sha8: u32) {
         self.packed.store((generation << 32) | u64::from(sha8), Ordering::Release);
+        self.set_owner_generation(generation);
     }
 
-    /// Generation of the current model, 0 without one (RT-safe).
+    /// Generation of the installed model, 0 without one.
     pub fn generation(&self) -> u64 { self.packed.load(Ordering::Acquire) >> 32 }
 
-    /// The generation `rev` names when it is the current model, None for another model;
+    /// The generation `rev` names when it is the exposed model, None for another model;
     /// `Err("invalid_model_rev")` when it is malformed.
     pub fn check_rev(&self, rev: &str) -> Result<Option<u64>, &'static str> {
         let (boot, generation, sha8) = parse_rev(rev).ok_or("invalid_model_rev")?;
         let p = self.packed.load(Ordering::Acquire);
-        Ok((p != 0 && boot == self.boot && generation == p >> 32 && sha8 == p as u32).then_some(generation))
+        let exposed = p != 0 && p >> 32 == self.owner_generation();
+        Ok((exposed && boot == self.boot && generation == p >> 32 && sha8 == p as u32).then_some(generation))
     }
 
     /// The model generation a servo frame's optional `model_rev` names: 0 without one;
     /// `invalid_model_rev` when it is not a string, longer than 64 bytes or unparsable;
-    /// `model_stale` when it is not the published revision.
+    /// `model_stale` when it is not the exposed revision.
     pub fn servo_model_generation(&self, rev: Option<&serde_json::Value>) -> Result<u64, &'static str> {
         let Some(rev) = rev else { return Ok(0) };
         let rev = rev.as_str().filter(|r| r.len() <= 64).ok_or("invalid_model_rev")?;
         self.check_rev(rev)?.ok_or("model_stale")
     }
 
-    /// The current model, without building.
+    /// The installed model, exposed or not.
     pub fn current(&self) -> Option<Arc<PublishedKinModel>> {
         self.current.read().unwrap_or_else(|e| e.into_inner()).model.clone()
     }
 
-    fn is_current_for(&self, cfg: &Arc<PublishedConfig>, rt_executor_owned: bool) -> bool {
+    fn is_current_for(&self, cfg: &Arc<PublishedConfig>, live_bits: u64) -> bool {
         let g = self.current.read().unwrap_or_else(|e| e.into_inner());
-        g.rt_executor_owned == rt_executor_owned && g.source.upgrade().is_some_and(|s| Arc::ptr_eq(&s, cfg))
+        g.live_period_bits == live_bits && g.source.upgrade().is_some_and(|s| Arc::ptr_eq(&s, cfg))
     }
 
-    /// Bring the model up to date with the latest config of `hub` (off-RT). The build reads the
-    /// latest config under the build lock and stamps its result only if that config is still
-    /// the latest afterwards, so an older config never publishes under a newer revision. With
-    /// `wait = false` a concurrent build is not awaited (the previous model stays).
-    pub fn ensure(&self, hub: &PublishedConfigHub, rt_executor_owned: bool, wait: bool) -> Option<Arc<PublishedKinModel>> {
+    /// Bring the model up to date with the latest config of `hub` (off-RT). The model takes the
+    /// owner generation the config was activated with and is installed only while that is still
+    /// the owner's generation and the config still the latest (checked under the install lock).
+    /// With `wait = false` a concurrent build is not awaited.
+    pub fn ensure(&self, hub: &PublishedConfigHub, wait: bool) -> Option<Arc<PublishedKinModel>> {
+        let live_bits = self.live_period_bits.load(Ordering::Acquire);
         let cfg = hub.latest()?;
-        if self.is_current_for(&cfg, rt_executor_owned) {
+        if self.is_current_for(&cfg, live_bits) {
             return self.current();
         }
         let _guard = if wait {
@@ -154,23 +194,37 @@ impl KinModelHub {
         };
         for _ in 0..4 {
             let cfg = hub.latest()?;
-            if self.is_current_for(&cfg, rt_executor_owned) {
+            let live_bits = self.live_period_bits.load(Ordering::Acquire);
+            if self.is_current_for(&cfg, live_bits) {
                 return self.current();
             }
-            let next = self.build_for(&cfg, rt_executor_owned);
-            // stamp only what was built from the config that is still the latest
+            let next = self.build_for(&cfg, live_bits);
+            let built_gen = cfg.model_generation;
+            let mut g = self.current.write().unwrap_or_else(|e| e.into_inner());
+            // recheck at install: the config is still the latest and its generation the owner's
             if !hub.latest().is_some_and(|now| Arc::ptr_eq(&now, &cfg)) {
                 continue;
             }
-            self.install(next);
+            if built_gen != self.owner_generation() {
+                // activation ran ahead of publication: install nothing; the newer config's
+                // publication triggers the next build
+                drop(g);
+                return self.current();
+            }
+            let packed = next.model.as_ref().map_or(0, |m| {
+                (m.generation << 32) | u64::from(u32::from_str_radix(&m.sha256[..8], 16).unwrap_or(0))
+            });
+            self.packed.store(packed, Ordering::Release);
+            let displaced = std::mem::replace(&mut *g, next);
+            drop(g);
+            drop(displaced);
             return self.current();
         }
         self.current()
     }
 
-    fn build_for(&self, cfg: &Arc<PublishedConfig>, rt_executor_owned: bool) -> Built {
-        let prev = self.current();
-        let mut next = Built { source: Arc::downgrade(cfg), rt_executor_owned, model: None, error: None };
+    fn build_for(&self, cfg: &Arc<PublishedConfig>, live_bits: u64) -> Built {
+        let mut next = Built { source: Arc::downgrade(cfg), live_period_bits: live_bits, model: None, error: None };
         let (snapshot, snapshot_json) = match Self::build_snapshot(cfg) {
             Ok(v) => v,
             Err(e) => {
@@ -180,34 +234,19 @@ impl KinModelHub {
         };
         let sha256 = crate::gravity::compute_sha256(snapshot_json.as_bytes());
         let live = LiveState {
-            served_period_s: live_served_period_s(&cfg.config, rt_executor_owned),
+            // NaN before the reference path reported a period: the served_period row fails
+            served_period_s: if live_bits == 0 { f64::NAN } else { f64::from_bits(live_bits) },
             joint_zero_offsets: &cfg.joint_zero_offsets,
         };
         let st = self_test(&cfg.config, &snapshot, &live);
-        if let Some(m) = prev.filter(|m| m.sha256 == sha256 && m.self_test == st) {
-            next.model = Some(m);
-            return next;
-        }
         if let Err(f) = &st {
             tracing::warn!("wasm_jog unavailable: kinematic snapshot self-test failed at {}: {}", f.check, f.detail);
         }
-        let generation = self.issued.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = cfg.model_generation;
         let sha8 = u32::from_str_radix(&sha256[..8], 16).unwrap_or(0);
         let model_rev = format_rev(self.boot, generation, sha8).as_str().to_string();
         next.model = Some(Arc::new(PublishedKinModel { snapshot, snapshot_json, sha256, generation, model_rev, self_test: st }));
         next
-    }
-
-    fn install(&self, next: Built) {
-        let packed = next.model.as_ref().map_or(0, |m| {
-            (m.generation << 32) | u64::from(u32::from_str_radix(&m.sha256[..8], 16).unwrap_or(0))
-        });
-        let displaced = {
-            let mut g = self.current.write().unwrap_or_else(|e| e.into_inner());
-            self.packed.store(packed, Ordering::Release);
-            std::mem::replace(&mut *g, next)
-        };
-        drop(displaced);
     }
 
     fn build_snapshot(cfg: &PublishedConfig) -> Result<(KinSnapshot, String), String> {
@@ -220,14 +259,19 @@ impl KinModelHub {
 
     /// The current model and its `ui.wasm_jog`, from one read of the published state.
     pub fn model_and_capability(&self, rt_executor_owned: bool) -> (Option<Arc<PublishedKinModel>>, WasmJogCapability) {
-        let (model, error) = {
+        let (installed, error) = {
             let g = self.current.read().unwrap_or_else(|e| e.into_inner());
             (g.model.clone(), g.error.clone())
         };
+        let owner = self.owner_generation();
+        let pending = installed.as_ref().is_some_and(|m| m.generation != owner);
+        let model = installed.filter(|m| m.generation == owner);
         let reason = if artifact::JOG_WASM.is_none() {
             Some("no_artifact".to_string())
         } else if let Some(e) = error {
             Some(format!("no_model:{e}"))
+        } else if pending {
+            Some("model_pending".to_string())
         } else if let Some(m) = &model {
             match &m.self_test {
                 Err(f) => Some(format!("self_test:{}", f.check)),
@@ -268,7 +312,7 @@ mod tests {
             self_test,
         };
         hub.current.write().unwrap().model = Some(Arc::new(model));
-        hub.packed.store((7 << 32) | 0x0123_abcd, Ordering::Release);
+        hub.set_generation_for_test(7, 0x0123_abcd);
         hub
     }
 
@@ -317,5 +361,14 @@ mod tests {
         assert_eq!(hub.servo_model_generation(Some(&json!("0000000000000abc-6-0123abcd"))), Err("model_stale"));
         assert_eq!(hub.servo_model_generation(Some(&json!("0000000000000abd-7-0123abcd"))), Err("model_stale"));
         assert_eq!(KinModelHub::new(0xabc).servo_model_generation(Some(&json!(cur.as_str()))), Err("model_stale"));
+        // the owner activated generation 8 before its config was published: no token is valid
+        hub.set_owner_generation(8);
+        assert_eq!(hub.servo_model_generation(Some(&json!(cur.as_str()))), Err("model_stale"));
+        assert!(hub.observation_rev().is_none());
+        assert_eq!(hub.rev_for(7).unwrap().as_str(), cur.as_str());
+        assert_eq!(hub.model_and_capability(true).0.map(|m| m.generation), None);
+        if artifact::JOG_WASM.is_some() {
+            assert_eq!(hub.capability(true).reason.as_deref(), Some("model_pending"));
+        }
     }
 }

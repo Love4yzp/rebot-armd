@@ -775,7 +775,8 @@ impl SupervisorInner {
             None
         };
         out.feetech_qualification = self.core.hub().feetech_qualification();
-        out.model_rev = self.core.hub().kin_model().observation_rev();
+        // the token of the owner's model generation, sampled with the positions below
+        out.model_rev = self.core.hub().kin_model().rev_for(self.model_generation);
         if !out.feetech_qualification || self.driver.is_none() {
             out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
         }

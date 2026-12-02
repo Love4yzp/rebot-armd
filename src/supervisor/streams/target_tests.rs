@@ -1985,25 +1985,27 @@ mod pr_y_policy_unit_tests {
 fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_target() {
     let mut r = rig();
     let q0 = r.fx.core.commanded_positions[0];
-    let hub = std::sync::Arc::clone(r.fx.core.core.hub().kin_model());
     let stream = servo_stream(r.gen);
-    // no model yet: a frame naming a generation is stale
-    let f = TargetFrame { model_generation: 5, ..r.raw_frame(stream, r.authority(), 0.002) };
-    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
+    let g = r.fx.core.model_generation;
+    // a generation the owner never had: stale
+    let f_old = TargetFrame { model_generation: g + 5, ..r.raw_frame(stream, r.authority(), 0.002) };
+    assert_eq!(r.consume(&f_old), Err("MODEL_STALE"));
     assert!(r.target0().is_none());
-    // the current generation: installed
-    hub.set_generation_for_test(5, 0xabcd);
+    // the owner's generation: installed
+    let f = TargetFrame { model_generation: g, ..r.raw_frame(stream, r.authority(), 0.002) };
     assert_eq!(r.consume(&f), Ok(()));
     assert!(close(r.target0(), q0 + 0.002));
-    // a model commit (generation 6) releases the retained target at the next reference step
-    hub.set_generation_for_test(6, 0x1234);
+    // a model-affecting activation, its publication paused (no off-RT build ran): the frame
+    // is refused and the retained target released at the next reference step
+    r.fx.core.advance_model_generation();
+    assert_eq!(r.fx.core.core.hub().kin_model().owner_generation(), g + 1);
     r.fx.step();
-    assert!(r.target0().is_none(), "target computed with model 5 kept after commit of model 6");
+    assert!(r.target0().is_none(), "target computed with model {g} kept after activation of {}", g + 1);
     assert_eq!(r.consume(&f), Err("MODEL_STALE"));
     // frames without a model generation behave as before
     let plain = r.raw_frame(stream, r.authority(), 0.001);
     assert_eq!(r.consume(&plain), Ok(()));
-    hub.set_generation_for_test(7, 0x1);
+    r.fx.core.advance_model_generation();
     r.fx.step();
     assert!(r.target0().is_some(), "a target without a model generation is not fenced");
 }

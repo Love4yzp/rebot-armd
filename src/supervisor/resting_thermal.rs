@@ -488,6 +488,15 @@ impl SupervisorInner {
     pub fn bump_motion_config_revision(&mut self) {
         self.invalidate_changed_motor_settings_targets();
         self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
+        self.advance_model_generation();
+    }
+
+    /// Advances the jog model generation (RT-safe: one atomic store). Called by every
+    /// activation that can change the kinematic model, limits, tool, workspace, calibration or
+    /// joint zero; a conservative superset of the snapshot's inputs.
+    pub(crate) fn advance_model_generation(&mut self) {
+        self.model_generation = self.model_generation.wrapping_add(1).max(1);
+        self.core.hub().kin_model().set_owner_generation(self.model_generation);
     }
 
     pub fn park_continuation(&self) -> Option<ParkContinuation> { self.park_continuation }

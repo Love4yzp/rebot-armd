@@ -7,7 +7,7 @@ pub mod snapshot;
 pub mod step;
 
 pub use selftest::{self_test, LiveState, SelfTestFailure};
-pub use snapshot::{live_served_period_s, served_period_s, JogModel, KinSnapshot, KIN_ABI};
+pub use snapshot::{served_period_s, JogModel, KinSnapshot, KIN_ABI};
 pub use step::{JogInput, JogOutput, JogState};
 
 /// `ui.wasm_jog` of the observation schema.

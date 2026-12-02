@@ -207,6 +207,7 @@ struct PublishedConfigCapture {
     floor_source: &'static str,
     workspace_revision: u64,
     joint_zero_offsets: Vec<f32>,
+    model_generation: u64,
     zero_convention: crate::joint_zero::ZeroConvention,
     feetech_qualification: bool,
     operator_auth_enforced: bool,
@@ -317,6 +318,7 @@ impl PublishedConfigCapture {
             floor_source: inner.floor_source,
             workspace_revision: inner.workspace_revision,
             joint_zero_offsets: inner.joint_zero_offsets.clone(),
+            model_generation: inner.model_generation,
             zero_convention: inner.zero_convention,
             feetech_qualification: inner.core.hub().feetech_qualification(),
             operator_auth_enforced: inner.operator_auth_enforced,
@@ -484,6 +486,7 @@ impl PublishedConfigCapture {
             floor_source: this.floor_source,
             workspace_revision: this.workspace_revision,
             joint_zero_offsets: this.joint_zero_offsets,
+            model_generation: this.model_generation,
             zero_convention: this.zero_convention,
             feetech_qualification: this.feetech_qualification,
             operator_auth_enforced: this.operator_auth_enforced,
@@ -545,8 +548,7 @@ impl ArmSupervisor {
     /// The WASM jog's kinematic model, brought up to date with the published config (off-RT;
     /// `wait = false` does not wait for a concurrent build).
     pub fn kin_model(&self, wait: bool) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
-        let rt_owned = self.owner_mode() == crate::supervisor::OWNER_EXECUTOR;
-        self.hub.kin_model().ensure(&self.published_config, rt_owned, wait)
+        self.hub.kin_model().ensure(&self.published_config, wait)
     }
 
     /// The model and its `ui.wasm_jog` from one read, after bringing the model up to date.

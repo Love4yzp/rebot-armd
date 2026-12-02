@@ -124,6 +124,12 @@ impl SupervisorInner {
         feedback_fresh: bool,
         done: &mut Option<DeferredActionDone>,
     ) -> (RefStep, Option<AcceptedStep>) {
+        // The period goals reach the bus at, checked by the jog model's self-test
+        // (`KinModelHub::live_served_period`): with a release schedule the Feetech driver writes
+        // goals on every other grid point (`schedule.rs` ordinary lane), else every tick: the
+        // nominal control period (`servo_dt` is this tick's measured interval around it).
+        let nominal = 1.0 / f64::from(self.config.control_frequency_hz.max(1));
+        self.core.hub().kin_model().set_live_served_period(if schedule.is_some() { SERVED_INTERVAL } else { nominal });
         if schedule.is_none() && self.feetech_motion_baseline.is_none() {
             return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
         }

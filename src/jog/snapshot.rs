@@ -96,24 +96,13 @@ pub struct KinSnapshot {
 
 /// Period at which the profile expects servo targets to be served: the Feetech release grid
 /// (40 ms, `accepted_step::SERVED_INTERVAL`) for a Feetech bus at 50 Hz, else the control
-/// period. The self-test compares it with [`live_served_period_s`].
+/// period. The self-test compares it with the period the live reference path reports
+/// (`KinModelHub::live_served_period`, recorded in `tick_reference_for_release`).
 pub fn served_period_s(cfg: &ArmConfig) -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
     if cfg.feetech.is_some() && cfg.control_frequency_hz == 50 {
         return 0.040;
     }
-    1.0 / f64::from(cfg.control_frequency_hz.max(1))
-}
-
-/// Period the live reference path uses: the Feetech 40 ms grid only when the RT executor owns
-/// the arm (`begin_feetech_motion_release` drops the baseline otherwise) and the control period
-/// is 20 ms (`driver_release::scheduled_release`); `servo_dt` (the control period) otherwise.
-pub fn live_served_period_s(cfg: &ArmConfig, rt_executor_owned: bool) -> f64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    if cfg.feetech.is_some() && rt_executor_owned && cfg.control_frequency_hz == 50 {
-        return 0.040;
-    }
-    let _ = rt_executor_owned;
     1.0 / f64::from(cfg.control_frequency_hz.max(1))
 }
 

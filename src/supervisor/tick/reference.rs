@@ -377,7 +377,7 @@ impl SupervisorInner {
             // If > 200ms without a new pose frame, clear servo_target to begin controlled smooth deceleration
             // a model commit releases a target computed with the previous jog model
             let model_fenced = self.servo_target_model_gen != 0
-                && self.servo_target_model_gen != self.core.hub().kin_model().generation();
+                && self.servo_target_model_gen != self.model_generation;
             if model_fenced || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
                 self.release_servo_target();
                 self.servo_settled_ticks.fill(0);
