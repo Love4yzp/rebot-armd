@@ -87,3 +87,29 @@ async fn frame_filling_relabelled_box_is_tracked_by_its_centre() {
     let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: true };
     assert_holding_done(&o, &s, &rig.object, 0.004);
 }
+
+/// The detector's box covers the whole image at the acquisition pose (the object larger than the
+/// frame, or a box over everything): every cross-section is cut by the border. The request box
+/// seen at the scan pose decides the jaw gate (`width_source` `scan_view`).
+#[tokio::test]
+async fn frame_covering_box_falls_back_to_the_scan_view_width() {
+    let (rig, s) = v8_recheck_rig().await;
+    let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+    wait_phase(&rig.sup, id, "centring", None).await;
+    *rig.sim.fill_half.lock().unwrap() = [0.5, 0.5];
+    rig.sim.fill.store(true, Ordering::SeqCst);
+    let mut phases: Vec<String> = Vec::new();
+    let a = wait_done(&rig.sup, id, 60.0, |a| {
+        let p = a.phase.as_deref().unwrap_or_default().to_string();
+        if p == "transition" { rig.sim.fill.store(false, Ordering::SeqCst); }
+        if phases.last() != Some(&p) { phases.push(p); }
+    }).await;
+    println!("frame-covering: {} {:?} {:?}, width_source {:?}, phases {phases:?}", a.state, a.code, a.message, a.width_source);
+    assert_eq!(a.border.as_deref(), Some("cut"), "{a:?}");
+    assert_eq!(a.width_source.as_deref(), Some("scan_view"), "{a:?}");
+    // J6 alignment skips border-cut frames (`skipped:border`): the jaws keep the approach heading,
+    // so the jaw-direction check of the unclipped tests does not apply
+    assert_eq!(a.align.as_deref(), Some("skipped:border"), "{a:?}");
+    let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: true };
+    assert_holding_done(&o, &s, &rig.object, 0.004);
+}

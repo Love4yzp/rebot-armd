@@ -107,6 +107,8 @@ struct SimCamera {
     pub extra: Mutex<Vec<Detection>>,
     /// The object's box spans 0.98 of the image height about its centre (larger than the frame).
     pub fill: AtomicBool,
+    /// Half-extent (normalised x, y) of the box while `fill` is set (default [0.15, 0.49]).
+    pub fill_half: Mutex<[f64; 2]>,
 }
 
 impl SimCamera {
@@ -181,7 +183,8 @@ impl SimCamera {
             if let Some(mut b) = self.project_box(&pose) {
                 if self.fill.load(Ordering::SeqCst) {
                     let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
-                    b = [(c[0] - 0.15).max(0.0), (c[1] - 0.49).max(0.0), (c[0] + 0.15).min(1.0), (c[1] + 0.49).min(1.0)];
+                    let [hx, hy] = *self.fill_half.lock().unwrap();
+                    b = [(c[0] - hx).max(0.0), (c[1] - hy).max(0.0), (c[0] + hx).min(1.0), (c[1] + hy).min(1.0)];
                 }
                 let (mut angle_deg, angle_conf) = match self.image_angle(&pose) { Some((a, c)) => (Some(a), Some(c)), None => (None, None) };
                 if let (Some(a), Some(noise)) = (angle_deg, *self.angle_noise.lock().unwrap()) {
@@ -491,7 +494,7 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         depth_available: AtomicBool::new(false), depth_sim: Mutex::new(None),
         model_kind: Mutex::new(None), depth_metric: AtomicBool::new(false), mode_down: AtomicBool::new(false), mode_info_calls: AtomicU64::new(0),
         models: Mutex::new(None), set_models_calls: Mutex::new(Vec::new()), set_models_reply: Mutex::new(None), frame_generation: Mutex::new(None),
-        relabel: Mutex::new(None), extra: Mutex::new(Vec::new()), fill: AtomicBool::new(false),
+        relabel: Mutex::new(None), extra: Mutex::new(Vec::new()), fill: AtomicBool::new(false), fill_half: Mutex::new([0.15, 0.49]),
     });
     let hold = Arc::new(AtomicBool::new(true));
     let (ticker_sup, hold_t) = (sup.clone(), hold.clone());
