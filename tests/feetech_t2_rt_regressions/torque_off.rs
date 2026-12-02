@@ -29,12 +29,83 @@ fn torque_on(
     bus: &Bus,
     seq: u64,
 ) {
+    torque_on_as(sup, handle, clock, bus, (1, seq, 0));
+}
+
+/// Waits for a broker reply while granting releases.
+fn drive<T>(clock: &ScriptedClock, handle: &RtExecutorHandle, fut: impl Future<Output = T>) -> T {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut fut = std::pin::pin!(fut);
+    for _ in 0..200 {
+        if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+            return value;
+        }
+        clock.run_full_releases(PERIOD_NS, 1);
+        handle.drain_broker_replies();
+    }
+    panic!("no reply within 200 releases");
+}
+
+fn acquire_lease(sup: &ArmSupervisor, handle: &RtExecutorHandle, clock: &ScriptedClock, client: u64, seq: u64) -> u64 {
+    use armd::model::HolderLabel;
+    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseAcquire, LeaseOutcome, LeaseRequest};
+    let reply = drive(clock, handle, handle.submit_lease_async(
+        ClientId(client),
+        seq,
+        Authority {
+            epoch: sup.hub().latest().unwrap().obs.epoch_id,
+            stop_generation: handle.stop_requests().current(),
+            ..Authority::default()
+        },
+        clock.now() + Duration::from_secs(2),
+        LeaseRequest::Acquire(LeaseAcquire {
+            connection: ConnectionHandle::from_ws_id(client).unwrap(),
+            label: HolderLabel::new("sdk"),
+            has_label: true,
+        }),
+    ))
+    .unwrap();
+    match reply {
+        Reply::Lease { outcome: LeaseOutcome::Granted { generation, .. }, .. } => generation,
+        other => panic!("lease acquire: {other:?}"),
+    }
+}
+
+fn release_lease(sup: &ArmSupervisor, handle: &RtExecutorHandle, clock: &ScriptedClock, client: u64, seq: u64, generation: u64) {
+    use armd::rt_core::requests::lease::{ConnectionHandle, LeaseRelease, LeaseRequest};
+    let reply = drive(clock, handle, handle.submit_lease_async(
+        ClientId(client),
+        seq,
+        Authority {
+            lease_generation: generation,
+            epoch: sup.hub().latest().unwrap().obs.epoch_id,
+            stop_generation: handle.stop_requests().current(),
+            ..Authority::default()
+        },
+        clock.now() + Duration::from_secs(2),
+        LeaseRequest::Release(LeaseRelease {
+            connection: ConnectionHandle::from_ws_id(client).unwrap(),
+            generation,
+        }),
+    ))
+    .unwrap();
+    assert!(matches!(reply, Reply::Lease { .. }), "lease release: {reply:?}");
+}
+
+fn torque_on_as(
+    sup: &ArmSupervisor,
+    handle: &RtExecutorHandle,
+    clock: &ScriptedClock,
+    bus: &Bus,
+    (client, seq, lease): (u64, u64, u64),
+) {
     let mut cx = Context::from_waker(Waker::noop());
     let deadline = clock.now() + Duration::from_secs(2);
     let mut enable = std::pin::pin!(handle.submit_transition_async(
-        ClientId(1),
+        ClientId(client),
         seq,
         Authority {
+            lease_generation: lease,
             epoch: sup.hub().latest().unwrap().obs.epoch_id,
             stop_generation: handle.stop_requests().current(),
             ..Authority::default()
@@ -75,8 +146,15 @@ fn torque_on(
 
 impl Arm {
     async fn enabled(offset_rad: f32, fault_after_enable: bool) -> Self {
+        Self::enabled_with(offset_rad, fault_after_enable, false).await.0
+    }
+
+    /// With `leases`, client 1 holds lease generation 1 for the first Enable.
+    async fn enabled_with(offset_rad: f32, fault_after_enable: bool, leases: bool) -> (Self, u64) {
         let clock = ScriptedClock::new();
         let mut cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+        // Scripted time runs seconds without client traffic; the lease must not expire.
+        cfg.lease_timeout_ms = 60_000;
         let mut servo_cfg = cfg.feetech.clone().unwrap();
         servo_cfg.calibrated = true;
         let rest: Vec<_> = cfg
@@ -123,7 +201,9 @@ impl Arm {
             .with_feetech_qualification();
         let sup =
             ArmSupervisor::new_with_feetech_qualification(cfg, true).with_driver(Box::new(driver));
-        sup.set_lease_enabled(false).await;
+        if !leases {
+            sup.set_lease_enabled(false).await;
+        }
         let park = Arc::new(AtomicBool::new(false));
         let disarm_proven = Arc::new(AtomicBool::new(false));
         let latch_watchdog = Arc::new(AtomicBool::new(false));
@@ -191,21 +271,33 @@ impl Arm {
         clock.run_full_releases(PERIOD_NS, 1);
         open.await.unwrap().unwrap();
         clock.run_full_releases(PERIOD_NS, 15);
-        torque_on(&sup, &handle, &clock, &bus, 1);
+        let lease = if leases {
+            let mut open2 = std::pin::pin!(handle.open_connection_async(2));
+            assert!(open2.as_mut().poll(&mut cx).is_pending());
+            clock.run_full_releases(PERIOD_NS, 1);
+            open2.await.unwrap().unwrap();
+            acquire_lease(&sup, &handle, &clock, 1, 100)
+        } else {
+            0
+        };
+        torque_on_as(&sup, &handle, &clock, &bus, (1, 1, lease));
         if fault_after_enable {
             latch_watchdog.store(true, Ordering::Relaxed);
             clock.run_full_releases(PERIOD_NS, 2);
             assert!(watchdog_latched.load(Ordering::Relaxed));
         }
-        Self {
-            sup,
-            handle: handle.clone(),
-            clock,
-            bus,
-            park,
-            disarm_proven,
-            watchdog_latched,
-        }
+        (
+            Self {
+                sup,
+                handle: handle.clone(),
+                clock,
+                bus,
+                park,
+                disarm_proven,
+                watchdog_latched,
+            },
+            lease,
+        )
     }
 
     fn request_shutdown(&self, deadline: Instant) -> bool {
@@ -329,12 +421,49 @@ async fn executor_shutdown_at_rest_after_park_and_reenable_disables() {
         .await;
 }
 
+/// Same sequence with leases as on the device: client 1 (lease 1) enables, the arm parks and
+/// client 1 releases; client 2 takes lease 2, enables at rest, then SIGTERM.
+#[tokio::test]
+async fn executor_shutdown_after_park_under_second_lease_disables() {
+    let (arm, lease1) = Arm::enabled_with(0.0, false, true).await;
+    assert_eq!(lease1, 1);
+    let parked = arm.park_to_rest();
+    assert_eq!(parked.obs.action.as_ref().unwrap().state.as_str(), "done");
+    release_lease(&arm.sup, &arm.handle, &arm.clock, 1, 101, lease1);
+    arm.clock.run_full_releases(PERIOD_NS, 15);
+    let lease2 = acquire_lease(&arm.sup, &arm.handle, &arm.clock, 2, 1);
+    assert_eq!(lease2, 2);
+    torque_on_as(&arm.sup, &arm.handle, &arm.clock, &arm.bus, (2, 2, lease2));
+    arm.clock.run_full_releases(PERIOD_NS, 25);
+    arm.bus.wire.lock().unwrap().disables = 0;
+    let deadline = arm.clock.now() + Duration::from_millis(600);
+    let confirmed = arm.request_shutdown(deadline);
+    let record = armd::driver::feetech_shutdown_report();
+    eprintln!("{record:?}");
+    if !confirmed {
+        arm.handle.stop_and_join();
+        panic!("shutdown refused under lease 2: {record:?}");
+    }
+    assert!(record.is_some_and(|r| r.contains("expected=2") && r.contains("end=proof_confirmed")));
+    arm.assert_disarmed();
+    let now = arm.clock.now();
+    arm.commit_shutdown(now + deadline.saturating_duration_since(now) / 2)
+        .await;
+}
+
 #[tokio::test]
 async fn executor_shutdown_outside_rest_holds_torque() {
     let arm = Arm::enabled(0.25, true).await;
     let confirmed = arm.request_shutdown(arm.clock.now() + Duration::from_millis(600));
     arm.handle.stop_and_join();
     assert!(!confirmed);
+    let record = armd::driver::feetech_shutdown_report().expect("decision record");
+    eprintln!("{record}");
+    assert!(
+        record.contains("end=refused_non_rest") && record.contains("violation=outside_tolerance joint=0")
+            && record.contains("write attempts=0"),
+        "{record}"
+    );
     let wire = arm.bus.wire.lock().unwrap();
     assert_eq!(wire.disables, 0);
     assert!(wire.regs.iter().all(|regs| regs[TORQUE] == 1));
