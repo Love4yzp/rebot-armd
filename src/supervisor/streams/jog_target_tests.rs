@@ -42,7 +42,8 @@ fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
     assert_eq!(r.fx.core.servo_target_kin_hash, a);
     r.fx.core.release_servo_target();
     assert_eq!(r.fx.core.servo_target_kin_hash, 0);
-    assert_eq!(r.fx.core.gripper_stream_kin_hash, a);
+    assert_eq!(r.fx.core.gripper_stream_kin_hash, 0);
+    assert!(r.fx.core.gripper_stream_target.is_none());
 
     let plain = TargetFrame { kin_hash: 0, ..tagged };
     assert_eq!(r.consume(&plain), Ok(()));
@@ -122,4 +123,47 @@ fn a_model_fence_drops_a_force_capped_gripper_close_before_intake_and_output() {
     assert_eq!(r.fx.core.target_positions[g_idx], jaw);
     assert_eq!(r.fx.core.commanded_positions[g_idx], jaw);
     assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none());
+}
+
+#[test]
+fn static_load_hold_halts_tagged_jaw_and_stop_preserves_measured_hold() {
+    for stopping in [false, true] {
+        let mut r = jog_rig();
+        let g = r.fx.core.config.gripper_index().unwrap();
+        let gp = r.fx.core.config.gripper_policy.as_mut().unwrap();
+        gp.max_close_torque_nm = Some(0.5);
+        let dir = (gp.closed_rad - gp.open_rad).signum();
+        let limit = &r.fx.core.config.limits[g];
+        let jaw = (limit.min_position + limit.max_position) * 0.5;
+        r.fx.core.measured_positions[g] = jaw;
+        r.fx.core.commanded_positions[g] = jaw;
+        r.fx.core.target_positions[g] = jaw;
+        let hash = r.fx.core.active_kin_hash;
+        let stream = servo_stream(r.gen);
+        let mut tagged = TargetFrame { kin_hash: hash, ..r.raw_frame(stream, r.authority(), 0.0) };
+        tagged.q[g] = jaw + dir * 0.2;
+        assert_eq!(r.consume(&tagged), Ok(()));
+
+        let core = &mut r.fx.core;
+        core.gripper_stalled = true;
+        core.gripper_force_capped = true;
+        core.gripper_stall_sign = dir;
+        let stamp = core.j7_admitted_stamp;
+        let want = if stopping {
+            let measured = jaw + dir * 0.01;
+            core.measured_positions[g] = measured;
+            core.stop_motion();
+            assert!(core.j7_admitted_stamp.is_none());
+            measured
+        } else {
+            core.enter_servo_static_load_hold_rt();
+            assert_eq!(core.j7_admitted_stamp, stamp, "generic release must preserve J7 admission");
+            jaw
+        };
+        assert!(core.servo_target.is_none());
+        assert!(core.gripper_stream_target.is_none());
+        assert_eq!(core.target_positions[g], want);
+        core.tick_gripper_stall(0.02);
+        assert_eq!(core.commanded_positions[g], want);
+    }
 }

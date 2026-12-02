@@ -200,6 +200,7 @@ impl SupervisorInner {
             self.terminate_policy_run_static("STOPPED", "cancelled", Some("STOPPED"), Some("Motion stopped"));
         }
         if self.gripper_reference_active() { self.hold_gripper_at_measured(); }
+        self.end_gripper_stream();
         self.servo_settled_ticks.fill(0);
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
@@ -208,7 +209,6 @@ impl SupervisorInner {
             self.zero_check_persisting = None;
             self.zero_check_persisting_grant = None;
         }
-        self.end_gripper_stream();
         self.j7_admitted_stamp = None;
         crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
     }

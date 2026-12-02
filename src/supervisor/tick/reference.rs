@@ -667,7 +667,7 @@ impl SupervisorInner {
         }
     }
     fn finish_servo_reference(&mut self) {
-        self.release_servo_target();
+        self.release_servo_arm_target();
         self.safety.mark_motion_finished();
         if self.commanded_velocities.iter().all(|&v| v == 0.0) {
             self.clear_servo_ws_min_depths_rt();
@@ -727,7 +727,7 @@ mod jog_settled_gripper {
         inner.bump_motion_config_revision();
         inner.fence_stale_model_target();
         assert!(inner.gripper_stream_target.is_none());
-        assert!(inner.gripper_cap_ramp.is_none());
+        assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
         assert_eq!(inner.gripper_stream_kin_hash, 0);
         assert_eq!(inner.target_positions[g], regulated);
         inner.tick_gripper_stall(0.02);

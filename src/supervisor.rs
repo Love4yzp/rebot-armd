@@ -1616,13 +1616,13 @@ impl SupervisorInner {
                         if !self.rt_executor_owned {
                             tracing::warn!("Watchdog: lease expired while torqued, holding at measured pose for off-thread park plan");
                         }
+                        self.end_gripper_stream();
                         self.release_servo_target();
                         self.servo_settled_ticks.fill(0);
                         self.retire_servo_ws_min_depths();
                         self.servo_stream_active = false;
                         self.retire_motion_payloads();
                         self.pending_deferred_done = None;
-                        self.end_gripper_stream();
                         let waiting_mit_handback = if self.mit_active() {
                             self.mit.park_after_hand_back = true;
                             self.mit.deferred_park_off_owner = true;

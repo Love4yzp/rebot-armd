@@ -194,9 +194,9 @@ impl SupervisorInner {
                     },
                 );
             }
+            self.end_gripper_stream();
             self.retire_motion_payloads();
             self.pending_deferred_done = None;
-            self.end_gripper_stream();
             crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
             self.commanded_velocities.fill(0.0);
             self.disable_requested();
@@ -487,9 +487,9 @@ impl SupervisorInner {
             };
 
         self.owner_driver_snapshot = snap;
+        self.end_gripper_stream();
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
-        self.end_gripper_stream();
         crate::rt_core::scratch::copy_into(&mut self.target_positions, &self.commanded_positions);
         self.commanded_velocities.fill(0.0);
         self.background_disable_retry = None;

@@ -549,6 +549,8 @@ impl ArmSupervisor {
 
     /// The exposed model and its `ui.wasm_jog`, from one read of the exposed token.
     pub fn kin_model_and_capability(&self) -> (Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>>, crate::jog::WasmJogCapability) {
+        // Keep the existing routing commit fixed while sampling the RT-published hash.
+        let _owner = self.owner.lock().unwrap_or_else(|e| e.into_inner());
         self.hub.kin_model().model_and_capability(|| self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 

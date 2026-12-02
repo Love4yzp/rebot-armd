@@ -247,7 +247,7 @@ impl SupervisorInner {
 
     /// Ensure a refused static-load update never leaves an active servo target worsening the load.
     pub(super) fn drop_worsening_servo_target_on_static_refusal(&mut self) {
-        if self.servo_target.is_some() {
+        if self.servo_target.is_some() || self.has_tagged_servo_intent() {
             self.release_servo_target();
             self.servo_settled_ticks.fill(0);
             copy_into(&mut self.target_positions, &self.commanded_positions);

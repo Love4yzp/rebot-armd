@@ -1,8 +1,16 @@
 use super::{copy_into, set_vec, SupervisorInner};
 
 impl SupervisorInner {
-    /// Clears the servo target, keeping its buffer for the next one (no free).
+    /// End the servo reference and any tagged jaw intent on an abort or supersession.
     pub(crate) fn release_servo_target(&mut self) {
+        self.release_servo_arm_target();
+        if self.gripper_stream_kin_hash != 0 {
+            self.release_tagged_jaw();
+        }
+    }
+
+    /// Successful settle may leave the jaw regulating until the stream ends.
+    pub(in crate::supervisor) fn release_servo_arm_target(&mut self) {
         self.servo_target_kin_hash = 0;
         if let Some(v) = self.servo_target.take() {
             self.bump_motion_generation();
@@ -13,7 +21,7 @@ impl SupervisorInner {
 
     /// Clear a target at a call site that previously discarded its buffer.
     pub(crate) fn discard_servo_target(&mut self) {
-        if self.servo_target_kin_hash == 0 {
+        if !self.has_tagged_servo_intent() {
             self.servo_target = None;
         } else {
             self.release_servo_target();
@@ -46,27 +54,33 @@ impl SupervisorInner {
         kin_hash != 0 && (!self.rt_executor_owned || kin_hash != self.active_kin_hash)
     }
 
+    pub(in crate::supervisor) fn has_tagged_servo_intent(&self) -> bool {
+        self.servo_target_kin_hash != 0 || self.gripper_stream_kin_hash != 0
+    }
+
+    fn release_tagged_jaw(&mut self) {
+        self.clear_gripper_stream_target();
+        self.gripper_stream_contact = None;
+        self.gripper_stream_contact_detector.reset();
+        if let Some((target, command)) = self.config.gripper_index().and_then(|g| {
+            self.target_positions.get_mut(g).zip(self.commanded_positions.get(g))
+        }) {
+            *target = *command;
+        }
+    }
+
     /// Release stale arm and gripper intent before intake or either output stage reads it.
     pub(crate) fn fence_stale_model_target(&mut self) {
-        let arm_stale = self.stale_jog_hash(self.servo_target_kin_hash);
-        let gripper_stale = self.stale_jog_hash(self.gripper_stream_kin_hash);
-        if arm_stale {
+        if self.stale_jog_hash(self.servo_target_kin_hash) {
             self.release_servo_target();
             let n = self.target_positions.len().min(self.commanded_positions.len());
             self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
             self.servo_settled_ticks.fill(0);
+        } else if self.stale_jog_hash(self.gripper_stream_kin_hash) {
+            self.release_tagged_jaw();
+        } else {
+            return;
         }
-        if arm_stale || gripper_stale {
-            self.clear_gripper_stream_target();
-            self.gripper_stream_contact = None;
-            self.gripper_stream_contact_detector.reset();
-            self.gripper_cap_ramp = None;
-            self.j7_admitted_stamp = None;
-            if let Some((target, command)) = self.config.gripper_index().and_then(|g| {
-                self.target_positions.get_mut(g).zip(self.commanded_positions.get(g))
-            }) {
-                *target = *command;
-            }
-        }
+        self.j7_admitted_stamp = None;
     }
 }
