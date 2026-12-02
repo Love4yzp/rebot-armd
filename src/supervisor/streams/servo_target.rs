@@ -264,6 +264,7 @@ impl SupervisorInner {
         self.jog_rt.target_armed = 0;
         self.jog_rt.target_seq = 0;
         self.jog_rt.target_lease_gen = 0;
+        self.clear_feetech_baseline_settled_ticks();
         if let Some(v) = self.servo_target.take() {
             self.bump_motion_generation();
             // the spare is empty (capacity 0) while a target holds the buffer: nothing is freed
@@ -276,6 +277,7 @@ impl SupervisorInner {
         if !self.has_tagged_servo_intent() {
             self.servo_target = None;
             self.jog_rt.active_inactivity = None;
+            self.clear_feetech_baseline_settled_ticks();
         } else {
             self.release_servo_target();
         }
@@ -308,6 +310,7 @@ impl SupervisorInner {
         if jog_armed == 0 {
             self.jog_rt.active_inactivity = None;
         }
+        self.clear_feetech_baseline_settled_ticks();
         self.servo_target_kin_hash = kin_hash;
         self.jog_rt.target_armed = jog_armed;
         self.jog_rt.target_seq = jog_seq;

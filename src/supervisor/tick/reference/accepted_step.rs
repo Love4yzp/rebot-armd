@@ -10,6 +10,7 @@ pub(in crate::supervisor) const SERVED_INTERVAL: f64 = 0.040;
 pub(in crate::supervisor) struct MotionBaseline {
     positions: [f32; crate::model::MAX_MOTION_DOF],
     velocities: [f32; crate::model::MAX_MOTION_DOF],
+    settled_ticks: [u32; crate::model::MAX_MOTION_DOF],
     echo: Option<crate::model::JogEcho>,
 }
 
@@ -18,11 +19,14 @@ impl MotionBaseline {
         let mut baseline = Self {
             positions: [0.0; crate::model::MAX_MOTION_DOF],
             velocities: [0.0; crate::model::MAX_MOTION_DOF],
+            settled_ticks: [0; crate::model::MAX_MOTION_DOF],
             echo: owner.jog_rt.echo,
         };
         let n = owner.config.dof;
         baseline.positions[..n].copy_from_slice(&owner.commanded_positions);
         baseline.velocities[..n].copy_from_slice(&owner.commanded_velocities);
+        let sn = n.min(owner.servo_settled_ticks.len());
+        baseline.settled_ticks[..sn].copy_from_slice(&owner.servo_settled_ticks[..sn]);
         baseline
     }
 }
@@ -345,16 +349,24 @@ impl SupervisorInner {
         self.commanded_accelerations.fill(0.0);
     }
 
+    pub(in crate::supervisor) fn clear_feetech_baseline_settled_ticks(&mut self) {
+        if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
+            accepted.settled_ticks.fill(0);
+        }
+    }
+
     fn restore_feetech_stream(&mut self) {
         self.restore_feetech_anchor();
         if let Some(accepted) = &self.feetech_motion_baseline {
             self.commanded_velocities.copy_from_slice(&accepted.velocities[..self.config.dof]);
+            let n = self.config.dof.min(self.servo_settled_ticks.len());
+            self.servo_settled_ticks[..n].copy_from_slice(&accepted.settled_ticks[..n]);
             self.jog_rt.echo = accepted.echo;
         } else {
+            self.servo_settled_ticks.fill(0);
             self.jog_rt.echo = None;
         }
         copy_into(&mut self.last_commanded_velocities, &self.commanded_velocities);
-        self.servo_settled_ticks.fill(0);
     }
 
     pub(in crate::supervisor) fn retire_feetech_inhibited_motion(&mut self) {
@@ -431,6 +443,7 @@ impl SupervisorInner {
                     {
                         if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
                             accepted.velocities.fill(0.0);
+                            accepted.settled_ticks.fill(0);
                         }
                     }
                     return output;
@@ -474,6 +487,8 @@ impl SupervisorInner {
                             accepted.positions[i] = target.position;
                             accepted.velocities[i] = target.velocity.unwrap_or(0.0);
                         }
+                        let n = self.config.dof.min(self.servo_settled_ticks.len());
+                        accepted.settled_ticks[..n].copy_from_slice(&self.servo_settled_ticks[..n]);
                         accepted.echo = self.jog_rt.echo;
                     }
                 }

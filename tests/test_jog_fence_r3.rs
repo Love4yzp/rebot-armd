@@ -948,6 +948,15 @@ fn scheduled_feetech_odd_slot_keeps_commanded_and_echo() {
         Some((armed, 3, true)),
         "paid zero-change even slot must commit driven_seq 3 with driven_reached == true"
     );
+    assert!(core.servo_target.is_some() && core.servo_settled_ticks.iter().all(|&t| t == 1));
+    // Failed even slot preserves accepted settle progress (1), then the 2nd paid slot finishes.
+    sent_mask.store(0, Ordering::Release);
+    tick_slot(&mut core, next_even + 2);
+    assert!(core.servo_target.is_some() && core.servo_settled_ticks.iter().all(|&t| t == 1));
+    assert_eq!(core.current_observation().jog_echo, obs_zero.jog_echo);
+    sent_mask.store(all_mask, Ordering::Release);
+    tick_slot(&mut core, next_even + 4);
+    assert!(core.servo_target.is_none(), "2nd paid reached slot must finish servo_target");
 }
 
 /// Case 6 — Spec F §4 / Spec C §4:
