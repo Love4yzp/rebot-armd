@@ -12,7 +12,6 @@ pub(crate) struct JogTargetState {
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
     pub(crate) active_inactivity: Option<(u64, Instant)>,
     pub(crate) echo: Option<crate::model::JogEcho>,
-    pub(crate) feetech_accepted_echo: Option<crate::model::JogEcho>,
 }
 
 impl SupervisorInner {
