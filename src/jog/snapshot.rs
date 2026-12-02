@@ -1,0 +1,273 @@
+//! Kinematic model snapshot of the WASM Cartesian jog (design `wasm-jog-spec` §2).
+//!
+//! The owner builds a [`KinSnapshot`] from the committed configuration (driver-intersected
+//! limits, kinematic correction, active TCP offset, camera mount) and serves it as JSON; the
+//! cockpit's WASM module and armd's self-test rebuild a [`JogModel`] from that JSON. `ArmConfig`
+//! is not the transport: it skips `arm_model` and `active_tool` when serialized.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::chain::{ArmModel, ChainFrames, ChainGeometry, JointMap, KinematicChain, MAX_CHAIN_JOINTS};
+use crate::kinematics::{self as k, Correction, Mat3, Pose};
+use crate::model::{ArmConfig, KeepoutBox, WorkspacePolicy};
+
+/// ABI version of the jog exports (`armd_jog_abi`).
+pub const KIN_ABI: u32 = 1;
+/// Version of the [`KinSnapshot`] JSON layout.
+pub const SNAPSHOT_SCHEMA: u32 = 1;
+/// Joint mapping convention stated in the snapshot.
+pub const JOINT_MAP_CONVENTION: &str = "model = sign * q + offset_rad";
+/// Most joints a jog model carries (= the target frame's `MAX_DOF`).
+pub const JOG_MAX_DOF: usize = crate::rt_core::ids::MAX_DOF;
+
+/// Default Cartesian caps when the profile `speed_cap` sets none (the cockpit's jog setting).
+pub const DEFAULT_LINEAR_CAP_MPS: f64 = 0.30;
+pub const DEFAULT_ANGULAR_CAP_RPS: f64 = 1.0;
+/// Damping threshold on the smallest singular value of the weighted task Jacobian (§1.2 item 5).
+/// Placeholder until measured per profile in sim (open question 1).
+pub const DEFAULT_SIGMA0: f64 = 0.02;
+
+/// The arm model: the built-in B601-DM code (motor -> model offsets and kinematic correction)
+/// or a URDF chain's FK geometry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KinModelSpec {
+    Builtin { model_offsets_rad: [f64; 6], correction: Option<Correction> },
+    Chain { geometry: ChainGeometry },
+}
+
+/// Cartesian speed caps of the jog (before `speed_scale`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JogCaps {
+    pub linear_mps: f64,
+    pub angular_rps: f64,
+}
+
+/// Solver tuning carried with the model.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JogTuning {
+    /// Rotation weight of the task error (m/rad), as the Cartesian actions (`kinematics::PAR.w`).
+    pub rot_weight: f64,
+    /// σ0 of the damping rule (§1.2 item 5).
+    pub sigma0: f64,
+}
+
+/// The committed kinematic model of one arm (§2 "Contents").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct KinSnapshot {
+    pub schema: u32,
+    pub kin_abi: u32,
+    pub joint_map_convention: String,
+    pub model: KinModelSpec,
+    /// armd -> model mapping of each arm joint.
+    pub model_joint_map: Vec<JointMap>,
+    pub dof: usize,
+    pub arm_dof: usize,
+    pub gripper_index: Option<usize>,
+    /// armd indices of the arm joints (model joint order).
+    pub arm_joints: Vec<usize>,
+    pub joint_names: Vec<String>,
+    /// Active tool TCP offset in the end frame (m).
+    pub tcp_offset: [f64; 3],
+    pub permanent_tool_check_points_end_m: Vec<[f32; 3]>,
+    pub transient_payload_check_points_end_m: Vec<[f32; 3]>,
+    /// Resolved R_end_cam.
+    pub r_end_cam: Mat3,
+    pub workspace: Option<WorkspacePolicy>,
+    pub keepout: Vec<KeepoutBox>,
+    /// Effective (driver-intersected) position limits `[min, max]` per joint (rad).
+    pub position_limits: Vec<[f32; 2]>,
+    /// Effective servo-streaming speed cap per joint (rad/s).
+    pub servo_max_velocity: Vec<f32>,
+    pub servo_max_lead_rad: f32,
+    /// Period at which the driver serves targets (s).
+    pub served_period_s: f64,
+    pub caps: JogCaps,
+    pub tuning: JogTuning,
+}
+
+/// Period at which the owner serves servo targets: the Feetech release grid (40 ms,
+/// `accepted_step::SERVED_INTERVAL`) for a Feetech bus, else the control period.
+pub fn served_period_s(cfg: &ArmConfig) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cfg.feetech.is_some() {
+        return 0.040;
+    }
+    1.0 / f64::from(cfg.control_frequency_hz.max(1))
+}
+
+impl KinSnapshot {
+    /// Snapshot of the committed `cfg` with the effective keep-out boxes.
+    pub fn from_config(cfg: &ArmConfig, keepout: Vec<KeepoutBox>, served_period_s: f64) -> Result<Self, String> {
+        let model = match &cfg.arm_model {
+            ArmModel::RebotDevArm(off, corr) => KinModelSpec::Builtin {
+                model_offsets_rad: *off,
+                correction: corr.as_deref().map(|p| p.joints),
+            },
+            ArmModel::Chain(c) => KinModelSpec::Chain { geometry: c.geometry() },
+        };
+        let servo = cfg.servo_limits();
+        let cap = cfg.speed_cap.as_ref();
+        Ok(Self {
+            schema: SNAPSHOT_SCHEMA,
+            kin_abi: KIN_ABI,
+            joint_map_convention: JOINT_MAP_CONVENTION.into(),
+            model,
+            model_joint_map: cfg.arm_model.joint_map(),
+            dof: cfg.dof,
+            arm_dof: cfg.arm_dof(),
+            gripper_index: cfg.gripper_index(),
+            arm_joints: cfg.arm_joint_indices(),
+            joint_names: cfg.joint_names.clone(),
+            tcp_offset: cfg.tcp_offset,
+            permanent_tool_check_points_end_m: cfg.permanent_tool_check_points_end_m.clone(),
+            transient_payload_check_points_end_m: cfg.transient_payload_check_points_end_m.clone(),
+            r_end_cam: cfg.arm_model.r_end_cam(&cfg.camera_mount, f64::from(cfg.camera_mount.tilt_deg)),
+            workspace: cfg.workspace.clone(),
+            keepout,
+            position_limits: cfg.limits.iter().map(|l| [l.min_position, l.max_position]).collect(),
+            servo_max_velocity: servo.iter().map(|l| l.max_velocity).collect(),
+            servo_max_lead_rad: cfg.servo_max_lead_rad,
+            served_period_s,
+            caps: JogCaps {
+                linear_mps: cap.and_then(|c| c.linear_mps).map_or(DEFAULT_LINEAR_CAP_MPS, f64::from),
+                angular_rps: cap.and_then(|c| c.angular_rps).map_or(DEFAULT_ANGULAR_CAP_RPS, f64::from),
+            },
+            tuning: JogTuning { rot_weight: k::PAR.w, sigma0: DEFAULT_SIGMA0 },
+        })
+    }
+}
+
+/// The jog's view of one arm, rebuilt from a [`KinSnapshot`]. Every method is alloc-free.
+#[derive(Debug, Clone)]
+pub struct JogModel {
+    pub(crate) model: ArmModel,
+    pub(crate) dof: usize,
+    pub(crate) arm_dof: usize,
+    pub(crate) tcp_offset: [f64; 3],
+    pub(crate) r_end_cam: Mat3,
+    pub(crate) lo: [f64; JOG_MAX_DOF],
+    pub(crate) hi: [f64; JOG_MAX_DOF],
+    pub(crate) vmax: [f64; JOG_MAX_DOF],
+    pub(crate) lead: f64,
+    pub(crate) period: f64,
+    pub(crate) caps: JogCaps,
+    pub(crate) tuning: JogTuning,
+}
+
+fn finite(v: f64, what: &str) -> Result<f64, String> {
+    if v.is_finite() { Ok(v) } else { Err(format!("{what} is not finite")) }
+}
+
+impl JogModel {
+    /// Rebuild the model; Err names the first inconsistent field.
+    pub fn from_snapshot(s: &KinSnapshot) -> Result<Self, String> {
+        if s.schema != SNAPSHOT_SCHEMA || s.kin_abi != KIN_ABI {
+            return Err(format!("snapshot schema {} / kin_abi {} unsupported (want {SNAPSHOT_SCHEMA} / {KIN_ABI})", s.schema, s.kin_abi));
+        }
+        if s.joint_map_convention != JOINT_MAP_CONVENTION {
+            return Err(format!("joint_map_convention '{}' unsupported", s.joint_map_convention));
+        }
+        let model = match &s.model {
+            KinModelSpec::Builtin { model_offsets_rad, correction } => {
+                if !model_offsets_rad.iter().all(|v| v.is_finite()) {
+                    return Err("model_offsets_rad is not finite".into());
+                }
+                ArmModel::rebot_dev_arm(*model_offsets_rad).with_correction(correction.as_ref())?
+            }
+            KinModelSpec::Chain { geometry } => ArmModel::Chain(Arc::new(KinematicChain::from_geometry(geometry)?)),
+        };
+        let arm_dof = model.arm_dof();
+        if !(arm_dof == 5 || arm_dof == 6) || s.arm_dof != arm_dof {
+            return Err(format!("arm_dof {} (model {arm_dof}): the jog supports 5 or 6 arm joints", s.arm_dof));
+        }
+        if s.dof < arm_dof || s.dof > JOG_MAX_DOF || s.dof > MAX_CHAIN_JOINTS {
+            return Err(format!("dof {} outside {arm_dof}..={JOG_MAX_DOF}", s.dof));
+        }
+        if s.arm_joints != (0..arm_dof).collect::<Vec<_>>() {
+            return Err(format!("arm_joints {:?}: the jog needs the arm joints first, in model order", s.arm_joints));
+        }
+        if s.model_joint_map != model.joint_map() {
+            return Err("model_joint_map does not match the model".into());
+        }
+        if s.joint_names.len() != s.dof || s.position_limits.len() != s.dof || s.servo_max_velocity.len() != s.dof {
+            return Err("joint_names / position_limits / servo_max_velocity need one entry per joint".into());
+        }
+        if s.gripper_index.is_some_and(|g| g < arm_dof || g >= s.dof) {
+            return Err("gripper_index must follow the arm joints".into());
+        }
+        let (mut lo, mut hi, mut vmax) = ([0.0; JOG_MAX_DOF], [0.0; JOG_MAX_DOF], [0.0; JOG_MAX_DOF]);
+        for i in 0..s.dof {
+            let [a, b] = s.position_limits[i];
+            lo[i] = finite(f64::from(a), "position limit")?;
+            hi[i] = finite(f64::from(b), "position limit")?;
+            vmax[i] = finite(f64::from(s.servo_max_velocity[i]), "servo_max_velocity")?;
+            if lo[i] >= hi[i] || vmax[i] <= 0.0 {
+                return Err(format!("joint {i}: empty position range or non-positive speed cap"));
+            }
+        }
+        let lead = finite(f64::from(s.servo_max_lead_rad), "servo_max_lead_rad")?;
+        let period = finite(s.served_period_s, "served_period_s")?;
+        if lead <= 0.0 || period <= 0.0 {
+            return Err("servo_max_lead_rad and served_period_s must be positive".into());
+        }
+        if !s.tcp_offset.iter().chain(s.r_end_cam.iter().flatten()).all(|v| v.is_finite()) {
+            return Err("tcp_offset / r_end_cam is not finite".into());
+        }
+        let c = s.caps;
+        let t = s.tuning;
+        if !(c.linear_mps > 0.0 && c.angular_rps > 0.0 && t.rot_weight > 0.0 && t.sigma0 > 0.0)
+            || ![c.linear_mps, c.angular_rps, t.rot_weight, t.sigma0].iter().all(|v| v.is_finite())
+        {
+            return Err("caps and tuning must be positive and finite".into());
+        }
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, lead, period, caps: c, tuning: t })
+    }
+
+    /// Parse JSON and rebuild.
+    pub fn from_json(text: &str) -> Result<(KinSnapshot, Self), String> {
+        let s: KinSnapshot = serde_json::from_str(text).map_err(|e| format!("snapshot: {e}"))?;
+        let m = Self::from_snapshot(&s)?;
+        Ok((s, m))
+    }
+
+    pub fn arm_model(&self) -> &ArmModel { &self.model }
+    pub fn dof(&self) -> usize { self.dof }
+    pub fn arm_dof(&self) -> usize { self.arm_dof }
+    pub fn served_period_s(&self) -> f64 { self.period }
+    pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
+
+    /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).
+    pub fn frames(&self, q: &[f64]) -> ChainFrames {
+        match &self.model {
+            ArmModel::RebotDevArm(off, c) => {
+                let mq: [f64; 6] = std::array::from_fn(|i| q[i] + off[i]);
+                let f = k::frames_prepared(&mq, c.as_deref());
+                let mut axes = [[0.0; 3]; MAX_CHAIN_JOINTS];
+                let mut origins = [[0.0; 3]; MAX_CHAIN_JOINTS];
+                let mut seg_r = [k::IDENTITY; MAX_CHAIN_JOINTS];
+                axes[..6].copy_from_slice(&f.axes);
+                origins[..6].copy_from_slice(&f.origins);
+                seg_r[..6].copy_from_slice(&f.seg_r);
+                ChainFrames { n: 6, end: f.end, axes, origins, seg_r }
+            }
+            ArmModel::Chain(c) => c.frames(q),
+        }
+    }
+
+    /// TCP pose of an end pose.
+    pub fn tcp_of(&self, end: &Pose) -> Pose {
+        Pose::new(end.r, k::add(&end.p, &k::mat_vec(&end.r, &self.tcp_offset)))
+    }
+
+    /// TCP pose for armd angles `q`.
+    pub fn tcp_pose(&self, q: &[f64]) -> Pose { self.tcp_of(&self.frames(q).end) }
+
+    /// Camera rotation in the base frame for armd angles `q`.
+    pub fn cam_rotation(&self, q: &[f64]) -> Mat3 { k::cam_rotation(&self.frames(q).end, &self.r_end_cam) }
+}

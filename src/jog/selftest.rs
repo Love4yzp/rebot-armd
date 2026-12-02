@@ -1,0 +1,164 @@
+//! Parity self-test of a [`KinSnapshot`] against the live owner configuration (design
+//! `wasm-jog-spec` §2 "Self-test"): the snapshot is serialized, a [`JogModel`] is rebuilt from
+//! the JSON, and both are compared. armd publishes `wasm_jog` only when every check passes.
+
+use super::snapshot::{JogModel, KinModelSpec, KinSnapshot};
+use crate::chain::MAX_CHAIN_JOINTS;
+use crate::kinematics::{self as k};
+use crate::model::ArmConfig;
+
+/// Probe poses per check.
+pub const PROBE_POSES: usize = 32;
+const POS_TOL_M: f64 = 1e-9;
+const ROT_TOL_RAD: f64 = 1e-9;
+const VALUE_TOL: f64 = 1e-12;
+
+/// The first failing check of the self-test table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfTestFailure {
+    /// Row of the table: `rebuild`, `tcp_position`, `tcp_rotation`, `camera_rotation`,
+    /// `r_end_cam`, `joint_mapping`, `correction`, `tcp_offset`, `position_limits`,
+    /// `servo_velocity_limits`, `servo_max_lead_rad`, `served_period`.
+    pub check: &'static str,
+    pub detail: String,
+}
+
+fn fail(check: &'static str, detail: impl Into<String>) -> Result<(), SelfTestFailure> {
+    Err(SelfTestFailure { check, detail: detail.into() })
+}
+
+/// Deterministic xorshift64* in [0, 1).
+fn uniform(state: &mut u64) -> f64 {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Probe poses inside the effective limits: home, the limit midpoints, then seeded random poses.
+pub fn probe_poses(cfg: &ArmConfig) -> Vec<[f64; MAX_CHAIN_JOINTS]> {
+    let n = cfg.dof.min(MAX_CHAIN_JOINTS);
+    let lim = |i: usize| cfg.limits.get(i).map_or((0.0, 0.0), |l| (f64::from(l.min_position), f64::from(l.max_position)));
+    let mut out = Vec::with_capacity(PROBE_POSES);
+    let mut home = [0.0; MAX_CHAIN_JOINTS];
+    for i in 0..n {
+        let (lo, hi) = lim(i);
+        home[i] = cfg.home_positions.get(i).map_or(0.0, |v| f64::from(*v)).clamp(lo, hi);
+    }
+    out.push(home);
+    let mut mid = [0.0; MAX_CHAIN_JOINTS];
+    for i in 0..n {
+        let (lo, hi) = lim(i);
+        mid[i] = 0.5 * (lo + hi);
+    }
+    out.push(mid);
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    while out.len() < PROBE_POSES {
+        let mut q = [0.0; MAX_CHAIN_JOINTS];
+        for i in 0..n {
+            let (lo, hi) = lim(i);
+            q[i] = lo + (hi - lo) * uniform(&mut seed);
+        }
+        out.push(q);
+    }
+    out
+}
+
+/// Run every check of the table on `snap` against the live `cfg` and the driver's served period.
+pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, driver_served_period_s: f64) -> Result<(), SelfTestFailure> {
+    let json = serde_json::to_string(snap).map_err(|e| SelfTestFailure { check: "rebuild", detail: e.to_string() })?;
+    let (back, model) = JogModel::from_json(&json).map_err(|e| SelfTestFailure { check: "rebuild", detail: e })?;
+    let live = &cfg.arm_model;
+    // joint mapping and structure
+    let lm = live.joint_map();
+    let sm = model.arm_model().joint_map();
+    if lm.len() != sm.len() || back.arm_dof != cfg.arm_dof() || back.dof != cfg.dof || back.gripper_index != cfg.gripper_index()
+        || back.joint_names != cfg.joint_names || back.arm_joints != cfg.arm_joint_indices()
+    {
+        return fail("joint_mapping", "joint count, order, names, arm_dof or gripper index differ");
+    }
+    for (i, (a, b)) in lm.iter().zip(&sm).enumerate() {
+        if a.sign != b.sign || (a.offset_rad - b.offset_rad).abs() > VALUE_TOL {
+            return fail("joint_mapping", format!("joint {i}: live {a:?}, snapshot {b:?}"));
+        }
+    }
+    if let crate::chain::ArmModel::Chain(c) = live {
+        let names: Vec<&str> = match &back.model {
+            KinModelSpec::Chain { geometry } => geometry.joints.iter().map(|j| j.name.as_str()).collect(),
+            KinModelSpec::Builtin { .. } => return fail("joint_mapping", "live model is a URDF chain, snapshot is built-in"),
+        };
+        if names != c.joint_names.iter().map(String::as_str).collect::<Vec<_>>() {
+            return fail("joint_mapping", "URDF joint names differ");
+        }
+    }
+    // kinematic correction and TCP offset values
+    match (live.correction(), model.arm_model().correction()) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let fa = serde_json::to_value(a).unwrap_or_default();
+            let fb = serde_json::to_value(b).unwrap_or_default();
+            if !values_close(&fa, &fb) {
+                return fail("correction", "kinematic correction values differ");
+            }
+        }
+        _ => return fail("correction", "kinematic correction present on one side only"),
+    }
+    if (0..3).any(|i| (cfg.tcp_offset[i] - back.tcp_offset[i]).abs() > VALUE_TOL) {
+        return fail("tcp_offset", format!("live {:?}, snapshot {:?}", cfg.tcp_offset, back.tcp_offset));
+    }
+    // camera mount
+    let rec = live.r_end_cam(&cfg.camera_mount, f64::from(cfg.camera_mount.tilt_deg));
+    if (0..3).any(|r| (0..3).any(|c| (rec[r][c] - model.r_end_cam()[r][c]).abs() > VALUE_TOL)) {
+        return fail("r_end_cam", "R_end_cam elements differ");
+    }
+    // FK parity at the probe poses
+    for (pi, q) in probe_poses(cfg).iter().enumerate() {
+        let end = live.fk(q);
+        let tcp_live = cfg.end_to_tcp(&end);
+        let tcp_snap = model.tcp_pose(q);
+        let dp = k::norm(&k::sub(&tcp_live.p, &tcp_snap.p));
+        if !(dp <= POS_TOL_M) {
+            return fail("tcp_position", format!("probe {pi}: {dp:e} m"));
+        }
+        let dr = k::angle_between(&tcp_live.r, &tcp_snap.r);
+        if !(dr <= ROT_TOL_RAD) {
+            return fail("tcp_rotation", format!("probe {pi}: {dr:e} rad"));
+        }
+        let dc = k::angle_between(&k::cam_rotation(&end, &rec), &model.cam_rotation(q));
+        if !(dc <= ROT_TOL_RAD) {
+            return fail("camera_rotation", format!("probe {pi}: {dc:e} rad"));
+        }
+    }
+    // effective limits, bitwise
+    let servo = cfg.servo_limits();
+    for i in 0..cfg.dof {
+        let l = &cfg.limits[i];
+        let [a, b] = back.position_limits[i];
+        if a.to_bits() != l.min_position.to_bits() || b.to_bits() != l.max_position.to_bits() {
+            return fail("position_limits", format!("joint {i}"));
+        }
+        if back.servo_max_velocity[i].to_bits() != servo[i].max_velocity.to_bits() {
+            return fail("servo_velocity_limits", format!("joint {i}"));
+        }
+    }
+    if back.servo_max_lead_rad.to_bits() != cfg.servo_max_lead_rad.to_bits() {
+        return fail("servo_max_lead_rad", "differs");
+    }
+    if back.served_period_s.to_bits() != driver_served_period_s.to_bits() {
+        return fail("served_period", format!("snapshot {} s, driver {driver_served_period_s} s", back.served_period_s));
+    }
+    Ok(())
+}
+
+fn values_close(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= VALUE_TOL,
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| values_close(a, b)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| values_close(v, w))),
+        _ => a == b,
+    }
+}
