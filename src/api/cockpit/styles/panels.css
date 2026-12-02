@@ -821,6 +821,11 @@ body.mode-cart .cart-zone { display: flex; }
 .ik-msg { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ik-msg.bad { color: var(--sc-status-warning-fg); }
 .ik-us { font-family: var(--mono); color: var(--sc-color-text-tertiary); }
+/* ?cart=wasm status: path, gesture state, guard / end reason with the recovery step, re-arm tap */
+.wj-line { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 6px 8px; font-size: 12px; line-height: 1.4; color: var(--sc-color-text-secondary); min-height: 24px; }
+.wj-line .wj-badge { flex: none; }
+.wj-line .wj-msg { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; padding-top: 3px; }
+.wj-line .wj-rearm { flex: none; min-height: 32px; padding: 0 12px; }
 .cart-ctl { display: grid; grid-template-columns: minmax(0, 1fr) 200px; gap: 12px; align-items: center; }
 .cart-steps { display: flex; align-items: center; justify-content: center; gap: 14px; }
 body.input-stick .cart-steps { display: none; }
