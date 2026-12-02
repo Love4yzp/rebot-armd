@@ -45,8 +45,9 @@ async fn record_only_too_tall_prior_is_ignored() {
 
 /// The depth_tall_object_fails_when_the_probe_cannot_measure scene with depth record-only: the
 /// too-tall depth height does not veto the grasp, vertical probe skips on `border`, and height
-/// falls back to `setup`; with known lens centre and only a border-clipped view, the live jaw gate
-/// refuses blind descent (`NO_WIDTH_EVIDENCE`).
+/// falls back to `setup`; with known lens centre and only border-clipped views at the acquisition
+/// pose (the border cuts the cross-section at the TCP), the live jaw gate takes the request box seen
+/// at the scan pose (`width_source` `scan_view`; before the fallback: `NO_WIDTH_EVIDENCE`).
 #[tokio::test]
 async fn record_only_too_tall_depth_falls_back_to_the_setup_height() {
     let setup = GraspSetup { camera_tilt_deg: 0.0, approach_height_m: 0.10, height_probe_m: 0.04, ..GraspSetup::default() };
@@ -58,7 +59,7 @@ async fn record_only_too_tall_depth_falls_back_to_the_setup_height() {
     assert_eq!((e.len(), e[0].0.as_str(), e[0].2, e[0].3, e[0].4.as_deref()), (2, "depth:metric_table", false, true, Some("OBJECT_TOO_TALL")), "{e:?}");
     assert_eq!(e[1], ("probe".to_string(), None, false, false, Some("border".to_string())));
     assert_eq!(a.depth_anchor.as_deref(), Some("metric_table"));
-    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")), "{a:?}");
+    assert_eq!((a.state.as_str(), a.holding, a.width_source.as_deref()), ("done", Some(true), Some("scan_view")), "{a:?}");
 }
 
 #[tokio::test]

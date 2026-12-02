@@ -303,6 +303,7 @@ impl Orchestrator {
         max_w_cap: Option<f64>,
         stage: &'static str,
         contact: Option<Vec3>,
+        scan_fallback: Option<&View>,
     ) -> Result<JawGatePass, Stop> {
         if !self.lens_known {
             if planned.tool_tilt_deg > 0.0 {
@@ -338,6 +339,7 @@ impl Orchestrator {
         let pass = gate::evaluate_gate_3d(
             &self.cam,
             views,
+            scan_fallback,
             span,
             p,
             jaw,
@@ -352,12 +354,13 @@ impl Orchestrator {
                 fit.evidence
             };
             tracing::info!(
-                "Grasp {}: live jaw gate ({stage}) PASS span={} [{:.3}, {:.3}] m views={} evidence={} cut=[{:.4}, {:.4}] m reserve={:.4} m min_open={:.4} m open={:.4} m",
+                "Grasp {}: live jaw gate ({stage}) PASS span={} [{:.3}, {:.3}] m views={} width_source={} evidence={} cut=[{:.4}, {:.4}] m reserve={:.4} m min_open={:.4} m open={:.4} m",
                 self.id,
                 pass.span_source(),
                 span.lo_z,
                 span.hi_z,
                 pass.views_used(),
+                pass.width_source(),
                 evidence,
                 fit.lo_m,
                 fit.hi_m,
@@ -366,7 +369,18 @@ impl Orchestrator {
                 open_width_m,
             );
         }
+        if pass.is_verified() {
+            self.report_width_source(pass.width_source()).await;
+        }
         Ok(pass)
+    }
+
+    /// Publishes the evidence that decided the live jaw gate (`ActionStatus::width_source`).
+    async fn report_width_source(&self, source: &'static str) {
+        self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::WidthSource {
+            source: crate::rt_core::action_diag::ShortLabel::new_truncated(source),
+        });
+        self.update_action_if_legacy(|a| a.width_source = Some(source.into())).await;
     }
 
     /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
@@ -713,9 +727,13 @@ impl Orchestrator {
         let max_w = self.max_grasp_width().await;
         let max_w_cap = (max_w > 0.0).then_some(max_w);
         let mut gate_views = Vec::with_capacity(2);
-        if let Some(v) = View::from_centred(&c, self.cam.size, "centred") {
+        // a box cut by the image border (a long object close up) counts through its cross-section
+        if let Some(v) = View::from_centred_or_clipped(&c, self.cam.size, "centred") {
             gate_views.push(v);
         }
+        // fallback when no acquisition view projects: the request box at the start pose, where
+        // the whole object was seen
+        let scan_view = self.scan_view(planned, &pose0);
         if let Some(v) = probe_evidence.high_view.take() {
             gate_views.push(v);
         }
@@ -730,6 +748,7 @@ impl Orchestrator {
                 max_w_cap,
                 "pre_descend",
                 contact,
+                scan_view.as_ref(),
             )
             .await?;
         let mut recentered_for_preopen = None;
@@ -743,7 +762,7 @@ impl Orchestrator {
             contact = self.check_tilted_contact(Some(target)).await?;
             gate_pass = self.run_live_jaw_gate(
                 planned, &gate_views, height_span, full_open_width_m,
-                gripper_uncalibrated, max_w_cap, "tilted_pregrasp", contact,
+                gripper_uncalibrated, max_w_cap, "tilted_pregrasp", contact, None,
             ).await?;
         }
         let mut active_open_width_m = full_open_width_m;
@@ -863,7 +882,7 @@ impl Orchestrator {
             if self.replace_recentre_view(&mut gate_views, recentred.as_deref())? {
                 gate_pass = self.run_live_jaw_gate(
                     planned, &gate_views, height_span, active_open_width_m,
-                    gripper_uncalibrated, max_w_cap, "post_recentre", None,
+                    gripper_uncalibrated, max_w_cap, "post_recentre", None, None,
                 ).await?;
             }
             self.phase("descend", 0.75).await?;

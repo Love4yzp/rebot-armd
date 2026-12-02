@@ -60,11 +60,12 @@ async fn other_object_with_another_label_is_not_the_target() {
 
 /// Real B601-DM 2026-12-02: close up the object fills the image height under another label
 /// ([0.357, 0.004, 0.65, 0.987]); a box centred within `match_dist_px` of the prediction is the
-/// target and the centring completes. Every centring frame is cut by the image border, so the
-/// jaw gate then has no width evidence: NO_WIDTH_EVIDENCE, not TARGET_LOST.
+/// target and the centring completes. Every centring frame is cut by the image border at the
+/// ends of the box only: the jaw gate measures the cross-section at the TCP
+/// (`width_source` `cross_section`) and the grasp holds (before: NO_WIDTH_EVIDENCE).
 #[tokio::test]
 async fn frame_filling_relabelled_box_is_tracked_by_its_centre() {
-    let (rig, _) = v8_recheck_rig().await;
+    let (rig, s) = v8_recheck_rig().await;
     let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
     wait_phase(&rig.sup, id, "centring", None).await;
     *rig.sim.relabel.lock().unwrap() = Some("vase".into());
@@ -78,6 +79,11 @@ async fn frame_filling_relabelled_box_is_tracked_by_its_centre() {
     println!("frame-filling: {} {:?} {:?}, label_flip {:?}, phases {phases:?}", a.state, a.code, a.message, a.label_flip);
     assert!(phases.iter().any(|p| p == "transition"), "centring completed: {phases:?} {a:?}");
     assert!(a.label_flip.as_ref().is_some_and(|f| f.count >= 1 && f.label == "vase"), "{a:?}");
-    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")), "{a:?}");
-    assert_idle_after(&rig.sup, id).await;
+    assert_eq!(a.width_source.as_deref(), Some("cross_section"), "{a:?}");
+    assert_eq!(serde_json::to_value(&a).unwrap()["width_source"], "cross_section");
+    // J6 alignment skips border-cut frames (`skipped:border`): the jaws keep the approach heading,
+    // so the jaw-direction check of the unclipped tests does not apply
+    assert_eq!(a.align.as_deref(), Some("skipped:border"), "{a:?}");
+    let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: true };
+    assert_holding_done(&o, &s, &rig.object, 0.004);
 }

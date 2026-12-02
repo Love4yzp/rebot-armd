@@ -10,7 +10,16 @@
 //! the geometric bound without ever letting scalar widths (`grasp_width_px`, cached depth widths)
 //! enter the gate. [`JawGatePass`] can only be minted in this module, and [`super::Orchestrator::descend`]
 //! requires `&JawGatePass`.
+//!
+//! A view whose box touches the image border (a long object seen close up) is evidence only
+//! through its cross-section: the polygon is cut to the slab of half-width
+//! [`CROSS_SECTION_HALF_M`] across the closing axis around the TCP, and the view is refused when a
+//! polygon vertex or edge within [`BORDER_MARGIN_PX`] of the image border projects into that slab
+//! (the border then cuts the object where the jaws close). Without any usable view, an optional
+//! scan-view fallback (the request box seen at the start pose, whole object visible) is evaluated
+//! alone; [`JawGatePass::width_source`] tells which evidence decided.
 
+use super::probes::occlusion_guard;
 use crate::grasp::{align_guard, touches_border, CamModel, Centred, Detection};
 use crate::grasp_select::admission::{jaw_check, JawCut, JawFit};
 use crate::grasp_select::geometry::{self as g, V2};
@@ -27,8 +36,21 @@ pub const APPROACH_TOP_MARGIN_M: f64 = 0.020;
 const MIN_AXIS_HORIZ: f64 = 0.5;
 /// Slack (m) for containment / non-empty intersection checks.
 const SPAN_EPS_M: f64 = 1e-9;
+/// Distance (px) from the image border within which a polygon vertex counts as cut by the border.
+pub const BORDER_MARGIN_PX: f64 = 4.0;
+/// Half-width (m) of the cross-section slab across the closing axis that a border-clipped view
+/// must show uncut: half the 18 mm finger width plus 6 mm for centring and tracking error.
+pub const CROSS_SECTION_HALF_M: f64 = 0.015;
 
-/// One complete, non-clipped, `align_guard`-passing frame bound to its camera pose.
+/// `width_source` of a gate pass whose views all showed the whole object.
+pub const WIDTH_SOURCE_FULL: &str = "full_view";
+/// `width_source` when a border-clipped view's cross-section decided.
+pub const WIDTH_SOURCE_CROSS_SECTION: &str = "cross_section";
+/// `width_source` when only the scan-view fallback projected.
+pub const WIDTH_SOURCE_SCAN: &str = "scan_view";
+
+/// One `align_guard`-passing frame bound to its camera pose: complete and non-clipped, or (built by
+/// [`View::from_frames_clipped`]) cut by the image border and used through its cross-section only.
 #[derive(Debug, Clone)]
 pub struct View {
     pub det: Detection,
@@ -58,6 +80,32 @@ impl View {
             obb_corners_norm: None,
             label,
         })
+    }
+
+    /// [`Self::from_frames`] that also accepts a box cut by the image border (the occlusion part
+    /// of [`align_guard`] still applies). The gate uses such a view only through its uncut
+    /// cross-section at the TCP.
+    pub fn from_frames_clipped(
+        last: &Detection,
+        frames: &[Detection],
+        pose: Pose,
+        label: &'static str,
+    ) -> Option<Self> {
+        if !valid_box(&last.box_norm) || occlusion_guard(last, frames).is_err() {
+            return None;
+        }
+        Some(Self {
+            det: last.clone(),
+            pose,
+            obb_corners_norm: None,
+            label,
+        })
+    }
+
+    /// [`Self::from_centred`], else [`Self::from_frames_clipped`] of the same frames.
+    pub fn from_centred_or_clipped(c: &Centred, size: [f64; 2], label: &'static str) -> Option<Self> {
+        Self::from_centred(c, size, label)
+            .or_else(|| Self::from_frames_clipped(&c.last, &c.frames, c.pose, label))
     }
 
     /// Build a [`View`] from a converged [`Centred`] result.
@@ -156,9 +204,16 @@ pub struct JawGatePass {
     max_grasp_width_cap: Option<f64>,
     span_source: &'static str,
     views_used: usize,
+    width_source: &'static str,
 }
 
 impl JawGatePass {
+    /// Evidence that decided the cut: [`WIDTH_SOURCE_FULL`], [`WIDTH_SOURCE_CROSS_SECTION`] or
+    /// [`WIDTH_SOURCE_SCAN`] (`unverified:no_lens_centre` for the unverified pass).
+    pub fn width_source(&self) -> &'static str {
+        self.width_source
+    }
+
     pub fn fit(&self) -> Option<JawFit> {
         self.fit
     }
@@ -215,6 +270,7 @@ pub fn unverified_no_lens_centre(lens_known: bool) -> Result<JawGatePass, Stop> 
         max_grasp_width_cap: None,
         span_source: "unverified:no_lens_centre",
         views_used: 0,
+        width_source: "unverified:no_lens_centre",
     })
 }
 
@@ -227,7 +283,7 @@ pub fn jaw_cut(
     tcp_xy: V2,
     u: V2,
 ) -> Result<JawCut, Stop> {
-    jaw_cut_counted(cam, views, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0]).map(|(cut, _)| cut)
+    jaw_cut_counted(cam, views, None, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0]).map(|(cut, ..)| cut)
 }
 
 /// Evaluate the live frame-bound jaw gate and mint a [`JawGatePass`] on success.
@@ -243,7 +299,7 @@ pub fn evaluate_gate(
     max_grasp_width_cap: Option<f64>,
 ) -> Result<JawGatePass, Stop> {
     evaluate_gate_3d(
-        cam, views, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0],
+        cam, views, None, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0],
         hard_error_m, open_width_m, max_grasp_width_cap,
     )
 }
@@ -252,6 +308,7 @@ pub fn evaluate_gate(
 pub(super) fn evaluate_gate_3d(
     cam: &CamModel,
     views: &[View],
+    scan_fallback: Option<&View>,
     span: HeightSpan,
     contact: Vec3,
     jaw: Vec3,
@@ -259,7 +316,7 @@ pub(super) fn evaluate_gate_3d(
     open_width_m: f64,
     max_grasp_width_cap: Option<f64>,
 ) -> Result<JawGatePass, Stop> {
-    let (cut, views_used) = jaw_cut_counted(cam, views, span, contact, jaw)?;
+    let (cut, views_used, width_source) = jaw_cut_counted(cam, views, scan_fallback, span, contact, jaw)?;
     let fit = jaw_check(&cut, hard_error_m, open_width_m, max_grasp_width_cap)
         .map_err(|r| fail(&r.code, r.message))?;
     Ok(JawGatePass {
@@ -270,6 +327,7 @@ pub(super) fn evaluate_gate_3d(
         max_grasp_width_cap,
         span_source: span.source,
         views_used,
+        width_source,
     })
 }
 
@@ -296,6 +354,7 @@ struct ViewHull {
     v_lo: f64,
     v_hi: f64,
     kind: PolyKind,
+    clipped: bool,
 }
 
 fn valid_box(b: &[f64; 4]) -> bool {
@@ -308,6 +367,85 @@ fn project_poly(cam: &CamModel, pose: &Pose, px: &[V2], z: f64) -> Option<Vec<V2
         .collect()
 }
 
+/// Image-border sides (bit mask) within [`BORDER_MARGIN_PX`] of pixel `p`.
+fn border_sides(p: V2, size: [f64; 2]) -> u8 {
+    let m = BORDER_MARGIN_PX;
+    u8::from(p[0] <= m)
+        | (u8::from(p[1] <= m) << 1)
+        | (u8::from(p[0] >= size[0] - m) << 2)
+        | (u8::from(p[1] >= size[1] - m) << 3)
+}
+
+/// Clip a polygon given in (u, v) coordinates to `v <= hi` (`sign` 1) or `v >= -hi` (`sign` -1).
+fn clip_half(poly: &[V2], hi: f64, sign: f64) -> Vec<V2> {
+    let inside = |p: &V2| sign * p[1] <= hi;
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    for (i, a) in poly.iter().enumerate() {
+        let b = &poly[(i + 1) % poly.len()];
+        match (inside(a), inside(b)) {
+            (true, true) => out.push(*b),
+            (true, false) | (false, true) => {
+                let t = (sign * hi - a[1]) / (b[1] - a[1]);
+                out.push([a[0] + t * (b[0] - a[0]), sign * hi]);
+                if inside(b) {
+                    out.push(*b);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    out
+}
+
+/// Cross-section of a border-clipped polygon `px` (image px) at height `z`: the closing-axis
+/// extent of its part within `|v| <= CROSS_SECTION_HALF_M` of the TCP, and the tangential extent of
+/// the visible polygon. None when the border cuts the polygon inside that slab, or the polygon
+/// does not reach the slab.
+fn cross_section(
+    cam: &CamModel,
+    pose: &Pose,
+    px: &[V2],
+    z: f64,
+    contact: Vec3,
+    jaw: Vec3,
+    v_hat: V2,
+) -> Option<(f64, f64, f64, f64)> {
+    let tcp_xy = [contact[0], contact[1]];
+    let plane = project_poly(cam, pose, px, z)?;
+    let uv: Vec<V2> = plane
+        .iter()
+        .map(|p| {
+            let d = [p[0] - tcp_xy[0], p[1] - tcp_xy[1]];
+            [d[0] * jaw[0] + d[1] * jaw[1], g::dot2(d, v_hat)]
+        })
+        .collect();
+    let half = CROSS_SECTION_HALF_M;
+    let sides: Vec<u8> = px.iter().map(|p| border_sides(*p, cam.size)).collect();
+    for i in 0..uv.len() {
+        let j = (i + 1) % uv.len();
+        if sides[i] != 0 && uv[i][1].abs() <= half {
+            return None;
+        }
+        // an edge along one border: its projection is the segment between the endpoints
+        if sides[i] & sides[j] != 0 {
+            let (lo, hi) = (uv[i][1].min(uv[j][1]), uv[i][1].max(uv[j][1]));
+            if lo <= half && hi >= -half {
+                return None;
+            }
+        }
+    }
+    let slab = clip_half(&clip_half(&uv, half, 1.0), half, -1.0);
+    if slab.is_empty() {
+        return None;
+    }
+    let (u_lo, u_hi) = slab
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
+    let (v_lo, v_hi) = g::extent_along(&plane, tcp_xy, v_hat);
+    let shift = (z - contact[2]) * jaw[2];
+    Some((u_lo + shift, u_hi + shift, v_lo, v_hi))
+}
+
 fn view_hull(
     cam: &CamModel,
     view: &View,
@@ -317,9 +455,10 @@ fn view_hull(
     v: V2,
 ) -> Option<ViewHull> {
     let tcp_xy = [contact[0], contact[1]];
-    if !valid_box(&view.det.box_norm) || touches_border(&view.det.box_norm, cam.size) {
+    if !valid_box(&view.det.box_norm) {
         return None;
     }
+    let clipped = touches_border(&view.det.box_norm, cam.size);
     let poly_hull = |pts_norm: &[V2], kind: PolyKind, require_area: bool| -> Option<ViewHull> {
         if pts_norm.len() < 3 || !pts_norm.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
             return None;
@@ -334,6 +473,18 @@ fn view_hull(
                 return None;
             }
         }
+        if clipped {
+            let a = cross_section(cam, &view.pose, &px, span.lo_z, contact, jaw, v)?;
+            let b = cross_section(cam, &view.pose, &px, span.hi_z, contact, jaw, v)?;
+            return Some(ViewHull {
+                u_lo: a.0.min(b.0),
+                u_hi: a.1.max(b.1),
+                v_lo: a.2.min(b.2),
+                v_hi: a.3.max(b.3),
+                kind,
+                clipped,
+            });
+        }
         let (u_lo_a, u_hi_a) = g::jaw_extent_at_height(&lo, contact, jaw, span.lo_z);
         let (u_lo_b, u_hi_b) = g::jaw_extent_at_height(&hi, contact, jaw, span.hi_z);
         let (v_lo_a, v_hi_a) = g::extent_along(&lo, tcp_xy, v);
@@ -344,6 +495,7 @@ fn view_hull(
             v_lo: v_lo_a.min(v_lo_b),
             v_hi: v_hi_a.max(v_hi_b),
             kind,
+            clipped,
         })
     };
     if let Some(Ok(pts)) = view.det.contour_norm.as_ref() {
@@ -364,10 +516,11 @@ fn view_hull(
 fn jaw_cut_counted(
     cam: &CamModel,
     views: &[View],
+    scan_fallback: Option<&View>,
     span: HeightSpan,
     contact: Vec3,
     jaw: Vec3,
-) -> Result<(JawCut, usize), Stop> {
+) -> Result<(JawCut, usize, &'static str), Stop> {
     if !contact.iter().all(|p| p.is_finite()) {
         return Err(fail("NO_WIDTH_EVIDENCE", "non-finite TCP contact for live jaw gate"));
     }
@@ -384,23 +537,36 @@ fn jaw_cut_counted(
     }
     let v_hat = g::perp2(g::unit2([jaw[0], jaw[1]]));
 
-    let mut u_lo = f64::NEG_INFINITY;
-    let mut u_hi = f64::INFINITY;
-    let mut v_lo = f64::NEG_INFINITY;
-    let mut v_hi = f64::INFINITY;
+    let mut hulls: Vec<ViewHull> = views
+        .iter()
+        .filter_map(|view| view_hull(cam, view, span, contact, jaw, v_hat))
+        .collect();
+    let mut width_source = if hulls.iter().any(|h| h.clipped) {
+        WIDTH_SOURCE_CROSS_SECTION
+    } else {
+        WIDTH_SOURCE_FULL
+    };
+    // The scan view is used alone, and only when no acquisition view projects; it must show the
+    // whole object (a clipped scan box is no evidence).
+    if hulls.is_empty() {
+        if let Some(h) = scan_fallback
+            .and_then(|view| view_hull(cam, view, span, contact, jaw, v_hat))
+            .filter(|h| !h.clipped)
+        {
+            width_source = WIDTH_SOURCE_SCAN;
+            hulls.push(h);
+        }
+    }
+    let used = hulls.len();
+    let (mut u_lo, mut u_hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    let (mut v_lo, mut v_hi) = (f64::NEG_INFINITY, f64::INFINITY);
     let mut best_kind = PolyKind::Box;
-    let mut used = 0usize;
-
-    for view in views {
-        let Some(h) = view_hull(cam, view, span, contact, jaw, v_hat) else {
-            continue;
-        };
+    for h in hulls {
         u_lo = u_lo.max(h.u_lo);
         u_hi = u_hi.min(h.u_hi);
         v_lo = v_lo.max(h.v_lo);
         v_hi = v_hi.min(h.v_hi);
         best_kind = best_kind.max(h.kind);
-        used += 1;
     }
     if used == 0 {
         return Err(fail(
@@ -422,7 +588,7 @@ fn jaw_cut_counted(
             format!("multi-view closing-axis intervals are disjoint ([{u_lo:.4}, {u_hi:.4}] m)"),
         ));
     }
-    Ok((JawCut::new(u_lo, u_hi, best_kind.evidence()), used))
+    Ok((JawCut::new(u_lo, u_hi, best_kind.evidence()), used, width_source))
 }
 
 #[cfg(test)]
@@ -448,18 +614,104 @@ mod sealed_token_tests {
         let views = [View { det, pose, obb_corners_norm: None, label: "tilt_replay" }];
         let span = HeightSpan { lo_z: 0.1, hi_z: 0.1, source: "exact" };
         let contact = [0.0; 3];
-        let horizontal = evaluate_gate_3d(&cam, &views, span, contact, [1.0, 0.0, 0.0], 0.0, 0.06, None).unwrap();
+        let horizontal = evaluate_gate_3d(&cam, &views, None, span, contact, [1.0, 0.0, 0.0], 0.0, 0.06, None).unwrap();
         assert!((horizontal.fit().unwrap().hi_m - 0.02).abs() < 1e-9);
 
         let (sin, cos) = 20.0f64.to_radians().sin_cos();
         let jaw = [cos, 0.0, sin];
-        let err = evaluate_gate_3d(&cam, &views, span, contact, jaw, 0.0, 0.06, None).unwrap_err();
+        let err = evaluate_gate_3d(&cam, &views, None, span, contact, jaw, 0.0, 0.06, None).unwrap_err();
         assert!(matches!(err, Stop::Fail(ref code, _) if code == "OPENING"));
-        let pass = evaluate_gate_3d(&cam, &views, span, contact, jaw, 0.0, 0.12, None).unwrap();
+        let pass = evaluate_gate_3d(&cam, &views, None, span, contact, jaw, 0.0, 0.12, None).unwrap();
         let hi = pass.fit().unwrap().hi_m;
         assert!((hi - (0.02 * cos + 0.1 * sin)).abs() < 1e-9);
         assert!(matches!(pass.recheck_opening(0.06), Err(Stop::Fail(ref code, _)) if code == "OPENING"));
         println!("Tilted live jaw gate: horizontal edge 0.020 m, tilted edge {hi:.6} m, 0.060 m opening refused");
+    }
+
+    /// Camera looking straight down from z 0.3 (`pose_z`): image x = base x, image y = -base y.
+    fn down_cam(pose_z: f64) -> (CamModel, Pose) {
+        let cam = CamModel {
+            rec: kinematics::axis_r(&[1.0, 0.0, 0.0], 0.0),
+            offset: [0.0; 3],
+            fx: 400.0,
+            fy: 400.0,
+            cx: 320.0,
+            cy: 180.0,
+            size: [640.0, 360.0],
+        };
+        (cam, Pose::new(kinematics::axis_r(&[1.0, 0.0, 0.0], std::f64::consts::PI), [0.0, 0.0, pose_z]))
+    }
+
+    fn box_view(b: [f64; 4], pose: Pose, label: &'static str) -> View {
+        let det = crate::grasp::parse_detections(&serde_json::json!([{ "box_norm": b }]), [640.0, 360.0]).pop().unwrap();
+        View::from_frames_clipped(&det, std::slice::from_ref(&det), pose, label).unwrap()
+    }
+
+    const TOP: HeightSpan = HeightSpan { lo_z: 0.1, hi_z: 0.1, source: "exact" };
+
+    /// Real B601-DM 2026-12-02: a ~18 cm banana seen close up runs past the top and bottom of the
+    /// image. Its 30 mm cross-section at the TCP lies inside the image: that is width evidence.
+    #[test]
+    fn long_object_clipped_at_both_ends_measures_its_cross_section() {
+        let (cam, pose) = down_cam(0.3);
+        // 30 mm wide along base x (60 px at 0.2 m), longer than the image along base y
+        let b = [290.0 / 640.0, 0.0, 350.0 / 640.0, 1.0];
+        let view = box_view(b, pose, "centred");
+        assert!(View::from_frames(&view.det, std::slice::from_ref(&view.det), pose, cam.size, "centred").is_none());
+        let (cut, used, source) = jaw_cut_counted(&cam, std::slice::from_ref(&view), None, TOP, [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        println!("clipped ends: cut [{:.4}, {:.4}] m, {used} view, {source}", cut.lo_m, cut.hi_m);
+        assert!((cut.lo_m + 0.015).abs() < 1e-9 && (cut.hi_m - 0.015).abs() < 1e-9, "{cut:?}");
+        assert_eq!((used, source, cut.evidence), (1, WIDTH_SOURCE_CROSS_SECTION, "box"));
+        let pass = evaluate_gate_3d(&cam, std::slice::from_ref(&view), None, TOP, [0.0; 3], [1.0, 0.0, 0.0], 0.0, 0.06, Some(0.05)).unwrap();
+        assert_eq!(pass.width_source(), WIDTH_SOURCE_CROSS_SECTION);
+        // the existing gates still apply to the cross-section
+        let err = evaluate_gate_3d(&cam, std::slice::from_ref(&view), None, TOP, [0.0; 3], [1.0, 0.0, 0.0], 0.0, 0.06, Some(0.02)).unwrap_err();
+        assert!(matches!(err, Stop::Fail(ref c, _) if c != "NO_WIDTH_EVIDENCE"), "{err:?}");
+
+        // a TCP 80 mm along the object reaches within the slab of the top border: no evidence
+        let err = jaw_cut_counted(&cam, std::slice::from_ref(&view), None, TOP, [0.0, 0.08, 0.0], [1.0, 0.0, 0.0]).unwrap_err();
+        assert!(matches!(err, Stop::Fail(ref c, _) if c == "NO_WIDTH_EVIDENCE"), "{err:?}");
+    }
+
+    /// The border cuts the object where the jaws close: no evidence from that view; the request
+    /// box at the scan pose (whole object visible) decides, and only when nothing else projects.
+    #[test]
+    fn border_across_the_cross_section_falls_back_to_the_scan_view() {
+        let (cam, pose) = down_cam(0.3);
+        // jaws closing along base x across a box cut by the left and right borders
+        let across = box_view([0.0, 0.45, 1.0, 0.55], pose, "centred");
+        let err = jaw_cut_counted(&cam, std::slice::from_ref(&across), None, TOP, [0.0; 3], [1.0, 0.0, 0.0]).unwrap_err();
+        assert!(matches!(err, Stop::Fail(ref c, ref m) if c == "NO_WIDTH_EVIDENCE" && m.contains("non-clipped")), "{err:?}");
+        // a frame-filling box (detector box over the whole image) cuts every cross-section
+        let full = box_view([0.0, 0.0, 1.0, 1.0], pose, "centred");
+        for jaw in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            assert!(jaw_cut_counted(&cam, std::slice::from_ref(&full), None, TOP, [0.0; 3], jaw).is_err());
+        }
+
+        // scan view from z 0.6: object 0.30 m along base x, 20 mm along base y, whole in the image
+        let (_, scan_pose) = down_cam(0.6);
+        let scan = box_view([200.0 / 640.0, 172.0 / 360.0, 440.0 / 640.0, 188.0 / 360.0], scan_pose, "scan");
+        let jaw_y = [0.0, 1.0, 0.0];
+        let (cut, used, source) = jaw_cut_counted(&cam, std::slice::from_ref(&full), Some(&scan), TOP, [0.0; 3], jaw_y).unwrap();
+        println!("scan fallback: cut [{:.4}, {:.4}] m, {used} view, {source}", cut.lo_m, cut.hi_m);
+        assert!((cut.lo_m + 0.010).abs() < 1e-9 && (cut.hi_m - 0.010).abs() < 1e-9, "{cut:?}");
+        assert_eq!((used, source), (1, WIDTH_SOURCE_SCAN));
+        let pass = evaluate_gate_3d(&cam, std::slice::from_ref(&full), Some(&scan), TOP, [0.0; 3], jaw_y, 0.0, 0.06, Some(0.05)).unwrap();
+        assert_eq!(pass.width_source(), WIDTH_SOURCE_SCAN);
+        // too wide along the jaws in the scan view: the width gates refuse it
+        let err = evaluate_gate_3d(&cam, std::slice::from_ref(&full), Some(&scan), TOP, [0.0; 3], [1.0, 0.0, 0.0], 0.0, 0.06, Some(0.05)).unwrap_err();
+        assert!(matches!(err, Stop::Fail(ref c, _) if c != "NO_WIDTH_EVIDENCE"), "{err:?}");
+
+        // an acquisition view that projects wins over the scan view
+        let narrow = box_view([300.0 / 640.0, 0.0, 340.0 / 640.0, 1.0], pose, "centred");
+        let (_, _, source) = jaw_cut_counted(&cam, &[narrow], Some(&scan), TOP, [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(source, WIDTH_SOURCE_CROSS_SECTION);
+        let whole = box_view([300.0 / 640.0, 160.0 / 360.0, 340.0 / 640.0, 200.0 / 360.0], pose, "centred");
+        let (_, _, source) = jaw_cut_counted(&cam, &[whole], Some(&scan), TOP, [0.0; 3], [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(source, WIDTH_SOURCE_FULL);
+        // a scan box cut by the border is no evidence either
+        let scan_cut = box_view([0.0, 172.0 / 360.0, 440.0 / 640.0, 188.0 / 360.0], scan_pose, "scan");
+        assert!(jaw_cut_counted(&cam, std::slice::from_ref(&full), Some(&scan_cut), TOP, [0.0; 3], jaw_y).is_err());
     }
 
     #[test]

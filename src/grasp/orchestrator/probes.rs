@@ -665,9 +665,21 @@ impl Orchestrator {
         }
     }
 
+    /// The request box seen from the start pose `pose0` as a gate view (no contour or OBB), for
+    /// the scan-view fallback of the live jaw gate; None when the box touches the image border.
+    pub(super) fn scan_view(&self, planned: &PlannedGrasp, pose0: &Pose) -> Option<View> {
+        let det = Detection {
+            label: planned.request.label.clone(), score: 1.0, raw_score_valid: true, box_norm: planned.request.box_norm,
+            angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None,
+            depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None,
+            depth_width_px: None, contour_norm: None,
+        };
+        View::from_frames(&det, std::slice::from_ref(&det), *pose0, self.cam.size, "scan")
+    }
+
     pub(super) fn replace_recentre_view(&self, views: &mut Vec<View>, recentred: Option<&Centred>) -> Result<bool, Stop> {
         let Some(centred) = recentred.filter(|_| self.lens_known) else { return Ok(false) };
-        let view = View::from_centred(centred, self.cam.size, "recentre")
+        let view = View::from_centred_or_clipped(centred, self.cam.size, "recentre")
             .ok_or_else(|| fail("NO_WIDTH_EVIDENCE", "post-recentre frame is clipped or fails align_guard"))?;
         views.clear();
         views.push(view);
@@ -1051,8 +1063,13 @@ pub struct Centred {
 /// image border, `occluded` when its area differs by more than 40 % from the median area of
 /// `frames` (the jaws or a hand cover part of it).
 pub fn align_guard(last: &Detection, frames: &[Detection], size: [f64; 2]) -> Result<(), &'static str> {
+    if touches_border(&last.box_norm, size) { return Err("border"); }
+    occlusion_guard(last, frames)
+}
+
+/// The occlusion part of [`align_guard`]: `last`'s box area within ±40 % of the frames' median.
+pub fn occlusion_guard(last: &Detection, frames: &[Detection]) -> Result<(), &'static str> {
     let b = last.box_norm;
-    if touches_border(&b, size) { return Err("border"); }
     let area = |b: &[f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
     let mut areas: Vec<f64> = frames.iter().map(|d| area(&d.box_norm)).collect();
     if !areas.is_empty() {
