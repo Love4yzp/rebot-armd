@@ -505,6 +505,40 @@ pub async fn get_observation(
 
 /// GET /api/v1/observation/schema
 /// `capabilities.vision` carries the provider's modes and current mode when it reports them.
+/// `GET /api/v1/kinematics/model`: the WASM jog's kinematic snapshot with its `model_rev`
+/// (wasm-jog-spec §2), `Cache-Control: no-store`. 503 `MODEL_UNAVAILABLE` without a model.
+pub async fn get_kinematics_model(State(supervisor): State<Arc<ArmSupervisor>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let model = supervisor.kin_model(true);
+    let cap = supervisor.wasm_jog_capability();
+    let headers = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    let Some(m) = model else {
+        let body = serde_json::json!({"code": "MODEL_UNAVAILABLE", "message": "no kinematic model is published", "wasm_jog": cap});
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, headers, Json(body)).into_response();
+    };
+    let snapshot: serde_json::Value = serde_json::from_str(&m.snapshot_json).unwrap_or_default();
+    let body = serde_json::json!({
+        "snapshot": snapshot,
+        "model_rev": m.model_rev,
+        "build_id": crate::wasm_api::jog::BUILD_ID,
+        "kin_abi": crate::jog::KIN_ABI,
+        "sha256": m.sha256,
+        "self_test": match &m.self_test { Ok(()) => serde_json::json!({"ok": true}), Err(f) => serde_json::json!({"ok": false, "check": f.check, "detail": f.detail}) },
+        "wasm_jog": cap,
+    });
+    (headers, Json(body)).into_response()
+}
+
+/// `GET /api/v1/kinematics/jog.wasm`: the embedded jog WASM module (404 when armd was built
+/// without `ARMD_JOG_WASM`).
+pub async fn get_jog_wasm() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match crate::rt_core::publish::kin_model::artifact::JOG_WASM {
+        Some(bytes) => ([(axum::http::header::CONTENT_TYPE, "application/wasm"), (axum::http::header::CACHE_CONTROL, "no-store")], bytes).into_response(),
+        None => (axum::http::StatusCode::NOT_FOUND, Json(serde_json::json!({"code": "NOT_FOUND", "message": "armd was built without the jog WASM module"}))).into_response(),
+    }
+}
+
 pub async fn get_observation_schema(
     State(supervisor): State<Arc<ArmSupervisor>>,
     axum::Extension(up): axum::Extension<crate::api::proxy::DetectorUpstream>,

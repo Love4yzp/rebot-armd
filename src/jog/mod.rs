@@ -9,3 +9,16 @@ pub mod step;
 pub use selftest::{self_test, SelfTestFailure};
 pub use snapshot::{served_period_s, JogModel, KinSnapshot, KIN_ABI};
 pub use step::{JogInput, JogOutput, JogState};
+
+/// `capabilities.wasm_jog` of the observation schema.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WasmJogCapability {
+    pub available: bool,
+    pub kin_abi: u32,
+    pub build_id: String,
+    /// Current `model_rev`; None before the first model.
+    pub model_rev: Option<String>,
+    /// Why the capability is unavailable (`no_artifact`, `no_model`, `not_rt_executor`,
+    /// `self_test:<check>`).
+    pub reason: Option<String>,
+}

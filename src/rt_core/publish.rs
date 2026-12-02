@@ -41,6 +41,7 @@ use super::mailbox::MAX_DOF;
 use super::triple::{triple_buffer, Consumer, Producer};
 
 mod spares;
+pub mod kin_model;
 pub(crate) use spares::AxisObservationSpares;
 
 /// Fixed-size, `Copy` owner state published alongside every observation on [`StateHub`].
@@ -1282,6 +1283,7 @@ pub enum Poll {
 pub struct StateHub {
     state: super::rt_gate::RtGuardedMutex<HubState>,
     feetech_qualification: OnceLock<bool>,
+    kin_model: Arc<kin_model::KinModelHub>,
     /// `seq` of the newest publication (0: none yet).
     published: AtomicU64,
     dispatcher: OnceLock<std::thread::Thread>,
@@ -1369,6 +1371,7 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
         }),
         published: AtomicU64::new(0),
         feetech_qualification: OnceLock::new(),
+        kin_model: Arc::default(),
         dispatcher: OnceLock::new(),
         closed: AtomicBool::new(false),
         record: OnceLock::new(),
@@ -1533,6 +1536,9 @@ impl StateHub {
     pub(crate) fn set_feetech_qualification(&self, admitted: bool) {
         let _ = self.feetech_qualification.set(admitted);
     }
+
+    /// Published kinematic model of the WASM jog.
+    pub fn kin_model(&self) -> &Arc<kin_model::KinModelHub> { &self.kin_model }
 
     pub(crate) fn feetech_qualification(&self) -> bool {
         self.feetech_qualification.get().copied().unwrap_or_default()

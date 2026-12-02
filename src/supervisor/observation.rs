@@ -775,6 +775,7 @@ impl SupervisorInner {
             None
         };
         out.feetech_qualification = self.core.hub().feetech_qualification();
+        out.model_rev = self.core.hub().kin_model().observation_rev();
         if !out.feetech_qualification || self.driver.is_none() {
             out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
         }
@@ -1248,6 +1249,12 @@ impl ArmSupervisor {
     /// executor mode when no fresh snapshot or matching cached schema is available, and overlays
     /// live `zero_convention` from `OwnerStateSnapshot` without RT allocations).
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
+        let mut schema = self.owner_schema().await?;
+        schema.capabilities.wasm_jog = Some(self.wasm_jog_capability());
+        Ok(schema)
+    }
+
+    async fn owner_schema(&self) -> Result<ObservationSchema, ArmError> {
         if self.safety_route().is_some() {
             return self.hub.latest_cached_schema().map(|schema| (*schema).clone())
                 .ok_or_else(observation_unavailable);

@@ -4356,6 +4356,9 @@ pub struct Capabilities {
     /// Multi-arm cell capabilities; omitted when no cell config is active (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell: Option<crate::cell::CellCapabilities>,
+    /// Cockpit WASM Cartesian jog (`GET /api/v1/kinematics/model`); null from older armd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_jog: Option<crate::jog::WasmJogCapability>,
 }
 
 /// Policy-runtime features compiled into this armd instance.
@@ -4673,6 +4676,7 @@ impl Capabilities {
             },
             policy_runtime,
             cell: None,
+            wasm_jog: None,
         }
     }
 }

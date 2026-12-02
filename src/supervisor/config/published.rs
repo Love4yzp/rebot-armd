@@ -542,6 +542,26 @@ impl ArmSupervisor {
         &self.published_config
     }
 
+    /// The WASM jog's kinematic model, brought up to date with the published config (off-RT;
+    /// `wait = false` does not wait for a concurrent build).
+    pub fn kin_model(&self, wait: bool) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
+        let cfg = self.published_config.latest()?;
+        self.hub.kin_model().ensure(&cfg, wait)
+    }
+
+    /// `capabilities.wasm_jog`: available only with an embedded artifact, a model that passed
+    /// the self-test and the RT executor owning the arm.
+    pub fn wasm_jog_capability(&self) -> crate::jog::WasmJogCapability {
+        let _ = self.kin_model(true);
+        self.hub.kin_model().capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
+    }
+
+    /// Off-RT: stamps the current `model_rev` into an observation about to be sent.
+    pub fn refresh_kin_model_rev(&self, obs: &mut crate::model::ArmObservation) {
+        let _ = self.kin_model(false);
+        obs.model_rev = self.hub.kin_model().observation_rev();
+    }
+
     /// Filters `PublishedConfig::sequences.pins` on `OWNER_EXECUTOR` against the live published
     /// `StateHub` action state so stale sequence pins are never exposed once the owning action has
     /// reached a terminal state (even before async `cleanup()` clears `pins`).

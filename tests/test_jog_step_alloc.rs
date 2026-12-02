@@ -71,3 +71,21 @@ fn jog_step_is_alloc_free_on_both_profiles() {
         assert!(statuses & 1 != 0 && statuses & (1 << 4) != 0, "statuses {statuses:#b}");
     }
 }
+
+#[test]
+fn observation_model_rev_is_alloc_free() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _g = rt.enter();
+    let sup = armd::ArmSupervisor::new(ArmConfig::rebot_dm());
+    assert!(sup.kin_model(true).is_some());
+    let hub = std::sync::Arc::clone(sup.hub().kin_model());
+    ALLOCS.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    let mut n = 0;
+    for _ in 0..100 {
+        n += hub.observation_rev().map_or(0, |r| r.as_str().len());
+    }
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0);
+    assert!(n > 0);
+}

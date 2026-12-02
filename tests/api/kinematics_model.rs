@@ -1,0 +1,99 @@
+//! `GET /api/v1/kinematics/model` and `model_rev` (wasm-jog-spec §2 "Revision", A3).
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use armd::jog::JogModel;
+use armd::{create_router, ArmConfig, ArmObservation, ArmSupervisor, OperatorAuth};
+use tokio::net::TcpListener;
+
+async fn serve(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>) {
+    let sup = Arc::new(ArmSupervisor::new(config));
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, sup)
+}
+
+async fn get(addr: SocketAddr, path: &str) -> (reqwest::StatusCode, Option<String>, serde_json::Value) {
+    let res = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+    let cc = res.headers().get("cache-control").map(|v| v.to_str().unwrap().to_string());
+    (res.status(), cc, res.json().await.unwrap())
+}
+
+fn rev_parts(rev: &str) -> (String, u64, String) {
+    let p: Vec<&str> = rev.split('-').collect();
+    assert_eq!(p.len(), 3, "{rev}");
+    assert_eq!(p[0].len(), 16);
+    assert_eq!(p[2].len(), 8);
+    (p[0].into(), p[1].parse().unwrap(), p[2].into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_endpoint_serves_the_snapshot_and_its_revision() {
+    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
+    let (status, cc, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    assert_eq!(body["kin_abi"], 1);
+    assert_eq!(body["build_id"], armd::wasm_api::jog::BUILD_ID);
+    assert_eq!(body["self_test"]["ok"], true, "{body}");
+    let rev = body["model_rev"].as_str().unwrap().to_string();
+    let (_, gen1, sha8) = rev_parts(&rev);
+    assert_eq!(gen1, 1);
+    assert_eq!(&body["sha256"].as_str().unwrap()[..8], sha8);
+    // the cockpit's init request is this body
+    let snap: armd::jog::KinSnapshot = serde_json::from_value(body["snapshot"].clone()).unwrap();
+    let m = JogModel::from_snapshot(&snap).unwrap();
+    assert_eq!(m.arm_dof(), 6);
+    assert_eq!(m.served_period_s(), 1.0 / 50.0);
+    // capability: the self-test passed; the remaining reason is the build or the owner
+    let cap = &body["wasm_jog"];
+    assert_eq!(cap["model_rev"], rev.as_str());
+    let reason = cap["reason"].as_str().unwrap_or("");
+    assert!(!reason.starts_with("self_test"), "{cap}");
+    let (_, _, schema) = get(addr, "/api/v1/observation/schema").await;
+    assert_eq!(schema["capabilities"]["wasm_jog"], *cap);
+
+    // the observation carries the same revision
+    let (_, _, obs) = get(addr, "/api/v1/observation").await;
+    let obs: ArmObservation = serde_json::from_value(obs).unwrap();
+    assert_eq!(obs.model_rev.as_ref().map(|r| r.as_str().to_string()).as_deref(), Some(rev.as_str()));
+
+    // a publication that leaves the snapshot unchanged keeps the revision
+    sup.published_config_hub().update(|c| c.max_episode_s += 1.0);
+    let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(body["model_rev"], rev.as_str());
+
+    // a committed TCP change advances the generation and the observation follows
+    sup.published_config_hub().update(|c| c.config.tcp_offset = [0.0, 0.0, 0.05]);
+    let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    let rev2 = body["model_rev"].as_str().unwrap().to_string();
+    let (_, gen2, _) = rev_parts(&rev2);
+    assert_eq!(gen2, 2, "{rev2}");
+    assert_eq!(body["snapshot"]["tcp_offset"][2], 0.05);
+    let mut deadline = 0;
+    loop {
+        let (_, _, obs) = get(addr, "/api/v1/observation").await;
+        if obs["model_rev"] == rev2.as_str() {
+            break;
+        }
+        deadline += 1;
+        assert!(deadline < 100, "observation model_rev {} != {rev2}", obs["model_rev"]);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
+    let (addr, _) = serve(ArmConfig::rebot_dm()).await;
+    let res = reqwest::get(format!("http://{addr}/api/v1/kinematics/jog.wasm")).await.unwrap();
+    match armd::rt_core::publish::kin_model::artifact::JOG_WASM {
+        Some(bytes) => {
+            assert_eq!(res.status(), reqwest::StatusCode::OK);
+            assert_eq!(res.bytes().await.unwrap().as_ref(), bytes);
+        }
+        None => assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND),
+    }
+}

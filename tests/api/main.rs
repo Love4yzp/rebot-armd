@@ -5,6 +5,7 @@ mod api_and_mock;
 mod capabilities;
 mod diagnostics;
 mod exec_perception_routes;
+mod kinematics_model;
 mod lease_preemption;
 mod owner_auto;
 mod protocol_vectors;

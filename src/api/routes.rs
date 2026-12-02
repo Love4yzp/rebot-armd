@@ -394,6 +394,8 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     // Core observation, torque, heartbeat, motion, actions
     rr!(GET    "/api/v1/observation",               rest::get_observation,        ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/observation/schema",        rest::get_observation_schema, ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/kinematics/model",          rest::get_kinematics_model,   ExecutorRequest, None,      None,              Allowed, Allowed),
+    rr!(GET    "/api/v1/kinematics/jog.wasm",       rest::get_jog_wasm,           OwnerAgnostic,   None,      None,              Allowed, Allowed),
     rr!(GET_ALWAYS "/api/v1/owner/status",          rest::get_owner_status,       OwnerAgnostic,   None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/cell/status",               rest::get_cell_status,        OwnerAgnostic,   None,      None,              Allowed, Allowed),
     rr!(POST   "/api/v1/torque",                    rest::set_torque,             ExecutorRequest, InHandler, RestNoActiveLease, Fenced, Fenced),

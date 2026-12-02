@@ -60,6 +60,10 @@ pub struct ArmObservation {
     pub feetech_servo_limits: Option<Box<FeetechLimitSnapshot>>,
     #[serde(skip)]
     feetech_limit_spare: FeetechLimitSpare,
+    /// Revision of the kinematic model served at `GET /api/v1/kinematics/model`
+    /// (`"<boot_id>-<generation>-<sha256[0..8]>"`); null before the first model.
+    #[serde(default)]
+    pub model_rev: Option<HolderLabel>,
     pub timestamp: f64,
     pub positions: Vec<f32>,
     pub velocities: Vec<f32>,
@@ -193,6 +197,7 @@ impl ArmObservation {
             feetech_qualification: false,
             feetech_servo_limits: None,
             feetech_limit_spare: FeetechLimitSpare::default(),
+            model_rev: None,
             timestamp: 0.0, positions: Vec::new(), velocities: Vec::new(), torques: Vec::new(), temperatures: Vec::new(),
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
@@ -364,4 +369,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

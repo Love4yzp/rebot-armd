@@ -20,6 +20,7 @@ fn main() {
     std::fs::create_dir_all(&out_dir).expect("create $OUT_DIR/cockpit");
     std::fs::write(out_dir.join("index.html"), assembled.page).expect("write $OUT_DIR/cockpit/index.html");
     jog_build_id();
+    embed_jog_wasm();
 }
 
 /// Sources whose content defines the jog's numerical behaviour and ABI.
@@ -46,4 +47,20 @@ fn jog_build_id() {
         }
     }
     println!("cargo:rustc-env=ARMD_JOG_BUILD_ID=jog1-{}-{h:016x}", std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
+}
+
+/// `$OUT_DIR/jog_wasm.rs`: the jog WASM artifact named by `ARMD_JOG_WASM`
+/// (scripts/build_jog_wasm.sh), or `None` when the variable is absent (`wasm_jog` unavailable).
+fn embed_jog_wasm() {
+    println!("cargo:rerun-if-env-changed=ARMD_JOG_WASM");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("jog_wasm.rs");
+    let body = match std::env::var("ARMD_JOG_WASM").ok().filter(|p| !p.is_empty()) {
+        Some(path) => {
+            let abs = std::fs::canonicalize(&path).unwrap_or_else(|e| panic!("ARMD_JOG_WASM={path}: {e}"));
+            println!("cargo:rerun-if-changed={}", abs.display());
+            format!("pub const JOG_WASM: Option<&[u8]> = Some(include_bytes!({:?}));\n", abs.display().to_string())
+        }
+        None => "pub const JOG_WASM: Option<&[u8]> = None;\n".to_string(),
+    };
+    std::fs::write(out, body).expect("write $OUT_DIR/jog_wasm.rs");
 }
