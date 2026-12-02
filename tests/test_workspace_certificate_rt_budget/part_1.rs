@@ -577,7 +577,7 @@ fn t3_differential_rt_outside_start_reject_implies_161_sweep_reject() {
             let tf = TargetFrame {
                 arm: ArmId::LOCAL, boot, stream, seq: 1, authority, policy_generation: 0,
                 input_at: now, vision_at: None, vision_frame_id: None,
-                deadline: now + Duration::from_secs(1), dof: 7, q: q_arr, replaceable: true,
+                deadline: now + Duration::from_secs(1), dof: 7, q: q_arr, replaceable: true, model_generation: 0,
             };
             let cctx = CommitCtx { arm: ArmId::LOCAL, boot, now, stop_generation: inner.current_stop_gen() };
             inner.consume_target(&tf, &cctx).expect("consume servo target");

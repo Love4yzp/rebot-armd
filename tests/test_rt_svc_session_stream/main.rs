@@ -708,7 +708,7 @@ async fn energized_uncertain_session_triggers_same_release_safe_hold_with_zero_a
         deadline,
         dof: 7,
         q: [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, -1.2, 0.0],
-        replaceable: true,
+        replaceable: true, model_generation: 0,
     });
     assert_eq!(submitted, armd::rt_core::mailbox::Submitted::Accepted);
     clock.advance(period_ns);
