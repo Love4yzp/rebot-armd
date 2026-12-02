@@ -207,10 +207,12 @@ fn make_deb_fixture() -> DebFixture {
 }
 
 #[cfg(target_os = "linux")]
-fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output {
+fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output { run_build_deb_pinned(fx, args, true) }
+
+fn run_build_deb_pinned(fx: &DebFixture, args: &[&str], pinned: bool) -> std::process::Output {
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    Command::new("bash")
-        .arg(fx.repo.join("scripts/build_deb.sh"))
+    let mut cmd = Command::new("bash");
+    cmd.arg(fx.repo.join("scripts/build_deb.sh"))
         .args(args)
         .env("PATH", format!("{}:{orig_path}", fx.fake_bin.display()))
         .env("CARGO_TARGET_DIR", &fx.conflicting_target)
@@ -218,8 +220,14 @@ fn run_build_deb(fx: &DebFixture, args: &[&str]) -> std::process::Output {
         .env("REBOT_SDK_DIR", &fx.sdk_dir)
         .env("REBOT_VISION_BIN", &fx.vision_bin)
         .env("REBOT_MODELS_DIR", &fx.models_dir)
-        .output()
-        .expect("run build_deb.sh")
+        .env_remove("ARMD_JOG_WASM");
+    if pinned {
+        // digest of the stub jog WASM build (scripts/build_jog_wasm.sh in the fixture)
+        cmd.env("ARMD_JOG_WASM_SHA256", "cd5d4935a48c0672cb06407bb443bc0087aff947c6b864bac886982c73b3027f");
+    } else {
+        cmd.env_remove("ARMD_JOG_WASM_SHA256");
+    }
+    cmd.output().expect("run build_deb.sh")
 }
 
 // Linux only: build_deb.sh uses GNU tar options (--sort=name).
@@ -237,6 +245,12 @@ fn build_deb_packages_armd_without_standalone_index_html() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("--target-dir"), "dry-run {args:?} missing --target-dir:\n{stdout}");
     }
+
+    // 1b. Without the jog WASM digest pin the build stops before compiling.
+    let unpinned = run_build_deb_pinned(&fx, &["--flavor", "lite", "0.0.1-test"], false);
+    assert!(!unpinned.status.success(), "build_deb.sh must refuse without ARMD_JOG_WASM_SHA256");
+    let err = String::from_utf8_lossy(&unpinned.stderr);
+    assert!(err.contains("ARMD_JOG_WASM_SHA256"), "unpinned build failed for another reason:\n{err}");
 
     // 2. Lite flavor from clean checkout without target/ and with conflicting CARGO_TARGET_DIR.
     let lite_out = run_build_deb(&fx, &["--flavor", "lite", "0.0.1-test"]);

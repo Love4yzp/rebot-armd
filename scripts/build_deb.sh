@@ -149,20 +149,26 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 mkdir -p "${TARGET_DIR}"
-# The cockpit's jog WASM module, embedded in armd (build.rs reads ARMD_JOG_WASM). A preset
-# ARMD_JOG_WASM (the CI-tested artifact) is embedded as is; otherwise scripts/build_jog_wasm.sh,
-# the path CI uses, builds it without the riscv RUSTFLAGS above. ARMD_JOG_WASM_SHA256 pins it.
+# The cockpit's jog WASM module, embedded in armd (build.rs reads ARMD_JOG_WASM). The digest
+# pin ARMD_JOG_WASM_SHA256 (the sha256 the CI jog-wasm job reports for the tested artifact) is
+# required: a preset ARMD_JOG_WASM (the CI artifact) must match it, and a rebuild through
+# scripts/build_jog_wasm.sh (the CI build path, without the riscv RUSTFLAGS above) must
+# reproduce it. Without the pin the build stops.
+if [ -z "${ARMD_JOG_WASM_SHA256:-}" ]; then
+    echo "Error: set ARMD_JOG_WASM_SHA256 to the CI-tested jog WASM digest (and ARMD_JOG_WASM to its file)" >&2
+    exit 1
+fi
 if [ -n "${ARMD_JOG_WASM:-}" ]; then
     JOG_WASM="${ARMD_JOG_WASM}"
-    if [ -n "${ARMD_JOG_WASM_SHA256:-}" ] && [ "$(sha256sum "${JOG_WASM}" | cut -d' ' -f1)" != "${ARMD_JOG_WASM_SHA256}" ]; then
-        echo "Error: ${JOG_WASM} sha256 differs from ARMD_JOG_WASM_SHA256" >&2
-        exit 1
-    fi
 else
     JOG_WASM="${TARGET_DIR}/jog-wasm/armd_jog.wasm"
     env -u RUSTFLAGS "${REPO_ROOT}/scripts/build_jog_wasm.sh" "${JOG_WASM}"
 fi
-echo "      jog wasm: ${JOG_WASM} sha256 $(sha256sum "${JOG_WASM}" | cut -d' ' -f1)"
+if [ "$(sha256sum "${JOG_WASM}" | cut -d' ' -f1)" != "${ARMD_JOG_WASM_SHA256}" ]; then
+    echo "Error: ${JOG_WASM} sha256 differs from ARMD_JOG_WASM_SHA256 ${ARMD_JOG_WASM_SHA256}" >&2
+    exit 1
+fi
+echo "      jog wasm: ${JOG_WASM} sha256 ${ARMD_JOG_WASM_SHA256}"
 export ARMD_JOG_WASM="${JOG_WASM}"
 cargo "${CARGO_ARGS[@]}"
 
