@@ -11,14 +11,15 @@ async fn executor_unknown_frame_without_generation_reports_lease_loss() {
         .unwrap();
 
     let unknown = json!({"type": "unknown_msg_kind", "foo": 1});
-    let with_local_generation = owner_routing_reject(&unknown, None, &supervisor, "ws:1", 7);
-    let without_local_generation = owner_routing_reject(&unknown, None, &supervisor, "ws:1", 0);
+    let with_local_generation = owner_routing_reject(&unknown, None, &supervisor, "ws:1", 7, None);
+    let without_local_generation = owner_routing_reject(&unknown, None, &supervisor, "ws:1", 0, None);
     let with_wire_generation = owner_routing_reject(
         &json!({"type": "unknown_msg_kind", "generation": 7, "epoch_id": 1}),
         None,
         &supervisor,
         "ws:1",
         7,
+        None,
     );
     let malformed_generations = [json!("7"), json!(0)].map(|generation| {
         owner_routing_reject(
@@ -27,6 +28,7 @@ async fn executor_unknown_frame_without_generation_reports_lease_loss() {
             &supervisor,
             "ws:1",
             7,
+            None,
         )
     });
     executor.stop_and_join();
@@ -66,7 +68,7 @@ async fn executor_distinguishes_unknown_commands_from_unrouted_commands() {
             "epoch_id": wire_epoch, "generation": 7, "request_id": 4,
         });
         assert_eq!(
-            owner_routing_reject(&command, None, &supervisor, "ws:1", 7),
+            owner_routing_reject(&command, None, &supervisor, "ws:1", 7, None),
             Some(json!({
                 "type": "command_reject", "request_id": 4,
                 "status": 400, "code": "INVALID_COMMAND", "error": "INVALID_COMMAND",
@@ -79,7 +81,7 @@ async fn executor_distinguishes_unknown_commands_from_unrouted_commands() {
         "type": "command", "path": crate::api::routes::LEGACY_ONLY_WS_PROBE,
         "request_id": 5, "body": {},
     });
-    let reply = owner_routing_reject(&unrouted, None, &supervisor, "ws:1", 7).unwrap();
+    let reply = owner_routing_reject(&unrouted, None, &supervisor, "ws:1", 7, None).unwrap();
     assert_eq!(reply["status"], 503);
     assert_eq!(reply["code"], "EXECUTOR_ROUTING_PENDING");
     executor.stop_and_join();

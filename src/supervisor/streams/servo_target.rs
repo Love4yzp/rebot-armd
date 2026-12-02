@@ -80,7 +80,7 @@ impl SupervisorInner {
                 self.jog_rt.gen = next;
                 self.jog_rt.cause = cause;
                 #[cfg(not(target_arch = "wasm32"))]
-                self.core.hub().jog_fence().publish_rt(next);
+                self.core.hub().jog_fence().publish_rt(next, self.jog_rt.seen.lease);
             }
             None => {
                 self.jog_rt.exhausted = true;
@@ -90,7 +90,7 @@ impl SupervisorInner {
                 {
                     self.core.hub().kin_model().set_jog_gen_exhausted();
                     self.core.hub().kin_model().publish_active_kin_hash(0);
-                    self.core.hub().jog_fence().publish_rt(u64::MAX);
+                    self.core.hub().jog_fence().publish_rt(u64::MAX, self.jog_rt.seen.lease);
                 }
             }
         }
@@ -207,7 +207,7 @@ impl SupervisorInner {
         self.jog_rt.gen = gen;
         self.jog_rt.exhausted = false;
         #[cfg(not(target_arch = "wasm32"))]
-        self.core.hub().jog_fence().publish_rt(gen);
+        self.core.hub().jog_fence().publish_rt(gen, self.jog_rt.seen.lease);
     }
 
     #[cfg(any(test, feature = "testing"))]

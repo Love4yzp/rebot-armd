@@ -119,29 +119,39 @@ pub(super) fn tag_ws_reject_if_needed(tag: Option<JogReplyTag>, reply: &mut Valu
     }
 }
 
-/// Tags a WS refusal reply with `JogReplyTag` and publishes a snapshot-gated off-RT abort intent.
+/// Tags a WS refusal reply with `JogReplyTag` and publishes a lock-free off-RT abort intent
+/// iff the frame carried a verified local lease.
 pub(super) fn apply_ws_jog_reject(
     supervisor: &ArmSupervisor,
-    local_gen: u64,
+    verified_frame_lease: Option<u64>,
     tag: Option<JogReplyTag>,
     class: crate::rt_core::jog_fence::OffRtAbortClass,
-    snap: Option<&crate::rt_core::publish::Snapshot>,
     reply: &mut Value,
 ) {
     if let Some(tag) = tag {
         attach_jog_reply_tag(reply, tag);
-        if let Some(s) = snap {
+        if let Some(frame_lease) = verified_frame_lease {
             let _ = supervisor
                 .hub()
                 .jog_fence()
-                .request_abort(s, local_gen, tag.armed, class);
-        } else if let Some(s) = supervisor.hub().latest() {
-            let _ = supervisor
-                .hub()
-                .jog_fence()
-                .request_abort(&s, local_gen, tag.armed, class);
+                .request_abort(frame_lease, tag.armed, class);
         }
     }
+}
+
+/// Verifies the frame's own lease against the socket's local generation/label and applies
+/// [`apply_ws_jog_reject`].
+pub(super) fn apply_ws_jog_reject_for_frame(
+    supervisor: &ArmSupervisor,
+    value: &Value,
+    local_generation: &AtomicU64,
+    client_label: &Mutex<Option<String>>,
+    tag: Option<JogReplyTag>,
+    class: crate::rt_core::jog_fence::OffRtAbortClass,
+    reply: &mut Value,
+) {
+    let verified = lease::check_local_command_lease(value, local_generation, client_label);
+    apply_ws_jog_reject(supervisor, verified, tag, class, reply);
 }
 
 /// Strict parser for `jog { armed, stop_generation, seq }` on ingress.
@@ -407,7 +417,7 @@ pub(super) async fn handle_executor_ws_servo(
     supervisor: &ArmSupervisor,
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Option<Option<Value>> {
-    let (mut reply_opt, class, snap) = handle_executor_ws_servo_inner(
+    let (mut reply_opt, class, lease_authorized) = handle_executor_ws_servo_inner(
         frame_kind,
         value,
         stamp,
@@ -427,13 +437,14 @@ pub(super) async fn handle_executor_ws_servo(
     .await?;
     if let Some(ref mut reply) = reply_opt {
         if reply.get("type").and_then(Value::as_str) != Some("command_ack") {
-            let local_gen = recv_generation.load(Ordering::SeqCst);
+            let verified_frame_lease = lease_authorized
+                .then(|| lease::check_local_command_lease(value, recv_generation, recv_client_label))
+                .flatten();
             apply_ws_jog_reject(
                 supervisor,
-                local_gen,
+                verified_frame_lease,
                 jog_reply_tag,
                 class,
-                snap.as_deref(),
                 reply,
             );
         }
@@ -461,7 +472,7 @@ async fn handle_executor_ws_servo_inner(
 ) -> Option<(
     Option<Value>,
     crate::rt_core::jog_fence::OffRtAbortClass,
-    Option<Arc<crate::rt_core::publish::Snapshot>>,
+    bool,
 )> {
     use crate::rt_core::executor::{ServoCommandOutcome, ServoCommandSubmitError};
     use crate::rt_core::jog_fence::OffRtAbortClass;
@@ -480,7 +491,7 @@ async fn handle_executor_ws_servo_inner(
         return Some((
             Some(json!({"type":"servo_reject", "reason":"missing_generation"})),
             OffRtAbortClass::IngressRefused,
-            None,
+            false,
         ));
     }
 
@@ -488,7 +499,7 @@ async fn handle_executor_ws_servo_inner(
         return Some((
             executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
             OffRtAbortClass::IngressRefused,
-            None,
+            true,
         ));
     };
     let mut snap = match supervisor.latest_executor_snapshot().await {
@@ -497,7 +508,7 @@ async fn handle_executor_ws_servo_inner(
             return Some((
                 executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
                 OffRtAbortClass::IngressRefused,
-                None,
+                true,
             ));
         }
     };
@@ -547,7 +558,7 @@ async fn handle_executor_ws_servo_inner(
                 "reason": snap.owner.lease_loss_reason(recv_connection, local_generation),
             })
         };
-        return Some((Some(reply), OffRtAbortClass::IngressRefused, Some(snap)));
+        return Some((Some(reply), OffRtAbortClass::IngressRefused, false));
     }
 
     // 3. Epoch check (matching legacy `ws.rs:2792`).
@@ -562,7 +573,7 @@ async fn handle_executor_ws_servo_inner(
                 "safety_state": snap.obs.safety_state,
             })
         };
-        return Some((Some(reply), OffRtAbortClass::IngressRefused, Some(snap)));
+        return Some((Some(reply), OffRtAbortClass::IngressRefused, true));
     }
 
     // Preserve ingress stop generation from reader's `AdmissionStamp` (never re-sample)
@@ -582,7 +593,7 @@ async fn handle_executor_ws_servo_inner(
         return Some((
             Some(json!({"type": "servo_reject", "reason": "not_rt_executor"})),
             OffRtAbortClass::IngressRefused,
-            Some(snap),
+            true,
         ));
     }
     if is_servo_cmd && (has_body_model_rev(value) || value.get("jog").is_some()) {
@@ -590,21 +601,21 @@ async fn handle_executor_ws_servo_inner(
         return Some((
             Some(json!({"type": "servo_reject", "reason": reason})),
             OffRtAbortClass::IngressRefused,
-            Some(snap),
+            true,
         ));
     }
     if value.get("model_rev").is_some() && value.get("jog").is_none() {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "jog_required"})),
             OffRtAbortClass::IngressRefused,
-            Some(snap),
+            true,
         ));
     }
     if value.get("jog").is_some() && value.get("model_rev").is_none() {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "invalid_jog"})),
             OffRtAbortClass::IngressRefused,
-            Some(snap),
+            true,
         ));
     }
     let strict_jog = match parse_jog_tag_strict(value) {
@@ -613,7 +624,7 @@ async fn handle_executor_ws_servo_inner(
             return Some((
                 Some(json!({"type": "servo_reject", "reason": reason})),
                 OffRtAbortClass::IngressRefused,
-                Some(snap),
+                true,
             ));
         }
     };
@@ -623,7 +634,7 @@ async fn handle_executor_ws_servo_inner(
             return Some((
                 Some(json!({"type":"servo_reject", "reason": reason})),
                 OffRtAbortClass::IngressRefused,
-                Some(snap),
+                true,
             ));
         }
     };
@@ -636,7 +647,7 @@ async fn handle_executor_ws_servo_inner(
                 epoch,
             );
             v["reason"] = json!("stopped");
-            return Some((Some(v), OffRtAbortClass::IngressRefused, Some(snap)));
+            return Some((Some(v), OffRtAbortClass::IngressRefused, true));
         }
         if tag.armed > reader_jog_gen {
             let mut v = crate::supervisor::targets::servo_reject(
@@ -645,7 +656,7 @@ async fn handle_executor_ws_servo_inner(
                 epoch,
             );
             v["reason"] = json!("jog_ended");
-            return Some((Some(v), OffRtAbortClass::IngressRefused, Some(snap)));
+            return Some((Some(v), OffRtAbortClass::IngressRefused, true));
         }
         (tag.armed, tag.seq)
     } else {
@@ -690,12 +701,12 @@ async fn handle_executor_ws_servo_inner(
                                     .lease_loss_reason(recv_connection, local_generation));
                             }
                         }
-                        Some((immediate, OffRtAbortClass::SubmitRefused, Some(snap)))
+                        Some((immediate, OffRtAbortClass::SubmitRefused, true))
                     }
                     Err(()) => Some((
                         executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
                         OffRtAbortClass::SubmitRefused,
-                        Some(snap),
+                        true,
                     )),
                 }
             }
@@ -710,21 +721,21 @@ async fn handle_executor_ws_servo_inner(
                             "reason": snap.owner.lease_loss_reason(recv_connection, local_generation),
                         })),
                         OffRtAbortClass::IngressRefused,
-                        Some(snap),
+                        false,
                     ));
                 }
                 if snap.owner.calibration_busy {
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"calibration_busy"})),
                         OffRtAbortClass::IngressRefused,
-                        Some(snap),
+                        true,
                     ));
                 }
                 let Some(sequence) = seq_opt else {
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})),
                         OffRtAbortClass::IngressRefused,
-                        Some(snap),
+                        true,
                     ));
                 };
                 if streaming_servo.last_sequence().is_some_and(|last| {
@@ -734,7 +745,7 @@ async fn handle_executor_ws_servo_inner(
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"})),
                         OffRtAbortClass::IngressRefused,
-                        Some(snap),
+                        true,
                     ));
                 }
                 streaming_servo.advance_sequence(sequence);
@@ -742,7 +753,7 @@ async fn handle_executor_ws_servo_inner(
                 Some((
                     Some(rejection(api_err, "servo_reject", epoch)),
                     OffRtAbortClass::IngressRefused,
-                    Some(snap),
+                    true,
                 ))
             }
         }
@@ -756,7 +767,7 @@ async fn handle_executor_ws_servo_inner(
             return Some((
                 Some(lease::format_command_invalid_request_id(req_id_val)),
                 OffRtAbortClass::IngressRefused,
-                Some(snap),
+                true,
             ));
         }
         *last_ordinary_request = parsed_request_id;
@@ -773,7 +784,7 @@ async fn handle_executor_ws_servo_inner(
                     epoch,
                 )),
                 OffRtAbortClass::IngressRefused,
-                Some(snap),
+                true,
             ));
         }
         let body = &value["body"];
@@ -785,7 +796,7 @@ async fn handle_executor_ws_servo_inner(
                     epoch,
                 )),
                 OffRtAbortClass::IngressRefused,
-                Some(snap),
+                true,
             ));
         }
         let targets = match positions(body.get("targets")) {
@@ -794,7 +805,7 @@ async fn handle_executor_ws_servo_inner(
                 return Some((
                     Some(lease::format_command_reject_api(req_id_val, err, epoch)),
                     OffRtAbortClass::IngressRefused,
-                    Some(snap),
+                    true,
                 ));
             }
         };
@@ -821,14 +832,14 @@ async fn handle_executor_ws_servo_inner(
                         req_id_val, reply, epoch,
                     )),
                     OffRtAbortClass::SubmitRefused,
-                    Some(snap),
+                    true,
                 ));
             }
             Err(ServoCommandSubmitError::Unavailable) => {
                 return Some((
                     executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
                     OffRtAbortClass::SubmitRefused,
-                    Some(snap),
+                    true,
                 ));
             }
         };
@@ -847,7 +858,7 @@ async fn handle_executor_ws_servo_inner(
                         post.owner.gravity_comp_active,
                     )),
                     OffRtAbortClass::SubmitRefused,
-                    None,
+                    false,
                 ));
             }
             ServoCommandOutcome::Applied {
@@ -883,11 +894,11 @@ async fn handle_executor_ws_servo_inner(
                 return Some((
                     executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
                     OffRtAbortClass::SubmitRefused,
-                    Some(snap),
+                    true,
                 ));
             }
         };
-        Some((Some(reply), OffRtAbortClass::SubmitRefused, Some(snap)))
+        Some((Some(reply), OffRtAbortClass::SubmitRefused, true))
     }
 }
 

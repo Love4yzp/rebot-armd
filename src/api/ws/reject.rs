@@ -77,6 +77,7 @@ pub(super) fn owner_routing_reject(
     supervisor: &ArmSupervisor,
     connection: &str,
     generation: u64,
+    verified_frame_lease: Option<u64>,
 ) -> Option<Value> {
     let mut reply = if supervisor.startup_bus_silent() {
         arm_silent_routing_reject(value)?
@@ -96,13 +97,33 @@ pub(super) fn owner_routing_reject(
     };
     servo::apply_ws_jog_reject(
         supervisor,
-        generation,
+        verified_frame_lease,
         jog_reply_tag,
         crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
-        None,
         &mut reply,
     );
     Some(reply)
+}
+
+pub(super) fn owner_routing_reject_for_frame(
+    value: &Value,
+    jog_reply_tag: Option<servo::JogReplyTag>,
+    supervisor: &ArmSupervisor,
+    connection: &str,
+    local_generation: &std::sync::atomic::AtomicU64,
+    client_label: &std::sync::Mutex<Option<String>>,
+) -> Option<Value> {
+    let generation = local_generation.load(std::sync::atomic::Ordering::SeqCst);
+    let verified_frame_lease =
+        super::lease::check_local_command_lease(value, local_generation, client_label);
+    owner_routing_reject(
+        value,
+        jog_reply_tag,
+        supervisor,
+        connection,
+        generation,
+        verified_frame_lease,
+    )
 }
 
 pub(super) fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
