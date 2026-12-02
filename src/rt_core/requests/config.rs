@@ -180,9 +180,7 @@ pub struct PublishedConfig {
     pub profile_floor_z_m: Option<f32>,
     pub floor_source: &'static str,
     pub workspace_revision: u64,
-    pub joint_zero_offsets: Vec<f32>,
-    /// Owner jog model generation this configuration was activated with.
-    pub model_generation: u64,
+    pub joint_zero_offsets: Vec<f32>, /** Owner jog model generation the config was activated with. */ pub model_generation: u64,
     pub zero_convention: crate::joint_zero::ZeroConvention,
     pub feetech_qualification: bool,
     pub operator_auth_enforced: bool,
@@ -1359,9 +1357,7 @@ pub struct ConfigActivated {
     pub limit_min: [f32; crate::rt_core::mailbox::MAX_DOF],
     pub limit_max: [f32; crate::rt_core::mailbox::MAX_DOF],
     pub limit_vel: [f32; crate::rt_core::mailbox::MAX_DOF],
-    pub limit_len: usize,
-    /// Owner jog model generation after the activation (carried into the published config).
-    pub model_generation: u64,
+    pub limit_len: usize, /** Owner jog model generation after the activation. */ pub model_generation: u64,
 }
 
 impl ConfigActivated {
@@ -1401,8 +1397,7 @@ impl ConfigActivated {
             limit_min,
             limit_max,
             limit_vel,
-            limit_len,
-            model_generation: core.model_generation,
+            limit_len, model_generation: core.model_generation,
         }
     }
 }
@@ -1933,8 +1928,7 @@ pub fn handle_config_exchange(
                 if let Some(d) = digest_slot.take() {
                     ex.retired.string_a = Some(std::mem::replace(&mut core.calibration_digest, d));
                 }
-                core.calibration_revision = next_rev;
-                core.advance_model_generation();
+                core.calibration_revision = next_rev; core.advance_model_generation();
                 if !core.rt_executor_owned {
                     core.refresh_schema_cache();
                 }
@@ -3009,8 +3003,7 @@ fn install_activate_config(
     }
 
     // Infallible zero-alloc, zero-free in-place swap into SupervisorInner.
-    swap_config_candidate_in_place(core, candidate, retired);
-    core.advance_model_generation();
+    swap_config_candidate_in_place(core, candidate, retired); core.advance_model_generation();
 
     if durability == Durability::Durable {
         let _ = core.core.config_mut().confirm_durable(&reservation);
@@ -5701,8 +5694,7 @@ where
             .take()
             .expect("update_published called once");
         self.sup.published_config_hub().update(|cfg| {
-            cfg.workspace_revision = activated.workspace_revision;
-            cfg.model_generation = activated.model_generation;
+            cfg.workspace_revision = activated.workspace_revision; cfg.model_generation = activated.model_generation;
             for i in 0..activated.limit_len.min(cfg.config.limits.len()) {
                 cfg.config.limits[i].min_position = activated.limit_min[i];
                 cfg.config.limits[i].max_position = activated.limit_max[i];
