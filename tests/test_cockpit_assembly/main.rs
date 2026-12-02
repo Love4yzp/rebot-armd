@@ -156,6 +156,8 @@ fn make_deb_fixture() -> DebFixture {
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     std::fs::copy(manifest.join("scripts/build_deb.sh"), repo.join("scripts/build_deb.sh")).unwrap();
     std::fs::copy(manifest.join("scripts/stage_model_assets.sh"), repo.join("scripts/stage_model_assets.sh")).unwrap();
+    // jog WASM build stub: writes the artifact build_deb.sh embeds (ARMD_JOG_WASM)
+    write_executable(&repo.join("scripts/build_jog_wasm.sh"), "#!/bin/sh\nmkdir -p \"$(dirname \"$1\")\" && printf '\\0asm' > \"$1\"\n");
     std::fs::create_dir_all(repo.join("profiles")).unwrap();
     for p in ["profiles/so_arm101.json", "profiles/rebot_b601_rs.json", "assets/so101_new_calib.urdf", "assets/ReBot_Arm_RS.urdf"] {
         std::fs::create_dir_all(repo.join(p).parent().unwrap()).unwrap();
