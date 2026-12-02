@@ -39,6 +39,16 @@ pub struct ChainGeometry {
 }
 
 impl KinematicChain {
+    pub(super) fn with_static_geometry_digest(self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let jog_geometry_digest = (self.digest_static_geometry(), self.digest_geometry_names());
+            Self { jog_geometry_digest, ..self }
+        }
+        #[cfg(target_arch = "wasm32")]
+        self
+    }
+
     /// The FK geometry of this chain.
     pub fn geometry(&self) -> ChainGeometry {
         ChainGeometry {
@@ -84,6 +94,8 @@ impl KinematicChain {
             return Err("chain tip: non-finite transform".into());
         }
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            jog_geometry_digest: (0, 0),
             robot: g.robot.clone(),
             base_link: g.base_link.clone(),
             tip_link: g.tip_link.clone(),
@@ -101,6 +113,6 @@ impl KinematicChain {
             seg_inertia: vec![[[0.0; 3]; 3]; n + 1],
             urdf_limits: vec![None; n],
             link_frames: vec![(g.base_link.clone(), 0, (IDENTITY, [0.0; 3]))],
-        })
+        }.with_static_geometry_digest())
     }
 }

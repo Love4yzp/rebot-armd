@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 mod motion_limit;
+mod servo_limits;
 pub use motion_limit::{MotionLimit, MotionLimitReason};
 
 pub(crate) mod motor_settings;
@@ -1744,6 +1745,11 @@ pub struct ArmConfig {
     /// Arm model built from the fields above (not part of the profile JSON).
     #[serde(skip)]
     pub arm_model: crate::chain::ArmModel,
+    /// Native startup digest of non-RT-sized immutable jog inputs, when needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub jog_bulk_digest: Option<u64>,
 }
 
 /// Profile field `hardware`.
@@ -1841,6 +1847,8 @@ impl Default for ArmConfig {
             cell_host: None,
             ui: None,
             arm_model: crate::chain::ArmModel::REBOT_DEV_ARM,
+            #[cfg(not(target_arch = "wasm32"))]
+            jog_bulk_digest: None,
         }
     }
 }
@@ -3602,30 +3610,6 @@ impl ArmConfig {
         Ok(declared)
     }
 
-    /// Joint limits for servo stepping: `max_velocity` capped at `servo_max_velocity`
-    /// per joint, except the 7-DOF gripper (index 6).
-    pub fn servo_limits(&self) -> Vec<JointLimit> {
-        let mut limits = Vec::with_capacity(self.limits.len());
-        self.servo_limits_into(&mut limits);
-        limits
-    }
-
-    /// [`Self::servo_limits`] into `limits`, reusing its memory.
-    pub fn servo_limits_into(&self, limits: &mut Vec<JointLimit>) {
-        limits.truncate(self.limits.len());
-        let have = limits.len();
-        for (d, s) in limits.iter_mut().zip(&self.limits) { d.clone_from(s); }
-        limits.extend(self.limits[have..].iter().cloned());
-        if let Some(caps) = &self.servo_max_velocity {
-            let gripper_idx = self.gripper_index();
-            for (i, (limit, cap)) in limits.iter_mut().zip(caps).enumerate() {
-                if let (Some(cap), false) = (cap, Some(i) == gripper_idx) {
-                    limit.max_velocity = limit.max_velocity.min(*cap);
-                }
-            }
-        }
-    }
-
     /// Factory for reBot Arm B601-DM with 6 arm joints + 1 gripper joint (7 DOF total)
     #[allow(clippy::approx_constant)] // joint limits use the rounded values from the motor profile
     pub fn rebot_dm() -> Self {
@@ -3750,6 +3734,8 @@ impl ArmConfig {
             cell_host: None,
             ui: Some(arm_ui::b601_dm_decl()),
             arm_model: crate::chain::ArmModel::REBOT_DEV_ARM,
+            #[cfg(not(target_arch = "wasm32"))]
+            jog_bulk_digest: None,
         }
     }
 }

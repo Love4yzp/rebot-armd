@@ -13,6 +13,8 @@
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
 //! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
+#[cfg(not(target_arch = "wasm32"))]
+mod content_hash;
 mod geometry;
 mod reach;
 pub use geometry::{ChainGeometry, JointGeometry};
@@ -91,8 +93,10 @@ pub struct KinematicChain {
     pre_p: Vec<Vec3>,
     /// Unit joint axis in the joint frame.
     axis: Vec<Vec3>,
-    pub(crate) sign: Vec<f64>,
-    pub(crate) offset: Vec<f64>,
+    sign: Vec<f64>,
+    offset: Vec<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    jog_geometry_digest: (u64, u64),
     /// Last joint's frame -> tip_link.
     tip: Tf,
     /// Fixed rotation from tip_link to canonical end_link.
@@ -241,6 +245,8 @@ impl KinematicChain {
         let tip_rot = k::rpy_to_r(spec.tip_rpy_rad[0], spec.tip_rpy_rad[1], spec.tip_rpy_rad[2]);
 
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            jog_geometry_digest: (0, 0),
             robot: urdf.name.clone(),
             base_link: spec.base_link.clone(),
             tip_link: spec.tip_link.clone(),
@@ -256,7 +262,7 @@ impl KinematicChain {
             seg_inertia,
             urdf_limits: movable.iter().map(|j| j.limit).collect(),
             link_frames,
-        })
+        }.with_static_geometry_digest())
     }
 
     /// Parse `text` and build the chain.

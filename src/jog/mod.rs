@@ -2,6 +2,8 @@
 //! snapshot, its parity self-test and the alloc-free step. Pure: compiled for armd and for
 //! `wasm32-unknown-unknown` (exports in `src/wasm_api/jog.rs`). No driver, supervisor or API code.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod content_hash;
 pub mod selftest;
 pub mod snapshot;
 pub mod step;
