@@ -316,6 +316,7 @@ impl ArmDriver for ZeroOffsetDriver {
     fn torque_transition_pending(&self) -> bool { self.inner.torque_transition_pending() }
     fn disable_frames_dispatched(&self) -> bool { self.inner.disable_frames_dispatched() }
     fn disable_dispatched_mask(&self) -> u64 { self.inner.disable_dispatched_mask() }
+    fn disable_unconfirmed_is_pending(&self) -> bool { self.inner.disable_unconfirmed_is_pending() }
     fn abort_enable(&mut self) { self.inner.abort_enable() }
     fn last_committed_wire_position(&self, joint: usize) -> Option<(u64, Instant, f32)> {
         let (seq, tx_at, wire_q) = self.inner.last_committed_wire_position(joint)?;

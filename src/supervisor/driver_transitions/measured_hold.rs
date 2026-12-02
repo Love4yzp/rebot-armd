@@ -995,9 +995,10 @@ impl SupervisorInner {
             crate::driver::DisableKind::DisableRequested { started_at: post_now },
         );
         match poll_res {
-            Ok(crate::driver::TorqueProgress::Done(_)) => {
-                self.disable_accepted();
-                let _ = self.torque_off_finish_in_place();
+            Ok(crate::driver::TorqueProgress::Done(outcome)) => {
+                if self.disable_done(outcome, post_now) {
+                    let _ = self.torque_off_finish_in_place();
+                }
             }
             Ok(crate::driver::TorqueProgress::Pending { .. }) => {
                 if self.all_joints_dispatched_for_disable(frames_dispatched, dispatched_mask) {

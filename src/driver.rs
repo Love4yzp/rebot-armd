@@ -1043,6 +1043,10 @@ pub trait ArmDriver: Send {
     /// active/partial disable sequence (R12 B3). Cleared when all joints complete or on enable.
     fn disable_dispatched_mask(&self) -> u64 { 0 }
 
+    /// True when `Done(Unconfirmed)` for a disable means torque may still be on (the window
+    /// ended without proof), so the owner must keep the disable pending and retry it.
+    fn disable_unconfirmed_is_pending(&self) -> bool { false }
+
     /// Aborts any pending enable handshake without transmitting further enable frames
     /// (called when E-stop or a fault intervenes mid-enable).
     fn abort_enable(&mut self) {}

@@ -285,8 +285,27 @@ impl SupervisorInner {
                 };
                 self.owner_driver_snapshot = snap;
                 let done_now = matches!(res, crate::driver::TorqueProgress::Done(_));
+                if let crate::driver::TorqueProgress::Done(outcome) = res {
+                    if !self.disable_done(outcome, post_now) {
+                        if let Some(origin) = pending_disable_origin {
+                            self.torque_transition = None;
+                            match origin {
+                                DisableOrigin::BrokerTransition => {
+                                    self.core.begin_transition(Err("FEEDBACK_UNCONFIRMED"));
+                                }
+                                DisableOrigin::LegacyWs { token, slot, .. } => {
+                                    self.settle_legacy_ws_disable_failed(token, slot, "FEEDBACK_UNCONFIRMED", None);
+                                }
+                                DisableOrigin::Park { watchdog, action_id, .. } => {
+                                    self.finish_park_disable_after_accepted(watchdog, action_id);
+                                }
+                                DisableOrigin::Detached { .. } => {}
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 if done_now {
-                    self.disable_accepted();
                     if let Some(origin) = pending_disable_origin {
                         self.torque_transition = None;
                         match origin {
@@ -712,6 +731,34 @@ impl SupervisorInner {
     /// accepted and transmitted: records `torque_intent = Off` by decision and stops holding.
     pub(crate) fn disable_accepted(&mut self) {
         self.disable_accepted_inner(true);
+    }
+
+    /// Settles a disable the driver reported `Done(outcome)`. True: accepted. False: the driver
+    /// could not prove every axis off (Feetech `Unconfirmed`); torque is reported on, the disable
+    /// stays pending and is retried every [`super::PROTECTIVE_DISABLE_PERSISTENT_INTERVAL`] until
+    /// proven, also through `BusLoss`.
+    pub(crate) fn disable_done(&mut self, outcome: crate::driver::TorqueOutcome, now: Instant) -> bool {
+        let unproven = outcome == crate::driver::TorqueOutcome::Unconfirmed
+            && self.driver.as_ref().is_some_and(|slot| {
+                slot.try_with_ref(|drv| drv.disable_unconfirmed_is_pending()).unwrap_or(false)
+            });
+        if !unproven {
+            self.disable_accepted();
+            return true;
+        }
+        let kind = match self.background_disable_retry {
+            Some(super::BackgroundDisableRetry::Active { kind, .. } | super::BackgroundDisableRetry::Persistent { kind, .. }) => Some(kind),
+            _ => self.active_disable_kind,
+        }
+        .unwrap_or(crate::driver::DisableKind::DisableRequested { started_at: now });
+        self.is_torqued = true;
+        self.disable_pending = true;
+        self.active_disable_kind = Some(kind);
+        self.background_disable_retry = Some(super::BackgroundDisableRetry::Persistent {
+            kind,
+            next_retry_at: now + super::PROTECTIVE_DISABLE_PERSISTENT_INTERVAL,
+        });
+        false
     }
 
     pub(crate) fn disable_accepted_inner(&mut self, emit_mit_shadow: bool) {
