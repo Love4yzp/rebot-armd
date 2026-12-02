@@ -30,7 +30,7 @@ WS 正常路由时，未知帧的 `generation` 缺失、无效或为 0 时，若
 | path | body |
 |---|---|
 | `/api/v1/action/move_to` | `{"position":[x,y,z], "orientation": {"rpy":[r,p,y]} \| {"quat":[w,x,y,z]} \| null, "speed": {"linear":m/s, "angular":rad/s}?, "precise":bool? (default false), "approach":"same_side"\|"direct"?, "yaw":"outward"?, "path":"linear"\|"joint"? (default "linear"), "speed_scale":0.1..1.0? (path "joint" only, default 1.0), "tag": str?}` — `precise` / `approach`: see [Same-side final approach](#same-side-final-approach--同侧接近); `yaw`: see [Outward yaw](#outward-yaw--朝外偏航); `path`: see [Joint path](#joint-path--关节空间路径) |
-| `/api/v1/action/move_relative` | `{"frame":"base"\|"tool"\|"camera", "d":[dx,dy,dz]?, "dyaw":rad?, "dpitch":rad?, "droll":rad?, "level":bool?, "speed"?, "precise"?, "approach"?, "yaw":"outward"?, "path"?, "speed_scale"?, "tag"?}` — `yaw`: see [Outward yaw](#outward-yaw--朝外偏航); `path`: see [Joint path](#joint-path--关节空间路径) |
+| `/api/v1/action/move_relative` | `{"frame":"base"\|"tool"\|"camera", "d":[dx,dy,dz]?, "dyaw":rad?, "dpitch":rad?, "droll":rad?, "level":bool?, "speed"?, "precise"?, "approach"?, "yaw":"outward"?, "path"?, "speed_scale"?, "jog":bool? (default false), "tag"?}` — `yaw`: see [Outward yaw](#outward-yaw--朝外偏航); `path`: see [Joint path](#joint-path--关节空间路径); `jog`: see [Jog chunks](#jog-chunks--点动分段) |
 | `/api/v1/action/gripper` | `{"command":"open"\|"close"\|"move", "fraction":0..1? (move only; 0 closed, 1 open), "grasp":bool? (close only, default true), "speed":rad/s? (≤2.0, default 1.0), "timeout_s":? (≤30; default max(6, expected duration + 2 s), expected duration = travel / speed + 0.5 s + settle_ms, e.g. 8.5 s for the full 5.7 rad stroke at 1 rad/s; an explicit value applies as given), "tag"?}` |
 | `/api/v1/action/gripper_zero_check` | `{"store_offset":bool? (default false), "threshold_rad":float? (default 0.10), "tag":str?}` — see [Gripper zero check and calibration](#gripper-zero-check-and-calibration--夹爪零位检查与标定) |
 | `/api/v1/gripper/calibration` | `{"offset_rad":float?, "jaw_opening":{"points":[[rad,m],...],"calibrated":bool?}?}` (WS command, lease required; REST `GET` exposed without lease) — see [Gripper zero check and calibration](#gripper-zero-check-and-calibration--夹爪零位检查与标定) |
@@ -108,6 +108,12 @@ The camera rotation is R_base_cam = R_base_end · R_end_cam, R_end_cam from `con
 - `precise: true` / `approach: "same_side"`：与 `move_to_pose` 一样，五次多项式末段按 `move_to_precise` 做同侧接近（见[同侧接近](#same-side-final-approach--同侧接近)）。
 - 动作类型仍为 `move_to` / `move_relative`。
 - 提示：直线 `move_to` / `move_relative` 因 `IK_BRANCH_FLIP` 被拒绝时，若到同一目标的关节空间移动有 IK 解（初值同上）且其五次多项式轨迹通过关节限位和扫掠工作空间检查，消息末尾加 `; a joint-space move reaches it: try path: "joint"`。这项检查只做一次目标 IK 和一次扫掠检查，不产生运动。
+
+### Jog chunks / 点动分段
+
+`"jog": true` on `move_relative` (capability `move_relative_jog`, same value as `cartesian`; absent on older armd) ends the action when its straight-line path ends: no settle phase, the action record has `settled: null`. A client that jogs in chunks (the cockpit's translate stick on `cartesian: "move_relative"` arms) can send the next chunk as soon as the action leaves `running`. Planning, workspace checks, lag scaling and `TRACKING_STALL` are unchanged. `jog` must be a boolean; `jog: true` with `path: "joint"`, `precise: true` or `approach: "same_side"`, and on `move_to`, is `INVALID_COMMAND`. Without `jog` (or `false`) the action settles as described in [Planning and execution](#planning-and-execution--规划与执行).
+
+`move_relative` 的 `"jog": true`（能力 `move_relative_jog`，与 `cartesian` 取值相同；旧版 armd 无此字段）在直线路径结束时结束动作：不做稳定阶段，动作记录 `settled: null`。分段点动的客户端（`cartesian: "move_relative"` 机械臂上座舱的平移摇杆）在动作离开 `running` 后即可发送下一段。规划、工作空间检查、滞后降速与 `TRACKING_STALL` 不变。`jog` 必须为布尔值；`jog: true` 与 `path: "joint"`、`precise: true` 或 `approach: "same_side"` 同时给出，或用于 `move_to`，返回 `INVALID_COMMAND`。不给 `jog`（或为 `false`）时动作按[规划与执行](#planning-and-execution--规划与执行)中的规则稳定。
 
 ### Speed / 速度
 

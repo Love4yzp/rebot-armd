@@ -1929,10 +1929,12 @@ pub struct PathTrajectory {
     /// When set, keeps this joint (J7 gripper) strictly at `ctx.commanded[g]` with zero velocity
     /// on every tick so arm-only adaptive children can never command J7 motion.
     hold_j7_idx: Option<usize>,
+    /// `move_relative` `jog: true`: ends at the end of the path, no settle (`jog.rs`).
+    jog: bool,
 }
 
 impl PathTrajectory {
-    pub fn new(path: JointPath) -> Self { Self { source: PathSource::Owned(path), elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None } }
+    pub fn new(path: JointPath) -> Self { Self { source: PathSource::Owned(path), elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None, jog: false } }
 
     /// Borrows a prepared Cartesian path directly from an immutable pinned plan slot
     /// without copying sample or parameter vectors.
@@ -1943,14 +1945,8 @@ impl PathTrajectory {
         arm_dof: usize,
         duration: f64,
     ) -> Self {
-        Self {
-            source: PathSource::Slot { slot, dof, arm_dof, duration },
-            elapsed: 0.0,
-            stalled_for: 0.0,
-            settle: None,
-            index: 0,
-            hold_j7_idx: None,
-        }
+        let jog = slot.jog;
+        Self { source: PathSource::Slot { slot, dof, arm_dof, duration }, elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None, jog }
     }
 
     /// Enforce owner-side J7 hold invariant on an arm-only trajectory (0 alloc).
@@ -2034,13 +2030,13 @@ impl PathTrajectory {
             q[g] = ctx.commanded[g];
         }
         if self.elapsed >= duration {
-            self.settle = Some(Settle::default());
+            let status = if self.jog { StepStatus::Done { settled: None, holding: None, gripper_gap_rad: None } } else { self.settle = Some(Settle::default()); StepStatus::Running };
             refill(&mut positions, self.source.last_slice(dof));
             if let Some(g) = self.hold_j7_idx.filter(|&g| g < dof) {
                 positions[g] = ctx.commanded[g];
             }
             zeros(&mut velocities, dof);
-            return StepOut { positions, velocities, status: StepStatus::Running, progress: 1.0, clear_gripper_stall: false };
+            return StepOut { positions, velocities, status, progress: 1.0, clear_gripper_stall: false };
         }
         velocities.clear();
         velocities.extend((0..dof).map(|i| {
@@ -3353,6 +3349,8 @@ pub struct ActionStatus {
 crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
 
 mod action_metadata;
+mod jog;
+pub use jog::{parse_jog, set_active_path_jog};
 pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
 #[doc(hidden)]
 pub use action_metadata::InlinePoseApproach;

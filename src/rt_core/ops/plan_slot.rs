@@ -16,6 +16,8 @@ pub struct PlanSlot {
     pub static_restricted: bool,
     pub action_tag: Option<crate::model::HolderLabel>,
     pub pose_approach: Option<crate::motion::InlinePoseApproach>,
+    /// `move_relative` `jog: true`: the path action ends without the settle phase.
+    pub jog: bool,
 }
 
 impl Default for PlanSlot {
@@ -28,7 +30,7 @@ impl PlanSlot {
             primitive: Primitive::None, path: PreparedPath::with_capacity(n), motion: None,
             #[cfg(not(target_arch = "wasm32"))]
             replay_approach: None,
-            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false, action_tag: None, pose_approach: None,
+            return_cert: None, measured_start: None, approach_cert: None, static_restricted: false, action_tag: None, pose_approach: None, jog: false,
         }
     }
 
@@ -55,6 +57,7 @@ impl PlanSlot {
         #[cfg(not(target_arch = "wasm32"))]
         { self.replay_approach = None; }
         (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) = (None, None, None, false);
+        self.jog = false;
     }
 
     pub fn copy_from(&mut self, other: &PlanSlot) -> Result<(), &'static str> {
@@ -66,6 +69,7 @@ impl PlanSlot {
         { self.replay_approach = other.replay_approach; }
         (self.return_cert, self.measured_start, self.approach_cert, self.static_restricted) =
             (other.return_cert, other.measured_start, other.approach_cert, other.static_restricted);
+        self.jog = other.jog;
         Ok(())
     }
 }
