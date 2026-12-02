@@ -33,6 +33,91 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
 }
 
 #[test]
+fn a_retained_jog_target_is_released_at_the_first_release_under_new_content_and_never_reaches_output() {
+    let assert_first_release_fences = |r: &mut Rig, a: u64, cmd_before: &[f32]| {
+        r.fx.core.config.servo_max_lead_rad += 0.015625;
+        r.fx.core.bump_motion_config_revision();
+        assert_ne!(r.fx.core.active_kin_hash, a);
+
+        let rep = r.fx.step();
+        assert!(rep.target.is_none());
+        assert!(r.fx.core.servo_target.is_none());
+        assert_eq!(r.fx.core.servo_target_kin_hash, 0);
+        assert!(r.fx.core.gripper_stream_target.is_none());
+        assert_eq!(r.fx.core.gripper_stream_kin_hash, 0);
+        assert!(r.fx.core.j7_admitted_stamp.is_none());
+        assert_eq!(r.fx.core.target_positions.as_slice(), cmd_before);
+        assert_eq!(r.fx.core.target_positions, r.fx.core.commanded_positions);
+        assert_eq!(r.fx.core.commanded_positions.as_slice(), cmd_before);
+        assert_eq!(r.fx.core.measured_positions.as_slice(), cmd_before);
+
+        assert!(r.fx.step().target.is_none());
+        assert_eq!(r.fx.core.commanded_positions.as_slice(), cmd_before);
+        assert_eq!(r.fx.core.measured_positions.as_slice(), cmd_before);
+        assert_eq!(r.fx.core.target_positions.as_slice(), cmd_before);
+    };
+
+    let mut r = jog_rig();
+    let g = r.fx.core.config.gripper_index().expect("B601-DM has a gripper");
+    let cmd_before = r.fx.core.commanded_positions.clone();
+    let a = r.fx.core.active_kin_hash;
+    let stream = servo_stream(r.gen);
+    let mut a_frame = TargetFrame { kin_hash: a, ..r.raw_frame(stream, r.authority(), 0.02) };
+    let j0_limit = &r.fx.core.config.limits[0];
+    assert!(a_frame.q[0] > j0_limit.min_position && a_frame.q[0] < j0_limit.max_position);
+    let g_limit = &r.fx.core.config.limits[g];
+    let g_target = cmd_before[g] - 0.05;
+    assert!(g_target > g_limit.min_position && g_target < g_limit.max_position);
+    a_frame.q[g] = g_target;
+
+    assert_eq!(r.consume(&a_frame), Ok(()));
+    assert!(r.fx.core.servo_target.is_some());
+    assert_eq!(r.fx.core.servo_target_kin_hash, a);
+    assert_eq!(r.fx.core.gripper_stream_target, Some(g_target));
+    assert_eq!(r.fx.core.gripper_stream_kin_hash, a);
+    assert!(r.fx.core.j7_admitted_stamp.is_some());
+    assert_ne!(r.fx.core.target_positions[0], cmd_before[0]);
+    assert_ne!(r.fx.core.target_positions[g], cmd_before[g]);
+    assert_eq!(r.fx.core.commanded_positions, cmd_before);
+    assert_first_release_fences(&mut r, a, &cmd_before);
+
+    // Gripper-only retained case: arm target already released while tagged jaw stays retained under A.
+    let mut r = jog_rig();
+    let g = r.fx.core.config.gripper_index().expect("B601-DM has a gripper");
+    let gp = r.fx.core.config.gripper_policy.as_mut().unwrap();
+    gp.max_close_torque_nm = Some(0.5);
+    let dir = (gp.closed_rad - gp.open_rad).signum();
+    let g_limit = &r.fx.core.config.limits[g];
+    let jaw = (g_limit.min_position + g_limit.max_position) * 0.5;
+    let g_target = jaw + dir * 0.05;
+    assert!(g_target > g_limit.min_position && g_target < g_limit.max_position);
+    r.fx.core.measured_positions[g] = jaw;
+    r.fx.core.commanded_positions[g] = jaw;
+    r.fx.core.target_positions[g] = jaw;
+    let cmd_before = r.fx.core.commanded_positions.clone();
+
+    let a = r.fx.core.active_kin_hash;
+    let stream = servo_stream(r.gen);
+    let mut a_frame = TargetFrame { kin_hash: a, ..r.raw_frame(stream, r.authority(), 0.0) };
+    a_frame.q[g] = g_target;
+    assert_eq!(r.consume(&a_frame), Ok(()));
+    r.fx.core.release_servo_arm_target();
+    r.fx.core.gripper_stalled = true;
+    r.fx.core.gripper_force_capped = true;
+    r.fx.core.gripper_stall_sign = dir;
+    r.fx.core.gripper_cap_ramp = Some(crate::motion::CapRamp::from_trip(0.7, 0.1));
+
+    assert!(r.fx.core.servo_target.is_none());
+    assert_eq!(r.fx.core.servo_target_kin_hash, 0);
+    assert_eq!(r.fx.core.gripper_stream_target, Some(g_target));
+    assert_eq!(r.fx.core.gripper_stream_kin_hash, a);
+    assert!(r.fx.core.j7_admitted_stamp.is_some());
+    assert_ne!(r.fx.core.target_positions[g], cmd_before[g]);
+    assert_eq!(r.fx.core.commanded_positions, cmd_before);
+    assert_first_release_fences(&mut r, a, &cmd_before);
+}
+
+#[test]
 fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
     let mut r = jog_rig();
     let stream = servo_stream(r.gen);
