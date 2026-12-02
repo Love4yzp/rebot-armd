@@ -260,6 +260,7 @@ pub(super) struct UrgentEStopCtx<'a> {
 /// Context passed to the bound urgent Stop reader transition handler.
 pub(super) struct UrgentStopCtx<'a> {
     pub(super) value: &'a Value,
+    pub(super) jog_reply_tag: Option<servo::JogReplyTag>,
     pub(super) reader_supervisor: &'a Arc<ArmSupervisor>,
     pub(super) reader_ws_auth: &'a super::WsAuth,
     pub(super) reader_conn_id: u64,

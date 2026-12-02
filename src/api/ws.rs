@@ -1535,6 +1535,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             if let Some(DispatchHandler::UrgentStop(handler)) = entry.map(|e| e.handler) {
                 let mut ctx = UrgentStopCtx {
                     value: &value,
+                    jog_reply_tag,
                     reader_supervisor: &reader_supervisor,
                     reader_ws_auth: &reader_ws_auth,
                     reader_conn_id,

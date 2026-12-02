@@ -2414,7 +2414,7 @@ impl ReleaseEngine {
     }
 
     pub fn ctx(&self, now: Instant) -> CommitCtx {
-        self.ctx_at(now, self.stop.current())
+        self.ctx_at(now, self.stop.applied())
     }
 
     pub fn on_checkpoint(&mut self, hook: impl FnMut(Checkpoint) + Send + 'static) { self.hook = Some(Box::new(hook)); }
