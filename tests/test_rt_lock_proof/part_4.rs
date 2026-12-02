@@ -626,19 +626,69 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                 armed0,
                 OffRtAbortClass::BacklogFull,
             ));
+            let armed1 = armed0 + 1;
             wait_until_deadline(deadline, "RT publishes aborted jog_gen", || {
                 sup.hub().latest().is_some_and(|s| {
-                    s.obs.jog_gen == armed0 + 1 && s.obs.jog_cause.code.as_str() == "BACKLOG_FULL"
+                    s.obs.jog_gen == armed1
+                        && s.obs.jog_cause.code.as_str() == "BACKLOG_FULL"
+                        && s.obs.jog_echo.is_some_and(|e| {
+                            e.armed == armed0 && e.driven_seq == 1 && e.armed < s.obs.jog_gen
+                        })
                 })
             });
 
-            // Trigger Stop and verify stop_generation & jog_gen both advance.
+            // Submit a second active jog target at `armed1 = armed0 + 1`, `jog_seq = 1`,
+            // wait for RT to publish active `jog_echo`, then trigger Stop while active.
+            let snap1 = sup.hub().latest().unwrap();
+            let mut q2 = [0.0f32; MAX_DOF];
+            q2[..7].copy_from_slice(&snap1.obs.commanded_positions);
+            q2[0] += 0.05;
+            let now2 = Instant::now();
+            let frame2 = TargetFrame {
+                arm: ArmId::LOCAL,
+                boot,
+                stream: servo_stream(lease_gen),
+                seq: 2,
+                authority: Authority {
+                    lease_generation: lease_gen,
+                    epoch: ep,
+                    stop_generation: 0,
+                    config_revision: snap1.owner.config_revision,
+                    parent_generation: 0,
+                },
+                policy_generation: 0,
+                input_at: now2,
+                vision_at: None,
+                vision_frame_id: None,
+                deadline: now2 + Duration::from_secs(5),
+                dof: 7,
+                q: q2,
+                replaceable: true,
+                kin_hash: hash,
+                jog_armed: armed1,
+                jog_seq: 1,
+            };
+            assert!(matches!(
+                handle.target_writer().lock().unwrap().submit(frame2),
+                Submitted::Accepted | Submitted::Coalesced { .. }
+            ));
+            wait_until_deadline(deadline, "RT steps second jog target and emits jog_echo", || {
+                sup.hub().latest().is_some_and(|s| {
+                    s.obs.jog_echo.is_some_and(|e| e.armed == armed1 && e.driven_seq == 1)
+                })
+            });
+
+            // Trigger Stop while the second jog target is active and verify stop_generation,
+            // jog_gen, STOPPED cause, and stale jog_echo (`armed < jog_gen`) publish without SupervisorLock.
             assert_eq!(handle.stop_requests().request(), 1);
             wait_until_deadline(deadline, "RT applies Stop and advances jog_gen", || {
                 sup.hub().latest().is_some_and(|s| {
                     s.obs.stop_generation == 1
-                        && s.obs.jog_gen > armed0 + 1
+                        && s.obs.jog_gen > armed1
                         && s.obs.jog_cause.code.as_str() == "STOPPED"
+                        && s.obs.jog_echo.is_some_and(|e| {
+                            e.armed == armed1 && e.driven_seq == 1 && e.armed < s.obs.jog_gen
+                        })
                 })
             });
 

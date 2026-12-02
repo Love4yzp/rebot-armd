@@ -347,9 +347,21 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
 
-    // (a) `jog_gen_now` observes off-RT `request_abort` via `matching_abort_class_rt` -> `bump_jog_gen_rt` -> `publish_rt`
+    // (a) `publish_at` observes off-RT `request_abort` via `jog_gen_now_with_lease` ->
+    //     `matching_abort_class_rt` -> `bump_jog_gen_rt` -> `publish_rt` and publishes
+    //     the aborted jog snapshot with 0 heap allocs.
+    let _ = inner.publish_at(0.01, 2, false);
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "publish_at off-RT abort transition allocated");
+    {
+        let snap = inner.core.hub().latest().expect("published off-RT abort snapshot");
+        assert_eq!(snap.obs.jog_gen, armed0);
+        assert_eq!(snap.obs.jog_cause.code.as_str(), "BACKLOG_FULL");
+        assert!(snap.obs.jog_echo.is_none());
+    }
+    COUNTING.store(true, Ordering::Relaxed);
     inner.tick_control(0.02);
-    inner.fill_observation(0.01, &mut obs);
+    inner.fill_observation(0.015, &mut obs);
     assert_eq!(obs.jog_gen, armed0);
     assert_eq!(obs.jog_cause.code.as_str(), "BACKLOG_FULL");
     assert!(obs.jog_echo.is_none());
@@ -367,13 +379,25 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     inner.tick_control(0.02);
     assert!(inner.servo_target.is_none());
 
-    // (e) accept jog at current gen, step -> updates jog_echo, fill_observation with jog_echo == Some
+    // (e) accept jog at current gen, step -> updates jog_echo, `publish_at` publishes active jog_echo
     let armed_step = fence.current();
     let f_step = make_frame(gen, ep, 0, rev, 8, hash, armed_step, 10, &q_ok, now, dl);
     assert!(inner.consume_target_frame_with_validity(&f_step, PolicyValidityBounds::default(), &ctx0).is_ok());
     inner.tick_control(0.02);
+    let _ = inner.publish_at(0.04, 3, false);
     inner.fill_observation(0.04, &mut obs);
     assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed_step, 10)));
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "publish_at active jog_echo transition allocated");
+    {
+        let snap = inner.core.hub().latest().expect("published active jog_echo snapshot");
+        assert_eq!(snap.obs.jog_gen, armed_step);
+        assert_eq!(
+            snap.obs.jog_echo.map(|e| (e.lease_generation, e.armed, e.driven_seq)),
+            Some((gen, armed_step, 10))
+        );
+    }
+    COUNTING.store(true, Ordering::Relaxed);
 
     // (f) non-jog superseding retained jog target -> advances jog_gen (SUPERSEDED)
     assert!(inner.consume_target_frame_with_validity(&f_non_jog, PolicyValidityBounds::default(), &ctx0).is_ok());
@@ -414,8 +438,8 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (armed_ko + 1, "KEEPOUT_HOLD"));
 
     // (j) Direct r4 lock-free `publish_rt(gen, lease)` (via `set_jog_gen_for_test`) +
-    //     `request_abort(lease, armed, class)` + `applied_stop_gen()` via `advance_stop_generation()`
-    //     + `fill_observation` — 0 allocs.
+    //     `request_abort(lease, armed, class)` + applied Stop (`authorized_stop`) +
+    //     `publish_at` — 0 allocs.
     let a_direct = fence.current();
     inner.set_jog_gen_for_test(a_direct);
     assert!(!fence.request_abort(gen + 1, a_direct, OffRtAbortClass::IngressRefused));
@@ -424,13 +448,38 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     inner.tick_control(0.02);
     inner.fill_observation(0.065, &mut obs);
     assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a_direct + 1, "SUBMIT_REFUSED"));
-    assert_eq!(inner.advance_stop_generation(), 1);
+
+    let armed_before_stop = fence.current();
+    let f_pre_stop = make_frame(gen, ep, 0, rev, 12, hash, armed_before_stop, 14, &q_ok, now, dl);
+    assert!(inner.consume_target_frame_with_validity(&f_pre_stop, PolicyValidityBounds::default(), &ctx0).is_ok());
+    inner.tick_control(0.02);
+    assert!(inner.authorized_stop());
+    let _ = inner.publish_at(0.07, 4, false);
     inner.fill_observation(0.07, &mut obs);
     assert_eq!(obs.stop_generation, 1);
+    assert!(obs.jog_gen > armed_before_stop);
     assert_eq!(obs.jog_cause.code.as_str(), "STOPPED");
+    assert!(inner.servo_target.is_none());
+    assert_eq!(
+        obs.jog_echo.map(|e| (e.lease_generation, e.armed, e.driven_seq)),
+        Some((gen, armed_before_stop, 14))
+    );
 
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "jog fence RT core paths allocated");
+    {
+        let snap = inner.core.hub().latest().expect("published Stop snapshot");
+        assert_eq!(snap.obs.stop_generation, 1);
+        assert!(snap.obs.jog_gen > armed_step);
+        assert!(snap.obs.jog_gen > armed_before_stop);
+        assert_eq!(snap.obs.jog_cause.code.as_str(), "STOPPED");
+        assert!(snap.obs.jog_echo.is_some_and(|e| {
+            e.lease_generation == gen
+                && e.armed == armed_before_stop
+                && e.driven_seq == 14
+                && e.armed < snap.obs.jog_gen
+        }));
+    }
 
     // 2. Blocked hold release (BLOCKED_HOLD) with ZeroAllocDriver.
     let (mut blk_inner, blk_gen) = build_rt_inner(
