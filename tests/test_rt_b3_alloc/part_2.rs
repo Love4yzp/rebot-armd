@@ -873,6 +873,7 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             ArmDriverError::Protocol(_) => "Protocol",
             ArmDriverError::ProtocolStatic(_) => "ProtocolStatic",
             ArmDriverError::FeetechPositionOutsideLimits(_) => "FeetechPositionOutsideLimits",
+            ArmDriverError::FeetechGoalMismatch(_) => "FeetechGoalMismatch",
             ArmDriverError::AmbiguousDuplicateReply(_) => "AmbiguousDuplicateReply",
             ArmDriverError::FeetechReadbackFailed { .. } => "FeetechReadbackFailed",
             ArmDriverError::JointCountMismatch { .. } => "JointCountMismatch",
@@ -945,6 +946,9 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             setting_mismatch: None,
             unreadable_mask: 0,
             joints: [None; armd::rt_core::mailbox::MAX_DOF],
+        }),
+        ArmDriverError::FeetechGoalMismatch(armd::driver::FeetechGoalMismatchInfo {
+            servo_id: 4, register: "goal", observed: Some(0), expected: 2114,
         }),
         ArmDriverError::AmbiguousDuplicateReply(2),
         ArmDriverError::FeetechReadbackFailed { servo_id: 2, error_code: "FEETECH_READ_TIMEOUT" },
