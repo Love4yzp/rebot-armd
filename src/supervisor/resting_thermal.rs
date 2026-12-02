@@ -497,7 +497,11 @@ impl SupervisorInner {
     }
 
     pub(crate) fn recompute_active_kin_hash(&mut self) {
-        self.active_kin_hash = self.kin_content_hash();
+        self.active_kin_hash = if self.jog_rt.exhausted {
+            0
+        } else {
+            self.kin_content_hash()
+        };
         if self.rt_executor_owned {
             self.core.hub().kin_model().publish_active_kin_hash(self.active_kin_hash);
         }
@@ -515,7 +519,11 @@ impl SupervisorInner {
 
     #[cfg(test)]
     pub(crate) fn assert_active_kin_hash(&self) {
-        assert_eq!(self.active_kin_hash, self.kin_content_hash());
+        if self.jog_rt.exhausted {
+            assert_eq!(self.active_kin_hash, 0);
+        } else {
+            assert_eq!(self.active_kin_hash, self.kin_content_hash());
+        }
     }
 
     /// The release's schedule has already passed the driver and tracking gates.
@@ -717,6 +725,7 @@ impl SupervisorInner {
             } else {
                 self.estop_ack_overflow_gen = self.estop_ack_overflow_gen.max(req);
             }
+            let _ = self.jog_gen_now();
             true
         } else {
             false

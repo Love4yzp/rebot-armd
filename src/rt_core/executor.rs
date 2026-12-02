@@ -768,6 +768,7 @@ fn control_thread_main_inner(
         core.jog_served_period_bits = 0;
         core.core.hub().kin_model().set_live_served_period(0.0);
         core.recompute_active_kin_hash();
+        let _ = core.jog_gen_now();
         core.advance_owner_generation();
         core.schema_revision = core.schema_revision.saturating_add(1).max(1);
         let staged_schema = (core.schema_revision, Arc::new(core.schema()));

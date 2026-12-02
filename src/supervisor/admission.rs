@@ -786,9 +786,9 @@ impl SupervisorInner {
     pub fn advance_stop_generation(&mut self) -> u64 {
         self.reset_hold_tx_joint_progress();
         self.j7_admitted_stamp = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::Stop);
-        self.stop_gen.fetch_add(1, Ordering::SeqCst) + 1
+        let next = self.stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.jog_gen_now();
+        next
     }
 
     /// Monotonically synchronize `stop_gen` with an RT executor's `CommitCtx::stop_generation`.
@@ -796,12 +796,11 @@ impl SupervisorInner {
         let _ = self.stop_gen.fetch_max(gen, Ordering::SeqCst);
     }
 
-    /// Keep `lease_gen_mirror` and `JogFence`'s packed lease synchronized with `active_lease`.
-    pub(crate) fn sync_lease_gen_mirror(&self) {
+    /// Keep `lease_gen_mirror` and RT `jog_gen` synchronized with `active_lease`.
+    pub(crate) fn sync_lease_gen_mirror(&mut self) {
         let next = self.current_active_lease_gen();
         self.lease_gen_mirror.store(next, Ordering::SeqCst);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.core.hub().jog_fence().set_lease(next);
+        let _ = self.jog_gen_now();
     }
 
     pub(super) fn verify_admission_stamp(&self, stamp: AdmissionStamp) -> Result<(), SafetyError> {

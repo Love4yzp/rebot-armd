@@ -381,10 +381,9 @@ impl SupervisorInner {
             let timed_out = self.jog_rt.target_armed == 0
                 && self.last_motion_frame.elapsed() > self.motion_frame_timeout;
             if timed_out {
+                self.jog_rt.pending_release_cause = Some("MOTION_TIMEOUT");
                 self.release_servo_target();
                 self.servo_settled_ticks.fill(0);
-                #[cfg(not(target_arch = "wasm32"))]
-                self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::MotionTimeout);
                 if self.rt_executor_owned {
                     self.fail_live_policy_from_control_static(
                         "TARGET_TIMEOUT",
@@ -417,10 +416,9 @@ impl SupervisorInner {
                             "Discarding dirty servo target frame: instantaneous jump exceeds 0.35 rad relative to commanded_positions"
                         );
                     }
+                    self.jog_rt.pending_release_cause = Some("DIRTY_JUMP");
                     self.release_servo_target();
                     self.servo_settled_ticks.fill(0);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::DirtyJump);
                     if self.rt_executor_owned {
                         self.fail_live_policy_from_control_static(
                             "SERVO_TARGET_DISCARDED",

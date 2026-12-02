@@ -96,20 +96,21 @@ pub(super) fn attach_jog_tag(reply: &mut Value, armed: u64, seq: u32) {
     reply["jog"] = json!({"armed": armed, "seq": seq});
 }
 
-/// Atomically aborts the active jog gesture (bound to `local_gen`) on any WS refusal
+/// Publishes an off-RT jog abort intent gated on one coherent snapshot (bound to `local_gen`)
 /// and attaches `jog: { armed, seq }` when both fields are loosely parseable.
 pub(super) fn finalize_ws_jog_reject(
     supervisor: &ArmSupervisor,
     local_gen: u64,
     value: &Value,
     reply: &mut Value,
+    class: crate::rt_core::jog_fence::OffRtAbortClass,
 ) {
     if let Some(armed) = parse_jog_armed(value) {
-        if local_gen != 0 {
+        if let Some(snap) = supervisor.hub().latest() {
             let _ = supervisor
                 .hub()
                 .jog_fence()
-                .abort_for_lease(local_gen, armed, cause_from_reply(reply));
+                .request_abort(&snap, local_gen, armed, class);
         }
     }
     if let Some((armed, seq)) = parse_jog_tag_loose(value) {
@@ -138,17 +139,6 @@ pub(super) fn parse_jog_tag_strict(value: &Value) -> Result<Option<JogTag>, &'st
         return Err("invalid_jog");
     };
     Ok(Some(JogTag { armed, stop_generation, seq }))
-}
-
-/// Derives a [`JogCauseCode`](crate::rt_core::jog_fence::JogCauseCode) from a WS refusal reply.
-pub(super) fn cause_from_reply(reply: &Value) -> crate::rt_core::jog_fence::JogCauseCode {
-    let s = reply
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| reply.get("reason").and_then(Value::as_str))
-        .or_else(|| reply.get("type").and_then(Value::as_str))
-        .unwrap_or("REFUSED");
-    crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(s)
 }
 
 fn dispatch_servo_frame(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
@@ -409,7 +399,15 @@ pub(super) async fn handle_executor_ws_servo(
     if let Some(Some(ref mut reply)) = result {
         if reply.get("type").and_then(Value::as_str) != Some("command_ack") {
             let local_gen = recv_generation.load(Ordering::SeqCst);
-            finalize_ws_jog_reject(supervisor, local_gen, value, reply);
+            let class = if matches!(
+                reply.get("code").and_then(Value::as_str),
+                Some("MOTION_BUSY" | "STREAMS_FULL")
+            ) {
+                crate::rt_core::jog_fence::OffRtAbortClass::SubmitRefused
+            } else {
+                crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused
+            };
+            finalize_ws_jog_reject(supervisor, local_gen, value, reply, class);
         }
     }
     result

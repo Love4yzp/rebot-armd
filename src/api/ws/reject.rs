@@ -92,7 +92,13 @@ pub(super) fn owner_routing_reject(
             executor_routing_reject(value, owner_mode)?
         }
     };
-    servo::finalize_ws_jog_reject(supervisor, generation, value, &mut reply);
+    servo::finalize_ws_jog_reject(
+        supervisor,
+        generation,
+        value,
+        &mut reply,
+        crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
+    );
     Some(reply)
 }
 

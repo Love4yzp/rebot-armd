@@ -244,6 +244,8 @@ impl SupervisorInner {
     /// `generation` without re-running `tick_control`.
     pub fn publish_at(&mut self, timestamp: f64, generation: u64, keep: bool) -> TickPublished {
         self.refresh_gravity_comp_workspace_rt();
+        let pub_now = Instant::now();
+        let _ = self.jog_gen_now_at(pub_now);
         let mut obs = self.core.take_observation_buffer();
         {
             let (obs_ref, spares, axis_spares) = obs.split_for_owner();
@@ -254,7 +256,7 @@ impl SupervisorInner {
         let body_end = self.tick_phase_mark.take();
         let control_hz = self.config.control_frequency_hz;
         let (sampled_at, valid_until) = self.observation_valid_until(&obs, Duration::from_secs_f64(2.0 / f64::from(control_hz.max(1))));
-        let owner_state = self.owner_state_snapshot(sampled_at);
+        let owner_state = self.owner_state_snapshot(pub_now);
         let kept = keep.then(|| (*obs).clone());
         if let Some(ref hook) = self.before_publish_hook {
             hook();
@@ -588,17 +590,16 @@ impl SupervisorInner {
                 .stop_requests
                 .as_ref()
                 .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied());
-            let (jog_gen, code) = self.core.hub().jog_fence().snapshot();
-            out.jog_gen = jog_gen;
-            out.jog_cause = crate::model::JogCause {
-                gen: jog_gen,
-                code: crate::model::HolderLabel::new(code.as_str()),
-            };
         }
         #[cfg(target_arch = "wasm32")]
         {
             out.stop_generation = self.stop_gen.load(Ordering::Acquire);
         }
+        out.jog_gen = self.jog_rt.gen;
+        out.jog_cause = crate::model::JogCause {
+            gen: self.jog_rt.gen,
+            code: crate::model::HolderLabel::new(self.jog_rt.cause),
+        };
         out.jog_echo = self.jog_rt.echo;
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (

@@ -1,10 +1,25 @@
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::{copy_into, set_vec, SupervisorInner};
 
-/// Owner-side RT state for retained jog targets, gesture inactivity timeout, and echo.
-#[derive(Debug, Clone, Copy, Default)]
+/// RT-local authority tuple defining one `jog_gen` gesture epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct JogKey {
+    pub(crate) stop: u64,
+    pub(crate) epoch: u64,
+    pub(crate) lease: u64,
+    pub(crate) rt_owned: bool,
+}
+
+/// Owner-side RT state for `jog_gen`, retained jog targets, gesture inactivity timeout, and echo.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct JogTargetState {
+    pub(crate) gen: u64,
+    pub(crate) cause: &'static str,
+    pub(crate) seen: JogKey,
+    pub(crate) exhausted: bool,
+    pub(crate) pending_release_cause: Option<&'static str>,
     pub(crate) target_armed: u64,
     pub(crate) target_seq: u32,
     pub(crate) target_lease_gen: u64,
@@ -14,13 +29,172 @@ pub(crate) struct JogTargetState {
     pub(crate) echo: Option<crate::model::JogEcho>,
 }
 
+impl Default for JogTargetState {
+    fn default() -> Self {
+        Self {
+            gen: 1,
+            cause: "INIT",
+            seen: JogKey::default(),
+            exhausted: false,
+            pending_release_cause: None,
+            target_armed: 0,
+            target_seq: 0,
+            target_lease_gen: 0,
+            gripper_armed: 0,
+            active_inactivity: None,
+            echo: None,
+        }
+    }
+}
+
 impl SupervisorInner {
+    pub(crate) fn current_jog_key_at(&self, now: Instant) -> JogKey {
+        #[cfg(not(target_arch = "wasm32"))]
+        let stop = self
+            .stop_requests
+            .as_ref()
+            .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied());
+        #[cfg(target_arch = "wasm32")]
+        let stop = self.stop_gen.load(Ordering::Acquire);
+        JogKey {
+            stop,
+            epoch: self.safety.epoch_id(),
+            lease: self.active_lease_gen_at(now),
+            rt_owned: self.rt_executor_owned,
+        }
+    }
+
+    /// Single RT writer advancing `jog_gen` by 1 (checked; exhausts cleanly at `u64::MAX`)
+    /// and releasing any now-stale retained jog intent without re-bumping.
+    pub(crate) fn bump_jog_gen_rt(&mut self, cause: &'static str) -> u64 {
+        match self.jog_rt.gen.checked_add(1) {
+            Some(next) => {
+                self.jog_rt.gen = next;
+                self.jog_rt.cause = cause;
+                #[cfg(not(target_arch = "wasm32"))]
+                self.core.hub().jog_fence().publish_rt(next);
+            }
+            None => {
+                self.jog_rt.exhausted = true;
+                self.jog_rt.cause = "JOG_GEN_EXHAUSTED";
+                self.active_kin_hash = 0;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.core.hub().kin_model().set_jog_gen_exhausted();
+                    self.core.hub().kin_model().publish_active_kin_hash(0);
+                    self.core.hub().jog_fence().publish_rt(u64::MAX);
+                }
+            }
+        }
+        self.release_stale_jog_intent_rt();
+        self.jog_rt.gen
+    }
+
+    /// Releases any retained jog arm/jaw target or inactivity window whose `armed` no longer
+    /// matches `jog_rt.gen` (or whenever `jog_rt.exhausted`), without calling `release_servo_target`
+    /// or re-bumping `jog_gen` (0 alloc, 0 lock).
+    pub(crate) fn release_stale_jog_intent_rt(&mut self) {
+        let cur = self.jog_rt.gen;
+        let exhausted = self.jog_rt.exhausted;
+        if self
+            .jog_rt
+            .active_inactivity
+            .is_some_and(|(a, _)| exhausted || a != cur)
+        {
+            self.jog_rt.active_inactivity = None;
+        }
+        if self.jog_rt.target_armed != 0 && (exhausted || self.jog_rt.target_armed != cur) {
+            self.release_servo_arm_target();
+            if self.gripper_stream_kin_hash != 0 || self.jog_rt.gripper_armed != 0 {
+                self.release_tagged_jaw();
+            }
+            self.servo_settled_ticks.fill(0);
+        } else if self.jog_rt.gripper_armed != 0 && (exhausted || self.jog_rt.gripper_armed != cur) {
+            self.release_tagged_jaw();
+        }
+    }
+
+    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` at `now` and
+    /// any matching off-RT abort intent, releasing stale jog intents before returning `jog_gen`.
+    pub(crate) fn jog_gen_now_at(&mut self, now: Instant) -> u64 {
+        let key = self.current_jog_key_at(now);
+        if key != self.jog_rt.seen {
+            let cause = if key.stop != self.jog_rt.seen.stop {
+                "STOPPED"
+            } else if key.epoch != self.jog_rt.seen.epoch {
+                "EPOCH_CHANGE"
+            } else if key.lease != self.jog_rt.seen.lease {
+                "LEASE_CHANGE"
+            } else {
+                "OWNER_CHANGE"
+            };
+            self.jog_rt.seen = key;
+            self.bump_jog_gen_rt(cause);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.jog_rt.exhausted {
+            if let Some(class) = self.core.hub().jog_fence().matching_abort_class_rt(self.jog_rt.gen)
+            {
+                self.bump_jog_gen_rt(class.as_str());
+            }
+        }
+        self.release_stale_jog_intent_rt();
+        self.jog_rt.gen
+    }
+
+    pub(crate) fn jog_gen_now(&mut self) -> u64 {
+        self.jog_gen_now_at(Instant::now())
+    }
+
+    /// Ends the current jog gesture iff `armed` matches the live `jog_gen` and `lease_gen`
+    /// matches the live lease authority (full 64-bit identity).
+    pub(crate) fn jog_end_if(&mut self, armed: u64, lease_gen: u64, cause: &'static str) {
+        let cur = self.jog_gen_now();
+        let active_lease = self.current_active_lease_gen();
+        if armed != 0
+            && !self.jog_rt.exhausted
+            && armed == cur
+            && ((!self.lease_enabled && lease_gen == 0)
+                || (lease_gen != 0 && lease_gen == active_lease))
+        {
+            self.bump_jog_gen_rt(cause);
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_jog_gen_for_test(&mut self, gen: u64) {
+        self.jog_rt.gen = gen;
+        self.jog_rt.exhausted = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.hub().jog_fence().publish_rt(gen);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn jog_rt_exhausted(&self) -> bool {
+        self.jog_rt.exhausted
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn assert_jog_key_synced(&self) {
+        assert_eq!(self.jog_rt.seen, self.current_jog_key_at(Instant::now()));
+    }
+
     /// End the servo reference and any tagged jaw intent on an abort or supersession.
+    /// Bumps `jog_gen` iff this release drops a jog intent belonging to the current `jog_gen`.
     pub(crate) fn release_servo_target(&mut self) {
+        let cur = self.jog_rt.gen;
+        let drops_current_jog = !self.jog_rt.exhausted
+            && (self.jog_rt.target_armed == cur
+                || self.jog_rt.gripper_armed == cur
+                || self.jog_rt.active_inactivity.is_some_and(|(a, _)| a == cur));
+        let cause = self.jog_rt.pending_release_cause.take().unwrap_or("RELEASED");
         self.release_servo_arm_target();
         self.jog_rt.active_inactivity = None;
         if self.gripper_stream_kin_hash != 0 || self.jog_rt.gripper_armed != 0 {
             self.release_tagged_jaw();
+        }
+        if drops_current_jog {
+            self.bump_jog_gen_rt(cause);
         }
     }
 
@@ -55,7 +229,8 @@ impl SupervisorInner {
     }
 
     /// Sets the servo target along with optional jog-gesture metadata (0 = non-jog).
-    /// Installing a non-jog servo target over a retained jog-tagged target advances `jog_gen`.
+    /// Installing a non-jog servo target over a retained jog-tagged target of the current gen
+    /// advances `jog_gen` with `"SUPERSEDED"`.
     pub(in crate::supervisor) fn set_servo_target_with_jog(
         &mut self,
         src: &[f32],
@@ -65,13 +240,13 @@ impl SupervisorInner {
         jog_lease_gen: u64,
         inactivity_deadline: Option<Instant>,
     ) {
-        if jog_armed == 0
-            && (self.jog_rt.target_armed != 0
-                || self.jog_rt.gripper_armed != 0
-                || self.jog_rt.active_inactivity.is_some())
-        {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::Superseded);
+        let cur = self.jog_rt.gen;
+        let supersedes_current_jog = jog_armed == 0
+            && !self.jog_rt.exhausted
+            && (self.jog_rt.target_armed == cur
+                || self.jog_rt.gripper_armed == cur
+                || self.jog_rt.active_inactivity.is_some_and(|(a, _)| a == cur));
+        if jog_armed == 0 {
             self.jog_rt.active_inactivity = None;
         }
         self.servo_target_kin_hash = kin_hash;
@@ -90,6 +265,9 @@ impl SupervisorInner {
             self.servo_target = Some(v);
         } else {
             set_vec(&mut self.servo_target, src);
+        }
+        if supersedes_current_jog {
+            self.bump_jog_gen_rt("SUPERSEDED");
         }
     }
 }
@@ -126,70 +304,51 @@ impl SupervisorInner {
     /// Enforces the jog fence and gesture-level inactivity deadline before gripper regulation
     /// or any reference/Feetech step reads retained targets (0 alloc, 0 lock).
     pub(crate) fn fence_jog_targets_rt(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let cur = self.core.hub().jog_fence().current();
-            if let Some((armed, deadline)) = self.jog_rt.active_inactivity {
-                if armed != cur {
-                    self.jog_rt.active_inactivity = None;
-                } else if Instant::now() > deadline {
-                    self.jog_rt.active_inactivity = None;
-                    if self.servo_target.is_some() || self.has_tagged_servo_intent() {
-                        self.release_servo_target();
-                        self.servo_settled_ticks.fill(0);
-                    }
-                    let _ = self
-                        .core
-                        .hub()
-                        .jog_fence()
-                        .abort(armed, crate::rt_core::jog_fence::JogCauseCode::MotionTimeout);
+        let cur = self.jog_gen_now();
+        if let Some((armed, deadline)) = self.jog_rt.active_inactivity {
+            if armed != cur || self.jog_rt.exhausted {
+                self.jog_rt.active_inactivity = None;
+            } else if Instant::now() > deadline {
+                self.jog_rt.active_inactivity = None;
+                if self.servo_target.is_some() || self.has_tagged_servo_intent() {
+                    self.jog_rt.pending_release_cause = Some("MOTION_TIMEOUT");
+                    self.release_servo_target();
+                    self.servo_settled_ticks.fill(0);
+                }
+                if self.jog_rt.gen == armed && !self.jog_rt.exhausted {
+                    self.bump_jog_gen_rt("MOTION_TIMEOUT");
                 }
             }
-            let cur = self.core.hub().jog_fence().current();
-            if self.jog_rt.target_armed != 0 && self.jog_rt.target_armed != cur {
-                self.release_servo_target();
-                self.servo_settled_ticks.fill(0);
-            } else if self.jog_rt.gripper_armed != 0 && self.jog_rt.gripper_armed != cur {
-                self.release_tagged_jaw();
-            }
         }
+        self.release_stale_jog_intent_rt();
     }
 
-    /// Enforces stale-model and jog fences before gripper regulation or reference stepping.
+    /// Enforces jog and stale-model fences before gripper regulation or reference stepping.
     pub(crate) fn fence_tick_targets_rt(&mut self, fenced_before_intake: bool) {
+        self.fence_jog_targets_rt();
         if !fenced_before_intake {
             self.fence_stale_model_target();
         }
-        self.fence_jog_targets_rt();
     }
 
     /// Release stale arm and gripper intent before intake or either output stage reads it.
     pub(crate) fn fence_stale_model_target(&mut self) {
-        let armed = if self.stale_jog_hash(self.servo_target_kin_hash) {
-            let armed = self.jog_rt.target_armed;
+        if self.stale_jog_hash(self.servo_target_kin_hash) {
+            self.jog_rt.pending_release_cause = Some("MODEL_STALE");
             self.release_servo_target();
             let n = self.target_positions.len().min(self.commanded_positions.len());
             self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
             self.servo_settled_ticks.fill(0);
-            armed
         } else if self.stale_jog_hash(self.gripper_stream_kin_hash) {
-            let armed = self.jog_rt.gripper_armed;
+            let drops_current =
+                !self.jog_rt.exhausted && self.jog_rt.gripper_armed == self.jog_rt.gen;
             self.release_tagged_jaw();
-            armed
+            if drops_current {
+                self.bump_jog_gen_rt("MODEL_STALE");
+            }
         } else {
             return;
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let fence = self.core.hub().jog_fence();
-            if armed != 0 {
-                let _ = fence.abort(armed, crate::rt_core::jog_fence::JogCauseCode::ModelStale);
-            } else {
-                fence.advance(crate::rt_core::jog_fence::JogCauseCode::ModelStale);
-            }
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = armed;
         self.j7_admitted_stamp = None;
     }
 }

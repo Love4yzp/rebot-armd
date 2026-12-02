@@ -273,7 +273,8 @@ pub struct TargetWriter {
     last: Option<TargetFrame>,
     coalesced: u64,
     policy_refusal_gen: Arc<AtomicU64>,
-    jog_fence: super::jog_fence::JogFence,
+    jog_gen: Arc<AtomicU64>,
+    last_busy_was_jog: bool,
 }
 
 /// The RT's side. Not `Clone`, not `Sync`: one consumer.
@@ -302,7 +303,8 @@ pub fn target_mailbox() -> (TargetWriter, TargetReader) {
             last: None,
             coalesced: 0,
             policy_refusal_gen: Arc::clone(&policy_refusal_gen),
-            jog_fence: super::jog_fence::JogFence::new(),
+            jog_gen: Arc::new(AtomicU64::new(1)),
+            last_busy_was_jog: false,
         },
         TargetReader {
             consumer,
@@ -314,14 +316,27 @@ pub fn target_mailbox() -> (TargetWriter, TargetReader) {
 }
 
 impl TargetWriter {
-    /// Attaches the arm's shared `JogFence` so the mailbox enforces the §2.1 replacement invariant.
-    pub fn set_jog_fence(&mut self, fence: super::jog_fence::JogFence) {
-        self.jog_fence = fence;
+    /// Attaches the arm's read-only `jog_gen` atomic so the mailbox enforces the §2.1 replacement invariant.
+    pub fn set_jog_gen(&mut self, gen: Arc<AtomicU64>) {
+        self.jog_gen = gen;
     }
 
-    /// Returns the `JogFence` bound to this writer.
-    pub fn jog_fence(&self) -> &super::jog_fence::JogFence {
-        &self.jog_fence
+    /// Test-only compatibility shim attaching via `JogFence::gen_atomic`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_jog_fence(&mut self, fence: super::jog_fence::JogFence) {
+        self.set_jog_gen(fence.gen_atomic());
+    }
+
+    /// Current published `jog_gen` observed by this writer (read-only).
+    #[inline]
+    pub fn jog_gen_current(&self) -> u64 {
+        self.jog_gen.load(Ordering::Acquire)
+    }
+
+    /// True when the most recent `Submitted::Busy` was caused by an unconsumed active jog frame.
+    #[inline]
+    pub fn last_busy_was_jog(&self) -> bool {
+        self.last_busy_was_jog
     }
 
     /// True when an unconsumed jog frame for the active `jog_gen` is waiting in the mailbox.
@@ -329,7 +344,7 @@ impl TargetWriter {
         self.producer.unconsumed()
             && self
                 .last
-                .is_some_and(|l| l.jog_armed != 0 && l.jog_armed == self.jog_fence.current())
+                .is_some_and(|l| l.jog_armed != 0 && l.jog_armed == self.jog_gen_current())
     }
 
     pub fn submit(&mut self, frame: TargetFrame) -> Submitted {
@@ -351,6 +366,7 @@ impl TargetWriter {
                 None => return Submitted::StreamsFull,
             },
         };
+        self.last_busy_was_jog = false;
         // conservative: the reader may take the unconsumed frame right after this check
         if self.producer.unconsumed() {
             if let Some(last) = self.last {
@@ -358,11 +374,12 @@ impl TargetWriter {
                     return Submitted::Busy;
                 }
                 if last.jog_armed != 0
-                    && last.jog_armed == self.jog_fence.current()
+                    && last.jog_armed == self.jog_gen_current()
                     && (frame.stream != last.stream
                         || frame.jog_armed != last.jog_armed
                         || frame.jog_seq <= last.jog_seq)
                 {
+                    self.last_busy_was_jog = true;
                     return Submitted::Busy;
                 }
             }

@@ -498,8 +498,6 @@ impl ArmSupervisor {
             let _ = self
                 .lease_gen_mirror
                 .compare_exchange(local_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = self.hub().jog_fence().clear_lease_if(local_gen);
         }
         if conn.id() != 0 {
             self.closed_bitset.mark_closed(conn.id());

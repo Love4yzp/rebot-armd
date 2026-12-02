@@ -298,5 +298,6 @@ impl SupervisorInner {
             || self.feetech_native_fresh(Duration::from_millis(100)));
         self.reconcile_action(settle_dt, settle_accepted, tick_now);
         self.expire_motion_limit();
+        let _ = self.jog_gen_now_at(tick_now);
     }
 }

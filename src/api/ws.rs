@@ -1571,7 +1571,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         &reader_supervisor,
                         reader_generation.load(Ordering::SeqCst),
                         &value,
-                        &mut reply,
+                        &mut reply, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
                     );
                     reader_writer.try_send_ordinary_control(reply);
                 }
@@ -1601,7 +1601,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         &reader_supervisor,
                         reader_generation.load(Ordering::SeqCst),
                         &value,
-                        &mut reply,
+                        &mut reply, crate::rt_core::jog_fence::OffRtAbortClass::BacklogFull,
                     );
                     reader_writer.try_send_ordinary_control(reply);
                     if reader_writer.is_writer_closed() {
@@ -1774,7 +1774,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     &recv_supervisor,
                     recv_generation.load(Ordering::SeqCst),
                     &value,
-                    &mut reply,
+                    &mut reply, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
                 );
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
@@ -1795,7 +1795,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     &recv_supervisor,
                     recv_generation.load(Ordering::SeqCst),
                     &value,
-                    &mut reply,
+                    &mut reply, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
                 );
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;

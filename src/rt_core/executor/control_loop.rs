@@ -1278,6 +1278,7 @@ pub(super) fn run(
                 );
             }
             core_ref.rt_executor_owned = false;
+            let _ = core_ref.jog_gen_now();
             core_ref.fence_stale_model_target();
             core_ref.core.hub().kin_model().publish_active_kin_hash(0);
             core_ref.before_publish_hook = None;
@@ -1323,6 +1324,7 @@ pub(super) fn run(
             }
             core_ref.rt_executor_owned = true;
             core_ref.recompute_active_kin_hash();
+            let _ = core_ref.jog_gen_now();
         }));
         if lifecycle.current_request() >= LC_REQ_PROCESS_EXIT
             || teardown_disable.requested.load(Ordering::Acquire)

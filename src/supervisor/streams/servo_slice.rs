@@ -41,9 +41,8 @@ impl SupervisorInner {
                 );
             }
         }
+        self.jog_rt.pending_release_cause = Some("BLOCKED_HOLD");
         self.servo_hold(MotionLimitReason::Blocked, Some(joint));
-        #[cfg(not(target_arch = "wasm32"))]
-        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::BlockedHold);
     }
 
     /// Zero-allocation RT workspace refusal hold for `armd-control`: static codes & preallocated
@@ -67,9 +66,8 @@ impl SupervisorInner {
                 );
             }
         }
+        self.jog_rt.pending_release_cause = Some("KEEPOUT_HOLD");
         self.servo_hold(MotionLimitReason::Workspace, None);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::KeepoutHold);
         if self.motion_limit.as_ref().is_some_and(|m| m.reason == MotionLimitReason::Workspace) {
             let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
             let mut detail_slot = self
@@ -113,9 +111,8 @@ impl SupervisorInner {
                 Some(crate::power::STATIC_LOAD_LIMIT_MSG),
             );
         }
+        self.jog_rt.pending_release_cause = Some("STATIC_LOAD_HOLD");
         self.release_servo_target();
-        #[cfg(not(target_arch = "wasm32"))]
-        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::StaticLoadHold);
         self.servo_settled_ticks.fill(0);
         self.commanded_velocities.fill(0.0);
         copy_into(&mut self.target_positions, &self.commanded_positions);
@@ -126,6 +123,7 @@ impl SupervisorInner {
     /// Ensure a refused static-load update never leaves an active servo target worsening the load.
     pub(super) fn drop_worsening_servo_target_on_static_refusal(&mut self) {
         if self.servo_target.is_some() || self.has_tagged_servo_intent() {
+            self.jog_rt.pending_release_cause = Some("STATIC_LOAD_HOLD");
             self.release_servo_target();
             self.servo_settled_ticks.fill(0);
             copy_into(&mut self.target_positions, &self.commanded_positions);

@@ -519,3 +519,21 @@ fn endpoint_rechecks_content_after_sampling_committed_ownership() {
     });
     assert!(model.is_none(), "the endpoint mixed A with B's committed owner");
 }
+
+#[test]
+fn jog_gen_exhaustion_disables_model_and_capability() {
+    let rig = Rig::new();
+    rig.check();
+    let hash = rig.kin.active_kin_hash();
+    assert!(rig.kin.rev_for(hash).is_some());
+    assert!(rig.kin.observation_rev().is_some());
+
+    rig.kin.set_jog_gen_exhausted();
+    assert!(rig.kin.rev_for(hash).is_none());
+    assert!(rig.kin.observation_rev().is_none());
+    let (model, cap) = rig.kin.model_and_capability(|| true);
+    assert!(model.is_none());
+    assert!(!cap.available);
+    assert_eq!(cap.model_rev, None);
+    assert_eq!(cap.reason.as_deref(), Some("jog_gen_exhausted"));
+}

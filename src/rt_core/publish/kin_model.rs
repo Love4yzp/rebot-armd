@@ -55,6 +55,8 @@ pub struct KinModelHub {
     ready_kin_hash: AtomicU64,
     /// `f64` bits of the live served period (zero before the first release).
     live_period_bits: AtomicU64,
+    /// Latched once `jog_gen` reaches `u64::MAX` exhaustion; permanently disables WASM jog exposure.
+    jog_gen_exhausted: AtomicBool,
     /// Effective [min, max, velocity] bits from a Clear, with bit 32 marking a written word.
     /// A read can tear. The worker only promotes it when the entire content hash matches.
     limits_pub: [AtomicU64; 3 * MAX_DOF],
@@ -89,6 +91,7 @@ impl KinModelHub {
             active_kin_hash: AtomicU64::new(0),
             ready_kin_hash: AtomicU64::new(0),
             live_period_bits: AtomicU64::new(0),
+            jog_gen_exhausted: AtomicBool::new(false),
             limits_pub: std::array::from_fn(|_| AtomicU64::new(0)),
             current: RwLock::new(Built::default()),
             build: Mutex::new(()),
@@ -116,6 +119,11 @@ impl KinModelHub {
         self.active_kin_hash.load(Ordering::Acquire)
     }
 
+    /// RT-safe. Permanently disables WASM jog exposure once `jog_gen` exhausts `u64::MAX`.
+    pub fn set_jog_gen_exhausted(&self) {
+        self.jog_gen_exhausted.store(true, Ordering::Release);
+    }
+
     /// RT-safe. Record effective limits committed outside a config publication.
     pub fn request_limits_publication(&self, limits: &[[f32; 3]]) {
         for (target, limit) in self.limits_pub.chunks_exact(3).zip(limits) {
@@ -139,12 +147,17 @@ impl KinModelHub {
 
     /// RT-safe observation fill. The caller supplies the live owner-local hash.
     pub fn rev_for(&self, active_hash: u64) -> Option<HolderLabel> {
-        (active_hash != 0 && self.ready_kin_hash.load(Ordering::Acquire) == active_hash)
+        (!self.jog_gen_exhausted.load(Ordering::Acquire)
+            && active_hash != 0
+            && self.ready_kin_hash.load(Ordering::Acquire) == active_hash)
             .then(|| label(active_hash))
     }
 
     /// The hash currently matching the owner and a self-tested worker model.
     fn exposed_hash(&self) -> Option<u64> {
+        if self.jog_gen_exhausted.load(Ordering::Acquire) {
+            return None;
+        }
         let ready = self.ready_kin_hash.load(Ordering::Acquire);
         (ready != 0 && ready == self.active_kin_hash()).then_some(ready)
     }
@@ -432,6 +445,18 @@ impl KinModelHub {
         &self,
         owner_is_executor: impl FnOnce() -> bool,
     ) -> (Option<Arc<PublishedKinModel>>, WasmJogCapability) {
+        if self.jog_gen_exhausted.load(Ordering::Acquire) {
+            return (
+                None,
+                WasmJogCapability {
+                    available: false,
+                    kin_abi: KIN_ABI,
+                    build_id: crate::wasm_api::jog::BUILD_ID.to_string(),
+                    model_rev: None,
+                    reason: Some("jog_gen_exhausted".to_string()),
+                },
+            );
+        }
         let g = self.current.read().unwrap_or_else(|e| e.into_inner());
         let active = self.active_kin_hash();
         let rt_executor_owned = owner_is_executor();

@@ -499,8 +499,7 @@ impl SupervisorInner {
                 inner.rt_policy_auth.clone(),
             ));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        inner.safety.set_jog_fence(inner.core.hub().jog_fence().clone());
+        inner.jog_rt.seen = inner.current_jog_key_at(Instant::now());
         inner.prepare_workspace_eval_bufs();
         inner.prepare_park_release_spare();
         inner.recompute_active_kin_hash();

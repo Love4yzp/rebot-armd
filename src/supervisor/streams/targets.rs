@@ -342,27 +342,6 @@ impl TargetPort {
     /// Sequence rules as the legacy loop: a missing `sequence_id`, a repeat or a jump of
     /// more than 1000 (wrapping) is refused; the sequence advances once it passes them.
     pub fn submit_servo(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
-        let mut reply = self.submit_servo_inner(stream, msg)?;
-        if msg.jog_armed != 0 {
-            let code_str = reply
-                .get("code")
-                .and_then(Value::as_str)
-                .or_else(|| reply.get("reason").and_then(Value::as_str))
-                .or_else(|| reply.get("type").and_then(Value::as_str))
-                .unwrap_or("REFUSED");
-            let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(code_str);
-            let lease_gen = msg.authority.lease_generation;
-            if lease_gen == 0 && self.writer.jog_fence().active_lease() == 0 {
-                let _ = self.writer.jog_fence().abort(msg.jog_armed, cause);
-            } else {
-                let _ = self.writer.jog_fence().abort_for_lease(lease_gen, msg.jog_armed, cause);
-            }
-            reply["jog"] = json!({"armed": msg.jog_armed, "seq": msg.jog_seq});
-        }
-        Some(reply)
-    }
-
-    fn submit_servo_inner(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
         let lease_gen = msg.authority.lease_generation;
         if self.is_servo_closed(lease_gen) {
             return Some(json!({"type":"lease_lost", "generation": lease_gen}));
@@ -390,7 +369,7 @@ impl TargetPort {
                 None
             }
             Submitted::Busy => {
-                let msg = if self.writer.has_active_jog_pending() {
+                let msg = if self.writer.last_busy_was_jog() {
                     "a jog target is waiting to be applied"
                 } else {
                     "a policy target is waiting to be applied"
@@ -611,15 +590,7 @@ impl SupervisorInner {
     ) -> Result<(), Refusal> {
         let res = self.consume_target_frame_inner(frame, validity, ctx);
         if let Err(ref refusal) = res {
-            if frame.jog_armed != 0 {
-                let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(refusal.code);
-                let lease_gen = frame.authority.lease_generation;
-                if !self.lease_enabled && lease_gen == 0 {
-                    let _ = self.core.hub().jog_fence().abort(frame.jog_armed, cause);
-                } else {
-                    let _ = self.core.hub().jog_fence().abort_for_lease(lease_gen, frame.jog_armed, cause);
-                }
-            }
+            self.jog_end_if(frame.jog_armed, frame.authority.lease_generation, refusal.code);
         }
         res
     }
@@ -663,7 +634,8 @@ impl SupervisorInner {
         if self.stale_jog_hash(frame.kin_hash) {
             return Err(Refusal::code("MODEL_STALE"));
         }
-        if frame.jog_armed != 0 && frame.jog_armed != self.core.hub().jog_fence().current() {
+        let cur_jog_gen = self.jog_gen_now();
+        if frame.jog_armed != 0 && (self.jog_rt.exhausted || frame.jog_armed != cur_jog_gen) {
             return Err(Refusal::code("JOG_ENDED"));
         }
         if policy { return self.consume_policy_target(frame, ctx.now); }
