@@ -112,17 +112,25 @@ impl SupervisorInner {
 
     /// Zero-allocation, lock-free `Copy` snapshot of owner authority, lease, torque, busy, and
     /// planning inputs published alongside every observation on `StateHub`.
+    #[allow(dead_code)]
     pub(crate) fn owner_state_snapshot(&self, now: Instant) -> crate::rt_core::publish::OwnerStateSnapshot {
-        let fenced_gen = self.effective_fenced_lease_generation();
-        let active_conn_closed = self.active_lease_conn_id != 0
-            && self.is_connection_closed(self.active_lease_conn_id);
-        let active = if active_conn_closed {
+        self.owner_state_snapshot_with_lease(now, self.sample_lease_at(now))
+    }
+
+    /// Zero-allocation, lock-free `Copy` snapshot using a single pre-sampled [`state_init::LeaseSample`]
+    /// so no second read of off-RT disconnect atomics occurs within one publish.
+    pub(crate) fn owner_state_snapshot_with_lease(
+        &self,
+        _now: Instant,
+        lease: state_init::LeaseSample,
+    ) -> crate::rt_core::publish::OwnerStateSnapshot {
+        let fenced_gen = lease.fenced_gen;
+        let active = if lease.active_conn_closed || lease.active_gen == 0 {
             None
         } else {
-            self.active_lease.as_ref().filter(|a| {
-                a.generation > fenced_gen
-                    && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
-            })
+            self.active_lease
+                .as_ref()
+                .filter(|a| a.generation == lease.active_gen)
         };
         let (lease_generation, lease_owner, lease_owner_conn_id, lease_label, lease_expires_at) =
             match active {
@@ -190,13 +198,22 @@ impl SupervisorInner {
     /// Synthesizes a coherent [`Snapshot`](crate::rt_core::publish::Snapshot) under a legacy read
     /// guard when no control loop is ticking (never called in executor mode).
     pub(crate) fn synthesize_legacy_snapshot(&self, generation: u64) -> crate::rt_core::publish::Snapshot {
-        let obs = self.current_observation();
+        let sampled_now = Instant::now();
+        let lease_sample = self.sample_lease_at(sampled_now);
+        let mut obs = ArmObservation::blank();
+        let hardware_disarmed = self.fill_observation_with_spare(
+            self.start_time.elapsed().as_secs_f64(),
+            &mut obs,
+            None,
+            Some(lease_sample),
+        );
+        self.fill_motor_settings(&mut obs, hardware_disarmed);
         let control_hz = self.config.control_frequency_hz.max(1);
         let (sampled_at, valid_until) = self.observation_valid_until(
             &obs,
             Duration::from_secs_f64(2.0 / f64::from(control_hz)),
         );
-        let owner = self.owner_state_snapshot(sampled_at);
+        let owner = self.owner_state_snapshot_with_lease(sampled_at, lease_sample);
         let clock_now = self.last_clock_now.unwrap_or(sampled_at);
         let (wd_gen, wd_attempt) = match self.watchdog_park_pending {
             Some(p) if !p.waiting_mit_handback => (p.generation, p.attempt),
@@ -216,7 +233,7 @@ impl SupervisorInner {
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
             stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
-            lease_generation: self.lease_valid_at(clock_now).map_or(0, |l| l.generation),
+            lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
             holding_after_clear: self.holding_after_clear(),
@@ -240,23 +257,40 @@ impl SupervisorInner {
         }
     }
 
+    /// Deterministic test seam invoked inside `publish_at` strictly after observation fill and
+    /// before `owner_state_snapshot_with_lease`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_after_obs_fill_hook(&mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.after_obs_fill_hook = hook;
+    }
+
     /// Publishes an observation filled in place at `timestamp` with lock/release generation
     /// `generation` without re-running `tick_control`.
     pub fn publish_at(&mut self, timestamp: f64, generation: u64, keep: bool) -> TickPublished {
         self.refresh_gravity_comp_workspace_rt();
         let pub_now = Instant::now();
-        let _ = self.jog_gen_now_at(pub_now);
+        let lease_sample = self.sample_lease_at(pub_now);
+        let _ = self.jog_gen_now_with_lease(lease_sample.active_gen);
         let mut obs = self.core.take_observation_buffer();
         {
             let (obs_ref, spares, axis_spares) = obs.split_for_owner();
-            let hardware_disarmed = self.fill_observation_with_spare(timestamp, obs_ref, Some((spares, axis_spares)));
+            let hardware_disarmed = self.fill_observation_with_spare(
+                timestamp,
+                obs_ref,
+                Some((spares, axis_spares)),
+                Some(lease_sample),
+            );
             self.fill_published_motor_settings(obs_ref, hardware_disarmed);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(ref hook) = self.after_obs_fill_hook {
+            hook();
         }
         self.tick_phase(4);
         let body_end = self.tick_phase_mark.take();
         let control_hz = self.config.control_frequency_hz;
         let (sampled_at, valid_until) = self.observation_valid_until(&obs, Duration::from_secs_f64(2.0 / f64::from(control_hz.max(1))));
-        let owner_state = self.owner_state_snapshot(pub_now);
+        let owner_state = self.owner_state_snapshot_with_lease(pub_now, lease_sample);
         let kept = keep.then(|| (*obs).clone());
         if let Some(ref hook) = self.before_publish_hook {
             hook();
@@ -272,7 +306,7 @@ impl SupervisorInner {
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
             stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
-            lease_generation: self.lease_valid_at(clock_now).map_or(0, |l| l.generation),
+            lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
             holding_after_clear: self.holding_after_clear(),
@@ -324,7 +358,7 @@ impl SupervisorInner {
         let publish_only_us = crate::diagnostics::tick::us(publish_start.elapsed());
         self.last_publish_only_us = publish_only_us;
         #[cfg(any(test, feature = "testing"))]
-        self.assert_jog_key_synced_at(pub_now);
+        self.assert_jog_key_synced_with_lease(lease_sample.active_gen);
         TickPublished {
             kept,
             body_end,
@@ -481,7 +515,7 @@ impl SupervisorInner {
     /// control tick fills its published sample this way, without allocating while no value
     /// changes its shape (armd 1.6 RT core). Every field is overwritten.
     pub fn fill_observation(&self, timestamp: f64, out: &mut ArmObservation) {
-        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None);
+        let hardware_disarmed = self.fill_observation_with_spare(timestamp, out, None, None);
         self.fill_motor_settings(out, hardware_disarmed);
     }
 
@@ -490,6 +524,7 @@ impl SupervisorInner {
         timestamp: f64,
         out: &mut ArmObservation,
         spares: Option<(&mut crate::rt_core::publish::ObservationSpares, &mut crate::rt_core::publish::AxisObservationSpares)>,
+        lease_sample: Option<state_init::LeaseSample>,
     ) -> bool {
         use crate::rt_core::scratch::{fill_n, set_opt, set_opt_eq};
         let (mut spares, axis_spares) = spares.map_or((None, None), |(spares, axes)| (Some(spares), Some(axes)));
@@ -623,7 +658,14 @@ impl SupervisorInner {
             Some(drv) => drv.joint_mode().with_range_check(&mut |rc| set_opt_eq(&mut out.driver_range_check, rc)),
             None => out.driver_range_check = None,
         }
-        let holder = self.lease_holder_str();
+        let holder = match lease_sample {
+            Some(s) => self
+                .active_lease
+                .as_ref()
+                .filter(|a| s.active_gen != 0 && a.generation == s.active_gen)
+                .map(|a| a.label.as_str()),
+            None => self.lease_holder_str(),
+        };
         if out.lease_holder.as_deref() != holder { out.lease_holder = holder.map(crate::model::HolderLabel::new); }
         out.motion_limit.clone_from(&self.motion_limit);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1268,5 +1310,62 @@ impl ArmSupervisor {
             return false;
         }
         inner.release_lease(client_id, generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_at_after_obs_fill_disconnect_stays_coherent_then_advances_together() {
+        let mut inner = SupervisorInner::new(ArmConfig {
+            lease_timeout_ms: 600_000,
+            ..ArmConfig::rebot_dm()
+        });
+        inner.rt_executor_owned = true;
+        inner.register_live_connection(1).unwrap();
+        let gen = inner.acquire_lease("connection:1").unwrap();
+        inner.set_lease_label("connection:1", gen, "holder-a");
+        assert_eq!(gen, 1);
+        assert_eq!(inner.owner_state_snapshot(Instant::now()).lease_generation, gen);
+        inner.prewarm_observation_slots();
+
+        // Baseline publish establishes active lease gen 1 and initial jog_gen.
+        let _ = inner.publish_at(0.02, 1, false);
+        let s0 = inner.core.hub().latest().unwrap();
+        assert_eq!(s0.owner.lease_generation, gen);
+        assert_eq!(s0.rt.lease_generation, gen);
+        assert_eq!(s0.obs.lease_holder.as_deref(), Some("holder-a"));
+        let jg0 = s0.obs.jog_gen;
+
+        // Inject off-RT disconnect strictly between obs fill and owner_state_snapshot.
+        let atomic_fenced = Arc::clone(&inner.atomic_fenced_lease_gen);
+        let closed_bits = Arc::clone(&inner.shared_closed_bitset);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        inner.set_after_obs_fill_hook(Some(Arc::new(move || {
+            if !fired_hook.swap(true, Ordering::AcqRel) {
+                atomic_fenced.fetch_max(gen, Ordering::SeqCst);
+                closed_bits.mark_closed(1);
+            }
+        })));
+
+        let _ = inner.publish_at(0.04, 2, false);
+        assert!(fired.load(Ordering::Acquire));
+        let s1 = inner.core.hub().latest().unwrap();
+        assert_eq!(s1.owner.lease_generation, gen);
+        assert_eq!(s1.rt.lease_generation, gen);
+        assert_eq!(s1.obs.lease_holder.as_deref(), Some("holder-a"));
+        assert_eq!(s1.obs.jog_gen, jg0);
+
+        // Next publish observes the disconnect once and advances obs, owner, and rt together.
+        let _ = inner.publish_at(0.06, 3, false);
+        let s2 = inner.core.hub().latest().unwrap();
+        assert_eq!(s2.owner.lease_generation, 0);
+        assert_eq!(s2.rt.lease_generation, 0);
+        assert_eq!(s2.obs.lease_holder, None);
+        assert_eq!(s2.obs.jog_gen, jg0 + 1);
+        assert_eq!(s2.obs.jog_cause.code.as_str(), "LEASE_CHANGE");
     }
 }

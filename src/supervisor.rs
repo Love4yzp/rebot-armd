@@ -804,8 +804,9 @@ pub struct SupervisorInner {
     pub terminal_capture_test_hook: Option<Arc<dyn Fn(&SupervisorInner, bool) + Send + Sync>>,
     /// Monotonic count of deferred safety log events dropped at the RT->off-thread SPSC ring.
     pub(crate) safety_log_ring_dropped: u64,
-    /// Deterministic test hook invoked inside `publish_at` strictly before `core.publish(...)`.
     pub(crate) before_publish_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) after_obs_fill_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Per-joint consecutive non-stopped ticks without a completed motion target TX (preallocated
     /// once at `SupervisorInner::new`; mutated strictly in place -> 0 RT allocs/frees).
     pub(crate) tx_joint_no_progress_ticks: Vec<u32>,

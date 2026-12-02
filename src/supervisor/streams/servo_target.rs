@@ -63,13 +63,17 @@ impl SupervisorInner {
         }
     }
 
-    pub(crate) fn current_jog_key_at(&self, now: Instant) -> JogKey {
+    pub(crate) fn current_jog_key_with_lease(&self, lease: u64) -> JogKey {
         JogKey {
             stop: self.applied_stop_gen(),
             epoch: self.safety.epoch_id(),
-            lease: self.active_lease_gen_at(now),
+            lease,
             rt_owned: self.rt_executor_owned,
         }
+    }
+
+    pub(crate) fn current_jog_key_at(&self, now: Instant) -> JogKey {
+        self.current_jog_key_with_lease(self.active_lease_gen_at(now))
     }
 
     /// Single RT writer advancing `jog_gen` by 1 (checked; exhausts cleanly at `u64::MAX`)
@@ -123,10 +127,11 @@ impl SupervisorInner {
         }
     }
 
-    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` at `now` and
-    /// any matching off-RT abort intent, releasing stale jog intents before returning `jog_gen`.
-    pub(crate) fn jog_gen_now_at(&mut self, now: Instant) -> u64 {
-        let key = self.current_jog_key_at(now);
+    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` using a
+    /// pre-sampled `lease` generation and any matching off-RT abort intent, releasing stale jog
+    /// intents before returning `jog_gen`.
+    pub(crate) fn jog_gen_now_with_lease(&mut self, lease: u64) -> u64 {
+        let key = self.current_jog_key_with_lease(lease);
         if key != self.jog_rt.seen {
             let cause = if key.stop != self.jog_rt.seen.stop {
                 "STOPPED"
@@ -149,6 +154,12 @@ impl SupervisorInner {
         }
         self.release_stale_jog_intent_rt();
         self.jog_rt.gen
+    }
+
+    /// Reconciles `jog_rt.gen` against `JogKey { stop, epoch, lease, rt_owned }` at `now` and
+    /// any matching off-RT abort intent, releasing stale jog intents before returning `jog_gen`.
+    pub(crate) fn jog_gen_now_at(&mut self, now: Instant) -> u64 {
+        self.jog_gen_now_with_lease(self.active_lease_gen_at(now))
     }
 
     pub(crate) fn jog_gen_now(&mut self) -> u64 {
@@ -183,8 +194,8 @@ impl SupervisorInner {
     /// Ends the current jog gesture iff `armed` matches the live `jog_gen` and `lease_gen`
     /// matches the live lease authority at `now` (full 64-bit identity).
     pub(crate) fn jog_end_if(&mut self, armed: u64, lease_gen: u64, cause: &'static str, now: Instant) {
-        let cur = self.jog_gen_now_at(now);
         let active_lease = self.active_lease_gen_at(now);
+        let cur = self.jog_gen_now_with_lease(active_lease);
         if armed != 0
             && !self.jog_rt.exhausted
             && armed == cur
@@ -209,12 +220,17 @@ impl SupervisorInner {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn assert_jog_key_synced_at(&self, now: Instant) {
+    pub fn assert_jog_key_synced_with_lease(&self, lease: u64) {
         assert_eq!(
             self.jog_rt.seen,
-            self.current_jog_key_at(now),
-            "jog_rt.seen out of sync with current_jog_key_at(now)"
+            self.current_jog_key_with_lease(lease),
+            "jog_rt.seen out of sync with current_jog_key_with_lease(lease)"
         );
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn assert_jog_key_synced_at(&self, now: Instant) {
+        self.assert_jog_key_synced_with_lease(self.active_lease_gen_at(now));
     }
 
     #[cfg(any(test, feature = "testing"))]

@@ -3,6 +3,14 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Point-in-time lease and disconnect-fence sample for coherent snapshot publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeaseSample {
+    pub fenced_gen: u64,
+    pub active_conn_closed: bool,
+    pub active_gen: u64,
+}
+
 impl SupervisorInner {
     pub fn new(config: ArmConfig) -> Self {
         Self::new_inner(config, true, true)
@@ -437,6 +445,8 @@ impl SupervisorInner {
             terminal_capture_test_hook: None,
             safety_log_ring_dropped: 0,
             before_publish_hook: None,
+            #[cfg(any(test, feature = "testing"))]
+            after_obs_fill_hook: None,
             tx_joint_no_progress_ticks: vec![0; dof],
             tx_joint_no_progress_since: vec![None; dof],
             hold_tx_no_progress_ticks: vec![0; dof.saturating_mul(2)],
@@ -732,19 +742,34 @@ impl SupervisorInner {
         self.sync_nonblocking_disconnect_fence(Instant::now());
     }
 
+    /// Single-sample lease view captured once per `publish_at` / snapshot synthesis so
+    /// `obs.jog_gen`, `obs.lease_holder`, `owner.lease_generation`, and `rt.lease_generation`
+    /// never read off-RT disconnect atomics twice within one publish.
+    pub(crate) fn sample_lease_at(&self, now: Instant) -> LeaseSample {
+        let fenced_gen = self.effective_fenced_lease_generation();
+        let active_conn_closed =
+            self.active_lease_conn_id != 0 && self.is_connection_closed(self.active_lease_conn_id);
+        let active_gen = if active_conn_closed {
+            0
+        } else {
+            self.active_lease
+                .as_ref()
+                .filter(|a| {
+                    a.generation > fenced_gen
+                        && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
+                })
+                .map_or(0, |a| a.generation)
+        };
+        LeaseSample {
+            fenced_gen,
+            active_conn_closed,
+            active_gen,
+        }
+    }
+
     /// Current valid (unexpired at `now`, unfenced, open-connection) active lease generation, or `0`.
     pub(crate) fn active_lease_gen_at(&self, now: Instant) -> u64 {
-        let fenced = self.effective_fenced_lease_generation();
-        if self.active_lease_conn_id != 0 && self.is_connection_closed(self.active_lease_conn_id) {
-            return 0;
-        }
-        self.active_lease
-            .as_ref()
-            .filter(|a| {
-                a.generation > fenced
-                    && now.saturating_duration_since(a.acquired_at) < self.lease_timeout
-            })
-            .map_or(0, |a| a.generation)
+        self.sample_lease_at(now).active_gen
     }
 
     /// Current valid (unexpired, unfenced, open-connection) active lease generation, or `0` when no valid lease is held.
