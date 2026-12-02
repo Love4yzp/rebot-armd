@@ -157,6 +157,25 @@ impl<T: Transport> Line<T> {
     /// against `budget.max_probes` and outer release RX limits without renewal.
     #[allow(dead_code)] // Dormant A1 Line API pending A2a/A2b activation.
     pub fn pump_bounded(&mut self, budget: PumpBudget, out: &mut RxSinkBuf, allow: &mut dyn FnMut() -> bool) -> Result<PumpOutcome, BoundedIoError> {
+        self.pump_bounded_inner(budget, out, allow, None)
+    }
+
+    pub(super) fn pump_qualification(
+        &mut self,
+        budget: PumpBudget,
+        out: &mut RxSinkBuf,
+        allow: &mut dyn FnMut() -> bool,
+    ) -> Result<PumpOutcome, BoundedIoError> {
+        self.pump_bounded_inner(budget, out, allow, self.reply_expires_at())
+    }
+
+    fn pump_bounded_inner(
+        &mut self,
+        budget: PumpBudget,
+        out: &mut RxSinkBuf,
+        allow: &mut dyn FnMut() -> bool,
+        observation_end: Option<Instant>,
+    ) -> Result<PumpOutcome, BoundedIoError> {
         let mut result = PumpOutcome::default();
         let Some(io) = self.release else { return Ok(result); };
         self.used.rx_drained = false;
@@ -165,6 +184,13 @@ impl<T: Transport> Line<T> {
         let hard_cutoff = self.close_deadline.map_or(release_stop, |stop| stop.min(release_stop));
         let mut timed_read_expired = false;
         let cutoff = budget.deadline.min(hard_cutoff);
+        // Qualification reserves time for the final nonblocking probe in a
+        // release whose cutoff clips the observation window.
+        let wait_cutoff = if observation_end.is_some() {
+            cutoff.checked_sub(Duration::from_micros(200)).unwrap_or(cutoff)
+        } else {
+            cutoff
+        };
         while self.parse_steps < RX_CAPACITY as u16 && !out.is_full() {
             if !allow() { result.fenced = true; break; }
             let now = self.clock_now();
@@ -173,6 +199,9 @@ impl<T: Transport> Line<T> {
                 self.finish_exchange(false);
             }
             if self.input_len != 0 {
+                // Bytes first seen after qualification expiry cannot prove
+                // timing. Leave them for quarantine/drain without attribution.
+                if observation_end.is_some_and(|end| now >= end) { break; }
                 self.parse_steps += 1;
                 if self.consume_rx(now, out, &mut result, true) { continue; }
             }
@@ -198,9 +227,9 @@ impl<T: Transport> Line<T> {
                 let now_after = self.clock_now();
                 let needs_wait = self.echo_len != 0 || self.exchange.as_ref().is_some_and(|e| e.remaining != 0) || self.input_len != 0 || now_after < self.wire_end_hi;
                 let wait_until = match &self.exchange {
-                    Some(e) if e.remaining != 0 => e.expires_at.min(cutoff),
-                    _ if self.echo_len != 0 => cutoff,
-                    _ => self.wire_end_hi.min(cutoff),
+                    Some(e) if e.remaining != 0 => e.expires_at.min(wait_cutoff),
+                    _ if self.echo_len != 0 => wait_cutoff,
+                    _ => self.wire_end_hi.min(wait_cutoff),
                 };
                 if !allow() { result.fenced = true; break; }
                 if self.clock_now() > cutoff {
@@ -243,10 +272,11 @@ impl<T: Transport> Line<T> {
             self.last_rx_at = rx_now;
             self.input_len += read;
             self.read_bytes += read;
+            if observation_end.is_some_and(|end| rx_now >= end) { break; }
             if rx_now > cutoff {
                 // Preserve negative evidence from bytes already returned within the
                 // attribution window. Every frame recovered here is late.
-                if let Some(ex) = self.exchange.as_mut().filter(|ex| rx_now < ex.expires_at) {
+                if let Some(ex) = self.exchange.as_mut().filter(|ex| observation_end.is_none() && rx_now < ex.expires_at) {
                     ex.positive_cutoff = Some(ex.positive_cutoff.map_or(cutoff, |at| at.min(cutoff)));
                     while self.exchange.is_some() && self.input_len != 0
                         && self.parse_steps < RX_CAPACITY as u16 && !out.is_full()

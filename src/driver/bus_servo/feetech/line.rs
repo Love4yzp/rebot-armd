@@ -502,6 +502,28 @@ impl<T: Transport> Line<T> {
         self.submit_tx(req, packet, fence, sources, true, true)
     }
 
+    /// Qualification reserves the line until explicit closure, while each pump
+    /// and the TX syscall still obey their own release cutoffs.
+    pub(super) fn tx_qualification_read(
+        &mut self,
+        req: TxRequest,
+        packet: &[u8],
+        fence: &TxFence,
+        sources: &FenceSources<'_>,
+    ) -> LineTxOutcome {
+        let tx = self.submit_tx(req, packet, fence, sources, true, true);
+        if matches!(tx.tx, Tx::Proven { .. }) && !tx.overran_closure {
+            if let Some(exchange) = &mut self.exchange {
+                exchange.expires_at = self.wire_end_hi + req.reply_window.expect("qualification window");
+            }
+        }
+        tx
+    }
+
+    pub(super) fn reply_expires_at(&self) -> Option<Instant> {
+        self.exchange.as_ref().map(|exchange| exchange.expires_at)
+    }
+
     fn clean_close_failure(&self, now: Instant, close_deadline: Option<Instant>) -> Option<QuarantineReason> {
         if self.is_quarantined() { Some(self.quarantine_reason.unwrap_or(QuarantineReason::ForeignActivity)) }
         else if close_deadline.is_some_and(|dl| now > dl) { Some(QuarantineReason::ClosureDeadlineExceeded) }
