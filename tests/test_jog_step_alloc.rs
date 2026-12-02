@@ -3,7 +3,7 @@
 //! branch and invalid-input steps.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use armd::jog::snapshot::{served_period_s, JogModel, KinSnapshot};
 use armd::jog::{JogInput, JogState};
@@ -12,8 +12,18 @@ use armd::model::ArmConfig;
 struct Counting;
 // per thread: only the measured thread's allocations count (the test harness and any other
 // thread of the process may allocate meanwhile)
-thread_local! { static COUNTING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static COUNTING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // per thread, so a concurrent test cannot reset or add to this test's count
+    static ALLOCS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+struct AllocCount;
+impl AllocCount {
+    fn store(&self, v: usize, _o: Ordering) { ALLOCS_HERE.with(|c| c.set(v)); }
+    fn load(&self, _o: Ordering) -> usize { ALLOCS_HERE.with(|c| c.get()) }
+}
+static ALLOCS: AllocCount = AllocCount;
+fn add_alloc() { let _ = ALLOCS_HERE.try_with(|c| c.set(c.get() + 1)); }
 
 struct CountingFlag;
 impl CountingFlag {
@@ -26,15 +36,15 @@ fn counting() -> bool { COUNTING_HERE.try_with(|c| c.get()).unwrap_or(false) }
 // SAFETY: delegates to System with the original arguments; the counters never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { add_alloc(); }
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { add_alloc(); }
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { add_alloc(); }
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -84,19 +94,21 @@ fn jog_step_is_alloc_free_on_both_profiles() {
 
 #[test]
 fn observation_model_rev_is_alloc_free() {
-    // the RT tick's read: a standalone hub (no supervisor, so no build worker thread allocating
-    // while the global counter runs)
-    let hub = armd::rt_core::publish::kin_model::KinModelHub::new(0xabc);
-    hub.set_generation_for_test(7, 0x0123_abcd);
+    // the production observation fill (SupervisorInner::fill_observation) of an RT-owned
+    // supervisor with an exposed token
+    let mut inner = armd::SupervisorInner::new(ArmConfig::rebot_dm());
+    inner.rt_executor_owned = true;
+    inner.core.hub().kin_model().set_generation_for_test(1, 0x0123_abcd);
+    let mut obs = armd::ArmObservation::blank_rt();
+    inner.prewarm_observation_slots();
+    inner.fill_observation(0.0, &mut obs); // warm the vectors
+    let want = inner.core.hub().kin_model().observation_rev().unwrap();
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
-    let mut n = 0;
-    for _ in 0..100 {
-        hub.set_rt_executor_owned(true);
-        hub.set_live_served_period(0.02);
-        n += hub.rev_for(7).map_or(0, |r| r.as_str().len());
+    for i in 0..100 {
+        inner.fill_observation(f64::from(i) * 0.02, &mut obs);
     }
     COUNTING.store(false, Ordering::Relaxed);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0);
-    assert_eq!(n, 100 * "0000000000000abc-7-0123abcd".len());
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "the observation fill allocated");
+    assert_eq!(obs.model_rev.as_ref().map(|r| r.as_str().to_string()), Some(want.as_str().to_string()));
 }
