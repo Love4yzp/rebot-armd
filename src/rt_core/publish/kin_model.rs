@@ -108,9 +108,10 @@ impl KinModelHub {
     /// Generation of the current model, 0 without one (RT-safe).
     pub fn generation(&self) -> u64 { self.packed.load(Ordering::Acquire) >> 32 }
 
-    /// Whether `rev` names the current model; `Err(())` when it is malformed.
-    pub fn check_rev(&self, rev: &str) -> Result<Option<u64>, ()> {
-        let (boot, generation, sha8) = parse_rev(rev).ok_or(())?;
+    /// The generation `rev` names when it is the current model, None for another model;
+    /// `Err("invalid_model_rev")` when it is malformed.
+    pub fn check_rev(&self, rev: &str) -> Result<Option<u64>, &'static str> {
+        let (boot, generation, sha8) = parse_rev(rev).ok_or("invalid_model_rev")?;
         let p = self.packed.load(Ordering::Acquire);
         Ok((p != 0 && boot == self.boot && generation == p >> 32 && sha8 == p as u32).then_some(generation))
     }
@@ -121,11 +122,7 @@ impl KinModelHub {
     pub fn servo_model_generation(&self, rev: Option<&serde_json::Value>) -> Result<u64, &'static str> {
         let Some(rev) = rev else { return Ok(0) };
         let rev = rev.as_str().filter(|r| r.len() <= 64).ok_or("invalid_model_rev")?;
-        match self.check_rev(rev) {
-            Err(()) => Err("invalid_model_rev"),
-            Ok(None) => Err("model_stale"),
-            Ok(Some(generation)) => Ok(generation),
-        }
+        self.check_rev(rev)?.ok_or("model_stale")
     }
 
     /// The current model, without building.
