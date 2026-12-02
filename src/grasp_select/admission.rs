@@ -495,6 +495,15 @@ fn legacy_refusal(s: &Snapshot, t: Option<&Target>, r: &Rejection, id: Option<St
     }
 }
 
+// Keep the existing status and workspace detail for non-IK motion failures.
+fn path_refusal(s: &Snapshot, e: MotionError, r: &Rejection) -> ArmError {
+    if r.code == "IK_UNREACHABLE" || r.code == "IK_BRANCH_FLIP" {
+        legacy_refusal(s, None, r, Some(top_down_id(s)))
+    } else {
+        e.into()
+    }
+}
+
 fn is_cancelled(s: &Snapshot) -> bool {
     s.budget
         .cancel
@@ -568,7 +577,7 @@ pub fn plan_legacy_top_down(
         Err(e) => {
             work.ik_iterations += motion::ik_iterations() - before;
             let r = feasibility::motion_rejection("acquisition", &e);
-            return TopDownOutcome { route: Err(e.into()), acq: Err(r.clone()), rejection: Some((r, true)) };
+            return TopDownOutcome { route: Err(path_refusal(s, e, &r)), acq: Err(r.clone()), rejection: Some((r, true)) };
         }
     };
     if let Err(r) = feasibility::grasp_table_clear(s, "acquisition", &path) {
@@ -605,7 +614,7 @@ pub fn plan_legacy_top_down(
             Err(e) => {
                 work.ik_iterations += motion::ik_iterations() - before;
                 let r = feasibility::motion_rejection("transition", &e);
-                return TopDownOutcome { route: Err(e.into()), acq: Ok(q_acq), rejection: Some((r, true)) };
+                return TopDownOutcome { route: Err(path_refusal(s, e, &r)), acq: Ok(q_acq), rejection: Some((r, true)) };
             }
         };
         if let Err(r) = feasibility::grasp_table_clear(s, "transition", &trans_path) {
@@ -644,7 +653,7 @@ pub fn plan_legacy_top_down(
         Err(e) => {
             work.ik_iterations += motion::ik_iterations() - before;
             let r = feasibility::motion_rejection("insertion", &e);
-            return TopDownOutcome { route: Err(e.into()), acq: Ok(q_acq), rejection: Some((r, true)) };
+            return TopDownOutcome { route: Err(path_refusal(s, e, &r)), acq: Ok(q_acq), rejection: Some((r, true)) };
         }
     };
     let q_grasp = q6_of(&descend_path.last());

@@ -631,6 +631,8 @@ thread_local! {
     static IK_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+mod ik_diagnosis;
+
 /// Total DLS iterations run by [`plan_cartesian_opts`] and [`solve_goal_joints`] on the calling
 /// thread since it started; callers take differences to count the work of one plan.
 pub fn ik_iterations() -> u64 { IK_ITERATIONS.with(std::cell::Cell::get) }
@@ -828,12 +830,6 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
     let (lo, hi) = ik_search_bounds(&input.limits, arm_dof)?;
     let arm_scope = PlanningScope::first_n(arm_dof);
     check_start_planning_limits_f64(&input.q0, &input.limits, arm_scope, Some(0.0))?;
-    let has_custom_planning = input
-        .limits
-        .iter()
-        .take(arm_dof)
-        .any(JointLimit::has_custom_planning_limits);
-    let (hard_lo, hard_hi) = hard_ik_search_bounds(&input.limits, arm_dof);
     let start_q32: [f32; 7] = std::array::from_fn(|i| if i < arm_dof { input.q0[i] as f32 } else if i == arm_dof { input.j7 } else { 0.0 });
     check_start_planning_limits_f32(&start_q32, &input.limits, arm_scope, Some(0.0))?;
     let ws_eval = input.ws.as_ref().map(|ws| crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset));
@@ -886,18 +882,10 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
         if let Some(off) = outward_hint(arm_dof, opts, &p, &r) {
             yaw_off_deg = Some(yaw_off_deg.map_or(off, |m| m.max(off)));
         }
-        let sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &lo, &hi, yaw_free);
+        let sample = Pose::new(r, p);
+        let sol = solve_ik_in_frame(input, &sample, &prev, &lo, &hi, yaw_free);
         if !sol.ok {
-            if has_custom_planning {
-                let hard_sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &hard_lo, &hard_hi, yaw_free);
-                if hard_sol.ok {
-                    let jump_ok = (0..arm_dof)
-                        .all(|i| (hard_sol.q[i] - prev[i]).abs() <= MAX_SAMPLE_JUMP_RAD);
-                    if jump_ok {
-                        check_planning_limits_f64(&hard_sol.q, &input.limits, arm_scope, Some(s))?;
-                    }
-                }
-            }
+            ik_diagnosis::check_sample_limit(input, &sample, &prev, (&lo, &hi), yaw_free, s)?;
             return Err(MotionError::IkUnreachable { s, ep: sol.ep, er: sol.er, yaw_off_deg });
         }
         check_planning_limits_f64(&sol.q, &input.limits, arm_scope, Some(s))?;
