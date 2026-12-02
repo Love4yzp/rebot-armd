@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::rt_core::mailbox::MAX_DOF;
+use crate::rt_core::ids::MAX_DOF;
 
 pub const FEETECH_POSITION_OUTSIDE_LIMITS: &str = "FEETECH_POSITION_OUTSIDE_LIMITS";
 

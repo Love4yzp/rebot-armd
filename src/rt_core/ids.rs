@@ -21,6 +21,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Joints per target frame and per limit table (also used by the wasm32 build, so it lives
+/// outside the gated mailbox module, which re-exports it).
+pub const MAX_DOF: usize = 8;
+
 /// An arm owned by this armd process. One process owns one arm today: [`ArmId::LOCAL`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ArmId(pub u16);
