@@ -20,6 +20,14 @@ function lineMatching(prefix) {
   return html.slice(idx, html.indexOf('\n', idx));
 }
 
+function section(start, end) {
+  const first = html.indexOf(start);
+  assert.notEqual(first, -1, 'missing ' + start);
+  const last = html.indexOf(end, first + start.length);
+  assert.notEqual(last, -1, 'missing ' + end);
+  return html.slice(first, last);
+}
+
 function i18nSource() {
   const start = html.indexOf('const I18N = {};');
   assert.notEqual(start, -1, 'missing I18N');
@@ -28,6 +36,7 @@ function i18nSource() {
   return html.slice(start, end + 1);
 }
 
+// No setInterval: the ledger's 100 ms freshness tick is not started in the harness.
 const context = vm.createContext({ console, clearTimeout });
 vm.runInContext(`
 ${i18nSource()}
@@ -42,6 +51,8 @@ const $ = (id) => (id === 'toasts' ? toastBox : null);
 const addToast = (msg) => { const el = { _toastMsg: String(msg), _toastTimer: 0, remove() { toastBox.children = toastBox.children.filter((x) => x !== el); } }; toastBox.children.push(el); return el; };
 const toastMsgs = () => toastBox.children.map((x) => x._toastMsg);
 ${fnSource('dismissToast')}
+// The real incident ledger (noteBootId binds the first boot id to this socket and fences older ones).
+${section('const LEDGER = {', 'function rpcError(')}
 ${lineMatching('const BOOT_ID_RE = ')}
 ${fnSource('noteBootId')}
 ${fnSource('leaseReleasedText')}
@@ -50,10 +61,16 @@ const run = (code) => vm.runInContext(code, context);
 
 const A = '0123456789abcdef', B = 'fedcba9876543210';
 
-// 1. First contact is the baseline: no notice.
+// 1. First contact is the baseline: no notice. Incidents recorded on an earlier socket have no continuity with
+//    this armd run and are retired; this socket's incidents stay (cd8b9bb3 M6).
+run("S.ws = { readyState: 1 }; lgAdd({ owner: 'fault', kind: 'inline', req: lgDispatch('clear'), d: {}, err: null, evidence: { text: 'old socket' } })");
+run("S.ws = { readyState: 1 }; lgAdd({ owner: 'motor_settings', kind: 'restore', req: lgDispatch('restore'), d: {}, err: null, evidence: { receiptReady: false } })");
 assert.equal(run(`noteBootId('${A}')`), 'first');
 assert.equal(run('S.bootId'), A);
 assert.equal(run('S.leaseReleased'), null);
+assert.equal(run('LEDGER.sockFence'), run('S.ws.lgId'), 'the first boot id binds to the socket that saw it');
+assert.deepEqual(run("JSON.stringify(LEDGER.entries.map((e) => [e.ws_id === LEDGER.sockFence, e.retired]))"), JSON.stringify([[false, 'boot_unbound'], [true, null]]),
+  'first boot id retires only incidents of earlier sockets');
 
 // 2. Equal id on a later socket: a reconnect to the same armd run, no notice; the disconnect toast stays.
 run("addToast(t('toast.lease_expired'))");
@@ -114,8 +131,10 @@ for (const lang of ['en', 'zh']) {
   }
 }
 
-// 8. The check runs once per socket, on its first valid observation, before it is applied.
+// 8. The check runs on the socket's valid observations before they are applied, until one carries a boot id:
+//    "a frame without boot_id no longer ends restart detection" (cd8b9bb3 M6), so an 'unknown' result leaves
+//    ws.bootChecked false and the next frame is checked again.
 const accept = fnSource('acceptObservation');
-assert.match(accept, /if \(!ws\.bootChecked\) \{ ws\.bootChecked = true; noteBootId\(o\.boot_id\); \}\n\s+S\.wsObsSeen = true;/);
+assert.match(accept, /if \(!ws\.bootChecked\) ws\.bootChecked = noteBootId\(o\.boot_id\) !== 'unknown';[^\n]*\n\s+S\.wsObsSeen = true;/);
 
 console.log('test_cockpit_boot: all checks passed');
