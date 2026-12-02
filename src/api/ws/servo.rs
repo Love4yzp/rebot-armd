@@ -659,17 +659,17 @@ async fn handle_executor_ws_servo_inner(
     } else {
         (0, 0)
     };
-    let allow_seq_advance =
-        strict_jog.is_none() || jog_armed == supervisor.hub().jog_fence().current();
-
     if is_streaming {
-        if streaming_servo.last_sequence() != *last_sequence {
-            streaming_servo.sync_from(local_generation, *last_sequence);
+        let seq_opt = if strict_jog.is_none() {
+            if streaming_servo.last_sequence() != *last_sequence {
+                streaming_servo.sync_from(local_generation, *last_sequence);
+            } else {
+                streaming_servo.lease_granted(local_generation);
+            }
+            value.get("sequence_id").and_then(Value::as_u64)
         } else {
-            streaming_servo.lease_granted(local_generation);
-        }
-        let prev_seq = streaming_servo.last_sequence();
-        let seq_opt = value.get("sequence_id").and_then(Value::as_u64);
+            None
+        };
         match positions(value.get("positions")) {
             Ok(targets) => {
                 let msg = ServoMessage {
@@ -690,10 +690,9 @@ async fn handle_executor_ws_servo_inner(
                     &msg,
                 ) {
                     Ok(mut immediate) => {
-                        if !allow_seq_advance {
-                            streaming_servo.sync_from(local_generation, prev_seq);
+                        if strict_jog.is_none() {
+                            *last_sequence = streaming_servo.last_sequence();
                         }
-                        *last_sequence = streaming_servo.last_sequence();
                         let mut abort_class = None;
                         if let Some(ref mut reply) = immediate {
                             if reply.get("type").and_then(Value::as_str) == Some("lease_lost") {
@@ -757,10 +756,8 @@ async fn handle_executor_ws_servo_inner(
                         None,
                     ));
                 }
-                if allow_seq_advance {
-                    streaming_servo.advance_sequence(sequence);
-                    *last_sequence = streaming_servo.last_sequence();
-                }
+                streaming_servo.advance_sequence(sequence);
+                *last_sequence = streaming_servo.last_sequence();
                 Some((
                     Some(rejection(api_err, "servo_reject", epoch)),
                     None,

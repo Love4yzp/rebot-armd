@@ -353,19 +353,22 @@ impl TargetPort {
 
     /// Submits one WS servo message; returns the WS reply (None: queued, no reply).
     /// Rejects late submissions from closed lease generations before touching sequence state.
-    /// Sequence rules as the legacy loop: a missing `sequence_id`, a repeat or a jump of
-    /// more than 1000 (wrapping) is refused; the sequence advances once it passes them.
+    /// For ordinary (non-jog) servo frames, enforces the legacy sequence rules (missing, repeat,
+    /// or >1000 wrapping jump is refused and advances `stream.last_sequence` once accepted).
+    /// Strict jog frames (`jog_armed != 0`) are isolated from the shared WS `sequence_id` watermark.
     pub fn submit_servo(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
         let lease_gen = msg.authority.lease_generation;
         if self.is_servo_closed(lease_gen) {
             return Some(json!({"type":"lease_lost", "generation": lease_gen}));
         }
-        if msg.jog_armed == 0 && msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
-        let Some(sequence) = msg.sequence_id else { return Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})); };
-        if stream.last_sequence.is_some_and(|last| { let delta = sequence.wrapping_sub(last); delta == 0 || delta > 1000 }) {
-            return Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}));
+        if msg.jog_armed == 0 {
+            if msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
+            let Some(sequence) = msg.sequence_id else { return Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})); };
+            if stream.last_sequence.is_some_and(|last| { let delta = sequence.wrapping_sub(last); delta == 0 || delta > 1000 }) {
+                return Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}));
+            }
+            stream.last_sequence = Some(sequence);
         }
-        stream.last_sequence = Some(sequence);
         let epoch = msg.authority.epoch;
         let stream_id = servo_stream(lease_gen);
         let Some(mut frame) = self.frame(stream_id, msg.authority, 0, msg.positions, msg.received_at, None, None,
