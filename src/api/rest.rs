@@ -502,7 +502,10 @@ pub async fn get_observation(
 ) -> Result<Json<ArmObservation>, ApiError> {
     let mut obs = supervisor.observation().await?;
     // a cached sample keeps its token only while it is still the exposed one
-    supervisor.hub().kin_model().filter_sampled(&mut obs.model_rev);
+    supervisor.hub().kin_model().filter_sampled(
+        &mut obs.model_rev,
+        supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR,
+    );
     Ok(Json(obs))
 }
 

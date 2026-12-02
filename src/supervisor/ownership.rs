@@ -454,7 +454,11 @@ impl ArmSupervisor {
         };
         sup.hub
             .kin_model()
-            .spawn_worker(&sup.published_config, Duration::from_millis(20));
+            .spawn_worker(
+                &sup.published_config,
+                Arc::clone(&sup.owner_mode),
+                Duration::from_millis(20),
+            );
         sup
     }
 

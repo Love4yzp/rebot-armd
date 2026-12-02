@@ -703,6 +703,27 @@ impl PublishedConfigHub {
         result
     }
 
+    /// Promote a verified Clear limits patch while its source and owner remain current.
+    pub(crate) fn replace_if_current(
+        &self,
+        source: &Arc<PublishedConfig>,
+        patch: Arc<PublishedConfig>,
+        owner_is_current: impl FnOnce() -> bool,
+    ) -> bool {
+        let displaced = {
+            let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());
+            if !self.available.load(Ordering::Acquire)
+                || !Arc::ptr_eq(&g.config, source)
+                || !owner_is_current()
+            {
+                return false;
+            }
+            std::mem::replace(&mut g.config, patch)
+        };
+        drop(displaced);
+        true
+    }
+
     pub fn update(&self, mutate: impl FnOnce(&mut PublishedConfig)) {
         let displaced = {
             let mut g = self.slot.write().unwrap_or_else(|e| e.into_inner());

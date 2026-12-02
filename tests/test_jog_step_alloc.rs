@@ -98,7 +98,14 @@ fn observation_model_rev_is_alloc_free() {
     // supervisor with an exposed token
     let mut inner = armd::SupervisorInner::new(ArmConfig::rebot_dm());
     inner.rt_executor_owned = true;
-    inner.core.hub().kin_model().set_generation_for_test(1, 0x0123_abcd);
+    inner.tick(0.02);
+    let hub = inner.core.hub().kin_model().clone();
+    let hash = hub.active_kin_hash();
+    assert_ne!(hash, 0);
+    hub.set_hash_for_test(hash);
+    let keepout = armd::keepout::Keepout::default();
+    let zero = [0.0; 7];
+    let boot = armd::rt_core::broker::BootId::process().0;
     let mut obs = armd::ArmObservation::blank_rt();
     inner.prewarm_observation_slots();
     inner.fill_observation(0.0, &mut obs); // warm the vectors
@@ -109,9 +116,12 @@ fn observation_model_rev_is_alloc_free() {
     COUNTING.store(true, Ordering::Relaxed);
     for i in 0..100 {
         inner.fill_observation(f64::from(i) * 0.02, &mut obs);
-        // WS ingress token parsing (servo.rs -> servo_model_generation)
-        assert_eq!(inner.core.hub().kin_model().servo_model_generation(Some(&wire)), Ok(1));
-        assert_eq!(inner.core.hub().kin_model().servo_model_generation(Some(&bad)), Err("invalid_model_rev"));
+        assert_eq!(hub.servo_kin_hash(Some(&wire)), Ok(hash));
+        assert_eq!(hub.servo_kin_hash(Some(&bad)), Err("invalid_model_rev"));
+        assert_eq!(
+            armd::jog::content_hash::kin_content_hash(&inner.config, &keepout, &zero, 0.02f64.to_bits(), boot),
+            hash,
+        );
     }
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "the observation fill allocated");

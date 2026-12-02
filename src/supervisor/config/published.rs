@@ -552,7 +552,7 @@ impl ArmSupervisor {
 
     /// The exposed model and its `ui.wasm_jog`, from one read of the exposed token.
     pub fn kin_model_and_capability(&self) -> (Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>>, crate::jog::WasmJogCapability) {
-        self.hub.kin_model().model_and_capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
+        self.hub.kin_model().model_and_capability(|| self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 
     /// `ui.wasm_jog`: available only with an embedded artifact, an exposed model that passed

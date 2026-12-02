@@ -462,14 +462,14 @@ impl SupervisorInner {
     /// off-thread (zero heap ops; invoked ONLY after `clear_check` passes).
     pub(crate) fn commit_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) {
         if self.install_driver_limits_bounded(cand) {
-            self.bump_motion_config_revision();
-            // owner-local commit: the worker publishes these limits with the new generation
+            // Publish side words before the active hash, which certifies the complete config.
             let mut lim = [[0.0f32; 3]; crate::rt_core::mailbox::MAX_DOF];
             for (i, l) in self.config.limits.iter().take(crate::rt_core::mailbox::MAX_DOF).enumerate() {
                 lim[i] = [l.min_position, l.max_position, l.max_velocity];
             }
             let n = self.config.limits.len().min(crate::rt_core::mailbox::MAX_DOF);
-            self.core.hub().kin_model().request_limits_publication(self.model_generation, &lim[..n]);
+            self.core.hub().kin_model().request_limits_publication(&lim[..n]);
+            self.bump_motion_config_revision();
         } else {
             self.bump_motion_config_revision_same_model();
         }
@@ -681,47 +681,52 @@ mod jog_model_tests {
     }
 
     /// A Clear re-commits the driver limits (clear_fault_executor -> commit_driver_limits_bounded):
-    /// unchanged limits keep the jog model generation, so the token is not left pending with
-    /// nothing to publish; a real limit change advances it.
+    /// unchanged limits keep the hash, while a real change invalidates the old token.
     #[test]
-    fn unchanged_driver_limits_keep_the_jog_model_generation() {
+    fn unchanged_driver_limits_keep_the_jog_hash() {
         let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
-        let g0 = inner.model_generation;
+        inner.rt_executor_owned = true;
+        inner.update_jog_served_period(false);
+        let h0 = inner.active_kin_hash;
         let rev0 = inner.motion_config_revision;
         let same = current(&inner);
         inner.commit_driver_limits_bounded(&same);
-        assert_eq!(inner.model_generation, g0, "a Clear with unchanged limits advanced the model generation");
+        assert_eq!(inner.active_kin_hash, h0, "unchanged Clear rekeyed the model");
         assert_ne!(inner.motion_config_revision, rev0);
         let mut narrower = current(&inner);
         narrower.max[0] -= 0.1;
         inner.commit_driver_limits_bounded(&narrower);
-        assert_eq!(inner.model_generation, g0 + 1);
-        assert_eq!(inner.core.hub().kin_model().owner_generation(), g0 + 1);
+        assert_ne!(inner.active_kin_hash, h0);
+        assert_eq!(inner.core.hub().kin_model().active_kin_hash(), inner.active_kin_hash);
         assert!(inner.core.hub().kin_model().observation_rev().is_none(), "pending after a real change");
     }
 
     /// A Clear with changed limits (the owner-local driver-limit commit, no config commit):
-    /// the worker publishes the limits with the new generation and the token returns, no fetch.
+    /// the worker publishes the exact limits and the token returns without a fetch.
     #[test]
     fn a_changed_limit_clear_gets_its_token_back_without_a_fetch() {
         use crate::rt_core::requests::config::{PublishedConfig, PublishedConfigHub};
         let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
         let kin = std::sync::Arc::clone(inner.core.hub().kin_model());
-        kin.set_rt_executor_owned(true);
-        kin.set_live_served_period(0.02);
+        inner.rt_executor_owned = true;
+        inner.update_jog_served_period(false);
         let cfgs = std::sync::Arc::new(PublishedConfigHub::new(PublishedConfig::from_inner(&inner), 0));
         kin.ensure(&cfgs, true);
         let rev1 = kin.observation_rev().expect("first token");
-        kin.spawn_worker(&cfgs, std::time::Duration::from_millis(5));
+        kin.spawn_worker(
+            &cfgs,
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(crate::supervisor::OWNER_EXECUTOR)),
+            std::time::Duration::from_millis(5),
+        );
         let mut narrower = current(&inner);
         narrower.max[0] -= 0.1;
         inner.commit_driver_limits_bounded(&narrower);
-        let g = inner.model_generation;
+        let hash = inner.active_kin_hash;
         let t0 = std::time::Instant::now();
         loop {
             if let Some(r) = kin.observation_rev() {
                 if r.as_str() != rev1.as_str() {
-                    assert!(r.as_str().contains(&format!("-{g}-")), "{}", r.as_str());
+                    assert_eq!(r.as_str(), format!("{hash:016x}"));
                     break;
                 }
             }
@@ -729,7 +734,6 @@ mod jog_model_tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let pubd = cfgs.latest().unwrap();
-        assert_eq!(pubd.model_generation, g);
         assert_eq!(pubd.config.limits[0].max_position, narrower.max[0]);
         assert_eq!(kin.current().unwrap().snapshot.position_limits[0][1], narrower.max[0]);
         eprintln!("token back {} ms after the Clear", t0.elapsed().as_millis());

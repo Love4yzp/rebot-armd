@@ -28,12 +28,12 @@ async fn get(addr: SocketAddr, path: &str) -> (reqwest::StatusCode, Option<Strin
     (res.status(), cc, res.json().await.unwrap_or_default())
 }
 
-fn rev_parts(rev: &str) -> (String, u64, String) {
-    let p: Vec<&str> = rev.split('-').collect();
-    assert_eq!(p.len(), 3, "{rev}");
-    assert_eq!(p[0].len(), 16);
-    assert_eq!(p[2].len(), 8);
-    (p[0].into(), p[1].parse().unwrap(), p[2].into())
+fn parse_hash(rev: &str) -> u64 {
+    assert_eq!(rev.len(), 16);
+    let hash = u64::from_str_radix(rev, 16).expect("hex token");
+    assert_ne!(hash, 0);
+    assert_eq!(rev, format!("{hash:016x}"));
+    hash
 }
 
 /// The observation's `model_rev` once it equals `want` (None: any non-null), within `ms`.
@@ -53,7 +53,7 @@ async fn wait_obs_rev(addr: SocketAddr, want: Option<&str>, ms: u64) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_endpoint_serves_the_snapshot_and_its_revision() {
-    let (addr, _sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
     // the token appears without a client fetch (build worker)
     let obs_rev = wait_obs_rev(addr, None, 2000).await;
     let (status, cc, body) = get(addr, "/api/v1/kinematics/model").await;
@@ -64,7 +64,8 @@ async fn model_endpoint_serves_the_snapshot_and_its_revision() {
     assert_eq!(body["self_test"]["ok"], true, "{body}");
     let rev = body["model_rev"].as_str().unwrap().to_string();
     assert_eq!(rev, obs_rev);
-    assert_eq!(&body["sha256"].as_str().unwrap()[..8], rev_parts(&rev).2);
+    assert_eq!(parse_hash(&rev), sup.hub().kin_model().active_kin_hash());
+    assert_eq!(body["sha256"].as_str().unwrap().len(), 64);
     let snap: armd::jog::KinSnapshot = serde_json::from_value(body["snapshot"].clone()).unwrap();
     let m = JogModel::from_snapshot(&snap).unwrap();
     assert_eq!(m.arm_dof(), 6);
@@ -90,7 +91,7 @@ async fn a_committed_config_change_restores_the_token_without_a_fetch() {
     }
     let epoch = sup.hub().latest().unwrap().obs.epoch_id;
     let b = serde_json::json!({"name":"tray","min_m":[0.30,0.20,0.00],"max_m":[0.40,0.30,0.10]});
-    let g0 = sup.hub().kin_model().owner_generation();
+    let g0 = sup.hub().kin_model().active_kin_hash();
     ws.send(Message::Text(serde_json::json!({"type":"command","request_id":1,"generation":generation,"epoch_id":epoch,
         "path":"/api/v1/workspace/keepout","body":{"boxes":[b]}}).to_string().into())).await.unwrap();
     let ack = loop {
@@ -98,7 +99,7 @@ async fn a_committed_config_change_restores_the_token_without_a_fetch() {
         if v["type"] == "command_ack" || v["type"] == "command_reject" { break v; }
     };
     assert_eq!(ack["type"], "command_ack", "{ack}");
-    assert!(sup.hub().kin_model().owner_generation() > g0, "the keep-out activation advanced the owner generation");
+    assert_ne!(sup.hub().kin_model().active_kin_hash(), g0, "keep-out content changed");
     // no endpoint or schema call: the worker rebuilds and the observation token returns
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(1000);
@@ -108,7 +109,7 @@ async fn a_committed_config_change_restores_the_token_without_a_fetch() {
         assert!(Instant::now() < deadline, "token still {rev1}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert!(rev_parts(&rev2).1 > rev_parts(&rev1).1);
+    assert_ne!(parse_hash(&rev2), parse_hash(&rev1));
     eprintln!("observation token returned {} ms after the commit ack", t0.elapsed().as_millis());
     let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
     assert!(body["snapshot"]["keepout"].as_array().unwrap().iter().any(|k| k["name"] == "tray"), "{body}");
@@ -121,7 +122,7 @@ async fn no_token_after_handback_to_legacy() {
     sup.handback_to_legacy(Duration::from_secs(3)).await.unwrap();
     // in the handback operation itself: no polling
     assert!(sup.hub().kin_model().observation_rev().is_none());
-    assert_eq!(sup.hub().kin_model().servo_model_generation(Some(&serde_json::json!(rev))), Err("model_stale"));
+    assert_eq!(sup.hub().kin_model().servo_kin_hash(Some(&serde_json::json!(rev))), Err("model_stale"));
     let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
     assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
