@@ -127,3 +127,360 @@ fn observation_model_rev_is_alloc_free() {
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "the observation fill allocated");
     assert_eq!(obs.model_rev.as_ref().map(|r| r.as_str().to_string()), Some(want.as_str().to_string()));
 }
+
+/// Zero-alloc test driver for exercising lead-capped / blocked-hold RT paths.
+struct ZeroAllocDriver {
+    q: [f32; 7],
+    torqued: bool,
+}
+
+impl armd::driver::ArmDriver for ZeroAllocDriver {
+    fn capabilities(&self) -> armd::driver::DriverCapabilities {
+        armd::driver::DriverCapabilities {
+            temperature_feedback: true,
+            load_feedback: false,
+            torque_feedback: false,
+            velocity_feedback: true,
+            torque_feedforward: false,
+            enable_feedback: true,
+        }
+    }
+    fn enable_state(&self) -> armd::driver::EnableState {
+        if self.torqued {
+            armd::driver::EnableState::Enabled
+        } else {
+            armd::driver::EnableState::Disabled
+        }
+    }
+    fn is_feedback_valid(&self) -> bool { true }
+    fn is_enabled(&self) -> bool { self.torqued }
+    fn feedback_all_within(&self, _dof: usize, _max_age: std::time::Duration) -> bool { true }
+    fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) {
+        out.clear();
+        for _ in 0..7 {
+            out.push(Some(0));
+        }
+    }
+    fn feedback_ages_into(&self, out: &mut Vec<Option<std::time::Duration>>) {
+        out.clear();
+        for _ in 0..7 {
+            out.push(Some(std::time::Duration::ZERO));
+        }
+    }
+    fn feedback_instants_into(&self, out: &mut Vec<Option<std::time::Instant>>) {
+        let now = std::time::Instant::now();
+        out.clear();
+        for _ in 0..7 {
+            out.push(Some(now));
+        }
+    }
+    fn feedback_receive_instants_into(&self, out: &mut Vec<Option<std::time::Instant>>) {
+        let now = std::time::Instant::now();
+        out.clear();
+        for _ in 0..7 {
+            out.push(Some(now));
+        }
+    }
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        for _ in 0..7 {
+            out.push(1);
+        }
+    }
+    fn feedback_ages(&self) -> Vec<Option<std::time::Duration>> {
+        vec![Some(std::time::Duration::ZERO); 7]
+    }
+    fn read_joint_states_into(
+        &mut self,
+        out: &mut Vec<armd::model::JointState>,
+    ) -> Result<(), armd::driver::ArmDriverError> {
+        out.clear();
+        for &p in &self.q {
+            out.push(armd::model::JointState {
+                position: p,
+                velocity: 0.0,
+                torque: 0.0,
+                temperature: 30.0,
+            });
+        }
+        Ok(())
+    }
+    fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> {
+        Ok(self.q.iter().map(|&p| armd::model::JointState {
+            position: p, velocity: 0.0, torque: 0.0, temperature: 30.0,
+        }).collect())
+    }
+    fn write_joint_targets(&mut self, _targets: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> {
+        Ok(())
+    }
+    fn set_torque(&mut self, enabled: bool) -> Result<(), armd::driver::ArmDriverError> {
+        self.torqued = enabled;
+        Ok(())
+    }
+}
+
+#[test]
+fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
+    use std::time::{Duration, Instant};
+
+    use armd::model::{ArmObservation, KeepoutBox, MotionLimitReason};
+    use armd::power::predict_static_holding_current_a;
+    use armd::rt_core::broker::{Authority, BootId};
+    use armd::rt_core::ids::ArmId;
+    use armd::rt_core::jog_fence::{JogCauseCode, JogFence};
+    use armd::rt_core::mailbox::{PolicyValidityBounds, TargetFrame, MAX_DOF};
+    use armd::rt_core::ops::{CommitCtx, CoreOps, ServiceBudget};
+    use armd::supervisor::targets::servo_stream;
+    use armd::SupervisorInner;
+
+    const BOOT: BootId = BootId(0xA10C);
+    const INSPECT: [f32; 7] = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0];
+
+    let build_rt_inner = |cfg: ArmConfig, drv: Option<Box<dyn armd::driver::ArmDriver>>, pose: &[f32; 7]| {
+        let mut inner = SupervisorInner::new(cfg);
+        if let Some(d) = drv {
+            inner = inner.with_driver(d);
+            inner.driver = Some(inner.driver.take().unwrap().into_exclusive().ok().unwrap());
+        }
+        inner.rt_executor_owned = true;
+        inner.tick(0.02);
+        {
+            let s = inner.current_admission_stamp();
+            let a = inner.check_admission(s).unwrap();
+            SupervisorInner::enable_torque(a).unwrap();
+        }
+        let gen = inner.acquire_lease("conn-alloc-jog").unwrap();
+        {
+            let s = inner.current_admission_stamp();
+            let a = inner.check_admission(s).unwrap();
+            SupervisorInner::authorize_servo_stream(a, gen).unwrap();
+        }
+        inner.commanded_positions = pose.to_vec();
+        inner.measured_positions = pose.to_vec();
+        inner.target_positions = pose.to_vec();
+        inner.commanded_velocities = vec![0.0; 7];
+        inner.commanded_accelerations = vec![0.0; 7];
+        inner.prewarm_rt_buffers();
+        inner.prewarm_observation_slots();
+        (inner, gen)
+    };
+
+    let make_frame = |gen: u64, ep: u64, sg: u64, rev: u64, seq: u64, hash: u64, armed: u64, jog_seq: u32, q_in: &[f32; 7], now: Instant, dl: Instant| {
+        let mut q = [0.0f32; MAX_DOF];
+        q[..7].copy_from_slice(q_in);
+        TargetFrame {
+            arm: ArmId::LOCAL,
+            boot: BOOT,
+            stream: servo_stream(gen),
+            seq,
+            authority: Authority {
+                lease_generation: gen,
+                epoch: ep,
+                stop_generation: sg,
+                config_revision: rev,
+                parent_generation: 0,
+            },
+            policy_generation: 0,
+            input_at: now,
+            vision_at: None,
+            vision_frame_id: None,
+            deadline: dl,
+            dof: 7,
+            q,
+            replaceable: true,
+            kin_hash: hash,
+            jog_armed: armed,
+            jog_seq,
+        }
+    };
+
+    // 1. Standalone JogFence ops + core consume/step/release/observation fill (no driver).
+    let mut cfg = ArmConfig { lease_timeout_ms: 600_000, ..ArmConfig::rebot_dm() };
+    let mut q_mid = INSPECT;
+    q_mid[0] += 0.15;
+    let mut q_far = INSPECT;
+    q_far[0] += 0.30;
+    let p_mid = cfg.arm_model.fk_f32(&q_mid).unwrap().p;
+    cfg.workspace.as_mut().unwrap().keepout_boxes.push(KeepoutBox {
+        name: "alloc_kb".into(),
+        min_m: [(p_mid[0] - 0.02) as f32, (p_mid[1] - 0.02) as f32, (p_mid[2] - 0.02) as f32],
+        max_m: [(p_mid[0] + 0.02) as f32, (p_mid[1] + 0.02) as f32, (p_mid[2] + 0.02) as f32],
+    });
+    let (mut inner, gen) = build_rt_inner(cfg, None, &INSPECT);
+    let mut obs = ArmObservation::blank_rt();
+    inner.fill_observation(0.0, &mut obs); // warm observation buffers (jog_echo == None)
+    assert!(obs.jog_echo.is_none());
+
+    let hash = inner.core.hub().kin_model().active_kin_hash();
+    let ep = inner.safety.epoch_id();
+    let rev = inner.workspace_revision;
+    let now = Instant::now();
+    let dl = now + Duration::from_secs(5);
+    let mut q_ok = INSPECT;
+    q_ok[0] += 0.02;
+
+    // Warm servo buffers with a non-jog frame, then clear target (leaving jog_echo = None).
+    let warm = make_frame(gen, ep, 0, rev, 1, 0, 0, 0, &q_ok, now, dl);
+    let ctx0 = CommitCtx { arm: ArmId::LOCAL, boot: BOOT, now, stop_generation: 0 };
+    inner.consume_target_frame_with_validity(&warm, PolicyValidityBounds::default(), &ctx0).unwrap();
+    inner.stop_motion();
+
+    // Standalone fence + observation + consume + step + jog_ended + timeout + dirty-jump + keepout!
+    let standalone_fence = JogFence::new();
+    let fence = inner.core.hub().jog_fence().clone();
+    let armed0 = fence.current();
+    let f_ok = make_frame(gen, ep, 0, rev, 2, hash, armed0, 1, &q_ok, now, dl);
+    let f_stale_armed = make_frame(gen, ep, 0, rev, 3, hash, armed0.saturating_sub(1).max(1) + 99, 2, &q_ok, now, dl);
+    let f_stale_model = make_frame(gen, ep, 0, rev, 4, hash ^ 1, armed0, 3, &q_ok, now, dl);
+    let f_stopped = make_frame(gen, ep, 0, rev, 5, hash, armed0 + 1, 4, &q_ok, now, dl);
+    let ctx_stopped = CommitCtx { arm: ArmId::LOCAL, boot: BOOT, now, stop_generation: 1 };
+    let f_non_jog = make_frame(gen, ep, 0, rev, 6, 0, 0, 0, &q_ok, now, dl);
+    let ctx_past = CommitCtx { arm: ArmId::LOCAL, boot: BOOT, now: now - Duration::from_millis(215), stop_generation: 0 };
+    let dl_past = ctx_past.now + Duration::from_millis(5);
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+
+    // (a) JogFence advance / abort (hit + miss) / snapshot
+    let g1 = standalone_fence.advance(JogCauseCode::Stop);
+    assert_eq!(standalone_fence.abort(g1 + 9, JogCauseCode::Refused), Err(g1));
+    assert_eq!(standalone_fence.abort(g1, JogCauseCode::BacklogFull), Ok(g1 + 1));
+    assert_eq!(standalone_fence.snapshot(), (g1 + 1, JogCauseCode::BacklogFull));
+
+    // (b) fill_observation with jog_echo == None
+    inner.fill_observation(0.02, &mut obs);
+    assert!(obs.jog_echo.is_none());
+
+    // (c) consume_target_frame_with_validity: accept jog, JOG_ENDED, MODEL_STALE, STOPPED
+    assert!(inner.consume_target_frame_with_validity(&f_ok, PolicyValidityBounds::default(), &ctx0).is_ok());
+    assert_eq!(inner.consume_target_frame_with_validity(&f_stale_armed, PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "JOG_ENDED");
+    assert_eq!(inner.consume_target_frame_with_validity(&f_stale_model, PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "MODEL_STALE");
+    // f_stale_model aborted `armed0 -> armed0 + 1`; now f_stopped tests STOPPED (advancing to armed0 + 2).
+    assert_eq!(inner.consume_target_frame_with_validity(&f_stopped, PolicyValidityBounds::default(), &ctx_stopped).unwrap_err().code, "STOPPED");
+
+    // (d) tick: jog_ended release (retained target had armed0 != current armed0 + 2)
+    inner.tick_control(0.02);
+    assert!(inner.servo_target.is_none());
+
+    // (e) accept jog at current gen, step -> updates jog_echo, fill_observation with jog_echo == Some
+    let armed_step = fence.current();
+    let f_step = make_frame(gen, ep, 0, rev, 7, hash, armed_step, 10, &q_ok, now, dl);
+    assert!(inner.consume_target_frame_with_validity(&f_step, PolicyValidityBounds::default(), &ctx0).is_ok());
+    inner.tick_control(0.02);
+    inner.fill_observation(0.04, &mut obs);
+    assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed_step, 10)));
+
+    // (f) non-jog superseding retained jog target -> advances jog_gen (SUPERSEDED)
+    assert!(inner.consume_target_frame_with_validity(&f_non_jog, PolicyValidityBounds::default(), &ctx0).is_ok());
+    assert_eq!(fence.snapshot(), (armed_step + 1, JogCauseCode::Superseded));
+
+    // (g) timeout release (MOTION_TIMEOUT)
+    let armed_to = fence.current();
+    let f_to = make_frame(gen, ep, 0, rev, 8, hash, armed_to, 11, &q_ok, ctx_past.now, dl_past);
+    assert!(inner.consume_target_frame_with_validity(&f_to, PolicyValidityBounds::default(), &ctx_past).is_ok());
+    inner.tick_control(0.02);
+    assert!(inner.servo_target.is_none());
+    assert_eq!(fence.snapshot(), (armed_to + 1, JogCauseCode::MotionTimeout));
+
+    // (h) dirty-jump release (DIRTY_JUMP)
+    let armed_dj = fence.current();
+    let f_dj = make_frame(gen, ep, 0, rev, 9, hash, armed_dj, 12, &q_ok, now, dl);
+    assert!(inner.consume_target_frame_with_validity(&f_dj, PolicyValidityBounds::default(), &ctx0).is_ok());
+    inner.servo_target.as_mut().unwrap()[0] = inner.commanded_positions[0] + 0.45;
+    inner.tick_control(0.02);
+    assert!(inner.servo_target.is_none());
+    assert_eq!(fence.snapshot(), (armed_dj + 1, JogCauseCode::DirtyJump));
+
+    // (i) keepout hold release (KEEPOUT_HOLD)
+    let armed_ko = fence.current();
+    let f_ko = make_frame(gen, ep, 0, rev, 10, hash, armed_ko, 13, &q_far, now, dl);
+    assert!(inner.consume_target_frame_with_validity(&f_ko, PolicyValidityBounds::default(), &ctx0).is_ok());
+    for _ in 0..80 {
+        inner.tick_control(0.02);
+        if inner.workspace_violation.is_some() {
+            break;
+        }
+    }
+    assert!(inner.workspace_violation.is_some());
+    assert_eq!(fence.snapshot(), (armed_ko + 1, JogCauseCode::KeepoutHold));
+    inner.fill_observation(0.06, &mut obs);
+
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "jog fence RT core paths allocated");
+
+    // 2. Blocked hold release (BLOCKED_HOLD) with ZeroAllocDriver.
+    let (mut blk_inner, blk_gen) = build_rt_inner(
+        ArmConfig { lease_timeout_ms: 600_000, ..ArmConfig::rebot_dm() },
+        Some(Box::new(ZeroAllocDriver { q: INSPECT, torqued: false })),
+        &INSPECT,
+    );
+    let mut blk_obs = ArmObservation::blank_rt();
+    blk_inner.fill_observation(0.0, &mut blk_obs);
+    let blk_hash = blk_inner.core.hub().kin_model().active_kin_hash();
+    let blk_ep = blk_inner.safety.epoch_id();
+    let blk_rev = blk_inner.workspace_revision;
+    let blk_fence = blk_inner.core.hub().jog_fence().clone();
+    let lead = blk_inner.config.servo_max_lead_rad;
+    let mut q_blk = INSPECT;
+    q_blk[0] += lead + 0.06;
+    let f_blk_warm = make_frame(blk_gen, blk_ep, 0, blk_rev, 1, 0, 0, 0, &INSPECT, now, dl);
+    blk_inner.consume_target_frame_with_validity(&f_blk_warm, PolicyValidityBounds::default(), &ctx0).unwrap();
+    blk_inner.stop_motion();
+    let armed_blk = blk_fence.current();
+    let f_blk = make_frame(blk_gen, blk_ep, 0, blk_rev, 2, blk_hash, armed_blk, 1, &q_blk, now, dl);
+    blk_inner.servo_lead_stall[0] = Some((now - Duration::from_secs(5), INSPECT[0]));
+
+    let budget = ServiceBudget::for_release(now, now + Duration::from_millis(20));
+    let _ = blk_inner.poll_hardware(&budget); // warm Step 2 buffers + cache rt_j7_pf_gate
+    ALLOCS.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    let _ = blk_inner.poll_hardware(&budget);
+    assert!(blk_inner.consume_target_frame_with_validity(&f_blk, PolicyValidityBounds::default(), &ctx0).is_ok());
+    blk_inner.tick_control(0.02);
+    blk_inner.fill_observation(0.02, &mut blk_obs);
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "BLOCKED_HOLD path allocated");
+    assert!(blk_inner.servo_blocked_hold);
+    assert_eq!(blk_inner.motion_limit.as_ref().map(|m| m.reason), Some(MotionLimitReason::Blocked));
+    assert_eq!(blk_fence.snapshot(), (armed_blk + 1, JogCauseCode::BlockedHold));
+
+    // 3. Static-load hold release (STATIC_LOAD_HOLD).
+    let mut sl_cfg = ArmConfig { lease_timeout_ms: 600_000, ..ArmConfig::rebot_dm() };
+    sl_cfg.power_budget.as_mut().unwrap().planning.enabled = false;
+    sl_cfg.power_budget.as_mut().unwrap().static_admission_fraction = Some(0.85);
+    sl_cfg.power_budget.as_mut().unwrap().static_reserve_a = 0.0;
+    let arm = sl_cfg.arm_model.clone();
+    let raw_cap = sl_cfg.power_budget.as_ref().unwrap().static_admission_cap_a().unwrap();
+    let q_low = [0.0f32, -0.35, 1.4, 0.0, 0.0, 0.0, 0.0];
+    let q_worse = [0.0f32, -0.45, 1.4, 0.0, 0.0, 0.0, 0.0];
+    let i_low = predict_static_holding_current_a(sl_cfg.power_budget.as_ref().unwrap(), &arm, &q_low).unwrap();
+    let (mut sl_inner, sl_gen) = build_rt_inner(sl_cfg, None, &q_low);
+    let mut sl_obs = ArmObservation::blank_rt();
+    sl_inner.fill_observation(0.0, &mut sl_obs);
+    let sl_hash = sl_inner.core.hub().kin_model().active_kin_hash();
+    let sl_ep = sl_inner.safety.epoch_id();
+    let sl_rev = sl_inner.workspace_revision;
+    let sl_fence = sl_inner.core.hub().jog_fence().clone();
+    let f_sl_warm = make_frame(sl_gen, sl_ep, 0, sl_rev, 1, 0, 0, 0, &q_low, now, dl);
+    sl_inner.consume_target_frame_with_validity(&f_sl_warm, PolicyValidityBounds::default(), &ctx0).unwrap();
+    sl_inner.stop_motion();
+    let armed_sl = sl_fence.current();
+    let f_sl = make_frame(sl_gen, sl_ep, 0, sl_rev, 2, sl_hash, armed_sl, 1, &q_worse, now, dl);
+    sl_inner.consume_target_frame_with_validity(&f_sl, PolicyValidityBounds::default(), &ctx0).unwrap();
+    sl_inner.config.power_budget.as_mut().unwrap().static_reserve_a = raw_cap - i_low - 0.0005;
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    for _ in 0..30 {
+        sl_inner.tick_control(0.02);
+        if sl_inner.servo_target.is_none() {
+            break;
+        }
+    }
+    sl_inner.fill_observation(0.02, &mut sl_obs);
+    COUNTING.store(false, Ordering::Relaxed);
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "STATIC_LOAD_HOLD path allocated");
+    assert!(sl_inner.servo_target.is_none());
+    assert_eq!(sl_inner.motion_limit.as_ref().map(|m| m.reason), Some(MotionLimitReason::Power));
+    assert_eq!(sl_fence.snapshot(), (armed_sl + 1, JogCauseCode::StaticLoadHold));
+}

@@ -280,3 +280,305 @@ fn rt_executor_torque_shadow_on_zero_locks_and_diagnostics_readable() {
         );
     });
 }
+
+/// Jog-fence lock proof:
+/// 1. Under `ControlThreadGuard` + `ReleaseGuard` on an exclusive RT owner, `JogFence`
+///    consumption (accept, `JOG_ENDED`, `MODEL_STALE`, `STOPPED`, non-jog supersede), stepping
+///    (`jog_echo`), releases (`jog_ended`, `MOTION_TIMEOUT`, `DIRTY_JUMP`), and `fill_observation`
+///    touch zero `RtGuardedMutex` / `RtGuardedRwLock` locks.
+/// 2. On the live `armd-control` RT executor (`DamiaoArmDriver<FakeBus>`) while the detached
+///    legacy `SupervisorLock` writer is held on another OS thread throughout, streaming jog frames,
+///    off-RT `jog_fence().abort()`, timeout release, and Stop perform strictly ZERO
+///    `SupervisorLock` / `RtGuarded*` lock attempts while updating `jog_gen`, `jog_cause`,
+///    `jog_echo`, and `stop_generation` live.
+#[test]
+fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
+    use armd::model::ArmObservation;
+    use armd::rt_core::broker::BootId;
+    use armd::rt_core::ids::ArmId;
+    use armd::rt_core::jog_fence::JogCauseCode;
+    use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetFrame, MAX_DOF};
+    use armd::rt_core::ops::CommitCtx;
+    use armd::supervisor::targets::servo_stream;
+    use armd::SupervisorInner;
+
+    run_bounded_fixture(Duration::from_secs(10), "jog_fence_zero_locks", |deadline| {
+        // Part A: In-thread ControlThreadGuard + ReleaseGuard on exclusive RT owner (0 RtGuarded* locks).
+        {
+            let limits = dm_limits();
+            let bus = FakeBus::new(&limits);
+            bus.with(|s| {
+                s.immediate_replies = true;
+                s.push_all_feedback();
+            });
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+                .with_joint_limits(limits)
+                .unwrap();
+            drv.read_joint_states().unwrap();
+            drv.check_mapping_ranges();
+            let mut inner = SupervisorInner::new(ArmConfig {
+                lease_timeout_ms: 600_000,
+                ..ArmConfig::rebot_dm()
+            })
+            .with_driver(Box::new(drv));
+            inner.driver = Some(inner.driver.take().unwrap().into_exclusive().ok().unwrap());
+            inner.rt_executor_owned = true;
+            inner.tick(0.02);
+            {
+                let st = inner.current_admission_stamp();
+                let adm = inner.check_admission(st).unwrap();
+                SupervisorInner::enable_torque(adm).unwrap();
+            }
+            let gen = inner.acquire_lease("conn-lock-proof").unwrap();
+            {
+                let st = inner.current_admission_stamp();
+                let adm = inner.check_admission(st).unwrap();
+                SupervisorInner::authorize_servo_stream(adm, gen).unwrap();
+            }
+            inner.prewarm_rt_buffers();
+            inner.prewarm_observation_slots();
+            let mut obs = ArmObservation::blank_rt();
+            inner.fill_observation(0.0, &mut obs);
+
+            let hash = inner.core.hub().kin_model().active_kin_hash();
+            let fence = inner.core.hub().jog_fence().clone();
+            let ep = inner.safety.epoch_id();
+            let rev = inner.workspace_revision;
+            let now = Instant::now();
+            let dl = now + Duration::from_secs(5);
+            let mut q = [0.0f32; MAX_DOF];
+            q[..7].copy_from_slice(&inner.commanded_positions);
+            q[0] += 0.02;
+
+            let mk = |seq: u64, kh: u64, armed: u64, jseq: u32, sg: u64, d: Instant| TargetFrame {
+                arm: ArmId::LOCAL,
+                boot: BootId(1),
+                stream: servo_stream(gen),
+                seq,
+                authority: Authority {
+                    lease_generation: gen,
+                    epoch: ep,
+                    stop_generation: sg,
+                    config_revision: rev,
+                    parent_generation: 0,
+                },
+                policy_generation: 0,
+                input_at: now,
+                vision_at: None,
+                vision_frame_id: None,
+                deadline: d,
+                dof: 7,
+                q,
+                replaceable: true,
+                kin_hash: kh,
+                jog_armed: armed,
+                jog_seq: jseq,
+            };
+
+            let _rt_thread = ControlThreadGuard::enter();
+            let _release = ReleaseGuard::enter();
+            let ctx0 = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 0 };
+
+            let a0 = fence.current();
+            assert!(inner.consume_target_frame_with_validity(&mk(1, hash, a0, 1, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            inner.tick_control(0.02);
+            inner.fill_observation(0.02, &mut obs);
+            assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((a0, 1)));
+
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(2, hash, a0 + 99, 2, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "JOG_ENDED");
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(3, hash ^ 1, a0, 3, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "MODEL_STALE");
+            let ctx1 = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 1 };
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(4, hash, a0 + 1, 4, 0, dl), PolicyValidityBounds::default(), &ctx1).unwrap_err().code, "STOPPED");
+
+            // jog_ended release
+            inner.tick_control(0.02);
+            assert!(inner.servo_target.is_none());
+
+            // non-jog supersede
+            let a1 = fence.current();
+            assert!(inner.consume_target_frame_with_validity(&mk(5, hash, a1, 5, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            assert!(inner.consume_target_frame_with_validity(&mk(6, 0, 0, 0, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            assert_eq!(fence.snapshot(), (a1 + 1, JogCauseCode::Superseded));
+
+            // timeout release + dirty-jump release + observation fill
+            let a2 = fence.current();
+            let ctx_past = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now: now - Duration::from_millis(215), stop_generation: 0 };
+            assert!(inner.consume_target_frame_with_validity(&mk(7, hash, a2, 6, 0, ctx_past.now + Duration::from_millis(5)), PolicyValidityBounds::default(), &ctx_past).is_ok());
+            inner.tick_control(0.02);
+            assert_eq!(fence.snapshot(), (a2 + 1, JogCauseCode::MotionTimeout));
+
+            let a3 = fence.current();
+            assert!(inner.consume_target_frame_with_validity(&mk(8, hash, a3, 7, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            inner.servo_target.as_mut().unwrap()[0] = inner.commanded_positions[0] + 0.45;
+            inner.tick_control(0.02);
+            assert_eq!(fence.snapshot(), (a3 + 1, JogCauseCode::DirtyJump));
+            inner.fill_observation(0.04, &mut obs);
+            assert_eq!(obs.jog_gen, a3 + 1);
+            assert_eq!(obs.jog_cause.code.as_str(), "DIRTY_JUMP");
+        }
+
+        // Part B: Live `armd-control` executor thread with detached SupervisorLock writer held throughout.
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut cfg = ArmConfig::rebot_dm();
+            cfg.lease_timeout_ms = 600_000;
+            let limits = dm_limits();
+            let bus = FakeBus::new(&limits);
+            bus.with(|b| {
+                b.immediate_replies = true;
+                b.push_all_feedback();
+            });
+            let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+                .with_joint_limits(limits)
+                .unwrap();
+            drv.read_joint_states().unwrap();
+            drv.check_mapping_ranges();
+
+            let sup = Arc::new(ArmSupervisor::new(cfg));
+            let handle = rt.block_on(async {
+                sup.set_driver(Box::new(drv)).await;
+                sup.start_executor_with_hooks(
+                    ExecutorConfig::for_tests(Duration::from_millis(10)),
+                    PersistTestHooks::default(),
+                )
+                .await
+                .unwrap()
+            });
+            assert_eq!(sup.owner_mode(), OWNER_EXECUTOR);
+
+            let lease_gen = rt.block_on(async {
+                use armd::rt_core::requests::lease::{ConnectionHandle, LeaseOutcome};
+                let conn = ConnectionHandle::try_new(1, "connection:1").unwrap();
+                handle.open_connection_async(conn.id()).await.unwrap().unwrap();
+                match sup.acquire_lease_ws(conn, "lock-proof", 1).await.unwrap() {
+                    LeaseOutcome::Granted { generation, .. } => generation,
+                    other => panic!("expected lease grant, got {other:?}"),
+                }
+            });
+
+            // Enable torque through RT broker before holding the detached writer.
+            wait_until_deadline(deadline, "lease snapshot ready", || {
+                sup.hub().latest().is_some_and(|s| s.owner.lease_generation == lease_gen)
+            });
+            let init_snap = sup.hub().latest().unwrap();
+            {
+                let mut b = handle.broker().lock().unwrap();
+                b.submit(
+                    ClientId(1),
+                    2,
+                    Authority {
+                        lease_generation: lease_gen,
+                        epoch: init_snap.obs.epoch_id,
+                        stop_generation: 0,
+                        config_revision: init_snap.owner.config_revision,
+                        parent_generation: 0,
+                    },
+                    Instant::now() + Duration::from_secs(5),
+                    armd::rt_core::broker::Submit::Transition(TransitionOp::TorqueOn),
+                )
+                .unwrap();
+            }
+            wait_until_deadline(deadline, "arm torqued on RT executor", || {
+                sup.hub().latest().is_some_and(|s| s.obs.is_torqued)
+            });
+
+            // Hold detached legacy SupervisorLock writer on another OS thread throughout!
+            let hold_stop = Arc::new(AtomicBool::new(false));
+            let hold_ready = Arc::new(AtomicBool::new(false));
+            let sup_hold = Arc::clone(&sup);
+            let hs = Arc::clone(&hold_stop);
+            let hr = Arc::clone(&hold_ready);
+            let holder = thread::spawn(move || {
+                let _w = sup_hold.inner().blocking_write();
+                hr.store(true, Ordering::Release);
+                while !hs.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            });
+            wait_until_deadline(deadline, "detached writer held", || {
+                hold_ready.load(Ordering::Acquire)
+            });
+
+            wait_until_deadline(deadline, "active kin_hash published", || {
+                sup.hub().kin_model().active_kin_hash() != 0 && sup.hub().latest().is_some()
+            });
+            let snap0 = sup.hub().latest().unwrap();
+            let hash = sup.hub().kin_model().active_kin_hash();
+            let armed0 = snap0.obs.jog_gen;
+            let ep = snap0.obs.epoch_id;
+            let mut q = [0.0f32; MAX_DOF];
+            q[..7].copy_from_slice(&snap0.obs.commanded_positions);
+            q[0] += 0.05;
+            let boot = handle.broker().lock().unwrap().boot();
+            let now = Instant::now();
+            let frame = TargetFrame {
+                arm: ArmId::LOCAL,
+                boot,
+                stream: servo_stream(lease_gen),
+                seq: 1,
+                authority: Authority {
+                    lease_generation: lease_gen,
+                    epoch: ep,
+                    stop_generation: 0,
+                    config_revision: snap0.owner.config_revision,
+                    parent_generation: 0,
+                },
+                policy_generation: 0,
+                input_at: now,
+                vision_at: None,
+                vision_frame_id: None,
+                deadline: now + Duration::from_secs(5),
+                dof: 7,
+                q,
+                replaceable: true,
+                kin_hash: hash,
+                jog_armed: armed0,
+                jog_seq: 1,
+            };
+            assert!(matches!(
+                handle.target_writer().lock().unwrap().submit(frame),
+                Submitted::Accepted | Submitted::Coalesced { .. }
+            ));
+
+            wait_until_deadline(deadline, "RT steps jog target and emits jog_echo", || {
+                sup.hub().latest().is_some_and(|s| {
+                    s.obs.jog_echo.is_some_and(|e| e.armed == armed0 && e.driven_seq == 1)
+                })
+            });
+
+            // Off-RT jog abort releases retained target without touching SupervisorLock.
+            assert_eq!(
+                sup.hub().jog_fence().abort(armed0, JogCauseCode::BacklogFull),
+                Ok(armed0 + 1)
+            );
+            wait_until_deadline(deadline, "RT publishes aborted jog_gen", || {
+                sup.hub().latest().is_some_and(|s| {
+                    s.obs.jog_gen == armed0 + 1 && s.obs.jog_cause.code.as_str() == "BACKLOG_FULL"
+                })
+            });
+
+            // Trigger Stop and verify stop_generation & jog_gen both advance.
+            assert_eq!(handle.stop_requests().request(), 1);
+            wait_until_deadline(deadline, "RT applies Stop and advances jog_gen", || {
+                sup.hub().latest().is_some_and(|s| {
+                    s.obs.stop_generation == 1
+                        && s.obs.jog_gen > armed0 + 1
+                        && s.obs.jog_cause.code.as_str() == "STOPPED"
+                })
+            });
+
+            assert_eq!(
+                sup.inner().control_thread_attempts(),
+                0,
+                "RT control thread must perform strictly 0 SupervisorLock attempts on jog fence paths"
+            );
+
+            hold_stop.store(true, Ordering::Release);
+            holder.join().unwrap();
+            handle.stop_and_join();
+        }
+    });
+}
