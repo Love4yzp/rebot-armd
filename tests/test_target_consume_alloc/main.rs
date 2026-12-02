@@ -66,7 +66,7 @@ fn frame(inner: &SupervisorInner, stream: StreamId, authority: Authority, policy
     q[0] += dq;
     let _ = inner;
     TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream, seq, authority, policy_generation, input_at: now, vision_at: None,
-        vision_frame_id: None, deadline: now + Duration::from_secs(1), dof: base.len() as u8, q, replaceable: policy_generation == 0 , kin_hash: 0}
+        vision_frame_id: None, deadline: now + Duration::from_secs(1), dof: base.len() as u8, q, replaceable: policy_generation == 0, kin_hash: 0, jog_armed: 0, jog_seq: 0}
 }
 
 #[test]
@@ -393,7 +393,7 @@ fn large_legal_workspace_servo_intake_step_refusal_and_publish_do_not_allocate()
             deadline: now + Duration::from_secs(1),
             dof: q_vec.len() as u8,
             q,
-            replaceable: true, kin_hash: 0,
+            replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         }
     };
 
@@ -546,7 +546,7 @@ fn large_legal_workspace_servo_intake_step_refusal_and_publish_do_not_allocate()
                 deadline: now + Duration::from_secs(1),
                 dof: q_far.len() as u8,
                 q,
-                replaceable: true, kin_hash: 0,
+                replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
             }
         })
         .collect();

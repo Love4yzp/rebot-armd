@@ -786,6 +786,8 @@ impl SupervisorInner {
     pub fn advance_stop_generation(&mut self) -> u64 {
         self.reset_hold_tx_joint_progress();
         self.j7_admitted_stamp = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::Stop);
         self.stop_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -796,7 +798,12 @@ impl SupervisorInner {
 
     /// Keep `lease_gen_mirror` synchronized with `active_lease` under the owner lock.
     pub(crate) fn sync_lease_gen_mirror(&self) {
-        self.lease_gen_mirror.store(self.current_active_lease_gen(), Ordering::SeqCst);
+        let next = self.current_active_lease_gen();
+        let prev = self.lease_gen_mirror.swap(next, Ordering::SeqCst);
+        #[cfg(not(target_arch = "wasm32"))]
+        if next != prev {
+            self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::Lease);
+        }
     }
 
     pub(super) fn verify_admission_stamp(&self, stamp: AdmissionStamp) -> Result<(), SafetyError> {

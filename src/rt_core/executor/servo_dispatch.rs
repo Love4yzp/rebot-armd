@@ -51,12 +51,19 @@ impl Drop for ServoCommandWaiter {
 
 pub(super) type ServoStreamReplySink = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingServoSeq {
+    pub(super) seq: u64,
+    pub(super) jog_armed: u64,
+    pub(super) jog_seq: u32,
+}
+
 pub(super) struct ServoStreamOwner {
     pub(super) conn_id: u64,
     pub(super) conn_name: String,
     pub(super) lease_generation: u64,
     pub(super) reply_sink: ServoStreamReplySink,
-    pub(super) pending_seqs: VecDeque<u64>,
+    pub(super) pending_seqs: VecDeque<PendingServoSeq>,
 }
 
 pub(super) const UNCLAIMED_TARGET_OUTCOMES_CAP: usize = 64;
@@ -86,14 +93,35 @@ pub(super) struct ServoTargetDispatcherInner {
 
 pub(super) type DrainedServoDeliveries = (
     Vec<(tokio::sync::oneshot::Sender<ServoCommandOutcome>, ServoCommandOutcome)>,
-    Vec<(ServoStreamReplySink, String, u64, super::mailbox::Refusal)>,
+    Vec<(ServoStreamReplySink, String, u64, super::mailbox::Refusal, u64, u32)>,
 );
 
 impl ServoTargetDispatcherInner {
+    pub(super) fn abort_pending_jog_locked(&self, hub: &StateHub) {
+        let fence = hub.jog_fence();
+        for owner in self.stream_owners.values() {
+            for p in &owner.pending_seqs {
+                if p.jog_armed != 0 {
+                    let _ = fence.abort(p.jog_armed, crate::rt_core::jog_fence::JogCauseCode::TargetClosed);
+                }
+            }
+        }
+    }
+
     pub(super) fn prune_closed_stream_owners_locked(&mut self) {
         let closed = self.port.closed_servo_generation();
         if closed == 0 {
             return;
+        }
+        let fence = self.port.writer().jog_fence().clone();
+        for owner in self.stream_owners.values() {
+            if owner.lease_generation != 0 && owner.lease_generation <= closed {
+                for p in &owner.pending_seqs {
+                    if p.jog_armed != 0 {
+                        let _ = fence.abort(p.jog_armed, crate::rt_core::jog_fence::JogCauseCode::TargetClosed);
+                    }
+                }
+            }
         }
         self.stream_owners.retain(|_, owner| {
             !(owner.lease_generation != 0
@@ -106,7 +134,7 @@ impl ServoTargetDispatcherInner {
         &mut self,
         hub: &StateHub,
         resolved_cmds: &mut Vec<(tokio::sync::oneshot::Sender<ServoCommandOutcome>, ServoCommandOutcome)>,
-        stream_refusals: &mut Vec<(ServoStreamReplySink, String, u64, super::mailbox::Refusal)>,
+        stream_refusals: &mut Vec<(ServoStreamReplySink, String, u64, super::mailbox::Refusal, u64, u32)>,
     ) {
         let mut popped = Vec::new();
         self.port.outcomes(|o| popped.push(o));
@@ -144,11 +172,12 @@ impl ServoTargetDispatcherInner {
             let mut claimed_by_stream = false;
             let mut drop_closed_owner = false;
             if let Some(owner) = self.stream_owners.get_mut(&o.stream) {
-                if owner.pending_seqs.iter().any(|&s| s == o.seq) {
+                if owner.pending_seqs.iter().any(|p| p.seq == o.seq) {
                     claimed_by_stream = true;
-                    while let Some(&front) = owner.pending_seqs.front() {
-                        owner.pending_seqs.pop_front();
-                        if front == o.seq {
+                    let mut matched = PendingServoSeq { seq: o.seq, jog_armed: 0, jog_seq: 0 };
+                    while let Some(front) = owner.pending_seqs.pop_front() {
+                        if front.seq == o.seq {
+                            matched = front;
                             break;
                         }
                     }
@@ -158,6 +187,8 @@ impl ServoTargetDispatcherInner {
                             owner.conn_name.clone(),
                             owner.lease_generation,
                             refusal,
+                            matched.jog_armed,
+                            matched.jog_seq,
                         ));
                     }
                     if owner.lease_generation != 0
@@ -203,8 +234,8 @@ impl ServoTargetDispatcherInner {
         let closed_gen = self.port.closed_servo_generation();
         let mut drop_closed_owner = false;
         if let Some(owner) = self.stream_owners.get_mut(&old_key.0) {
-            while let Some(&front) = owner.pending_seqs.front() {
-                if front <= old_key.1 {
+            while let Some(front) = owner.pending_seqs.front() {
+                if front.seq <= old_key.1 {
                     owner.pending_seqs.pop_front();
                 } else {
                     break;
@@ -304,7 +335,7 @@ impl ServoTargetDispatcher {
             return;
         }
         let snap = hub.latest();
-        for (sink, conn_name, lease_gen, refusal) in stream_refusals {
+        for (sink, conn_name, lease_gen, refusal, jog_armed, jog_seq) in stream_refusals {
             let ctx = crate::supervisor::targets::ReplyCtx {
                 epoch_id: snap.as_ref().map_or(0, |s| s.obs.epoch_id),
                 safety_state: snap
@@ -322,6 +353,9 @@ impl ServoTargetDispatcher {
                             serde_json::json!(s.owner.lease_loss_reason(&conn_name, lease_gen));
                     }
                 }
+                if jog_armed != 0 {
+                    reply["jog"] = serde_json::json!({ "armed": jog_armed, "seq": jog_seq });
+                }
                 (sink)(reply);
             }
         }
@@ -336,6 +370,8 @@ impl ServoTargetDispatcher {
             g.pop_outcomes_locked(hub, &mut resolved_cmds, &mut stream_refusals);
             if self.exited.load(Ordering::Acquire) {
                 g.pop_outcomes_locked(hub, &mut resolved_cmds, &mut stream_refusals);
+                g.abort_pending_jog_locked(hub);
+                g.stream_owners.clear();
                 for (_, tx) in g.command_waiters.drain() {
                     resolved_cmds.push((tx, ServoCommandOutcome::Stopped));
                 }
@@ -469,6 +505,7 @@ impl ServoTargetDispatcher {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.closed = true;
             g.pop_outcomes_locked(hub, &mut resolved_cmds, &mut stream_refusals);
+            g.abort_pending_jog_locked(hub);
             for (_, tx) in g.command_waiters.drain() {
                 resolved_cmds.push((tx, ServoCommandOutcome::Stopped));
             }
@@ -494,6 +531,12 @@ impl ServoTargetDispatcher {
             self.sync_authoritative_fence_locked(&mut g);
             g.pop_outcomes_locked(hub, &mut resolved_cmds, &mut stream_refusals);
             if g.closed || self.exited.load(Ordering::Acquire) {
+                if msg.jog_armed != 0 {
+                    let _ = hub.jog_fence().abort(
+                        msg.jog_armed,
+                        crate::rt_core::jog_fence::JogCauseCode::TargetClosed,
+                    );
+                }
                 Err(())
             } else {
                 let coalesced_before = g.port.coalesced();
@@ -525,7 +568,11 @@ impl ServoTargetDispatcher {
                     if owner.pending_seqs.len() >= STREAM_PENDING_SEQS_CAP {
                         owner.pending_seqs.pop_front();
                     }
-                    owner.pending_seqs.push_back(assigned_seq);
+                    owner.pending_seqs.push_back(PendingServoSeq {
+                        seq: assigned_seq,
+                        jog_armed: msg.jog_armed,
+                        jog_seq: msg.jog_seq,
+                    });
                 }
                 Ok(immediate)
             }

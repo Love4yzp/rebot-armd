@@ -353,6 +353,13 @@ impl SupervisorInner {
         #[cfg(feature = "policy-runtime")]
         self.recheck_live_policy_authorization_rt();
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gripper_stream_jog_armed != 0
+            && self.gripper_stream_jog_armed != self.core.hub().jog_fence().current()
+        {
+            self.release_tagged_jaw();
+        }
+
         // 3.1 Servo streaming (park release / unload settle runs AFTER output acceptance below
         //     so park never advances or cuts torque on a deferred or rejected release).
         if !(self.pending_normal_unload && self.active_trajectory.is_none()) && self.servo_target.is_some() {
@@ -373,11 +380,28 @@ impl SupervisorInner {
             let mut target_buf = std::mem::take(&mut self.scratch.servo_target);
             copy_into(&mut target_buf, self.servo_target.as_deref().unwrap_or(&[]));
             let target = &target_buf;
-            // Check continuous motion frame timeout:
-            // If > 200ms without a new pose frame, clear servo_target to begin controlled smooth deceleration
-            if self.last_motion_frame.elapsed() > self.motion_frame_timeout {
+            // Check jog fence release rule and continuous motion frame timeout:
+            // Keep a jog-tagged target only while `jog_armed == jog_gen`; otherwise release
+            // immediately into controlled deceleration (preserving the original cause).
+            // If > 200ms without a new pose frame (or past the capped jog inactivity deadline),
+            // clear servo_target to begin controlled smooth deceleration and advance `jog_gen`.
+            #[cfg(not(target_arch = "wasm32"))]
+            let jog_ended = self.servo_target_jog_armed != 0
+                && self.servo_target_jog_armed != self.core.hub().jog_fence().current();
+            #[cfg(target_arch = "wasm32")]
+            let jog_ended = false;
+            let timed_out = self.servo_target_inactivity_deadline.map_or_else(
+                || self.last_motion_frame.elapsed() > self.motion_frame_timeout,
+                |deadline| Instant::now() > deadline,
+            );
+            if jog_ended {
                 self.release_servo_target();
                 self.servo_settled_ticks.fill(0);
+            } else if timed_out {
+                self.release_servo_target();
+                self.servo_settled_ticks.fill(0);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::MotionTimeout);
                 if self.rt_executor_owned {
                     self.fail_live_policy_from_control_static(
                         "TARGET_TIMEOUT",
@@ -412,6 +436,8 @@ impl SupervisorInner {
                     }
                     self.release_servo_target();
                     self.servo_settled_ticks.fill(0);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::DirtyJump);
                     if self.rt_executor_owned {
                         self.fail_live_policy_from_control_static(
                             "SERVO_TARGET_DISCARDED",
@@ -550,6 +576,16 @@ impl SupervisorInner {
                                     std::mem::swap(&mut self.commanded_positions, &mut next_positions);
                                     std::mem::swap(&mut self.commanded_velocities, &mut next_velocities);
                                     copy_into(&mut self.target_positions, &self.commanded_positions);
+
+                                    if self.servo_target_jog_armed != 0 {
+                                        let driven_reached = reached_flags[..self.config.dof].iter().all(|&r| r);
+                                        self.jog_echo = Some(crate::model::JogEcho {
+                                            lease_generation: self.servo_target_jog_lease_gen,
+                                            armed: self.servo_target_jog_armed,
+                                            driven_seq: self.servo_target_jog_seq,
+                                            driven_reached,
+                                        });
+                                    }
 
                                     // Update hysteresis counter for each axis: if reached, increment; if not reached, reset to 0
                                     for i in 0..self.config.dof {

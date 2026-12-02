@@ -582,6 +582,24 @@ impl SupervisorInner {
         out.disable_pending = self.disable_pending;
         out.feedback_valid = self.hardware_feedback_fresh(OBSERVATION_FEEDBACK_MAX_AGE);
         out.commanded_positions.clone_from(&self.commanded_positions);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            out.stop_generation = self
+                .stop_requests
+                .as_ref()
+                .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied());
+            let (jog_gen, code) = self.core.hub().jog_fence().snapshot();
+            out.jog_gen = jog_gen;
+            out.jog_cause = crate::model::JogCause {
+                gen: jog_gen,
+                code: crate::model::HolderLabel::new(code.as_str()),
+            };
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            out.stop_generation = self.stop_gen.load(Ordering::Acquire);
+        }
+        out.jog_echo = self.jog_echo;
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (
                 Some((&mut s.action_msg, &mut s.action_durability_warning)),

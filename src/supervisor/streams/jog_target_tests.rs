@@ -163,6 +163,8 @@ fn a_served_period_change_fences_the_retained_and_queued_targets_before_intake()
         received_at: r.fx.now(),
         calibration_busy: false,
         kin_hash: old,
+        jog_armed: 0,
+        jog_seq: 0,
     };
     assert!(r.port.submit_servo(&mut r.stream, &msg).is_none());
     // The mock driver has no Feetech schedule, so Step 2 selects the 20 ms period.
@@ -196,6 +198,8 @@ fn a_model_fence_drops_a_force_capped_gripper_close_before_intake_and_output() {
         received_at: r.fx.now(),
         calibration_busy: false,
         kin_hash: old,
+        jog_armed: 0,
+        jog_seq: 0,
     };
     assert!(r.port.submit_servo(&mut r.stream, &msg).is_none());
     let (refusal, _) = r.step_reply();

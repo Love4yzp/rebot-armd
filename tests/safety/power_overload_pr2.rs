@@ -236,7 +236,7 @@ fn directional_admission_dual_owner_servo_and_absent_config_disabled() {
                 deadline: now + Duration::from_secs(5),
                 dof: 7,
                 q,
-                replaceable: true, kin_hash: 0,
+                replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
             }
         };
         // Worsening target q_stretch -> STATIC_LOAD_LIMIT.

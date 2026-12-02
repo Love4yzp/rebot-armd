@@ -241,6 +241,18 @@ pub struct SupervisorInner {
     pub(crate) servo_target_spare: Vec<f32>,
     /// Kinematic hash of the retained servo target (0: untagged).
     pub(crate) servo_target_kin_hash: u64,
+    /// `jog_gen` armed by the retained servo target (`0`: not a jog target).
+    pub(crate) servo_target_jog_armed: u64,
+    /// Client-assigned jog sequence number of the retained servo target (`0`: not a jog target).
+    pub(crate) servo_target_jog_seq: u32,
+    /// Lease generation that installed the retained jog target (`0`: not a jog target).
+    pub(crate) servo_target_jog_lease_gen: u64,
+    /// Capped inactivity deadline for a retained jog target (`min(now + timeout, frame_deadline + timeout)`).
+    pub(crate) servo_target_inactivity_deadline: Option<Instant>,
+    /// Echo of the latest stepped jog-tagged target, published in `ArmObservation::jog_echo`.
+    pub(crate) jog_echo: Option<crate::model::JogEcho>,
+    /// Previous `jog_echo` saved before a scheduled Feetech stream slot so unpaid slots restore cleanly.
+    pub(in crate::supervisor) feetech_prev_jog_echo: Option<crate::model::JogEcho>,
     /// Hash of the final owner-local jog model, checked at target intake and before output.
     pub(crate) active_kin_hash: u64,
     /// Last selected driver served period (f64 bits, 0 before the first release).
@@ -389,6 +401,8 @@ pub struct SupervisorInner {
     pub gripper_stream_target: Option<f32>,
     /// The jaw may keep regulating a stream after the arm reference settles.
     pub(crate) gripper_stream_kin_hash: u64,
+    /// `jog_gen` armed by the retained gripper stream target (`0`: not jog-tagged).
+    pub(crate) gripper_stream_jog_armed: u64,
     /// Contact regulator of the stream (`gripper_policy.stream_contact_speed_rad_s`).
     pub gripper_stream_contact: Option<GripperStreamContact>,
     /// Shared net-progress / moving-floor contact detector for the stream contact regulator.

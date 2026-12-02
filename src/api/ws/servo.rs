@@ -54,12 +54,69 @@ pub(super) fn has_legacy_model_rev(entry: Option<&DispatchEntry>, value: &Value)
     entry.is_some_and(|e| {
         e.executor_route == ExecutorWsRoute::Servo
             && (value.get("model_rev").is_some()
+                || value.get("jog").is_some()
                 || (e.key.path == Some("/api/v1/motion/servo") && has_body_model_rev(value)))
     })
 }
 
 fn has_body_model_rev(value: &Value) -> bool {
     value.get("body").and_then(|body| body.get("model_rev")).is_some()
+}
+
+/// Validated `jog { armed, stop_generation, seq }` header of a WASM jog servo frame (§2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct JogTag {
+    pub armed: u64,
+    pub stop_generation: u64,
+    pub seq: u32,
+}
+
+/// Loose extractor of `(armed, seq)` for tagging replies and reader `BACKLOG_FULL` aborts.
+pub(super) fn parse_jog_tag_loose(value: &Value) -> Option<(u64, u32)> {
+    let jog = value.get("jog")?.as_object()?;
+    let armed = jog.get("armed")?.as_u64().filter(|&a| a >= 1)?;
+    let seq_u64 = jog.get("seq")?.as_u64().filter(|&s| s >= 1)?;
+    let seq = u32::try_from(seq_u64).ok()?;
+    Some((armed, seq))
+}
+
+/// Attaches `jog: { armed, seq }` to any WS refusal reply for a jog frame (§2.1).
+pub(super) fn attach_jog_tag(reply: &mut Value, armed: u64, seq: u32) {
+    reply["jog"] = json!({"armed": armed, "seq": seq});
+}
+
+/// Strict parser for `jog { armed, stop_generation, seq }` on ingress.
+pub(super) fn parse_jog_tag_strict(value: &Value) -> Result<Option<JogTag>, &'static str> {
+    let Some(raw) = value.get("jog") else {
+        return Ok(None);
+    };
+    let Some(obj) = raw.as_object() else {
+        return Err("invalid_jog");
+    };
+    let Some(armed) = obj.get("armed").and_then(Value::as_u64).filter(|&a| a >= 1) else {
+        return Err("invalid_jog");
+    };
+    let Some(stop_generation) = obj.get("stop_generation").and_then(Value::as_u64) else {
+        return Err("invalid_jog");
+    };
+    let Some(seq_u64) = obj.get("seq").and_then(Value::as_u64).filter(|&s| s >= 1) else {
+        return Err("invalid_jog");
+    };
+    let Ok(seq) = u32::try_from(seq_u64) else {
+        return Err("invalid_jog");
+    };
+    Ok(Some(JogTag { armed, stop_generation, seq }))
+}
+
+/// Derives a [`JogCauseCode`](crate::rt_core::jog_fence::JogCauseCode) from a WS refusal reply.
+pub(super) fn cause_from_reply(reply: &Value) -> crate::rt_core::jog_fence::JogCauseCode {
+    let s = reply
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| reply.get("reason").and_then(Value::as_str))
+        .or_else(|| reply.get("type").and_then(Value::as_str))
+        .unwrap_or("REFUSED");
+    crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(s)
 }
 
 fn dispatch_servo_frame(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
@@ -300,6 +357,55 @@ pub(super) async fn handle_executor_ws_servo(
     supervisor: &ArmSupervisor,
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Option<Option<Value>> {
+    let loose_jog = parse_jog_tag_loose(value);
+    let mut abort_eligible = false;
+    let mut result = handle_executor_ws_servo_inner(
+        frame_kind,
+        value,
+        stamp,
+        received_at,
+        conn_id,
+        recv_connection,
+        recv_generation,
+        recv_client_label,
+        streaming_servo,
+        cmd_servo,
+        last_sequence,
+        last_ordinary_request,
+        supervisor,
+        servo_reply_sink,
+        &mut abort_eligible,
+    )
+    .await;
+    if let (Some((armed, seq)), Some(Some(ref mut reply))) = (loose_jog, result.as_mut()) {
+        if reply.get("type").and_then(Value::as_str) != Some("command_ack") {
+            if abort_eligible {
+                let _ = supervisor.hub().jog_fence().abort(armed, cause_from_reply(reply));
+            }
+            attach_jog_tag(reply, armed, seq);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_executor_ws_servo_inner(
+    frame_kind: FrameKind,
+    value: &Value,
+    stamp: crate::supervisor::AdmissionStamp,
+    received_at: Instant,
+    conn_id: u64,
+    recv_connection: &str,
+    recv_generation: &AtomicU64,
+    recv_client_label: &Mutex<Option<String>>,
+    streaming_servo: &mut crate::supervisor::targets::ServoStream,
+    cmd_servo: &mut crate::supervisor::targets::ServoStream,
+    last_sequence: &mut Option<u64>,
+    last_ordinary_request: &mut Option<u64>,
+    supervisor: &ArmSupervisor,
+    servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
+    abort_eligible: &mut bool,
+) -> Option<Option<Value>> {
     use crate::rt_core::executor::{ServoCommandOutcome, ServoCommandSubmitError};
     use crate::supervisor::targets::ServoMessage;
 
@@ -313,15 +419,38 @@ pub(super) async fn handle_executor_ws_servo(
     // 1. Explicit `servo` / `cartesian_joint_stream` require an explicit `generation` field
     //    before lease or snapshot checks (exact legacy precedence).
     if frame_kind == FrameKind::Servo && value.get("generation").and_then(Value::as_u64).is_none() {
+        let local_gen = recv_generation.load(Ordering::SeqCst);
+        if local_gen != 0
+            && supervisor.hub().latest().is_some_and(|s| {
+                s.owner.is_lease_active_at(Instant::now())
+                    && s.owner.lease_generation == local_gen
+                    && (s.owner.lease_owner_conn_id == conn_id
+                        || (s.owner.lease_owner_conn_id == 0
+                            && s.owner
+                                .lease_owner
+                                .as_ref()
+                                .is_some_and(|o| o.as_str() == recv_connection)))
+            })
+        {
+            *abort_eligible = true;
+        }
         return Some(Some(json!({"type":"servo_reject", "reason":"missing_generation"})));
     }
 
     let Some(handle) = supervisor.executor_handle() else {
+        if recv_generation.load(Ordering::SeqCst) != 0 {
+            *abort_eligible = true;
+        }
         return Some(executor_routing_reject(value, crate::supervisor::OWNER_FAILED));
     };
     let mut snap = match supervisor.latest_executor_snapshot().await {
         Ok(s) => s,
-        Err(_) => return Some(executor_routing_reject(value, crate::supervisor::OWNER_FAILED)),
+        Err(_) => {
+            if recv_generation.load(Ordering::SeqCst) != 0 {
+                *abort_eligible = true;
+            }
+            return Some(executor_routing_reject(value, crate::supervisor::OWNER_FAILED));
+        }
     };
     if supervisor.is_estop_latched() && snap.obs.safety_state != crate::safety::SafetyState::EStop {
         if let Ok(fresh) = supervisor.fresh_snapshot(None).await {
@@ -340,7 +469,7 @@ pub(super) async fn handle_executor_ws_servo(
             .is_none_or(|id| id.as_str() == lbl.as_deref())
     };
     let now = Instant::now();
-    let owner_matches = snap.owner.is_lease_active_at(now)
+    let owner_identity_matches = local_generation != 0
         && snap.owner.lease_generation == local_generation
         && (snap.owner.lease_owner_conn_id == conn_id
             || (snap.owner.lease_owner_conn_id == 0
@@ -349,6 +478,7 @@ pub(super) async fn handle_executor_ws_servo(
                     .lease_owner
                     .as_ref()
                     .is_some_and(|o| o.as_str() == recv_connection)));
+    let owner_matches = snap.owner.is_lease_active_at(now) && owner_identity_matches;
     let authorized = local_generation != 0
         && supplied_generation == local_generation
         && label_matches
@@ -357,6 +487,9 @@ pub(super) async fn handle_executor_ws_servo(
 
     let req_id_val = value.get("request_id").unwrap_or(&Value::Null);
     if !authorized {
+        if owner_identity_matches {
+            *abort_eligible = true;
+        }
         if is_servo_cmd {
             return Some(Some(lease::format_command_lease_lost(
                 req_id_val,
@@ -373,6 +506,7 @@ pub(super) async fn handle_executor_ws_servo(
             })
         }));
     }
+    *abort_eligible = true;
 
     // 3. Epoch check (matching legacy `ws.rs:2792`).
     let epoch = snap.obs.epoch_id;
@@ -387,8 +521,9 @@ pub(super) async fn handle_executor_ws_servo(
         })));
     }
 
-    // Preserve ingress stop generation from reader's `AdmissionStamp` (never re-sample).
-    let authority = crate::rt_core::broker::Authority {
+    // Preserve ingress stop generation from reader's `AdmissionStamp` (never re-sample)
+    // unless overridden by a validated `jog` header below.
+    let mut authority = crate::rt_core::broker::Authority {
         lease_generation: local_generation,
         epoch,
         stop_generation: stamp.stop_gen,
@@ -397,15 +532,52 @@ pub(super) async fn handle_executor_ws_servo(
     };
 
     // Ownership may have moved since the route was selected.
-    if value.get("model_rev").is_some() && supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
+    if (value.get("model_rev").is_some() || value.get("jog").is_some())
+        && supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR
+    {
         return Some(Some(json!({"type": "servo_reject", "reason": "not_rt_executor"})));
     }
-    if is_servo_cmd && has_body_model_rev(value) {
-        return Some(Some(json!({"type": "servo_reject", "reason": "invalid_model_rev"})));
+    if is_servo_cmd && (has_body_model_rev(value) || value.get("jog").is_some()) {
+        let reason = if has_body_model_rev(value) { "invalid_model_rev" } else { "invalid_jog" };
+        return Some(Some(json!({"type": "servo_reject", "reason": reason})));
     }
+    if value.get("model_rev").is_some() && value.get("jog").is_none() {
+        return Some(Some(json!({"type": "servo_reject", "reason": "jog_required"})));
+    }
+    if value.get("jog").is_some() && value.get("model_rev").is_none() {
+        return Some(Some(json!({"type": "servo_reject", "reason": "invalid_jog"})));
+    }
+    let strict_jog = match parse_jog_tag_strict(value) {
+        Ok(tag) => tag,
+        Err(reason) => return Some(Some(json!({"type": "servo_reject", "reason": reason}))),
+    };
     let kin_hash = match supervisor.hub().kin_model().servo_kin_hash(value.get("model_rev")) {
         Ok(hash) => hash,
         Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),
+    };
+    let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
+        authority.stop_generation = tag.stop_generation;
+        if tag.stop_generation != supervisor.current_stop_gen() {
+            let mut v = crate::supervisor::targets::servo_reject(
+                "STOPPED",
+                "Stopped before motion began",
+                epoch,
+            );
+            v["reason"] = json!("stopped");
+            return Some(Some(v));
+        }
+        if tag.armed != supervisor.hub().jog_fence().current() {
+            let mut v = crate::supervisor::targets::servo_reject(
+                "JOG_ENDED",
+                "Jog gesture has ended",
+                epoch,
+            );
+            v["reason"] = json!("jog_ended");
+            return Some(Some(v));
+        }
+        (tag.armed, tag.seq)
+    } else {
+        (0, 0)
     };
 
     if is_streaming {
@@ -422,7 +594,10 @@ pub(super) async fn handle_executor_ws_servo(
                     positions: &targets,
                     authority,
                     received_at,
-                    calibration_busy: snap.owner.calibration_busy, kin_hash,
+                    calibration_busy: snap.owner.calibration_busy,
+                    kin_hash,
+                    jog_armed,
+                    jog_seq,
                 };
                 match handle.submit_servo_stream(
                     conn_id,
@@ -528,7 +703,10 @@ pub(super) async fn handle_executor_ws_servo(
             positions: &targets,
             authority,
             received_at,
-            calibration_busy: snap.owner.calibration_busy, kin_hash,
+            calibration_busy: snap.owner.calibration_busy,
+            kin_hash,
+            jog_armed: 0,
+            jog_seq: 0,
         };
         let waiter = match handle.submit_servo_command(cmd_servo, &msg) {
             Ok(w) => w,

@@ -62,7 +62,7 @@ impl Rig {
 
     fn servo(&mut self, seq: Option<u64>, dq: f32) -> Option<Value> {
         let q = self.pose(dq);
-        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false , kin_hash: 0};
+        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0 };
         self.port.submit_servo(&mut self.stream, &msg)
     }
 
@@ -91,7 +91,7 @@ impl Rig {
         let pose = self.pose(dq);
         q[..pose.len()].copy_from_slice(&pose);
         TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream, seq: 1, authority, policy_generation: 0, input_at: self.fx.now(),
-            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true , kin_hash: 0}
+            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0 }
     }
 
     fn consume(&mut self, f: &TargetFrame) -> Result<(), &'static str> {
@@ -459,7 +459,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false, kin_hash: 0,
+        calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     assert_eq!(r.port.submit_servo(&mut r.stream, &msg1), None);
     assert_eq!(r.fx.step().target, Some((1, Ok(()))));
@@ -474,7 +474,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false, kin_hash: 0,
+        calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     let reject = r.port.submit_servo(&mut r.stream, &late).expect("late submission must be refused");
     assert_eq!(reject["type"], json!("lease_lost"));
@@ -497,7 +497,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
             positions: &q,
             authority: auth,
             received_at: r.fx.now(),
-            calibration_busy: false, kin_hash: 0,
+            calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         };
         assert_eq!(
             r.port.submit_servo(&mut s, &msg),
@@ -579,7 +579,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false, kin_hash: 0,
+        calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg1), None);
     // Advance past lease timeout (250 ms > 200 ms lease_timeout), keeping deadline > now by using a
@@ -591,7 +591,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false, kin_hash: 0,
+        calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg2), None);
     fx.clock().advance(Duration::from_millis(110));
@@ -765,7 +765,7 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
                 positions: &q,
                 authority: auth1,
                 received_at: fx.now(),
-                calibration_busy: false, kin_hash: 0,
+                calibration_busy: false, kin_hash: 0, jog_armed: 0, jog_seq: 0,
             }
         ),
         None
@@ -824,7 +824,7 @@ fn servo_j7_admitted_stamp_updates_only_when_frame_moves_j7() {
     q_j1_only[0] += 0.05;
     let st1 = crate::supervisor::AdmissionStamp::for_rt_internal(0, ep, g1);
     let ad1 = inner.check_admission(st1).unwrap();
-    SupervisorInner::servo_slice_rt(ad1, &q_j1_only, ep, 0).expect("j1-only frame accepted");
+    SupervisorInner::servo_slice_rt(ad1, &q_j1_only, ep, 0, 0, 0, g1, std::time::Instant::now() + SERVO_TARGET_TTL).expect("j1-only frame accepted");
     assert_eq!(
         inner.j7_admitted_stamp, None,
         "servo frame that does not move J7 must not advance j7_admitted_stamp"
@@ -842,7 +842,7 @@ fn servo_j7_admitted_stamp_updates_only_when_frame_moves_j7() {
     };
     let st2 = crate::supervisor::AdmissionStamp::for_rt_internal(0, ep, g1);
     let ad2 = inner.check_admission(st2).unwrap();
-    SupervisorInner::servo_slice_rt(ad2, &q_j7, ep, 0).expect("j7-moving frame accepted");
+    SupervisorInner::servo_slice_rt(ad2, &q_j7, ep, 0, 0, 0, g1, std::time::Instant::now() + SERVO_TARGET_TTL).expect("j7-moving frame accepted");
     assert_eq!(
         inner.j7_admitted_stamp,
         Some(crate::driver::PosForceIntentStamp {

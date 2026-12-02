@@ -15,6 +15,31 @@ pub struct CanObservation {
     pub suspected_tx_stall: bool,
 }
 
+/// Cause of the most recent `jog_gen` advance (published alongside `jog_gen` in every observation).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JogCause {
+    pub gen: u64,
+    pub code: HolderLabel,
+}
+
+impl Default for JogCause {
+    fn default() -> Self {
+        Self {
+            gen: 1,
+            code: HolderLabel::new("INIT"),
+        }
+    }
+}
+
+/// Echo of the most recently stepped jog-tagged target, filled in the same tick as `commanded_positions`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JogEcho {
+    pub lease_generation: u64,
+    pub armed: u64,
+    pub driven_seq: u32,
+    pub driven_reached: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING-KEBAB-CASE")]
 pub enum CanLinkState { ErrorActive, ErrorWarning, ErrorPassive, BusOff, Stopped, Sleeping }
@@ -89,6 +114,18 @@ pub struct ArmObservation {
     /// Reference positions sent to the motors this tick (rad).
     #[serde(default)]
     pub commanded_positions: Vec<f32>,
+    /// Applied stop generation sampled in the same tick as `commanded_positions`.
+    #[serde(default)]
+    pub stop_generation: u64,
+    /// Monotonic `jog_gen` fence sampled in the same tick as `commanded_positions`.
+    #[serde(default)]
+    pub jog_gen: u64,
+    /// Cause of the most recent `jog_gen` advance (always present).
+    #[serde(default)]
+    pub jog_cause: JogCause,
+    /// Echo of the latest stepped jog target; omitted until a jog-tagged target has been stepped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jog_echo: Option<JogEcho>,
     /// Most recent action (move_to, move_relative, gripper, joint_move, home, park).
     #[serde(default)]
     pub action: Option<crate::motion::ActionStatus>,
@@ -202,6 +239,7 @@ impl ArmObservation {
             is_torqued: false, safety_state: SafetyState::Idle, epoch_id: 0, gravity_compensated: false,
             gravity_torques: Vec::new(), driver_capabilities: DriverCapabilities::default(), enable_state: EnableState::default(),
             feedback_age_ms: Vec::new(), disable_pending: false, feedback_valid: false, commanded_positions: Vec::new(),
+            stop_generation: 0, jog_gen: 1, jog_cause: JogCause::default(), jog_echo: None,
             action: None, previous_action: None, control_mode: ControlMode::default(), gravity_comp: GravityCompObservation::default(),
             driver_range_check: None, lease_holder: None, motion_limit: None, workspace_violation: None, motor_errors: Vec::new(),
             fault: None, residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
@@ -369,4 +407,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

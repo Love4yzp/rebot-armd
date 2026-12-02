@@ -207,7 +207,7 @@ async fn interleaved_requests_and_motion_replies_bind_workspace_witness_per_requ
             deadline,
             dof: 7,
             q: q_target,
-            replaceable: true, kin_hash: 0,
+            replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
         });
 
         let rep1 = fx.step();

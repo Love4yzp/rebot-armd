@@ -152,6 +152,12 @@ impl SupervisorInner {
             servo_target: None,
             servo_target_spare: Vec::with_capacity(crate::rt_core::mailbox::MAX_DOF.max(dof)),
             servo_target_kin_hash: 0,
+            servo_target_jog_armed: 0,
+            servo_target_jog_seq: 0,
+            servo_target_jog_lease_gen: 0,
+            servo_target_inactivity_deadline: None,
+            jog_echo: None,
+            feetech_prev_jog_echo: None,
             active_kin_hash: 0,
             jog_served_period_bits: 0,
             servo_stream_active: false,
@@ -235,6 +241,7 @@ impl SupervisorInner {
             gripper_motion_hold: None,
             gripper_stream_target: None,
             gripper_stream_kin_hash: 0,
+            gripper_stream_jog_armed: 0,
             gripper_stream_contact: None,
             gripper_stream_contact_detector: crate::motion::GripperContactDetector::default(),
             gripper_stream_lease: None,
@@ -498,6 +505,8 @@ impl SupervisorInner {
                 inner.rt_policy_auth.clone(),
             ));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        inner.safety.set_jog_fence(inner.core.hub().jog_fence().clone());
         inner.prepare_workspace_eval_bufs();
         inner.prepare_park_release_spare();
         inner.recompute_active_kin_hash();

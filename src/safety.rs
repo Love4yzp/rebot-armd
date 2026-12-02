@@ -1603,6 +1603,7 @@ pub struct SafetyManager {
     log_dropped_forwarded: u64,
     epoch_id: u64,
     epoch_mirror: Arc<AtomicU64>,
+    jog_fence: Option<crate::rt_core::jog_fence::JogFence>,
     /// Monotonic counter incremented when `latch` records a new kind or distinct fault code.
     latch_count: u64,
     /// Code recorded by the trigger site of the current shown Fault.
@@ -1673,6 +1674,7 @@ impl Clone for SafetyManager {
             log_dropped_forwarded: self.log_dropped_forwarded,
             epoch_id: self.epoch_id,
             epoch_mirror: Arc::new(AtomicU64::new(self.epoch_id)),
+            jog_fence: None,
             latch_count: self.latch_count,
             fault_code: self.fault_code,
             latched_fault_kinds: self.latched_fault_kinds,
@@ -1739,6 +1741,7 @@ impl Default for SafetyManager {
             log_dropped_forwarded: 0,
             epoch_id: 1,
             epoch_mirror: Arc::new(AtomicU64::new(1)),
+            jog_fence: None,
             latch_count: 0,
             fault_code: None,
             latched_fault_kinds: 0,
@@ -2371,10 +2374,18 @@ impl SafetyManager {
         Arc::clone(&self.epoch_mirror)
     }
 
+    /// Attaches the arm's shared `JogFence` so every epoch bump advances `jog_gen`.
+    pub fn set_jog_fence(&mut self, fence: crate::rt_core::jog_fence::JogFence) {
+        self.jog_fence = Some(fence);
+    }
+
     #[inline]
     fn bump_epoch(&mut self) -> u64 {
         self.epoch_id = self.epoch_id.wrapping_add(1);
         self.epoch_mirror.store(self.epoch_id, Ordering::SeqCst);
+        if let Some(ref f) = self.jog_fence {
+            f.advance(crate::rt_core::jog_fence::JogCauseCode::Epoch);
+        }
         self.epoch_id
     }
 

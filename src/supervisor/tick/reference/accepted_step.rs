@@ -133,6 +133,7 @@ impl SupervisorInner {
             return (RefStep { reference_stepped, time_scale: self.motion_time_scale() }, None);
         };
         if self.active_trajectory.is_none() {
+            self.feetech_prev_jog_echo = self.jog_echo;
             return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
         }
         if self.pending_normal_unload {
@@ -330,6 +331,7 @@ impl SupervisorInner {
         }
         copy_into(&mut self.last_commanded_velocities, &self.commanded_velocities);
         self.servo_settled_ticks.fill(0);
+        self.jog_echo = self.feetech_prev_jog_echo;
     }
 
     pub(in crate::supervisor) fn retire_feetech_inhibited_motion(&mut self) {

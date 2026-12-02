@@ -452,7 +452,7 @@ fn t4_servo_release_exhausts_shared_sweep_without_heap_operations() {
         deadline: now + Duration::from_secs(1),
         dof: start.len() as u8,
         q,
-        replaceable: true, kin_hash: 0,
+        replaceable: true, kin_hash: 0, jog_armed: 0, jog_seq: 0,
     };
     assert_eq!(targets.submit(frame), Submitted::Accepted);
     let (report, heap) = count_release_heap(|| fx.step());

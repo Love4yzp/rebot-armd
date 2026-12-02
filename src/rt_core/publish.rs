@@ -1284,6 +1284,7 @@ pub struct StateHub {
     state: super::rt_gate::RtGuardedMutex<HubState>,
     feetech_qualification: OnceLock<bool>,
     kin_model: Arc<kin_model::KinModelHub>,
+    jog_fence: super::jog_fence::JogFence,
     /// `seq` of the newest publication (0: none yet).
     published: AtomicU64,
     dispatcher: OnceLock<std::thread::Thread>,
@@ -1372,6 +1373,7 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
         published: AtomicU64::new(0),
         feetech_qualification: OnceLock::new(),
         kin_model: Arc::default(),
+        jog_fence: super::jog_fence::JogFence::new(),
         dispatcher: OnceLock::new(),
         closed: AtomicBool::new(false),
         record: OnceLock::new(),
@@ -1539,6 +1541,9 @@ impl StateHub {
 
     /// Published kinematic model of the WASM jog.
     pub fn kin_model(&self) -> &Arc<kin_model::KinModelHub> { &self.kin_model }
+
+    /// Monotonic `jog_gen` gesture fence shared between the RT owner and WS/mailbox ingress.
+    pub fn jog_fence(&self) -> &super::jog_fence::JogFence { &self.jog_fence }
 
     pub(crate) fn feetech_qualification(&self) -> bool {
         self.feetech_qualification.get().copied().unwrap_or_default()

@@ -18,7 +18,7 @@ pub use motor_settings::{
 
 mod observation;
 pub mod arm_ui;
-pub use observation::{ArmObservation, CanLinkState, CanObservation};
+pub use observation::{ArmObservation, CanLinkState, CanObservation, JogCause, JogEcho};
 
 mod safe_hold;
 pub use safe_hold::{SafeHoldObservation, SafeHoldReason, SafeHoldTorqueEvidence};

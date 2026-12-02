@@ -121,6 +121,16 @@ pub fn servo_outcome_reply(refusal: &Refusal, ctx: &ReplyCtx) -> Option<Value> {
             v["reason"] = json!("stopped");
             v
         }
+        "JOG_ENDED" => {
+            let mut v = servo_reject("JOG_ENDED", "Jog gesture has ended", ctx.epoch_id);
+            v["reason"] = json!("jog_ended");
+            v
+        }
+        "MODEL_STALE" => {
+            let mut v = servo_reject("MODEL_STALE", "Kinematic model revision is stale", ctx.epoch_id);
+            v["reason"] = json!("model_stale");
+            v
+        }
         "LEASE_LOST" | "NO_LEASE" | "STREAM_NOT_AUTHORIZED" => {
             let mut v = json!({"type":"lease_lost", "generation":ctx.lease_generation});
             if let (RefusalDetail::LeaseLoss { reason }, true) = (refusal.detail, ctx.lease_generation != 0) { v["reason"] = json!(reason); }
@@ -160,6 +170,10 @@ pub struct ServoMessage<'a> {
     pub calibration_busy: bool,
     /// Kinematic content hash named by the frame's `model_rev` (0: none).
     pub kin_hash: u64,
+    /// `jog_gen` armed by the client (`0`: not a jog frame).
+    pub jog_armed: u64,
+    /// Client-assigned per-gesture sequence number (`0`: not a jog frame).
+    pub jog_seq: u32,
 }
 
 /// One policy target, stamped when its inputs were sampled.
@@ -320,7 +334,7 @@ impl TargetPort {
         a[..q.len()].copy_from_slice(q);
         self.seq += 1;
         Some(TargetFrame { arm: self.arm, boot: self.boot, stream, seq: self.seq, authority, policy_generation, input_at, vision_at,
-            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable, kin_hash: 0 })
+            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable, kin_hash: 0, jog_armed: 0, jog_seq: 0 })
     }
 
     /// Submits one WS servo message; returns the WS reply (None: queued, no reply).
@@ -328,6 +342,22 @@ impl TargetPort {
     /// Sequence rules as the legacy loop: a missing `sequence_id`, a repeat or a jump of
     /// more than 1000 (wrapping) is refused; the sequence advances once it passes them.
     pub fn submit_servo(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
+        let mut reply = self.submit_servo_inner(stream, msg)?;
+        if msg.jog_armed != 0 {
+            let code_str = reply
+                .get("code")
+                .and_then(Value::as_str)
+                .or_else(|| reply.get("reason").and_then(Value::as_str))
+                .or_else(|| reply.get("type").and_then(Value::as_str))
+                .unwrap_or("REFUSED");
+            let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(code_str);
+            let _ = self.writer.jog_fence().abort(msg.jog_armed, cause);
+            reply["jog"] = json!({"armed": msg.jog_armed, "seq": msg.jog_seq});
+        }
+        Some(reply)
+    }
+
+    fn submit_servo_inner(&mut self, stream: &mut ServoStream, msg: &ServoMessage<'_>) -> Option<Value> {
         let lease_gen = msg.authority.lease_generation;
         if self.is_servo_closed(lease_gen) {
             return Some(json!({"type":"lease_lost", "generation": lease_gen}));
@@ -345,6 +375,8 @@ impl TargetPort {
             return Some(servo_reject("SAFETY_ERROR", "servo target is empty, has non-finite values or more joints than the arm", epoch));
         };
         frame.kin_hash = msg.kin_hash;
+        frame.jog_armed = msg.jog_armed;
+        frame.jog_seq = msg.jog_seq;
         match self.writer.submit(frame) {
             Submitted::Accepted | Submitted::Coalesced { .. } => {
                 if lease_gen != 0 && !self.open_servo_gens.contains(&lease_gen) {
@@ -565,6 +597,22 @@ impl SupervisorInner {
         validity: crate::rt_core::mailbox::PolicyValidityBounds,
         ctx: &CommitCtx,
     ) -> Result<(), Refusal> {
+        let res = self.consume_target_frame_inner(frame, validity, ctx);
+        if let Err(ref refusal) = res {
+            if frame.jog_armed != 0 {
+                let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(refusal.code);
+                let _ = self.core.hub().jog_fence().abort(frame.jog_armed, cause);
+            }
+        }
+        res
+    }
+
+    fn consume_target_frame_inner(
+        &mut self,
+        frame: &TargetFrame,
+        validity: crate::rt_core::mailbox::PolicyValidityBounds,
+        ctx: &CommitCtx,
+    ) -> Result<(), Refusal> {
         #[cfg(feature = "policy-runtime")]
         self.sync_policy_target_authority();
         // a target is checked against the active workspace when applied; it carries no plan revision
@@ -598,6 +646,9 @@ impl SupervisorInner {
         if self.stale_jog_hash(frame.kin_hash) {
             return Err(Refusal::code("MODEL_STALE"));
         }
+        if frame.jog_armed != 0 && frame.jog_armed != self.core.hub().jog_fence().current() {
+            return Err(Refusal::code("JOG_ENDED"));
+        }
         if policy { return self.consume_policy_target(frame, ctx.now); }
         if self.calibration_busy { return Err(Refusal::code("CALIBRATION_BUSY")); }
         self.sync_stop_generation(ctx.stop_generation);
@@ -607,7 +658,16 @@ impl SupervisorInner {
             frame.authority.lease_generation,
         );
         let admitted = self.check_admission(stamp).map_err(|e| Refusal::code(safety_code(&e)))?;
-        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch, frame.kin_hash)
+        Self::servo_slice_rt(
+            admitted,
+            frame.positions(),
+            frame.authority.epoch,
+            frame.kin_hash,
+            frame.jog_armed,
+            frame.jog_seq,
+            frame.authority.lease_generation,
+            frame.deadline,
+        )
     }
 
     #[cfg(not(feature = "policy-runtime"))]

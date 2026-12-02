@@ -251,6 +251,9 @@ fn cancelled_reply(value: &Value, code: &str, epoch: Option<u64>) -> Option<Valu
     } else if servo::is_servo_frame(raw_kind, value) {
         reply["type"] = json!("servo_reject");
         reply["reason"] = json!("stopped");
+        if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
+            servo::attach_jog_tag(&mut reply, armed, seq);
+        }
     } else {
         return None;
     }
@@ -283,7 +286,11 @@ fn ws_status_reject(value: &Value, status: u16, code: &str, msg: &str, servo_rea
             Some(json!({"type":"preset_reject", "name":value.get("name"), "status":status, "code":code, "error":code, "message":msg}))
         }
         (FrameKind::Servo | FrameKind::ImplicitServo, Some(ReplyPolicy::ServoRejectOnly)) => {
-            Some(json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg}))
+            let mut r = json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg});
+            if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
+                servo::attach_jog_tag(&mut r, armed, seq);
+            }
+            Some(r)
         }
         _ => None,
     }
@@ -298,16 +305,27 @@ fn owner_routing_reject(
     connection: &str,
     generation: u64,
 ) -> Option<Value> {
-    if supervisor.startup_bus_silent() {
-        return arm_silent_routing_reject(value);
-    }
-    let owner_mode = supervisor.owner_mode();
-    if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-        if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
-            return Some(reply);
+    let mut reply = if supervisor.startup_bus_silent() {
+        arm_silent_routing_reject(value)?
+    } else {
+        let owner_mode = supervisor.owner_mode();
+        if owner_mode == crate::supervisor::OWNER_EXECUTOR {
+            if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
+                reply
+            } else {
+                executor_routing_reject(value, owner_mode)?
+            }
+        } else {
+            executor_routing_reject(value, owner_mode)?
         }
+    };
+    if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
+        if generation != 0 && value.get("generation").and_then(Value::as_u64) == Some(generation) {
+            let _ = supervisor.hub().jog_fence().abort(armed, servo::cause_from_reply(&reply));
+        }
+        servo::attach_jog_tag(&mut reply, armed, seq);
     }
-    executor_routing_reject(value, owner_mode)
+    Some(reply)
 }
 
 fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
@@ -1654,6 +1672,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     executor_routing_reject(&value, crate::supervisor::OWNER_TRANSFERRING)
                 };
                 if let Some(reply) = reply {
+                    if let Some((armed, _)) = servo::parse_jog_tag_loose(&value) {
+                        let local_gen = reader_generation.load(Ordering::SeqCst);
+                        if local_gen != 0 && value.get("generation").and_then(Value::as_u64) == Some(local_gen) {
+                            let _ = reader_supervisor.hub().jog_fence().abort(armed, servo::cause_from_reply(&reply));
+                        }
+                    }
                     reader_writer.try_send_ordinary_control(reply);
                 }
                 continue;
@@ -1678,6 +1702,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // Every other frame goes onto the connection's bounded ordinary queue (non-blocking).
             if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at) {
                 if let Some(reply) = backlog_full_reject(&value) {
+                    if let Some((armed, _)) = servo::parse_jog_tag_loose(&value) {
+                        let local_gen = reader_generation.load(Ordering::SeqCst);
+                        if local_gen != 0 && value.get("generation").and_then(Value::as_u64) == Some(local_gen) {
+                            let _ = reader_supervisor.hub().jog_fence().abort(
+                                armed,
+                                crate::rt_core::jog_fence::JogCauseCode::BacklogFull,
+                            );
+                        }
+                    }
                     reader_writer.try_send_ordinary_control(reply);
                     if reader_writer.is_writer_closed() {
                         break;
@@ -1856,10 +1889,14 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             if owner_mode == crate::supervisor::OWNER_LEGACY
                 && servo::has_legacy_model_rev(entry, &value)
             {
-                if !worker_writer.send_ordinary_control(json!({
+                let mut reply = json!({
                     "type": "servo_reject",
                     "reason": "not_rt_executor",
-                })).await {
+                });
+                if let Some((armed, seq)) = servo::parse_jog_tag_loose(&value) {
+                    servo::attach_jog_tag(&mut reply, armed, seq);
+                }
+                if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }
                 continue;

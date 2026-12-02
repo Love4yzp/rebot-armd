@@ -42,6 +42,8 @@ impl SupervisorInner {
             }
         }
         self.servo_hold(MotionLimitReason::Blocked, Some(joint));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::BlockedHold);
     }
 
     /// Zero-allocation RT workspace refusal hold for `armd-control`: static codes & preallocated
@@ -66,6 +68,8 @@ impl SupervisorInner {
             }
         }
         self.servo_hold(MotionLimitReason::Workspace, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::KeepoutHold);
         if self.motion_limit.as_ref().is_some_and(|m| m.reason == MotionLimitReason::Workspace) {
             let mut bufs = std::mem::take(&mut self.ws_eval_bufs);
             let mut detail_slot = self
@@ -110,6 +114,8 @@ impl SupervisorInner {
             );
         }
         self.release_servo_target();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::StaticLoadHold);
         self.servo_settled_ticks.fill(0);
         self.commanded_velocities.fill(0.0);
         copy_into(&mut self.target_positions, &self.commanded_positions);
@@ -203,11 +209,16 @@ impl SupervisorInner {
     /// Zero-allocation RT servo target intake (used by [`Self::consume_target_frame`]).
     /// Never allocates on either acceptance or refusal, samples J7 freshness at most once from
     /// Step 2's snapshot, and updates `j7_admitted_stamp` only when a fresh accepted frame moves J7.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn servo_slice_rt(
         admitted: Admitted<'_>,
         targets_in: &[f32],
         epoch_id: u64,
         kin_hash: u64,
+        jog_armed: u64,
+        jog_seq: u32,
+        lease_generation: u64,
+        frame_deadline: Instant,
     ) -> Result<(), crate::rt_core::mailbox::Refusal> {
         use crate::rt_core::mailbox::Refusal;
         let prev_j7_stamp = admitted.inner.j7_admitted_stamp;
@@ -260,7 +271,16 @@ impl SupervisorInner {
         }
         let _ = this.safety.mark_motion_started();
         copy_into(&mut this.target_positions, targets);
-        this.set_servo_target(targets, kin_hash);
+        let inactivity_deadline = (jog_armed != 0)
+            .then(|| (now + this.motion_frame_timeout).min(frame_deadline + this.motion_frame_timeout));
+        this.set_servo_target_with_jog(
+            targets,
+            kin_hash,
+            jog_armed,
+            jog_seq,
+            lease_generation,
+            inactivity_deadline,
+        );
         this.servo_stream_active = true;
         this.servo_settled_ticks.fill(0);
         Ok(())
