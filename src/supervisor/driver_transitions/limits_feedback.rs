@@ -473,7 +473,18 @@ impl SupervisorInner {
             self.config.limits[i].max_velocity = cand.vel[i];
             self.cached_driver_pos_limits[i] = cand.raw_pos[i];
         }
-        if changed { self.bump_motion_config_revision(); } else { self.bump_motion_config_revision_same_model(); }
+        if changed {
+            self.bump_motion_config_revision();
+            // owner-local commit: the worker publishes these limits with the new generation
+            let mut lim = [[0.0f32; 3]; crate::rt_core::mailbox::MAX_DOF];
+            for (i, l) in self.config.limits.iter().take(crate::rt_core::mailbox::MAX_DOF).enumerate() {
+                lim[i] = [l.min_position, l.max_position, l.max_velocity];
+            }
+            let n = self.config.limits.len().min(crate::rt_core::mailbox::MAX_DOF);
+            self.core.hub().kin_model().request_limits_publication(self.model_generation, &lim[..n]);
+        } else {
+            self.bump_motion_config_revision_same_model();
+        }
         if let Some(prev) = self.driver_config_error.take() {
             if self.retired_driver_config_error.is_none() {
                 self.retired_driver_config_error = Some(prev);
@@ -683,5 +694,41 @@ mod jog_model_tests {
         assert_eq!(inner.model_generation, g0 + 1);
         assert_eq!(inner.core.hub().kin_model().owner_generation(), g0 + 1);
         assert!(inner.core.hub().kin_model().observation_rev().is_none(), "pending after a real change");
+    }
+
+    /// A Clear with changed limits (the owner-local driver-limit commit, no config commit):
+    /// the worker publishes the limits with the new generation and the token returns, no fetch.
+    #[test]
+    fn a_changed_limit_clear_gets_its_token_back_without_a_fetch() {
+        use crate::rt_core::requests::config::{PublishedConfig, PublishedConfigHub};
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        let kin = std::sync::Arc::clone(inner.core.hub().kin_model());
+        kin.set_rt_executor_owned(true);
+        kin.set_live_served_period(0.02);
+        let cfgs = std::sync::Arc::new(PublishedConfigHub::new(PublishedConfig::from_inner(&inner), 0));
+        kin.ensure(&cfgs, true);
+        let rev1 = kin.observation_rev().expect("first token");
+        kin.spawn_worker(&cfgs, std::time::Duration::from_millis(5));
+        let mut narrower = current(&inner);
+        narrower.max[0] -= 0.1;
+        inner.commit_driver_limits_bounded(&narrower);
+        let g = inner.model_generation;
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some(r) = kin.observation_rev() {
+                if r.as_str() != rev1.as_str() {
+                    assert!(r.as_str().contains(&format!("-{g}-")), "{}", r.as_str());
+                    break;
+                }
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_millis(500), "token pending after a changed-limit Clear");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let pubd = cfgs.latest().unwrap();
+        assert_eq!(pubd.model_generation, g);
+        assert_eq!(pubd.config.limits[0].max_position, narrower.max[0]);
+        assert_eq!(kin.current().unwrap().snapshot.position_limits[0][1], narrower.max[0]);
+        eprintln!("token back {} ms after the Clear", t0.elapsed().as_millis());
+        kin.stop_worker();
     }
 }
