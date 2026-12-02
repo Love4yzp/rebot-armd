@@ -552,8 +552,9 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
     rig.shutdown().await;
 }
 
-/// T6 (WS): Pending off-RT `stop_requests().request()` refuses jog frame at WS ingress with
-/// `STOPPED` (tagged `jog`) BEFORE RT applies the stop.
+/// T6 (WS, Spec F §6.4): Pending off-RT `stop_requests().request()` is applied at the next RT
+/// checkpoint (`BeforeTarget`) and refuses the in-flight jog frame at RT consumption with `STOPPED`
+/// (tagged `jog`), installing nothing; WS ingress performs no live stop read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t6_ws_pending_off_rt_stop_request_refuses_ingress_before_apply() {
     let delay = Arc::new(Mutex::new(None));
@@ -568,7 +569,7 @@ async fn t6_ws_pending_off_rt_stop_request_refuses_ingress_before_apply() {
     let (armed, q0) = (s0.obs.jog_gen, s0.obs.commanded_positions[0]);
     let q_move = rig.pose_offset(0.10);
 
-    *delay.lock().unwrap() = Some(Duration::from_millis(150));
+    *delay.lock().unwrap() = Some(Duration::from_millis(120));
     wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
 
     assert_eq!(rig.handle.stop_requests().request(), 1);
@@ -577,7 +578,7 @@ async fn t6_ws_pending_off_rt_stop_request_refuses_ingress_before_apply() {
     let rej = rig.reply_jog(&q_move, armed, 1, 0, &["servo_reject"]).await;
     assert_eq!((rej["code"].as_str(), rej["reason"].as_str()), (Some("STOPPED"), Some("stopped")), "{rej}");
     assert_eq!(rej["jog"], json!({"armed": armed, "seq": 1}), "{rej}");
-    assert_eq!(rig.handle.stop_requests().applied(), 0, "refusal must happen before RT applies stop");
+    assert_eq!(rig.handle.stop_requests().applied(), 1, "pending stop must apply in the same checkpoint before refusal");
     assert!((rig.latest().obs.commanded_positions[0] - q0).abs() < 1e-5);
     rig.shutdown().await;
 }
@@ -967,8 +968,9 @@ async fn displaced_socket_backlog_full_does_not_abort_new_lease_holder_jog() {
     rig.shutdown().await;
 }
 
-/// Major 5 (WS): Malformed `jog.seq` (`0` and `u32::MAX + 1`) with valid `jog.armed` from the
-/// active lease holder gets `invalid_jog` AND advances `jog_gen` (`INVALID_JOG`).
+/// Major 5 (WS, Spec F §5 & §6.2): Malformed `jog.seq` (`0` and `u32::MAX + 1`) with valid
+/// `jog.armed` from the active lease holder gets `invalid_jog` tagged `{ armed, seq: null }` AND
+/// advances `jog_gen` with off-RT class `INGRESS_REFUSED`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_jog_seq_zero_and_overflow_still_aborts_active_lease_gesture() {
     let mut rig = WsJogRig::default_dm().await;
@@ -989,11 +991,13 @@ async fn malformed_jog_seq_zero_and_overflow_still_aborts_active_lease_gesture()
     )
     .await;
     assert_eq!(rej_zero["reason"], "invalid_jog", "{rej_zero}");
+    assert_eq!(rej_zero["jog"]["armed"], armed1, "{rej_zero}");
+    assert!(rej_zero["jog"]["seq"].is_null(), "{rej_zero}");
     let post1 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
         s.obs.jog_gen == armed1 + 1
     })
     .await;
-    assert_eq!(post1.obs.jog_cause.code.as_str(), "INVALID_JOG");
+    assert_eq!(post1.obs.jog_cause.code.as_str(), "INGRESS_REFUSED");
     assert_eq!(post1.obs.stop_generation, sg1);
 
     // Case 2: `seq: u64::from(u32::MAX) + 1`
@@ -1011,18 +1015,20 @@ async fn malformed_jog_seq_zero_and_overflow_still_aborts_active_lease_gesture()
     )
     .await;
     assert_eq!(rej_ovf["reason"], "invalid_jog", "{rej_ovf}");
+    assert_eq!(rej_ovf["jog"]["armed"], armed2, "{rej_ovf}");
+    assert!(rej_ovf["jog"]["seq"].is_null(), "{rej_ovf}");
     let post2 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
         s.obs.jog_gen == armed2 + 1
     })
     .await;
-    assert_eq!(post2.obs.jog_cause.code.as_str(), "INVALID_JOG");
+    assert_eq!(post2.obs.jog_cause.code.as_str(), "INGRESS_REFUSED");
     assert_eq!(post2.obs.stop_generation, sg1);
 
     rig.shutdown().await;
 }
 
-/// Major 6 (WS): SAFE-HOLD / internal-fault refusal of a jog frame attaches `jog: { armed, seq }`
-/// and aborts the active lease holder's `jog_gen`.
+/// Major 6 (WS, Spec F §6.1 & §6.2): SAFE-HOLD / internal-fault refusal of a jog frame attaches
+/// `jog: { armed, seq }` and requests an off-RT abort applied on the next RT tick (`INGRESS_REFUSED`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn safe_hold_and_internal_fault_refusal_tags_jog_and_aborts_active_lease() {
     let mut rig = WsJogRig::default_dm().await;
@@ -1037,18 +1043,22 @@ async fn safe_hold_and_internal_fault_refusal_tags_jog_and_aborts_active_lease()
     let rej = rig.reply_jog(&q, armed0, 5, sg0, &["command_reject"]).await;
     assert_eq!(rej["code"], "INTERNAL_FAULT", "{rej}");
     assert_eq!(rej["jog"], json!({"armed": armed0, "seq": 5}), "{rej}");
+    let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs.jog_gen == armed0 + 1
+    })
+    .await;
     assert_eq!(
-        rig.sup.hub().jog_fence().current(),
-        armed0 + 1,
-        "SAFE-HOLD / internal-fault refusal must abort active lease holder's jog_gen"
+        post.obs.jog_cause.code.as_str(),
+        "INGRESS_REFUSED",
+        "SAFE-HOLD / internal-fault refusal must abort active lease holder's jog_gen on next RT tick"
     );
 
     rig.shutdown().await;
 }
 
-/// Major 7 (WS): While an off-RT `stop_requests().request()` is pending (`current == 1`,
-/// `applied == 0`), WS ingress refuses BOTH the old applied `stop_generation == 0` AND the
-/// requested-but-unapplied `stop_generation == 1` with `STOPPED` before RT applies the stop.
+/// Major 7 (WS, Spec F §6.4): While an off-RT `stop_requests().request()` is pending (`current == 1`,
+/// `applied == 0`), neither requested-but-unapplied `stop_generation == 1` nor old `stop_generation == 0`
+/// can install a target (and future `stop_generation == 2 > stamp.stop_gen` is refused at ingress).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation() {
     let delay = Arc::new(Mutex::new(None));
@@ -1067,41 +1077,46 @@ async fn pending_off_rt_stop_refuses_both_applied_and_requested_stop_generation(
     let q_move = rig.pose_offset(0.08);
 
     // Hold the RT thread so the requested stop stays pending (`current == 1, applied == 0`).
-    *delay.lock().unwrap() = Some(Duration::from_millis(250));
+    *delay.lock().unwrap() = Some(Duration::from_millis(120));
     wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
 
     assert_eq!(rig.handle.stop_requests().request(), 1);
     assert!(rig.handle.stop_requests().pending());
     assert_eq!(rig.handle.stop_requests().applied(), 0);
 
-    // 1. Requested-but-unapplied `stop_generation == 1` MUST be refused with `STOPPED`.
-    let rej_req = rig.reply_jog(&q_move, armed0, 1, 1, &["servo_reject"]).await;
+    // 1. Future `stop_generation == 2 > stamp.stop_gen (1)` is refused `STOPPED` at WS ingress immediately.
+    let rej_future = rig.reply_jog(&q_move, armed0, 1, 2, &["servo_reject"]).await;
+    assert_eq!(
+        (rej_future["code"].as_str(), rej_future["reason"].as_str()),
+        (Some("STOPPED"), Some("stopped")),
+        "{rej_future}"
+    );
+    assert_eq!(rej_future["jog"], json!({"armed": armed0, "seq": 1}), "{rej_future}");
+
+    // 2. Requested-but-unapplied `stop_generation == 1` with `armed0` is refused at RT consumption
+    //    after RT applies the pending stop in the same checkpoint (installing nothing).
+    let rej_req = rig.reply_jog(&q_move, armed0, 2, 1, &["servo_reject"]).await;
     assert_eq!(
         (rej_req["code"].as_str(), rej_req["reason"].as_str()),
-        (Some("STOPPED"), Some("stopped")),
+        (Some("JOG_ENDED"), Some("jog_ended")),
         "{rej_req}"
     );
-    assert_eq!(rej_req["jog"], json!({"armed": armed0, "seq": 1}), "{rej_req}");
-    assert_eq!(
-        rig.handle.stop_requests().applied(),
-        0,
-        "requested stop_generation must be refused before RT applies stop"
-    );
+    assert_eq!(rej_req["jog"], json!({"armed": armed0, "seq": 2}), "{rej_req}");
+    assert_eq!(rig.handle.stop_requests().applied(), 1);
 
-    // 2. Old applied `stop_generation == 0` MUST also be refused with `STOPPED`.
-    let armed_mid = rig.sup.hub().jog_fence().current();
-    let rej_old = rig.reply_jog(&q_move, armed_mid, 2, 0, &["servo_reject"]).await;
+    // 3. Old applied `stop_generation == 0` with the updated `jog_gen` is refused `STOPPED`.
+    let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.obs.stop_generation == 1 && s.obs.jog_gen > armed0
+    })
+    .await;
+    let armed_mid = post.obs.jog_gen;
+    let rej_old = rig.reply_jog(&q_move, armed_mid, 3, 0, &["servo_reject"]).await;
     assert_eq!(
         (rej_old["code"].as_str(), rej_old["reason"].as_str()),
         (Some("STOPPED"), Some("stopped")),
         "{rej_old}"
     );
-    assert_eq!(rej_old["jog"], json!({"armed": armed_mid, "seq": 2}), "{rej_old}");
-    assert_eq!(
-        rig.handle.stop_requests().applied(),
-        0,
-        "old stop_generation must also be refused before RT applies stop"
-    );
+    assert_eq!(rej_old["jog"], json!({"armed": armed_mid, "seq": 3}), "{rej_old}");
     assert!((rig.latest().obs.commanded_positions[0] - q0).abs() < 1e-5);
 
     rig.shutdown().await;

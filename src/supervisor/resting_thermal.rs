@@ -507,6 +507,11 @@ impl SupervisorInner {
         }
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn recompute_active_kin_hash_for_test(&mut self) {
+        self.recompute_active_kin_hash();
+    }
+
     fn kin_content_hash(&self) -> u64 {
         crate::jog::content_hash::kin_content_hash(
             &self.config,

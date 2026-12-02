@@ -673,6 +673,7 @@ impl SupervisorInner {
                 fenced_any = true;
             }
         }
+        let _ = self.jog_gen_now_at(now);
         fenced_any
     }
 

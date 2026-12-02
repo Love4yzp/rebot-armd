@@ -831,7 +831,7 @@ pub trait CoreOps {
     /// An authorized stop was requested: stop active motion.
     fn apply_stop(&mut self);
     /// Applies an authorized stop at `generation` and synchronizes the owner's stop counter.
-    fn apply_stop_at(&mut self, _generation: u64) {
+    fn apply_stop_at(&mut self, _generation: u64, _now: Instant) {
         self.apply_stop();
     }
     /// Consumes a failed/aborted transition outcome recorded after Step 2 (e.g. an in-flight enable
@@ -1059,6 +1059,8 @@ pub trait CoreOps {
         _release_budget: &mut ReleaseBudget,
         _now_fn: &mut dyn FnMut() -> Instant,
     ) {}
+    #[cfg(any(test, feature = "testing"))]
+    fn assert_jog_key_synced_at(&self, _now: Instant) {}
 }
 
 /// The protocol code of a delegated error, as a static string without allocating
@@ -1468,7 +1470,9 @@ impl CoreOps for SupervisorInner {
         req: super::requests::lease::LeaseRequest,
         ctx: &CommitCtx,
     ) -> Result<super::requests::lease::LeaseOutcome, &'static str> {
-        super::requests::lease::commit_lease_descriptor(self, d, req, ctx)
+        let r = super::requests::lease::commit_lease_descriptor(self, d, req, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
 
     fn handle_conn_lifecycle(
@@ -1476,7 +1480,9 @@ impl CoreOps for SupervisorInner {
         cmd: super::requests::lease::LifecycleCmd,
         now: Instant,
     ) -> super::requests::lease::LifecycleReply {
-        super::requests::lease::apply_conn_lifecycle(self, cmd, now)
+        let r = super::requests::lease::apply_conn_lifecycle(self, cmd, now);
+        let _ = self.jog_gen_now_at(now);
+        r
     }
 
     fn commit_transition(&mut self, d: &Descriptor, op: TransitionOp, ctx: &CommitCtx) -> Result<Committed, &'static str> {
@@ -1540,6 +1546,7 @@ impl CoreOps for SupervisorInner {
         let before = self.sync_driver_budget_before(budget);
         let res = self.commit_transition_for_release_with_clock(d, op, ctx, budget.deadline(), now_fn);
         self.charge_driver_budget_after(budget, before, 0, false, 0);
+        let _ = self.jog_gen_now_at(ctx.now);
         res
     }
 
@@ -1631,9 +1638,12 @@ impl CoreOps for SupervisorInner {
     // ends client motion; a running watchdog park belongs to the lease watchdog and continues
     fn apply_stop(&mut self) { self.authorized_stop(); }
 
-    fn apply_stop_at(&mut self, generation: u64) {
+    fn apply_stop_at(&mut self, generation: u64, now: Instant) {
         self.authorized_stop();
         self.sync_stop_generation(generation);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(s) = &self.stop_requests { s.mark_applied(generation); }
+        let _ = self.jog_gen_now_at(now);
     }
 
     fn take_aborted_transition(&mut self) -> Option<&'static str> {
@@ -1669,6 +1679,7 @@ impl CoreOps for SupervisorInner {
         let applied_to_motion = self.authorized_stop();
         self.sync_stop_generation(stop_generation);
         stops.mark_applied(stop_generation);
+        let _ = self.jog_gen_now_at(now);
         UrgentStopOutcome::Applied {
             stop_generation,
             applied_to_motion,
@@ -1973,7 +1984,9 @@ impl CoreOps for SupervisorInner {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn commit_action(&mut self, d: &Descriptor, cmd: super::requests::actions::ActionCommand, slot: Option<PlanSlotRef<PlanSlot>>, ctx: &CommitCtx) -> Result<Committed, CommitRefusal> {
-        super::requests::actions::commit_action(self, d, cmd, slot, ctx)
+        let r = super::requests::actions::commit_action(self, d, cmd, slot, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
     fn prepare_workspace_witness_capture(&mut self) -> Option<super::broker::WorkspaceViolationRtWitness> {
         let prev = self.workspace_violation.as_ref().and_then(super::broker::WorkspaceViolationRtWitness::from_detail);
@@ -2005,7 +2018,9 @@ impl CoreOps for SupervisorInner {
         cmd: super::requests::policy::PolicyCommand,
         ctx: &CommitCtx,
     ) -> Result<Committed, &'static str> {
-        super::requests::policy::commit_policy(self, d, cmd, ctx)
+        let r = super::requests::policy::commit_policy(self, d, cmd, ctx);
+        let _ = self.jog_gen_now_at(ctx.now);
+        r
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
@@ -2034,6 +2049,10 @@ impl CoreOps for SupervisorInner {
         if !self.internal_fault_lane.is_fenced() && self.mode_switch.is_running() {
             self.service_mode_switch_release_with_budget(ctx, release_budget, now_fn);
         }
+    }
+    #[cfg(any(test, feature = "testing"))]
+    fn assert_jog_key_synced_at(&self, now: Instant) {
+        SupervisorInner::assert_jog_key_synced_at(self, now);
     }
 }
 
@@ -2401,17 +2420,17 @@ impl ReleaseEngine {
     pub fn on_checkpoint(&mut self, hook: impl FnMut(Checkpoint) + Send + 'static) { self.hook = Some(Box::new(hook)); }
 
     /// Loads `stop.current()` once, applies it if ahead of `applied()`, and returns `(applied, generation)`.
-    fn apply_pending_stop_gen<O: CoreOps>(&mut self, core: &mut O) -> (bool, u64) {
+    fn apply_pending_stop_gen<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, u64) {
         let generation = self.stop.current();
         if generation == self.stop.applied() { return (false, generation); }
-        core.apply_stop_at(generation);
+        core.apply_stop_at(generation, now);
         self.stop.mark_applied(generation);
         (true, generation)
     }
 
     /// Applies an authorized stop requested since the last one applied; true when it did.
     pub fn apply_pending_stop<O: CoreOps>(&mut self, core: &mut O) -> bool {
-        self.apply_pending_stop_gen(core).0
+        self.apply_pending_stop_gen(core, Instant::now()).0
     }
 
     /// Applies any pending urgent E-stop, priority connection lifecycle (`Open`/`Disconnect`),
@@ -2431,9 +2450,11 @@ impl ReleaseEngine {
             .urgent_stops
             .as_mut()
             .is_some_and(|intake| intake.drain_requests(|req| core.handle_urgent_stop(req, stops, now)));
-        let (stop, stop_generation) = self.apply_pending_stop_gen(core);
+        let (stop, stop_generation) = self.apply_pending_stop_gen(core, now);
         let stopped = estop || urgent_handoff || stop;
         let consumed_any = stopped || lifecycle || fence;
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_at(now);
         (stopped, consumed_any, stop_generation)
     }
 
@@ -2813,6 +2834,8 @@ impl ReleaseEngine {
         if let Some(cp) = retire_after_take {
             self.intake.retire_plan(cp);
         }
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_at(ctx.now);
         // 4. Unconditional urgent recheck + consume at most one latest target
         //    Defer reporting `TargetOutcome` until Step 7 (strictly AFTER Step 6 `core.publish`)
         //    so off-thread command waiters always observe the post-motion published snapshot.
@@ -2863,6 +2886,8 @@ impl ReleaseEngine {
             && aborted_transition.is_none())
             || report.poll.park_wake.is_some();
         let post_out_now = now_fn();
+        #[cfg(any(test, feature = "testing"))]
+        core.assert_jog_key_synced_at(post_out_now);
         report.poll.urgent_wake =
             core.post_output_urgent_wake(transition_active, post_out_now, report.poll.urgent_wake);
         // 6. Publish
@@ -3236,8 +3261,9 @@ impl<O: CoreOps + ConfigAuthority> ReleaseFixture<O> {
     /// Reserves a configuration proposal against the fixture's real boot identity, virtual
     /// clock, and live urgent-stop generation (applying any pending stop first).
     pub fn reserve_config(&mut self, proposal: &ConfigProposal) -> Reserved {
-        let (_, stop_generation) = self.engine.apply_pending_stop_gen(&mut self.core);
-        let ctx = self.engine.ctx_at(self.clock.now(), stop_generation);
+        let now = self.clock.now();
+        let (_, stop_generation) = self.engine.apply_pending_stop_gen(&mut self.core, now);
+        let ctx = self.engine.ctx_at(now, stop_generation);
         self.core.reserve(proposal, &ctx)
     }
 }

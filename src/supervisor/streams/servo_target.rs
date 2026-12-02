@@ -209,8 +209,17 @@ impl SupervisorInner {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    pub fn assert_jog_key_synced_at(&self, now: Instant) {
+        assert_eq!(
+            self.jog_rt.seen,
+            self.current_jog_key_at(now),
+            "jog_rt.seen out of sync with current_jog_key_at(now)"
+        );
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub fn assert_jog_key_synced(&self) {
-        assert_eq!(self.jog_rt.seen, self.current_jog_key_at(Instant::now()));
+        self.assert_jog_key_synced_at(Instant::now());
     }
 
     /// End the servo reference and any tagged jaw intent on an abort or supersession.

@@ -17,7 +17,7 @@ use armd::power::predict_static_holding_current_a;
 use armd::rt_core::broker::{Authority, BootId, Broker, Capacities};
 use armd::rt_core::config_iface::ConfigDomain;
 use armd::rt_core::ids::ArmId;
-use armd::rt_core::jog_fence::{JogCauseCode, JogFence};
+use armd::rt_core::jog_fence::{JogFence, OffRtAbortClass};
 use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetAuthority, TargetFrame, MAX_DOF};
 use armd::rt_core::ops::{CommitCtx, PlanSlot, ReleaseFixture};
 use armd::rt_core::urgent::StopRequests;
@@ -165,7 +165,7 @@ impl RtJogRig {
         let (mut fx, broker, mut tw, stop) =
             ReleaseFixture::new(inner, BOOT, Capacities::default());
         fx.core.attach_stop_requests(stop.clone());
-        tw.set_jog_fence(fx.core.core.hub().jog_fence().clone());
+        tw.set_jog_gen(fx.core.core.hub().jog_fence().gen_atomic());
         let mut stream = ServoStream::new();
         stream.lease_granted(gen);
         Self {
@@ -194,8 +194,22 @@ impl RtJogRig {
         self.fx.core.core.hub().jog_fence().clone()
     }
 
-    fn jog_snapshot(&self) -> (u64, JogCauseCode) {
-        self.fx.core.core.hub().jog_fence().snapshot()
+    fn jog_snapshot(&mut self) -> (u64, String) {
+        let obs = self.fill_obs(0.0);
+        (obs.jog_gen, obs.jog_cause.code.as_str().to_string())
+    }
+
+    fn request_abort_current(&mut self, armed: u64, class: OffRtAbortClass) -> bool {
+        let _ = self.fx.core.publish_at(0.0, 1, false);
+        let snap = self.fx.core.core.hub().latest().expect("published snapshot");
+        self.fence().request_abort(&snap, self.gen, armed, class)
+    }
+
+    fn advance_via_abort(&mut self, class: OffRtAbortClass) -> u64 {
+        let cur = self.jog_snapshot().0;
+        assert!(self.request_abort_current(cur, class));
+        let _ = self.fx.core.publish_at(0.0, 2, false);
+        self.jog_snapshot().0
     }
 
     fn kin_hash(&self) -> u64 {
@@ -334,7 +348,7 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
             |r: &mut RtJogRig,
              frame: &TargetFrame,
              want_code: &'static str,
-             want_cause: JogCauseCode,
+             want_cause: &'static str,
              expect_action_running: bool| {
                 let (gen_before, _) = r.jog_snapshot();
                 let sg_before = r.stop.current();
@@ -343,8 +357,8 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
                 assert_eq!(err, want_code, "expected RT refusal {want_code}");
                 assert_eq!(
                     r.jog_snapshot(),
-                    (gen_before + 1, want_cause),
-                    "refusal {want_code} must advance jog_gen by 1 with {want_cause:?}"
+                    (gen_before + 1, want_cause.to_string()),
+                    "refusal {want_code} must advance jog_gen by 1 with {want_cause}"
                 );
                 assert_eq!(r.stop.current(), sg_before, "{want_code} must not touch stop_gen");
                 assert_eq!(
@@ -366,62 +380,32 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
         // 1. DEADLINE_EXPIRED
         let armed = r.jog_snapshot().0;
         let expired = r.build_jog_frame(&valid_q, armed, 1, now, now - Duration::from_millis(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &expired,
-            "DEADLINE_EXPIRED",
-            JogCauseCode::DeadlineExpired,
-            true,
-        );
+        check_refusal_keeps_action(&mut r, &expired, "DEADLINE_EXPIRED", "DEADLINE_EXPIRED", true);
 
         // 2. CONFIG_BUSY
         assert!(r.fx.core.core.config_mut().begin_reconcile(ConfigDomain::Workspace, 0));
         let armed = r.jog_snapshot().0;
         let cfg_busy = r.build_jog_frame(&valid_q, armed, 2, now, now + Duration::from_secs(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &cfg_busy,
-            "CONFIG_BUSY",
-            JogCauseCode::ConfigBusy,
-            true,
-        );
+        check_refusal_keeps_action(&mut r, &cfg_busy, "CONFIG_BUSY", "CONFIG_BUSY", true);
         assert!(r.fx.core.core.config_mut().finish_reconcile(ConfigDomain::Workspace));
 
         // 3. MODEL_STALE
         let armed = r.jog_snapshot().0;
         let mut stale = r.build_jog_frame(&valid_q, armed, 3, now, now + Duration::from_secs(1));
         stale.kin_hash ^= 1;
-        check_refusal_keeps_action(
-            &mut r,
-            &stale,
-            "MODEL_STALE",
-            JogCauseCode::ModelStale,
-            true,
-        );
+        check_refusal_keeps_action(&mut r, &stale, "MODEL_STALE", "MODEL_STALE", true);
 
         // 4. CALIBRATION_BUSY
         r.fx.core.calibration_busy = true;
         let armed = r.jog_snapshot().0;
         let cal_busy = r.build_jog_frame(&valid_q, armed, 4, now, now + Duration::from_secs(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &cal_busy,
-            "CALIBRATION_BUSY",
-            JogCauseCode::CalibrationBusy,
-            true,
-        );
+        check_refusal_keeps_action(&mut r, &cal_busy, "CALIBRATION_BUSY", "CALIBRATION_BUSY", true);
         r.fx.core.calibration_busy = false;
 
         // 5. MOTION_BUSY (while quintic trajectory is running)
         let armed = r.jog_snapshot().0;
         let motion_busy = r.build_jog_frame(&valid_q, armed, 5, now, now + Duration::from_secs(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &motion_busy,
-            "MOTION_BUSY",
-            JogCauseCode::MotionBusy,
-            true,
-        );
+        check_refusal_keeps_action(&mut r, &motion_busy, "MOTION_BUSY", "MOTION_BUSY", true);
 
         // Let the active action run to completion cleanly (proving none of the aborts harmed it).
         for _ in 0..40 {
@@ -447,24 +431,12 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
         let armed = r.jog_snapshot().0;
         let oob_q = r.pose_offset(50.0);
         let oob = r.build_jog_frame(&oob_q, armed, 6, now, now + Duration::from_secs(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &oob,
-            "SOFT_LIMIT_EXCEEDED",
-            JogCauseCode::JointLimit,
-            false,
-        );
+        check_refusal_keeps_action(&mut r, &oob, "SOFT_LIMIT_EXCEEDED", "SOFT_LIMIT_EXCEEDED", false);
 
         // 7. WORKSPACE_VIOLATION
         let armed = r.jog_snapshot().0;
         let ws_frame = r.build_jog_frame(&q_mid, armed, 7, now, now + Duration::from_secs(1));
-        check_refusal_keeps_action(
-            &mut r,
-            &ws_frame,
-            "WORKSPACE_VIOLATION",
-            JogCauseCode::WorkspaceViolation,
-            false,
-        );
+        check_refusal_keeps_action(&mut r, &ws_frame, "WORKSPACE_VIOLATION", "WORKSPACE_VIOLATION", false);
     }
 
     // --- Part B1: MOTION_TIMEOUT and DIRTY_JUMP releases ---
@@ -483,7 +455,7 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
         assert!(r.fx.core.servo_target.is_some());
         r.fx.core.tick_control(0.02);
         assert!(r.fx.core.servo_target.is_none());
-        assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::MotionTimeout));
+        assert_eq!(r.jog_snapshot(), (armed + 1, "MOTION_TIMEOUT".to_string()));
         assert_eq!(r.stop.current(), 0);
         assert_eq!(r.stop.applied(), 0);
 
@@ -497,7 +469,7 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
         r.fx.core.servo_target.as_mut().unwrap()[0] = r.fx.core.commanded_positions[0] + 0.45;
         r.fx.core.tick_control(0.02);
         assert!(r.fx.core.servo_target.is_none());
-        assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::DirtyJump));
+        assert_eq!(r.jog_snapshot(), (armed + 1, "DIRTY_JUMP".to_string()));
         assert_eq!(r.stop.current(), 0);
         assert_eq!(r.stop.applied(), 0);
     }
@@ -530,7 +502,7 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
             r.fx.core.motion_limit.as_ref().map(|m| m.reason),
             Some(MotionLimitReason::Blocked)
         );
-        assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::BlockedHold));
+        assert_eq!(r.jog_snapshot(), (armed + 1, "BLOCKED_HOLD".to_string()));
         assert_eq!(r.stop.current(), 0);
         assert_eq!(r.stop.applied(), 0);
     }
@@ -581,7 +553,7 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
             r.fx.core.motion_limit.as_ref().map(|m| m.reason),
             Some(MotionLimitReason::Workspace)
         );
-        assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::KeepoutHold));
+        assert_eq!(r.jog_snapshot(), (armed + 1, "KEEPOUT_HOLD".to_string()));
         assert_eq!(r.stop.current(), 0);
         assert_eq!(r.stop.applied(), 0);
     }
@@ -628,42 +600,23 @@ fn t4_rt_refusals_and_releases_advance_jog_gen_only_and_keep_hold_and_actions() 
             r.fx.core.motion_limit.as_ref().map(|m| m.reason),
             Some(MotionLimitReason::Power)
         );
-        assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::StaticLoadHold));
+        assert_eq!(r.jog_snapshot(), (armed + 1, "STATIC_LOAD_HOLD".to_string()));
         assert_eq!(r.stop.current(), 0);
         assert_eq!(r.stop.applied(), 0);
     }
 }
 
 /// T5:
-/// - Property test (>= 500 deterministic seeded steps): `jog_abort(a, code)` with `a != current`
-///   NEVER changes `jog_gen` or `jog_cause`.
-/// - Interleaved with Stop + re-arm at `new_armed`: late `jog_abort(old_armed, ...)` does NOT
+/// - Property test (>= 500 deterministic seeded steps): off-RT `request_abort` with mismatched
+///   `armed` or mismatched `lease` NEVER changes `jog_gen` or `jog_cause` across RT reads.
+/// - Interleaved with Stop + re-arm at `new_armed`: late `request_abort(old_armed, ...)` does NOT
 ///   disturb `jog_gen == new_armed`, and the re-armed gesture's frames continue to be consumed
 ///   and stepped.
 #[test]
 fn t5_jog_abort_property_and_interleaved_stop_rearm() {
-    // Part A: 600-step deterministic seeded property test on `JogFence`.
-    let fence = JogFence::new();
-    let codes = [
-        JogCauseCode::Stop,
-        JogCauseCode::Epoch,
-        JogCauseCode::Lease,
-        JogCauseCode::MotionTimeout,
-        JogCauseCode::DirtyJump,
-        JogCauseCode::BlockedHold,
-        JogCauseCode::KeepoutHold,
-        JogCauseCode::StaticLoadHold,
-        JogCauseCode::Superseded,
-        JogCauseCode::ModelStale,
-        JogCauseCode::BacklogFull,
-        JogCauseCode::InvalidJog,
-        JogCauseCode::MotionBusy,
-        JogCauseCode::ConfigBusy,
-        JogCauseCode::DeadlineExpired,
-        JogCauseCode::JointLimit,
-        JogCauseCode::WorkspaceViolation,
-        JogCauseCode::JogEnded,
-    ];
+    // Part A: 600-step deterministic seeded property test on RT owner + `JogFence::request_abort`.
+    let mut prop = RtJogRig::default_dm();
+    let _ = prop.fx.core.publish_at(0.0, 1, false);
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_rand = || {
         seed ^= seed << 13;
@@ -677,37 +630,47 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     let mut advances = 0usize;
 
     for step in 0..600usize {
-        let before = fence.snapshot();
+        let before = prop.jog_snapshot();
         let cur = before.0;
         let r = next_rand();
-        let code = codes[(r as usize) % codes.len()];
+        let class = OffRtAbortClass::ALL[(r as usize) % OffRtAbortClass::ALL.len()];
+        let snap = prop.fx.core.core.hub().latest().unwrap();
+        assert_eq!(snap.obs.jog_gen, cur);
         match step % 5 {
             0..=2 => {
-                // Non-matching `a != cur`: 0, older, future, out-of-range high bits, u64::MAX.
                 let bad_a = match (r >> 8) % 5 {
                     0 => 0,
                     1 => cur.saturating_sub(1),
                     2 => cur + 1 + ((r >> 16) % 7),
-                    3 => (1u64 << 56) | cur,
+                    3 => (1u64 << 32) | cur,
                     _ => u64::MAX,
                 };
                 assert_ne!(bad_a, cur);
-                assert_eq!(fence.abort(bad_a, code), Err(cur));
+                assert!(!prop.fence().request_abort(&snap, prop.gen, bad_a, class));
+                // Also mismatched / aliased lease with matching `cur` must be a no-op.
+                let bad_lease = if (r & 1) == 0 { 0 } else { prop.gen ^ (1u64 << 26) };
+                assert!(!prop.fence().request_abort(&snap, bad_lease, cur, class));
+                let _ = prop.fx.core.publish_at(step as f64 * 0.02, step as u64 + 2, false);
                 assert_eq!(
-                    fence.snapshot(),
+                    prop.jog_snapshot(),
                     before,
-                    "step {step}: abort({bad_a}) mutated fence from {before:?}"
+                    "step {step}: non-matching request_abort mutated jog state from {before:?}"
                 );
                 non_matching_aborts += 1;
             }
             3 => {
-                assert_eq!(fence.abort(cur, code), Ok(cur + 1));
-                assert_eq!(fence.snapshot(), (cur + 1, code));
+                assert!(prop.fence().request_abort(&snap, prop.gen, cur, class));
+                let _ = prop.fx.core.publish_at(step as f64 * 0.02, step as u64 + 2, false);
+                assert_eq!(prop.jog_snapshot(), (cur + 1, class.as_str().to_string()));
                 matching_aborts += 1;
             }
             _ => {
-                assert_eq!(fence.advance(code), cur + 1);
-                assert_eq!(fence.snapshot(), (cur + 1, code));
+                // RT owner-side advance via urgent Stop.
+                let next_sg = prop.stop.request();
+                let rep = prop.fx.step();
+                assert!(rep.stopped);
+                assert_eq!(prop.stop.applied(), next_sg);
+                assert_eq!(prop.jog_snapshot(), (cur + 1, "STOPPED".to_string()));
                 advances += 1;
             }
         }
@@ -717,6 +680,8 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     // Part B: Interleaved with Stop + re-arm on full RT rig.
     let mut r = RtJogRig::default_dm();
     let old_armed = r.jog_snapshot().0;
+    let _ = r.fx.core.publish_at(0.0, 1, false);
+    let snap_old = r.fx.core.core.hub().latest().unwrap();
     let now = r.fx.now();
     let q1 = r.pose_offset(0.03);
     let f1 = r.build_jog_frame(&q1, old_armed, 1, now, now + Duration::from_secs(1));
@@ -732,7 +697,7 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     assert_eq!(r.stop.applied(), 1);
     let (new_armed, new_cause) = r.jog_snapshot();
     assert!(new_armed > old_armed);
-    assert_eq!(new_cause, JogCauseCode::Stop);
+    assert_eq!(new_cause.as_str(), "STOPPED");
 
     // Re-arm gesture 2 at `new_armed` with `stop_generation == 1`.
     let now = r.fx.now();
@@ -743,13 +708,13 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     let obs2 = r.fill_obs(0.04);
     assert_eq!(obs2.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((new_armed, 1)));
 
-    // Late aborts from `old_armed` (both direct and via stale RT consumption refusal) MUST NOT
-    // disturb `jog_gen == new_armed` or `jog_cause`.
-    assert_eq!(r.fence().abort(old_armed, JogCauseCode::BacklogFull), Err(new_armed));
-    assert_eq!(r.fence().abort(old_armed, JogCauseCode::ModelStale), Err(new_armed));
+    // Late aborts from `old_armed` (both against stale snapshot, current snapshot, and stale RT
+    // consumption refusal) MUST NOT disturb `jog_gen == new_armed` or `jog_cause`.
+    let _ = r.fence().request_abort(&snap_old, r.gen, old_armed, OffRtAbortClass::BacklogFull);
+    assert!(!r.request_abort_current(old_armed, OffRtAbortClass::IngressRefused));
     let stale_frame = r.build_jog_frame(&q1, old_armed, 99, now, now + Duration::from_secs(1));
     assert_eq!(r.consume_at(&stale_frame, now), Err("JOG_ENDED"));
-    assert_eq!(r.jog_snapshot(), (new_armed, JogCauseCode::Stop));
+    assert_eq!(r.jog_snapshot(), (new_armed, "STOPPED".to_string()));
 
     // Re-armed gesture's next frame continues to be consumed and stepped cleanly.
     let q3 = r.pose_offset(0.09);
@@ -766,10 +731,11 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     );
 }
 
-/// T6: Off-RT `stops.request()` pending BEFORE RT applies the stop:
+/// T6 (Spec F §6.4): Off-RT `stops.request()` pending BEFORE RT applies the stop:
 /// - Observation `stop_generation` still reports `stops.applied()` (0).
-/// - A jog frame carrying `stop_generation = 0` is refused `STOPPED` at RT consumption
-///   (`CommitCtx.stop_generation == stops.current() == 1`) BEFORE RT applies the stop.
+/// - On the next RT release checkpoint (`BeforeTarget`), RT applies the pending stop (`applied == 1`,
+///   `jog_gen` advances `"STOPPED"`) and refuses the in-flight jog frame carrying `stop_generation = 0`
+///   at RT consumption with `STOPPED`, installing nothing.
 #[test]
 fn t6_pending_off_rt_stop_request_refuses_frames_before_rt_applies() {
     let mut r = RtJogRig::default_dm();
@@ -781,9 +747,10 @@ fn t6_pending_off_rt_stop_request_refuses_frames_before_rt_applies() {
     let armed = r.jog_snapshot().0;
     let now = r.fx.now();
     let q = r.pose_offset(0.04);
-    // Frame built with `stop_generation == 0` BEFORE the off-RT stop request.
+    // Frame built with `stop_generation == 0` BEFORE the off-RT stop request and queued in mailbox.
     let frame = r.build_jog_frame(&q, armed, 1, now, now + Duration::from_secs(1));
     assert_eq!(frame.authority.stop_generation, 0);
+    assert_eq!(r.port.writer_mut().submit(frame), Submitted::Accepted);
 
     // Off-RT stop request advances `stops.current()` to 1 while `stops.applied()` stays 0.
     assert_eq!(r.stop.request(), 1);
@@ -797,13 +764,14 @@ fn t6_pending_off_rt_stop_request_refuses_frames_before_rt_applies() {
         "observation stop_generation must report stops.applied() while stop is pending"
     );
 
-    // RT consumption sees `CommitCtx.stop_generation == stops.current() == 1` and refuses STOPPED
-    // BEFORE RT calls `apply_pending_stop`.
-    let err = r.consume_at(&frame, now).unwrap_err();
-    assert_eq!(err, "STOPPED");
-    assert_eq!(r.stop.applied(), 0, "stop was not applied yet");
+    // On the next RT release, `checkpoint` applies the pending stop and builds `CommitCtx` from
+    // that single loaded stop_generation, refusing the queued frame `STOPPED` with nothing installed.
+    let rep = r.fx.step();
+    assert!(rep.stopped);
+    assert_eq!(rep.target, Some((frame.seq, Err("STOPPED"))));
+    assert_eq!(r.stop.applied(), 1, "pending stop applied in the same checkpoint");
     assert!(r.fx.core.servo_target.is_none());
-    assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::Stop));
+    assert_eq!(r.jog_snapshot(), (armed + 1, "STOPPED".to_string()));
 }
 
 /// T10: Serialized `ArmObservation` wire format & `jog_echo` semantics:
@@ -920,7 +888,7 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
     );
 
     // (d) First frame dropped (seq 1 never delivered), then seq 2 consumed & stepped -> driven_seq == 2.
-    let armed_drop_first = r.fence().advance(JogCauseCode::Stop);
+    let armed_drop_first = r.advance_via_abort(OffRtAbortClass::BacklogFull);
     r.fx.core.tick_control(0.02); // release prior retained target
     let q_seq2 = r.pose_offset(0.01);
     let f_seq2 =
@@ -933,7 +901,7 @@ fn t10_serialized_observation_jog_echo_lead_cap_zero_change_drop_and_no_echo() {
     assert_eq!(v_seq2["jog_echo"]["driven_seq"].as_u64(), Some(2));
 
     // (e) None echoed (frames dropped before RT): `jog_echo` never appears for `armed_none`.
-    let armed_none = r.fence().advance(JogCauseCode::Stop);
+    let armed_none = r.advance_via_abort(OffRtAbortClass::BacklogFull);
     for step in 0..5 {
         r.fx.core.tick_control(0.02);
         let obs_none = r.fill_obs(0.10 + 0.02 * step as f64);
@@ -1009,7 +977,7 @@ fn t14_inactivity_deadline_cap_with_injected_delay_and_dropped_frames() {
         r.fx.core.servo_target.is_none(),
         "retained jog target must release once past capped deadline (frame.deadline + 200ms)"
     );
-    assert_eq!(r.jog_snapshot(), (armed + 1, JogCauseCode::MotionTimeout));
+    assert_eq!(r.jog_snapshot(), (armed + 1, "MOTION_TIMEOUT".to_string()));
     assert_eq!(r.stop.current(), 0);
     assert_eq!(r.stop.applied(), 0);
 
@@ -1023,7 +991,7 @@ fn t14_inactivity_deadline_cap_with_injected_delay_and_dropped_frames() {
     assert_eq!(r.consume_at(&f2, ctx2), Ok(()));
     r.fx.core.tick_control(0.02);
     assert!(r.fx.core.servo_target.is_none());
-    assert_eq!(r.jog_snapshot(), (armed2 + 1, JogCauseCode::MotionTimeout));
+    assert_eq!(r.jog_snapshot(), (armed2 + 1, "MOTION_TIMEOUT".to_string()));
 }
 
 /// T15: Mailbox replacement invariant (§2.1):
@@ -1106,7 +1074,7 @@ fn t15_mailbox_coalesce_busy_stale_replace_and_non_jog_supersede() {
     let q3 = r.pose_offset(0.07);
     let stale_a = r.build_jog_frame(&q3, armed, 3, now, now + Duration::from_secs(1));
     assert_eq!(r.port.writer_mut().submit(stale_a), Submitted::Accepted);
-    let armed_next = r.fence().advance(JogCauseCode::ModelStale);
+    let armed_next = r.advance_via_abort(OffRtAbortClass::IngressRefused);
     assert_eq!(armed_next, armed + 1);
 
     let non_jog_replace = TargetFrame {
@@ -1162,10 +1130,22 @@ fn t15_mailbox_coalesce_busy_stale_replace_and_non_jog_supersede() {
     assert!(matches!(r.fx.step().target, Some((_, Ok(())))));
     assert_eq!(
         r.jog_snapshot(),
-        (armed_cur + 1, JogCauseCode::Superseded),
+        (armed_cur + 1, "SUPERSEDED".to_string()),
         "non-jog servo target over retained jog target must advance jog_gen with SUPERSEDED"
     );
     assert_eq!(r.stop.current(), 0);
+
+    // Spec F §6.3: releasing a non-jog target (or when no current-gen jog target is held)
+    // MUST NOT advance `jog_gen`.
+    let armed_non_jog = r.jog_snapshot().0;
+    assert!(r.fx.core.servo_target.is_some());
+    r.fx.core.stop_motion();
+    assert!(r.fx.core.servo_target.is_none());
+    assert_eq!(
+        r.jog_snapshot().0,
+        armed_non_jog,
+        "releasing a non-jog target must not advance jog_gen"
+    );
 
     // Subsequent jog frame naming the old `armed_cur` is refused `JOG_ENDED`.
     let stale_jog = r.build_jog_frame(&q_jog, armed_cur, 2, now, now + Duration::from_secs(1));
@@ -1216,9 +1196,10 @@ fn aborted_jog_gripper_target_is_fenced_before_tick_gripper_stall() {
         "armed jog gripper ramp must regulate jaw before abort"
     );
 
-    // Abort the jog gesture; on the very next tick, `fence_jog_targets_rt()` runs BEFORE
-    // `tick_gripper_stall`, so `gripper_stream_target` is cleared and the jaw moves 0 rad.
-    assert_eq!(r.fence().abort(armed, JogCauseCode::Stop), Ok(armed + 1));
+    // Abort the jog gesture via off-RT `request_abort`; on the very next tick,
+    // `fence_jog_targets_rt()` -> `jog_gen_now()` runs BEFORE `tick_gripper_stall`,
+    // so `gripper_stream_target` is cleared and the jaw moves 0 rad.
+    assert!(r.request_abort_current(armed, OffRtAbortClass::BacklogFull));
     r.fx.core.tick_control(0.02);
     assert!(
         r.fx.core.gripper_stream_target.is_none(),
@@ -1275,7 +1256,7 @@ fn settled_zero_change_jog_still_times_out_after_capped_inactivity_deadline() {
     r.fx.core.tick_control(0.02);
     assert_eq!(
         r.jog_snapshot(),
-        (armed + 1, JogCauseCode::MotionTimeout),
+        (armed + 1, "MOTION_TIMEOUT".to_string()),
         "settled zero-change jog must still time out past gesture inactivity deadline"
     );
 }
@@ -1600,33 +1581,33 @@ fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
     );
     let _ = r.fx.step();
 
-    // Major 8: unconsumed `jog_seq = 2` rejects `jog_seq = 1` and duplicate `jog_seq = 2`
-    // via `TargetWriter::submit`, leaving `jog_seq = 2` intact and consumed.
+    // Spec F §2 / Spec C §2 (T15): mailbox no longer enforces `jog_seq` ordering; instead RT
+    // consumption enforces strict monotonicity above `installed_seq` (`install(9) -> consume(8)`
+    // is refused `INVALID_JOG`, advances `jog_gen`, installs no target, and keeps `driven_seq == 9`).
     r.next_seq = r.port.last_seq() + 10;
-    let f2 = r.build_jog_frame(&q2, armed, 2, now, now + Duration::from_secs(1));
-    let f1 = r.build_jog_frame(&q1, armed, 1, now, now + Duration::from_secs(1));
-    let f2_dup = r.build_jog_frame(&q1, armed, 2, now, now + Duration::from_secs(1));
-    assert_eq!(r.port.writer_mut().submit(f2), Submitted::Accepted);
-    assert_eq!(
-        r.port.writer_mut().submit(f1),
-        Submitted::Busy,
-        "older jog_seq = 1 must not overwrite unconsumed jog_seq = 2"
-    );
-    assert_eq!(
-        r.port.writer_mut().submit(f2_dup),
-        Submitted::Busy,
-        "duplicate jog_seq = 2 must not overwrite unconsumed jog_seq = 2"
-    );
-    let rep = r.fx.step();
-    assert_eq!(rep.target, Some((f2.seq, Ok(()))));
+    let f9 = r.build_jog_frame(&q2, armed, 9, now, now + Duration::from_secs(1));
+    assert_eq!(r.port.writer_mut().submit(f9), Submitted::Accepted);
+    let rep9 = r.fx.step();
+    assert_eq!(rep9.target, Some((f9.seq, Ok(()))));
     assert_eq!(
         r.fill_obs(0.02).jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 2))
+        Some((armed, 9))
+    );
+    let now2 = r.fx.now();
+    let f8 = r.build_jog_frame(&q1, armed, 8, now2, now2 + Duration::from_secs(1));
+    assert_eq!(r.port.writer_mut().submit(f8), Submitted::Accepted);
+    let rep8 = r.fx.step();
+    assert_eq!(rep8.target, Some((f8.seq, Err("INVALID_JOG"))));
+    assert!(r.fx.core.servo_target.is_none());
+    assert_eq!(r.jog_snapshot(), (armed + 1, "INVALID_JOG".to_string()));
+    assert_eq!(
+        r.fill_obs(0.04).jog_echo.map(|e| (e.armed, e.driven_seq)),
+        Some((armed, 9))
     );
 
     // Un-leased caller (`lease_generation == 0`) cannot abort an active lease holder's `jog_gen`.
     let armed_active = r.jog_snapshot().0;
-    assert_eq!(r.fence().active_lease(), r.gen);
+    assert_eq!(r.fx.core.current_active_lease_gen(), r.gen);
     let mut unleased_stream = ServoStream::new();
     let unleased_msg = ServoMessage {
         sequence_id: None, // forces immediate `missing_sequence_id` refusal

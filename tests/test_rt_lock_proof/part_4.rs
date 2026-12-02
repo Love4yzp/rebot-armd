@@ -282,13 +282,14 @@ fn rt_executor_torque_shadow_on_zero_locks_and_diagnostics_readable() {
 }
 
 /// Jog-fence lock proof:
-/// 1. Under `ControlThreadGuard` + `ReleaseGuard` on an exclusive RT owner, `JogFence`
-///    consumption (accept, `JOG_ENDED`, `MODEL_STALE`, `STOPPED`, non-jog supersede), stepping
-///    (`jog_echo`), releases (`jog_ended`, `MOTION_TIMEOUT`, `DIRTY_JUMP`), and `fill_observation`
-///    touch zero `RtGuardedMutex` / `RtGuardedRwLock` locks.
+/// 1. Under `ControlThreadGuard` + `ReleaseGuard` on an exclusive RT owner, the r3 RT paths
+///    (`jog_gen_now`, `jog_admit`, `bump_jog_gen_rt`, `matching_abort_class_rt`, `publish_rt`),
+///    consumption (accept, `JOG_ENDED`, `MODEL_STALE`, `STOPPED`, `INVALID_JOG`, non-jog supersede),
+///    stepping (`jog_echo`), releases (`jog_ended`, `MOTION_TIMEOUT`, `DIRTY_JUMP`), and
+///    `fill_observation` touch zero `RtGuardedMutex` / `RtGuardedRwLock` locks.
 /// 2. On the live `armd-control` RT executor (`DamiaoArmDriver<FakeBus>`) while the detached
 ///    legacy `SupervisorLock` writer is held on another OS thread throughout, streaming jog frames,
-///    off-RT `jog_fence().abort()`, timeout release, and Stop perform strictly ZERO
+///    off-RT `jog_fence().request_abort()`, timeout release, and Stop perform strictly ZERO
 ///    `SupervisorLock` / `RtGuarded*` lock attempts while updating `jog_gen`, `jog_cause`,
 ///    `jog_echo`, and `stop_generation` live.
 #[test]
@@ -296,7 +297,7 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
     use armd::model::ArmObservation;
     use armd::rt_core::broker::BootId;
     use armd::rt_core::ids::ArmId;
-    use armd::rt_core::jog_fence::JogCauseCode;
+    use armd::rt_core::jog_fence::OffRtAbortClass;
     use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetFrame, MAX_DOF};
     use armd::rt_core::ops::CommitCtx;
     use armd::supervisor::targets::servo_stream;
@@ -375,20 +376,41 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                 jog_seq: jseq,
             };
 
+            // Publish one coherent snapshot and queue an off-RT `request_abort` BEFORE entering
+            // the zero-lock RT window so `jog_gen_now` -> `matching_abort_class_rt` ->
+            // `bump_jog_gen_rt` -> `publish_rt` all run under `ControlThreadGuard` + `ReleaseGuard`.
+            let _ = inner.publish_at(0.0, 1, false);
+            let snap_before_rt = inner.core.hub().latest().unwrap();
+            let a_abort = snap_before_rt.obs.jog_gen;
+            assert!(fence.request_abort(&snap_before_rt, gen, a_abort, OffRtAbortClass::BacklogFull));
+
             let _rt_thread = ControlThreadGuard::enter();
             let _release = ReleaseGuard::enter();
             let ctx0 = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 0 };
 
-            let a0 = fence.current();
-            assert!(inner.consume_target_frame_with_validity(&mk(1, hash, a0, 1, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            // `jog_gen_now` observes off-RT `request_abort` via `matching_abort_class_rt` -> `bump_jog_gen_rt` -> `publish_rt`
+            inner.tick_control(0.02);
+            inner.fill_observation(0.01, &mut obs);
+            let a0 = a_abort + 1;
+            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a0, "BACKLOG_FULL"));
+            assert_eq!(fence.current(), a0);
+
+            assert!(inner.consume_target_frame_with_validity(&mk(1, hash, a0, 2, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
             inner.tick_control(0.02);
             inner.fill_observation(0.02, &mut obs);
-            assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((a0, 1)));
+            assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((a0, 2)));
 
-            assert_eq!(inner.consume_target_frame_with_validity(&mk(2, hash, a0 + 99, 2, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "JOG_ENDED");
-            assert_eq!(inner.consume_target_frame_with_validity(&mk(3, hash ^ 1, a0, 3, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "MODEL_STALE");
+            // `jog_admit` seq-regression refusal (`INVALID_JOG`, advancing a0 -> a0 + 1)
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(2, hash, a0, 1, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "INVALID_JOG");
+            inner.fill_observation(0.025, &mut obs);
+            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a0 + 1, "INVALID_JOG"));
+
+            // `jog_admit` stale armed (`JOG_ENDED`), `MODEL_STALE`, `STOPPED`
+            let a_ms = fence.current();
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(3, hash, a_ms + 99, 2, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "JOG_ENDED");
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(4, hash ^ 1, a_ms, 3, 0, dl), PolicyValidityBounds::default(), &ctx0).unwrap_err().code, "MODEL_STALE");
             let ctx1 = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 1 };
-            assert_eq!(inner.consume_target_frame_with_validity(&mk(4, hash, a0 + 1, 4, 0, dl), PolicyValidityBounds::default(), &ctx1).unwrap_err().code, "STOPPED");
+            assert_eq!(inner.consume_target_frame_with_validity(&mk(5, hash, a_ms + 1, 4, 0, dl), PolicyValidityBounds::default(), &ctx1).unwrap_err().code, "STOPPED");
 
             // jog_ended release
             inner.tick_control(0.02);
@@ -396,22 +418,23 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
 
             // non-jog supersede
             let a1 = fence.current();
-            assert!(inner.consume_target_frame_with_validity(&mk(5, hash, a1, 5, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
-            assert!(inner.consume_target_frame_with_validity(&mk(6, 0, 0, 0, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
-            assert_eq!(fence.snapshot(), (a1 + 1, JogCauseCode::Superseded));
+            assert!(inner.consume_target_frame_with_validity(&mk(6, hash, a1, 5, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            assert!(inner.consume_target_frame_with_validity(&mk(7, 0, 0, 0, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            inner.fill_observation(0.036, &mut obs);
+            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a1 + 1, "SUPERSEDED"));
 
             // timeout release + dirty-jump release + observation fill
             let a2 = fence.current();
             let ctx_past = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now: now - Duration::from_millis(215), stop_generation: 0 };
-            assert!(inner.consume_target_frame_with_validity(&mk(7, hash, a2, 6, 0, ctx_past.now + Duration::from_millis(5)), PolicyValidityBounds::default(), &ctx_past).is_ok());
+            assert!(inner.consume_target_frame_with_validity(&mk(8, hash, a2, 6, 0, ctx_past.now + Duration::from_millis(5)), PolicyValidityBounds::default(), &ctx_past).is_ok());
             inner.tick_control(0.02);
-            assert_eq!(fence.snapshot(), (a2 + 1, JogCauseCode::MotionTimeout));
+            inner.fill_observation(0.038, &mut obs);
+            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a2 + 1, "MOTION_TIMEOUT"));
 
             let a3 = fence.current();
-            assert!(inner.consume_target_frame_with_validity(&mk(8, hash, a3, 7, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
+            assert!(inner.consume_target_frame_with_validity(&mk(9, hash, a3, 7, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
             inner.servo_target.as_mut().unwrap()[0] = inner.commanded_positions[0] + 0.45;
             inner.tick_control(0.02);
-            assert_eq!(fence.snapshot(), (a3 + 1, JogCauseCode::DirtyJump));
             inner.fill_observation(0.04, &mut obs);
             assert_eq!(obs.jog_gen, a3 + 1);
             assert_eq!(obs.jog_cause.code.as_str(), "DIRTY_JUMP");
@@ -549,11 +572,14 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                 })
             });
 
-            // Off-RT jog abort releases retained target without touching SupervisorLock.
-            assert_eq!(
-                sup.hub().jog_fence().abort(armed0, JogCauseCode::BacklogFull),
-                Ok(armed0 + 1)
-            );
+            // Off-RT jog abort request releases retained target on next RT read without touching SupervisorLock.
+            let snap_live = sup.hub().latest().unwrap();
+            assert!(sup.hub().jog_fence().request_abort(
+                &snap_live,
+                lease_gen,
+                armed0,
+                OffRtAbortClass::BacklogFull,
+            ));
             wait_until_deadline(deadline, "RT publishes aborted jog_gen", || {
                 sup.hub().latest().is_some_and(|s| {
                     s.obs.jog_gen == armed0 + 1 && s.obs.jog_cause.code.as_str() == "BACKLOG_FULL"

@@ -323,6 +323,8 @@ impl SupervisorInner {
         let _ = self.flush_published_session_terminals();
         let publish_only_us = crate::diagnostics::tick::us(publish_start.elapsed());
         self.last_publish_only_us = publish_only_us;
+        #[cfg(any(test, feature = "testing"))]
+        self.assert_jog_key_synced_at(pub_now);
         TickPublished {
             kept,
             body_end,

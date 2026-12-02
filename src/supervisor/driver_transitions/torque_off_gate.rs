@@ -526,8 +526,7 @@ impl SupervisorInner {
             stop_gen: s.stop_gen,
         };
         let (was_torqued, prev_gripper_cmd, mit_qualified) = this.enable_prepare_rt(Some(authority))?;
-        let _ = now;
-        match this.start_enable_reducer(
+        let res = match this.start_enable_reducer(
             EnableOrigin::BrokerTransition,
             was_torqued,
             prev_gripper_cmd,
@@ -538,7 +537,9 @@ impl SupervisorInner {
             EnableStepOutcome::Armed(_) => Ok(()),
             EnableStepOutcome::Failed { rt_code, .. } => Err(rt_code),
             EnableStepOutcome::Pending { .. } => Err("INTERNAL"),
-        }
+        };
+        let _ = this.jog_gen_now_at(now);
+        res
     }
 
     /// Driverless immediate torque-disable on RT (zero-alloc, exempt from `Admitted`).
@@ -564,7 +565,9 @@ impl SupervisorInner {
                 });
         }
         self.disable_accepted();
-        self.torque_off_finish_rt()
+        let res = self.torque_off_finish_rt();
+        let _ = self.jog_gen_now_at(now);
+        res
     }
 
     pub(in crate::supervisor) fn begin_enable_torque_transition_inner(

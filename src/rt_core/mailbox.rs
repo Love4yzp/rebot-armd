@@ -321,12 +321,6 @@ impl TargetWriter {
         self.jog_gen = gen;
     }
 
-    /// Test-only compatibility shim attaching via `JogFence::gen_atomic`.
-    #[cfg(any(test, feature = "testing"))]
-    pub fn set_jog_fence(&mut self, fence: super::jog_fence::JogFence) {
-        self.set_jog_gen(fence.gen_atomic());
-    }
-
     /// Current published `jog_gen` observed by this writer (read-only).
     #[inline]
     pub fn jog_gen_current(&self) -> u64 {

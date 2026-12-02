@@ -299,5 +299,7 @@ impl SupervisorInner {
         self.reconcile_action(settle_dt, settle_accepted, tick_now);
         self.expire_motion_limit();
         let _ = self.jog_gen_now_at(tick_now);
+        #[cfg(any(test, feature = "testing"))]
+        self.assert_jog_key_synced_at(tick_now);
     }
 }
