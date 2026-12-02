@@ -517,16 +517,14 @@ async fn stale_armed_does_not_advance_shared_stream_sequence() {
         "active frame sequence_id=101 must install with driven_seq == 2"
     );
 
-    // 4. Also verify stale frames with malformed positions (empty array + non-numeric array)
-    // return tagged JOG_ENDED and do NOT advance the shared stream sequence watermark.
+    // 4. Under r5 P1+P2, stale frames with malformed positions (empty array + non-numeric array)
+    // return tagged malformed-positions rejections directly without advancing `last_sequence`, and
+    // `request_abort(lease, gen_g - 1, ...)` does NOT abort live `gen_g`.
     let msg_stale_empty = rig.build_jog_with_positions(json!([]), gen_g - 1, 2, stop_g, 103);
     let rej_stale_empty = ws_reply(&mut rig.ws, msg_stale_empty, &["servo_reject"]).await;
     assert_eq!(
-        (
-            rej_stale_empty["code"].as_str(),
-            rej_stale_empty["reason"].as_str()
-        ),
-        (Some("JOG_ENDED"), Some("jog_ended")),
+        rej_stale_empty["code"].as_str(),
+        Some("SAFETY_ERROR"),
         "{rej_stale_empty}"
     );
     assert_eq!(
@@ -538,11 +536,8 @@ async fn stale_armed_does_not_advance_shared_stream_sequence() {
     let msg_stale_bad = rig.build_jog_with_positions(json!(["bad"]), gen_g - 1, 3, stop_g, 104);
     let rej_stale_bad = ws_reply(&mut rig.ws, msg_stale_bad, &["servo_reject"]).await;
     assert_eq!(
-        (
-            rej_stale_bad["code"].as_str(),
-            rej_stale_bad["reason"].as_str()
-        ),
-        (Some("JOG_ENDED"), Some("jog_ended")),
+        rej_stale_bad["code"].as_str(),
+        Some("SAFETY_ERROR"),
         "{rej_stale_bad}"
     );
     assert_eq!(

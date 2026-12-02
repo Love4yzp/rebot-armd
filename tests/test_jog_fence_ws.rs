@@ -389,9 +389,12 @@ async fn t2_forced_backlog_full_aborts_jog_without_stop_and_releases_retained_ta
     rig.shutdown().await;
 }
 
-/// T3: Every ingress refusal of a jog frame advances `jog_gen` ONLY (`stop_generation` unchanged),
-/// tags reply with `jog: { armed, seq }`, causes an already-submitted sibling to be refused
-/// `JOG_ENDED` at RT consumption, AND does NOT cancel non-jog commands admitted before/during.
+/// T3: Frame-intrinsic ingress refusals advance `jog_gen` ONLY (`INGRESS_REFUSED`, `stop_generation`
+/// unchanged), tag replies with `jog: { armed, seq }`, cause an already-submitted sibling to be
+/// refused `JOG_ENDED`, and do NOT cancel non-jog commands (including lease-renewing heartbeats)
+/// admitted before/during. Meanwhile, RT owns `MODEL_STALE` and `CALIBRATION_BUSY` (distinct RT
+/// causes + single `jog_gen` advance + target release), and strict jog frames ignore wire
+/// `sequence_id` (missing, duplicate, and large IDs all install cleanly).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_succeeds() {
     let delay = Arc::new(Mutex::new(None));
@@ -402,41 +405,117 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
     )
     .await;
 
-    // Seed an initial valid `sequence_id` so repeat triggers `invalid_sequence_id`.
+    // Seed an ordinary (non-jog) servo watermark at sequence_id = 200.
     let s_init = rig.latest();
     let q_init = s_init.obs.commanded_positions.clone();
-    rig.send_jog(&q_init, s_init.obs.jog_gen, 1, s_init.obs.stop_generation).await;
-    wait_snap(&rig.sup, Duration::from_secs(2), |s| s.obs.jog_echo.is_some_and(|e| e.driven_seq == 1)).await;
+    send(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": rig.gen, "epoch_id": s_init.obs.epoch_id,
+            "sequence_id": 200, "positions": q_init,
+        }),
+    )
+    .await;
+    let stray_seed = next_reply_within(&mut rig.ws, &["servo_reject", "lease_lost", "epoch_sync"], Duration::from_millis(60)).await;
+    assert!(stray_seed.is_none(), "ordinary seed frame must succeed: {stray_seed:?}");
 
+    // 1. Strict jog frames ignore wire `sequence_id`: missing, duplicate (200), and large (50_000)
+    //    all install cleanly on one live gesture without advancing or breaking the gesture.
+    {
+        let s = rig.latest();
+        let (armed, sg, ep) = (s.obs.jog_gen, s.obs.stop_generation, s.obs.epoch_id);
+        for (jseq, wire_seq, dq, label) in [
+            (1u32, None, 0.02f32, "missing sequence_id"),
+            (2, Some(200u64), 0.04, "duplicate sequence_id=200"),
+            (3, Some(50_000u64), 0.06, "large sequence_id=50_000"),
+        ] {
+            let q = rig.pose_offset(dq);
+            let mut msg = json!({
+                "type": "servo", "generation": rig.gen, "epoch_id": ep,
+                "model_rev": rig.model_rev,
+                "jog": { "armed": armed, "stop_generation": sg, "seq": jseq },
+                "positions": q,
+            });
+            if let Some(seq) = wire_seq {
+                msg["sequence_id"] = json!(seq);
+            }
+            send(&mut rig.ws, msg).await;
+            let sn = wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+                sn.obs.jog_echo.is_some_and(|e| {
+                    e.lease_generation == rig.gen && e.armed == armed && e.driven_seq == jseq
+                }) || sn.obs.jog_gen > armed
+            })
+            .await;
+            let stray = next_reply_within(&mut rig.ws, &["servo_reject", "lease_lost", "epoch_sync"], Duration::from_millis(40)).await;
+            assert!(stray.is_none(), "{label} must install without reject: {stray:?}");
+            assert_eq!(sn.obs.jog_gen, armed, "{label} must keep gesture live (cause={})", sn.obs.jog_cause.code.as_str());
+            assert_eq!(sn.obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((armed, jseq)));
+        }
+
+        // 2. RT-decided `MODEL_STALE` (distinct from ingress aborts): send a valid 16-hex stale
+        //    `model_rev` while the active gesture `armed` has an active target -> RT replies
+        //    `code == "MODEL_STALE"`, advances `jog_gen` once (`armed -> armed + 1`) with cause
+        //    `"MODEL_STALE"`, and releases the target.
+        let q_drive = rig.pose_offset(0.10);
+        rig.send_jog(&q_drive, armed, 4, sg).await;
+        wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+            sn.obs.jog_echo.is_some_and(|e| e.armed == armed && e.driven_seq == 4)
+        })
+        .await;
+        let stale_rev = if rig.model_rev == "0000000000000001" { "0000000000000002" } else { "0000000000000001" };
+        let rej_ms = ws_reply(
+            &mut rig.ws,
+            json!({
+                "type": "servo", "generation": rig.gen, "epoch_id": ep,
+                "model_rev": stale_rev,
+                "jog": { "armed": armed, "stop_generation": sg, "seq": 5 },
+                "positions": q_drive,
+            }),
+            &["servo_reject"],
+        )
+        .await;
+        assert_eq!((rej_ms["code"].as_str(), rej_ms["reason"].as_str()), (Some("MODEL_STALE"), Some("model_stale")), "{rej_ms}");
+        assert_eq!(rej_ms["jog"], json!({"armed": armed, "seq": 5}), "{rej_ms}");
+        let post_ms = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed + 1).await;
+        assert_eq!(post_ms.obs.jog_cause.code.as_str(), "MODEL_STALE");
+        assert_eq!(post_ms.obs.stop_generation, sg);
+        assert!(post_ms.obs.jog_echo.is_none_or(|e| e.armed < post_ms.obs.jog_gen));
+        let settled_ms = wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+            sn.meta.seq >= post_ms.meta.seq + 3 && sn.obs.velocities.iter().all(|v| v.abs() < 1e-4)
+        })
+        .await;
+        assert_eq!(settled_ms.obs.jog_gen, armed + 1);
+    }
+
+    // 3. Frame-intrinsic ingress aborts (`INGRESS_REFUSED` + sibling `JOG_ENDED`).
     let run_case = async |name: &str,
                           rig: &mut WsJogRig,
-                          make_bad: Box<dyn FnOnce(u64, u64, u64, &str, &[f32]) -> Value>,
+                          make_bad: Box<dyn FnOnce(u64, u64, &str, &[f32]) -> Value>,
                           check: Box<dyn FnOnce(&Value)>| {
         let s = rig.latest();
         let (armed, sg, ep) = (s.obs.jog_gen, s.obs.stop_generation, s.obs.epoch_id);
         let q_sib = rig.pose_offset(0.06);
-        let sib_seq = next_seq();
 
         *delay.lock().unwrap() = Some(Duration::from_millis(80));
         wait_until(Duration::from_secs(1), || delay.lock().unwrap().is_none()).await;
 
         let sib_frame = json!({
-            "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": sib_seq,
+            "type": "servo", "generation": rig.gen, "epoch_id": ep,
             "model_rev": rig.model_rev,
             "jog": { "armed": armed, "stop_generation": sg, "seq": 1 },
             "positions": q_sib,
         });
-        let bad_frame = make_bad(armed, sg, sib_seq, &rig.model_rev, &q_sib);
+        let bad_frame = make_bad(armed, sg, &rig.model_rev, &q_sib);
         send_pair(&mut rig.ws, sib_frame, bad_frame).await;
 
         let (mut saw_bad, mut saw_sib) = (None, None);
         let dl = Instant::now() + Duration::from_secs(3);
         while (saw_bad.is_none() || saw_sib.is_none()) && Instant::now() < dl {
-            let msg = next_of(&mut rig.ws, &["servo_reject"]).await;
+            let msg = next_of(&mut rig.ws, &["servo_reject", "epoch_sync"]).await;
             match msg["jog"]["seq"].as_u64() {
                 Some(2) => saw_bad = Some(msg),
                 Some(1) => saw_sib = Some(msg),
-                other => panic!("{name}: unexpected servo_reject seq={other:?}: {msg}"),
+                other => panic!("{name}: unexpected reject seq={other:?}: {msg}"),
             }
         }
         let bad = saw_bad.unwrap_or_else(|| panic!("{name}: missing ingress refusal"));
@@ -446,47 +525,60 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         assert_eq!((sib["code"].as_str(), sib["reason"].as_str()), (Some("JOG_ENDED"), Some("jog_ended")), "{name}: {sib}");
         assert_eq!(sib["jog"], json!({"armed": armed, "seq": 1}), "{name}: {sib}");
         let post = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed + 1).await;
+        assert_eq!(post.obs.jog_cause.code.as_str(), "INGRESS_REFUSED", "{name}: expected INGRESS_REFUSED");
         assert_eq!(post.obs.stop_generation, sg, "{name}: stop_generation must be unchanged");
     };
 
     let g = rig.gen;
     let ep0 = rig.latest().obs.epoch_id;
-    run_case("invalid_model_rev", &mut rig, Box::new(move |armed, sg, _, _, q| json!({
-        "type": "servo", "generation": g, "epoch_id": ep0, "sequence_id": next_seq(),
+    run_case("invalid_model_rev", &mut rig, Box::new(move |armed, sg, _, q| json!({
+        "type": "servo", "generation": g, "epoch_id": ep0,
         "model_rev": "bad-rev", "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": q,
     })), Box::new(|r| assert_eq!(r["reason"], "invalid_model_rev", "{r}"))).await;
 
-    run_case("model_stale", &mut rig, Box::new(move |armed, sg, _, rev, q| {
-        let stale = if rev == "0000000000000001" { "0000000000000002" } else { "0000000000000001" };
-        json!({
-            "type": "servo", "generation": g, "epoch_id": ep0, "sequence_id": next_seq(),
-            "model_rev": stale, "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": q,
-        })
-    }), Box::new(|r| assert_eq!(r["reason"], "model_stale", "{r}"))).await;
-
-    run_case("missing_sequence_id", &mut rig, Box::new(move |armed, sg, _, rev, q| json!({
+    run_case("invalid_jog", &mut rig, Box::new(move |armed, _, rev, q| json!({
         "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": rev,
-        "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": q,
-    })), Box::new(|r| assert_eq!(r["reason"], "missing_sequence_id", "{r}"))).await;
-
-    run_case("invalid_sequence_id", &mut rig, Box::new(move |armed, sg, sib_seq, rev, q| json!({
-        "type": "servo", "generation": g, "epoch_id": ep0, "sequence_id": sib_seq, "model_rev": rev,
-        "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": q,
-    })), Box::new(|r| assert_eq!(r["reason"], "invalid_sequence_id", "{r}"))).await;
-
-    run_case("invalid_jog", &mut rig, Box::new(move |armed, _, _, rev, q| json!({
-        "type": "servo", "generation": g, "epoch_id": ep0, "sequence_id": next_seq(), "model_rev": rev,
         "jog": { "armed": armed, "seq": 2 }, "positions": q,
     })), Box::new(|r| assert_eq!(r["reason"], "invalid_jog", "{r}"))).await;
 
-    run_case("bad_positions", &mut rig, Box::new(move |armed, sg, _, rev, _| json!({
-        "type": "servo", "generation": g, "epoch_id": ep0, "sequence_id": next_seq(), "model_rev": rev,
+    run_case("bad_positions", &mut rig, Box::new(move |armed, sg, rev, _| json!({
+        "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": rev,
         "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": ["bad"],
     })), Box::new(|r| assert_eq!(r["code"], "SAFETY_ERROR", "{r}"))).await;
 
-    // Case 7: calibration_busy
+    run_case("missing_epoch_id", &mut rig, Box::new(move |armed, sg, rev, q| json!({
+        "type": "servo", "generation": g, "model_rev": rev,
+        "jog": { "armed": armed, "stop_generation": sg, "seq": 2 }, "positions": q,
+    })), Box::new(|r| assert_eq!(r["type"], "epoch_sync", "{r}"))).await;
+
+    // `jog_required` (model_rev present without `jog` tag): refused at ingress without an
+    // identifiable gesture to abort (`jog_gen` and `stop_generation` unchanged).
     {
         let s = rig.latest();
+        let (armed, sg, ep) = (s.obs.jog_gen, s.obs.stop_generation, s.obs.epoch_id);
+        let q = rig.pose_offset(0.02);
+        let rej = ws_reply(
+            &mut rig.ws,
+            json!({
+                "type": "servo", "generation": rig.gen, "epoch_id": ep,
+                "model_rev": rig.model_rev, "positions": q,
+            }),
+            &["servo_reject"],
+        )
+        .await;
+        assert_eq!(rej["reason"], "jog_required", "{rej}");
+        let post = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.meta.seq >= s.meta.seq + 3).await;
+        assert_eq!((post.obs.jog_gen, post.obs.stop_generation), (armed, sg));
+    }
+
+    // 4. RT-decided `CALIBRATION_BUSY` (distinct from ingress aborts): RT replies
+    //    `reason == "calibration_busy"`, advances `jog_gen` once with cause `"CALIBRATION_BUSY"`,
+    //    and leaves no active target.
+    {
+        let s = wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+            sn.obs.velocities.iter().all(|v| v.abs() < 1e-4)
+        })
+        .await;
         let (armed, sg, ep) = (s.obs.jog_gen, s.obs.stop_generation, s.obs.epoch_id);
         let conn_num: u64 = rig.conn_id.strip_prefix("connection:").unwrap().parse().unwrap();
         let txn_id = 77_001u64;
@@ -508,7 +600,10 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         assert_eq!(rej["reason"], "calibration_busy", "{rej}");
         assert_eq!(rej["jog"], json!({"armed": armed, "seq": 2}), "{rej}");
         let post = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed + 1).await;
+        assert_eq!(post.obs.jog_cause.code.as_str(), "CALIBRATION_BUSY");
         assert_eq!(post.obs.stop_generation, sg);
+        assert!(post.obs.jog_echo.is_none_or(|e| e.armed < post.obs.jog_gen));
+        assert!(post.obs.velocities.iter().all(|v| v.abs() < 1e-4));
 
         let ended = rig.sup.dispatch_config_request(ConfigRequest::EndCalibrationTxn { txn_id, force_reconcile: false }).await;
         assert!(matches!(ended, Ok(ConfigReply::CalibrationTxnEnded(_))));
@@ -516,7 +611,7 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
     }
 
     // Non-jog commands staged BEFORE ingress jog aborts:
-    // Phase 1: active motion action + staged heartbeat across bad_mid.
+    // Phase 1: active motion action + staged heartbeat across bad_mid (verifying real lease renewal).
     let ep = rig.latest().obs.epoch_id;
     let q_act = rig.pose_offset(0.05);
     let act_ack = rpc(&mut rig.ws, rig.gen, ep, "/api/v1/motion/jog", json!({"target_positions": q_act, "duration_secs": 0.25})).await;
@@ -524,13 +619,15 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
     let act_id = act_ack["action_id"].as_u64().unwrap();
 
     {
+        let exp_before = rig.latest().owner.lease_expires_at.expect("active lease expiry");
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let (worker_guard, blocker_req) =
             park_worker_on_noop_clear(&mut rig.ws, &rig.conn_id, rig.gen, ep).await;
         let (armed_mid, sg_mid) = (rig.latest().obs.jog_gen, rig.latest().obs.stop_generation);
         let auth_seq = 9001u64;
         for frame in [
             json!({
-                "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": next_seq(),
+                "type": "servo", "generation": rig.gen, "epoch_id": ep,
                 "model_rev": "bad-rev", "jog": { "armed": armed_mid, "stop_generation": sg_mid, "seq": 9 }, "positions": q_act,
             }),
             json!({"type": "heartbeat", "generation": rig.gen, "epoch_id": ep}),
@@ -559,6 +656,15 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         assert_eq!(bad_mid["jog"], json!({"armed": armed_mid, "seq": 9}), "{bad_mid}");
         let post_mid = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed_mid + 1).await;
         assert_eq!(post_mid.obs.stop_generation, sg_mid);
+        let renewed_1 = wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+            sn.owner.lease_generation == rig.gen
+                && sn.owner.lease_expires_at.is_some_and(|exp| exp > exp_before)
+        })
+        .await;
+        assert!(
+            renewed_1.owner.lease_expires_at.unwrap() >= exp_before + Duration::from_millis(80),
+            "Phase 1 staged heartbeat must measurably renew lease_expires_at"
+        );
         wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
             sn.obs.action.as_ref().is_some_and(|a| a.id == act_id && a.state.as_str() == "done")
         }).await;
@@ -568,6 +674,8 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
     // Phase 2: staged torque-on, keepout config, gripper action, and heartbeat all queued BEFORE
     // a second ingress jog abort (`bad_staged`).
     {
+        let exp_before = rig.latest().owner.lease_expires_at.expect("active lease expiry");
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let (worker_guard, blocker_req) =
             park_worker_on_noop_clear(&mut rig.ws, &rig.conn_id, rig.gen, ep).await;
         let (armed_g, sg_g) = (rig.latest().obs.jog_gen, rig.latest().obs.stop_generation);
@@ -577,7 +685,7 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         let auth_seq = 9002u64;
         for frame in [
             json!({
-                "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": next_seq(),
+                "type": "servo", "generation": rig.gen, "epoch_id": ep,
                 "model_rev": "bad-rev", "jog": { "armed": armed_g, "stop_generation": sg_g, "seq": 10 }, "positions": q_act,
             }),
             json!({
@@ -633,6 +741,15 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         let grip_id = grip_ack["action_id"].as_u64().unwrap();
         let post_g = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed_g + 1).await;
         assert_eq!(post_g.obs.stop_generation, sg_g);
+        let renewed_2 = wait_snap(&rig.sup, Duration::from_secs(2), |sn| {
+            sn.owner.lease_generation == rig.gen
+                && sn.owner.lease_expires_at.is_some_and(|exp| exp > exp_before)
+        })
+        .await;
+        assert!(
+            renewed_2.owner.lease_expires_at.unwrap() >= exp_before + Duration::from_millis(80),
+            "Phase 2 staged heartbeat must measurably renew lease_expires_at"
+        );
         wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
             sn.obs.action.as_ref().is_some_and(|a| a.id == grip_id && a.state.as_str() == "done")
         }).await;
@@ -1121,10 +1238,10 @@ async fn malformed_jog_seq_zero_and_overflow_still_aborts_active_lease_gesture()
     rig.shutdown().await;
 }
 
-/// Major 6 (WS, Spec F §6.1 & §6.2): SAFE-HOLD / internal-fault refusal of a jog frame attaches
-/// `jog: { armed, seq }` and requests an off-RT abort applied on the next RT tick (`INGRESS_REFUSED`).
+/// r5 P1 (WS): SAFE-HOLD / internal-fault routing refusal of a jog frame attaches
+/// `jog: { armed, seq }` and does NOT post an off-RT abort (`jog_gen` unchanged).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn safe_hold_and_internal_fault_refusal_tags_jog_and_aborts_active_lease() {
+async fn safe_hold_and_internal_fault_refusal_tags_jog_without_abort() {
     let mut rig = WsJogRig::default_dm().await;
     let s0 = rig.latest();
     let (armed0, sg0) = (s0.obs.jog_gen, s0.obs.stop_generation);
@@ -1137,15 +1254,18 @@ async fn safe_hold_and_internal_fault_refusal_tags_jog_and_aborts_active_lease()
     let rej = rig.reply_jog(&q, armed0, 5, sg0, &["command_reject"]).await;
     assert_eq!(rej["code"], "INTERNAL_FAULT", "{rej}");
     assert_eq!(rej["jog"], json!({"armed": armed0, "seq": 5}), "{rej}");
-    let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
-        s.obs.jog_gen == armed0 + 1
+    let seq_after = rig.latest().meta.seq;
+    let settled = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.meta.seq >= seq_after + 5
     })
     .await;
     assert_eq!(
-        post.obs.jog_cause.code.as_str(),
-        "INGRESS_REFUSED",
-        "SAFE-HOLD / internal-fault refusal must abort active lease holder's jog_gen on next RT tick"
+        settled.obs.jog_gen,
+        armed0,
+        "SAFE-HOLD / internal-fault routing refusal must NOT post an off-RT abort (cause={})",
+        settled.obs.jog_cause.code.as_str()
     );
+    assert_eq!(rig.sup.hub().jog_fence().current(), armed0);
 
     rig.shutdown().await;
 }

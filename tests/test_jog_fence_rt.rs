@@ -1253,11 +1253,12 @@ fn settled_zero_change_jog_still_times_out_after_capped_inactivity_deadline() {
     );
 }
 
-/// Major 8 + Minor 1 + un-leased abort guard:
-/// - Mailbox with unconsumed `jog_seq = 2` rejects `jog_seq = 1` and `jog_seq = 2` of the same
-///   `armed` with `Submitted::Busy`, leaving `jog_seq = 2` intact and consumed.
+/// RT `jog_seq` watermark enforcement, `TargetPort` busy messages, and un-leased abort guard:
 /// - `TargetPort::submit_servo` reports `"a jog target is waiting to be applied"` when blocked by
 ///   an active jog frame, and `"a policy target is waiting to be applied"` when blocked by policy.
+/// - RT consumption enforces strict `jog_seq` monotonicity above the installed watermark
+///   (`installed_seq`), refusing lower/equal `jog_seq` with `INVALID_JOG`, advancing `jog_gen`,
+///   and keeping the prior `jog_echo` intact.
 /// - An un-leased caller (`lease_generation == 0`) hitting refusal in `TargetPort::submit_servo`
 ///   cannot abort an active lease holder's `jog_gen`.
 #[test]
@@ -1367,8 +1368,8 @@ fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
     assert_eq!(r.fx.core.current_active_lease_gen(), r.gen);
     let mut unleased_stream = ServoStream::new();
     let unleased_msg = ServoMessage {
-        sequence_id: None, // forces immediate `missing_sequence_id` refusal
-        positions: &q1,
+        sequence_id: None,
+        positions: &[], // forces immediate `SAFETY_ERROR` refusal in TargetPort::submit_servo
         authority: Authority {
             lease_generation: 0,
             ..auth
@@ -1382,8 +1383,8 @@ fn mailbox_jog_seq_monotonicity_busy_message_and_unleased_abort_guard() {
     let rej = r
         .port
         .submit_servo(&mut unleased_stream, &unleased_msg)
-        .expect("missing_sequence_id refusal");
-    assert_eq!(rej["reason"], "missing_sequence_id", "{rej}");
+        .expect("empty positions refusal");
+    assert_eq!(rej["code"], "SAFETY_ERROR", "{rej}");
     assert_eq!(
         r.jog_snapshot().0,
         armed_active,
