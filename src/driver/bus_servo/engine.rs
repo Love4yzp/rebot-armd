@@ -28,6 +28,8 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) servo_ids: Vec<u8>,
     pub(super) config: feetech::FeetechConfig,
     pub(super) cached_states: Vec<JointState>,
+    /// Per-axis plausibility filter for the present-temperature byte.
+    pub(super) temperature_filters: [super::feetech::temperature::TemperatureFilter; crate::rt_core::mailbox::MAX_DOF],
     pub(super) cached_loads: Vec<f32>,
     pub motor_status: Vec<u8>,
     pub(super) last_feedback_instant: Vec<Option<Instant>>,
@@ -139,6 +141,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 ..Default::default()
             },
             cached_states: vec![JointState::default(); dof],
+            temperature_filters: Default::default(),
             cached_loads: vec![0.0; dof],
             motor_status: vec![0; dof],
             last_feedback_instant: vec![None; dof],
@@ -267,6 +270,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let dof = self.servo_ids.len();
         if self.servo_ids != old_ids || self.config.joints != old_joints {
             self.cached_states = vec![JointState::default(); dof];
+            self.temperature_filters = Default::default();
             self.cached_loads = vec![0.0; dof];
             self.motor_status = vec![0; dof];
             self.last_feedback_instant = vec![None; dof];

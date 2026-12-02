@@ -12,6 +12,7 @@ mod line_types;
 mod qualification;
 pub(super) mod rt;
 mod rt_dispatch;
+pub(super) mod temperature;
 #[allow(dead_code)] // A2a stays dormant until A2b wires authority and trajectory.
 mod schedule;
 mod torque_sequence;
