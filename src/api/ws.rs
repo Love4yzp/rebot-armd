@@ -430,6 +430,7 @@ struct QueuedOrdinary {
     value: Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
+    reader_jog_gen: u64,
 }
 
 struct OrdinaryQueueInner {
@@ -459,16 +460,11 @@ impl OrdinaryQueue {
         value: Value,
         stamp: crate::supervisor::AdmissionStamp,
         received_at: Instant,
+        reader_jog_gen: u64,
     ) -> Result<(), Value> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed || g.items.len() >= ORDINARY_IN_CAPACITY {
-            return Err(value);
-        }
-        g.items.push_back(QueuedOrdinary {
-            value,
-            stamp,
-            received_at,
-        });
+        if g.closed || g.items.len() >= ORDINARY_IN_CAPACITY { return Err(value); }
+        g.items.push_back(QueuedOrdinary { value, stamp, received_at, reader_jog_gen });
         drop(g);
         self.notify.notify_one();
         Ok(())
@@ -1578,9 +1574,10 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 continue;
             }
 
-            // Capture AdmissionStamp and ingress timestamp ONCE in the reader before queuing
+            // Capture AdmissionStamp, jog_gen, and ingress timestamp ONCE in the reader before queuing
             // (never re-sampled downstream).
             let received_at = Instant::now();
+            let reader_jog_gen = reader_supervisor.hub().jog_fence().current();
             let stamp = crate::supervisor::AdmissionStamp {
                 stop_gen: reader_supervisor.current_stop_gen(),
                 estop_epoch: value
@@ -1595,7 +1592,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 request_id: crate::supervisor::next_admission_request_id(),
             };
             // Every other frame goes onto the connection's bounded ordinary queue (non-blocking).
-            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at) {
+            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at, reader_jog_gen) {
                 if let Some(mut reply) = backlog_full_reject(&value) {
                     servo::finalize_ws_jog_reject(
                         &reader_supervisor,
@@ -1744,11 +1741,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     None => break,
                 }
             };
-            let QueuedOrdinary {
-                value,
-                stamp,
-                received_at,
-            } = queued;
+            let QueuedOrdinary { value, stamp, received_at, reader_jog_gen } = queued;
             if worker_reg_rx.borrow().is_none() {
                 let _ = worker_reg_rx.wait_for(|v| v.is_some()).await;
             }
@@ -1959,6 +1952,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                     &value,
                                     stamp,
                                     received_at,
+                                    reader_jog_gen,
                                     recv_conn_id,
                                     &recv_connection,
                                     &recv_generation,

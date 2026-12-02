@@ -126,6 +126,11 @@ pub fn servo_outcome_reply(refusal: &Refusal, ctx: &ReplyCtx) -> Option<Value> {
             v["reason"] = json!("jog_ended");
             v
         }
+        "INVALID_JOG" => {
+            let mut v = servo_reject("INVALID_JOG", "Invalid jog frame", ctx.epoch_id);
+            v["reason"] = json!("invalid_jog");
+            v
+        }
         "MODEL_STALE" => {
             let mut v = servo_reject("MODEL_STALE", "Kinematic model revision is stale", ctx.epoch_id);
             v["reason"] = json!("model_stale");
@@ -634,10 +639,7 @@ impl SupervisorInner {
         if self.stale_jog_hash(frame.kin_hash) {
             return Err(Refusal::code("MODEL_STALE"));
         }
-        let cur_jog_gen = self.jog_gen_now();
-        if frame.jog_armed != 0 && (self.jog_rt.exhausted || frame.jog_armed != cur_jog_gen) {
-            return Err(Refusal::code("JOG_ENDED"));
-        }
+        self.jog_admit(frame, ctx)?;
         if policy { return self.consume_policy_target(frame, ctx.now); }
         if self.calibration_busy { return Err(Refusal::code("CALIBRATION_BUSY")); }
         self.sync_stop_generation(ctx.stop_generation);

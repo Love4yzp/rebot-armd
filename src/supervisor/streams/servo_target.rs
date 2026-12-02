@@ -22,6 +22,7 @@ pub(crate) struct JogTargetState {
     pub(crate) pending_release_cause: Option<&'static str>,
     pub(crate) target_armed: u64,
     pub(crate) target_seq: u32,
+    pub(crate) installed_seq: u32,
     pub(crate) target_lease_gen: u64,
     pub(crate) gripper_armed: u64,
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
@@ -39,6 +40,7 @@ impl Default for JogTargetState {
             pending_release_cause: None,
             target_armed: 0,
             target_seq: 0,
+            installed_seq: 0,
             target_lease_gen: 0,
             gripper_armed: 0,
             active_inactivity: None,
@@ -48,16 +50,22 @@ impl Default for JogTargetState {
 }
 
 impl SupervisorInner {
-    pub(crate) fn current_jog_key_at(&self, now: Instant) -> JogKey {
+    pub(crate) fn applied_stop_gen(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
-        let stop = self
-            .stop_requests
-            .as_ref()
-            .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied());
+        {
+            self.stop_requests
+                .as_ref()
+                .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied())
+        }
         #[cfg(target_arch = "wasm32")]
-        let stop = self.stop_gen.load(Ordering::Acquire);
+        {
+            self.stop_gen.load(Ordering::Acquire)
+        }
+    }
+
+    pub(crate) fn current_jog_key_at(&self, now: Instant) -> JogKey {
         JogKey {
-            stop,
+            stop: self.applied_stop_gen(),
             epoch: self.safety.epoch_id(),
             lease: self.active_lease_gen_at(now),
             rt_owned: self.rt_executor_owned,
@@ -86,6 +94,7 @@ impl SupervisorInner {
                 }
             }
         }
+        self.jog_rt.installed_seq = 0;
         self.release_stale_jog_intent_rt();
         self.jog_rt.gen
     }
@@ -144,6 +153,31 @@ impl SupervisorInner {
 
     pub(crate) fn jog_gen_now(&mut self) -> u64 {
         self.jog_gen_now_at(Instant::now())
+    }
+
+    /// Unified RT admission boundary for jog-tagged frames: enforces current `jog_gen`,
+    /// equality with the applied stop generation, and strict `jog_seq` monotonicity above
+    /// `jog_rt.installed_seq` (0 alloc, 0 lock).
+    pub(crate) fn jog_admit(
+        &mut self,
+        frame: &crate::rt_core::mailbox::TargetFrame,
+        ctx: &crate::rt_core::ops::CommitCtx,
+    ) -> Result<(), crate::rt_core::mailbox::Refusal> {
+        if frame.jog_armed == 0 {
+            return Ok(());
+        }
+        let cur = self.jog_gen_now();
+        if self.jog_rt.exhausted || frame.jog_armed != cur {
+            return Err(crate::rt_core::mailbox::Refusal::code("JOG_ENDED"));
+        }
+        let applied_stop = self.applied_stop_gen();
+        if frame.authority.stop_generation != applied_stop || ctx.stop_generation != applied_stop {
+            return Err(crate::rt_core::mailbox::Refusal::code("STOPPED"));
+        }
+        if frame.jog_seq == 0 || frame.jog_seq <= self.jog_rt.installed_seq {
+            return Err(crate::rt_core::mailbox::Refusal::code("INVALID_JOG"));
+        }
+        Ok(())
     }
 
     /// Ends the current jog gesture iff `armed` matches the live `jog_gen` and `lease_gen`
@@ -254,6 +288,7 @@ impl SupervisorInner {
         self.jog_rt.target_seq = jog_seq;
         self.jog_rt.target_lease_gen = jog_lease_gen;
         if jog_armed != 0 {
+            self.jog_rt.installed_seq = jog_seq;
             self.jog_rt.active_inactivity = inactivity_deadline.map(|d| (jog_armed, d));
         }
         self.gripper_stream_kin_hash = if self.gripper_stream_target.is_some() { kin_hash } else { 0 };

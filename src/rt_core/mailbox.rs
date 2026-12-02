@@ -375,9 +375,7 @@ impl TargetWriter {
                 }
                 if last.jog_armed != 0
                     && last.jog_armed == self.jog_gen_current()
-                    && (frame.stream != last.stream
-                        || frame.jog_armed != last.jog_armed
-                        || frame.jog_seq <= last.jog_seq)
+                    && (frame.stream != last.stream || frame.jog_armed != last.jog_armed)
                 {
                     self.last_busy_was_jog = true;
                     return Submitted::Busy;

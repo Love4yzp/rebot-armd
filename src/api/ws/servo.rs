@@ -368,6 +368,7 @@ pub(super) async fn handle_executor_ws_servo(
     value: &Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
+    reader_jog_gen: u64,
     conn_id: u64,
     recv_connection: &str,
     recv_generation: &AtomicU64,
@@ -384,6 +385,7 @@ pub(super) async fn handle_executor_ws_servo(
         value,
         stamp,
         received_at,
+        reader_jog_gen,
         conn_id,
         recv_connection,
         recv_generation,
@@ -419,6 +421,7 @@ async fn handle_executor_ws_servo_inner(
     value: &Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
+    reader_jog_gen: u64,
     conn_id: u64,
     recv_connection: &str,
     recv_generation: &AtomicU64,
@@ -556,7 +559,7 @@ async fn handle_executor_ws_servo_inner(
     };
     let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
         authority.stop_generation = tag.stop_generation;
-        if handle.stop_requests().pending() || tag.stop_generation != supervisor.current_stop_gen() {
+        if tag.stop_generation > stamp.stop_gen {
             let mut v = crate::supervisor::targets::servo_reject(
                 "STOPPED",
                 "Stopped before motion began",
@@ -565,7 +568,7 @@ async fn handle_executor_ws_servo_inner(
             v["reason"] = json!("stopped");
             return Some(Some(v));
         }
-        if tag.armed != supervisor.hub().jog_fence().current() {
+        if tag.armed > reader_jog_gen {
             let mut v = crate::supervisor::targets::servo_reject(
                 "JOG_ENDED",
                 "Jog gesture has ended",

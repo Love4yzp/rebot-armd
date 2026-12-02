@@ -2390,19 +2390,28 @@ impl ReleaseEngine {
     pub fn reply_overflow(&self) -> u64 { self.intake.reply_overflow() }
     pub fn stop_requests(&self) -> &StopRequests { &self.stop }
 
+    fn ctx_at(&self, now: Instant, stop_generation: u64) -> CommitCtx {
+        CommitCtx { arm: self.intake.arm(), boot: self.intake.boot(), now, stop_generation }
+    }
+
     pub fn ctx(&self, now: Instant) -> CommitCtx {
-        CommitCtx { arm: self.intake.arm(), boot: self.intake.boot(), now, stop_generation: self.stop.current() }
+        self.ctx_at(now, self.stop.current())
     }
 
     pub fn on_checkpoint(&mut self, hook: impl FnMut(Checkpoint) + Send + 'static) { self.hook = Some(Box::new(hook)); }
 
-    /// Applies an authorized stop requested since the last one applied; true when it did.
-    pub fn apply_pending_stop<O: CoreOps>(&mut self, core: &mut O) -> bool {
+    /// Loads `stop.current()` once, applies it if ahead of `applied()`, and returns `(applied, generation)`.
+    fn apply_pending_stop_gen<O: CoreOps>(&mut self, core: &mut O) -> (bool, u64) {
         let generation = self.stop.current();
-        if generation == self.stop.applied() { return false; }
+        if generation == self.stop.applied() { return (false, generation); }
         core.apply_stop_at(generation);
         self.stop.mark_applied(generation);
-        true
+        (true, generation)
+    }
+
+    /// Applies an authorized stop requested since the last one applied; true when it did.
+    pub fn apply_pending_stop<O: CoreOps>(&mut self, core: &mut O) -> bool {
+        self.apply_pending_stop_gen(core).0
     }
 
     /// Applies any pending urgent E-stop, priority connection lifecycle (`Open`/`Disconnect`),
@@ -2412,38 +2421,31 @@ impl ReleaseEngine {
         self.apply_pending_urgent_detailed(core, now).0
     }
 
-    /// Like [`Self::apply_pending_urgent_at`], returning `(stop_applied, any_urgent_consumed)` where
-    /// `any_urgent_consumed` also covers connection lifecycle (`Open`/`Disconnect`) and disconnect-fence
-    /// transitions so Window-2 wakes suppress CAN polling whenever any urgent intake was consumed.
-    fn apply_pending_urgent_detailed<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, bool) {
+    /// Like [`Self::apply_pending_urgent_at`], returning `(stop_applied, any_urgent_consumed, stop_generation)`.
+    fn apply_pending_urgent_detailed<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> (bool, bool, u64) {
         let estop = core.apply_estop();
         let lifecycle = self.drain_conn_lifecycle_at(core, now);
         let fence = core.sync_disconnect_fence(now);
-        let urgent_handoff = if let Some(intake) = self.urgent_stops.as_mut() {
-            let stops = &self.stop;
-            intake.drain_requests(|req| core.handle_urgent_stop(req, stops, now))
-        } else {
-            false
-        };
-        let stop = self.apply_pending_stop(core);
+        let stops = &self.stop;
+        let urgent_handoff = self
+            .urgent_stops
+            .as_mut()
+            .is_some_and(|intake| intake.drain_requests(|req| core.handle_urgent_stop(req, stops, now)));
+        let (stop, stop_generation) = self.apply_pending_stop_gen(core);
         let stopped = estop || urgent_handoff || stop;
         let consumed_any = stopped || lifecycle || fence;
-        (stopped, consumed_any)
+        (stopped, consumed_any, stop_generation)
     }
 
     /// Drains pending priority connection lifecycle commands (`Open` / `Disconnect`) at `now`.
     fn drain_conn_lifecycle_at<O: CoreOps>(&mut self, core: &mut O, now: Instant) -> bool {
-        if let Some(intake) = self.conn_lifecycle.as_mut() {
-            intake.drain_requests(|cmd| core.handle_conn_lifecycle(cmd, now))
-        } else {
-            false
-        }
+        self.conn_lifecycle
+            .as_mut()
+            .is_some_and(|intake| intake.drain_requests(|cmd| core.handle_conn_lifecycle(cmd, now)))
     }
 
     /// Applies any pending urgent E-stop and/or authorized-stop requests at `Instant::now()`.
-    pub fn apply_pending_urgent<O: CoreOps>(&mut self, core: &mut O) -> bool {
-        self.apply_pending_urgent_at(core, Instant::now())
-    }
+    pub fn apply_pending_urgent<O: CoreOps>(&mut self, core: &mut O) -> bool { self.apply_pending_urgent_at(core, Instant::now()) }
 
     fn checkpoint<O: CoreOps>(
         &mut self,
@@ -2454,8 +2456,9 @@ impl ReleaseEngine {
     ) -> CommitCtx {
         if let Some(hook) = self.hook.as_mut() { hook(at); }
         let now = now_fn();
-        if self.apply_pending_urgent_at(core, now) { report.stopped = true; }
-        self.ctx(now)
+        let (stopped, _, stop_generation) = self.apply_pending_urgent_detailed(core, now);
+        if stopped { report.stopped = true; }
+        self.ctx_at(now, stop_generation)
     }
 
     fn take_finished_transition(&mut self, report: &mut ReleaseReport) -> Option<(Installed, Outcome)> {
@@ -2578,8 +2581,9 @@ impl ReleaseEngine {
         );
         ledger.schedule = self.next_release_schedule.take();
         self.release_budget = Some(ledger); // Available to writer cleanup after unwind.
-        if self.apply_pending_urgent_at(core, now_fn()) { report.stopped = true; }
-        core.expire_park_continuation(&self.ctx(now_fn()));
+        let (stopped, _, stop_generation) = self.apply_pending_urgent_detailed(core, now_fn());
+        if stopped { report.stopped = true; }
+        core.expire_park_continuation(&self.ctx_at(now_fn(), stop_generation));
         // 2. Single budgeted hardware poll drawing from `ledger` (frees `self.transition`, defers
         //    terminal delivery until after Step 6 publish).
         report.poll = core.poll_hardware_with_budget(&mut ledger, &mut now_fn);
@@ -2971,7 +2975,7 @@ impl ReleaseEngine {
         report: &mut ReleaseReport,
     ) -> bool {
         let now = now_fn();
-        let (urgent_stopped, urgent_consumed) = self.apply_pending_urgent_detailed(core, now);
+        let (urgent_stopped, urgent_consumed, _) = self.apply_pending_urgent_detailed(core, now);
         let lifecycle_pending = self.has_pending_lifecycle_replies();
         if urgent_stopped { report.stopped = true; }
         if allow_transition_poll && !urgent_consumed && !lifecycle_pending {
@@ -3232,8 +3236,8 @@ impl<O: CoreOps + ConfigAuthority> ReleaseFixture<O> {
     /// Reserves a configuration proposal against the fixture's real boot identity, virtual
     /// clock, and live urgent-stop generation (applying any pending stop first).
     pub fn reserve_config(&mut self, proposal: &ConfigProposal) -> Reserved {
-        self.engine.apply_pending_stop(&mut self.core);
-        let ctx = self.ctx(self.clock.now());
+        let (_, stop_generation) = self.engine.apply_pending_stop_gen(&mut self.core);
+        let ctx = self.engine.ctx_at(self.clock.now(), stop_generation);
         self.core.reserve(proposal, &ctx)
     }
 }
