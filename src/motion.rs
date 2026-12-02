@@ -3150,6 +3150,7 @@ pub struct ActionStatus {
     /// `approach_height_m`, raised for table clearance; absent when not raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquire_height_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub label_flip: Option<Box<LabelFlip>>,
     /// Power-budget time scale of the planned motion (1 = as planned, < 1 slowed to fit);
     /// absent without a power budget or for motions it does not plan (gripper).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3309,11 +3310,9 @@ pub struct ActionStatus {
     /// same_side, grasp / place: joints whose sign the from-above rule flipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approach_flipped: Option<Vec<String>>,
-    #[serde(skip)]
-    #[doc(hidden)]
+    #[serde(skip)] #[doc(hidden)]
     pub rt_pose_approach: Option<InlinePoseApproach>,
-    #[serde(skip)]
-    #[doc(hidden)]
+    #[serde(skip)] #[doc(hidden)]
     pub rt_macro_metadata: InlineMacroMetadata,
     /// Accumulated runtime per macro phase (ms).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3345,7 +3344,7 @@ pub struct ActionStatus {
 }
 
 mod action_metadata;
-pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
+pub use action_metadata::{LabelFlip, MacroMotionDiag, PolicyInferUs, PolicyStats};
 #[doc(hidden)]
 pub use action_metadata::{InlineMacroMetadata, InlinePoseApproach};
 
@@ -3374,6 +3373,7 @@ impl ActionStatus {
         self.error_px = src.error_px;
         self.final_offset_px = src.final_offset_px;
         self.acquire_height_m = src.acquire_height_m;
+        self.label_flip.clone_from(&src.label_flip);
         self.power_scale = src.power_scale;
         self.episode.clone_from(&src.episode);
         self.t_s = src.t_s;

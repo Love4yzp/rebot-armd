@@ -101,6 +101,12 @@ struct SimCamera {
     pub set_models_reply: Mutex<Option<(u16, Value)>>,
     /// Frames report this `model_generation` instead of the models' generation.
     pub frame_generation: Mutex<Option<u64>>,
+    /// The detector labels the object this instead of `label` (relabel seen close up).
+    pub relabel: Mutex<Option<String>>,
+    /// Further detections added to every frame.
+    pub extra: Mutex<Vec<Detection>>,
+    /// The object's box spans 0.98 of the image height about its centre (larger than the frame).
+    pub fill: AtomicBool,
 }
 
 impl SimCamera {
@@ -172,7 +178,11 @@ impl SimCamera {
 
         let mut detections = vec![Detection { label: "person".into(), score: 0.5, raw_score_valid: true, box_norm: [0.0, 0.0, 0.08, 0.1], angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None, depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None }];
         if self.visible.load(Ordering::SeqCst) {
-            if let Some(b) = self.project_box(&pose) {
+            if let Some(mut b) = self.project_box(&pose) {
+                if self.fill.load(Ordering::SeqCst) {
+                    let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+                    b = [(c[0] - 0.15).max(0.0), (c[1] - 0.49).max(0.0), (c[0] + 0.15).min(1.0), (c[1] + 0.49).min(1.0)];
+                }
                 let (mut angle_deg, angle_conf) = match self.image_angle(&pose) { Some((a, c)) => (Some(a), Some(c)), None => (None, None) };
                 if let (Some(a), Some(noise)) = (angle_deg, *self.angle_noise.lock().unwrap()) {
                     let frame_id = self.frame.load(Ordering::SeqCst);
@@ -180,9 +190,11 @@ impl SimCamera {
                     angle_deg = Some(a + sign * noise);
                 }
                 let grasp_width_px = *self.width_px.lock().unwrap();
-                detections.push(Detection { label: self.label.clone(), score: 0.9, raw_score_valid: true, box_norm: b, angle_deg, angle_conf, grasp_width_px, mask_focus: false, disp_fg, disp_bg, depth_conf, length_px, jaw_clear, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None });
+                let label = self.relabel.lock().unwrap().clone().unwrap_or_else(|| self.label.clone());
+                detections.push(Detection { label, score: 0.9, raw_score_valid: true, box_norm: b, angle_deg, angle_conf, grasp_width_px, mask_focus: false, disp_fg, disp_bg, depth_conf, length_px, jaw_clear, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None });
             }
         }
+        detections.extend(self.extra.lock().unwrap().iter().cloned());
         let frame_id = self.frame.fetch_add(1, Ordering::SeqCst) + 1;
         if self.delayed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(120 + (frame_id * 37) % 131)).await;
@@ -479,6 +491,7 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         depth_available: AtomicBool::new(false), depth_sim: Mutex::new(None),
         model_kind: Mutex::new(None), depth_metric: AtomicBool::new(false), mode_down: AtomicBool::new(false), mode_info_calls: AtomicU64::new(0),
         models: Mutex::new(None), set_models_calls: Mutex::new(Vec::new()), set_models_reply: Mutex::new(None), frame_generation: Mutex::new(None),
+        relabel: Mutex::new(None), extra: Mutex::new(Vec::new()), fill: AtomicBool::new(false),
     });
     let hold = Arc::new(AtomicBool::new(true));
     let (ticker_sup, hold_t) = (sup.clone(), hold.clone());

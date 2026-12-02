@@ -25,6 +25,15 @@ pub struct PolicyInferUs {
     pub max: u64,
 }
 
+/// `ActionStatus::label_flip`: grasp tracking frames whose detection of the target carried
+/// another label than the request's (`count`), and the last such label (`label`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LabelFlip {
+    pub count: u32,
+    pub label: String,
+}
+
 /// Execution diagnostics for one sub-motion in a macro action (grasp, place).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MacroMotionDiag {
@@ -106,7 +115,7 @@ impl InlineMacroMetadata {
 
 crate::fieldwise_clone!(ActionStatus {
     id, kind, tag, state, code, message, progress, started_at, finished_at, holding,
-    gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m,
+    gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, label_flip,
     power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats,
     failed_step, episodes, align, align_turn_rad, tool_tilt_deg, angle_spread_deg, orientation,
     grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates,
@@ -127,7 +136,7 @@ impl ActionStatus {
             id: 0, kind: crate::model::HolderLabel::new(""), tag: None,
             state: crate::model::HolderLabel::new(""), code: None, message: None, progress: 0.0,
             started_at: 0.0, finished_at: None, holding: None, gripper_gap_rad: None, settled: None,
-            task: None, phase: None, iteration: None, error_px: None, final_offset_px: None, acquire_height_m: None,
+            task: None, phase: None, iteration: None, error_px: None, final_offset_px: None, acquire_height_m: None, label_flip: None,
             episode: None, t_s: None, power_scale: None,
             sequence_id: None, step_index: None, step_type: None, repeat_index: None, repeats: None, failed_step: None, episodes: Vec::new(),
             align: None, align_turn_rad: None, tool_tilt_deg: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),

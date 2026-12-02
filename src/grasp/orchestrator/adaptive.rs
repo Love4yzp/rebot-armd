@@ -7,7 +7,7 @@ use crate::supervisor::ArmError;
 
 use super::{Orchestrator, POLL};
 use crate::grasp::{
-    box_centre, rescale_frame_to_cam, Detection, MaskFocus, PlannedAdaptive, PlannedGrasp,
+    box_centre, relabel_matches, rescale_frame_to_cam, Detection, MaskFocus, PlannedAdaptive, PlannedGrasp,
     TABLE_CLEARANCE_M,
 };
 
@@ -221,7 +221,8 @@ impl Orchestrator {
     /// - Rejects stale/cached frames (`frame_id <= after`, `captured_at < not_before`,
     ///   `policy_captured_at < not_before`, and in stream mode without `age_ms`, requires a
     ///   strictly newer frame past a post-settle barrier frame).
-    /// - Verifies target label, rejects ambiguous same-label duplicates, checks pixel error,
+    /// - Verifies target label (another label only when no same-label detection is near and
+    ///   [`relabel_matches`] holds against the projected footprint box), rejects ambiguous duplicates, checks pixel error,
     ///   base-frame XY displacement on the target mid-plane, projected box area ratio, and
     ///   orientation consistency (contour principal axis / angle / elongated box aspect).
     #[allow(clippy::too_many_arguments)]
@@ -464,6 +465,20 @@ impl Orchestrator {
                 })
                 .filter(|(_, _, dist)| *dist <= s.acquire_dist_px)
                 .collect();
+            // none under the label: the detector may relabel the target seen from this pose
+            // (`relabel_matches` against the projected footprint box); same-label preferred
+            if matches.is_empty() {
+                matches = frame
+                    .detections
+                    .iter()
+                    .filter(|d| d.box_norm.iter().all(|v| v.is_finite()) && d.box_norm[2] > d.box_norm[0] && d.box_norm[3] > d.box_norm[1])
+                    .map(|d| {
+                        let c = self.cam.to_px(box_centre(&d.box_norm));
+                        (d, c, (c[0] - pred_px[0]).hypot(c[1] - pred_px[1]))
+                    })
+                    .filter(|(d, _, dist)| *dist <= s.acquire_dist_px && relabel_matches(&d.box_norm, &focus_box, *dist, s))
+                    .collect();
+            }
 
             if matches.is_empty() {
                 unmatched += 1;
@@ -649,6 +664,9 @@ impl Orchestrator {
                 }
             }
 
+            if !best.label.eq_ignore_ascii_case(label) {
+                self.record_label_flip(&best.label).await;
+            }
             return Ok((best.clone(), jaw_ev));
         }
     }
