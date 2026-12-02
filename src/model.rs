@@ -320,7 +320,9 @@ impl RestingPosePolicy {
     pub fn rebot_dm() -> Self {
         Self {
             positions: None,
-            position_tolerances: vec![0.15, 0.08, 0.08, 0.08, 0.08, 0.08],
+            // J2/J3 carry the arm (support_torque_limits); J1 and the wrist J4-J6 may rest
+            // looser (B601-DM 2026-12-02: J4 settled 0.105 rad off rest with torque off).
+            position_tolerances: vec![0.15, 0.08, 0.08, 0.15, 0.15, 0.15],
             max_total_deviation: 0.22,
             max_velocity: 0.015,
             joint_max_velocities: vec![0.005, 0.005, 0.005, 0.015, 0.015, 0.015, 0.015],
