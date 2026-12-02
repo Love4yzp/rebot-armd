@@ -549,7 +549,7 @@ impl ArmSupervisor {
         self.hub.kin_model().ensure(&cfg, wait)
     }
 
-    /// `capabilities.wasm_jog`: available only with an embedded artifact, a model that passed
+    /// `ui.wasm_jog`: available only with an embedded artifact, a model that passed
     /// the self-test and the RT executor owning the arm.
     pub fn wasm_jog_capability(&self) -> crate::jog::WasmJogCapability {
         let _ = self.kin_model(true);

@@ -54,7 +54,7 @@ async fn model_endpoint_serves_the_snapshot_and_its_revision() {
     let reason = cap["reason"].as_str().unwrap_or("");
     assert!(!reason.starts_with("self_test"), "{cap}");
     let (_, _, schema) = get(addr, "/api/v1/observation/schema").await;
-    assert_eq!(schema["capabilities"]["wasm_jog"], *cap);
+    assert_eq!(schema["ui"]["wasm_jog"], *cap);
 
     // the observation carries the same revision
     let (_, _, obs) = get(addr, "/api/v1/observation").await;

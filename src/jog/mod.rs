@@ -10,7 +10,7 @@ pub use selftest::{self_test, SelfTestFailure};
 pub use snapshot::{served_period_s, JogModel, KinSnapshot, KIN_ABI};
 pub use step::{JogInput, JogOutput, JogState};
 
-/// `capabilities.wasm_jog` of the observation schema.
+/// `ui.wasm_jog` of the observation schema.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WasmJogCapability {
     pub available: bool,

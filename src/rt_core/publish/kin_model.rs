@@ -152,7 +152,7 @@ impl KinModelHub {
         Ok((snap, json))
     }
 
-    /// `capabilities.wasm_jog` for the current model.
+    /// `ui.wasm_jog` for the current model.
     pub fn capability(&self, rt_executor_owned: bool) -> WasmJogCapability {
         let model = self.current();
         let reason = if artifact::JOG_WASM.is_none() {

@@ -1250,7 +1250,7 @@ impl ArmSupervisor {
     /// live `zero_convention` from `OwnerStateSnapshot` without RT allocations).
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
         let mut schema = self.owner_schema().await?;
-        schema.capabilities.wasm_jog = Some(self.wasm_jog_capability());
+        schema.ui.wasm_jog = Some(self.wasm_jog_capability());
         Ok(schema)
     }
 
