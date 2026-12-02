@@ -10,7 +10,12 @@ use crate::supervisor::ArmSupervisor;
 /// ESTOP_ACTIVE). None for messages that are not acknowledged.
 /// Preserves the legacy cancellation precedence (`command` > `preset` > `servo::is_servo_frame`),
 /// including mixed-field lease frames carrying `positions` or `mode: "cartesian_joint_stream"`.
-pub(super) fn cancelled_reply(value: &Value, code: &str, epoch: Option<u64>) -> Option<Value> {
+pub(super) fn cancelled_reply(
+    value: &Value,
+    jog_reply_tag: Option<servo::JogReplyTag>,
+    code: &str,
+    epoch: Option<u64>,
+) -> Option<Value> {
     let raw_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     let mut reply = json!({"status":409, "code":code, "error":code, "message":"Cancelled by a stop before it began"});
     if let Some(ep) = epoch {
@@ -25,11 +30,11 @@ pub(super) fn cancelled_reply(value: &Value, code: &str, epoch: Option<u64>) -> 
     } else if servo::is_servo_frame(raw_kind, value) {
         reply["type"] = json!("servo_reject");
         reply["reason"] = json!("stopped");
-        if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-            servo::attach_jog_tag(&mut reply, armed, seq);
-        }
     } else {
         return None;
+    }
+    if let Some(tag) = jog_reply_tag {
+        servo::attach_jog_reply_tag(&mut reply, tag);
     }
     Some(reply)
 }
@@ -60,11 +65,7 @@ pub(super) fn ws_status_reject(
             Some(json!({"type":"preset_reject", "name":value.get("name"), "status":status, "code":code, "error":code, "message":msg}))
         }
         (FrameKind::Servo | FrameKind::ImplicitServo, Some(ReplyPolicy::ServoRejectOnly)) => {
-            let mut r = json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg});
-            if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-                servo::attach_jog_tag(&mut r, armed, seq);
-            }
-            Some(r)
+            Some(json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg}))
         }
         _ => None,
     }
@@ -72,6 +73,7 @@ pub(super) fn ws_status_reject(
 
 pub(super) fn owner_routing_reject(
     value: &Value,
+    jog_reply_tag: Option<servo::JogReplyTag>,
     supervisor: &ArmSupervisor,
     connection: &str,
     generation: u64,
@@ -92,12 +94,13 @@ pub(super) fn owner_routing_reject(
             executor_routing_reject(value, owner_mode)?
         }
     };
-    servo::finalize_ws_jog_reject(
+    servo::apply_ws_jog_reject(
         supervisor,
         generation,
-        value,
-        &mut reply,
+        jog_reply_tag,
         crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused,
+        None,
+        &mut reply,
     );
     Some(reply)
 }
