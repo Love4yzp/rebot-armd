@@ -149,6 +149,11 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 mkdir -p "${TARGET_DIR}"
+# The cockpit's jog WASM module, embedded in armd (build.rs reads ARMD_JOG_WASM). Built without
+# the riscv RUSTFLAGS above.
+JOG_WASM="${TARGET_DIR}/jog-wasm/armd_jog.wasm"
+env -u RUSTFLAGS "${REPO_ROOT}/scripts/build_jog_wasm.sh" "${JOG_WASM}"
+export ARMD_JOG_WASM="${JOG_WASM}"
 cargo "${CARGO_ARGS[@]}"
 
 BIN_PATH="${TARGET_DIR}/${TARGET_TRIPLE}/release/armd"

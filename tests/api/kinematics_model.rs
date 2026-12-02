@@ -92,7 +92,12 @@ async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
     match armd::rt_core::publish::kin_model::artifact::JOG_WASM {
         Some(bytes) => {
             assert_eq!(res.status(), reqwest::StatusCode::OK);
-            assert_eq!(res.bytes().await.unwrap().as_ref(), bytes);
+            let served = res.bytes().await.unwrap();
+            assert_eq!(served.as_ref(), bytes);
+            // CI compares the sha256 of the served bytes with the built artifact
+            if let Ok(path) = std::env::var("ARMD_JOG_SERVED_OUT") {
+                std::fs::write(path, &served).unwrap();
+            }
         }
         None => assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND),
     }
