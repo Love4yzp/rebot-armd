@@ -3701,20 +3701,15 @@ impl ArmConfig {
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),
-            // Free-motion residuals on the real arm (B601-DM, 2026-11-21): 2786 samples over
-            // pose-to-pose moves at speed 0.3/0.6, ±0.3 rad on every joint in 1 s and 2 s,
-            // linear moves at 0.04/0.08 m/s and J6 sweeps, outside the folded rest pose. Max
-            // |residual| J1 1.31, J2 1.75, J3 2.61, J4 0.41, J5 0.26, J6 0.29 N·m: the 2026-11-11
-            // values for J2 (1.19) and J6 (0.28) were exceeded by normal motion. Threshold =
-            // max(previous, 1.5 x measured max). Still off by default: contact detection is not
-            // validated with real contacts and faster motions (kits/recamera-b601dm/README.md)
+            // J1/J2 free-motion residuals from 1,631 real B601-DM moving samples:
+            // p99/max = 1.63/2.00 and 3.23/3.81 N·m. J3..J6 use the 2026-11-21 values.
+            // Contact detection is uncalibrated and off by default.
             collision: Some(crate::collision::CollisionPolicy {
                 enabled: false,
-                thresholds_nm: [2.0, 2.65, 3.9, 1.43, 0.87, 0.45],
-                // J2 and J3 rest on their supports at the folded pose, and J4 shows ~2.1 N·m
-                // residual there (0.4 N·m once lifted), above its 1.43 N·m threshold
-                // (real arm, 2026-11-12)
+                thresholds_nm: [3.0, 4.0, 3.9, 1.43, 0.87, 0.45],
+                // J2..J4 show support residuals at the folded pose (real arm, 2026-11-12).
                 rest_exempt_joints: Some([false, true, true, true, false, false]),
+                rest_tolerances: Some([0.5, 0.08, 0.08, 0.08, 0.08, 0.08]),
                 ..Default::default()
             }),
             // 60 % of TMAX for 100 ms on J1-J6: 16.8 N·m on J1-J3, 6.0 N·m on J4-J6. Chosen
