@@ -450,8 +450,7 @@ impl ArmSupervisor {
             #[cfg(not(target_arch = "wasm32"))]
             drop_safe_hold_worker: std::sync::Mutex::new(None),
         };
-        // the jog model follows every publication off-RT (wasm-jog-spec 2)
-        sup.hub.kin_model().spawn_worker(&sup.published_config, Duration::from_millis(20));
+        sup.hub.kin_model().spawn_worker(&sup.published_config, Duration::from_millis(20)); // jog model worker
         sup
     }
 
@@ -1140,7 +1139,8 @@ impl ArmSupervisor {
                             *writer = WriterEndpoint::Executor(handle.clone());
                             !self.startup_mutations_fenced()
                         },
-                        || self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release),
+                        // (c) take-back: the jog token's owner epoch advances in this commit
+                        || { self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release); self.hub.kin_model().owner_transition(true) },
                     );
                     if !activated {
                         if let (Some(guard), Some(prior)) =

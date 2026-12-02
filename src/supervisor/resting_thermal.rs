@@ -504,7 +504,8 @@ impl SupervisorInner {
     /// joint zero calls it (a conservative superset of the snapshot's inputs); nothing else
     /// writes `model_generation`.
     pub(crate) fn advance_model_generation(&mut self) {
-        self.model_generation = self.model_generation.wrapping_add(1).max(1);
+        // 24 bits, the width the exposed-token atomic carries (KinModelHub)
+        self.model_generation = self.model_generation % 0x00ff_ffff + 1;
         self.core.hub().kin_model().advance(self.model_generation);
     }
 

@@ -48,8 +48,10 @@ struct Built {
 ///
 /// # Token validity: one atomic
 ///
-/// [`Self::exposed`] is the only source of a valid `model_rev`: `owner generation << 32 |
-/// sha256[0..8]`, the low half 0 meaning "pending, no token". The RT executor's servo ingress
+/// [`Self::exposed`] is the only source of a valid `model_rev` and of the owner mode it is
+/// valid under: `generation (24 bits) << 40 | owner epoch (8 bits) << 32 | sha256[0..8]`. The
+/// owner epoch is odd while the RT executor owns the arm; the low half 0 means "pending, no
+/// token". The RT executor's servo ingress
 /// ([`Self::check_rev`]), the model endpoint and schema ([`Self::model_and_capability`]), the
 /// observation fill and serialization ([`Self::rev_for`], [`Self::filter_sampled`]) and the
 /// worker's install all read or write that value.
@@ -61,9 +63,13 @@ struct Built {
 ///   a compare-exchange from `(generation, 0)`, and only for a model whose generation is that
 ///   generation (it was built from the config published with it) while the RT executor owns
 ///   the arm.
-/// - (c) A handback to Legacy clears the low half in the handback operation
-///   ([`Self::withdraw_for_legacy`]); cached observation samples are filtered against the value
-///   at serialization.
+/// - (c) Every owner change (handback, take-back) advances the owner epoch and clears the low
+///   half in the ownership commit itself ([`Self::owner_transition`]), so an exposure prepared
+///   under the old epoch always fails its compare-exchange; cached observation samples are
+///   filtered against the value at serialization.
+/// - Every advance of (a) is followed by a publication of the active config carrying the new
+///   generation: by the change's own commit path, or, for the owner-local driver-limit commit
+///   of a Clear, by the worker from [`Self::request_limits_publication`].
 ///
 /// The published config carries the generation it was activated with (`PublishedConfig::
 /// model_generation`) so the worker never installs geometry of an older config under a newer
@@ -73,8 +79,11 @@ pub struct KinModelHub {
     exposed: AtomicU64,
     /// `f64` bits of the period the live reference path served targets at (0: not seen yet).
     live_period_bits: AtomicU64,
-    /// The RT executor owns the arm (set by the owner transitions).
-    rt_executor_owned: std::sync::atomic::AtomicBool,
+    /// Driver limits the owner committed outside a config commit (a Clear), for the worker to
+    /// publish with their generation: `[min, max, vel]` bits per joint, the generation last.
+    limits_pub: [AtomicU64; 3 * crate::rt_core::ids::MAX_DOF + 1],
+    #[cfg(any(test, feature = "testing"))]
+    before_expose_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     current: RwLock<Built>,
     build: Mutex<()>,
     worker: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
@@ -113,19 +122,29 @@ pub fn parse_rev(rev: &str) -> Option<(u64, u64, u32)> {
         return None;
     }
     // canonical decimal only: no leading zero, no sign
-    let generation: u64 = g.parse::<u64>().ok().filter(|v| *v > 0 && g.len() == v.to_string().len())?;
+    if g.len() > 1 && g.starts_with('0') {
+        return None;
+    }
+    let generation: u64 = g.parse::<u64>().ok().filter(|v| *v > 0)?;
     Some((u64::from_str_radix(b, 16).ok()?, generation, u32::from_str_radix(h, 16).ok()?))
 }
 
 const LOW: u64 = 0xffff_ffff;
+const EPOCH: u64 = 0xff << 32;
+const GEN_BITS: u64 = 0x00ff_ffff;
+
+fn gen_of(v: u64) -> u64 { v >> 40 }
+fn epoch_rt(v: u64) -> bool { (v >> 32) & 1 == 1 }
 
 impl KinModelHub {
     pub fn new(boot: u64) -> Self {
         Self {
             boot,
-            exposed: AtomicU64::new(1 << 32),
+            exposed: AtomicU64::new(1 << 40),
             live_period_bits: AtomicU64::new(0),
-            rt_executor_owned: std::sync::atomic::AtomicBool::new(false),
+            limits_pub: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(any(test, feature = "testing"))]
+            before_expose_hook: Mutex::new(None),
             current: RwLock::new(Built::default()),
             build: Mutex::new(()),
             worker: Mutex::new(None),
@@ -133,29 +152,49 @@ impl KinModelHub {
         }
     }
 
-    /// (a) Owner side, RT-safe: generation `generation` is in force, no token until the worker
-    /// installs its model.
-    pub fn advance(&self, generation: u64) { self.exposed.store(generation << 32, Ordering::Release); }
-
-    /// (c) Owner side: handback to Legacy; no token from this operation on.
-    pub fn withdraw_for_legacy(&self) {
-        self.rt_executor_owned.store(false, Ordering::Release);
-        let _ = self.exposed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(v & !LOW));
+    /// (a) Owner side, RT-safe: generation `generation` (24 bits) is in force, no token until
+    /// the worker installs its model; the owner epoch is kept.
+    pub fn advance(&self, generation: u64) {
+        let g = generation & GEN_BITS;
+        let _ = self.exposed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((g << 40) | (v & EPOCH)));
     }
 
-    /// Owner side: the RT executor took the arm; the worker may expose again.
+    /// (c) Owner side: an owner change committed. Advances the epoch to the parity of the new
+    /// owner (odd: RT executor) and clears the token, in one atomic operation.
+    pub fn owner_transition(&self, rt_executor: bool) {
+        let _ = self.exposed.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            let mut e = ((v >> 32) & 0xff) + 1;
+            if (e & 1 == 1) != rt_executor {
+                e += 1;
+            }
+            Some((v & !LOW & !EPOCH) | ((e & 0xff) << 32))
+        });
+    }
+
+    /// Handback to Legacy: [`Self::owner_transition`] to Legacy.
+    pub fn withdraw_for_legacy(&self) { self.owner_transition(false); }
+
     pub fn set_rt_executor_owned(&self, owned: bool) {
-        if owned {
-            self.rt_executor_owned.store(true, Ordering::Release);
-        } else {
-            self.withdraw_for_legacy();
+        if owned != self.rt_executor_owned() {
+            self.owner_transition(owned);
         }
     }
 
-    pub fn rt_executor_owned(&self) -> bool { self.rt_executor_owned.load(Ordering::Acquire) }
+    pub fn rt_executor_owned(&self) -> bool { epoch_rt(self.exposed.load(Ordering::Acquire)) }
 
-    /// The owner's model generation.
-    pub fn owner_generation(&self) -> u64 { self.exposed.load(Ordering::Acquire) >> 32 }
+    /// The owner's model generation (24 bits).
+    pub fn owner_generation(&self) -> u64 { gen_of(self.exposed.load(Ordering::Acquire)) }
+
+    /// Owner side, RT-safe: driver limits committed outside a config commit (a Clear) under
+    /// `generation`; the worker publishes them with it (`limits`: `[min, max, vel]` per joint).
+    pub fn request_limits_publication(&self, generation: u64, limits: &[[f32; 3]]) {
+        for (i, l) in limits.iter().take(crate::rt_core::ids::MAX_DOF).enumerate() {
+            for k in 0..3 {
+                self.limits_pub[3 * i + k].store(u64::from(l[k].to_bits()) | (1 << 32), Ordering::Relaxed);
+            }
+        }
+        self.limits_pub[3 * crate::rt_core::ids::MAX_DOF].store(generation & GEN_BITS, Ordering::Release);
+    }
 
     /// Owner side (RT-safe): the period the reference path just served targets at.
     pub fn set_live_served_period(&self, period_s: f64) {
@@ -172,7 +211,7 @@ impl KinModelHub {
     }
 
     fn label(&self, v: u64) -> Option<HolderLabel> {
-        (v & LOW != 0).then(|| format_rev(self.boot, v >> 32, v as u32))
+        (v & LOW != 0 && epoch_rt(v)).then(|| format_rev(self.boot, gen_of(v), v as u32))
     }
 
     /// The exposed token, None while pending or not RT-owned. RT-safe (no allocation, no lock).
@@ -181,7 +220,7 @@ impl KinModelHub {
     /// The exposed token when it names `owner_generation` (the RT fill passes its own).
     pub fn rev_for(&self, owner_generation: u64) -> Option<HolderLabel> {
         let v = self.exposed.load(Ordering::Acquire);
-        if v >> 32 == owner_generation { self.label(v) } else { None }
+        if gen_of(v) == owner_generation & GEN_BITS { self.label(v) } else { None }
     }
 
     /// Serialization of a cached observation sample: its token survives only while it is still
@@ -196,8 +235,14 @@ impl KinModelHub {
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn set_generation_for_test(&self, generation: u64, sha8: u32) {
-        self.rt_executor_owned.store(true, Ordering::Release);
-        self.exposed.store((generation << 32) | u64::from(sha8.max(1)), Ordering::Release);
+        self.exposed.store(((generation & GEN_BITS) << 40) | (1 << 32) | u64::from(sha8.max(1)), Ordering::Release);
+    }
+
+    /// Test hook: runs in the worker's exposure between its read and its compare-exchange.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_before_expose_hook(&self, hook: Option<Box<dyn Fn() + Send + Sync>>) {
+        *self.before_expose_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// Generation of the installed model, 0 without one.
@@ -268,11 +313,21 @@ impl KinModelHub {
     /// executor owns the arm and the model passed its self-test.
     fn expose_current(&self) {
         let Some(m) = self.current() else { return };
-        if !self.rt_executor_owned() || m.self_test.is_err() {
+        if m.self_test.is_err() {
             return;
         }
+        let v = self.exposed.load(Ordering::Acquire);
+        // (b): pending, RT-owned epoch, the model's generation; the CAS fails after any advance
+        // or owner change since this read
+        if v & LOW != 0 || !epoch_rt(v) || gen_of(v) != m.generation & GEN_BITS {
+            return;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(h) = self.before_expose_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            h();
+        }
         let sha8 = u64::from(u32::from_str_radix(&m.sha256[..8], 16).unwrap_or(1).max(1));
-        let _ = self.exposed.compare_exchange(m.generation << 32, (m.generation << 32) | sha8, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.exposed.compare_exchange(v, v | sha8, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Starts the build worker: a named `SCHED_OTHER` thread that every `period` installs and
@@ -314,11 +369,33 @@ impl KinModelHub {
         if !self.rt_executor_owned() {
             return;
         }
+        self.publish_requested_limits(cfgs);
         let pending = self.exposed.load(Ordering::Acquire) & LOW == 0;
         let stale = cfgs.latest().is_some_and(|c| !self.is_current_for(&c, self.live_period_bits.load(Ordering::Acquire)));
         if pending || stale {
             let _ = self.ensure(cfgs, true);
         }
+    }
+
+    /// Publishes owner-local driver limits (a Clear) with their generation when that is the
+    /// owner's and the published config lags it.
+    fn publish_requested_limits(&self, cfgs: &PublishedConfigHub) {
+        let g = self.limits_pub[3 * crate::rt_core::ids::MAX_DOF].load(Ordering::Acquire);
+        if g == 0 || g != self.owner_generation() || cfgs.latest().is_none_or(|c| c.model_generation & GEN_BITS == g) {
+            return;
+        }
+        cfgs.update(|c| {
+            for (i, l) in c.config.limits.iter_mut().take(crate::rt_core::ids::MAX_DOF).enumerate() {
+                let rd = |k: usize| {
+                    let w = self.limits_pub[3 * i + k].load(Ordering::Relaxed);
+                    (w >> 32 == 1).then(|| f32::from_bits(w as u32))
+                };
+                if let (Some(a), Some(b), Some(v)) = (rd(0), rd(1), rd(2)) {
+                    (l.min_position, l.max_position, l.max_velocity) = (a, b, v);
+                }
+            }
+            c.model_generation = g;
+        });
     }
 
     /// Worker checks run so far.
@@ -377,10 +454,10 @@ impl KinModelHub {
             let g = self.current.read().unwrap_or_else(|e| e.into_inner());
             (g.model.clone(), g.error.clone())
         };
-        let rt = rt_executor_owned && self.rt_executor_owned();
+        let rt = rt_executor_owned && epoch_rt(v);
         let exposed = v & LOW != 0 && rt;
         let model = installed.clone().filter(|m| {
-            exposed && m.generation == v >> 32 && u32::from_str_radix(&m.sha256[..8], 16).unwrap_or(0) == v as u32
+            exposed && m.generation & GEN_BITS == gen_of(v) && u32::from_str_radix(&m.sha256[..8], 16).unwrap_or(0) == v as u32
         });
         let reason = if artifact::JOG_WASM.is_none() {
             Some("no_artifact".to_string())
@@ -388,7 +465,7 @@ impl KinModelHub {
             Some("not_rt_executor".to_string())
         } else if let Some(e) = error {
             Some(format!("no_model:{e}"))
-        } else if let Some(f) = installed.as_ref().filter(|m| m.generation == v >> 32).and_then(|m| m.self_test.as_ref().err()) {
+        } else if let Some(f) = installed.as_ref().filter(|m| m.generation & GEN_BITS == gen_of(v)).and_then(|m| m.self_test.as_ref().err()) {
             Some(format!("self_test:{}", f.check))
         } else if model.is_some() {
             None
@@ -682,5 +759,42 @@ mod tests {
         kin.stop_worker();
         assert_eq!(workers().len(), before, "worker joined on stop");
         kin.stop_worker(); // idempotent
+    }
+
+    /// Deterministic interleaving: the handback lands between the worker's read and its CAS.
+    #[test]
+    fn a_handback_between_read_and_cas_leaves_no_token() {
+        let (kin, cfgs) = rig();
+        let g = commit(&kin, &cfgs, |c| c.config.tcp_offset = [0.0, 0.0, 0.01]);
+        let k2 = Arc::clone(&kin);
+        kin.set_before_expose_hook(Some(Box::new(move || k2.withdraw_for_legacy())));
+        let m = kin.ensure(&cfgs, true).unwrap();
+        assert_eq!(m.generation, g);
+        assert!(!kin.rt_executor_owned());
+        assert!(kin.observation_rev().is_none(), "the exposure prepared under the RT epoch succeeded after the handback");
+        kin.set_before_expose_hook(None);
+        // a later take-back does not resurrect it without the worker's exposure under the new epoch
+        kin.owner_transition(true);
+        assert!(kin.observation_rev().is_none());
+        kin.ensure(&cfgs, true);
+        assert!(kin.observation_rev().is_some());
+    }
+
+    /// Take-back: nothing is exposed until the ownership commit (owner_transition) runs.
+    #[test]
+    fn take_back_exposes_nothing_before_the_ownership_commit() {
+        let (kin, cfgs) = rig();
+        kin.ensure(&cfgs, true);
+        kin.withdraw_for_legacy(); // handback
+        kin.spawn_worker(&cfgs, std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(kin.observation_rev().is_none(), "exposed while Legacy owns the arm");
+        kin.owner_transition(true); // the take-back commit
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while kin.observation_rev().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no token after the take-back commit");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        kin.stop_worker();
     }
 }
