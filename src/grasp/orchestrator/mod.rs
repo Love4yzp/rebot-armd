@@ -13,11 +13,10 @@ use crate::macro_action::{fail, ContactGuard, MacroCtx, Stop, SubDone};
 use crate::model::HoldingMode;
 use crate::motion::{self, GoalFrame, GoalSpec, GripperCommand, MotionError, RelFrame, Speed};
 use crate::supervisor::ArmSupervisor;
-use tracking::{GRASP_TRIGGER_WAIT_MS, LATE_FRAME_WAIT_MS};
 use super::{
     approach_pose, box_centre, camera_down_pose, envelope_with_contact, grasp_mode, grasp_plane,
-    median, rescale_frame_to_cam, table_violation, transition_pose, CamModel, DepthCache,
-    Detection, DetectionFrame, DetectionSource, GraspSetup, HeightSource, MaskFocus, PlannedGrasp,
+    median, table_violation, transition_pose, CamModel, DepthCache,
+    DetectionFrame, DetectionSource, GraspSetup, HeightSource, PlannedGrasp,
     PreOpen, Tracker, VisionMode, WidthSource, YawSource, TABLE_CLEARANCE_M,
 };
 
@@ -229,122 +228,6 @@ impl Orchestrator {
     async fn set_mask_focus(&self, label: Option<String>, box_norm: [f64; 4], ttl_ms: u64) {
         if let Err(e) = self.source.set_mask_focus(label, box_norm, ttl_ms).await {
             tracing::debug!("Mask focus request failed (ignored): {e}");
-        }
-    }
-
-    /// Next fresh frame (captured after `since` + settle delay) containing the target.
-    /// TARGET_LOST when: frames keep arriving but all predate the settle time, `lost_timeout_s`
-    /// after max(now, settle time) (stale frames do not extend it); no frame arrives for
-    /// max(3 s, `lost_timeout_s`, two trigger waits plus 500 ms in triggered mode);
-    /// fresh frames miss the target `lost_frames` times or for `lost_timeout_s` from the call.
-    async fn fresh_match(&self, tracker: &Tracker, since: Instant, after: &mut Option<u64>) -> Result<Detection, Stop> {
-        let not_before = since + Duration::from_secs_f64(self.setup.settle_delay_s);
-        let started = Instant::now();
-        let observe_until = started.max(not_before) + Duration::from_secs_f64(self.setup.lost_timeout_s);
-        let mut last_frame = if self.triggered { started.max(not_before) } else { started };
-        let no_frame_limit = self.setup.lost_timeout_s.max(3.0);
-        let no_frame_limit = if self.triggered {
-            no_frame_limit.max((2 * GRASP_TRIGGER_WAIT_MS + LATE_FRAME_WAIT_MS) as f64 / 1000.0)
-        } else {
-            no_frame_limit
-        };
-        let mut unmatched = 0u32;
-        let mut saw_untrusted_ts = false;
-        loop {
-            self.check().await?;
-            let a = *after;
-            let focus = MaskFocus {
-                label: Some(tracker.label.clone()),
-                box_norm: tracker.predicted,
-                ttl_ms: 2000,
-            };
-            let get = async {
-                if self.triggered {
-                    // The triggered frame is taken once the arm has settled.
-                    tokio::time::sleep(not_before.saturating_duration_since(Instant::now())).await;
-                    let until = last_frame + Duration::from_secs_f64(no_frame_limit);
-                    tokio::time::timeout_at(
-                        until.into(),
-                        self.trigger_tracking_frame(a, &focus, not_before, until, false),
-                    ).await.unwrap_or(Ok(None))
-                } else {
-                    self.source.next_frame(a, 200).await
-                }
-            };
-            let next = tokio::select! {
-                r = get => r,
-                _ = async { loop { tokio::time::sleep(POLL).await; if !self.alive().await { break; } } } => return Err(Stop::Cancelled),
-            };
-            let mut frame = match next {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    if saw_untrusted_ts && Instant::now() > observe_until {
-                        return Err(fail(
-                            "NO_WIDTH_EVIDENCE",
-                            format!(
-                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
-                                self.setup.lost_timeout_s
-                            ),
-                        ));
-                    }
-                    if last_frame.elapsed().as_secs_f64() >= no_frame_limit {
-                        return Err(fail("TARGET_LOST", self.no_frame_message("No detection frames arrived")));
-                    }
-                    continue;
-                }
-                Err(e) => return Err(fail("DETECTION_UNAVAILABLE", format!("Detection source failed: {e}"))),
-            };
-            if !self.same_models(&frame) { return Err(fail("DETECTION_UNAVAILABLE", "model changed during grasp")); }
-            rescale_frame_to_cam(&mut frame, &self.cam);
-            last_frame = Instant::now();
-            if after.is_some_and(|a| frame.frame_id <= a) {
-                if last_frame > observe_until {
-                    if saw_untrusted_ts {
-                        return Err(fail(
-                            "NO_WIDTH_EVIDENCE",
-                            format!(
-                                "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
-                                self.setup.lost_timeout_s
-                            ),
-                        ));
-                    }
-                    return Err(fail(
-                        "TARGET_LOST",
-                        format!("No new frame arrived after frame_id {} within {:.1} s", after.unwrap_or(0), self.setup.lost_timeout_s),
-                    ));
-                }
-                tokio::time::sleep(POLL).await;
-                continue;
-            }
-            *after = Some(frame.frame_id);
-            // Gate evidence requires an upstream frame timestamp (`policy_captured_at.is_some()`,
-            // derived from valid upstream `age_ms`): a receipt-time fallback cannot prove settle.
-            if self.lens_known && frame.policy_captured_at.is_none() {
-                saw_untrusted_ts = true;
-                if last_frame > observe_until {
-                    return Err(fail(
-                        "NO_WIDTH_EVIDENCE",
-                        format!(
-                            "No frame with a valid upstream timestamp (age_ms) arrived within {:.1} s",
-                            self.setup.lost_timeout_s
-                        ),
-                    ));
-                }
-                continue;
-            }
-            if frame.captured_at < not_before
-                || frame.policy_captured_at.is_some_and(|pt| pt < not_before)
-            {
-                if last_frame > observe_until {
-                    return Err(fail("TARGET_LOST", format!("No frame captured after the motion settled within {:.1} s", self.setup.lost_timeout_s)));
-                }
-                continue;
-            }
-            if let Some(d) = tracker.find(&frame, &self.setup) { return Ok(d); }
-            unmatched += 1;
-            if unmatched >= self.setup.lost_frames || started.elapsed().as_secs_f64() > self.setup.lost_timeout_s {
-                return Err(fail("TARGET_LOST", format!("Target '{}' not seen for {unmatched} frames / {:.1} s", tracker.label, started.elapsed().as_secs_f64())));
-            }
         }
     }
 
