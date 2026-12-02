@@ -57,7 +57,34 @@ impl ScriptedClock {
         let mut s = self.state.lock().unwrap();
         let target = s.limit_ns + period_ns * steps;
         s.limit_ns = target;
-        let expect_park = target + period_ns;
+        self.wait_for_park(s, target + period_ns, finished);
+    }
+
+    /// Grant the entire release, including intra-release transition wakeups.
+    #[allow(dead_code)]
+    pub fn run_full_releases(&self, period_ns: u64, steps: u64) {
+        self.run_full_releases_until(period_ns, steps, || false);
+    }
+
+    #[allow(dead_code)]
+    pub fn run_full_releases_until(
+        &self,
+        period_ns: u64,
+        steps: u64,
+        finished: impl Fn() -> bool,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        let next = (s.limit_ns / period_ns + steps + 1) * period_ns;
+        s.limit_ns = next - 1;
+        self.wait_for_park(s, next, finished);
+    }
+
+    fn wait_for_park(
+        &self,
+        mut s: std::sync::MutexGuard<'_, ClockState>,
+        expect_park: u64,
+        finished: impl Fn() -> bool,
+    ) {
         self.cv.notify_all();
         let deadline = Instant::now() + Duration::from_secs(5);
         while s.waiting_for_ns != Some(expect_park) && !finished() {

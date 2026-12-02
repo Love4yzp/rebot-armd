@@ -1237,6 +1237,7 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
             .collect();
         actual.sort();
         let mut expected: Vec<(String, &'static str)> = vec![
+            ("src/driver/bus_servo/feetech/rt/shutdown_rest.rs".to_string(), "ProcessExit"),
             ("src/driver/can_servo/engine/recovery.rs".to_string(), "ProcessExit"),
             ("src/rt_core/safe_hold/mod.rs".to_string(), "Thermal"),
             ("src/supervisor/driver_transitions/mod.rs".to_string(), "ProcessExit"),
