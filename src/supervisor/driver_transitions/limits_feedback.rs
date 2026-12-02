@@ -461,13 +461,19 @@ impl SupervisorInner {
     /// Commits validated candidate driver limits in place and retires any previous error string
     /// off-thread (zero heap ops; invoked ONLY after `clear_check` passes).
     pub(crate) fn commit_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) {
+        // the jog model changes only when an effective limit does (a Clear re-commits the same
+        // limits; advancing then would leave the token pending with nothing to publish)
+        let mut changed = false;
         for i in 0..cand.dof {
+            let l = &self.config.limits[i];
+            changed |= l.min_position.to_bits() != cand.min[i].to_bits() || l.max_position.to_bits() != cand.max[i].to_bits()
+                || l.max_velocity.to_bits() != cand.vel[i].to_bits();
             self.config.limits[i].min_position = cand.min[i];
             self.config.limits[i].max_position = cand.max[i];
             self.config.limits[i].max_velocity = cand.vel[i];
             self.cached_driver_pos_limits[i] = cand.raw_pos[i];
         }
-        self.bump_motion_config_revision();
+        if changed { self.bump_motion_config_revision(); } else { self.bump_motion_config_revision_same_model(); }
         if let Some(prev) = self.driver_config_error.take() {
             if self.retired_driver_config_error.is_none() {
                 self.retired_driver_config_error = Some(prev);
@@ -635,5 +641,47 @@ impl SupervisorInner {
             .map(|&i| self.core.feedback().seq(i))
             .collect();
         (self.measured_positions.clone(), vels, instants, seqs)
+    }
+}
+
+#[cfg(test)]
+mod jog_model_tests {
+    use super::super::CandidateDriverLimits;
+    use crate::model::ArmConfig;
+    use crate::supervisor::SupervisorInner;
+
+    fn current(inner: &SupervisorInner) -> CandidateDriverLimits {
+        let mut c = CandidateDriverLimits {
+            dof: inner.config.dof,
+            min: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            max: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            vel: [0.0; crate::rt_core::mailbox::MAX_DOF],
+            raw_pos: [None; crate::rt_core::mailbox::MAX_DOF],
+        };
+        for i in 0..c.dof {
+            let l = &inner.config.limits[i];
+            (c.min[i], c.max[i], c.vel[i]) = (l.min_position, l.max_position, l.max_velocity);
+        }
+        c
+    }
+
+    /// A Clear re-commits the driver limits (clear_fault_executor -> commit_driver_limits_bounded):
+    /// unchanged limits keep the jog model generation, so the token is not left pending with
+    /// nothing to publish; a real limit change advances it.
+    #[test]
+    fn unchanged_driver_limits_keep_the_jog_model_generation() {
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        let g0 = inner.model_generation;
+        let rev0 = inner.motion_config_revision;
+        let same = current(&inner);
+        inner.commit_driver_limits_bounded(&same);
+        assert_eq!(inner.model_generation, g0, "a Clear with unchanged limits advanced the model generation");
+        assert_ne!(inner.motion_config_revision, rev0);
+        let mut narrower = current(&inner);
+        narrower.max[0] -= 0.1;
+        inner.commit_driver_limits_bounded(&narrower);
+        assert_eq!(inner.model_generation, g0 + 1);
+        assert_eq!(inner.core.hub().kin_model().owner_generation(), g0 + 1);
+        assert!(inner.core.hub().kin_model().observation_rev().is_none(), "pending after a real change");
     }
 }
