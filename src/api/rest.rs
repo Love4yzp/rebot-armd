@@ -541,6 +541,9 @@ pub struct OwnerStatusResponse {
     pub start_state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_notice: Option<&'static str>,
+    /// Recoverable startup condition, e.g. a torque-off joint away from the resting pose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_warning: Option<String>,
     pub safe_hold_state: &'static str,
     pub safe_hold_reason: Option<&'static str>,
     /// "available" or the current refusal code while SAFE-HOLD owns the driver.
@@ -612,6 +615,7 @@ pub async fn get_owner_status(
             "unclassified"
         },
         startup_notice: startup.startup_notice(),
+        startup_warning: startup.startup_warning.get().cloned(),
         safe_hold_state: if exited {
             "exited"
         } else if active {

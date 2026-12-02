@@ -101,6 +101,8 @@ pub struct SafeHoldControl {
     pub startup_owner_source: std::sync::OnceLock<crate::rt_core::executor::StartupOwnerSource>,
     startup_timeout_requested: AtomicBool,
     startup_unqualified: AtomicBool,
+    /// Recoverable startup condition worth telling the operator (e.g. off the resting pose).
+    pub startup_warning: std::sync::OnceLock<String>,
     start_state: AtomicU8,
     startup_fault: AtomicU64,
     startup_cancel: AtomicU8,
@@ -154,6 +156,7 @@ impl SafeHoldControl {
             startup_owner_source: std::sync::OnceLock::new(),
             startup_timeout_requested: AtomicBool::new(false),
             startup_unqualified: AtomicBool::new(false),
+            startup_warning: std::sync::OnceLock::new(),
             start_state: AtomicU8::new(0),
             startup_fault: AtomicU64::new(0),
             startup_cancel: AtomicU8::new(0),

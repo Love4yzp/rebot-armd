@@ -141,6 +141,49 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
     survey
 }
 
+/// Joint farthest outside its resting-pose tolerance, as (joint index, distance rad).
+fn farthest_off_rest(positions: &[f32], rest: &[f32], tolerances: &[f32]) -> Option<(usize, f32)> {
+    positions
+        .iter()
+        .zip(rest)
+        .zip(tolerances)
+        .enumerate()
+        .filter_map(|(joint, ((&q, &r), &tol))| {
+            let distance = (q - r).abs();
+            (q.is_finite() && distance > tol).then_some((joint, distance))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+pub(crate) fn off_rest_warning(joint: usize, distance: f32) -> String {
+    format!(
+        "J{} is {distance:.2} rad from the resting pose; straighten it by hand (torque is off) or use Park after Enable",
+        joint + 1
+    )
+}
+
+/// A confirmed torque-off start away from the resting pose is a normal start:
+/// report the joint so the operator can put the arm back before relying on rest.
+pub(super) fn report_off_rest(core: &SupervisorInner, status: &crate::rt_core::safe_hold::SafeHoldControl) {
+    let Some(policy) = core.config.resting_pose.as_ref() else { return };
+    let Some(rest) = policy.positions.as_deref() else { return };
+    let mut states = Vec::with_capacity(core.config.dof);
+    let read = core
+        .driver
+        .as_ref()
+        .and_then(|slot| slot.with_ref(|driver| driver.read_cached_joint_states_into(&mut states)))
+        .flatten();
+    if read.is_none() {
+        return;
+    }
+    let positions: Vec<f32> = states.iter().map(|state| state.position).collect();
+    if let Some((joint, distance)) = farthest_off_rest(&positions, rest, &policy.position_tolerances) {
+        let warning = off_rest_warning(joint, distance);
+        tracing::warn!("Startup: {warning}");
+        let _ = status.startup_warning.set(warning);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn assert_feetech_startup_disarmed(axes: &[AxisProbe], report: ProbeReport) {
     let survey = classify(axes, report, false);
