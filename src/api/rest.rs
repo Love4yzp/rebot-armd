@@ -238,8 +238,9 @@ impl ApiError {
     /// Typed motor refusals with EEPROM limits, timeout, missing reply, or J7 mode details are
     /// stamped with the request's epoch on REST and WS.
     pub fn is_typed_enable_refusal(&self) -> bool {
-        self.code.as_deref() == Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS)
-            || self.is_typed_motor_settings_refusal()
+        matches!(self.code.as_deref(), Some(
+            crate::model::FEETECH_POSITION_OUTSIDE_LIMITS | crate::driver::FEETECH_GOAL_MISMATCH
+        )) || self.is_typed_motor_settings_refusal()
     }
 
     pub fn is_typed_motor_settings_refusal(&self) -> bool {
@@ -591,6 +592,7 @@ pub async fn get_owner_status(
         SafeHoldReason::HandbackStalled => Some("handback_stalled"),
         SafeHoldReason::SessionUncertainState => Some("session_uncertain_state"),
         SafeHoldReason::StartupEnergized => Some("startup_energized"),
+        SafeHoldReason::FeetechGoalMismatch => Some(crate::driver::FEETECH_GOAL_MISMATCH),
     };
     Json(OwnerStatusResponse {
         feetech_qualification: supervisor.feetech_qualification(),

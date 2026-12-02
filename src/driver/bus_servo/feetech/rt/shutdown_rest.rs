@@ -132,7 +132,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             let now = self.clock_now();
             return match self.rt.finished.take() {
                 Some(Ok(outcome)) => Ok(TorqueProgress::Done(outcome)),
-                Some(Err(info)) => Err(ArmDriverError::FeetechPositionOutsideLimits(info)),
+                Some(Err(error)) => Err(error),
                 None => {
                     if let Some(on) = self.rt_mixed_shutdown_on_mask(now) {
                         self.rt_finish_mixed_shutdown(job, &slot, on);

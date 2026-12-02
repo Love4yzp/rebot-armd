@@ -337,16 +337,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 TorqueSampleSource::AncillaryRead => {
                     self.motor_status[axis] |= frame.error;
-                    if (complete || clean_subset) && !frame.late && !adverse {
-                        self.rt_apply_ancillary_telemetry(axis, frame);
-                        self.rt.authority.axes[axis].ancillary_at = frame.req_started_at;
-                        if rest_release.is_some() {
+                    if (complete || clean_subset) && !frame.late {
+                        if !adverse {
+                            self.rt_apply_ancillary_telemetry(axis, frame);
+                            self.rt.authority.axes[axis].ancillary_at = frame.req_started_at;
+                        }
+                        if rest_release.is_some() && !adverse {
                             let held_status = self.motor_status[axis];
                             self.rt_apply_pose2_reply(
                                 axis, frame.error, [frame.params[0], frame.params[1]],
                                 frame.rx_at, frame.req_started_at,
                             );
                             self.motor_status[axis] |= held_status;
+                        } else {
+                            let present = super::codec::decode_present_position(u16::from_le_bytes([
+                                frame.params[0], frame.params[1],
+                            ]));
+                            self.rt_check_enable_drift(axis, present, frame.req_started_at, frame.rx_at);
                         }
                     }
                     if let Some(release) = rest_release {
@@ -437,6 +444,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             return self.rt_scheduled_idle();
         }
         self.rt_scheduled_ancillary();
+        if self.rt_goal_protection_pending() {
+            return self.rt_service_goal_protection();
+        }
         // When the owner withholds output, continue sampling without granting a goal.
         self.rt_scheduled_batch(None)?;
         Ok(())
@@ -721,6 +731,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(0);
         }
         let goal_start = (!retired).then(|| slot.goal_start(&authority)).flatten();
+        if goal_start.is_none() && self.rt_enable_monitor_active(self.clock_now()) {
+            // A late authority reply leaves no output opportunity. Avoid
+            // starting a truncated pose exchange that would quarantine the
+            // next release's standalone ancillary position read.
+            return Ok(0);
+        }
         let sources = FenceSources {
             abort_flag: self.abort_flag.as_deref(), estop_state: self.estop_state.as_deref(),
             estop_gate: self.estop_gate.as_ref(), ..FenceSources::default()
@@ -729,6 +745,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(0);
         };
         let (_, posed) = self.rt_scheduled_read(&pose, TorqueSampleSource::PoseRead, false, None);
+        if self.rt_goal_protection_pending() {
+            // Keep the typed fault for post-output service, which enters SAFE-HOLD.
+            self.rt_attempt_goal_protection(slot.cutoff);
+            return Ok(0);
+        }
         let allowed = enabled & posed & !self.position_inhibit_mask();
         if probe {
             if goal_start.is_some() && pose.complete() && allowed == all {

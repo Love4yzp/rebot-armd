@@ -15,6 +15,7 @@ pub(super) fn enable_driver_err_code(e: &crate::driver::ArmDriverError) -> &'sta
         match e {
             E::TorqueOffWouldDrop | E::DisableRequestExpired => "TORQUE_OFF_WOULD_DROP",
             E::TimeoutReadbackMismatch { .. } => "MOTOR_TIMEOUT_UNSET",
+            E::FeetechGoalMismatch(_) => crate::driver::FEETECH_GOAL_MISMATCH,
             E::LeaseFenced | E::EnableAuthorityExpired => "LEASE_LOST",
             E::Transport(_) => "DRIVER_WRITE_FAILED",
             _ => "ENABLE_FAILED",
@@ -72,6 +73,7 @@ impl SupervisorInner {
         // Clear any stale typed enable witness before recording this failure.
         self.measured_hold.pending_motor_no_reply = None;
         self.measured_hold.pending_feetech_limit_refusal = None;
+        self.measured_hold.pending_feetech_goal_mismatch = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();
@@ -186,6 +188,9 @@ impl SupervisorInner {
             e.write_bounded(buf);
         });
         self.measured_hold.pending_ctrl_mode_mismatch = mismatch;
+        if let crate::driver::ArmDriverError::FeetechGoalMismatch(info) = e {
+            self.measured_hold.pending_feetech_goal_mismatch = Some(*info);
+        }
         message
     }
 
@@ -198,6 +203,9 @@ impl SupervisorInner {
             self.measured_hold.pending_motor_no_reply = None;
             self.measured_hold.pending_ctrl_mode_mismatch = None;
             return Some(crate::rt_core::enable_witness::EnableWitness::TimeoutUnset(info));
+        }
+        if let Some(info) = self.measured_hold.pending_feetech_goal_mismatch.take() {
+            return Some(crate::rt_core::enable_witness::EnableWitness::FeetechGoalMismatch(info));
         }
         if let Some(info) = self.measured_hold.pending_feetech_limit_refusal.take() {
             return Some(crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info));

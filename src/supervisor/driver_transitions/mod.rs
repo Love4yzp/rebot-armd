@@ -524,6 +524,7 @@ pub struct MeasuredHoldTracker {
     pub enable_failed_cause: crate::safety::BoundedText<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>,
     /// Joint mask for the current request's zero-frame `MOTOR_NO_REPLY` witness.
     pub(super) pending_motor_no_reply: Option<u32>,
+    pub(super) pending_feetech_goal_mismatch: Option<crate::driver::FeetechGoalMismatchInfo>,
     pub(super) pending_feetech_limit_refusal: Option<crate::model::FeetechLimitRefusal>,
     /// Fixed-size zero-alloc slot for a typed `CtrlModeReadbackMismatch` witness on `ENABLE_FAILED`.
     pub pending_ctrl_mode_mismatch: Option<crate::driver::CtrlModeReadbackMismatchInfo>,
@@ -549,6 +550,7 @@ impl MeasuredHoldTracker {
             enable_failed_cause: crate::safety::BoundedText::empty(),
             pending_motor_no_reply: None,
             pending_feetech_limit_refusal: None,
+            pending_feetech_goal_mismatch: None,
             pending_ctrl_mode_mismatch: None,
             consecutive_lock_contended: 0,
             lock_contended_escalated: false,
@@ -569,6 +571,7 @@ impl MeasuredHoldTracker {
         self.enable_failed_cause = crate::safety::BoundedText::empty();
         self.pending_motor_no_reply = None;
         self.pending_feetech_limit_refusal = None;
+        self.pending_feetech_goal_mismatch = None;
         self.pending_ctrl_mode_mismatch = None;
         self.consecutive_lock_contended = 0;
         self.lock_contended_escalated = false;

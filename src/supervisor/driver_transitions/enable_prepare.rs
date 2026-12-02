@@ -608,6 +608,7 @@ impl SupervisorInner {
         };
         self.measured_hold.pending_motor_no_reply = None;
         self.measured_hold.pending_feetech_limit_refusal = None;
+        self.measured_hold.pending_feetech_goal_mismatch = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
         let _ = self.safety.take_timeout_unset();

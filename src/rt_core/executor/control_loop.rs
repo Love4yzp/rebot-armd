@@ -68,7 +68,7 @@ pub(super) fn run(
     let mut publish_gen = initial_generation;
     let mut panicked = false;
     let mut session_uncertain_safe_hold = false;
-    let mut post_output_failed = false;
+    let mut post_output_failure = None;
     {
         let core = core_slot.as_deref_mut().expect("core owned during control loop");
         let safe_hold_bufs = safe_hold_bufs_slot
@@ -742,7 +742,11 @@ pub(super) fn run(
                 Ok(Ok(_)) => step_res,
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "RT driver post-output service failed");
-                    post_output_failed = true;
+                    use super::safe_hold::SafeHoldReason;
+                    post_output_failure = Some(match err {
+                        crate::driver::ArmDriverError::FeetechGoalMismatch(_) => SafeHoldReason::FeetechGoalMismatch,
+                        _ => SafeHoldReason::TeardownWhileEnergized,
+                    });
                     step_res
                 }
                 Err(err) => step_res.and(Err(err)),
@@ -980,7 +984,7 @@ pub(super) fn run(
         } else {
             safe_hold_bufs.mirror_from_core(core);
             session_uncertain_safe_hold = core.sessions.take_safe_hold_requested();
-            if post_output_failed || session_uncertain_safe_hold || progress.tripped() {
+            if post_output_failure.is_some() || session_uncertain_safe_hold || progress.tripped() {
                 estop_state.request_safe_hold_entry();
                 internal_fault_lane.latch_control_safe_hold_fence();
                 break;
@@ -1007,14 +1011,14 @@ pub(super) fn run(
     let drain_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         core.revoke_sessions_on_stop(if panicked {
             "CONTROL_PANIC"
-        } else if session_uncertain_safe_hold || post_output_failed {
+        } else if session_uncertain_safe_hold || post_output_failure.is_some() {
             "SAFE_HOLD"
         } else {
             "STOPPED"
         });
         core.revoke_recorder_for_teardown(if panicked {
             "CONTROL_PANIC"
-        } else if session_uncertain_safe_hold || post_output_failed {
+        } else if session_uncertain_safe_hold || post_output_failure.is_some() {
             "SAFE_HOLD"
         } else {
             "SHUTDOWN"
@@ -1073,12 +1077,12 @@ pub(super) fn run(
     let writer_stalled = progress.tripped()
         && req_kind != LC_REQ_PROCESS_EXIT
         && !teardown_disable.requested.load(Ordering::Acquire);
-    if session_uncertain_safe_hold || post_output_failed || writer_stalled {
+    if session_uncertain_safe_hold || post_output_failure.is_some() || writer_stalled {
         if !core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
             let reason = if session_uncertain_safe_hold {
                 super::safe_hold::SafeHoldReason::SessionUncertainState
             } else {
-                super::safe_hold::SafeHoldReason::TeardownWhileEnergized
+                post_output_failure.unwrap_or(super::safe_hold::SafeHoldReason::TeardownWhileEnergized)
             };
             run_executor_safe_hold(
                 core_slot,
