@@ -145,6 +145,9 @@ pub struct ProbeReport {
     pub failure: Option<ProbeFailure>,
     /// Attributable startup telemetry showed motion during this survey.
     pub measured_motion: bool,
+    /// Axes (bit per axis) whose startup reads gave no valid reply: missing,
+    /// malformed or a nonzero servo status. Their torque state is unproven.
+    pub unanswered: u64,
 }
 
 impl ProbeReport {
@@ -155,6 +158,7 @@ impl ProbeReport {
         complete: true,
         failure: None,
         measured_motion: false,
+        unanswered: 0,
     };
 }
 

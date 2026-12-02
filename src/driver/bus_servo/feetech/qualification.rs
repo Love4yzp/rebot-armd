@@ -85,10 +85,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             return report;
         }
         self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
-        if self.feetech_probe_prev_steps.iter().any(Option::is_some) {
+        if self.feetech_probe_ran {
             // A repeated survey reuses the previous survey's reply widths.
             self.clock_pause(SHAPE_REUSE_GUARD);
         }
+        self.feetech_probe_ran = true;
         let mut limits = [None; MAX_DOF];
         for (axis, slot) in out.iter_mut().enumerate() {
             let id = self.servo_ids[axis];
@@ -206,18 +207,21 @@ impl<T: Transport> FeetechArmDriver<T> {
                     at: torque.rx_at,
                 })
             })();
-            let Some(probe) = result else {
-                if self.clock_now() >= deadline {
-                    report.failure = Some(ProbeFailure::Deadline);
-                }
+            if let Some(probe) = result {
+                *slot = probe;
+            } else {
                 tracing::warn!(
                     servo_id = id,
                     "Feetech startup survey: joint {} gave no valid reply; torque state unproven",
                     axis + 1
                 );
-                return report;
-            };
-            *slot = probe;
+                if self.clock_now() >= deadline {
+                    report.failure = Some(ProbeFailure::Deadline);
+                    return report;
+                }
+                // Keep surveying: a later servo that reports torque on must still be seen.
+                report.unanswered |= 1 << axis;
+            }
             // Read replies carry only ID and width. The bounded line also enforces
             // spacing between reuses of a width, even across different servo IDs.
             if axis + 1 < self.servo_ids.len() {
@@ -228,6 +232,17 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 self.clock_pause(settle.saturating_duration_since(self.clock_now()));
             }
+        }
+        if report.unanswered != 0 {
+            let missing: Vec<u8> = (0..out.len())
+                .filter(|axis| report.unanswered & (1 << axis) != 0)
+                .map(|axis| self.servo_ids[axis])
+                .collect();
+            tracing::warn!(
+                servo_ids = ?missing,
+                "Feetech startup survey incomplete: no valid reply from servo ids {missing:?}"
+            );
+            return report;
         }
         if limits[..out.len()].iter().all(Option::is_some) {
             self.feetech_limits = limits;
