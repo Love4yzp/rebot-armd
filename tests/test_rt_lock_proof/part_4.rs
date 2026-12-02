@@ -376,13 +376,40 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                 jog_seq: jseq,
             };
 
-            // Publish one coherent snapshot and queue an off-RT `request_abort` BEFORE entering
-            // the zero-lock RT window so `jog_gen_now` -> `matching_abort_class_rt` ->
-            // `bump_jog_gen_rt` -> `publish_rt` all run under `ControlThreadGuard` + `ReleaseGuard`.
+            // Publish once so JogFence holds `(a_abort, gen)`, then queue a lock-free off-RT
+            // `request_abort` BEFORE entering the zero-lock RT window.
             let _ = inner.publish_at(0.0, 1, false);
-            let snap_before_rt = inner.core.hub().latest().unwrap();
-            let a_abort = snap_before_rt.obs.jog_gen;
-            assert!(fence.request_abort(&snap_before_rt, gen, a_abort, OffRtAbortClass::BacklogFull));
+            let a_abort = fence.current();
+            assert!(fence.request_abort(gen, a_abort, OffRtAbortClass::BacklogFull));
+
+            // Prepare Feetech supervisor fixture BEFORE entering the zero-lock RT window.
+            let ft_cfg = ArmConfig::from_profile_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/profiles/so_arm101.json"
+            ))
+            .unwrap();
+            let mut ft_inner = SupervisorInner::new(ft_cfg);
+            ft_inner.rt_executor_owned = true;
+            ft_inner.lease_enabled = false;
+            ft_inner.is_torqued = true;
+            ft_inner.safety.set_torque(true).unwrap();
+            ft_inner.core.authorize_stream(armd::rt_core::mailbox::TargetAuthority {
+                stream: Some(servo_stream(0)),
+                ..armd::rt_core::mailbox::TargetAuthority::default()
+            });
+            let mut ft_frame = mk(
+                10,
+                0xdead_beef,
+                ft_inner.core.hub().jog_fence().current(),
+                1,
+                0,
+                dl,
+            );
+            ft_frame.stream = servo_stream(0);
+            ft_frame.authority.lease_generation = 0;
+            ft_frame.authority.epoch = ft_inner.safety.epoch_id();
+            ft_frame.authority.config_revision = ft_inner.workspace_revision;
+            ft_frame.dof = 6;
 
             let _rt_thread = ControlThreadGuard::enter();
             let _release = ReleaseGuard::enter();
@@ -438,6 +465,27 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             inner.fill_observation(0.04, &mut obs);
             assert_eq!(obs.jog_gen, a3 + 1);
             assert_eq!(obs.jog_cause.code.as_str(), "DIRTY_JUMP");
+
+            // r4 lock-free `publish_rt(gen, lease)` (via `set_jog_gen_for_test`) + `request_abort(lease, armed, class)` + `applied_stop_gen()`
+            let a4 = fence.current();
+            inner.set_jog_gen_for_test(a4);
+            assert!(fence.request_abort(gen, a4, OffRtAbortClass::SubmitRefused));
+            inner.tick_control(0.02);
+            inner.fill_observation(0.045, &mut obs);
+            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a4 + 1, "SUBMIT_REFUSED"));
+            assert_eq!(inner.advance_stop_generation(), 1);
+            inner.fill_observation(0.05, &mut obs);
+            assert_eq!(obs.stop_generation, 1);
+            assert_eq!(obs.jog_cause.code.as_str(), "STOPPED");
+
+            // r4 Feetech `JOG_UNSUPPORTED` refusal under zero-lock RT guard
+            assert_eq!(
+                ft_inner
+                    .consume_target_frame_with_validity(&ft_frame, PolicyValidityBounds::default(), &ctx0)
+                    .unwrap_err()
+                    .code,
+                "JOG_UNSUPPORTED"
+            );
         }
 
         // Part B: Live `armd-control` executor thread with detached SupervisorLock writer held throughout.
@@ -573,9 +621,7 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             });
 
             // Off-RT jog abort request releases retained target on next RT read without touching SupervisorLock.
-            let snap_live = sup.hub().latest().unwrap();
             assert!(sup.hub().jog_fence().request_abort(
-                &snap_live,
                 lease_gen,
                 armed0,
                 OffRtAbortClass::BacklogFull,

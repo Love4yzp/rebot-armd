@@ -221,17 +221,9 @@ impl armd::driver::ArmDriver for ZeroAllocDriver {
 
 #[test]
 fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
-    use std::sync::atomic::AtomicU64;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use armd::driver::ext::BoundedTxExt;
-    use armd::driver::rt_contract::{
-        ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, ReleaseSchedule,
-        RtDriverExt, RtIoBounds, StopOutput, TorqueEvidence,
-    };
-    use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
-    use armd::model::{ArmObservation, JointState, KeepoutBox, MotionLimitReason};
+    use armd::model::{ArmObservation, KeepoutBox, MotionLimitReason};
     use armd::power::predict_static_holding_current_a;
     use armd::rt_core::broker::{Authority, BootId};
     use armd::rt_core::ids::ArmId;
@@ -239,7 +231,6 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     use armd::rt_core::mailbox::{PolicyValidityBounds, TargetAuthority, TargetFrame, MAX_DOF};
     use armd::rt_core::ops::{CommitCtx, CoreOps, ServiceBudget};
     use armd::supervisor::targets::servo_stream;
-    use armd::supervisor_lock::DriverSlot;
     use armd::{SupervisorInner, TorqueIntent};
 
     const BOOT: BootId = BootId(0xA10C);
@@ -334,13 +325,13 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     inner.consume_target_frame_with_validity(&warm, PolicyValidityBounds::default(), &ctx0).unwrap();
     inner.stop_motion();
 
-    // Publish one coherent snapshot before counting so we can exercise `request_abort` ->
-    // `jog_gen_now` -> `matching_abort_class_rt` -> `bump_jog_gen_rt` -> `publish_rt` with 0 alloc.
+    // Publish once before counting so JogFence has `(armed_abort, gen)` published, then exercise
+    // `publish_rt(gen, lease)`, lock-free `request_abort(lease, armed, class)`, `applied_stop_gen()`,
+    // and RT consumption/stepping/release with strictly 0 allocs.
     let _ = inner.publish_at(0.0, 1, false);
-    let snap_abort = inner.core.hub().latest().unwrap();
     let fence = inner.core.hub().jog_fence().clone();
-    let armed_abort = snap_abort.obs.jog_gen;
-    assert!(fence.request_abort(&snap_abort, gen, armed_abort, OffRtAbortClass::BacklogFull));
+    let armed_abort = fence.current();
+    assert!(fence.request_abort(gen, armed_abort, OffRtAbortClass::BacklogFull));
 
     let armed0 = armed_abort + 1;
     let f_ok = make_frame(gen, ep, 0, rev, 2, hash, armed0, 2, &q_ok, now, dl);
@@ -422,6 +413,22 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     inner.fill_observation(0.06, &mut obs);
     assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (armed_ko + 1, "KEEPOUT_HOLD"));
 
+    // (j) Direct r4 lock-free `publish_rt(gen, lease)` (via `set_jog_gen_for_test`) +
+    //     `request_abort(lease, armed, class)` + `applied_stop_gen()` via `advance_stop_generation()`
+    //     + `fill_observation` — 0 allocs.
+    let a_direct = fence.current();
+    inner.set_jog_gen_for_test(a_direct);
+    assert!(!fence.request_abort(gen + 1, a_direct, OffRtAbortClass::IngressRefused));
+    assert!(!fence.request_abort(gen, a_direct + 1, OffRtAbortClass::IngressRefused));
+    assert!(fence.request_abort(gen, a_direct, OffRtAbortClass::SubmitRefused));
+    inner.tick_control(0.02);
+    inner.fill_observation(0.065, &mut obs);
+    assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a_direct + 1, "SUBMIT_REFUSED"));
+    assert_eq!(inner.advance_stop_generation(), 1);
+    inner.fill_observation(0.07, &mut obs);
+    assert_eq!(obs.stop_generation, 1);
+    assert_eq!(obs.jog_cause.code.as_str(), "STOPPED");
+
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "jog fence RT core paths allocated");
 
@@ -501,139 +508,21 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!(sl_inner.motion_limit.as_ref().map(|m| m.reason), Some(MotionLimitReason::Power));
     assert_eq!((sl_obs.jog_gen, sl_obs.jog_cause.code.as_str()), (armed_sl + 1, "STATIC_LOAD_HOLD"));
 
-    // 4. Scheduled Feetech even/odd slot with `MotionBaseline.echo`, odd-slot jaw overload
-    //    deferral, and paid non-jog echo clear (SO-ARM101) — 0 heap allocs.
-    struct ZeroAllocFeetechDriver {
-        q: [f32; 6],
-        sent_mask: Arc<AtomicU64>,
-        jaw_overload: Arc<std::sync::atomic::AtomicBool>,
-        jaw_lag_bits: Arc<std::sync::atomic::AtomicU32>,
-    }
-    impl BoundedTxExt for ZeroAllocFeetechDriver {
-        fn last_target_tx_sent_mask(&self) -> u64 { self.sent_mask.load(Ordering::Acquire) }
-    }
-    impl RtDriverExt for ZeroAllocFeetechDriver {
-        fn rt_io_bounds(&self) -> RtIoBounds {
-            RtIoBounds {
-                unit: IoUnit::SerialTransaction, max_tx_per_release: 16, max_rx_per_release: 16,
-                worst_unit_time: Duration::from_micros(500), axis_watchdog: None,
-                stall_limit: Duration::from_millis(50), evidence_reads_required: 1,
-                exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
-            }
-        }
-        fn begin_release(&mut self, _io: ReleaseIo) {}
-        fn supports_feetech_release_schedule(&self) -> bool { true }
-        fn end_release(&mut self) -> ReleaseIoUsed { ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true } }
-        fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
-            let n = self.q.len().min(out.len());
-            out[..n].fill(TorqueEvidence::UNKNOWN);
-            n
-        }
-        fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
-            Ok(StopOutput::Sent { mask: (1u64 << hold.len()) - 1 })
-        }
-    }
-    impl ArmDriver for ZeroAllocFeetechDriver {
-        fn capabilities(&self) -> DriverCapabilities {
-            DriverCapabilities {
-                temperature_feedback: true, load_feedback: false, torque_feedback: false,
-                velocity_feedback: true, torque_feedforward: false, enable_feedback: true,
-            }
-        }
-        fn tx_ext(&self) -> Option<&dyn BoundedTxExt> { Some(self) }
-        fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> { Some(self) }
-        fn rt_ext(&self) -> Option<&dyn RtDriverExt> { Some(self) }
-        fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> { Some(self) }
-        fn enable_state(&self) -> EnableState { EnableState::Enabled }
-        fn is_feedback_valid(&self) -> bool { true }
-        fn is_enabled(&self) -> bool { true }
-        fn feedback_all_within(&self, _dof: usize, _max_age: Duration) -> bool { true }
-        fn feedback_age_ms_into(&self, out: &mut Vec<Option<u64>>) { out.clear(); for _ in 0..6 { out.push(Some(0)); } }
-        fn feedback_ages_into(&self, out: &mut Vec<Option<Duration>>) { out.clear(); for _ in 0..6 { out.push(Some(Duration::ZERO)); } }
-        fn feedback_instants_into(&self, out: &mut Vec<Option<Instant>>) { let t = Instant::now(); out.clear(); for _ in 0..6 { out.push(Some(t)); } }
-        fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { let t = Instant::now(); out.clear(); for _ in 0..6 { out.push(Some(t)); } }
-        fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); for _ in 0..6 { out.push(1); } }
-        fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::ZERO); 6] }
-        fn fresh_joint_states_with_scratch(
-            &self,
-            joints: &[usize],
-            max_age: Duration,
-            _scratch: &mut Vec<JointState>,
-            out: &mut [JointState],
-        ) -> bool {
-            self.fresh_joint_states_into(joints, max_age, out)
-        }
-        fn fresh_joint_states_into(&self, joints: &[usize], _max_age: Duration, out: &mut [JointState]) -> bool {
-            if out.len() < joints.len() { return false; }
-            for (k, &j) in joints.iter().enumerate() {
-                let mut pos = self.q[j];
-                if j == 5 && self.jaw_overload.load(Ordering::Acquire) {
-                    pos = f32::from_bits(self.jaw_lag_bits.load(Ordering::Acquire));
-                }
-                out[k] = JointState { position: pos, velocity: 0.0, torque: 0.0, temperature: 30.0 };
-            }
-            true
-        }
-        fn motor_status_into(&self, out: &mut Vec<u8>) -> bool {
-            out.clear();
-            let g_st = if self.jaw_overload.load(Ordering::Acquire) { 0x20 } else { 0 };
-            out.extend_from_slice(&[0, 0, 0, 0, 0, g_st]);
-            true
-        }
-        fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
-            ((code & 0x20) != 0).then_some("Overload")
-        }
-        fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
-            out.clear();
-            for (i, &position) in self.q.iter().enumerate() {
-                let pos = if i == 5 && self.jaw_overload.load(Ordering::Acquire) {
-                    f32::from_bits(self.jaw_lag_bits.load(Ordering::Acquire))
-                } else {
-                    position
-                };
-                out.push(JointState { position: pos, velocity: 0.0, torque: 0.0, temperature: 30.0 });
-            }
-            Ok(())
-        }
-        fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-            Ok(self.q.iter().map(|&position| JointState { position, velocity: 0.0, torque: 0.0, temperature: 30.0 }).collect())
-        }
-        fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
-            let mask = self.sent_mask.load(Ordering::Acquire);
-            for (i, t) in targets.iter().enumerate() {
-                if i < self.q.len() && (mask & (1u64 << i)) != 0 {
-                    self.q[i] = t.position;
-                }
-            }
-            Ok(())
-        }
-        fn set_torque(&mut self, _enabled: bool) -> Result<(), ArmDriverError> { Ok(()) }
-    }
-
+    // 4. Feetech profile (`so_arm101.json`) RT `jog_admit` / `consume_target_frame`
+    //    `JOG_UNSUPPORTED` refusal — 0 heap allocs.
     let ft_cfg = ArmConfig::from_profile_file(concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json")).unwrap();
     let ft_dof = ft_cfg.dof;
     assert_eq!(ft_dof, 6);
-    let all_mask = (1u64 << ft_dof) - 1;
-    let sent_mask = Arc::new(AtomicU64::new(all_mask));
-    let jaw_overload = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let jaw_lag_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
-    let mut ft_core = SupervisorInner::new(ft_cfg).with_driver(Box::new(ZeroAllocFeetechDriver {
-        q: [0.0, 0.0, 0.0, 0.0, 0.0, 0.50],
-        sent_mask: Arc::clone(&sent_mask),
-        jaw_overload: Arc::clone(&jaw_overload),
-        jaw_lag_bits: Arc::clone(&jaw_lag_bits),
-    }));
+    let mut ft_core = SupervisorInner::new(ft_cfg);
     ft_core.rt_executor_owned = true;
     ft_core.lease_enabled = false;
     ft_core.tick(0.02);
-    let raw_drv = ft_core.driver.take().unwrap().into_driver_recover_for_safe_hold();
-    ft_core.driver = Some(DriverSlot::exclusive(raw_drv));
     ft_core.is_torqued = true;
     ft_core.torque_intent = TorqueIntent::On;
     ft_core.safety.set_torque(true).unwrap();
-    ft_core.commanded_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
-    ft_core.measured_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
-    ft_core.target_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
+    ft_core.commanded_positions.fill(0.0);
+    ft_core.measured_positions.fill(0.0);
+    ft_core.target_positions.fill(0.0);
     ft_core.prewarm_rt_buffers();
     ft_core.prewarm_observation_slots();
     ft_core.bump_motion_config_revision();
@@ -642,112 +531,48 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
         ..TargetAuthority::default()
     });
     let mut ft_obs = ArmObservation::blank_rt();
-    let ft_now = Instant::now();
-    let ft_sched = |idx: u64| ReleaseSchedule {
-        index: idx,
-        scheduled_at: ft_now,
-        cutoff: ft_now + Duration::from_millis(18),
-    };
-    // Warm Feetech baseline + observation buffers + servo buffers before counting.
-    let mut ft_warm_q = [0.0f32; MAX_DOF];
-    ft_warm_q[0] = 0.01;
-    let ft_ep = ft_core.safety.epoch_id();
-    let ft_rev = ft_core.workspace_revision;
-    let ft_ctx = CommitCtx { arm: ArmId::LOCAL, boot: BOOT, now: ft_now, stop_generation: 0 };
-    let ft_warm = TargetFrame {
-        arm: ArmId::LOCAL, boot: BOOT, stream: servo_stream(0), seq: 1,
-        authority: Authority { lease_generation: 0, epoch: ft_ep, stop_generation: 0, config_revision: ft_rev, parent_generation: 0 },
-        policy_generation: 0, input_at: ft_now, vision_at: None, vision_frame_id: None,
-        deadline: ft_now + Duration::from_secs(5), dof: 6, q: ft_warm_q, replaceable: true,
-        kin_hash: 0, jog_armed: 0, jog_seq: 0,
-    };
-    ft_core.consume_target_frame(&ft_warm, &ft_ctx).unwrap();
-    ft_core.stop_motion();
-    ft_core.testing_tick_feetech_release(ft_sched(0), &mut Instant::now);
     ft_core.fill_observation(0.0, &mut ft_obs);
-
-    let ft_hash = ft_core.core.hub().kin_model().active_kin_hash();
-    let ft_armed = ft_core.core.hub().jog_fence().current();
-    let mut q_ft1 = [0.0f32; MAX_DOF];
-    q_ft1[0] = 0.05;
-    q_ft1[5] = 0.51;
-    let mut q_ft2 = [0.0f32; MAX_DOF];
-    q_ft2[0] = 0.09;
-    q_ft2[5] = 0.51;
-    let mut q_ft_non_jog = [0.0f32; MAX_DOF];
-    q_ft_non_jog[0] = 0.13;
-    q_ft_non_jog[5] = 0.45;
-    let mk_ft = |seq: u64, jog_seq: u32, q: [f32; MAX_DOF]| TargetFrame {
-        arm: ArmId::LOCAL, boot: BOOT, stream: servo_stream(0), seq,
-        authority: Authority { lease_generation: 0, epoch: ft_ep, stop_generation: 0, config_revision: ft_rev, parent_generation: 0 },
-        policy_generation: 0, input_at: ft_now, vision_at: None, vision_frame_id: None,
-        deadline: ft_now + Duration::from_secs(5), dof: 6, q, replaceable: true,
-        kin_hash: ft_hash, jog_armed: ft_armed, jog_seq,
+    assert_eq!(ft_core.core.hub().kin_model().active_kin_hash(), 0);
+    assert!(ft_core.core.hub().kin_model().is_feetech_unsupported());
+    let ft_armed = ft_obs.jog_gen;
+    let ft_now = Instant::now();
+    let mut q_ft = [0.0f32; MAX_DOF];
+    q_ft[0] = 0.05;
+    let ft_frame = TargetFrame {
+        arm: ArmId::LOCAL,
+        boot: BOOT,
+        stream: servo_stream(0),
+        seq: 1,
+        authority: Authority {
+            lease_generation: 0,
+            epoch: ft_core.safety.epoch_id(),
+            stop_generation: 0,
+            config_revision: ft_core.workspace_revision,
+            parent_generation: 0,
+        },
+        policy_generation: 0,
+        input_at: ft_now,
+        vision_at: None,
+        vision_frame_id: None,
+        deadline: ft_now + Duration::from_secs(5),
+        dof: ft_dof as u8,
+        q: q_ft,
+        replaceable: true,
+        kin_hash: 0xdead_beef,
+        jog_armed: ft_armed,
+        jog_seq: 1,
     };
-    let ft_f1 = mk_ft(2, 1, q_ft1);
-    let ft_f2 = mk_ft(3, 2, q_ft2);
-    let ft_non_jog = TargetFrame {
-        arm: ArmId::LOCAL, boot: BOOT, stream: servo_stream(0), seq: 4,
-        authority: Authority { lease_generation: 0, epoch: ft_ep, stop_generation: 0, config_revision: ft_rev, parent_generation: 0 },
-        policy_generation: 0, input_at: ft_now, vision_at: None, vision_frame_id: None,
-        deadline: ft_now + Duration::from_secs(5), dof: 6, q: q_ft_non_jog, replaceable: true,
-        kin_hash: 0, jog_armed: 0, jog_seq: 0,
-    };
+    let ft_ctx = CommitCtx { arm: ArmId::LOCAL, boot: BOOT, now: ft_now, stop_generation: 0 };
 
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
-    assert!(ft_core.consume_target_frame(&ft_f1, &ft_ctx).is_ok());
-    sent_mask.store(all_mask, Ordering::Release);
-    ft_core.testing_tick_feetech_release(ft_sched(2), &mut Instant::now);
-    ft_core.fill_observation(0.04, &mut ft_obs);
-    assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
-
-    assert!(ft_core.consume_target_frame(&ft_f2, &ft_ctx).is_ok());
-    // Odd slot with jaw overload latches stall without mutating commanded_positions or echo
-    let cmd_jaw_before_odd = ft_obs.commanded_positions[5];
-    jaw_lag_bits.store((cmd_jaw_before_odd - 0.10).to_bits(), Ordering::Release);
-    jaw_overload.store(true, Ordering::Release);
-    ft_core.testing_tick_feetech_release(ft_sched(3), &mut Instant::now);
-    ft_core.fill_observation(0.06, &mut ft_obs);
-    assert!(
-        ft_core.gripper_stalled,
-        "slot 3 must latch stall: fresh={} last_fb={:?} safety={:?} meas={:?} cmd={:?} err={:?} sign={} prev_ov={}",
-        ft_core.feedback_numeric_valid,
-        ft_core.last_can_feedback_instant.map(|t| t.elapsed()),
-        ft_core.safety.state(),
-        ft_core.measured_positions.get(5),
-        ft_core.commanded_positions.get(5),
-        ft_core.motor_errors.get(5),
-        ft_core.gripper_stall_sign,
-        ft_core.gripper_prev_hw_overload,
-    );
-    assert_eq!(ft_obs.commanded_positions[5], cmd_jaw_before_odd);
-    assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
-    // Partial/failed even slot restores baseline + settled_ticks + echo
-    sent_mask.store(0b00_0111, Ordering::Release);
-    ft_core.testing_tick_feetech_release(ft_sched(4), &mut Instant::now);
-    ft_core.fill_observation(0.08, &mut ft_obs);
-    assert_eq!(ft_obs.commanded_positions[5], cmd_jaw_before_odd);
-    assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
-    // Paid even slot commits seq = 2 and moves jaw toward deferred hold
-    sent_mask.store(all_mask, Ordering::Release);
-    ft_core.testing_tick_feetech_release(ft_sched(6), &mut Instant::now);
-    ft_core.fill_observation(0.12, &mut ft_obs);
-    assert!(
-        ft_obs.commanded_positions[5] < cmd_jaw_before_odd,
-        "expected jaw to step toward hold: got {}, before_odd={}, stalled={}, motor_err={:?}",
-        ft_obs.commanded_positions[5],
-        cmd_jaw_before_odd,
-        ft_core.gripper_stalled,
-        ft_core.motor_errors.get(5)
-    );
-    assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 2)));
-    // Paid non-jog even slot clears baseline echo to None
-    jaw_overload.store(false, Ordering::Release);
-    assert!(ft_core.consume_target_frame(&ft_non_jog, &ft_ctx).is_ok());
-    ft_core.testing_tick_feetech_release(ft_sched(8), &mut Instant::now);
-    ft_core.fill_observation(0.16, &mut ft_obs);
+    let err = ft_core
+        .consume_target_frame(&ft_frame, &ft_ctx)
+        .expect_err("Feetech profile must refuse jog frame");
+    assert_eq!(err.code, "JOG_UNSUPPORTED");
+    ft_core.fill_observation(0.02, &mut ft_obs);
     assert!(ft_obs.jog_echo.is_none());
+    assert!(ft_obs.model_rev.is_none());
     COUNTING.store(false, Ordering::Relaxed);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "scheduled Feetech r3.1 RT paths allocated");
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "Feetech JOG_UNSUPPORTED RT refusal allocated");
 }

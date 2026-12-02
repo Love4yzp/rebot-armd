@@ -10,33 +10,27 @@ mod common;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use armd::api::ws::{
     set_test_ws_worker_before_lock_paused, test_ws_worker_before_lock_blocked_count,
 };
-use armd::driver::ext::BoundedTxExt;
-use armd::driver::rt_contract::{
-    ExemptTxBound, ExemptTxClass, IoUnit, ReleaseIo, ReleaseIoUsed, ReleaseSchedule, RtDriverExt,
-    RtIoBounds, StopOutput, TorqueEvidence,
-};
-use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, JointTarget};
-use armd::model::{ArmConfig, ArmObservation, JointState};
+use armd::driver::ArmDriver;
+use armd::model::{ArmConfig, ArmObservation};
 use armd::power::predict_static_holding_current_a;
 use armd::rt_core::broker::{Authority, BootId, Broker, Capacities};
 use armd::rt_core::executor::{ExecutorConfig, PersistTestHooks, RtExecutorHandle};
 use armd::rt_core::ids::ArmId;
 use armd::rt_core::jog_fence::OffRtAbortClass;
-use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetAuthority, TargetFrame, MAX_DOF};
+use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetFrame, MAX_DOF};
 use armd::rt_core::ops::{CommitCtx, PlanSlot, ReleaseFixture};
 use armd::rt_core::publish::Snapshot;
 use armd::rt_core::requests::lease::ConnectionHandle;
 use armd::rt_core::urgent::StopRequests;
 use armd::supervisor::targets::{servo_stream, ServoStream, TargetPort};
 use armd::supervisor::WatchdogPark;
-use armd::supervisor_lock::DriverSlot;
-use armd::{create_router, ArmSupervisor, OperatorAuth, SupervisorInner, TorqueIntent};
+use armd::{create_router, ArmSupervisor, OperatorAuth, SupervisorInner};
 use common::{controller, next_of, rpc, send, ws_reply, TestSocket};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -362,120 +356,6 @@ async fn park_worker_on_noop_clear(
     (guard, req_id)
 }
 
-/// Minimal scheduled Feetech driver whose `last_target_tx_sent_mask()` is test-controlled.
-struct MockFeetechTxDriver {
-    q: Arc<Mutex<Vec<f32>>>,
-    sent_mask: Arc<AtomicU64>,
-}
-
-impl BoundedTxExt for MockFeetechTxDriver {
-    fn last_target_tx_sent_mask(&self) -> u64 {
-        self.sent_mask.load(Ordering::Acquire)
-    }
-}
-
-impl RtDriverExt for MockFeetechTxDriver {
-    fn rt_io_bounds(&self) -> RtIoBounds {
-        RtIoBounds {
-            unit: IoUnit::SerialTransaction,
-            max_tx_per_release: 16,
-            max_rx_per_release: 16,
-            worst_unit_time: Duration::from_micros(500),
-            axis_watchdog: None,
-            stall_limit: Duration::from_millis(50),
-            evidence_reads_required: 1,
-            exempt_tx: [ExemptTxBound::default(); ExemptTxClass::COUNT],
-        }
-    }
-    fn begin_release(&mut self, _io: ReleaseIo) {}
-    fn supports_feetech_release_schedule(&self) -> bool {
-        true
-    }
-    fn end_release(&mut self) -> ReleaseIoUsed {
-        ReleaseIoUsed {
-            rx: 0,
-            tx: 0,
-            rx_drained: true,
-        }
-    }
-    fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize {
-        let n = self.q.lock().unwrap().len().min(out.len());
-        out[..n].fill(TorqueEvidence::UNKNOWN);
-        n
-    }
-    fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
-        let mask = (1u64 << hold.len()) - 1;
-        Ok(StopOutput::Sent { mask })
-    }
-}
-
-impl ArmDriver for MockFeetechTxDriver {
-    fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            temperature_feedback: true,
-            load_feedback: false,
-            torque_feedback: false,
-            velocity_feedback: true,
-            torque_feedforward: false,
-            enable_feedback: true,
-        }
-    }
-    fn tx_ext(&self) -> Option<&dyn BoundedTxExt> {
-        Some(self)
-    }
-    fn tx_ext_mut(&mut self) -> Option<&mut dyn BoundedTxExt> {
-        Some(self)
-    }
-    fn rt_ext(&self) -> Option<&dyn RtDriverExt> {
-        Some(self)
-    }
-    fn rt_ext_mut(&mut self) -> Option<&mut dyn RtDriverExt> {
-        Some(self)
-    }
-    fn enable_state(&self) -> EnableState {
-        EnableState::Enabled
-    }
-    fn is_feedback_valid(&self) -> bool {
-        true
-    }
-    fn is_enabled(&self) -> bool {
-        true
-    }
-    fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        vec![Some(Duration::ZERO); self.q.lock().unwrap().len()]
-    }
-    fn feedback_receive_instants(&self) -> Vec<Option<Instant>> {
-        vec![Some(Instant::now()); self.q.lock().unwrap().len()]
-    }
-    fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
-        Ok(self
-            .q
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|&position| JointState {
-                position,
-                velocity: 0.0,
-                torque: 0.0,
-                temperature: 30.0,
-            })
-            .collect())
-    }
-    fn write_joint_targets(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {
-        let mask = self.sent_mask.load(Ordering::Acquire);
-        let mut q = self.q.lock().unwrap();
-        for (i, t) in targets.iter().enumerate() {
-            if i < q.len() && (mask & (1u64 << i)) != 0 {
-                q[i] = t.position;
-            }
-        }
-        Ok(())
-    }
-    fn set_torque(&mut self, _enabled: bool) -> Result<(), ArmDriverError> {
-        Ok(())
-    }
-}
-
 /// Case 1 — Spec F §1 / Spec C §1:
 /// Full 64-bit lease identity: lease `(1 << 26) + 1` MUST NOT alias with lease `1` under
 /// 26-bit truncation — a refusal from stale lease `1` cannot abort `(1 << 26) + 1`, while
@@ -539,14 +419,14 @@ fn jog_gen_and_lease_full_u64() {
     assert_eq!(r.consume_at(&stale_high, now), Err("MODEL_STALE"));
     assert_eq!(r.fill_obs(0.12).jog_gen, high_gen + 1, "high_gen must increment without 32-bit wrap");
 
-    // Off-RT abort gated on coherent snapshot enforces full 64-bit `(lease, armed)`.
+    // Off-RT abort enforces full 64-bit `(lease, armed)` via lock-free atomic words.
     let _ = r.fx.core.publish_at(0.14, 1, false);
     let snap = r.fx.core.core.hub().latest().expect("published snapshot");
     assert_eq!((snap.owner.lease_generation, snap.obs.jog_gen), (high_lease, high_gen + 1));
     let fence = r.fx.core.core.hub().jog_fence().clone();
-    assert!(!fence.request_abort(&snap, 1, high_gen + 1, OffRtAbortClass::BacklogFull));
-    assert!(!fence.request_abort(&snap, high_lease, 2, OffRtAbortClass::BacklogFull));
-    assert!(fence.request_abort(&snap, high_lease, high_gen + 1, OffRtAbortClass::BacklogFull));
+    assert!(!fence.request_abort(1, high_gen + 1, OffRtAbortClass::BacklogFull));
+    assert!(!fence.request_abort(high_lease, 2, OffRtAbortClass::BacklogFull));
+    assert!(fence.request_abort(high_lease, high_gen + 1, OffRtAbortClass::BacklogFull));
     r.fx.core.tick_control(0.02);
     let obs_abort = r.fill_obs(0.16);
     assert_eq!(obs_abort.jog_gen, high_gen + 2);
@@ -756,207 +636,6 @@ fn future_stop_generation_frame_never_installs() {
         "future stop_generation frame must install no target"
     );
     assert_eq!(r.stop.applied(), 0);
-}
-
-/// Case 5 — Spec F §3 / Spec C §3:
-/// On scheduled Feetech (`SO-ARM101` profile):
-/// - Paid even slot commits `commanded_positions` and `jog_echo.driven_seq == 1` together.
-/// - Installing `seq = 2` and running an odd slot keeps BOTH `commanded_positions` AND
-///   `jog_echo` unchanged at the accepted even-slot values.
-/// - Failed/partial even slot rolls back BOTH `commanded_positions` and `jog_echo`.
-/// - Paid zero-change even slot commits `driven_seq` with `driven_reached == true`.
-#[test]
-fn scheduled_feetech_odd_slot_keeps_commanded_and_echo() {
-    let cfg = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
-    let dof = cfg.dof;
-    let all_mask = (1u64 << dof) - 1;
-    let q_state = Arc::new(Mutex::new(vec![0.0f32; dof]));
-    let sent_mask = Arc::new(AtomicU64::new(all_mask));
-    let drv = MockFeetechTxDriver {
-        q: Arc::clone(&q_state),
-        sent_mask: Arc::clone(&sent_mask),
-    };
-
-    let mut core = SupervisorInner::new(cfg).with_driver(Box::new(drv));
-    core.rt_executor_owned = true;
-    core.lease_enabled = false;
-    core.tick(0.02);
-    let raw_drv = core
-        .driver
-        .take()
-        .unwrap()
-        .into_driver_recover_for_safe_hold();
-    core.driver = Some(DriverSlot::exclusive(raw_drv));
-    core.is_torqued = true;
-    core.torque_intent = TorqueIntent::On;
-    core.safety.set_torque(true).unwrap();
-    core.commanded_positions.fill(0.0);
-    core.measured_positions.fill(0.0);
-    core.target_positions.fill(0.0);
-    core.prewarm_rt_buffers();
-    core.prewarm_observation_slots();
-    core.bump_motion_config_revision();
-    core.core.authorize_stream(TargetAuthority {
-        stream: Some(servo_stream(0)),
-        ..TargetAuthority::default()
-    });
-
-    let armed = core.current_observation().jog_gen;
-
-    let tick_slot = |c: &mut SupervisorInner, index: u64| {
-        let now = Instant::now();
-        let sched = ReleaseSchedule {
-            index,
-            scheduled_at: now,
-            cutoff: now + Duration::from_millis(18),
-        };
-        c.testing_tick_feetech_release(sched, &mut Instant::now);
-    };
-    let install_jog = |c: &mut SupervisorInner, q_slice: &[f32], jog_seq: u32| {
-        let kin_hash = c.core.hub().kin_model().active_kin_hash();
-        assert_ne!(kin_hash, 0);
-        let now = Instant::now();
-        let mut q = [0.0f32; MAX_DOF];
-        q[..q_slice.len()].copy_from_slice(q_slice);
-        let frame = TargetFrame {
-            arm: ArmId::LOCAL,
-            boot: BOOT,
-            stream: servo_stream(0),
-            seq: u64::from(jog_seq),
-            authority: Authority {
-                lease_generation: 0,
-                epoch: c.safety.epoch_id(),
-                stop_generation: 0,
-                config_revision: c.workspace_revision,
-                parent_generation: 0,
-            },
-            policy_generation: 0,
-            input_at: now,
-            vision_at: None,
-            vision_frame_id: None,
-            deadline: now + Duration::from_secs(1),
-            dof: dof as u8,
-            q,
-            replaceable: true,
-            kin_hash,
-            jog_armed: armed,
-            jog_seq,
-        };
-        let ctx = CommitCtx {
-            arm: ArmId::LOCAL,
-            boot: BOOT,
-            now,
-            stop_generation: 0,
-        };
-        assert_eq!(c.consume_target_frame(&frame, &ctx), Ok(()));
-    };
-
-    // Idle even slot 0 initializes the Feetech motion baseline.
-    tick_slot(&mut core, 0);
-    assert!(core.current_observation().jog_echo.is_none());
-
-    // Paid even slot 2 with `seq = 1`: commits commanded_positions and driven_seq == 1 together.
-    let mut q1 = vec![0.0f32; dof];
-    q1[0] = 0.05;
-    install_jog(&mut core, &q1, 1);
-    sent_mask.store(all_mask, Ordering::Release);
-    tick_slot(&mut core, 2);
-    let obs_even1 = core.current_observation();
-    assert_eq!(
-        obs_even1.jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 1)),
-        "paid even slot must commit seq 1"
-    );
-    let cmd_after_even1 = obs_even1.commanded_positions.clone();
-    assert!(
-        cmd_after_even1[0] > 0.0,
-        "paid even slot must advance commanded_positions[0]"
-    );
-
-    // Install `seq = 2` and run an ODD slot (index 3): BOTH commanded_positions AND jog_echo
-    // must remain unchanged at the accepted even-slot values.
-    let mut q2 = vec![0.0f32; dof];
-    q2[0] = 0.09;
-    install_jog(&mut core, &q2, 2);
-    sent_mask.store(all_mask, Ordering::Release);
-    tick_slot(&mut core, 3);
-    let obs_odd = core.current_observation();
-    assert_eq!(
-        obs_odd.jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 1)),
-        "odd slot must keep accepted jog_echo seq 1"
-    );
-    assert_eq!(
-        obs_odd.commanded_positions, cmd_after_even1,
-        "odd slot must NOT advance commanded_positions while keeping old driven_seq 1"
-    );
-
-    // Failed/partial even slot (index 4): rolls back BOTH commanded_positions and jog_echo.
-    sent_mask.store(0b00_0111, Ordering::Release);
-    tick_slot(&mut core, 4);
-    let obs_partial = core.current_observation();
-    assert_eq!(
-        obs_partial.jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 1)),
-        "partial even slot must restore jog_echo to seq 1"
-    );
-    assert_eq!(
-        obs_partial.commanded_positions, cmd_after_even1,
-        "partial even slot must restore commanded_positions to accepted baseline"
-    );
-
-    // Paid even slot (index 6): commits `seq = 2` together with new commanded_positions.
-    sent_mask.store(all_mask, Ordering::Release);
-    tick_slot(&mut core, 6);
-    let obs_even2 = core.current_observation();
-    assert_eq!(
-        obs_even2.jog_echo.map(|e| (e.armed, e.driven_seq)),
-        Some((armed, 2))
-    );
-    assert!(
-        obs_even2.commanded_positions[0] > cmd_after_even1[0],
-        "paid even slot 6 must advance commanded_positions[0]"
-    );
-
-    // Settle `seq = 2` across paid even slots so velocity returns to zero, then verify a paid
-    // zero-change even slot commits `seq = 3` with `driven_reached == true`.
-    let mut next_even = 8u64;
-    for _ in 0..30 {
-        sent_mask.store(all_mask, Ordering::Release);
-        tick_slot(&mut core, next_even);
-        next_even += 2;
-        if core.servo_target.is_none()
-            && core.commanded_velocities.iter().all(|v| v.abs() < 1e-5)
-        {
-            break;
-        }
-    }
-    assert!(
-        core.commanded_velocities.iter().all(|v| v.abs() < 1e-5),
-        "reference must settle before zero-change test"
-    );
-    let q_zero = core.commanded_positions.clone();
-    install_jog(&mut core, &q_zero, 3);
-    sent_mask.store(all_mask, Ordering::Release);
-    tick_slot(&mut core, next_even);
-    let obs_zero = core.current_observation();
-    assert_eq!(obs_zero.commanded_positions, q_zero);
-    assert_eq!(
-        obs_zero
-            .jog_echo
-            .map(|e| (e.armed, e.driven_seq, e.driven_reached)),
-        Some((armed, 3, true)),
-        "paid zero-change even slot must commit driven_seq 3 with driven_reached == true"
-    );
-    assert!(core.servo_target.is_some() && core.servo_settled_ticks.iter().all(|&t| t == 1));
-    // Failed even slot preserves accepted settle progress (1), then the 2nd paid slot finishes.
-    sent_mask.store(0, Ordering::Release);
-    tick_slot(&mut core, next_even + 2);
-    assert!(core.servo_target.is_some() && core.servo_settled_ticks.iter().all(|&t| t == 1));
-    assert_eq!(core.current_observation().jog_echo, obs_zero.jog_echo);
-    sent_mask.store(all_mask, Ordering::Release);
-    tick_slot(&mut core, next_even + 4);
-    assert!(core.servo_target.is_none(), "2nd paid reached slot must finish servo_target");
 }
 
 /// Case 6 — Spec F §4 / Spec C §4:

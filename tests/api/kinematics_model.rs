@@ -341,23 +341,28 @@ async fn take_back_hashes_legacy_changes_before_exposing_the_model() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn so_arm101_mock_executor_publishes_verified_20ms_model() {
+async fn so_arm101_mock_executor_reports_feetech_unsupported() {
     let cfg = ArmConfig::from_profile_file(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/profiles/so_arm101.json"
     ))
     .unwrap();
     let (addr, sup, _h) = serve_with_config(cfg, OperatorAuth::disabled()).await;
-    let obs_rev = wait_obs_rev(addr, None, 2000).await;
-    let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    assert_eq!(body["self_test"]["ok"], true, "{body}");
-    assert_eq!(body["model_rev"].as_str(), Some(obs_rev.as_str()));
-    assert_eq!(parse_hash(&obs_rev), sup.hub().kin_model().active_kin_hash());
-    let snap: armd::jog::KinSnapshot = serde_json::from_value(body["snapshot"].clone()).unwrap();
-    assert_eq!(snap.served_period_s, 0.02);
-    let m = JogModel::from_snapshot(&snap).unwrap();
-    assert_eq!(m.arm_dof(), 5);
-    let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
-    assert!(reason.is_empty() || reason == "no_artifact", "{body}");
+    // Wait briefly for the RT executor to publish at least one observation.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sup.hub().latest().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_, _, obs) = get(addr, "/api/v1/observation").await;
+    assert!(obs["model_rev"].is_null(), "Feetech profile must not expose model_rev: {obs}");
+    assert_eq!(sup.hub().kin_model().active_kin_hash(), 0);
+    assert!(sup.hub().kin_model().is_feetech_unsupported());
+
+    let (status, cc, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    assert_eq!(body["code"], "MODEL_UNAVAILABLE", "{body}");
+    assert_eq!(body["wasm_jog"]["available"], false, "{body}");
+    assert_eq!(body["wasm_jog"]["reason"], "feetech_unsupported", "{body}");
+    assert!(body["wasm_jog"]["model_rev"].is_null(), "{body}");
 }
