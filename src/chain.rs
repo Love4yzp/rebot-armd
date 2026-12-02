@@ -13,7 +13,9 @@
 //! is used when the profile names a URDF (`kinematics` / `gravity_model` = `Urdf`).
 //! `tests/model/chain.rs` checks that a chain built from the DM URDF reproduces the built-in
 //! model.
+mod geometry;
 mod reach;
+pub use geometry::{ChainGeometry, JointGeometry};
 pub mod workspace_certificate;
 pub use workspace_certificate::{
     ApproachCertBinding, BridgeVerifyErr, CertCurveKind, CertIdentity, ReturnAdvice,
