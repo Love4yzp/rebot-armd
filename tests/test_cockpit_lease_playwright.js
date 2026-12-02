@@ -449,10 +449,10 @@ async function assertControlInputsState(page, expectedState, label) {
       'button.preset[data-preset="home"]', 'button.preset[data-preset="inspect"]', 'button.preset[data-preset="park"]',
     ];
     // Controls this arm has (armUi): the jaw slider needs a jaw, Inspect a declared preset, the translation pads a Cartesian
-    // family; the view stick is hidden outside the camera view.
+    // family (the wrist stick #pad-srot too, in Simple mode on every Cartesian family).
     const declared = (sel) => (sel !== '#pad-sgrip' || !!ARM.jaw) && (!sel.includes('inspect') || armUi.allows('preset', { name: 'inspect' }))
       && (!['#pad-sxy', '#pad-srot', '#pad-sz'].includes(sel) || armUi.allows('cart_mode'))
-      && (sel !== '#pad-srot' || document.body.classList.contains('cart-view'));
+      && (sel !== '#pad-srot' || document.body.classList.contains('wrist-stick'));
     const needSimple = simpleSelectors.filter(declared).length;
     const needKnobs = ['#pad-sxy', '#pad-srot', '#pad-sz', '#pad-sgrip'].filter(declared).length;
     let simpleChecked = 0;
