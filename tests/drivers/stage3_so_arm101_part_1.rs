@@ -741,7 +741,7 @@ async fn test_observation_loads_emitted_only_with_load_feedback() {
 #[tokio::test]
 async fn test_so101_park_uses_folded_resting_pose_and_load_limits() {
     let config = load_so101_config();
-    let expected_resting = vec![0.0, -1.65, 1.55, 0.5, 0.0, 0.0];
+    let expected_resting = vec![0.0, -1.94, 1.66, 0.12, 0.0, 0.0];
     assert_eq!(
         config.resting_pose.as_ref().and_then(|p| p.positions.as_ref()),
         Some(&expected_resting)
