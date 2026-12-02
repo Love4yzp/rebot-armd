@@ -11,6 +11,9 @@ use super::StartupGate;
 
 pub(crate) const SURVEY_BUDGET: Duration = Duration::from_millis(250);
 pub(crate) const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
+/// Extra surveys while torque is proven off on every axis but a joint still moves.
+/// Motion that outlasts them stays contradictory (SAFE-HOLD).
+pub(crate) const SETTLING_RESURVEYS: u8 = 3;
 pub(crate) const ARM_SILENT: &str =
     "Arm not powered / bus silent. Check motor power and bus connections.";
 pub(crate) const UNQUALIFIED_NOTICE: &str =
@@ -61,6 +64,9 @@ pub(super) struct Survey {
     pub hold_mask: u64,
     pub fault: Option<(usize, u8)>,
     partial: bool,
+    /// Every axis proved torque off, but at least one reported motion (for example a
+    /// joint still drooping under gravity after a torque-off park).
+    settling: bool,
 }
 
 fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Survey {
@@ -69,6 +75,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         hold_mask: 0,
         fault: None,
         partial: false,
+        settling: false,
     };
     let mut answered = 0;
     let mut silent = 0;
@@ -112,6 +119,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
     let count = axes.len();
     // A1': an attributable On preempts grace even in a partial survey.
     survey.partial = silent != 0 && silent != count && on == 0;
+    survey.settling = off == count && report.measured_motion && survey.fault.is_none();
     survey.state = if on != 0 && survey.fault.is_none() && silent == 0 && answered == count {
         StartState::Energized
     } else if on != 0 {
@@ -167,6 +175,7 @@ pub(super) fn commission(
     let mut axes = [AxisProbe::Unknown; MAX_DOF];
     let mut after_silent = false;
     let mut waiting = false;
+    let mut settling_resurveys = 0u8;
     loop {
         progress.enter(Phase::SilentWait);
         let started = Instant::now();
@@ -185,7 +194,8 @@ pub(super) fn commission(
         if unqualified {
             debug_assert_eq!(survey.hold_mask, 0);
         }
-        let defer_partial = after_silent && survey.partial;
+        let defer_settling = survey.settling && settling_resurveys < SETTLING_RESURVEYS;
+        let defer_partial = (after_silent && survey.partial) || defer_settling;
         let interrupted = progress.tripped() || gate.is_timed_out();
         // The caller can time out independently of the writer. A completed
         // unsafe survey still governs the writer's output after that race.
@@ -209,10 +219,20 @@ pub(super) fn commission(
             gate.publish_start_state(survey.state, survey.fault);
             return Commissioning::Classified(survey);
         }
-        after_silent = survey.state == StartState::Silent;
+        if defer_settling {
+            settling_resurveys += 1;
+            tracing::warn!(
+                "Startup survey: torque is off on every joint but a joint is still moving; surveying again ({settling_resurveys}/{SETTLING_RESURVEYS})"
+            );
+        } else {
+            after_silent = survey.state == StartState::Silent;
+        }
         waiting = true;
         progress.enter(Phase::SilentDelay);
-        gate.publish_start_state(StartState::Silent, None);
+        gate.publish_start_state(
+            if defer_settling { StartState::Unclassified } else { StartState::Silent },
+            None,
+        );
         let next_survey = started + SURVEY_INTERVAL;
         if !gate.extend_silent_deadline(next_survey) {
             return Commissioning::TimedOut;
