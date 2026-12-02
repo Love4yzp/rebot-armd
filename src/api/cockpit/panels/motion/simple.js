@@ -166,7 +166,7 @@ function renderPoseUi() {
   $('pad-sxy').setAttribute('aria-label', S.poseMode ? t('pad.pose') : t('pad.move'));
 }
 function syncPoseMode() {
-  const next = !viewActive() && (S.poseLocked || S.shiftHeld); // view frame: rotation has its own stick
+  const next = !wristStickOn() && (S.poseLocked || S.shiftHeld); // the wrist stick carries rotation (Simple, every Cartesian family)
   if (next === S.poseMode) return;
   S.poseMode = next;
   C.axes.sxy = [0, 0]; C.axes.sp = 0; C.axes.sr = 0;

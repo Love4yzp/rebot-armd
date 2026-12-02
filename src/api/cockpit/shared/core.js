@@ -229,7 +229,7 @@ const C = {
   q6: null,                   // view frame: IK solution (model J1..J6) for T
   wq: [0, 0],                 // view frame: queued wrist look steps (model rad, J4 / J5) from step buttons
   hold: { x: [0, 0], y: [0, 0], z: [0, 0], p: [0, 0], r: [0, 0] }, // continuous holds per axis [neg, pos]
-  axes: { xy: [0, 0], z: 0, p: 0, sxy: [0, 0], sz: 0, sp: 0, sr: 0 }, // s*: simple cockpit (sxy = X/Y, sz = lift, sp/sr = pitch/J5 wrist in pose mode)
+  axes: { xy: [0, 0], z: 0, p: 0, r: 0, sxy: [0, 0], sz: 0, sp: 0, sr: 0 }, // r: expert wrist pad roll; s*: simple cockpit (sxy = X/Y, sz = lift, sp/sr = wrist stick pitch / J5)
   stepIdx: 1,
   lastTick: 0, lastInput: 0, tailUntil: 0, stallSince: 0,
   gripJog: 0,                 // -1 (close) .. +1 (open) continuous rate jog

@@ -164,7 +164,7 @@ function cartVelocity() {
   let vy = -shape(C.axes.xy[0]);
   let vz = shape(C.axes.z);
   let vp = -shape(C.axes.p);
-  let vr = 0;
+  let vr = shape(C.axes.r); // expert wrist pad, left / right: roll (B601 base: J5 swing, view: J5 turn; SO: J5 roll)
   if (S.ui === 'simple') {
     vx = shape(C.axes.sxy[1]);
     vy = -shape(C.axes.sxy[0]);
@@ -797,7 +797,7 @@ function setStep(i) {
 }
 new Pad($('pad-cxy'), { onChange: (v) => { C.axes.xy = v; }, onEnd: cartHoldStill });
 new Pad($('pad-cz'), { axes: 'y', onChange: (v) => { C.axes.z = v[1]; }, onEnd: cartHoldStill });
-new Pad($('pad-cp'), { axes: 'y', onChange: (v) => { C.axes.p = v[1]; }, onEnd: cartHoldStill });
+new Pad($('pad-cp'), { onChange: (v) => { C.axes.p = v[1]; C.axes.r = v[0]; }, onEnd: cartHoldStill }); // up / down pitch, left / right roll
 // Pose state machine: S.poseMode = S.poseLocked || S.shiftHeld.  A mode flip zeroes every simple-cockpit axis
 // and holds the left stick at zero until it is back near centre or re-touched, so the old stick
 // position never carries over into the new mapping.
@@ -834,14 +834,15 @@ new Pad($('pad-sgrip'), {
   }
 });
 
-// view frame look stick: up = look up (J4), right = turn right (J5); C.axes.sp / sr, same signs as the pose stick
+// right wrist stick (Simple mode): up / down = J4 (view frame: look up / down; else wrist pitch), right = J5 + (view frame:
+// turn right; else wrist roll); C.axes.sp / sr
 let rotPadRequiresNeutral = false;
 const padSrot = new Pad($('pad-srot'), { onChange: (v) => {
   if (rotPadRequiresNeutral) {
     if (Math.hypot(v[0], v[1]) >= CFG.deadzone) return;
     rotPadRequiresNeutral = false;
   }
-  if (!viewActive()) return;
+  if (!wristStickOn()) return;
   C.axes.sp = v[1]; C.axes.sr = v[0];
 }, onEnd: cartHoldStill });
 for (const ev of ['touchstart', 'mousedown']) {
@@ -871,7 +872,7 @@ function setFrame(f) {
 }
 // Effective frame changed (toggle, or a UI-mode switch with expert set to base): restart input mapping.
 function onFrameChange() {
-  C.axes.xy = [0, 0]; C.axes.z = 0; C.axes.p = 0; C.axes.sxy = [0, 0]; C.axes.sz = 0; C.axes.sp = 0; C.axes.sr = 0;
+  C.axes.xy = [0, 0]; C.axes.z = 0; C.axes.p = 0; C.axes.r = 0; C.axes.sxy = [0, 0]; C.axes.sz = 0; C.axes.sp = 0; C.axes.sr = 0;
   leftPadRequiresNeutral = true; rotPadRequiresNeutral = true;
   resetPoseMode();
   if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions);
