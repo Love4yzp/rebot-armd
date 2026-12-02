@@ -96,9 +96,9 @@
           {
             "key": "ap_ssid",
             "type": "text",
-            "title": "AP Hotspot SSID",
-            "title_zh": "热点名称 (SSID)",
-            "default": "reCamera-Arm-Teleop"
+            "title": "AP Hotspot SSID (empty = reCamera-Arm-Teleop-XXXX, XXXX = last 4 hex digits of the Wi-Fi MAC)",
+            "title_zh": "热点名称 (SSID)（留空 = reCamera-Arm-Teleop-XXXX，XXXX 为 Wi-Fi MAC 地址末 4 位十六进制）",
+            "default": ""
           },
           {
             "key": "ap_password",
@@ -117,16 +117,16 @@
           {
             "key": "ap_band",
             "type": "select",
-            "title": "AP Band (5g = 5 GHz, 2g4 = 2.4 GHz; 5 GHz falls back to 2.4 GHz channel 6 if it fails to start)",
-            "title_zh": "热点频段（5g = 5 GHz，2g4 = 2.4 GHz；5 GHz 启动失败时自动改用 2.4 GHz 信道 6）",
+            "title": "AP Band (5g = automatic: the channel of the external Wi-Fi while connected, else 5 GHz; 2g4 = 2.4 GHz; 5 GHz falls back to 2.4 GHz channel 6 if it fails to start)",
+            "title_zh": "热点频段（5g = 自动：连上外部 Wi-Fi 时用它的信道，否则 5 GHz；2g4 = 2.4 GHz；5 GHz 启动失败时自动改用 2.4 GHz 信道 6）",
             "options": ["5g", "2g4"],
             "default": "5g"
           },
           {
             "key": "ap_channel",
             "type": "number",
-            "title": "AP Channel (0 = default: 44 on 5 GHz, 6 on 2.4 GHz)",
-            "title_zh": "热点信道（0 = 默认：5 GHz 用 44，2.4 GHz 用 6）",
+            "title": "AP Channel (0 = default: the external Wi-Fi's channel while connected, else 44 on 5 GHz, 6 on 2.4 GHz; a set channel is kept even when the external Wi-Fi uses another one, and the hotspot may then not be visible)",
+            "title_zh": "热点信道（0 = 默认：连上外部 Wi-Fi 时用它的信道，否则 5 GHz 用 44、2.4 GHz 用 6；指定信道后即使外部 Wi-Fi 在其他信道也保持不变，此时热点可能搜不到）",
             "default": 0
           },
           {

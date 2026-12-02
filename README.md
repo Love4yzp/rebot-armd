@@ -263,8 +263,8 @@ The package installs:
 
 The init script starts `armd --follower rebot-dm --follower-port can0 --port 8765` (plus
 `--config /usr/share/rebot-teleop/profile/rebot-b601dm.json` when that file exists), sets
-`can0` to 1 Mbit/s and starts a Wi-Fi access point on `wlan1` (SSID `reCamera-Arm-Teleop`,
-default password `12345678`, address `192.168.16.1`). It can also join an existing Wi-Fi
+`can0` to 1 Mbit/s and starts a Wi-Fi access point on `wlan1` (SSID `reCamera-Arm-Teleop-XXXX`,
+XXXX = last 4 hex digits of the Wi-Fi MAC, default password `12345678`, address `192.168.16.1`). It can also join an existing Wi-Fi
 network. These values are read from `/userdata/local/apps/rebot-teleop.config.json`
 (`arm.follower_model`, `arm.serial_port`, `port`, `network.ap_ssid`, `network.ap_password`,
 `network.ap_ip`, `network.ap_band`, `network.ap_channel`, `network.sta_ssid`,
@@ -279,11 +279,19 @@ the reCamera console stops this app. Vision settings: `/userdata/rebot-teleop/vi
 YOLO model is not in the package; the model already on the device is used (see the vision
 README). Without a model, YOLO modes are unavailable and ArUco works.
 
-The access point uses 5 GHz by default (`network.ap_band: "5g"`, channel 44, 802.11n/ac,
-20 MHz). Set `network.ap_band` to `"2g4"` for 2.4 GHz (channel 6). `network.ap_channel`
-overrides the channel; `0` or unset keeps the default. If hostapd is not running on the 5 GHz
-channel after start (checked with `iw dev wlan1 info`), the init script restarts it on
-2.4 GHz channel 6 and writes the fallback to syslog.
+The reCamera has one Wi-Fi radio: the access point on `wlan1` is only visible on the channel
+the Wi-Fi client on `wlan0` uses. With the defaults (`network.ap_band: "5g"`,
+`network.ap_channel` `0` or unset) the access point starts on `wlan0`'s channel and band while
+`wlan0` is connected (2.4 GHz: 802.11n; 5 GHz: 802.11n/ac), else on 5 GHz channel 44
+(802.11n/ac, 20 MHz). A background guard checks `wlan0` every 5 s and restarts only this
+app's hostapd on the new channel when `wlan0` connects later or moves to another channel (at
+most once per 30 s, logged to syslog). Set `network.ap_band` to `"2g4"` for 2.4 GHz
+(channel 6) or `network.ap_channel` to a channel to keep the access point there; when `wlan0`
+is connected on another channel the init script logs a warning, and clients may not see the
+access point. If hostapd is not running on the 5 GHz channel after start (checked with
+`iw dev wlan1 info`), the init script restarts it on 2.4 GHz channel 6 and writes the fallback
+to syslog. `network.ap_ssid` empty (or the older default `reCamera-Arm-Teleop`) gives the
+per-unit SSID `reCamera-Arm-Teleop-XXXX`; any other value is used as set.
 
 `network.hotspot` (`on` default, `off`) in the settings group "Wi-Fi Hotspot & Client" disables
 starting the reBot hotspot: after the Wi-Fi client is set up the init script starts no access
