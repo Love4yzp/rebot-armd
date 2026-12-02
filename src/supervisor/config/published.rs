@@ -564,9 +564,9 @@ impl ArmSupervisor {
         self.hub.kin_model().capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 
-    /// Off-RT, without waiting: brings the model up to date after a publication so the next
-    /// sampled observation carries the new revision. The observation being sent keeps the
-    /// revision the tick sampled with its positions.
+    /// Off-RT, without waiting: brings the model up to date after a publication (servo
+    /// ingress of a frame with `model_rev`). The observation path does not build: a client that
+    /// sees no token re-reads `GET /api/v1/kinematics/model`, which builds.
     pub fn keep_kin_model_fresh(&self) {
         let _ = self.kin_model(false);
     }

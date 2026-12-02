@@ -3,7 +3,7 @@
 //! The model is derived from the owner-published [`PublishedConfig`] (committed after the
 //! driver-range intersection and every calibration, tool, workspace or hand-eye commit): the
 //! first off-RT reader after a publication ([`KinModelHub::ensure`]: the model endpoint, the
-//! schema, servo ingress and the WebSocket observation sender) builds the [`KinSnapshot`] from
+//! schema and servo ingress of a frame with `model_rev`) builds the [`KinSnapshot`] from
 //! the latest config under the build lock, runs the parity self-test and, when the content or
 //! the result changed, issues a new generation (monotonic within a boot). A publication that
 //! leaves the snapshot unchanged keeps `model_rev`. The joint zero offsets are part of it.
