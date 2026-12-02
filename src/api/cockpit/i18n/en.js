@@ -125,7 +125,7 @@ I18N.en = {
   'st.pan': 'Horizontal', 'step': 'Step', 'step.title': '{n} mm / {n}° per tap',
   'frame': 'Frame', 'frame.view': 'View', 'frame.base': 'Base', 'hub.xy': 'XY', 'hub.xy@view': 'View',
   'vr.up': 'Up', 'vr.dn': 'Down', 'vr.l': 'Roll L', 'vr.r': 'Roll R', 'pad.rot': 'Wrist stick (J4 pitch up / down, J5 roll left / right)',
-  'vr.l@view': 'Left', 'vr.r@view': 'Right', 'pad.rot@view': 'Look stick (wrist only: J4 look up / down, J5 turn left / right)',
+  'vr.up@view': 'Up', 'vr.dn@view': 'Down', 'vr.l@view': 'Left', 'vr.r@view': 'Right', 'pad.rot@view': 'Look stick (wrist only: J4 look up / down, J5 turn left / right)',
   'pad.wrist': 'Wrist stick (up / down pitch, left / right roll)', 'pad.wrist@7': 'Wrist stick (up / down pitch, left / right J5 swing)', 'pad.wrist@view': 'Look stick (up / down J4 look, left / right J5 turn)',
   'pad.move@view': 'Move stick (forward / back along the view, left / right in the image)', 'st.pan@view': 'View move', 'cap.fb': 'Fwd/Back', 'cap.lr': 'Left/Right',
   'd.lift@view': 'Up', 'd.press@view': 'Down', 'cb.pup@view': 'Look up', 'cb.pdn@view': 'Look down', 'cb.rr@view': 'Turn R', 'cb.rl@view': 'Turn L',
