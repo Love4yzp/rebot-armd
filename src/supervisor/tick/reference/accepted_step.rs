@@ -128,6 +128,7 @@ impl SupervisorInner {
         // (`KinModelHub::live_served_period`): with a release schedule the Feetech driver writes
         // goals on every other grid point (`schedule.rs` ordinary lane), else every tick: the
         // nominal control period (`servo_dt` is this tick's measured interval around it).
+        // Phase A decision: the configured period, not a measured one, is the parity reference.
         let nominal = 1.0 / f64::from(self.config.control_frequency_hz.max(1));
         self.core.hub().kin_model().set_live_served_period(if schedule.is_some() { SERVED_INTERVAL } else { nominal });
         if schedule.is_none() && self.feetech_motion_baseline.is_none() {

@@ -58,6 +58,8 @@ pub struct KinModelHub {
     owner_generation: AtomicU64,
     /// `f64` bits of the period the live reference path served targets at (0: not seen yet).
     live_period_bits: AtomicU64,
+    /// The RT executor owns the arm (reported by the tick): tokens are exposed only then.
+    rt_executor_owned: std::sync::atomic::AtomicBool,
     current: RwLock<Built>,
     build: Mutex<()>,
 }
@@ -90,7 +92,8 @@ pub fn parse_rev(rev: &str) -> Option<(u64, u64, u32)> {
     if it.next().is_some() || b.len() != 16 || h.len() != 8 || g.is_empty() || !g.bytes().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let generation: u64 = g.parse().ok().filter(|v| *v > 0)?;
+    // canonical decimal only: no leading zero, no sign
+    let generation: u64 = g.parse::<u64>().ok().filter(|v| *v > 0 && g.len() == v.to_string().len())?;
     Some((u64::from_str_radix(b, 16).ok()?, generation, u32::from_str_radix(h, 16).ok()?))
 }
 
@@ -101,6 +104,7 @@ impl KinModelHub {
             packed: AtomicU64::new(0),
             owner_generation: AtomicU64::new(1),
             live_period_bits: AtomicU64::new(0),
+            rt_executor_owned: std::sync::atomic::AtomicBool::new(false),
             current: RwLock::new(Built::default()),
             build: Mutex::new(()),
         }
@@ -110,6 +114,15 @@ impl KinModelHub {
     pub fn set_owner_generation(&self, generation: u64) { self.owner_generation.store(generation, Ordering::Release); }
 
     pub fn owner_generation(&self) -> u64 { self.owner_generation.load(Ordering::Acquire) }
+
+    /// Owner side (RT-safe): whether the RT executor owns the arm.
+    pub fn set_rt_executor_owned(&self, owned: bool) {
+        if self.rt_executor_owned.load(Ordering::Relaxed) != owned {
+            self.rt_executor_owned.store(owned, Ordering::Release);
+        }
+    }
+
+    pub fn rt_executor_owned(&self) -> bool { self.rt_executor_owned.load(Ordering::Acquire) }
 
     /// Owner side (RT-safe): the period the reference path just served targets at.
     pub fn set_live_served_period(&self, period_s: f64) {
@@ -129,7 +142,8 @@ impl KinModelHub {
     /// passes its own generation, sampled with the positions); no allocation, no lock.
     pub fn rev_for(&self, owner_generation: u64) -> Option<HolderLabel> {
         let p = self.packed.load(Ordering::Acquire);
-        (p != 0 && p >> 32 == owner_generation).then(|| format_rev(self.boot, p >> 32, p as u32))
+        (p != 0 && p >> 32 == owner_generation && self.rt_executor_owned())
+            .then(|| format_rev(self.boot, p >> 32, p as u32))
     }
 
     /// `model_rev` exposed off-RT: the installed model while it is the owner's generation.
@@ -141,6 +155,7 @@ impl KinModelHub {
     pub fn set_generation_for_test(&self, generation: u64, sha8: u32) {
         self.packed.store((generation << 32) | u64::from(sha8), Ordering::Release);
         self.set_owner_generation(generation);
+        self.set_rt_executor_owned(true);
     }
 
     /// Generation of the installed model, 0 without one.
@@ -151,7 +166,7 @@ impl KinModelHub {
     pub fn check_rev(&self, rev: &str) -> Result<Option<u64>, &'static str> {
         let (boot, generation, sha8) = parse_rev(rev).ok_or("invalid_model_rev")?;
         let p = self.packed.load(Ordering::Acquire);
-        let exposed = p != 0 && p >> 32 == self.owner_generation();
+        let exposed = p != 0 && p >> 32 == self.owner_generation() && self.rt_executor_owned();
         Ok((exposed && boot == self.boot && generation == p >> 32 && sha8 == p as u32).then_some(generation))
     }
 
@@ -205,6 +220,10 @@ impl KinModelHub {
             if !hub.latest().is_some_and(|now| Arc::ptr_eq(&now, &cfg)) {
                 continue;
             }
+            // Accepted race (phase A decision): the owner can advance between this check and the
+            // store below; the model then sits installed with an older generation, and every
+            // exposure (rev_for, check_rev, model_and_capability) compares with the owner's
+            // generation, so it is never served. The next publication rebuilds.
             if built_gen != self.owner_generation() {
                 // activation ran ahead of publication: install nothing; the newer config's
                 // publication triggers the next build
@@ -221,6 +240,27 @@ impl KinModelHub {
             return self.current();
         }
         self.current()
+    }
+
+    /// Starts the off-RT build worker: every `period` it brings the model up to date with the
+    /// latest publication (any path: commit, FinishReconcile, motor zero, calibration), so a
+    /// token returns after an owner generation change without a client fetch. Never runs on the
+    /// RT thread or the WS writer. Ends when the supervisor drops its hubs.
+    pub fn spawn_worker(self: &Arc<Self>, configs: &Arc<PublishedConfigHub>, period: std::time::Duration) {
+        let (kin, cfgs) = (Arc::downgrade(self), Arc::downgrade(configs));
+        let spawned = std::thread::Builder::new().name("armd-kin-model".into()).spawn(move || loop {
+            std::thread::sleep(period);
+            let (Some(kin), Some(cfgs)) = (kin.upgrade(), cfgs.upgrade()) else { return };
+            let owner = kin.owner_generation();
+            let stale = kin.generation() != owner
+                || cfgs.latest().is_some_and(|c| !kin.is_current_for(&c, kin.live_period_bits.load(Ordering::Acquire)));
+            if stale && kin.rt_executor_owned() {
+                let _ = kin.ensure(&cfgs, true);
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("armd-kin-model worker not started: {e}");
+        }
     }
 
     fn build_for(&self, cfg: &Arc<PublishedConfig>, live_bits: u64) -> Built {
@@ -264,12 +304,15 @@ impl KinModelHub {
             (g.model.clone(), g.error.clone())
         };
         let owner = self.owner_generation();
+        let rt = rt_executor_owned && self.rt_executor_owned();
         let pending = installed.as_ref().is_some_and(|m| m.generation != owner);
-        let model = installed.filter(|m| m.generation == owner);
+        let model = installed.filter(|m| m.generation == owner && rt);
         let reason = if artifact::JOG_WASM.is_none() {
             Some("no_artifact".to_string())
         } else if let Some(e) = error {
             Some(format!("no_model:{e}"))
+        } else if !rt {
+            Some("not_rt_executor".to_string())
         } else if pending {
             Some("model_pending".to_string())
         } else if let Some(m) = &model {
@@ -370,5 +413,152 @@ mod tests {
         if artifact::JOG_WASM.is_some() {
             assert_eq!(hub.capability(true).reason.as_deref(), Some("model_pending"));
         }
+    }
+
+    /// A hub over a real published-config hub, owned by the RT executor, period seen.
+    fn rig() -> (Arc<KinModelHub>, Arc<PublishedConfigHub>) {
+        let inner = crate::supervisor::SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+        let cfgs = Arc::new(PublishedConfigHub::new(PublishedConfig::from_inner(&inner), 0));
+        let kin = Arc::new(KinModelHub::new(0x5eed));
+        kin.set_rt_executor_owned(true);
+        kin.set_live_served_period(0.02);
+        (kin, cfgs)
+    }
+
+    /// The owner activates (generation + 1), then the config is published with it.
+    fn commit(kin: &KinModelHub, cfgs: &PublishedConfigHub, f: impl FnOnce(&mut PublishedConfig)) -> u64 {
+        let g = kin.owner_generation() + 1;
+        kin.set_owner_generation(g);
+        cfgs.update(|c| {
+            f(c);
+            c.model_generation = g;
+        });
+        g
+    }
+
+    #[test]
+    fn canonical_generation_spelling_only() {
+        assert!(parse_rev("0000000000000abc-7-0123abcd").is_some());
+        for bad in ["0000000000000abc-07-0123abcd", "0000000000000abc-+7-0123abcd", "0000000000000abc-0-0123abcd", "0000000000000abc--7-0123abcd"] {
+            assert!(parse_rev(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_token_unless_the_rt_executor_owns_the_arm() {
+        let (kin, cfgs) = rig();
+        let m = kin.ensure(&cfgs, true).unwrap();
+        assert_eq!(m.self_test, Ok(()));
+        let rev = kin.observation_rev().unwrap();
+        // handback to Legacy: the tick reports rt_executor_owned = false
+        kin.set_rt_executor_owned(false);
+        assert!(kin.observation_rev().is_none());
+        assert!(kin.rev_for(m.generation).is_none());
+        assert_eq!(kin.servo_model_generation(Some(&serde_json::json!(rev.as_str()))), Err("model_stale"));
+        let (model, cap) = kin.model_and_capability(true);
+        assert!(model.is_none());
+        if artifact::JOG_WASM.is_some() {
+            assert_eq!(cap.reason.as_deref(), Some("not_rt_executor"));
+        }
+        // the supervisor's owner mode is checked as well
+        kin.set_rt_executor_owned(true);
+        assert!(kin.model_and_capability(false).0.is_none());
+        assert!(kin.model_and_capability(true).0.is_some());
+    }
+
+    #[test]
+    fn joint_zero_change_is_a_model_change() {
+        let (kin, cfgs) = rig();
+        let m1 = kin.ensure(&cfgs, true).unwrap();
+        let dof = cfgs.latest().unwrap().config.dof;
+        let g = commit(&kin, &cfgs, |c| c.joint_zero_offsets = vec![0.01; dof]);
+        let m2 = kin.ensure(&cfgs, true).unwrap();
+        assert_eq!(m2.generation, g);
+        assert_ne!(m1.sha256, m2.sha256);
+        assert_eq!(m2.snapshot.joint_zero_offsets, vec![0.01; dof]);
+        assert_eq!(m2.self_test, Ok(()));
+    }
+
+    #[test]
+    fn a_failed_build_never_reissues_a_revision() {
+        let (kin, cfgs) = rig();
+        let rev1 = kin.ensure(&cfgs, true).unwrap().model_rev.clone();
+        let saved = cfgs.latest().unwrap().joint_zero_offsets.clone();
+        commit(&kin, &cfgs, |c| c.joint_zero_offsets = vec![f32::NAN; 7]);
+        assert!(kin.ensure(&cfgs, true).is_none());
+        assert!(kin.observation_rev().is_none());
+        commit(&kin, &cfgs, |c| c.joint_zero_offsets = saved);
+        let rev2 = kin.ensure(&cfgs, true).unwrap().model_rev.clone();
+        assert_ne!(rev1, rev2);
+        assert!(parse_rev(&rev2).unwrap().1 > parse_rev(&rev1).unwrap().1);
+    }
+
+    #[test]
+    fn activation_ahead_of_publication_exposes_no_token() {
+        let (kin, cfgs) = rig();
+        let rev1 = kin.ensure(&cfgs, true).unwrap().model_rev.clone();
+        kin.set_owner_generation(kin.owner_generation() + 1); // activated, not yet published
+        assert!(kin.ensure(&cfgs, true).is_some(), "the old model stays installed");
+        assert!(kin.observation_rev().is_none());
+        assert_eq!(kin.servo_model_generation(Some(&serde_json::json!(rev1))), Err("model_stale"));
+        assert!(kin.model_and_capability(true).0.is_none());
+        let g = kin.owner_generation();
+        cfgs.update(|c| c.model_generation = g);
+        let m = kin.ensure(&cfgs, true).unwrap();
+        assert_eq!(m.generation, g);
+        assert_eq!(kin.observation_rev().unwrap().as_str(), m.model_rev);
+    }
+
+    #[test]
+    fn concurrent_readers_never_stamp_an_older_config() {
+        let (kin, cfgs) = rig();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3).map(|_| {
+            let (kin, cfgs, stop) = (kin.clone(), cfgs.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut last = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = kin.ensure(&cfgs, true);
+                    if let Some(rev) = kin.observation_rev() {
+                        let g = parse_rev(rev.as_str()).unwrap().1;
+                        assert!(g >= last, "generation went back {last} -> {g}");
+                        last = g;
+                    }
+                }
+            })
+        }).collect();
+        for i in 0..200 {
+            let z = 0.001 * f64::from(i % 50 + 1);
+            commit(&kin, &cfgs, |c| c.config.tcp_offset = [0.0, 0.0, z]);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let m = kin.ensure(&cfgs, true).unwrap();
+        assert_eq!(m.generation, kin.owner_generation());
+        assert_eq!(m.snapshot.tcp_offset, cfgs.latest().unwrap().config.tcp_offset);
+    }
+
+    #[test]
+    fn the_worker_restores_the_token_after_a_commit_without_a_client_fetch() {
+        let (kin, cfgs) = rig();
+        kin.spawn_worker(&cfgs, std::time::Duration::from_millis(5));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while kin.observation_rev().is_none() {
+            assert!(std::time::Instant::now() < deadline, "first token not built by the worker");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let g = commit(&kin, &cfgs, |c| c.config.tcp_offset = [0.0, 0.0, 0.02]);
+        let t0 = std::time::Instant::now();
+        // no ensure / endpoint / schema call here
+        loop {
+            if kin.observation_rev().is_some_and(|r| parse_rev(r.as_str()).unwrap().1 == g) {
+                break;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_millis(500), "token did not return within 500 ms");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        eprintln!("token returned {} ms after the commit", t0.elapsed().as_millis());
     }
 }

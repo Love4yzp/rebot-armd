@@ -775,8 +775,11 @@ impl SupervisorInner {
             None
         };
         out.feetech_qualification = self.core.hub().feetech_qualification();
-        // the token of the owner's model generation, sampled with the positions below
-        out.model_rev = self.core.hub().kin_model().rev_for(self.model_generation);
+        // the token of the owner's model generation, sampled with the positions below; only
+        // the RT executor serves the token path (legacy ingress ignores model_rev)
+        let kin = self.core.hub().kin_model();
+        kin.set_rt_executor_owned(self.rt_executor_owned);
+        out.model_rev = if self.rt_executor_owned { kin.rev_for(self.model_generation) } else { None };
         if !out.feetech_qualification || self.driver.is_none() {
             out.set_feetech_servo_limits(&[None; crate::rt_core::mailbox::MAX_DOF]);
         }

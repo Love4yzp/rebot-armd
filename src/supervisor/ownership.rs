@@ -369,7 +369,7 @@ impl ArmSupervisor {
         let seq = NEXT_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let instance_id = format!("armd-{}-{boot_ns:x}-{seq}", std::process::id());
         let detached_torque_pending_atomic = Arc::clone(&inner.detached_torque_pending_atomic);
-        Self {
+        let sup = Self {
             inner: Arc::new(SupervisorLock::new(inner)),
             telemetry_tx: tx,
             terminals,
@@ -448,7 +448,10 @@ impl ArmSupervisor {
             startup_feedback_pending: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             drop_safe_hold_worker: std::sync::Mutex::new(None),
-        }
+        };
+        // the jog model follows every publication off-RT (wasm-jog-spec 2)
+        sup.hub.kin_model().spawn_worker(&sup.published_config, Duration::from_millis(20));
+        sup
     }
 
     #[cfg(not(target_arch = "wasm32"))]

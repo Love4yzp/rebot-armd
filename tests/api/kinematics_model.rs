@@ -1,40 +1,31 @@
-//! `GET /api/v1/kinematics/model` and `model_rev` (wasm-jog-spec §2 "Revision", A3).
+//! `GET /api/v1/kinematics/model` and `model_rev` on a supervisor owned by the RT executor
+//! (wasm-jog-spec §2 "Revision", A3). Revision rules at hub level: src/rt_core/publish/kin_model.rs.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use armd::jog::JogModel;
-use armd::{create_router, ArmConfig, ArmObservation, ArmSupervisor, OperatorAuth};
+use armd::rt_core::executor::ExecutorConfig;
+use armd::{create_router, ArmConfig, ArmSupervisor, OperatorAuth};
+use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::Message;
 
-/// One control tick: the reference path reports the served period the self-test checks.
-async fn tick(sup: &ArmSupervisor) { sup.inner().write().await.tick(0.02); }
-
-/// A model-affecting commit: the owner advances its model generation, then the config is
-/// published with it (the order of the RT activation path).
-async fn commit(sup: &ArmSupervisor, f: impl FnOnce(&mut armd::rt_core::requests::config::PublishedConfig)) {
-    sup.inner().write().await.bump_motion_config_revision();
-    let g = sup.hub().kin_model().owner_generation();
-    sup.published_config_hub().update(|c| {
-        f(c);
-        c.model_generation = g;
-    });
-}
-
-async fn serve(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>) {
-    let sup = Arc::new(ArmSupervisor::new(config));
-    tick(&sup).await;
-    let router = create_router(sup.clone(), OperatorAuth::disabled());
+async fn serve_with(auth: OperatorAuth) -> (SocketAddr, Arc<ArmSupervisor>, armd::rt_core::executor::RtExecutorHandle) {
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
+    let router = create_router(sup.clone(), auth);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (addr, sup)
+    (addr, sup, handle)
 }
 
 async fn get(addr: SocketAddr, path: &str) -> (reqwest::StatusCode, Option<String>, serde_json::Value) {
     let res = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
     let cc = res.headers().get("cache-control").map(|v| v.to_str().unwrap().to_string());
-    (res.status(), cc, res.json().await.unwrap())
+    (res.status(), cc, res.json().await.unwrap_or_default())
 }
 
 fn rev_parts(rev: &str) -> (String, u64, String) {
@@ -45,9 +36,26 @@ fn rev_parts(rev: &str) -> (String, u64, String) {
     (p[0].into(), p[1].parse().unwrap(), p[2].into())
 }
 
+/// The observation's `model_rev` once it equals `want` (None: any non-null), within `ms`.
+async fn wait_obs_rev(addr: SocketAddr, want: Option<&str>, ms: u64) -> String {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let (_, _, obs) = get(addr, "/api/v1/observation").await;
+        if let Some(rev) = obs["model_rev"].as_str() {
+            if want.is_none_or(|w| w == rev) {
+                return rev.to_string();
+            }
+        }
+        assert!(Instant::now() < deadline, "observation model_rev {} (want {want:?})", obs["model_rev"]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_endpoint_serves_the_snapshot_and_its_revision() {
-    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
+    let (addr, _sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    // the token appears without a client fetch (build worker)
+    let obs_rev = wait_obs_rev(addr, None, 2000).await;
     let (status, cc, body) = get(addr, "/api/v1/kinematics/model").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(cc.as_deref(), Some("no-store"));
@@ -55,54 +63,96 @@ async fn model_endpoint_serves_the_snapshot_and_its_revision() {
     assert_eq!(body["build_id"], armd::wasm_api::jog::BUILD_ID);
     assert_eq!(body["self_test"]["ok"], true, "{body}");
     let rev = body["model_rev"].as_str().unwrap().to_string();
-    let (_, gen1, sha8) = rev_parts(&rev);
-    assert_eq!(gen1, 1);
-    assert_eq!(&body["sha256"].as_str().unwrap()[..8], sha8);
-    // the cockpit's init request is this body
+    assert_eq!(rev, obs_rev);
+    assert_eq!(&body["sha256"].as_str().unwrap()[..8], rev_parts(&rev).2);
     let snap: armd::jog::KinSnapshot = serde_json::from_value(body["snapshot"].clone()).unwrap();
     let m = JogModel::from_snapshot(&snap).unwrap();
     assert_eq!(m.arm_dof(), 6);
-    assert_eq!(m.served_period_s(), 1.0 / 50.0);
-    // capability: the self-test passed; the remaining reason is the build or the owner
     let cap = &body["wasm_jog"];
     assert_eq!(cap["model_rev"], rev.as_str());
     let reason = cap["reason"].as_str().unwrap_or("");
-    assert!(!reason.starts_with("self_test"), "{cap}");
+    assert!(reason.is_empty() || reason == "no_artifact", "{cap}");
     let (_, _, schema) = get(addr, "/api/v1/observation/schema").await;
     assert_eq!(schema["ui"]["wasm_jog"], *cap);
+}
 
-    // the observation carries the same revision
-    let (_, _, obs) = get(addr, "/api/v1/observation").await;
-    let obs: ArmObservation = serde_json::from_value(obs).unwrap();
-    assert_eq!(obs.model_rev.as_ref().map(|r| r.as_str().to_string()).as_deref(), Some(rev.as_str()));
-
-    // a publication that leaves the snapshot unchanged keeps the revision
-    sup.published_config_hub().update(|c| c.max_episode_s += 1.0); // published without activation
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_config_change_restores_the_token_without_a_fetch() {
+    let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let rev1 = wait_obs_rev(addr, None, 2000).await;
+    // a keep-out commit through the RT activation path (lease holder over WS)
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    ws.send(Message::Text(serde_json::json!({"type":"acquire_lease","client_id":"jog_test"}).to_string().into())).await.unwrap();
+    let mut generation = 0;
+    while generation == 0 {
+        let v: serde_json::Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if v["type"] == "lease_granted" { generation = v["generation"].as_u64().unwrap(); }
+    }
+    let epoch = sup.hub().latest().unwrap().obs.epoch_id;
+    let b = serde_json::json!({"name":"tray","min_m":[0.30,0.20,0.00],"max_m":[0.40,0.30,0.10]});
+    let g0 = sup.hub().kin_model().owner_generation();
+    ws.send(Message::Text(serde_json::json!({"type":"command","request_id":1,"generation":generation,"epoch_id":epoch,
+        "path":"/api/v1/workspace/keepout","body":{"boxes":[b]}}).to_string().into())).await.unwrap();
+    let ack = loop {
+        let v: serde_json::Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        if v["type"] == "command_ack" || v["type"] == "command_reject" { break v; }
+    };
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    assert!(sup.hub().kin_model().owner_generation() > g0, "the keep-out activation advanced the owner generation");
+    // no endpoint or schema call: the worker rebuilds and the observation token returns
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(1000);
+    let rev2 = loop {
+        let r = wait_obs_rev(addr, None, 1000).await;
+        if r != rev1 { break r; }
+        assert!(Instant::now() < deadline, "token still {rev1}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(rev_parts(&rev2).1 > rev_parts(&rev1).1);
+    eprintln!("observation token returned {} ms after the commit ack", t0.elapsed().as_millis());
     let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
-    assert_eq!(body["model_rev"], rev.as_str());
+    assert!(body["snapshot"]["keepout"].as_array().unwrap().iter().any(|k| k["name"] == "tray"), "{body}");
+}
 
-    // a committed TCP change advances the generation and the observation follows
-    commit(&sup, |c| c.config.tcp_offset = [0.0, 0.0, 0.05]).await;
-    let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
-    let rev2 = body["model_rev"].as_str().unwrap().to_string();
-    let (_, gen2, _) = rev_parts(&rev2);
-    assert_eq!(gen2, 2, "{rev2}");
-    assert_eq!(body["snapshot"]["tcp_offset"][2], 0.05);
-    let mut deadline = 0;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_token_after_handback_to_legacy() {
+    let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let _ = wait_obs_rev(addr, None, 2000).await;
+    sup.handback_to_legacy(Duration::from_secs(3)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
+        let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
         let (_, _, obs) = get(addr, "/api/v1/observation").await;
-        if obs["model_rev"] == rev2.as_str() {
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && obs["model_rev"].is_null() {
+            let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
+            assert!(reason == "not_rt_executor" || reason == "no_artifact", "{body}");
+            assert!(body["wasm_jog"]["model_rev"].is_null(), "{body}");
             break;
         }
-        deadline += 1;
-        assert!(deadline < 100, "observation model_rev {} != {rev2}", obs["model_rev"]);
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(Instant::now() < deadline, "legacy owner still exposes a token: {status} {body} obs {}", obs["model_rev"]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_endpoint_is_operator_only_under_pin_enforcement() {
+    let (addr, _sup, _h) = serve_with(OperatorAuth::enforced("123456", 600)).await;
+    let client = reqwest::Client::new();
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let unlock = client.post(format!("http://{addr}/api/v1/auth/unlock")).json(&serde_json::json!({"pin": "123456", "set_cookie": false})).send().await.unwrap();
+    assert_eq!(unlock.status(), 200);
+    let token = unlock.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let _ = wait_obs_rev(addr, None, 2000).await;
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/jog.wasm")).send().await.unwrap();
+    assert_ne!(res.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
-    let (addr, _) = serve(ArmConfig::rebot_dm()).await;
+    let (addr, _sup, _h) = serve_with(OperatorAuth::disabled()).await;
     let res = reqwest::get(format!("http://{addr}/api/v1/kinematics/jog.wasm")).await.unwrap();
     match armd::rt_core::publish::kin_model::artifact::JOG_WASM {
         Some(bytes) => {
@@ -116,124 +166,4 @@ async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
         }
         None => assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND),
     }
-}
-
-async fn rev_of(addr: SocketAddr) -> (u64, String, serde_json::Value) {
-    let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
-    let rev = body["model_rev"].as_str().map(str::to_string).unwrap_or_default();
-    let gen = if rev.is_empty() { 0 } else { rev_parts(&rev).1 };
-    (gen, rev, body)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn joint_zero_change_is_a_model_change() {
-    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
-    let (g1, _, _) = rev_of(addr).await;
-    let dof = ArmConfig::rebot_dm().dof;
-    commit(&sup, |c| c.joint_zero_offsets = vec![0.01; dof]).await;
-    let (g2, _, body) = rev_of(addr).await;
-    assert!(g2 > g1, "joint zero change kept generation {g1}");
-    assert_eq!(body["snapshot"]["joint_zero_offsets"][0], 0.01);
-    assert_eq!(body["self_test"]["ok"], true, "{body}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn generation_stays_monotonic_across_a_failed_build() {
-    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
-    let (g1, rev1, _) = rev_of(addr).await;
-    let saved = sup.published_config_hub().latest().unwrap().joint_zero_offsets.clone();
-    // a snapshot that cannot be built (non-finite joint zero): no model
-    commit(&sup, |c| c.joint_zero_offsets = vec![f32::NAN; 7]).await;
-    let res = reqwest::get(format!("http://{addr}/api/v1/kinematics/model")).await.unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    let body: serde_json::Value = res.json().await.unwrap();
-    assert!(body["wasm_jog"]["reason"].as_str().unwrap().starts_with("no_model") || body["wasm_jog"]["reason"] == "no_artifact", "{body}");
-    assert!(sup.hub().kin_model().observation_rev().is_none());
-    // restoring the original config issues a new generation, never the pre-failure token
-    commit(&sup, |c| c.joint_zero_offsets = saved.clone()).await;
-    let (g2, rev2, _) = rev_of(addr).await;
-    assert!(g2 > g1, "generation reissued: {rev1} -> {rev2}");
-    assert_ne!(rev1, rev2);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_readers_never_stamp_an_older_config() {
-    let (_, sup) = serve(ArmConfig::rebot_dm()).await;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut readers = Vec::new();
-    for _ in 0..3 {
-        let (sup, stop) = (sup.clone(), stop.clone());
-        readers.push(std::thread::spawn(move || {
-            let mut last = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = sup.kin_model(true);
-                // an exposed revision always names the owner's generation
-                if let Some(rev) = sup.hub().kin_model().observation_rev() {
-                    let g = rev_parts(rev.as_str()).1;
-                    assert!(g >= last, "generation went back {last} -> {g}");
-                    last = g;
-                }
-            }
-        }));
-    }
-    for i in 0..200 {
-        let z = 0.001 * f64::from(i % 50 + 1);
-        commit(&sup, |c| c.config.tcp_offset = [0.0, 0.0, z]).await;
-    }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for r in readers {
-        r.join().unwrap();
-    }
-    // the model in force is built from the config that is the latest, at the owner's generation
-    let m = sup.kin_model(true).unwrap();
-    assert_eq!(m.generation, sup.hub().kin_model().owner_generation());
-    let latest = sup.published_config_hub().latest().unwrap();
-    assert_eq!(m.snapshot.tcp_offset, latest.config.tcp_offset);
-    assert_eq!(sup.hub().kin_model().generation(), m.generation);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn model_endpoint_is_operator_only_under_pin_enforcement() {
-    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
-    tick(&sup).await;
-    let router = create_router(sup.clone(), OperatorAuth::enforced("123456", 600));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let client = reqwest::Client::new();
-    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).send().await.unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
-    let unlock = client.post(format!("http://{addr}/api/v1/auth/unlock")).json(&serde_json::json!({"pin": "123456", "set_cookie": false})).send().await.unwrap();
-    assert_eq!(unlock.status(), 200);
-    let token = unlock.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).bearer_auth(&token).send().await.unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::OK);
-    // the artifact itself is code, not calibration: public
-    let res = client.get(format!("http://{addr}/api/v1/kinematics/jog.wasm")).send().await.unwrap();
-    assert_ne!(res.status(), reqwest::StatusCode::FORBIDDEN);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn activation_ahead_of_publication_exposes_no_token() {
-    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
-    let (_, rev1, _) = rev_of(addr).await;
-    assert!(!rev1.is_empty());
-    // the owner activates a change; its publication is paused
-    sup.inner().write().await.bump_motion_config_revision();
-    let res = reqwest::get(format!("http://{addr}/api/v1/kinematics/model")).await.unwrap();
-    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-    let body: serde_json::Value = res.json().await.unwrap();
-    assert!(body["wasm_jog"]["model_rev"].is_null(), "{body}");
-    assert!(sup.hub().kin_model().observation_rev().is_none());
-    assert_eq!(sup.hub().kin_model().servo_model_generation(Some(&serde_json::json!(rev1))), Err("model_stale"));
-    // the observation sampled after the activation carries no token
-    tick(&sup).await;
-    let (_, _, obs) = get(addr, "/api/v1/observation").await;
-    assert!(obs["model_rev"].is_null(), "{}", obs["model_rev"]);
-    // publication resumes: a new token at the owner's generation
-    let g = sup.hub().kin_model().owner_generation();
-    sup.published_config_hub().update(|c| c.model_generation = g);
-    let (g2, rev2, _) = rev_of(addr).await;
-    assert_eq!(g2, g);
-    assert_ne!(rev1, rev2);
 }
