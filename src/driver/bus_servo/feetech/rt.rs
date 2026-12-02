@@ -201,9 +201,16 @@ impl<T: Transport> FeetechArmDriver<T> {
             .tx_rt(class, bytes, &fence, &sources, deadline, reply)
     }
 
+    fn rt_qualification_read_pending(&self) -> bool {
+        self.rt.enable_survey.as_ref().is_some_and(EnableSurvey::has_pending_read)
+    }
+
     fn rt_cancel_read(&mut self) {
-        if self.rt.read_active {
+        let qualification = self.rt.enable_survey.as_mut().is_some_and(EnableSurvey::cancel_read);
+        if qualification || self.rt.read_active {
             self.line.finish_exchange(false);
+        }
+        if self.rt.read_active {
             self.rt.sequence.abort();
             self.rt.read_active = false;
         }
@@ -243,6 +250,9 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     fn rt_pump(&mut self, after_output: bool) -> Result<bool, ArmDriverError> {
+        if self.rt_qualification_read_pending() {
+            return Ok(false);
+        }
         let mut frames = RxSinkBuf::new(self.clock_now());
         let gate = self.estop_gate.as_ref();
         let stamp = self.rt.release_stamp;
@@ -846,12 +856,16 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
         let (positions, pose_deadline) = if self.feetech_qualification {
-            if self.rt.schedule.enabled()
-                && self.rt.schedule.claim(self.clock_now(), super::schedule::Lane::Transition).is_none()
-            {
+            let Some(mut cutoff) = self.line.active_release_cutoff() else {
                 return Ok(());
+            };
+            if self.rt.schedule.enabled() {
+                let Some(slot) = self.rt.schedule.claim(self.clock_now(), super::schedule::Lane::Transition) else {
+                    return Ok(());
+                };
+                cutoff = cutoff.min(slot.cutoff);
             }
-            let Some(preseed) = self.qualification_preseed(job).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
+            let Some(preseed) = self.qualification_preseed(job, cutoff).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
                 return Ok(());
             };
             for (axis, &(_, raw)) in preseed.0[..self.servo_ids.len()].iter().enumerate() {

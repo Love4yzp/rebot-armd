@@ -68,7 +68,9 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         {
             return self.rt_scheduled_background();
         }
-        if !self.rt_pump(true)? || self.line.has_exchange() {
+        if !self.rt_qualification_read_pending()
+            && (!self.rt_pump(true)? || self.line.has_exchange())
+        {
             return Ok(());
         }
         self.rt_finalize();
@@ -79,12 +81,14 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                 Phase::Preseed => {
                     let result = self.rt_preseed(job);
                     if let Err(ArmDriverError::FeetechPositionOutsideLimits(info)) = result {
+                        self.rt_cancel_read();
                         self.rt.transition = None;
                         self.rt.enable_survey = None;
                         self.rt.finished = Some(Err(info));
                         return Ok(());
                     }
                     if result.is_err() {
+                        self.rt_cancel_read();
                         self.rt.transition = None;
                         self.rt.enable_survey = None;
                         self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));

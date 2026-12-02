@@ -5,7 +5,8 @@ use crate::model::{
     FeetechLimitJoint, FeetechLimitRefusal, FeetechServoLimits, FeetechSettingMismatch,
 };
 
-use super::super::line_shapes::{ClosureOutcome, PumpBudget, TxRequest};
+use super::super::line::Line;
+use super::super::line_shapes::{ClosureOutcome, PumpBudget, QuarantineReason, TxRequest};
 use super::super::line_types::RxFrame;
 use super::super::qualification::{
     qualification_mode_mismatch, qualification_range, SETTINGS_LEN, SETTINGS_START,
@@ -18,13 +19,34 @@ const REPLY_QUIET: Duration = Duration::from_millis(26);
 // plus readback verification, subject to the existing request and lease fence.
 pub(super) const QUALIFICATION_ENABLE_WINDOW: Duration = Duration::from_millis(750);
 
-const REPLY_WINDOW: Duration = Duration::from_millis(3);
+// Line expiry is exclusive. Include frames observed exactly at the endpoint.
+const REPLY_WINDOW: Duration = Duration::from_millis(16).saturating_add(Duration::from_nanos(1));
 const POSES_PER_EXCHANGE: usize = 2;
-const EXCHANGE_BUDGET: Duration = Duration::from_millis(5);
+const MAX_RETRIES: u8 = 2;
 
 type Preseed = ([(u8, u16); MAX_DOF], Instant);
 
+struct PendingRead {
+    started_at: Instant,
+    matched: [Option<RxFrame>; POSES_PER_EXCHANGE],
+}
+
+impl PendingRead {
+    fn unreadable_mask(&self, mask: u8) -> u8 {
+        let first_axis = mask.trailing_zeros() as usize;
+        self.matched.iter().enumerate().fold(mask, |unreadable, (i, frame)| {
+            if frame.is_some() {
+                unreadable & !(1 << (first_axis + i))
+            } else {
+                unreadable
+            }
+        })
+    }
+}
+
 pub(super) struct EnableSurvey {
+    pending: Option<PendingRead>,
+    retries: u8,
     limits: [Option<FeetechServoLimits>; MAX_DOF],
     raw: [i32; MAX_DOF],
     settings_axis: usize,
@@ -36,6 +58,8 @@ pub(super) struct EnableSurvey {
 impl EnableSurvey {
     pub(super) fn new() -> Self {
         Self {
+            pending: None,
+            retries: 0,
             limits: [None; MAX_DOF],
             raw: [0; MAX_DOF],
             settings_axis: 0,
@@ -43,6 +67,22 @@ impl EnableSurvey {
             pose_axis: 0,
             oldest_pose_request: None,
         }
+    }
+
+    pub(super) fn has_pending_read(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(super) fn cancel_read(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    fn retry(&mut self, unreadable: u8) -> Result<(), FeetechLimitRefusal> {
+        if self.retries == MAX_RETRIES {
+            return Err(Self::failed(unreadable));
+        }
+        self.retries += 1;
+        Ok(())
     }
 
     fn failed(mask: u8) -> FeetechLimitRefusal {
@@ -81,6 +121,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     pub(super) fn qualification_preseed(
         &mut self,
         job: Transition,
+        cutoff: Instant,
     ) -> Result<Option<Preseed>, FeetechLimitRefusal> {
         let mut survey = self
             .rt
@@ -88,7 +129,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             .take()
             .expect("qualification Enable survey");
         let result = self
-            .qualification_step(job, &mut survey)
+            .qualification_step(job, cutoff, &mut survey)
             .map_err(|refusal| survey.with_mode_mismatch(refusal));
         if result.as_ref().is_err_and(|refusal| {
             // An incomplete survey has no pose rows. Keep the snapshot for a
@@ -104,15 +145,16 @@ impl<T: Transport> FeetechArmDriver<T> {
     fn qualification_step(
         &mut self,
         job: Transition,
+        cutoff: Instant,
         survey: &mut EnableSurvey,
     ) -> Result<Option<Preseed>, FeetechLimitRefusal> {
         let count = self.servo_ids.len();
         if survey.settings_axis < count {
-            self.qualification_settings(job, survey)?;
+            self.qualification_settings(job, cutoff, survey)?;
             return Ok(None);
         }
         if survey.pose_axis < count {
-            self.qualification_poses(job, survey)?;
+            self.qualification_poses(job, cutoff, survey)?;
             if survey.pose_axis < count {
                 return Ok(None);
             }
@@ -120,7 +162,9 @@ impl<T: Transport> FeetechArmDriver<T> {
 
         let deadline = survey.oldest_pose_request.expect("survey has pose samples") + TORQUE_FRESH;
         if self.clock_now() >= deadline {
-            return Err(survey.expired(job.mask as u8));
+            survey.pose_axis = 0;
+            survey.oldest_pose_request = None;
+            return Ok(None);
         }
         self.feetech_limits = survey.limits;
         let mut refusal = EnableSurvey::failed(0);
@@ -151,6 +195,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     fn qualification_settings(
         &mut self,
         job: Transition,
+        cutoff: Instant,
         survey: &mut EnableSurvey,
     ) -> Result<(), FeetechLimitRefusal> {
         let axis = survey.settings_axis;
@@ -163,7 +208,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let packet = feetech::build_read_array(id, reg, width);
         let mask = 1 << axis;
         let Some([Some(frame), _]) =
-            self.qualification_exchange(job, TxClass::Read, &packet, &[id], reg, width, mask)?
+            self.qualification_exchange(job, cutoff, survey, TxClass::Read, &packet, &[id], reg, width, mask)?
         else {
             return Ok(());
         };
@@ -188,6 +233,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     fn qualification_poses(
         &mut self,
         job: Transition,
+        cutoff: Instant,
         survey: &mut EnableSurvey,
     ) -> Result<(), FeetechLimitRefusal> {
         let start = survey.pose_axis;
@@ -202,6 +248,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             .map_err(|_| EnableSurvey::failed(mask))?;
         let Some(frames) = self.qualification_exchange(
             job,
+            cutoff,
+            survey,
             TxClass::AncillaryRead,
             &packet[..used],
             ids,
@@ -235,6 +283,8 @@ impl<T: Transport> FeetechArmDriver<T> {
     fn qualification_exchange(
         &mut self,
         job: Transition,
+        cutoff: Instant,
+        survey: &mut EnableSurvey,
         class: TxClass,
         packet: &[u8],
         ids: &[u8],
@@ -242,20 +292,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         width: u8,
         mask: u8,
     ) -> Result<Option<[Option<RxFrame>; POSES_PER_EXCHANGE]>, FeetechLimitRefusal> {
-        if !self.line.quiet_for(REPLY_QUIET) {
+        let authority = job.expires.min(job.fence.authority_deadline.unwrap_or(job.expires));
+        let cutoff = cutoff.min(authority);
+        let now = self.clock_now();
+        if now >= cutoff {
             return Ok(None);
         }
-        let now = self.clock_now();
-        let cutoff = self
-            .line
-            .active_release_cutoff()
-            .unwrap_or(now)
-            .min(job.expires)
-            .min(job.fence.authority_deadline.unwrap_or(job.expires))
-            .min(now + EXCHANGE_BUDGET);
-        let Some(tx_deadline) = cutoff.checked_sub(REPLY_WINDOW).filter(|&at| at > now) else {
-            return Ok(None);
-        };
         let sources = FenceSources {
             abort_flag: self.abort_flag.as_deref(),
             estop_state: self.estop_state.as_deref(),
@@ -265,57 +307,36 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         let clock = self.line.clock_handle();
         let mut allow = || {
-            sources.check(
-                class,
-                &job.fence,
-                clock.as_ref().map_or_else(Instant::now, |c| c.now()),
-                false,
-            )
+            let now = clock.as_ref().map_or_else(Instant::now, |c| c.now());
+            now < authority && sources.check(class, &job.fence, now, false)
         };
-        let mut discarded = RxSinkBuf::new(now);
-        let drain = self
-            .line
-            .pump_bounded(
-                PumpBudget {
-                    max_probes: 8,
-                    deadline: tx_deadline,
-                    allow_bounded_wait: false,
+        if survey.pending.is_none() {
+            survey.pending = start_read(
+                &mut self.line,
+                TxRequest {
+                    class,
+                    expect_reply: true,
+                    tx_deadline: cutoff,
+                    close_deadline: Some(authority),
+                    positive_window: None,
+                    reply_window: Some(REPLY_WINDOW),
+                    min_close_reserve: REPLY_WINDOW,
                 },
-                &mut discarded,
+                packet,
+                &job.fence,
+                &sources,
                 &mut allow,
-            )
-            .map_err(|_| EnableSurvey::failed(mask))?;
-        if !drain.saw_empty || drain.fenced || !self.line.quiet_for(REPLY_QUIET) {
+            ).map_err(|()| EnableSurvey::failed(mask))?;
+        }
+
+        let Some(pending) = survey.pending.as_mut() else {
             return Ok(None);
-        }
-
-        let tx = self.line.tx_exchange(
-            TxRequest {
-                class,
-                expect_reply: true,
-                tx_deadline,
-                close_deadline: Some(cutoff),
-                positive_window: Some(REPLY_WINDOW),
-                reply_window: Some(REPLY_WINDOW),
-                min_close_reserve: REPLY_WINDOW,
-            },
-            packet,
-            &job.fence,
-            &sources,
-        );
-        match tx.tx {
-            Tx::NotSent(
-                TxRefusal::Io(_)
-                | TxRefusal::InvalidShape(_)
-                | TxRefusal::ByteCeilingExceeded { .. },
-            )
-            | Tx::Unproven { .. } => return Err(EnableSurvey::failed(mask)),
-            Tx::NotSent(_) => return Ok(None),
-            Tx::Proven { .. } => {}
-        }
-
+        };
+        let Some(expires) = self.line.reply_expires_at() else {
+            return Err(EnableSurvey::failed(mask));
+        };
         let mut frames = RxSinkBuf::new(now);
-        let status = self.line.pump_bounded(
+        let status = self.line.pump_qualification(
             PumpBudget {
                 max_probes: 8,
                 deadline: cutoff,
@@ -324,42 +345,116 @@ impl<T: Transport> FeetechArmDriver<T> {
             &mut frames,
             &mut allow,
         );
-        let closure = self.line.close_exchange(Some(cutoff));
-        if tx.overran_deadline
-            || tx.overran_closure
-            || !status.is_ok_and(|status| !status.fenced && !status.saw_surplus)
-            || matches!(
-                closure.outcome,
-                ClosureOutcome::Quarantined(_) | ClosureOutcome::NoActiveExchange
-            )
-            || closure.started_at != Some(tx.started_at)
+        let Ok(status) = status else {
+            self.line.finish_exchange(false);
+            return Err(EnableSurvey::failed(mask));
+        };
+        let retired = !self.line.has_exchange();
+        if status.fenced || status.saw_surplus || !allow()
+            || (retired && self.line.quarantine_reason() != Some(QuarantineReason::ClosureDeadlineExceeded))
         {
+            self.line.finish_exchange(false);
             return Err(EnableSurvey::failed(mask));
         }
+        let overran_cutoff = retired || self.clock_now() > cutoff;
 
         // The servo echoes neither register nor request sequence. Line attributes
-        // the reply to the sole live exchange after quiet and a proven drain
-        // exclude replies within the prior request's measured delay bound.
-        let mut matched = [None; POSES_PER_EXCHANGE];
-        let mut unreadable = 0;
-        let first_axis = mask.trailing_zeros();
-        for (i, &id) in ids.iter().enumerate() {
-            matched[i] = frames.as_slice().iter().copied().find(|frame| {
-                frame.attributed
-                    && !frame.late
-                    && frame.id == id
-                    && frame.req_started_at == Some(tx.started_at)
-                    && frame.request_register == Some(register)
-                    && frame.params_len == width
-                    && frame.error == 0
-            });
-            if matched[i].is_none() {
-                unreadable |= 1 << (first_axis as usize + i);
+        // replies to the sole live exchange after quiet and a proven drain.
+        for frame in frames.as_slice().iter().filter(|_| !overran_cutoff) {
+            let Some(i) = ids.iter().position(|&id| id == frame.id) else { continue };
+            if frame.attributed
+                && !frame.late
+                && frame.req_started_at == Some(pending.started_at)
+                && frame.request_register == Some(register)
+                && frame.params_len == width
+                && frame.error == 0
+            {
+                pending.matched[i] = Some(*frame);
             }
         }
-        if unreadable != 0 {
-            return Err(EnableSurvey::failed(unreadable));
+        let unreadable = pending.unreadable_mask(mask);
+        let expired = self.clock_now() >= expires;
+        if overran_cutoff || (!status.saw_empty && expired) {
+            // An overrun or unproven drain invalidates this attempt. The next
+            // one can start only after quarantine, quiet and a proven drain.
+            self.line.finish_exchange(false);
+            survey.pending = None;
+            let retry_mask = if overran_cutoff || unreadable == 0 { mask } else { unreadable };
+            survey.retry(retry_mask)?;
+            return Ok(None);
         }
-        Ok(Some(matched))
+        if !status.saw_empty || (unreadable != 0 && !expired) {
+            return Ok(None);
+        }
+
+        let pending = survey.pending.take().expect("qualification read in progress");
+        let closure = self.line.close_exchange(Some(cutoff));
+        if closure.started_at != Some(pending.started_at) {
+            return Err(EnableSurvey::failed(mask));
+        }
+        match closure.outcome {
+            ClosureOutcome::Quarantined(QuarantineReason::TruncatedWindow) if unreadable != 0 => {
+                survey.retry(unreadable)?;
+                return Ok(None);
+            }
+            ClosureOutcome::Quarantined(QuarantineReason::ClosureDeadlineExceeded) if allow() => {
+                survey.retry(mask)?;
+                return Ok(None);
+            }
+            ClosureOutcome::Quarantined(_) | ClosureOutcome::NoActiveExchange => {
+                return Err(EnableSurvey::failed(mask));
+            }
+            _ => {}
+        }
+        if unreadable == 0 {
+            survey.retries = 0;
+            return Ok(Some(pending.matched));
+        }
+        survey.retry(unreadable)?;
+        Ok(None)
+    }
+}
+
+fn start_read<T: Transport>(
+    line: &mut Line<T>,
+    req: TxRequest,
+    packet: &[u8],
+    fence: &TxFence,
+    sources: &FenceSources<'_>,
+    allow: &mut dyn FnMut() -> bool,
+) -> Result<Option<PendingRead>, ()> {
+    if !line.quiet_for(REPLY_QUIET) {
+        return Ok(None);
+    }
+    let mut discarded = RxSinkBuf::new(line.clock_now());
+    let drain = line.pump_bounded(
+        PumpBudget {
+            max_probes: 8,
+            deadline: req.tx_deadline,
+            allow_bounded_wait: false,
+        },
+        &mut discarded,
+        allow,
+    ).map_err(|_| ())?;
+    if !drain.saw_empty || drain.fenced || !line.quiet_for(REPLY_QUIET) {
+        return Ok(None);
+    }
+    let tx = line.tx_qualification_read(req, packet, fence, sources);
+    match tx.tx {
+        Tx::NotSent(
+            TxRefusal::Io(_)
+            | TxRefusal::InvalidShape(_)
+            | TxRefusal::ByteCeilingExceeded { .. },
+        )
+        | Tx::Unproven { .. } => Err(()),
+        Tx::NotSent(_) => Ok(None),
+        Tx::Proven { .. } if tx.overran_deadline || tx.overran_closure => {
+            line.finish_exchange(false);
+            Err(())
+        }
+        Tx::Proven { .. } => Ok(Some(PendingRead {
+            started_at: tx.started_at,
+            matched: [None; POSES_PER_EXCHANGE],
+        })),
     }
 }

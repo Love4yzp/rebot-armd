@@ -19,11 +19,14 @@ struct QualificationBus {
     overload_torque: Vec<u8>,
     mode: Vec<u8>,
     reply_delay: Duration,
+    reply_latency: Option<Duration>,
     short_goal_write: bool,
     rx: Vec<u8>,
     last_range_reply: Vec<u8>,
     replay_range_reply: bool,
     drop_read: Option<(u8, u8)>,
+    drop_read_once: Option<(u8, u8)>,
+    truncate_read_once: Option<(u8, u8)>,
     delay_next_range_reply: Option<Duration>,
     delayed_reply: Option<(Instant, Vec<u8>)>,
     reads: Vec<(u8, u8, usize, u8)>,
@@ -45,11 +48,14 @@ impl QualificationBus {
             overload_torque: vec![0; N],
             mode: mode.to_vec(),
             reply_delay: Duration::ZERO,
+            reply_latency: None,
             short_goal_write: false,
             rx: Vec::new(),
             last_range_reply: Vec::new(),
             replay_range_reply: false,
             drop_read: None,
+            drop_read_once: None,
+            truncate_read_once: None,
             delay_next_range_reply: None,
             delayed_reply: None,
             reads: Vec::new(),
@@ -61,6 +67,10 @@ impl QualificationBus {
 
     fn queue_reply(&mut self, id: u8, register: u8, size: u8) {
         if self.drop_read == Some((id, register)) {
+            return;
+        }
+        if self.drop_read_once == Some((id, register)) {
+            self.drop_read_once = None;
             return;
         }
         let axis = usize::from(id - 1);
@@ -107,6 +117,10 @@ impl QualificationBus {
                 self.delayed_reply = Some((self.clock.now() + delay, self.rx.split_off(start)));
             }
         }
+        if self.truncate_read_once == Some((id, register)) {
+            self.truncate_read_once = None;
+            self.rx.truncate(start + 4);
+        }
     }
 }
 
@@ -125,11 +139,15 @@ impl Transport for QualificationBus {
     fn tx_outq_bytes(&self) -> Option<usize> {
         Some(0)
     }
-    fn tx_wire_budget(&self, _: usize) -> Duration {
-        Duration::ZERO
+    fn tx_wire_budget(&self, len: usize) -> Duration {
+        if self.reply_latency.is_some() {
+            self.tx_wire_min_time(len) + Duration::from_micros(700)
+        } else {
+            Duration::ZERO
+        }
     }
-    fn tx_wire_min_time(&self, _: usize) -> Duration {
-        Duration::ZERO
+    fn tx_wire_min_time(&self, len: usize) -> Duration {
+        Duration::from_micros(len as u64 * 10)
     }
 
     fn write_bounded_fenced(
@@ -179,8 +197,18 @@ impl Transport for QualificationBus {
             2 * packet.len() + ids.len() * (usize::from(size) + 6),
             ids.iter().fold(0, |mask, &id| mask | 1 << (id - 1)),
         ));
+        let start = self.rx.len();
         for &id in ids {
             self.queue_reply(id, register, size);
+        }
+        if let Some(latency) = self.reply_latency {
+            let reply = self.rx.split_off(start);
+            if !reply.is_empty() {
+                assert!(self.delayed_reply.is_none(), "overlapping exchanges");
+                let tx_end = self.clock.now() + self.tx_wire_min_time(packet.len());
+                let complete_at = tx_end + latency + self.tx_wire_min_time(reply.len());
+                self.delayed_reply = Some((complete_at, reply));
+            }
         }
         Ok(())
     }
@@ -286,9 +314,18 @@ fn release(
     seq: u64,
     start: bool,
 ) -> Result<TorqueProgress, ArmDriverError> {
+    release_with_budget(driver, seq, start, Duration::from_millis(10))
+}
+
+fn release_with_budget(
+    driver: &mut FeetechArmDriver<QualificationBus>,
+    seq: u64,
+    start: bool,
+    budget: Duration,
+) -> Result<TorqueProgress, ArmDriverError> {
     let clock = driver.transport().clock.clone();
     let now = clock.now();
-    let cutoff = now + Duration::from_millis(10);
+    let cutoff = now + budget;
     driver.begin_release(ReleaseIo {
         release_seq: seq,
         tx_cutoff: cutoff,
@@ -451,6 +488,281 @@ fn feetech_qualification_preseeds_inside_pose_and_rejects_outside_goal() {
 }
 
 #[test]
+fn feetech_qualification_six_axis_enable_accepts_13_6_ms_replies() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    probe(&mut driver);
+    let startup_reads = driver.transport().reads.len();
+    driver.line.transport_mut().reply_latency = Some(Duration::from_micros(13_600));
+    let started = driver.clock_now();
+    let mut confirmed = false;
+    for seq in 1..=38 {
+        let progress = release_with_budget(&mut driver, seq, seq == 1, Duration::from_millis(18))
+            .unwrap();
+        if matches!(progress, TorqueProgress::Done(TorqueOutcome::Confirmed)) {
+            confirmed = true;
+            break;
+        }
+    }
+    assert!(confirmed, "six-axis Enable with 13.6 ms replies did not confirm");
+    assert!(driver.clock_now() - started < QUALIFICATION_ENABLE_WINDOW);
+    assert_eq!(driver.transport().writes.len(), 1);
+    assert_eq!(driver.transport().writes[0][5], feetech::REG_GOAL_POSITION);
+    assert_eq!(driver.transport().torque, [1; 6]);
+    let reads = &driver.transport().reads[startup_reads..];
+    assert!(reads.iter().all(|read| read.2 <= 62), "{reads:?}");
+    assert_eq!(reads.len(), 19, "{reads:?}");
+}
+
+#[test]
+fn feetech_qualification_retries_a_dropped_reply_once_and_confirms() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    probe(&mut driver);
+    let startup_reads = driver.transport().reads.len();
+    let dropped = (4, feetech::REG_MIN_ANGLE_LIMIT_L);
+    driver.line.transport_mut().drop_read_once = Some(dropped);
+    driver.line.transport_mut().reply_latency = Some(Duration::from_micros(13_600));
+    let started = driver.clock_now();
+
+    let confirmed = (1..=38).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, seq == 1, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    assert!(driver.clock_now() - started < QUALIFICATION_ENABLE_WINDOW);
+    let reads = &driver.transport().reads[startup_reads..];
+    assert_eq!(
+        reads.iter().filter(|read| (read.0, read.1, read.3) == (dropped.1, 4, 1 << 3)).count(),
+        2,
+        "{reads:?}"
+    );
+    assert_eq!(driver.transport().writes.len(), 1);
+    assert_eq!(driver.transport().torque, [1; 6]);
+}
+
+#[test]
+fn feetech_qualification_continues_an_open_read_on_the_next_release() {
+    let mut driver = qualified([2048], [0]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.reply_latency = Some(Duration::from_micros(13_600));
+    let clock = bus.clock.clone();
+    let now = clock.now();
+    let cutoff = now + Duration::from_millis(10);
+    let startup_reads = driver.transport().reads.len();
+
+    driver.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 64,
+        tx_remaining: 3,
+    });
+    driver.set_release_schedule(Some(ReleaseSchedule {
+        index: 1,
+        scheduled_at: now,
+        cutoff,
+    }));
+    clock.advance(Duration::from_millis(8));
+    driver.rt_start_torque(None, None).unwrap();
+    driver.service_post_output().unwrap();
+    assert_eq!(driver.end_release().tx, 1);
+    assert!(driver.rt_qualification_read_pending());
+
+    clock.advance((now + Duration::from_millis(20)) - clock.now());
+    let progress = release_with_budget(&mut driver, 2, false, Duration::from_millis(18)).unwrap();
+    assert!(matches!(progress, TorqueProgress::Pending { .. }));
+    assert!(!driver.rt_qualification_read_pending());
+    assert!(!driver.line.has_exchange());
+    assert_eq!(driver.transport().reads.len(), startup_reads + 1);
+    assert!(driver.transport().delayed_reply.is_none());
+    assert!(driver.transport().writes.is_empty());
+
+    let confirmed = (3..=15).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, false, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    assert_eq!(driver.transport().writes.len(), 1);
+    assert_eq!(driver.transport().torque, [1]);
+}
+
+#[test]
+fn feetech_qualification_retries_when_first_observation_misses_the_window() {
+    let mut driver = qualified([2048], [0]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.reply_latency = Some(Duration::from_micros(13_600));
+    let reads_before = bus.reads.len();
+
+    release(&mut driver, 1, true).unwrap();
+    assert!(driver.rt_qualification_read_pending());
+    release_with_budget(&mut driver, 2, false, Duration::from_millis(18)).unwrap();
+    assert!(!driver.rt_qualification_read_pending());
+    assert!(driver.line.is_quarantined());
+    assert!(driver.transport().writes.is_empty());
+
+    let confirmed = (3..=20).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, false, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    let reads = &driver.transport().reads[reads_before..];
+    assert_eq!(reads.iter().filter(|read| read.0 == feetech::REG_MIN_ANGLE_LIMIT_L).count(), 2);
+    assert_eq!(driver.transport().writes.len(), 1);
+}
+
+#[test]
+fn feetech_qualification_retries_a_frame_first_observed_after_expiry_in_the_same_release() {
+    let mut driver = qualified([2048], [0]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.reply_latency = Some(Duration::from_millis(16));
+    bus.reply_delay = Duration::from_micros(700);
+    let reads_before = bus.reads.len();
+
+    release_with_budget(&mut driver, 1, true, Duration::from_millis(18)).unwrap();
+    assert!(!driver.rt_qualification_read_pending());
+    assert!(driver.line.is_quarantined());
+    assert!(driver.transport().writes.is_empty());
+
+    let bus = driver.line.transport_mut();
+    bus.reply_delay = Duration::ZERO;
+    bus.reply_latency = Some(Duration::from_micros(13_600));
+    let confirmed = (2..=20).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, false, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    let reads = &driver.transport().reads[reads_before..];
+    assert_eq!(reads.iter().filter(|read| read.0 == feetech::REG_MIN_ANGLE_LIMIT_L).count(), 2);
+    assert_eq!(driver.transport().writes.len(), 1);
+}
+
+#[test]
+fn feetech_qualification_retries_a_read_that_overruns_its_release() {
+    let mut driver = qualified([2048], [0]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.reply_latency = Some(Duration::from_millis(8));
+    bus.reply_delay = Duration::from_millis(3);
+    let reads_before = bus.reads.len();
+
+    release(&mut driver, 1, true).unwrap();
+    assert!(!driver.rt_qualification_read_pending());
+    assert_eq!(
+        driver.line.quarantine_reason(),
+        Some(super::super::line_shapes::QuarantineReason::ClosureDeadlineExceeded)
+    );
+    assert!(driver.transport().writes.is_empty());
+
+    driver.line.transport_mut().reply_delay = Duration::ZERO;
+    let confirmed = (2..=20).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, false, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    let reads = &driver.transport().reads[reads_before..];
+    assert_eq!(reads.iter().filter(|read| read.0 == feetech::REG_MIN_ANGLE_LIMIT_L).count(), 2);
+    assert_eq!(driver.transport().writes.len(), 1);
+}
+
+#[test]
+fn feetech_qualification_retires_a_truncated_read_before_retrying() {
+    let mut driver = qualified([2048], [0]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.truncate_read_once = Some((1, feetech::REG_MIN_ANGLE_LIMIT_L));
+    let reads_before = bus.reads.len();
+
+    release_with_budget(&mut driver, 1, true, Duration::from_millis(18)).unwrap();
+    assert!(!driver.rt_qualification_read_pending());
+    assert!(driver.line.is_quarantined());
+    assert!(driver.transport().writes.is_empty());
+
+    let confirmed = (2..=20).any(|seq| {
+        matches!(
+            release_with_budget(&mut driver, seq, false, Duration::from_millis(18)).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    let reads = &driver.transport().reads[reads_before..];
+    assert_eq!(reads.iter().filter(|read| read.0 == feetech::REG_MIN_ANGLE_LIMIT_L).count(), 2);
+    assert_eq!(driver.transport().writes.len(), 1);
+}
+
+#[test]
+fn feetech_qualification_refreshes_stale_pose_reads_before_preseed() {
+    let mut driver = qualified([2048; 3], [0; 3]);
+    probe(&mut driver);
+    let reads_before = driver.transport().reads.len();
+    let first_pose_read = (1..=20).find(|&seq| {
+        release(&mut driver, seq, seq == 1).unwrap();
+        driver.transport().reads[reads_before..]
+            .iter()
+            .any(|read| read.0 == feetech::REG_PRESENT_POSITION && read.3 == 0b011)
+    }).expect("initial pose read");
+    assert!(driver.transport().writes.is_empty());
+
+    let bus = driver.line.transport_mut();
+    bus.present[0] = 2100;
+    bus.clock.advance(TORQUE_FRESH);
+
+    let confirmed = (first_pose_read + 1..=32).any(|seq| {
+        matches!(
+            release(&mut driver, seq, false).unwrap(),
+            TorqueProgress::Done(TorqueOutcome::Confirmed)
+        )
+    });
+    assert!(confirmed);
+    let reads = &driver.transport().reads[reads_before..];
+    assert_eq!(
+        reads.iter().filter(|read| read.0 == feetech::REG_PRESENT_POSITION && read.3 == 0b011).count(),
+        2,
+    );
+    assert_eq!(driver.transport().writes.len(), 1);
+    let goal = &driver.transport().writes[0];
+    assert_eq!(&goal[5..10], &[feetech::REG_GOAL_POSITION, 2, 1, 52, 8]);
+    assert_eq!(driver.transport().present[0], 2100);
+}
+
+#[test]
+fn feetech_qualification_fence_expires_with_reply_pending() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    probe(&mut driver);
+    let bus = driver.line.transport_mut();
+    bus.clock.advance(Duration::from_millis(40));
+    bus.reply_latency = Some(Duration::from_millis(18));
+    let deadline = bus.clock.now() + Duration::from_millis(17);
+    driver.rt_set_mode(true);
+    driver.set_enable_authority(Some(deadline), None);
+    let progress = release(&mut driver, 1, true).unwrap();
+    assert!(matches!(progress, TorqueProgress::Pending { .. }));
+    assert!(driver.rt_qualification_read_pending());
+    assert!(driver.transport().delayed_reply.is_some());
+    let progress = release(&mut driver, 2, false).unwrap();
+    assert!(matches!(progress, TorqueProgress::Done(TorqueOutcome::Unconfirmed)));
+    assert!(!driver.rt_qualification_read_pending());
+    assert!(!driver.line.has_exchange());
+    assert!(driver.transport().writes.is_empty());
+    assert_eq!(driver.transport().torque, [0; 6]);
+}
+
+#[test]
 fn feetech_qualification_six_axis_probe_with_delayed_replies_fits_owner_budget() {
     let mut driver = qualified([2048; 6], [0; 6]);
     driver.line.transport_mut().reply_delay = Duration::from_micros(2900);
@@ -531,12 +843,19 @@ fn feetech_qualification_uses_changed_eeprom_on_each_enable() {
 fn feetech_qualification_refuses_when_attempt_pose_reply_is_missing() {
     let mut driver = qualified([2048, 2050], [0; 2]);
     probe(&mut driver);
+    let startup_reads = driver.transport().reads.len();
     driver.line.transport_mut().drop_read = Some((2, feetech::REG_PRESENT_POSITION));
     let result = enable_until_write_or_refusal(&mut driver);
     assert!(
         matches!(result, Err(ArmDriverError::FeetechPositionOutsideLimits(info))
             if info.unreadable_mask == 0b10),
         "{result:?}"
+    );
+    let reads = &driver.transport().reads[startup_reads..];
+    assert_eq!(
+        reads.iter().filter(|read| (read.0, read.1, read.3) == (feetech::REG_PRESENT_POSITION, 8, 0b11)).count(),
+        3,
+        "{reads:?}"
     );
     assert!(driver.transport().writes.is_empty());
     assert_eq!(driver.transport().torque, [0; 2]);
@@ -925,23 +1244,17 @@ fn feetech_qualification_rejects_lone_delayed_reply_from_previous_request() {
     bus.clock.advance(Duration::from_millis(40));
     bus.delay_next_range_reply = Some(Duration::from_millis(21));
     let reads_before = bus.reads.len();
-    let result = release(&mut driver, 1, true);
-    assert!(
-        matches!(
-            result,
-            Err(ArmDriverError::FeetechPositionOutsideLimits(info)) if info.unreadable_mask == 1
-        ),
-        "{result:?}"
-    );
+    let result = release(&mut driver, 1, true).unwrap();
+    assert!(matches!(result, TorqueProgress::Pending { .. }));
     assert_eq!(driver.transport().reads.len(), reads_before + 1);
     let bus = driver.line.transport_mut();
     assert!(bus.delayed_reply.is_some());
     bus.min[0] = 1332;
     bus.drop_read = Some((1, feetech::REG_MIN_ANGLE_LIMIT_L));
 
-    // At +20 ms the old 15 ms reuse guard would admit another read. The prior
-    // frame arrives alone at +21 ms, inside that read's 3 ms reply window.
-    let refusal = (2..=12).find_map(|seq| release(&mut driver, seq, seq == 2).err());
+    // The next release closes the missing request. The stale reply arrives
+    // just afterwards and must be drained before another request can start.
+    let refusal = (2..=18).find_map(|seq| release(&mut driver, seq, false).err());
     assert!(
         matches!(
             refusal,
@@ -950,7 +1263,7 @@ fn feetech_qualification_rejects_lone_delayed_reply_from_previous_request() {
         "{refusal:?}"
     );
     assert!(driver.transport().delayed_reply.is_none());
-    assert_eq!(driver.transport().reads.len(), reads_before + 2);
+    assert_eq!(driver.transport().reads.len(), reads_before + 3);
     assert!(driver.transport().writes.is_empty());
     assert_eq!(driver.transport().torque, [0]);
 }
