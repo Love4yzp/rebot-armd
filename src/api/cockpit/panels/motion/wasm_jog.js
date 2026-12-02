@@ -26,7 +26,7 @@ const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowD
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
 const wjNow = () => performance.now();
-function wjNote(ev, extra) { WJ.log.push({ t: Math.round(wjNow()), ev, ...(extra || {}) }); if (WJ.log.length > 200) WJ.log.shift(); }
+function wjNote(ev, extra) { WJ.log.push({ t: wjNow(), ev, ...(extra || {}) }); if (WJ.log.length > 200) WJ.log.shift(); }
 function wjReason(key, vars = null) { WJ.reason = key; WJ.reasonVars = vars; }
 
 // Legacy send sites (cartStep, cartTick, joint interval) move only while the WASM state is Idle and the gate Open.
