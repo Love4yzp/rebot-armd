@@ -501,10 +501,13 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!(sl_inner.motion_limit.as_ref().map(|m| m.reason), Some(MotionLimitReason::Power));
     assert_eq!((sl_obs.jog_gen, sl_obs.jog_cause.code.as_str()), (armed_sl + 1, "STATIC_LOAD_HOLD"));
 
-    // 4. Scheduled Feetech even/odd slot with `MotionBaseline.echo` (SO-ARM101) — 0 heap allocs.
+    // 4. Scheduled Feetech even/odd slot with `MotionBaseline.echo`, odd-slot jaw overload
+    //    deferral, and paid non-jog echo clear (SO-ARM101) — 0 heap allocs.
     struct ZeroAllocFeetechDriver {
         q: [f32; 6],
         sent_mask: Arc<AtomicU64>,
+        jaw_overload: Arc<std::sync::atomic::AtomicBool>,
+        jaw_lag_bits: Arc<std::sync::atomic::AtomicU32>,
     }
     impl BoundedTxExt for ZeroAllocFeetechDriver {
         fn last_target_tx_sent_mask(&self) -> u64 { self.sent_mask.load(Ordering::Acquire) }
@@ -551,10 +554,44 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
         fn feedback_receive_instants_into(&self, out: &mut Vec<Option<Instant>>) { let t = Instant::now(); out.clear(); for _ in 0..6 { out.push(Some(t)); } }
         fn feedback_seqs_into(&self, out: &mut Vec<u64>) { out.clear(); for _ in 0..6 { out.push(1); } }
         fn feedback_ages(&self) -> Vec<Option<Duration>> { vec![Some(Duration::ZERO); 6] }
+        fn fresh_joint_states_with_scratch(
+            &self,
+            joints: &[usize],
+            max_age: Duration,
+            _scratch: &mut Vec<JointState>,
+            out: &mut [JointState],
+        ) -> bool {
+            self.fresh_joint_states_into(joints, max_age, out)
+        }
+        fn fresh_joint_states_into(&self, joints: &[usize], _max_age: Duration, out: &mut [JointState]) -> bool {
+            if out.len() < joints.len() { return false; }
+            for (k, &j) in joints.iter().enumerate() {
+                let mut pos = self.q[j];
+                if j == 5 && self.jaw_overload.load(Ordering::Acquire) {
+                    pos = f32::from_bits(self.jaw_lag_bits.load(Ordering::Acquire));
+                }
+                out[k] = JointState { position: pos, velocity: 0.0, torque: 0.0, temperature: 30.0 };
+            }
+            true
+        }
+        fn motor_status_into(&self, out: &mut Vec<u8>) -> bool {
+            out.clear();
+            let g_st = if self.jaw_overload.load(Ordering::Acquire) { 0x20 } else { 0 };
+            out.extend_from_slice(&[0, 0, 0, 0, 0, g_st]);
+            true
+        }
+        fn decode_motor_error_static(&self, code: u8) -> Option<&'static str> {
+            ((code & 0x20) != 0).then_some("Overload")
+        }
         fn read_joint_states_into(&mut self, out: &mut Vec<JointState>) -> Result<(), ArmDriverError> {
             out.clear();
-            for &position in &self.q {
-                out.push(JointState { position, velocity: 0.0, torque: 0.0, temperature: 30.0 });
+            for (i, &position) in self.q.iter().enumerate() {
+                let pos = if i == 5 && self.jaw_overload.load(Ordering::Acquire) {
+                    f32::from_bits(self.jaw_lag_bits.load(Ordering::Acquire))
+                } else {
+                    position
+                };
+                out.push(JointState { position: pos, velocity: 0.0, torque: 0.0, temperature: 30.0 });
             }
             Ok(())
         }
@@ -578,9 +615,13 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!(ft_dof, 6);
     let all_mask = (1u64 << ft_dof) - 1;
     let sent_mask = Arc::new(AtomicU64::new(all_mask));
+    let jaw_overload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let jaw_lag_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
     let mut ft_core = SupervisorInner::new(ft_cfg).with_driver(Box::new(ZeroAllocFeetechDriver {
-        q: [0.0; 6],
+        q: [0.0, 0.0, 0.0, 0.0, 0.0, 0.50],
         sent_mask: Arc::clone(&sent_mask),
+        jaw_overload: Arc::clone(&jaw_overload),
+        jaw_lag_bits: Arc::clone(&jaw_lag_bits),
     }));
     ft_core.rt_executor_owned = true;
     ft_core.lease_enabled = false;
@@ -590,9 +631,9 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     ft_core.is_torqued = true;
     ft_core.torque_intent = TorqueIntent::On;
     ft_core.safety.set_torque(true).unwrap();
-    ft_core.commanded_positions.fill(0.0);
-    ft_core.measured_positions.fill(0.0);
-    ft_core.target_positions.fill(0.0);
+    ft_core.commanded_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
+    ft_core.measured_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
+    ft_core.target_positions = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.50];
     ft_core.prewarm_rt_buffers();
     ft_core.prewarm_observation_slots();
     ft_core.bump_motion_config_revision();
@@ -629,8 +670,13 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     let ft_armed = ft_core.core.hub().jog_fence().current();
     let mut q_ft1 = [0.0f32; MAX_DOF];
     q_ft1[0] = 0.05;
+    q_ft1[5] = 0.51;
     let mut q_ft2 = [0.0f32; MAX_DOF];
     q_ft2[0] = 0.09;
+    q_ft2[5] = 0.51;
+    let mut q_ft_non_jog = [0.0f32; MAX_DOF];
+    q_ft_non_jog[0] = 0.13;
+    q_ft_non_jog[5] = 0.45;
     let mk_ft = |seq: u64, jog_seq: u32, q: [f32; MAX_DOF]| TargetFrame {
         arm: ArmId::LOCAL, boot: BOOT, stream: servo_stream(0), seq,
         authority: Authority { lease_generation: 0, epoch: ft_ep, stop_generation: 0, config_revision: ft_rev, parent_generation: 0 },
@@ -640,6 +686,13 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     };
     let ft_f1 = mk_ft(2, 1, q_ft1);
     let ft_f2 = mk_ft(3, 2, q_ft2);
+    let ft_non_jog = TargetFrame {
+        arm: ArmId::LOCAL, boot: BOOT, stream: servo_stream(0), seq: 4,
+        authority: Authority { lease_generation: 0, epoch: ft_ep, stop_generation: 0, config_revision: ft_rev, parent_generation: 0 },
+        policy_generation: 0, input_at: ft_now, vision_at: None, vision_frame_id: None,
+        deadline: ft_now + Duration::from_secs(5), dof: 6, q: q_ft_non_jog, replaceable: true,
+        kin_hash: 0, jog_armed: 0, jog_seq: 0,
+    };
 
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
@@ -650,20 +703,51 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
     assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
 
     assert!(ft_core.consume_target_frame(&ft_f2, &ft_ctx).is_ok());
-    // Odd slot preserves baseline + echo
+    // Odd slot with jaw overload latches stall without mutating commanded_positions or echo
+    let cmd_jaw_before_odd = ft_obs.commanded_positions[5];
+    jaw_lag_bits.store((cmd_jaw_before_odd - 0.10).to_bits(), Ordering::Release);
+    jaw_overload.store(true, Ordering::Release);
     ft_core.testing_tick_feetech_release(ft_sched(3), &mut Instant::now);
     ft_core.fill_observation(0.06, &mut ft_obs);
+    assert!(
+        ft_core.gripper_stalled,
+        "slot 3 must latch stall: fresh={} last_fb={:?} safety={:?} meas={:?} cmd={:?} err={:?} sign={} prev_ov={}",
+        ft_core.feedback_numeric_valid,
+        ft_core.last_can_feedback_instant.map(|t| t.elapsed()),
+        ft_core.safety.state(),
+        ft_core.measured_positions.get(5),
+        ft_core.commanded_positions.get(5),
+        ft_core.motor_errors.get(5),
+        ft_core.gripper_stall_sign,
+        ft_core.gripper_prev_hw_overload,
+    );
+    assert_eq!(ft_obs.commanded_positions[5], cmd_jaw_before_odd);
     assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
-    // Partial/failed even slot restores baseline + echo
+    // Partial/failed even slot restores baseline + settled_ticks + echo
     sent_mask.store(0b00_0111, Ordering::Release);
     ft_core.testing_tick_feetech_release(ft_sched(4), &mut Instant::now);
     ft_core.fill_observation(0.08, &mut ft_obs);
+    assert_eq!(ft_obs.commanded_positions[5], cmd_jaw_before_odd);
     assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 1)));
-    // Paid even slot commits seq = 2
+    // Paid even slot commits seq = 2 and moves jaw toward deferred hold
     sent_mask.store(all_mask, Ordering::Release);
     ft_core.testing_tick_feetech_release(ft_sched(6), &mut Instant::now);
     ft_core.fill_observation(0.12, &mut ft_obs);
+    assert!(
+        ft_obs.commanded_positions[5] < cmd_jaw_before_odd,
+        "expected jaw to step toward hold: got {}, before_odd={}, stalled={}, motor_err={:?}",
+        ft_obs.commanded_positions[5],
+        cmd_jaw_before_odd,
+        ft_core.gripper_stalled,
+        ft_core.motor_errors.get(5)
+    );
     assert_eq!(ft_obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((ft_armed, 2)));
+    // Paid non-jog even slot clears baseline echo to None
+    jaw_overload.store(false, Ordering::Release);
+    assert!(ft_core.consume_target_frame(&ft_non_jog, &ft_ctx).is_ok());
+    ft_core.testing_tick_feetech_release(ft_sched(8), &mut Instant::now);
+    ft_core.fill_observation(0.16, &mut ft_obs);
+    assert!(ft_obs.jog_echo.is_none());
     COUNTING.store(false, Ordering::Relaxed);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "scheduled Feetech MotionBaseline.echo path allocated");
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "scheduled Feetech r3.1 RT paths allocated");
 }

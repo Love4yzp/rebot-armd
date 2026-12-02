@@ -484,6 +484,12 @@ impl SupervisorInner {
             if let TickOutput::Complete { is_hold: false, sent_mask, .. } = &mut output {
                 *sent_mask = self.read_driver_for_tick().map_or(0, |drv| drv.tx().last_target_tx_sent_mask());
                 if *sent_mask == (1u64 << self.config.dof) - 1 {
+                    let committed_echo = if !served && self.is_jog_stream() {
+                        self.jog_rt.echo
+                    } else {
+                        self.jog_rt.echo = None;
+                        None
+                    };
                     if let Some(accepted) = self.feetech_motion_baseline.as_mut() {
                         for (i, target) in self.scratch.targets.iter().enumerate() {
                             accepted.positions[i] = target.position;
@@ -491,7 +497,7 @@ impl SupervisorInner {
                         }
                         let n = self.config.dof.min(self.servo_settled_ticks.len());
                         accepted.settled_ticks[..n].copy_from_slice(&self.servo_settled_ticks[..n]);
-                        accepted.echo = self.jog_rt.echo;
+                        accepted.echo = committed_echo;
                     }
                     if let Some((g_idx, hold)) = self.jog_rt.pending_feetech_gripper_hold {
                         let reached = self.scratch.targets.get(g_idx).is_some_and(|t| {
