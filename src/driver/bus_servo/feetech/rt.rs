@@ -518,7 +518,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt_cancel_read();
         let mask = self.axis_mask();
         if recovery.is_none() && (!self.feetech_qualification || disable.is_some()) {
-            self.rt.sequence.invalidate(mask);
+            // A protective retry keeps Off reads gathered since an earlier protective write of
+            // the same axes: nothing can re-enable them while the cut is pending.
+            let kept = if protective { self.disable_dispatched_mask & mask } else { 0 };
+            self.rt.sequence.invalidate(mask & !kept);
         }
         self.rt.finished = None;
         self.rt.goal_monitor_until = None;

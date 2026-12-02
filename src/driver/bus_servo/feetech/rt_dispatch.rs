@@ -90,7 +90,19 @@ impl<T: Transport> FeetechArmDriver<T> {
         let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
         self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
         self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
-        self.cached_states[axis].temperature = feetech::raw_to_temperature(frame.params[7]);
+        let at = frame.req_started_at.unwrap_or(frame.rx_at);
+        self.cached_states[axis].temperature = self.filtered_temperature(axis, frame.params[7], at);
+    }
+
+    /// Publishes a present-temperature byte through the axis plausibility filter
+    /// ([`super::temperature`]); out-of-range axes publish NaN.
+    pub(in crate::driver::bus_servo) fn filtered_temperature(&mut self, axis: usize, raw: u8, at: Instant) -> f32 {
+        let Some(filter) = self.temperature_filters.get_mut(axis) else { return f32::NAN };
+        let (published, verdict) = filter.sample(raw, at);
+        if verdict != super::temperature::TemperatureSample::Accepted {
+            tracing::debug!(axis, raw, ?verdict, "Feetech temperature sample rejected");
+        }
+        published
     }
 
     fn rt_apply_torque_withdrawal(&mut self, axis: usize, raw: u8) {

@@ -224,7 +224,9 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     pub(super) fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
-        self.rt.sequence.invalidate(mask);
+        // Repeated protective writes keep the first Off read while the second is awaited.
+        let kept = if job.protective() { self.disable_dispatched_mask & mask } else { 0 };
+        self.rt.sequence.invalidate(mask & !kept);
         for axis in 0..self.servo_ids.len() {
             if mask & (1 << axis) != 0 {
                 self.reported_enable[axis] = None;

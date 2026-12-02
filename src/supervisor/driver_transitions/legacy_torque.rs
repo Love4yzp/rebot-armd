@@ -327,7 +327,7 @@ impl SupervisorInner {
             )
             || matches!(
                 self.background_disable_retry,
-                Some(BackgroundDisableRetry::Active { .. })
+                Some(BackgroundDisableRetry::Active { .. } | BackgroundDisableRetry::Persistent { .. })
             )
         {
             return Err(SafetyError::ClearFaultRejected(
