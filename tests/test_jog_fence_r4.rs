@@ -909,9 +909,18 @@ async fn backlog_abort_does_not_wait_for_hub() {
             still_held && elapsed <= Duration::from_millis(100) && saw_estop_sync.is_some() && estop_epoch_now > ep0,
             "urgent E-stop after BACKLOG_FULL jog frame must apply within 100 ms while StateHub mutex is held (epoch {ep0} -> {estop_epoch_now}, elapsed={elapsed:?}, still_held={still_held})"
         );
-        assert!(
-            saw_bf.is_some(),
-            "BACKLOG_FULL servo_reject must arrive within 100 ms while StateHub mutex is held"
+        let bf = saw_bf.expect(
+            "BACKLOG_FULL servo_reject must arrive within 100 ms while StateHub mutex is held",
+        );
+        assert_eq!(
+            (bf["code"].as_str(), bf["reason"].as_str()),
+            (Some("BACKLOG_FULL"), Some("backlog_full")),
+            "overflow frame must fail with BACKLOG_FULL: {bf}"
+        );
+        assert_eq!(
+            bf["jog"],
+            json!({"armed": armed, "seq": 2}),
+            "BACKLOG_FULL servo_reject must echo overflow JogReplyTag: {bf}"
         );
 
         drop(hub_guard);
@@ -1007,9 +1016,10 @@ async fn wrong_generation_frame_does_not_abort() {
         }
         assert!(saw_blocker && saw_last, "ordinary queue must drain cleanly");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seq_after = rig.latest().meta.seq;
+        let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| s.meta.seq >= seq_after + 2).await;
         assert_eq!(
-            rig.latest().obs.jog_gen,
+            post.obs.jog_gen,
             armed,
             "Sub-case A: wrong-generation BACKLOG_FULL command from holder socket must NOT abort active jog gesture"
         );
@@ -1034,9 +1044,10 @@ async fn wrong_generation_frame_does_not_abort() {
         .await;
         assert_eq!(rej_gen["jog"], json!({"armed": armed, "seq": 3}), "{rej_gen}");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seq_after = rig.latest().meta.seq;
+        let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| s.meta.seq >= seq_after + 2).await;
         assert_eq!(
-            rig.latest().obs.jog_gen,
+            post.obs.jog_gen,
             armed,
             "Sub-case B1: servo frame with wrong generation from holder socket must NOT abort active jog gesture"
         );
@@ -1058,9 +1069,10 @@ async fn wrong_generation_frame_does_not_abort() {
         .await;
         assert_eq!(rej_cid["jog"], json!({"armed": armed, "seq": 4}), "{rej_cid}");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seq_after = rig.latest().meta.seq;
+        let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| s.meta.seq >= seq_after + 2).await;
         assert_eq!(
-            rig.latest().obs.jog_gen,
+            post.obs.jog_gen,
             armed,
             "Sub-case B2: servo frame with wrong client_id from holder socket must NOT abort active jog gesture"
         );
@@ -1091,9 +1103,15 @@ async fn wrong_generation_frame_does_not_abort() {
         );
 
         let aborted = wait_snap(&rig.sup, Duration::from_secs(2), |s| s.obs.jog_gen > armed).await;
-        assert!(
-            aborted.obs.jog_gen > armed,
-            "Sub-case C: refused jog frame with valid lease must advance jog_gen"
+        assert_eq!(
+            aborted.obs.jog_gen,
+            armed + 1,
+            "Sub-case C: refused jog frame with valid lease must advance jog_gen by 1"
+        );
+        assert_eq!(
+            aborted.obs.jog_cause.code.as_str(),
+            "INGRESS_REFUSED",
+            "Sub-case C: control abort cause must be INGRESS_REFUSED"
         );
     }
 

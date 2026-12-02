@@ -515,40 +515,134 @@ async fn t3_ingress_refusals_advance_jog_gen_only_sibling_jog_ended_and_non_jog_
         wait_snap(&rig.sup, Duration::from_secs(2), |sn| !sn.owner.calibration_busy).await;
     }
 
-    // Non-jog commands across an ingress jog abort: queued action, gripper, torque-on, heartbeat, keepout.
+    // Non-jog commands staged BEFORE ingress jog aborts:
+    // Phase 1: active motion action + staged heartbeat across bad_mid.
     let ep = rig.latest().obs.epoch_id;
     let q_act = rig.pose_offset(0.05);
     let act_ack = rpc(&mut rig.ws, rig.gen, ep, "/api/v1/motion/jog", json!({"target_positions": q_act, "duration_secs": 0.25})).await;
     assert_eq!(act_ack["type"], "command_ack", "{act_ack}");
     let act_id = act_ack["action_id"].as_u64().unwrap();
 
-    let (armed_mid, sg_mid) = (rig.latest().obs.jog_gen, rig.latest().obs.stop_generation);
-    let bad_mid = ws_reply(&mut rig.ws, json!({
-        "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": next_seq(),
-        "model_rev": "bad-rev", "jog": { "armed": armed_mid, "stop_generation": sg_mid, "seq": 9 }, "positions": q_act,
-    }), &["servo_reject"]).await;
-    assert_eq!(bad_mid["reason"], "invalid_model_rev", "{bad_mid}");
-    let post_mid = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed_mid + 1).await;
-    assert_eq!(post_mid.obs.stop_generation, sg_mid);
+    {
+        let (worker_guard, blocker_req) =
+            park_worker_on_noop_clear(&mut rig.ws, &rig.conn_id, rig.gen, ep).await;
+        let (armed_mid, sg_mid) = (rig.latest().obs.jog_gen, rig.latest().obs.stop_generation);
+        let auth_seq = 9001u64;
+        for frame in [
+            json!({
+                "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": next_seq(),
+                "model_rev": "bad-rev", "jog": { "armed": armed_mid, "stop_generation": sg_mid, "seq": 9 }, "positions": q_act,
+            }),
+            json!({"type": "heartbeat", "generation": rig.gen, "epoch_id": ep}),
+            json!({"type": "auth", "seq": auth_seq}),
+        ] {
+            rig.ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        rig.ws.flush().await.unwrap();
+        let auth_reply = next_of(&mut rig.ws, &["auth_ack"]).await;
+        assert_eq!(auth_reply["seq"].as_u64(), Some(auth_seq), "{auth_reply}");
 
-    wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
-        sn.obs.action.as_ref().is_some_and(|a| a.id == act_id && a.state.as_str() == "done")
-    }).await;
+        drop(worker_guard);
+        let (mut saw_blocker, mut saw_bad) = (false, None);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while (!saw_blocker || saw_bad.is_none()) && Instant::now() < dl {
+            let msg = next_of(&mut rig.ws, &["command_ack", "command_reject", "servo_reject", "lease_lost"]).await;
+            match msg["type"].as_str() {
+                Some("command_ack") if msg["request_id"] == blocker_req => saw_blocker = true,
+                Some("servo_reject") => saw_bad = Some(msg),
+                _ => panic!("unexpected reject/lease_lost during Phase 1: {msg}"),
+            }
+        }
+        assert!(saw_blocker, "blocker clear_fault must complete");
+        let bad_mid = saw_bad.expect("bad_mid servo_reject must arrive");
+        assert_eq!(bad_mid["reason"], "invalid_model_rev", "{bad_mid}");
+        assert_eq!(bad_mid["jog"], json!({"armed": armed_mid, "seq": 9}), "{bad_mid}");
+        let post_mid = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed_mid + 1).await;
+        assert_eq!(post_mid.obs.stop_generation, sg_mid);
+        wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
+            sn.obs.action.as_ref().is_some_and(|a| a.id == act_id && a.state.as_str() == "done")
+        }).await;
+        assert_eq!(rig.latest().owner.lease_generation, rig.gen);
+    }
 
-    let grip_ack = rpc(&mut rig.ws, rig.gen, ep, "/api/v1/action/gripper", json!({"command": "move", "fraction": 0.1, "speed": 2.0})).await;
-    assert_eq!(grip_ack["type"], "command_ack", "{grip_ack}");
-    let grip_id = grip_ack["action_id"].as_u64().unwrap();
-    wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
-        sn.obs.action.as_ref().is_some_and(|a| a.id == grip_id && a.state.as_str() == "done")
-    }).await;
+    // Phase 2: staged torque-on, keepout config, gripper action, and heartbeat all queued BEFORE
+    // a second ingress jog abort (`bad_staged`).
+    {
+        let (worker_guard, blocker_req) =
+            park_worker_on_noop_clear(&mut rig.ws, &rig.conn_id, rig.gen, ep).await;
+        let (armed_g, sg_g) = (rig.latest().obs.jog_gen, rig.latest().obs.stop_generation);
+        let r_torque = next_req();
+        let r_kp = next_req();
+        let r_grip = next_req();
+        let auth_seq = 9002u64;
+        for frame in [
+            json!({
+                "type": "servo", "generation": rig.gen, "epoch_id": ep, "sequence_id": next_seq(),
+                "model_rev": "bad-rev", "jog": { "armed": armed_g, "stop_generation": sg_g, "seq": 10 }, "positions": q_act,
+            }),
+            json!({
+                "type": "command", "request_id": r_torque, "generation": rig.gen, "epoch_id": ep,
+                "path": "/api/v1/torque", "body": {"enable": true},
+            }),
+            json!({
+                "type": "command", "request_id": r_kp, "generation": rig.gen, "epoch_id": ep,
+                "path": "/api/v1/workspace/keepout",
+                "body": {"boxes": [{"name": "t3_box", "min_m": [0.40, 0.30, 0.0], "max_m": [0.50, 0.40, 0.10]}]},
+            }),
+            json!({
+                "type": "command", "request_id": r_grip, "generation": rig.gen, "epoch_id": ep,
+                "path": "/api/v1/action/gripper", "body": {"command": "move", "fraction": 0.1, "speed": 2.0},
+            }),
+            json!({"type": "heartbeat", "generation": rig.gen, "epoch_id": ep}),
+            json!({"type": "auth", "seq": auth_seq}),
+        ] {
+            rig.ws.feed(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        rig.ws.flush().await.unwrap();
+        let auth_reply = next_of(&mut rig.ws, &["auth_ack"]).await;
+        assert_eq!(auth_reply["seq"].as_u64(), Some(auth_seq), "{auth_reply}");
 
-    assert_eq!(rpc(&mut rig.ws, rig.gen, ep, "/api/v1/torque", json!({"enable": true})).await["type"], "command_ack");
-    send(&mut rig.ws, json!({"type": "heartbeat", "generation": rig.gen, "epoch_id": ep})).await;
-    assert_eq!(rig.latest().owner.lease_generation, rig.gen);
-    let kp_ack = rpc(&mut rig.ws, rig.gen, ep, "/api/v1/workspace/keepout", json!({
-        "boxes": [{"name": "t3_box", "min_m": [0.40, 0.30, 0.0], "max_m": [0.50, 0.40, 0.10]}]
-    })).await;
-    assert_eq!(kp_ack["type"], "command_ack", "{kp_ack}");
+        drop(worker_guard);
+        let (mut saw_blocker, mut saw_bad, mut saw_torque, mut saw_kp, mut saw_grip) =
+            (false, None, None, None, None);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while (!saw_blocker || saw_bad.is_none() || saw_torque.is_none() || saw_kp.is_none() || saw_grip.is_none())
+            && Instant::now() < dl
+        {
+            let msg = next_of(&mut rig.ws, &["command_ack", "command_reject", "servo_reject", "lease_lost"]).await;
+            match msg["type"].as_str() {
+                Some("command_ack") if msg["request_id"] == blocker_req => saw_blocker = true,
+                Some("command_ack") if msg["request_id"] == r_torque => saw_torque = Some(msg),
+                Some("command_ack") if msg["request_id"] == r_kp => saw_kp = Some(msg),
+                Some("command_ack") if msg["request_id"] == r_grip => saw_grip = Some(msg),
+                Some("servo_reject") => saw_bad = Some(msg),
+                _ => panic!("unexpected reject/lease_lost during Phase 2: {msg}"),
+            }
+        }
+        assert!(saw_blocker, "blocker clear_fault must complete");
+        let bad_g = saw_bad.expect("bad_staged servo_reject must arrive");
+        assert_eq!(bad_g["reason"], "invalid_model_rev", "{bad_g}");
+        assert_eq!(bad_g["jog"], json!({"armed": armed_g, "seq": 10}), "{bad_g}");
+        assert!(saw_torque.is_some(), "staged torque-on must return command_ack");
+        let kp_ack = saw_kp.expect("staged keepout config must return command_ack");
+        assert!(
+            kp_ack["boxes"].as_array().is_some_and(|b| b.iter().any(|x| x["name"] == "t3_box")),
+            "staged keepout box must be applied: {kp_ack}"
+        );
+        let grip_ack = saw_grip.expect("staged gripper action must return command_ack");
+        let grip_id = grip_ack["action_id"].as_u64().unwrap();
+        let post_g = wait_snap(&rig.sup, Duration::from_secs(2), |sn| sn.obs.jog_gen == armed_g + 1).await;
+        assert_eq!(post_g.obs.stop_generation, sg_g);
+        wait_snap(&rig.sup, Duration::from_secs(3), |sn| {
+            sn.obs.action.as_ref().is_some_and(|a| a.id == grip_id && a.state.as_str() == "done")
+        }).await;
+        assert_eq!(rig.latest().owner.lease_generation, rig.gen);
+        let pub_cfg = rig.sup.published_config().await.unwrap();
+        assert!(
+            pub_cfg.keepout.runtime_boxes.iter().any(|b| b.name == "t3_box"),
+            "keepout t3_box must persist in published_config"
+        );
+    }
     rig.shutdown().await;
 }
 
