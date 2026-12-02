@@ -61,6 +61,20 @@ pub(super) async fn serve_calib_wizard() -> impl axum::response::IntoResponse {
     )
 }
 
+/// The jog WASM loader (`src/api/jog_wasm.js`, wasm-jog-spec 1.3), loaded by the cockpit's opt-in
+/// `?cart=wasm` path (cockpit/panels/motion/wasm_jog.js).
+static JOG_WASM_JS: &str = include_str!("jog_wasm.js");
+
+pub(super) async fn serve_jog_wasm_js() -> impl axum::response::IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        JOG_WASM_JS,
+    )
+}
+
 /// Build the Axum router for the arm daemon with explicit [`crate::auth::OperatorAuth`].
 /// The detector control API upstream is `ARMD_DETECTOR_URL` (default `http://127.0.0.1:8090`).
 pub fn create_router(supervisor: Arc<ArmSupervisor>, auth: crate::auth::OperatorAuth) -> Router {
