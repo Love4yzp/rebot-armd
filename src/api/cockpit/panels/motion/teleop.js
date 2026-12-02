@@ -156,6 +156,7 @@ const CART_CODES = {
   ArrowLeft: ['r', -1], ArrowRight: ['r', 1],
 };
 function cartVelocity() {
+  if (WJ.owns) return { x: 0, y: 0, z: 0, p: 0, r: 0 }; // ?cart=wasm: held Cartesian input belongs to the WASM path
   let vx = shape(C.axes.xy[1]);
   let vy = -shape(C.axes.xy[0]);
   let vz = shape(C.axes.z);
@@ -202,7 +203,7 @@ function gripStreamStalled(pos) {
   return Math.abs(pos[GRIP] - ref[1]) < GRIP_STALL_RAD;
 }
 function cartGripVel() {
-  if (!ARM.jaw) return 0;
+  if (!ARM.jaw || WJ.owns) return 0;
   const keyVel = (S.keys.has('KeyX') ? -1 : 0) + (S.keys.has('KeyZ') ? 1 : 0); // +1 = open, -1 = close
   return clamp(keyVel + (C.gripJog || 0), -1, 1);
 }
@@ -216,6 +217,7 @@ function clampJ5(x) {
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
+  if (WJ.owns && !wjLegacyMayMove()) return; // ?cart=wasm: only in WASM Idle with the gate Open
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   if (isSoArmProfile()) {
@@ -310,6 +312,8 @@ function sendServoFrame(positions, via = 'joint') {
 
 function cartTick() {
   C.sending = false;
+  // ?cart=wasm: the legacy branches play out tap steps only in WASM Idle with the gate Open
+  if (WJ.owns && !wjLegacyMayMove()) { if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions); C.tailUntil = 0; return; }
   if (gcOn()) {
     if (Object.values(cartVelocity()).some((x) => x !== 0)) gcSticksOff();
     if (S.obs && S.obs.positions.length >= 5) cartSync(S.obs.positions);

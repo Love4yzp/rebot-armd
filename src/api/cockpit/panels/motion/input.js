@@ -422,6 +422,7 @@ setInterval(() => {
   const now = performance.now();
   if (leaseModalOrPending()) { S.servoTarget = null; return; }
   if (S.presetRunning) return;
+  if (WJ.owns && !wjLegacyMayMove()) { S.servoTarget = null; return; } // ?cart=wasm: only in WASM Idle with the gate Open
   if (gcOn()) { S.servoTarget = null; gcInput(v); return; } // hand-guiding: no servo frames
   if (!moving || !isLive() || !canMove() || S.epoch == null) { S.servoTarget = null; return; }
   if (S.leaseGeneration == null) { S.servoTarget = null; promptTakeControl(); return; }
