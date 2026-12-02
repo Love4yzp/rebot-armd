@@ -4297,13 +4297,12 @@ pub struct Capabilities {
     /// `move_to`, `move_relative` and `place` accept `yaw: "outward"` (yaw = atan2(y, x) of the
     /// target, the path's yaw follows atan2(y, x); `motion::PathOpts`); same value as
     /// `cartesian`. Absent (false) from older armd.
-    #[serde(default)]
-    pub yaw_outward: bool,
+    #[serde(default)] pub yaw_outward: bool,
     /// `move_to` and `move_relative` accept `path: "joint"` (IK of the goal, then the joint-space
     /// quintic of `move_to_pose` with `speed_scale`; `motion::PathMode`); same value as
     /// `cartesian`. Absent (false) from older armd.
-    #[serde(default)]
-    pub move_path_joint: bool,
+    #[serde(default)] pub move_path_joint: bool,
+    #[serde(default)] pub move_relative_jog: bool, // `move_relative` `jog: true` (no settle, `motion::parse_jog`); = `cartesian`
     /// `POST /api/v1/grasp/measure` and the WS command of that path (no lease): one depth
     /// measurement at the current pose with the frame's table fit; same value as `grasp`.
     /// Absent (false) from older armd.
@@ -4649,6 +4648,7 @@ impl Capabilities {
             auto_yaw: false,
             yaw_outward: arm_with_gripper && kin,
             move_path_joint: arm_with_gripper && kin,
+            move_relative_jog: arm_with_gripper && kin,
             grasp_measure: grasp,
             grasp_select: grasp && config.arm_dof() == 6,
             grasp_select_exec: grasp && config.arm_dof() == 6,
