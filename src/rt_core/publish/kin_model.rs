@@ -115,16 +115,6 @@ impl KinModelHub {
     // Compatibility for the remaining model generation call sites during the migration.
     pub(crate) fn advance(&self, _generation: u64) {}
 
-    pub(crate) fn owner_transition(&self, rt_executor_owned: bool) {
-        if !rt_executor_owned {
-            self.publish_active_kin_hash(0);
-        }
-    }
-
-    pub(crate) fn withdraw_for_legacy(&self) {
-        self.owner_transition(false);
-    }
-
     /// RT-safe. Record effective limits committed outside a config publication.
     pub fn request_limits_publication(&self, limits: &[[f32; 3]]) {
         for (target, limit) in self.limits_pub.chunks_exact(3).zip(limits) {

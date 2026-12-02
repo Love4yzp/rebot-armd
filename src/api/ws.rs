@@ -2074,6 +2074,18 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // Unified table-bound async session handlers (`acquire_lease`, `release_lease`)
             // dispatched strictly through `entry.handler` (single authority in `dispatch.rs`).
             let owner_mode = recv_supervisor.owner_mode();
+            if owner_mode == crate::supervisor::OWNER_LEGACY
+                && entry.is_some_and(|e| e.executor_route == ExecutorWsRoute::Servo)
+                && value.get("model_rev").is_some()
+            {
+                if !worker_writer.send_ordinary_control(json!({
+                    "type": "servo_reject",
+                    "reason": "not_rt_executor",
+                })).await {
+                    break;
+                }
+                continue;
+            }
             if let Some(DispatchHandler::SessionAsync(handler)) = entry.map(|e| e.handler) {
                 if matches!(
                     owner_mode,

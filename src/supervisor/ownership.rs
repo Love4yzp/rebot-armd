@@ -1147,11 +1147,7 @@ impl ArmSupervisor {
                             *writer = WriterEndpoint::Executor(handle.clone());
                             !self.startup_mutations_fenced()
                         },
-                        // (c) take-back: the jog token's owner epoch advances in this commit
-                        || {
-                            self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release);
-                            self.hub.kin_model().owner_transition(true);
-                        },
+                        || self.owner_mode.store(OWNER_EXECUTOR, Ordering::Release),
                     );
                     if !activated {
                         if let (Some(guard), Some(prior)) =

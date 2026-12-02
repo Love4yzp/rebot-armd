@@ -764,6 +764,9 @@ fn control_thread_main_inner(
         core.attach_closed_bitset(closed_bitset_init);
         let staged_prep_env = Arc::new(super::requests::actions::ActionPrepEnv::from_inner(core));
         core.rt_executor_owned = true;
+        // Take-back may follow legacy config edits or a different driver release cadence.
+        core.jog_served_period_bits = 0;
+        core.core.hub().kin_model().set_live_served_period(0.0);
         core.recompute_active_kin_hash();
         core.advance_owner_generation();
         core.schema_revision = core.schema_revision.saturating_add(1).max(1);

@@ -200,3 +200,87 @@ async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
         None => assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
+    use armd::SupervisorInner;
+    use serde_json::{json, Value};
+
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let (epoch, q, baseline) = {
+        let mut inner = sup.inner().write().await;
+        inner.tick(0.02);
+        let admission = inner.current_admission_stamp();
+        let admitted = inner.check_admission(admission).unwrap();
+        SupervisorInner::enable_torque(admitted).unwrap();
+        let mut q = inner.commanded_positions.clone();
+        q[0] += 0.001;
+        (inner.safety.epoch_id(), q, inner.target_positions.clone())
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let next = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, kind: &str| -> Value {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let v: Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if v["type"] == kind {
+                    break v;
+                }
+            }
+        }).await.unwrap_or_else(|_| panic!("no {kind} reply"))
+    };
+    ws.send(Message::Text(json!({"type":"acquire_lease","client_id":"legacy-token-test"}).to_string().into())).await.unwrap();
+    let generation = next(&mut ws, "lease_granted").await["generation"].as_u64().unwrap();
+    for mut msg in [
+        json!({ "type":"servo", "sequence_id":1, "positions":q }),
+        json!({ "type":"cartesian_joint_stream", "sequence_id":1, "positions":q }),
+        json!({ "sequence_id":1, "positions":q }),
+        json!({ "type":"command", "request_id":1, "path":"/api/v1/motion/servo", "body":{ "targets":q } }),
+    ] {
+        msg["generation"] = json!(generation);
+        msg["epoch_id"] = json!(epoch);
+        msg["model_rev"] = json!("0000000000000001");
+        ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+        let reply = next(&mut ws, "servo_reject").await;
+        assert_eq!(reply["reason"], "not_rt_executor", "{reply}");
+        let inner = sup.inner().read().await;
+        assert_eq!(inner.target_positions, baseline);
+        assert!(inner.servo_target.is_none());
+    }
+
+    // Rejections do not consume a sequence number or disable the untagged route.
+    let plain = json!({ "type":"servo", "sequence_id":1, "positions":q, "epoch_id":epoch, "generation":generation });
+    ws.send(Message::Text(plain.to_string().into())).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if sup.inner().read().await.target_positions == q {
+            break;
+        }
+        assert!(Instant::now() < deadline, "untagged frame did not install");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn take_back_hashes_legacy_changes_before_exposing_the_model() {
+    let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let old = wait_obs_rev(addr, None, 2000).await;
+    sup.handback_to_legacy(Duration::from_secs(3)).await.unwrap();
+    sup.inner().write().await.set_keepout_boxes(vec![armd::model::KeepoutBox {
+        name: "legacy-change".into(),
+        min_m: [0.3, 0.2, 0.0],
+        max_m: [0.4, 0.3, 0.1],
+    }]).unwrap();
+
+    let _h = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
+    let new = wait_obs_rev(addr, None, 2000).await;
+    assert_ne!(new, old);
+    let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(body["model_rev"], new);
+    assert_eq!(body["snapshot"]["keepout"][0]["name"], "legacy-change");
+    assert_eq!(sup.hub().kin_model().servo_kin_hash(Some(&serde_json::json!(old))), Err("model_stale"));
+}

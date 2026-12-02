@@ -152,7 +152,6 @@ impl ArmSupervisor {
                 }
                 core.detached = false;
                 core.rt_executor_owned = false;
-                core.core.hub().kin_model().withdraw_for_legacy(); // (c): no token from here on
                 core.advance_owner_generation();
                 core.internal_fault_lane = Arc::clone(&self.internal_fault_lane);
                 #[cfg(not(target_arch = "wasm32"))]

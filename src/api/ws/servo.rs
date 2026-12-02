@@ -383,7 +383,10 @@ pub(super) async fn handle_executor_ws_servo(
         parent_generation: 0,
     };
 
-    // 4. Jog model token (wasm-jog-spec 2 "Token path"): optional `model_rev`.
+    // Ownership may have moved since the route was selected.
+    if value.get("model_rev").is_some() && supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
+        return Some(Some(json!({"type": "servo_reject", "reason": "not_rt_executor"})));
+    }
     let kin_hash = match supervisor.hub().kin_model().servo_kin_hash(value.get("model_rev")) {
         Ok(hash) => hash,
         Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),
