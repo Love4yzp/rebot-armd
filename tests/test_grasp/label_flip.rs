@@ -1,0 +1,83 @@
+//! Real B601-DM 2026-12-02: the detector labelled the target `banana` at the scan pose and
+//! `vase` (or nothing) at the camera-down acquisition pose; the grasp ended TARGET_LOST.
+
+use super::*;
+
+fn decoy(label: &str, b: [f64; 4]) -> Detection {
+    Detection { label: label.into(), score: 0.9, raw_score_valid: true, box_norm: b, angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None, depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None }
+}
+
+/// The target is labelled otherwise from the centring on, at the same box: the grasp tracks it
+/// (continuous and triggered frames), descends, holds, and reports the flips.
+#[tokio::test]
+async fn relabelled_target_at_the_acquisition_pose_is_grasped() {
+    for triggered in [false, true] {
+        let (rig, s) = v8_recheck_rig().await;
+        rig.sim.per_request.store(triggered, Ordering::SeqCst);
+        let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+        wait_phase(&rig.sup, id, "centring", None).await;
+        *rig.sim.relabel.lock().unwrap() = Some("vase".into());
+        let mut phases: Vec<String> = Vec::new();
+        let a = wait_done(&rig.sup, id, 60.0, |a| {
+            let p = a.phase.as_deref().unwrap_or_default().to_string();
+            if phases.last() != Some(&p) { phases.push(p); }
+        }).await;
+        println!("relabelled (triggered {triggered}): {} {:?} {:?}, label_flip {:?}, phases {phases:?}", a.state, a.code, a.message, a.label_flip);
+        assert!(phases.iter().any(|p| p == "descend"), "triggered {triggered}: {phases:?} {a:?}");
+        let flip = a.label_flip.clone().expect("label flips recorded");
+        assert!(flip.count >= 1 && flip.label == "vase", "{flip:?}");
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["label_flip"]["label"], "vase", "{v}");
+        let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: false };
+        assert_holding_done(&o, &s, &rig.object, 0.004);
+    }
+}
+
+/// The target disappears; another object with another label far from it is not taken for it.
+/// Triggered frames (detector latency 120..250 ms each) end the search after `lost_frames`
+/// frames, not after `lost_timeout_s`.
+#[tokio::test]
+async fn other_object_with_another_label_is_not_the_target() {
+    for triggered in [false, true] {
+        let (rig, s) = v8_recheck_rig().await;
+        rig.sim.per_request.store(triggered, Ordering::SeqCst);
+        rig.sim.delayed.store(triggered, Ordering::SeqCst);
+        let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+        wait_phase(&rig.sup, id, "centring", None).await;
+        rig.sim.extra.lock().unwrap().push(decoy("bottle", [0.80, 0.70, 0.95, 0.95]));
+        rig.sim.visible.store(false, Ordering::SeqCst);
+        let a = wait_done(&rig.sup, id, 30.0, |_| {}).await;
+        println!("decoy (triggered {triggered}): {} {:?} {:?}, label_flip {:?}", a.state, a.code, a.message, a.label_flip);
+        assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("TARGET_LOST")), "{a:?}");
+        assert!(a.label_flip.is_none(), "{a:?}");
+        if triggered {
+            let want = format!("not seen in {} fresh frames", s.lost_frames);
+            assert!(a.message.as_deref().is_some_and(|m| m.contains(&want)), "{a:?}");
+        }
+        assert_idle_after(&rig.sup, id).await;
+    }
+}
+
+/// Real B601-DM 2026-12-02: close up the object fills the image height under another label
+/// ([0.357, 0.004, 0.65, 0.987]); a box centred within `match_dist_px` of the prediction is the
+/// target and the centring completes. Every centring frame is cut by the image border, so the
+/// jaw gate then has no width evidence: NO_WIDTH_EVIDENCE, not TARGET_LOST.
+#[tokio::test]
+async fn frame_filling_relabelled_box_is_tracked_by_its_centre() {
+    let (rig, _) = v8_recheck_rig().await;
+    let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+    wait_phase(&rig.sup, id, "centring", None).await;
+    *rig.sim.relabel.lock().unwrap() = Some("vase".into());
+    rig.sim.fill.store(true, Ordering::SeqCst);
+    let mut phases: Vec<String> = Vec::new();
+    let a = wait_done(&rig.sup, id, 60.0, |a| {
+        let p = a.phase.as_deref().unwrap_or_default().to_string();
+        if p == "transition" { rig.sim.fill.store(false, Ordering::SeqCst); }
+        if phases.last() != Some(&p) { phases.push(p); }
+    }).await;
+    println!("frame-filling: {} {:?} {:?}, label_flip {:?}, phases {phases:?}", a.state, a.code, a.message, a.label_flip);
+    assert!(phases.iter().any(|p| p == "transition"), "centring completed: {phases:?} {a:?}");
+    assert!(a.label_flip.as_ref().is_some_and(|f| f.count >= 1 && f.label == "vase"), "{a:?}");
+    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("NO_WIDTH_EVIDENCE")), "{a:?}");
+    assert_idle_after(&rig.sup, id).await;
+}

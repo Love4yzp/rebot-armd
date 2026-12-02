@@ -34,6 +34,7 @@ impl Orchestrator {
     /// capture on request (0.6..1.5 s on the device), so `lost_timeout_s` would end the
     /// observation after one or two frames (real B601-DM 2026-12-02: "not seen for 2 frames /
     /// 1.6 s" with `lost_frames` 5); the no-frame limit above bounds each wait.
+    /// A match under another label than `tracker.label` is recorded ([`Self::record_label_flip`]).
     pub(super) async fn fresh_match(&self, tracker: &Tracker, since: Instant, after: &mut Option<u64>) -> Result<Detection, Stop> {
         let not_before = since + Duration::from_secs_f64(self.setup.settle_delay_s);
         let started = Instant::now();
@@ -137,7 +138,10 @@ impl Orchestrator {
                 }
                 continue;
             }
-            if let Some(d) = tracker.find(&frame, &self.setup) { return Ok(d); }
+            if let Some(d) = tracker.find(&frame, &self.setup) {
+                if !d.label.eq_ignore_ascii_case(&tracker.label) { self.record_label_flip(&d.label).await; }
+                return Ok(d);
+            }
             unmatched += 1;
             let searched_s = Instant::now().saturating_duration_since(started.max(not_before)).as_secs_f64();
             let timed_out = !self.triggered && searched_s > self.setup.lost_timeout_s;
@@ -147,6 +151,18 @@ impl Orchestrator {
                     tracker.label, self.setup.lost_frames, self.setup.lost_timeout_s, if self.triggered { ", triggered: frames only" } else { "" })));
             }
         }
+    }
+
+    /// Counts a tracking match under another label than the request's and publishes the count
+    /// and that label (`ActionStatus::label_flip`).
+    pub(super) async fn record_label_flip(&self, label: &str) {
+        let count = self.label_flips.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!("Grasp {}: target matched as '{label}' ({count} frames under another label)", self.id);
+        self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::LabelFlip {
+            count,
+            label: crate::rt_core::action_diag::ShortLabel::new_truncated(label),
+        });
+        self.update_action_if_legacy(|a| a.label_flip = Some(Box::new(crate::motion::LabelFlip { count, label: label.to_owned() }))).await;
     }
 
     pub(super) async fn trigger_tracking_frame(

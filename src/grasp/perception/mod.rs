@@ -20,5 +20,5 @@ pub use http::{
     GRASP_PIPELINES,
 };
 
-pub use tracking::{box_centre, box_changed_px, iou, parse_detections, parse_markers, Tracker};
+pub use tracking::{box_centre, box_changed_px, iou, parse_detections, parse_markers, relabel_matches, Tracker};
 pub(super) use tracking::{f, median};

@@ -224,6 +224,11 @@ pub enum ActionDiagKind {
     FinalOffset {
         offset_px: [f32; 2],
     },
+    /// Grasp tracking accepted a detection of the target under another label (`count` so far).
+    LabelFlip {
+        count: u32,
+        label: ShortLabel<32>,
+    },
     Border {
         kind: BorderKind,
         shift_px: Option<[f32; 2]>,
@@ -394,6 +399,7 @@ pub(crate) struct ActionDiagEntry {
     error_px: Option<f32>,
     final_offset_px: Option<[f32; 2]>,
     acquire_height_m: Option<f32>,
+    label_flip: Option<Box<crate::motion::LabelFlip>>,
     align: Option<String>,
     align_turn_rad: Option<f32>,
     tool_tilt_deg: Option<f32>,
@@ -456,6 +462,7 @@ impl ActionDiagEntry {
             error_px: None,
             final_offset_px: None,
             acquire_height_m: None,
+            label_flip: None,
             align: None,
             align_turn_rad: None,
             tool_tilt_deg: None,
@@ -593,6 +600,9 @@ impl ActionDiagEntry {
             }
             ActionDiagKind::FinalOffset { offset_px } => {
                 self.final_offset_px = Some(offset_px);
+            }
+            ActionDiagKind::LabelFlip { count, label } => {
+                self.label_flip = Some(Box::new(crate::motion::LabelFlip { count, label: label.as_str().to_owned() }));
             }
             ActionDiagKind::Border { kind, shift_px } => {
                 self.border = Some(kind.as_str().to_owned());
@@ -825,6 +835,9 @@ impl ActionDiagEntry {
         }
         if a.acquire_height_m.is_none() {
             a.acquire_height_m = self.acquire_height_m;
+        }
+        if self.label_flip.is_some() {
+            a.label_flip.clone_from(&self.label_flip);
         }
         if a.align.is_none() {
             a.align = self.align.clone();

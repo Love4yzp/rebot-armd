@@ -120,6 +120,22 @@ pub fn box_changed_px(a: &[f64; 4], b: &[f64; 4], size: [f64; 2]) -> bool {
     dx0 > 5.0 || dy0 > 5.0 || dx1 > 5.0 || dy1 > 5.0
 }
 
+/// A box spanning this fraction of the image width or height covers the frame along that axis
+/// ([`Tracker::find`]).
+pub const FRAME_FILL_FRAC: f64 = 0.9;
+
+/// A detection with another label than the target's is the target ([`Tracker::find`]): IoU
+/// of its box `b` with the `predicted` box at least `match_iou`, or its centre `dist_px` from
+/// the predicted centre within `match_dist_px` with 0.5..2 times the predicted area or a box
+/// spanning [`FRAME_FILL_FRAC`] of the image along an axis.
+pub fn relabel_matches(b: &[f64; 4], predicted: &[f64; 4], dist_px: f64, setup: &GraspSetup) -> bool {
+    let area = |b: &[f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
+    let pred_area = area(predicted);
+    let ratio = if pred_area > 0.0 { area(b) / pred_area } else { 0.0 };
+    let fills = b[2] - b[0] >= FRAME_FILL_FRAC || b[3] - b[1] >= FRAME_FILL_FRAC;
+    iou(b, predicted) >= setup.match_iou || (dist_px <= setup.match_dist_px && ((0.5..=2.0).contains(&ratio) || fills))
+}
+
 pub fn box_centre(b: &[f64; 4]) -> [f64; 2] { [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0] }
 
 pub fn iou(a: &[f64; 4], b: &[f64; 4]) -> f64 {
@@ -140,6 +156,15 @@ pub(in crate::grasp) fn median(v: &mut [f64]) -> f64 {
 /// predicted centre or IoU above `match_iou` with the predicted box. While the predicted box
 /// touches the image border the gate is at least `acquire_dist_px`: the centre of a cut box
 /// moves by up to half the hidden part as the box comes into view.
+///
+/// The tracker starts from a detection of the target, so it has been seen once. When no
+/// same-label detection matches, a detection with another label is taken as the target (the
+/// detector relabels an object seen close up, real B601-DM 2026-12-02: `banana` at the scan
+/// pose, `vase` at the camera-down acquisition pose) when its IoU with the predicted box is at
+/// least `match_iou`, or its centre is within `match_dist_px` of the predicted centre with 0.5..2
+/// times the predicted area, or it spans [`FRAME_FILL_FRAC`] of the image along an axis (the
+/// object is larger than the frame) with its centre within `match_dist_px`. Score thresholds
+/// are unchanged.
 #[derive(Debug, Clone)]
 pub struct Tracker {
     pub label: String,
@@ -153,15 +178,34 @@ impl Tracker {
         let [w, h] = setup.image_size_px;
         let pc = box_centre(&self.predicted);
         let gate = if touches_border(&self.predicted, [w, h]) { self.gate_px.max(setup.acquire_dist_px) } else { self.gate_px };
-        frame.detections.iter()
-            .filter(|d| d.label.eq_ignore_ascii_case(&self.label))
-            .filter_map(|d| {
-                let c = box_centre(&d.box_norm);
-                let dist = ((c[0] - pc[0]) * w).hypot((c[1] - pc[1]) * h);
-                (dist <= gate || iou(&d.box_norm, &self.predicted) > setup.match_iou).then_some((dist, d))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, d)| d.clone())
+        let dist = |d: &Detection| {
+            let c = box_centre(&d.box_norm);
+            ((c[0] - pc[0]) * w).hypot((c[1] - pc[1]) * h)
+        };
+        let same = |d: &&Detection| d.label.eq_ignore_ascii_case(&self.label);
+        let nearest = |ds: Vec<(f64, &Detection)>| ds.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, d)| d.clone());
+        let same_label = frame.detections.iter().filter(same)
+            .map(|d| (dist(d), d))
+            .filter(|(dist, d)| *dist <= gate || iou(&d.box_norm, &self.predicted) > setup.match_iou)
+            .collect();
+        if let Some(d) = nearest(same_label) { return Some(d); }
+        let relabelled = frame.detections.iter().filter(|d| !same(d))
+            .map(|d| (dist(d), d))
+            .filter(|(dist, d)| relabel_matches(&d.box_norm, &self.predicted, *dist, setup))
+            .collect();
+        nearest(relabelled)
+    }
+
+    /// Re-centre the predicted box on `centre_norm`, its size times `scale` (the ratio of the
+    /// target's optical depth where the box was seen to the depth now); the size is kept when
+    /// `scale` is not finite or outside 0.1..10.
+    pub fn predict_at_scaled(&mut self, centre_norm: [f64; 2], scale: f64) {
+        if scale.is_finite() && (0.1..=10.0).contains(&scale) {
+            let c = box_centre(&self.predicted);
+            let [hw, hh] = [(self.predicted[2] - self.predicted[0]) * scale / 2.0, (self.predicted[3] - self.predicted[1]) * scale / 2.0];
+            self.predicted = [c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh];
+        }
+        self.predict_at(centre_norm);
     }
 
     /// Re-centre the predicted box on `centre_norm`, keeping its size.
@@ -169,5 +213,61 @@ impl Tracker {
         let c = box_centre(&self.predicted);
         let (dx, dy) = (centre_norm[0] - c[0], centre_norm[1] - c[1]);
         self.predicted = [self.predicted[0] + dx, self.predicted[1] + dy, self.predicted[2] + dx, self.predicted[3] + dy];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn det(label: &str, b: [f64; 4]) -> Detection {
+        let mut d = parse_detections(&serde_json::json!([{"label": label, "score": 0.3, "box_norm": b}]), [640.0, 360.0]);
+        d.remove(0)
+    }
+
+    fn frame(detections: Vec<Detection>) -> DetectionFrame {
+        let now = std::time::Instant::now();
+        DetectionFrame { frame_id: 1, captured_at: now, policy_captured_at: Some(now), image_size_px: [640.0, 360.0], detections, depth: None, model_generation: None }
+    }
+
+    fn tracker(predicted: [f64; 4]) -> (Tracker, GraspSetup) {
+        let setup = GraspSetup::default();
+        (Tracker { label: "banana".into(), predicted, gate_px: setup.match_dist_px }, setup)
+    }
+
+    /// Real B601-DM 2026-12-02: the target seen as `banana` is labelled `vase` at the
+    /// acquisition pose; at the same place (IoU >= match_iou) it is the target.
+    #[test]
+    fn relabelled_detection_at_the_predicted_box_is_the_target() {
+        let (t, s) = tracker([0.40, 0.30, 0.60, 0.70]);
+        let found = t.find(&frame(vec![det("vase", [0.41, 0.31, 0.61, 0.71])]), &s).expect("relabelled target");
+        assert_eq!(found.label, "vase");
+        // same label preferred over another label at the same place
+        let found = t.find(&frame(vec![det("vase", [0.40, 0.30, 0.60, 0.70]), det("banana", [0.42, 0.32, 0.62, 0.72])]), &s).unwrap();
+        assert_eq!(found.label, "banana");
+        // centre within match_dist_px (33.5 px) and similar area, IoU 0.27 below match_iou
+        let (t, s) = tracker([0.45, 0.40, 0.55, 0.60]);
+        let found = t.find(&frame(vec![det("vase", [0.49, 0.46, 0.59, 0.66])]), &s).expect("near, similar area");
+        assert_eq!(found.label, "vase");
+    }
+
+    #[test]
+    fn another_object_elsewhere_is_not_the_target() {
+        let (t, s) = tracker([0.40, 0.30, 0.60, 0.70]);
+        assert_eq!(t.find(&frame(vec![det("bottle", [0.75, 0.30, 0.95, 0.70]), det("person", [0.0, 0.0, 0.08, 0.1])]), &s), None);
+        // near but much smaller (area ratio < 0.5): not the same object
+        assert_eq!(t.find(&frame(vec![det("cup", [0.47, 0.45, 0.53, 0.55])]), &s), None);
+    }
+
+    /// Real B601-DM 2026-12-02: at the acquisition pose the object fills the frame
+    /// ([0.357, 0.004, 0.65, 0.987]); the predicted box keeps the scan pose's size.
+    #[test]
+    fn frame_filling_box_is_the_target_by_its_centre() {
+        let (t, s) = tracker([0.46, 0.40, 0.54, 0.60]);
+        let found = t.find(&frame(vec![det("vase", [0.357, 0.004, 0.65, 0.987])]), &s).expect("frame-filling target");
+        assert_eq!(found.label, "vase");
+        // the same box with its centre far from the prediction is not taken
+        let (t, s) = tracker([0.16, 0.40, 0.24, 0.60]);
+        assert_eq!(t.find(&frame(vec![det("vase", [0.357, 0.004, 0.65, 0.987])]), &s), None);
     }
 }

@@ -58,6 +58,8 @@ pub struct Orchestrator {
     pub instance_id: Option<String>,
     /// Latest inference timing reported by the active grasp's triggered detector.
     pub last_inference_time_ms: Mutex<Option<f64>>,
+    /// Tracking frames that matched the target under another label ([`Self::record_label_flip`]).
+    pub label_flips: std::sync::atomic::AtomicU32,
 }
 
 /// A guarded grasp insertion ([`Orchestrator::insert`]): the TCP goal, the linear speed and
@@ -433,7 +435,9 @@ impl Orchestrator {
         let pose = self.pose().await;
         let predicted = self.cam.project(&pose, &target).map(|p| self.cam.to_norm(p)).unwrap_or(s.grip_pixel_norm);
         let mut tracker = Tracker { label: planned.request.label.clone(), predicted: planned.request.box_norm, gate_px: s.acquire_dist_px };
-        tracker.predict_at(predicted);
+        // the request box was seen from `pose0`: its size scales with the target's optical depth
+        let depth_at = |p: &kinematics::Pose| kinematics::dot(&kinematics::column(&self.cam.rotation(p), 2), &kinematics::sub(&target, &self.cam.origin(p)));
+        tracker.predict_at_scaled(predicted, depth_at(&pose0) / depth_at(&pose));
         let mut after = start_frame_id;
         let (mut c, mut c_since) = self.centre("centring", 0.3, &mut tracker, aim_px, aim_name, plane, done.at, &mut after, s.max_iterations, true).await?;
         // a box cut by the image border at the aim (look-down v5: the point under the jaws is
@@ -1146,7 +1150,7 @@ pub(in crate::grasp) async fn run(
     let lens_known = planned.input.cam.offset_m.is_some();
     let orch = Orchestrator {
         ctx, source: source.clone(), setup, cam, envelope, tcp_offset: planned.input.tcp_offset,
-        triggered, lens_known, depth_available, generation, instance_id, last_inference_time_ms: Mutex::new(None),
+        triggered, lens_known, depth_available, generation, instance_id, last_inference_time_ms: Mutex::new(None), label_flips: Default::default(),
     };
     if orch.is_executor() {
         orch.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Phase {
@@ -1362,7 +1366,7 @@ mod tests {
             triggered: false,
             lens_known: false,
             depth_available: false,
-            generation: None, instance_id: None, last_inference_time_ms: Mutex::new(None),
+            generation: None, instance_id: None, last_inference_time_ms: Mutex::new(None), label_flips: Default::default(),
         };
 
         let (holding, gap) = orch.holding_now().await.expect("holding_now should succeed");

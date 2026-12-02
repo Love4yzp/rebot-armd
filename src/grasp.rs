@@ -66,7 +66,7 @@ use orchestrator::run;
 
 pub use perception::{
     box_centre, box_changed_px, grasp_mode, iou, parse_contour, parse_detections,
-    parse_gray_frame, parse_gray_frame_with_format, parse_markers, rescale_frame_to_cam,
+    parse_gray_frame, parse_gray_frame_with_format, parse_markers, relabel_matches, rescale_frame_to_cam,
     CameraHoldTicket, DepthFrameInfo, Detection, DetectionFrame, DetectionSource, FrameRead,
     GrayFormatDescriptor, GrayFrame, GrayFrameError, GrayTriggerResult, HttpDetectionSource,
     MaskFocus, ModeInfo, ProviderModels, ResidentModels, Tracker, VisionMode, GRAY_FRAME_ALIGN,
