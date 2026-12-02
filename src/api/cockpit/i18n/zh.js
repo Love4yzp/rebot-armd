@@ -168,7 +168,7 @@ I18N.zh = {
   'en.sub_reset': '复位后再长按使能', 'en.sub_off': '按住 0.6 秒：停靠并卸力',
   'en.park_off': '停靠并卸力', 'en.park_off.sub': '按住 0.6 秒：回到收纳位后关闭力矩', 'toast.reset_holding': '已复位，电机仍在保持机械臂：长按「使能」恢复控制，或长按「停靠并卸力」',
   'en.torque_off': '关闭力矩', 'en.torque_off.sub': '仅收纳位可用 · 故障或急停仍保持锁存',
-  'en.torque_off.would_drop': '力矩保持开启：{joint} 当前在 {pos} rad（收纳位 {rest}）；关闭力矩会导致机械臂下坠。请先清除故障并停靠收纳，或切断电源。',
+  'en.torque_off.would_drop': '力矩保持开启：{joint} 偏离收纳位 {dev} rad（上限 {limit} rad；当前 {pos} rad，收纳位 {rest} rad）；关闭力矩会导致机械臂下坠。请先清除故障并停靠收纳，或切断电源。',
   'en.torque_off.would_drop_stale': '力矩保持开启：关节反馈缺失或超过 100 ms，无法确认是否处于收纳位；关闭力矩会导致机械臂下坠。请等待新鲜反馈、清除故障并停靠收纳，或切断电源。',
   'en.torque_off.no_rest_pose': '力矩保持开启：当前 profile 未配置已标定的收纳位，无法安全断力矩；关闭力矩会导致机械臂下坠。请清除故障并停靠，或切断电源。',
   'toast.torque_off_stopped': '力矩已关闭；故障或急停仍保持锁存，需另行清除',

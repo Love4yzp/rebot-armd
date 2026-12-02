@@ -339,6 +339,7 @@ impl From<ArmError> for ApiError {
                     ref joint,
                     position,
                     rest,
+                    tolerance,
                     ref reason,
                     ref message,
                 } => ApiError {
@@ -353,6 +354,7 @@ impl From<ArmError> for ApiError {
                             "joint": j,
                             "position": pos,
                             "rest": r,
+                            "tolerance": tolerance,
                         }))),
                         _ => reason
                             .as_deref()

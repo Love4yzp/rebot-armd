@@ -25,7 +25,7 @@ const api = async (path, body) => {
   if (reply === 'would_drop') {
     const e = new Error('Torque stays on');
     e.code = 'TORQUE_OFF_WOULD_DROP';
-    e.reply = { reason: 'outside_rest_pose', joint: 'joint_2', position: 0.35, rest: 0.0 };
+    e.reply = { reason: 'outside_rest_pose', joint: 'joint_2', position: 0.35, rest: 0.0, tolerance: 0.08 };
     throw e;
   }
   return { is_torqued: false };
@@ -40,6 +40,7 @@ ${source('clearFault')}
   assert.deepEqual(JSON.parse(run('JSON.stringify(calls[0].body)')), { mit_recovery: 'torque_off_all' });
   assert.equal(run('toasts.length'), 0, 'TORQUE_OFF_WOULD_DROP must show inline rather than toast');
   assert.match(run('inlineMsgs[0]'), /en\.torque_off\.would_drop.*joint_2/);
+  assert.match(run('inlineMsgs[0]'), /"dev":"0\.350","limit":"0\.080"/, 'inline refusal names deviation and limit');
 
   // 2. Repeated tap still hits server without any client-side override flag and keeps showing inline refusal.
   await run('clearFault()');

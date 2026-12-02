@@ -255,7 +255,7 @@ async fn motor_timeout_unset_shared_formatter_and_lease_fallback_regression() {
     assert_eq!(MOTOR_TIMEOUT_UNSET_RECOVERY_ACTION, "restore_motor_settings");
     assert_eq!(
         MOTOR_TIMEOUT_UNSET_REPAIR_HINT,
-        "Restore motor settings from the cockpit banner with the arm at rest, or restart the service."
+        "Enable restores it automatically when the motors are disabled; if it still fails, restore motor settings from the cockpit banner or restart the service."
     );
 
     let names: Vec<String> = (1..=7).map(|i| format!("joint_{i}")).collect();
