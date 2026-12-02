@@ -10,7 +10,7 @@ use crate::grasp::{
     box_centre, box_changed_px, calibrate_depth_why, extract_table_obs, grasp_plane,
     measure_detection_depth_with_cal_why, median, metric_table_contradicts_fk,
     rescale_frame_to_cam, table_violation, DepthCache, DepthMeasurement, Detection, GraspSetup,
-    HeightProbeMode, MaskFocus, PlannedGrasp, Tracker, YawSource, TABLE_CLEARANCE_M,
+    HeightProbeMode, MaskFocus, PlannedGrasp, Tracker, View, YawSource, TABLE_CLEARANCE_M,
     TRIGGER_WAIT_MS,
 };
 
@@ -593,7 +593,7 @@ impl Orchestrator {
     /// projection of that point at the centring pose). Returns [`RecentreOutcome`]: zero
     /// horizontal moves preserve the prior [`super::gate::JawGatePass`]; any executed horizontal
     /// move invalidates it and requires either a converged view for re-gating or a hard stop.
-    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<RecentreOutcome, Stop> {
+    async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>, tilted: bool) -> Result<RecentreOutcome, Stop> {
         let s = &self.setup;
         let skip = |r: &str| Ok(RecentreOutcome::Unmoved { status: format!("skipped:{r}"), iterations: None });
         if s.recentre_height_m <= 0.0 { return skip("disabled"); }
@@ -609,6 +609,9 @@ impl Orchestrator {
         let goal = Pose::new(pose_tcp.r, [pose_tcp.p[0], pose_tcp.p[1], z]);
         let goal_end = motion::tcp_to_end(&goal, &self.tcp_offset);
         if table_violation(&pose, &goal_end, &self.envelope, s.table_z_m).is_some() { return skip("table_clearance"); }
+        if tilted && self.upright_recentre_hits_limit(goal.p).await? {
+            return skip("ik_limit");
+        }
         let done = self.move_arm_in(GoalFrame::Tcp, "descend", GoalSpec::Absolute { p: goal.p, r: None }, s.descend_speed_mps).await?;
         let now = self.pose().await;
         let now_tcp = self.tcp_pose().await;
@@ -640,14 +643,71 @@ impl Orchestrator {
         }
     }
 
-    /// Straight down to `close_h` above the table: the [`Insertion`] along -z that ends at the
-    /// close height, run by [`insert`](Self::insert). Requires a sealed [`super::gate::JawGatePass`]
-    /// minted by `gate.rs`. With the same-side approach (`grasp_final`) it ends with the short
-    /// segment, never rising towards the target from below.
-    pub(super) async fn descend(&self, _gate: &super::gate::JawGatePass, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
+    pub(super) async fn recentre_and_report(
+        &self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>, tilted: bool,
+    ) -> Result<Option<Box<Centred>>, Stop> {
+        let outcome = self.recentre(c, plane, close_h, label, after, tilted).await?;
+        let (status, iterations) = match &outcome {
+            RecentreOutcome::Unmoved { status, iterations }
+            | RecentreOutcome::MovedFailed { status, iterations, .. } => (status.clone(), *iterations),
+            RecentreOutcome::MovedConverged { centred } => ("done".into(), Some(centred.iterations)),
+        };
+        if self.is_executor() {
+            let status = self.sup.hub().intern_action_diag_str(self.id, &status);
+            self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Recentre { status, iterations });
+        } else {
+            self.update_action_if_legacy(|a| { a.recentre = Some(status); a.recentre_iterations = iterations; }).await;
+        }
+        match outcome {
+            RecentreOutcome::Unmoved { .. } => Ok(None),
+            RecentreOutcome::MovedFailed { stop, .. } => Err(stop),
+            RecentreOutcome::MovedConverged { centred } => Ok(Some(centred)),
+        }
+    }
+
+    pub(super) fn replace_recentre_view(&self, views: &mut Vec<View>, recentred: Option<&Centred>) -> Result<bool, Stop> {
+        let Some(centred) = recentred.filter(|_| self.lens_known) else { return Ok(false) };
+        let view = View::from_centred(centred, self.cam.size, "recentre")
+            .ok_or_else(|| fail("NO_WIDTH_EVIDENCE", "post-recentre frame is clipped or fails align_guard"))?;
+        views.clear();
+        views.push(view);
+        Ok(true)
+    }
+
+    /// Descend to the gated contact, or straight down for a vertical grasp.
+    pub(super) async fn descend(
+        &self,
+        _gate: &super::gate::JawGatePass,
+        close_h: f64,
+        approach: crate::backlash::Request,
+        contact: Option<Vec3>,
+    ) -> Result<(), Stop> {
         let s = &self.setup;
-        let p = self.tcp_pose().await.p;
-        self.insert(Insertion { goal_tcp: [p[0], p[1], s.table_z_m + close_h], speed_mps: s.descend_speed_mps, approach }).await
+        // Same-side compensation adds a joint-space segment, which would leave the tool line.
+        let approach = contact.is_none().then_some(approach);
+        if approach.is_none() {
+            use crate::rt_core::action_diag::{ActionDiagKind, ApproachKind, DiagStr, ShortLabel};
+            let reason = "straight tilted insertion";
+            self.emit_diag(ActionDiagKind::Approach {
+                kind: ApproachKind::Direct,
+                reason: Some(DiagStr::Inline(ShortLabel::new_truncated(reason))),
+                signs: [0; 6],
+                signs_len: 0,
+                flipped_blob: None,
+            });
+            self.update_action_if_legacy(|a| {
+                a.approach = Some("direct".into());
+                a.approach_reason = Some(reason.into());
+            }).await;
+        }
+        let goal_tcp = match contact {
+            Some(p) => p,
+            None => {
+                let p = self.tcp_pose().await.p;
+                [p[0], p[1], s.table_z_m + close_h]
+            }
+        };
+        self.insert(Insertion { goal_tcp, speed_mps: s.descend_speed_mps, approach }).await
     }
 
     /// One guarded insertion (phase `descend`): a TCP-frame path to `goal_tcp` whose final
@@ -661,7 +721,7 @@ impl Orchestrator {
         let s = &self.setup;
         // the TCP never rises to the object from below; the envelope keeps the table clearance
         let rules = crate::backlash::DescentRules { table: Some((self.envelope.clone(), s.table_z_m + TABLE_CLEARANCE_M)), ..crate::backlash::DescentRules::tcp_at(self.tcp_offset) };
-        let final_approach = crate::macro_action::FinalApproach { use_: "grasp_final", request: ins.approach, rules };
+        let final_approach = ins.approach.map(|request| crate::macro_action::FinalApproach { use_: "grasp_final", request, rules });
         // J2 / J3 bounded by descend_contact_stop_nm (none: peaks only); a contact ends the descent done
         let lim = s.descend_contact_stop_nm.map_or(0.0, |l| l as f32);
         let mut max_residual_nm = [0.0; crate::rt_core::mailbox::MAX_DOF];
@@ -674,7 +734,7 @@ impl Orchestrator {
                 "descend",
                 GoalSpec::Absolute { p: ins.goal_tcp, r: None },
                 ins.speed_mps,
-                Some(final_approach),
+                final_approach,
                 Some(guard),
             )
             .await;
@@ -734,7 +794,7 @@ impl Orchestrator {
     /// then `box`): the detector angle when the centring frames carry one with
     /// `angle_conf >= align_min_angle_conf`, else ±pi/2 from the box aspect. No turn when the
     /// last box is unreliable ([`align_guard`]) or no candidate fits J6's limits.
-    pub(super) async fn align_turn(&self, c: &Centred, plane: f64) -> (Option<f64>, String) {
+    pub(super) async fn align_turn(&self, c: &Centred, plane: f64, tilted: bool) -> (Option<f64>, String) {
         let pose = self.pose().await;
         let (q_roll, lim, sign) = if self.is_executor() {
             match (self.sup.hub().prep_env(), self.sup.hub().latest()) {
@@ -767,8 +827,12 @@ impl Orchestrator {
             let (Some(p0), Some(p1)) = (self.cam.plane_point(&c.pose, px, plane), self.cam.plane_point(&c.pose, [px[0] + 20.0 * a, px[1] + 20.0 * b], plane)) else {
                 return Err("ray");
             };
-            let jaw = kinematics::mat_vec(&pose.r, &[0.0, 1.0, 0.0]);
-            let t0 = roll_across_long_side(jaw, kinematics::sub(&p1, &p0));
+            let long = kinematics::sub(&p1, &p0);
+            let t0 = if tilted {
+                roll_about_tool_across_long_side(&pose.r, long)
+            } else {
+                roll_across_long_side(kinematics::column(&pose.r, 1), long)
+            };
             let pi = std::f64::consts::PI;
             let Some(t) = [t0, t0 + pi, t0 - pi].into_iter().filter(|t| room(*t)).min_by(|x, y| x.abs().total_cmp(&y.abs())) else {
                 return Err("j6_limits");
@@ -1209,4 +1273,15 @@ pub fn roll_across_long_side(jaw: Vec3, long: Vec3) -> f64 {
     let pi = std::f64::consts::PI;
     let t = jaw[1].atan2(jaw[0]) - long[1].atan2(long[0]) - pi / 2.0;
     (t + pi / 2.0).rem_euclid(pi) - pi / 2.0
+}
+
+/// Smallest roll (modulo pi) that makes the tilted closing axis perpendicular to
+/// the object's horizontal long axis. During the roll the jaw follows cos(t)y + sin(t)z.
+pub fn roll_about_tool_across_long_side(r: &Mat3, long: Vec3) -> f64 {
+    let long = [long[0], long[1], 0.0];
+    let y_dot = kinematics::dot(&kinematics::column(r, 1), &long);
+    let z_dot = kinematics::dot(&kinematics::column(r, 2), &long);
+    let pi = std::f64::consts::PI;
+    let turn = (-y_dot).atan2(z_dot);
+    (turn + pi / 2.0).rem_euclid(pi) - pi / 2.0
 }

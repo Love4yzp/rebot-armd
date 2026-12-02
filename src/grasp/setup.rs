@@ -77,6 +77,8 @@ pub struct GraspSetup {
     /// Linear speeds (m/s) for the approach / centring and for descend / lift.
     pub approach_speed_mps: f64,
     pub descend_speed_mps: f64,
+    /// Maximum outward tilt of the legacy tool after an IK joint-limit refusal (0 disables).
+    pub max_tool_tilt_deg: f64,
     /// Limit per motion phase and for the whole grasp (s).
     pub phase_timeout_s: f64,
     pub timeout_s: f64,
@@ -255,6 +257,7 @@ impl Default for GraspSetup {
             align_max_angle_spread_deg: 15.0,
             approach_speed_mps: 0.05,
             descend_speed_mps: 0.03,
+            max_tool_tilt_deg: 20.0,
             // covers a gripper close at close_speed_rad_s over the whole stroke (25.6 s deadline)
             phase_timeout_s: 30.0,
             timeout_s: 120.0,
@@ -297,6 +300,7 @@ impl GraspSetup {
             self.height_probe_m, self.lateral_probe_m, self.height_grasp_fraction, self.max_grasp_height_m, self.recentre_height_m, self.max_grasp_width_m, self.spill_max_tilt_deg, self.pre_open_margin_m];
         if !all.iter().all(|v| fin(*v)) { return Err("grasp setup values must be finite".into()); }
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
+        check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
         // >= TABLE_CLEARANCE_M: the jaw tips (TCP) at the grasp height are within the clearance rule
         check(self.grasp_height_m >= TABLE_CLEARANCE_M && self.grasp_height_m <= 0.2, "grasp_height_m must be in [0.005, 0.2] m")?;

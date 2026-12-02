@@ -3185,6 +3185,9 @@ pub struct ActionStatus {
     pub align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_turn_rad: Option<f32>,
+    /// Grasp insertion tool tilt from vertical, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tilt_deg: Option<f32>,
     /// Grasp J6 alignment: angle dispersion across centring frames (deg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_spread_deg: Option<f32>,
@@ -3338,7 +3341,7 @@ pub struct ActionStatus {
     pub measurement: Option<serde_json::Value>,
 }
 
-crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
+crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, tool_tilt_deg, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
 
 mod action_metadata;
 pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
@@ -3358,7 +3361,7 @@ impl ActionStatus {
             task: None, phase: None, iteration: None, error_px: None, final_offset_px: None, acquire_height_m: None,
             episode: None, t_s: None, power_scale: None,
             sequence_id: None, step_index: None, step_type: None, repeat_index: None, repeats: None, failed_step: None, episodes: Vec::new(),
-            align: None, align_turn_rad: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),
+            align: None, align_turn_rad: None, tool_tilt_deg: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),
             recentre: None, recentre_iterations: None, descend_peak_residual_nm: None, descend_peak_tracking_rad: None,
             descend_contact: None, descend_contact_height_m: None, post_lift: None,
             pre_open: None, pre_open_m: None, held_width_m: None,
@@ -3404,6 +3407,7 @@ impl ActionStatus {
         self.episodes.clone_from(&src.episodes);
         self.align.clone_from(&src.align);
         self.align_turn_rad = src.align_turn_rad;
+        self.tool_tilt_deg = src.tool_tilt_deg;
         self.angle_spread_deg = src.angle_spread_deg;
         self.orientation.clone_from(&src.orientation);
         self.grasp_width_m = src.grasp_width_m;

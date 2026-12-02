@@ -54,6 +54,7 @@ pub use geometry::{
     TABLE_CLEARANCE_M,
 };
 
+pub(crate) use orchestrator::roll_about_tool_across_long_side;
 pub use orchestrator::{
     align_guard, border_free_aim, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
     jaw_cut, parallax_distance, roll_across_long_side, scale_height, scale_height_bounds,
@@ -75,6 +76,7 @@ pub use perception::{
 pub(crate) use perception::TRIGGER_WAIT_MS;
 use perception::{f, median, refusal_message};
 
+pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
     dry_run, dry_run_task, expected_duration, legacy_expected_duration, parse_grasp, plan,
     planned_top_down, prepare, prepare_from_snapshot, transition_estimate, top_down_pose, DryRun,

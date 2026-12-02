@@ -369,6 +369,7 @@
     "align_max_angle_spread_deg": 15.0,
     "approach_speed_mps": 0.05,
     "descend_speed_mps": 0.03,
+    "max_tool_tilt_deg": 20.0,
     "phase_timeout_s": 30.0,
     "timeout_s": 120.0,
     "acquire_camera_down": "auto",

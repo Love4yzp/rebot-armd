@@ -376,6 +376,7 @@ impl AdaptiveSelection {
         match &self.route {
             Some(SelectedRoute::Chord(route)) => {
                 v["expected_duration_s"] = json!(route.budget.nominal_total_s);
+                v["tool_tilt_deg"] = json!(route.tilt_deg);
                 v["pregrasp_mode"] = json!(route.pregrasp_mode.name());
                 v["checked_phases"] = json!(route.checked_phases);
                 if let Some(sc) = v.get_mut("selected_candidate").and_then(Value::as_object_mut) {
@@ -393,13 +394,14 @@ impl AdaptiveSelection {
                     tr.transition_duration,
                 );
                 let jaw_json = tr.jaw.to_json();
+                v["tool_tilt_deg"] = json!(tr.tool_tilt_deg);
                 v["expected_duration_s"] = json!(exp_dur);
                 v["pregrasp_mode"] = json!("legacy");
                 v["checked_phases"] = json!(phases);
                 v["selected_candidate"] = json!({
                     "id": admission::top_down_id(s),
-                    "approach_class": "vertical",
-                    "tilt_deg": 0.0,
+                    "approach_class": if tr.tool_tilt_deg > 0.0 { "radial_outward" } else { "vertical" },
+                    "tilt_deg": tr.tool_tilt_deg,
                     "jaw": jaw_json,
                     "checked_phases": phases,
                     "pregrasp_mode": "legacy",

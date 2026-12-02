@@ -14,7 +14,7 @@
 use crate::grasp::{align_guard, touches_border, CamModel, Centred, Detection};
 use crate::grasp_select::admission::{jaw_check, JawCut, JawFit};
 use crate::grasp_select::geometry::{self as g, V2};
-use crate::kinematics::Pose;
+use crate::kinematics::{self, Pose, Vec3};
 use crate::macro_action::{fail, Stop};
 
 /// Half-width (m) around an accepted probe / depth / parallax top height.
@@ -227,7 +227,7 @@ pub fn jaw_cut(
     tcp_xy: V2,
     u: V2,
 ) -> Result<JawCut, Stop> {
-    jaw_cut_counted(cam, views, span, tcp_xy, u).map(|(cut, _)| cut)
+    jaw_cut_counted(cam, views, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0]).map(|(cut, _)| cut)
 }
 
 /// Evaluate the live frame-bound jaw gate and mint a [`JawGatePass`] on success.
@@ -242,7 +242,24 @@ pub fn evaluate_gate(
     open_width_m: f64,
     max_grasp_width_cap: Option<f64>,
 ) -> Result<JawGatePass, Stop> {
-    let (cut, views_used) = jaw_cut_counted(cam, views, span, tcp_xy, u)?;
+    evaluate_gate_3d(
+        cam, views, span, [tcp_xy[0], tcp_xy[1], 0.0], [u[0], u[1], 0.0],
+        hard_error_m, open_width_m, max_grasp_width_cap,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn evaluate_gate_3d(
+    cam: &CamModel,
+    views: &[View],
+    span: HeightSpan,
+    contact: Vec3,
+    jaw: Vec3,
+    hard_error_m: f64,
+    open_width_m: f64,
+    max_grasp_width_cap: Option<f64>,
+) -> Result<JawGatePass, Stop> {
+    let (cut, views_used) = jaw_cut_counted(cam, views, span, contact, jaw)?;
     let fit = jaw_check(&cut, hard_error_m, open_width_m, max_grasp_width_cap)
         .map_err(|r| fail(&r.code, r.message))?;
     Ok(JawGatePass {
@@ -295,10 +312,11 @@ fn view_hull(
     cam: &CamModel,
     view: &View,
     span: HeightSpan,
-    tcp_xy: V2,
-    u: V2,
+    contact: Vec3,
+    jaw: Vec3,
     v: V2,
 ) -> Option<ViewHull> {
+    let tcp_xy = [contact[0], contact[1]];
     if !valid_box(&view.det.box_norm) || touches_border(&view.det.box_norm, cam.size) {
         return None;
     }
@@ -316,8 +334,8 @@ fn view_hull(
                 return None;
             }
         }
-        let (u_lo_a, u_hi_a) = g::extent_along(&lo, tcp_xy, u);
-        let (u_lo_b, u_hi_b) = g::extent_along(&hi, tcp_xy, u);
+        let (u_lo_a, u_hi_a) = g::jaw_extent_at_height(&lo, contact, jaw, span.lo_z);
+        let (u_lo_b, u_hi_b) = g::jaw_extent_at_height(&hi, contact, jaw, span.hi_z);
         let (v_lo_a, v_hi_a) = g::extent_along(&lo, tcp_xy, v);
         let (v_lo_b, v_hi_b) = g::extent_along(&hi, tcp_xy, v);
         Some(ViewHull {
@@ -347,24 +365,24 @@ fn jaw_cut_counted(
     cam: &CamModel,
     views: &[View],
     span: HeightSpan,
-    tcp_xy: V2,
-    u: V2,
+    contact: Vec3,
+    jaw: Vec3,
 ) -> Result<(JawCut, usize), Stop> {
-    if !tcp_xy[0].is_finite() || !tcp_xy[1].is_finite() {
-        return Err(fail("NO_WIDTH_EVIDENCE", "non-finite TCP xy for live jaw gate"));
+    if !contact.iter().all(|p| p.is_finite()) {
+        return Err(fail("NO_WIDTH_EVIDENCE", "non-finite TCP contact for live jaw gate"));
     }
-    let u_norm = g::norm2(u);
-    if !u_norm.is_finite() || u_norm < MIN_AXIS_HORIZ {
+    let u_norm = jaw[0].hypot(jaw[1]);
+    if !u_norm.is_finite() || u_norm < MIN_AXIS_HORIZ || !jaw[2].is_finite() {
         return Err(fail(
             "NO_WIDTH_EVIDENCE",
             format!("degenerate horizontal jaw closing axis (norm {u_norm:.3})"),
         ));
     }
+    let jaw = kinematics::unit(&jaw);
     if !span.lo_z.is_finite() || !span.hi_z.is_finite() || span.hi_z < span.lo_z - SPAN_EPS_M {
         return Err(fail("NO_WIDTH_EVIDENCE", "invalid height span for live jaw gate"));
     }
-    let u_hat = [u[0] / u_norm, u[1] / u_norm];
-    let v_hat = g::perp2(u_hat);
+    let v_hat = g::perp2(g::unit2([jaw[0], jaw[1]]));
 
     let mut u_lo = f64::NEG_INFINITY;
     let mut u_hi = f64::INFINITY;
@@ -374,7 +392,7 @@ fn jaw_cut_counted(
     let mut used = 0usize;
 
     for view in views {
-        let Some(h) = view_hull(cam, view, span, tcp_xy, u_hat, v_hat) else {
+        let Some(h) = view_hull(cam, view, span, contact, jaw, v_hat) else {
             continue;
         };
         u_lo = u_lo.max(h.u_lo);
