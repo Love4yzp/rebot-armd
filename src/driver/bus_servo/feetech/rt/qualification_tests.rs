@@ -15,6 +15,8 @@ struct QualificationBus {
     drop_goal_row: Option<u8>,
     position_alarm: Option<u8>,
     speed: Vec<u16>,
+    /// (axis, steps) added to that axis' present position on every position read.
+    drift: Option<(usize, u16)>,
     min: Vec<u16>,
     max: Vec<u16>,
     offset: Vec<u16>,
@@ -48,6 +50,7 @@ impl QualificationBus {
             drop_goal_row: None,
             position_alarm: None,
             speed: vec![0; N],
+            drift: None,
             min: vec![856; N],
             max: vec![3000; N],
             offset: vec![42; N],
@@ -102,6 +105,9 @@ impl QualificationBus {
                 params[8] = self.overload_torque[axis];
             }
             feetech::REG_PRESENT_POSITION => {
+                if let Some((moving, steps)) = self.drift.filter(|&(moving, _)| moving == axis) {
+                    self.present[moving] += steps;
+                }
                 params[..2].copy_from_slice(&self.present[axis].to_le_bytes());
                 params[2..4].copy_from_slice(&self.speed[axis].to_le_bytes());
             }
@@ -1160,8 +1166,10 @@ async fn assert_motion_with_torque_off_enters_safe_hold(overload_torque: u8) {
         let mut bus = QualificationBus::new([2048; 6], [0; 6]);
         bus.live_motion_writes = live_motion_writes;
         bus.overload_torque[5] = overload_torque;
-        // Negative speed, well above the stationary threshold in magnitude.
+        // Negative speed, well above the stationary threshold in magnitude, and the
+        // position keeps changing between startup surveys.
         bus.speed[0] = 0x8000 | 100;
+        bus.drift = Some((0, 20));
         let mut driver = FeetechArmDriver::new(bus, (1..=6).collect())
             .with_calibrated(true)
             .with_tx_echo(Some(false))
@@ -1480,3 +1488,83 @@ fn feetech_goal_readback_refuses_missing_preseed_row() {
 
 #[path = "qualification_goal_failure_tests.rs"]
 mod goal_failure_tests;
+
+/// SO-ARM101 profile pose in raw steps (zero 2048), J4 drooped to -1.786 rad.
+fn drooped_wrist_bus() -> QualificationBus {
+    let rest = [0.0f32, -1.65, 1.55, 0.5, 0.0, 0.0];
+    let mut present = [2048u16; 6];
+    for (raw, q) in present.iter_mut().zip(rest) {
+        *raw = (2048.0 + q / (std::f32::consts::TAU / 4096.0)).round() as u16;
+    }
+    present[3] = 884; // -1.786 rad, 2.29 rad from the resting pose
+    let mut bus = QualificationBus::new(present, [0; 6]);
+    bus.max = vec![3200; 6];
+    bus.overload_torque[5] = 25;
+    bus
+}
+
+async fn start_drooped(bus: QualificationBus) -> (
+    Arc<crate::ArmSupervisor>,
+    Result<crate::rt_core::executor::RtExecutorHandle, crate::ArmError>,
+) {
+    let mut config = crate::model::ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    // Per-unit wrist_flex range of the 2026-12-02 arm; the drooped pose is inside it.
+    config.limits[3].min_position = -1.9731;
+    let driver = FeetechArmDriver::new(bus, (1..=6).collect())
+        .with_config(config.feetech.clone().unwrap())
+        .with_calibrated(true)
+        .with_tx_echo(Some(false))
+        .with_feetech_qualification();
+    let supervisor = Arc::new(crate::ArmSupervisor::new_with_feetech_qualification(config, true));
+    supervisor.try_mount_startup_driver(Box::new(driver)).await.unwrap();
+    let started = supervisor
+        .start_executor(crate::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await;
+    (supervisor, started)
+}
+
+#[tokio::test]
+async fn feetech_torque_off_drooped_wrist_starts_idle_with_off_rest_warning() {
+    use axum::extract::State;
+    let mut bus = drooped_wrist_bus();
+    // A gravity-loaded torque-off joint can report speed while it stands still.
+    bus.speed[3] = 0x8000 | 100;
+    let (supervisor, started) = start_drooped(bus).await;
+    let handle = started.expect("torque-off start away from rest reaches the executor");
+    let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.start_state, "disarmed_confirmed");
+    assert_eq!(status.effective_owner, "executor");
+    assert_eq!(
+        status.startup_warning.as_deref(),
+        Some("J4 is 2.29 rad from the resting pose; straighten it by hand (torque is off) or use Park after Enable")
+    );
+    let obs = supervisor.observation().await.unwrap();
+    assert_eq!(obs.safety_state, crate::safety::SafetyState::Idle);
+    assert!(!obs.is_torqued);
+    assert!((obs.positions[3] + 1.786).abs() < 0.01, "{:?}", obs.positions);
+    handle.stop_and_join();
+}
+
+#[tokio::test]
+async fn feetech_torque_on_drooped_wrist_still_enters_safe_hold() {
+    use axum::extract::State;
+    let mut bus = drooped_wrist_bus();
+    bus.torque = vec![1; 6];
+    let (supervisor, started) = start_drooped(bus).await;
+    assert!(started.is_err());
+    let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.start_state, "energized");
+    assert_eq!(status.startup_warning, None);
+}
+
+#[tokio::test]
+async fn feetech_unreadable_drooped_wrist_position_still_enters_safe_hold() {
+    use axum::extract::State;
+    let mut bus = drooped_wrist_bus();
+    bus.drop_read = Some((4, feetech::REG_PRESENT_POSITION));
+    let (supervisor, started) = start_drooped(bus).await;
+    assert!(started.is_err());
+    let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
+    assert_eq!(status.start_state, "contradictory");
+    assert_eq!(status.startup_warning, None);
+}

@@ -68,6 +68,9 @@ pub struct FeetechArmDriver<T: Transport> {
     /// EEPROM limit snapshot consumed by every goal/enable egress.
     pub(super) feetech_limits: [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF],
     pub(super) feetech_startup_probe_complete: bool,
+    /// Present-position steps from the previous startup survey; a speed-register reading
+    /// counts as motion only when the position also changed since that survey.
+    pub(super) feetech_probe_prev_steps: [Option<i32>; crate::rt_core::mailbox::MAX_DOF],
     pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
@@ -171,6 +174,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             feetech_qualification: false,
             feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
             feetech_startup_probe_complete: false,
+            feetech_probe_prev_steps: [None; crate::rt_core::mailbox::MAX_DOF],
             feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
