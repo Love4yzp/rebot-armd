@@ -157,7 +157,7 @@ I18N.en = {
   'en.sub_reset': 'Then hold to enable', 'en.sub_off': 'Hold 0.6 s: park and turn torque off',
   'en.park_off': 'Park and turn torque off', 'en.park_off.sub': 'Hold 0.6 s: move to the rest pose, then torque off', 'toast.reset_holding': 'Reset done; the motors still hold the arm. Hold Enable to resume, or hold "Park and turn torque off"',
   'en.torque_off': 'Turn torque off', 'en.torque_off.sub': 'At rest pose only · fault/E-stop latch stays active',
-  'en.torque_off.would_drop': 'Torque stays on: {joint} is at {pos} rad (rest {rest}); the arm would drop. Clear the fault and park, or cut power.',
+  'en.torque_off.would_drop': 'Torque stays on: {joint} is {dev} rad from the resting pose (limit {limit} rad; at {pos} rad, rest {rest} rad); the arm would drop. Clear the fault and park, or cut power.',
   'en.torque_off.would_drop_stale': 'Torque stays on: feedback is missing or older than 100 ms, so the rest pose cannot be verified; the arm would drop. Wait for fresh feedback, clear the fault and park, or cut power.',
   'en.torque_off.no_rest_pose': 'Torque stays on: profile has no calibrated resting_pose configured; the arm would drop. Clear the fault and park, or cut power.',
   'toast.torque_off_stopped': 'Torque turned off; fault/E-stop latch remains active until cleared',

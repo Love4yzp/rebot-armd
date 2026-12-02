@@ -196,6 +196,7 @@ impl StoppedTorqueOffRefusal {
                 joint: None,
                 position: None,
                 rest: None,
+                tolerance: None,
                 reason,
                 message: "Torque stays on: profile has no calibrated resting_pose configured; the arm would drop. Clear the fault and park, or cut power.".into(),
             },
@@ -203,6 +204,7 @@ impl StoppedTorqueOffRefusal {
                 joint: None,
                 position: None,
                 rest: None,
+                tolerance: None,
                 reason,
                 message: "Torque stays on: feedback is missing or older than 100 ms, so the rest pose cannot be verified; the arm would drop. Wait for fresh feedback, clear the fault and park, or cut power.".into(),
             },
@@ -213,13 +215,15 @@ impl StoppedTorqueOffRefusal {
                 tolerance,
             } => {
                 let joint = name_of(joint_index);
+                let deviation = (position - rest).abs();
                 let message = format!(
-                    "Torque stays on: {joint} is at {position:.3} rad (rest {rest:.3} rad, tolerance {tolerance:.3} rad); the arm would drop. Clear the fault and park, or cut power."
+                    "Torque stays on: {joint} is {deviation:.3} rad from the resting pose (limit {tolerance:.3} rad; at {position:.3} rad, rest {rest:.3} rad); the arm would drop. Clear the fault and park, or cut power."
                 );
                 SafetyError::TorqueOffWouldDrop {
                     joint: Some(joint),
                     position: Some(position),
                     rest: Some(rest),
+                    tolerance: Some(tolerance),
                     reason,
                     message,
                 }
@@ -228,6 +232,7 @@ impl StoppedTorqueOffRefusal {
                 joint: None,
                 position: None,
                 rest: None,
+                tolerance: None,
                 reason,
                 message: format!(
                     "Torque stays on: total arm deviation {total:.3} rad exceeds resting_pose max_total_deviation {max_total:.3} rad; the arm would drop. Clear the fault and park, or cut power."
@@ -243,6 +248,7 @@ impl StoppedTorqueOffRefusal {
                     joint: Some(joint.clone()),
                     position: None,
                     rest: None,
+                    tolerance: None,
                     reason,
                     message: format!(
                         "Torque stays on: {joint} velocity {velocity:.4} rad/s exceeds resting_pose limit {max_velocity:.4} rad/s; the arm would drop. Wait until stationary, clear the fault and park, or cut power."
@@ -259,6 +265,7 @@ impl StoppedTorqueOffRefusal {
                     joint: Some(joint.clone()),
                     position: None,
                     rest: None,
+                    tolerance: None,
                     reason,
                     message: format!(
                         "Torque stays on: {joint} support torque {torque:.3} N·m exceeds resting_pose limit {max_torque:.3} N·m; the arm would drop. Clear the fault and park, or cut power."
@@ -275,6 +282,7 @@ impl StoppedTorqueOffRefusal {
                     joint: Some(joint.clone()),
                     position: None,
                     rest: None,
+                    tolerance: None,
                     reason,
                     message: format!(
                         "Torque stays on: {joint} support load {load:.3} exceeds resting_pose limit {max_load:.3}; the arm would drop. Clear the fault and park, or cut power."
@@ -285,6 +293,7 @@ impl StoppedTorqueOffRefusal {
                 joint: None,
                 position: None,
                 rest: None,
+                tolerance: None,
                 reason,
                 message: format!(
                     "Torque stays on: driver lacks required resting_pose telemetry capability ({cap}); the arm would drop. Clear the fault and park, or cut power."
