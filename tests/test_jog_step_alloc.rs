@@ -103,10 +103,15 @@ fn observation_model_rev_is_alloc_free() {
     inner.prewarm_observation_slots();
     inner.fill_observation(0.0, &mut obs); // warm the vectors
     let want = inner.core.hub().kin_model().observation_rev().unwrap();
+    let wire = serde_json::Value::String(want.as_str().to_string());
+    let bad = serde_json::Value::String("0000000000000abc-07-0123abcd".into());
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
     for i in 0..100 {
         inner.fill_observation(f64::from(i) * 0.02, &mut obs);
+        // WS ingress token parsing (servo.rs -> servo_model_generation)
+        assert_eq!(inner.core.hub().kin_model().servo_model_generation(Some(&wire)), Ok(1));
+        assert_eq!(inner.core.hub().kin_model().servo_model_generation(Some(&bad)), Err("invalid_model_rev"));
     }
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "the observation fill allocated");
