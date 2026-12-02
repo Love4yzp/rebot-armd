@@ -92,7 +92,7 @@ impl SupervisorInner {
         let old = std::mem::replace(&mut self.joint_zero_offsets, offsets.to_vec());
         let changed = old != offsets;
         self.tracking.invalidate();
-        if changed { self.calibration_revision += 1; self.refresh_effective_floor(); }
+        if changed { self.calibration_revision += 1; self.advance_model_generation(); self.refresh_effective_floor(); }
         if let Some(d) = self.driver.as_mut() {
             let dof = self.config.dof;
             #[cfg(not(target_arch = "wasm32"))]

@@ -1601,7 +1601,7 @@ pub enum ConfigReply {
     ModeSwitchStarted(Result<u64, ConfigError>),
     ModeSwitchCancelled(Option<crate::motor_mode::ModeSwitchSnapshot>),
     ModeSwitchCleared(bool),
-    IntermediateCalibrationCommitted(Result<(Reservation, u64), ConfigError>),
+    IntermediateCalibrationCommitted(Result<(Reservation, u64, u64), ConfigError>), // (.., calibration rev, model generation)
     OperatorAuthEnforced(bool),
 }
 
@@ -1932,7 +1932,7 @@ pub fn handle_config_exchange(
                 if !core.rt_executor_owned {
                     core.refresh_schema_cache();
                 }
-                Ok((reservation, next_rev))
+                Ok((reservation, next_rev, core.model_generation))
             })();
             if res.is_err() {
                 ex.retired.calibration_file = cal_slot;
@@ -3003,7 +3003,7 @@ fn install_activate_config(
     }
 
     // Infallible zero-alloc, zero-free in-place swap into SupervisorInner.
-    swap_config_candidate_in_place(core, candidate, retired); core.advance_model_generation();
+    swap_config_candidate_in_place(core, candidate, retired);
 
     if durability == Durability::Durable {
         let _ = core.core.config_mut().confirm_durable(&reservation);
@@ -3220,8 +3220,8 @@ fn swap_config_candidate_in_place(
     core: &mut SupervisorInner,
     candidate: ConfigCandidate,
     retired: &mut ConfigRetiredPayloads,
-) {
-    match candidate {
+) { // every activation (commit, FinishReconcile) advances the jog model generation
+    core.advance_model_generation(); match candidate {
         ConfigCandidate::Keepout {
             profile_boxes,
             runtime_boxes,
@@ -6223,7 +6223,7 @@ fn spawn_config_reconcile_retry<FAuth, FPub>(
                     }
                     if let Some(update_pub) = update_pub_opt.take() {
                         sup.published_config_hub().update(|cfg| {
-                            cfg.workspace_revision = activated.workspace_revision;
+                            cfg.workspace_revision = activated.workspace_revision; cfg.model_generation = activated.model_generation;
                             for i in 0..activated.limit_len.min(cfg.config.limits.len()) {
                                 cfg.config.limits[i].min_position = activated.limit_min[i];
                                 cfg.config.limits[i].max_position = activated.limit_max[i];

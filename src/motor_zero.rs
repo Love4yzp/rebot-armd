@@ -2251,10 +2251,10 @@ pub(crate) async fn run_motor_executor_with_guard(
                                     )
                                     .await
                                 {
-                                    Ok(ConfigReply::IntermediateCalibrationCommitted(Ok((new_r, new_rev)))) => {
+                                    Ok(ConfigReply::IntermediateCalibrationCommitted(Ok((new_r, new_rev, new_gen)))) => {
                                         sup_w.published_config_hub().update(|cfg| {
                                             cfg.calibration = pub_c;
-                                            cfg.calibration_revision = new_rev;
+                                            cfg.calibration_revision = new_rev; cfg.model_generation = new_gen;
                                         });
                                         if let Some(cfg) = sup_w.published_config_hub().latest() {
                                             sup_w.hub().update_service_identity_from_config(&cfg);

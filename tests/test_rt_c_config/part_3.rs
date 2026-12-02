@@ -1004,6 +1004,7 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     });
 
     let pub0 = rig.sup.published_config().await.unwrap();
+    let kin = std::sync::Arc::clone(rig.sup.hub().kin_model());
     let (plan, pb, rb, eb) = keepout_plan(
         &rig,
         &pub0,
@@ -1041,6 +1042,8 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     );
     let pub_during = rig.sup.published_config().await.unwrap();
     assert_eq!(pub_during.keepout.revision, 1, "old policy must stay active before dir fsync succeeds");
+    // the jog model generation before the reconciled activation (wasm-jog-spec 2)
+    let gen_before_reconcile = kin.owner_generation();
 
     // Wait for bounded retry #3 (4th total dir-fsync call) to succeed and lift the inhibit.
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1062,6 +1065,15 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     );
     let pub_after = rig.sup.published_config().await.unwrap();
     assert_eq!(pub_after.keepout.revision, 2, "reconciled keepout revision must activate");
+    // FinishReconcile activated the candidate: the owner generation advanced, so a frame
+    // tagged with the pre-reconcile generation is MODEL_STALE at consumption
+    assert!(
+        kin.owner_generation() > gen_before_reconcile,
+        "reconciled activation kept jog model generation {gen_before_reconcile}"
+    );
+    assert_eq!(pub_after.model_generation, kin.owner_generation(), "published config carries the owner generation");
+    let stale = format!("{:016x}-{gen_before_reconcile}-00000000", armd::rt_core::broker::BootId::process().0);
+    assert_eq!(kin.servo_model_generation(Some(&serde_json::json!(stale))), Err("model_stale"));
     assert!(
         pub_after
             .keepout
