@@ -1534,10 +1534,9 @@ async fn feetech_torque_off_drooped_wrist_starts_idle_with_off_rest_warning() {
     let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor))).await.0;
     assert_eq!(status.start_state, "disarmed_confirmed");
     assert_eq!(status.effective_owner, "executor");
-    assert_eq!(
-        status.startup_warning.as_deref(),
-        Some("J4 is 2.29 rad from the resting pose; straighten it by hand (torque is off) or use Park after Enable")
-    );
+    let warning = status.startup_warning.as_deref().unwrap_or_default();
+    // The deviation depends on the profile's resting pose; the joint and the recovery text do not.
+    assert!(warning.starts_with("J4 is ") && warning.ends_with(" rad from the resting pose; straighten it by hand (torque is off) or use Park after Enable"), "{warning}");
     let obs = supervisor.observation().await.unwrap();
     assert_eq!(obs.safety_state, crate::safety::SafetyState::Idle);
     assert!(!obs.is_torqued);
