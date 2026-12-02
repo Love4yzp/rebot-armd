@@ -380,7 +380,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             .schedule
             .staged_index()
             .is_some_and(|index| index.is_multiple_of(2));
-        let sent = if self.torque_enable_commanded && !self.rt.pending() && self.relock_mask == 0 {
+        let output_allowed = !self.rt.pending() || (hold && self.rt.shutdown_preserves_hold());
+        let sent = if self.torque_enable_commanded && output_allowed && self.relock_mask == 0 {
             self.rt_scheduled_batch(Some((requested, targets, hold, &mut report)))?
         } else {
             0
@@ -528,7 +529,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt_grouped_verify(&slot, requested, &fence, park)
     }
 
-    fn rt_grouped_verify(
+    pub(super) fn rt_grouped_verify(
         &mut self,
         slot: &Slot,
         requested: u64,
@@ -608,6 +609,35 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    pub(super) fn rt_refresh_shutdown_hold_pose(
+        &mut self,
+        slot: &Slot,
+        mask: u64,
+        fence: &TxFence,
+    ) -> u64 {
+        let mut ids = [0; MAX_DOF];
+        let mut count = 0;
+        for (axis, &id) in self.servo_ids.iter().enumerate() {
+            if mask & (1 << axis) != 0 {
+                ids[count] = id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return 0;
+        }
+        let sources = FenceSources {
+            estop_state: self.estop_state.as_deref(),
+            estop_gate: self.estop_gate.as_ref(),
+            ..FenceSources::default()
+        };
+        let Some(read) = slot.maintenance_read(&mut self.line, &ids[..count], None, &sources, fence) else {
+            return 0;
+        };
+        let (_, positive) = self.rt_scheduled_read(&read, TorqueSampleSource::PoseRead, false, None);
+        if read.complete() { positive } else { 0 }
     }
 
     fn rt_scheduled_batch(

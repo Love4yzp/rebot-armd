@@ -23,7 +23,9 @@ use super::table::REG_GOAL_POSITION;
 const INTAKE_TIME: Duration = Duration::from_micros(500);
 const INTAKE_PROBES: u16 = 4;
 const READ_PROBES: u16 = 17;
-const WRITE_PROBES: u16 = 3;
+// A split echo can use a poll and a bounded read before the final wire
+// settle wait and empty probe. Keep all probes inside the write cutoff.
+const WRITE_PROBES: u16 = 6;
 pub(super) const READ_WINDOW: Duration = Duration::from_millis(15);
 const AUTH_POSITIVE: Duration = Duration::from_micros(9500);
 const AUTH_CLEAN: Duration = Duration::from_millis(10);

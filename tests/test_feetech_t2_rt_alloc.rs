@@ -129,6 +129,9 @@ struct RegisterBus {
     regs: [[u8; 128]; AXES],
     silent_mask: u8,
     ignore_writes_mask: u8,
+    ignore_disable_mask: u8,
+    ignored_disable_pose_delta_steps: u16,
+    silent_after_disable_mask: u8,
     echo: bool,
     bytes: [u8; 256],
     used: usize,
@@ -140,6 +143,7 @@ struct RegisterBus {
     register_writes: u16,
     flushes: u16,
     stop_during_prepare: bool,
+    stop_before_disable: Option<armd::rt_core::urgent::StopRequests>,
     fail_legacy_relock: Option<u8>,
     ignored_relocks: u8,
     relock_attempts: u16,
@@ -170,6 +174,9 @@ impl RegisterBus {
             regs: [[0; 128]; AXES],
             silent_mask: 0,
             ignore_writes_mask: 0,
+            ignore_disable_mask: 0,
+            ignored_disable_pose_delta_steps: 0,
+            silent_after_disable_mask: 0,
             echo,
             bytes: [0; 256],
             used: 0,
@@ -181,6 +188,7 @@ impl RegisterBus {
             register_writes: 0,
             flushes: 0,
             stop_during_prepare: false,
+            stop_before_disable: None,
             fail_legacy_relock: None,
             ignored_relocks: 0,
             relock_attempts: 0,
@@ -243,7 +251,12 @@ impl RegisterBus {
 
     fn read_regs(&mut self, id: u8, reg: u8, count: u8) {
         let axis = usize::from(id - ID);
-        if self.silent_mask & (1 << axis) != 0 {
+        let silent = if self.disables == 0 {
+            self.silent_mask
+        } else {
+            self.silent_mask | self.silent_after_disable_mask
+        };
+        if silent & (1 << axis) != 0 {
             return;
         }
         self.reads += 1;
@@ -297,6 +310,12 @@ impl RegisterBus {
             return;
         }
         let regs = &mut self.regs[axis];
+        if addr == REG_TORQUE_ENABLE && data == [0] && self.ignore_disable_mask & (1 << axis) != 0 {
+            let present = &mut regs[usize::from(REG_PRESENT_POSITION)..][..2];
+            let raw = u16::from_le_bytes(present.try_into().unwrap());
+            present.copy_from_slice(&(raw + self.ignored_disable_pose_delta_steps).to_le_bytes());
+            return;
+        }
         let first = usize::from(addr);
         regs[first..first + data.len()].copy_from_slice(data);
         // A6/B4 observed that GOAL_POSITION writes energize an off servo.
@@ -420,6 +439,11 @@ impl Transport for Bus {
         }
         if std::mem::take(&mut bus.stop_during_prepare) {
             self.abort.store(true, Ordering::SeqCst);
+        }
+        if packet.get(4..6) == Some(&[INST_SYNC_WRITE, REG_TORQUE_ENABLE]) {
+            if let Some(stop) = bus.stop_before_disable.take() {
+                stop.request();
+            }
         }
         if !check() {
             return Err(BoundedIoError::Fenced);

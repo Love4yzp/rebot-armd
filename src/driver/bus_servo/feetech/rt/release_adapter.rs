@@ -54,6 +54,9 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
     }
 
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        if self.scheduled_shutdown_pending() {
+            return Ok(());
+        }
         self.rt_check_scheduled_disable_scope()?;
         if let Some(ctx) = self.rt.transition
             .filter(|job| !matches!(job.phase, Phase::ScheduledRest))
@@ -76,7 +79,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.rt_finalize();
         if let Some(job) = self.rt.transition {
             match job.phase {
-                Phase::ScheduledRest => return Ok(()),
+                Phase::ScheduledRest | Phase::ShutdownRest { .. } | Phase::ShutdownVerify => return Ok(()),
                 Phase::Preseed if self.relock_mask != 0 => {}
                 Phase::Preseed => {
                     let result = self.rt_preseed(job);
@@ -158,6 +161,22 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         } else {
             self.rt_background()
         }
+    }
+
+    fn begin_scheduled_shutdown(&mut self, deadline: Instant, lease_gen: Option<u64>) -> bool {
+        self.rt_begin_shutdown_rest(deadline, lease_gen)
+    }
+
+    fn scheduled_shutdown_pending(&self) -> bool {
+        self.rt.transition.is_some_and(Transition::shutdown_rest)
+    }
+
+    fn cancel_scheduled_shutdown(&mut self) {
+        self.rt_cancel_shutdown_rest();
+    }
+
+    fn service_scheduled_shutdown(&mut self) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_service_shutdown_rest()
     }
 
     fn service_shutdown_disarm_reads(&mut self) -> Result<(), ArmDriverError> {

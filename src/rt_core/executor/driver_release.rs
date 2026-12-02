@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::driver::rt_contract::{ReleaseIo, ReleaseSchedule};
-use crate::driver::{ArmDriver, ArmDriverError};
+use crate::driver::{ArmDriver, ArmDriverError, TorqueOutcome, TorqueProgress};
 use crate::supervisor::{translate_driver_cutoff_conservative, DriverTxCapOutcome};
 use crate::SupervisorInner;
 
@@ -199,7 +199,7 @@ pub(crate) fn end_executor_release(
     deferred_shutdown_can_read: bool,
     control_stop: &AtomicBool,
     now_fn: &mut dyn FnMut() -> Instant,
-) -> Result<Result<(), ArmDriverError>, Box<dyn Any + Send>> {
+) -> Result<Result<bool, ArmDriverError>, Box<dyn Any + Send>> {
     let mut release = core
         .core
         .adapter_release
@@ -213,7 +213,7 @@ pub(crate) fn end_executor_release(
     }));
     let hook = catch_unwind(AssertUnwindSafe(|| {
         if !release.post_output_pending {
-            return Ok(());
+            return Ok(false);
         }
         let ledger = engine.last_release_budget();
         let owner_cap = ledger.and_then(|ledger| {
@@ -226,11 +226,11 @@ pub(crate) fn end_executor_release(
             .as_mut()
             .and_then(|slot| slot.as_exclusive_mut())
         else {
-            return Ok(());
+            return Ok(false);
         };
         if !clean || before.is_err() {
             drv.tx_mut().set_requested_disable_context(None);
-            return service_post_output_on_unwind(drv, &mut release);
+            return service_post_output_on_unwind(drv, &mut release).map(|()| false);
         }
         let cutoff = owner_cap.and_then(|cap| {
             translate_driver_cutoff_conservative(drv, cap, now_fn)
@@ -243,23 +243,43 @@ pub(crate) fn end_executor_release(
             || core.sessions.is_safe_hold_requested()
             || core.internal_fault_lane.is_fenced();
         let estop_latched = core.estop_state.is_latched();
+        let scheduled_shutdown_pending = core.scheduled_shutdown_pending();
         let req_disable_ctx = core.active_requested_disable_context();
         let Some(drv) = core
             .driver
             .as_mut()
             .and_then(|slot| slot.as_exclusive_mut())
         else {
-            return Ok(());
+            return Ok(false);
         };
         let remaining = ledger.map_or((0, 0), |l| (l.rx_remaining(), l.tx_remaining()));
         let mut ctx_guard =
             crate::supervisor::RequestedDisableContextGuard::install(drv, req_disable_ctx);
+        if scheduled_shutdown_pending {
+            if !deferred_shutdown_can_read || !estop_latched || blocked || cutoff.is_none() {
+                release.post_output_pending = false;
+                return Ok(false);
+            }
+            let drv = ctx_guard.driver_mut();
+            stage_post_output_allowance(drv, &release, remaining, cutoff);
+            let rt = drv.rt_ext_mut().expect("adapter release started");
+            release.post_output_pending = false;
+            let progress = rt.service_scheduled_shutdown();
+            if progress.is_err() {
+                rt.cancel_scheduled_shutdown();
+            }
+            drop(ctx_guard);
+            if matches!(progress, Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))) {
+                core.disable_accepted();
+            }
+            return progress.map(|_| false);
+        }
         if deferred_shutdown_can_read && estop_latched && !blocked && cutoff.is_some() {
             let drv = ctx_guard.driver_mut();
             stage_post_output_allowance(drv, &release, remaining, cutoff);
             let rt = drv.rt_ext_mut().expect("adapter release started");
             release.post_output_pending = false;
-            return rt.service_shutdown_disarm_reads();
+            return rt.service_shutdown_disarm_reads().map(|()| true);
         }
         service_post_output(
             ctx_guard.driver_mut(),
@@ -267,6 +287,7 @@ pub(crate) fn end_executor_release(
             remaining,
             cutoff.filter(|_| !blocked && !estop_latched),
         )
+        .map(|()| false)
     }));
 
     let Some(drv) = core

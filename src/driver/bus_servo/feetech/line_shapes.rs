@@ -101,7 +101,7 @@ pub(super) fn validate_tx_packet(class: TxClass, packet: &[u8], expect_reply: bo
             check_ceiling(packet.len(), DEFAULT_BYTE_CEILING)?;
             Ok(ValidatedPacket { total_wire_bytes: packet.len(), exchange: None })
         }
-        TxClass::TorqueOffRequested | TxClass::TorqueOffProtective => {
+        TxClass::TorqueOffRequested | TxClass::TorqueOffProtective | TxClass::TorqueOffShutdownRest => {
             if expect_reply || !is_protective_disable(packet) { return Err(TxRefusal::InvalidShape("FEETECH_INVALID_TX_PACKET")); }
             check_ceiling(packet.len(), DEFAULT_BYTE_CEILING)?;
             Ok(ValidatedPacket { total_wire_bytes: packet.len(), exchange: None })

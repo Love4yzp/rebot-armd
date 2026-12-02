@@ -5,6 +5,8 @@ mod scheduled_authority;
 mod accepted_reference;
 #[cfg(feature = "testing")]
 mod deferred_shutdown;
+#[cfg(feature = "testing")]
+mod torque_off;
 
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;

@@ -90,13 +90,14 @@ pub(super) struct DeferredShutdown {
 #[derive(Clone, Copy)]
 enum ShutdownPhase {
     Admission,
+    RestAdmission,
     Commit { token: u64 },
 }
 
 impl ShutdownPhase {
     fn reserve(self) -> Duration {
         match self {
-            Self::Admission => SHUTDOWN_ADMISSION_RESERVE,
+            Self::Admission | Self::RestAdmission => SHUTDOWN_ADMISSION_RESERVE,
             Self::Commit { .. } => SHUTDOWN_COMMIT_RESERVE,
         }
     }
@@ -553,6 +554,7 @@ impl ControlState {
             && !core.urgent_stop_unapplied()
             && match phase {
                 ShutdownPhase::Admission => !core.shutdown_ready() && !core.shutdown_refused_unknown,
+                ShutdownPhase::RestAdmission => false,
                 ShutdownPhase::Commit { token } => {
                     self.shutdown_committed && core.shutdown_ready() && self.lifecycle.commit_pending(token)
                 }
@@ -562,8 +564,36 @@ impl ControlState {
     pub(super) fn deferred_shutdown_can_read(&self, core: &SupervisorInner) -> bool {
         self.deferred_shutdown.as_ref().is_some_and(|deferred| {
             deferred.stop == ShutdownStopStamp::capture(core)
-                && self.can_wait_for_shutdown_proof(core, deferred.phase)
+                && match deferred.phase {
+                    ShutdownPhase::RestAdmission => core.scheduled_shutdown_pending(),
+                    _ => self.can_wait_for_shutdown_proof(core, deferred.phase),
+                }
         })
+    }
+
+    /// Commit in the release that acquired the final read-only proof. A
+    /// deferred admission still resolves through its normal maintenance path.
+    pub(super) fn complete_deferred_commit_in_tail(
+        &mut self,
+        core: &mut SupervisorInner,
+        engine: &super::ops::ReleaseEngine,
+        now: Instant,
+    ) {
+        let Some(deferred) = &self.deferred_shutdown else { return; };
+        if !matches!(deferred.phase, ShutdownPhase::Commit { .. })
+            || now >= deferred.deadline
+            || !self.deferred_shutdown_can_read(core)
+            || self.control_stop.load(Ordering::Acquire)
+            || engine.has_pending_urgent(core)
+            || core.sessions.is_safe_hold_requested()
+            || core.internal_fault_lane.is_fenced()
+            || !core.cached_disarm_proof_holds()
+        {
+            return;
+        }
+        let deferred = self.deferred_shutdown.take().unwrap();
+        self.resolve_shutdown(core, deferred.req_id, deferred.deadline, deferred.phase, now, Some(&deferred.stop));
+        self.flush_pending_maint_reply(core);
     }
 
     fn resolve_shutdown(
@@ -573,15 +603,22 @@ impl ControlState {
         deadline: Instant,
         phase: ShutdownPhase,
         now: Instant,
+        deferred_stop: Option<&ShutdownStopStamp>,
     ) {
         let probe_deadline = shutdown_probe_deadline(
             deadline,
             match phase {
-                ShutdownPhase::Admission => now,
+                ShutdownPhase::Admission | ShutdownPhase::RestAdmission => now,
                 ShutdownPhase::Commit { .. } => Instant::now(),
             },
         );
         let result = match phase {
+            ShutdownPhase::RestAdmission => {
+                self.shutdown_committed = now < deadline
+                    && core.shutdown_ready()
+                    && core.cached_disarm_proof_holds();
+                MaintenanceResult::ShutdownRequested(self.shutdown_committed)
+            }
             ShutdownPhase::Admission => {
                 let confirmed = core.request_shutdown_until(probe_deadline);
                 self.shutdown_committed = confirmed;
@@ -589,7 +626,19 @@ impl ControlState {
             }
             ShutdownPhase::Commit { token } => {
                 let valid = self.lifecycle.arbitrate_commit_shutdown(token, || {
-                    self.shutdown_committed && core.commit_shutdown_until(probe_deadline)
+                    self.shutdown_committed && match deferred_stop {
+                        Some(stop) => {
+                            let live_now = self.hooks.clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
+                            live_now < deadline
+                                && *stop == ShutdownStopStamp::capture(core)
+                                && !self.control_stop.load(Ordering::Acquire)
+                                && !core.urgent_stop_unapplied()
+                                && !core.sessions.is_safe_hold_requested()
+                                && !core.internal_fault_lane.is_fenced()
+                                && core.commit_shutdown_from_cached_proof()
+                        }
+                        None => core.commit_shutdown_until(probe_deadline),
+                    }
                 });
                 if valid {
                     core.revoke_sessions_on_stop("shutdown");
@@ -626,6 +675,27 @@ impl ControlState {
                 hook();
             }
         }
+        if matches!(phase, ShutdownPhase::Admission)
+            && budget.schedule.is_some()
+            && core.supports_scheduled_feetech()
+            && core.is_torqued
+        {
+            core.estop_state.latch();
+            core.apply_estop_latch_if_needed();
+            core.shutdown_refused_unknown = false;
+            let stop = ShutdownStopStamp::capture(core);
+            let clock = self.hooks.clock.as_ref();
+            let phase = ShutdownPhase::RestAdmission;
+            // Leave a release to publish admission and keep the final shutdown budget.
+            let cutoff = deadline.checked_sub(phase.reserve() + period).unwrap_or(now);
+            if core.begin_scheduled_shutdown(cutoff, &mut || clock.map_or_else(Instant::now, |c| c.now())) {
+                self.deferred_shutdown = Some(DeferredShutdown { req_id: id, deadline, phase, stop });
+            } else {
+                self.shutdown_committed = false;
+                self.pending_maint_reply = Some(MaintReply::without_payload(id, MaintenanceResult::ShutdownRequested(false)));
+            }
+            return;
+        }
         // Scheduled Feetech refreshes torque evidence in the existing idle slots.
         if budget.schedule.is_some()
             && core.supports_scheduled_feetech()
@@ -646,7 +716,7 @@ impl ControlState {
                 return;
             }
         }
-        self.resolve_shutdown(core, id, deadline, phase, ctx.now);
+        self.resolve_shutdown(core, id, deadline, phase, ctx.now, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -664,6 +734,32 @@ impl ControlState {
             return;
         }
         if let Some(deferred) = &self.deferred_shutdown {
+            if matches!(deferred.phase, ShutdownPhase::RestAdmission) {
+                let now = self.hooks.clock.as_ref().map_or_else(Instant::now, |clock| clock.now());
+                let interrupted = deferred.stop != ShutdownStopStamp::capture(core)
+                    || core.urgent_stop_unapplied()
+                    || core.sessions.is_safe_hold_requested()
+                    || core.internal_fault_lane.is_fenced()
+                    || self.control_stop.load(Ordering::Acquire)
+                    || now >= deferred.deadline;
+                let pending = core.scheduled_shutdown_pending();
+                let work_expired = pending
+                    && deferred.deadline.saturating_duration_since(now) <= deferred.phase.reserve() + period;
+                if interrupted || !pending || work_expired {
+                    let deferred = self.deferred_shutdown.take().unwrap();
+                    *maint_req_id = deferred.req_id;
+                    core.cancel_scheduled_shutdown();
+                    if interrupted || work_expired {
+                        self.shutdown_committed = false;
+                        self.pending_maint_reply = Some(MaintReply::without_payload(
+                            deferred.req_id, MaintenanceResult::ShutdownRequested(false),
+                        ));
+                    } else {
+                        self.resolve_shutdown(core, deferred.req_id, deferred.deadline, deferred.phase, now, None);
+                    }
+                }
+                return;
+            }
             if !self.can_wait_for_shutdown_proof(core, deferred.phase)
                 || deferred.stop != ShutdownStopStamp::capture(core)
                 || deferred.deadline.saturating_duration_since(ctx.now) <= deferred.phase.reserve() + period
@@ -671,7 +767,8 @@ impl ControlState {
             {
                 let deferred = self.deferred_shutdown.take().unwrap();
                 *maint_req_id = deferred.req_id;
-                self.resolve_shutdown(core, deferred.req_id, deferred.deadline, deferred.phase, ctx.now);
+                let deferred_stop = matches!(deferred.phase, ShutdownPhase::Commit { .. }).then_some(&deferred.stop);
+                self.resolve_shutdown(core, deferred.req_id, deferred.deadline, deferred.phase, ctx.now, deferred_stop);
             }
             return;
         }
