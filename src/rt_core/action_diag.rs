@@ -229,6 +229,10 @@ pub enum ActionDiagKind {
         count: u32,
         label: ShortLabel<32>,
     },
+    /// Evidence that decided the grasp's live jaw gate (`full_view`, `cross_section`, `scan_view`).
+    WidthSource {
+        source: ShortLabel<16>,
+    },
     Border {
         kind: BorderKind,
         shift_px: Option<[f32; 2]>,
@@ -400,6 +404,7 @@ pub(crate) struct ActionDiagEntry {
     final_offset_px: Option<[f32; 2]>,
     acquire_height_m: Option<f32>,
     label_flip: Option<Box<crate::motion::LabelFlip>>,
+    width_source: Option<Box<str>>,
     align: Option<String>,
     align_turn_rad: Option<f32>,
     tool_tilt_deg: Option<f32>,
@@ -463,6 +468,7 @@ impl ActionDiagEntry {
             final_offset_px: None,
             acquire_height_m: None,
             label_flip: None,
+            width_source: None,
             align: None,
             align_turn_rad: None,
             tool_tilt_deg: None,
@@ -603,6 +609,9 @@ impl ActionDiagEntry {
             }
             ActionDiagKind::LabelFlip { count, label } => {
                 self.label_flip = Some(Box::new(crate::motion::LabelFlip { count, label: label.as_str().to_owned() }));
+            }
+            ActionDiagKind::WidthSource { source } => {
+                self.width_source = Some(source.as_str().into());
             }
             ActionDiagKind::Border { kind, shift_px } => {
                 self.border = Some(kind.as_str().to_owned());
@@ -838,6 +847,9 @@ impl ActionDiagEntry {
         }
         if self.label_flip.is_some() {
             a.label_flip.clone_from(&self.label_flip);
+        }
+        if self.width_source.is_some() {
+            a.width_source.clone_from(&self.width_source);
         }
         if a.align.is_none() {
             a.align = self.align.clone();

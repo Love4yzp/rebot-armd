@@ -3147,6 +3147,10 @@ pub struct ActionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquire_height_m: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub label_flip: Option<Box<LabelFlip>>,
+    /// Grasp: evidence that decided the live jaw gate: `full_view`, `cross_section` (a view cut
+    /// by the image border, measured across the jaws at the TCP) or `scan_view` (the request box
+    /// at the start pose); absent before the gate or without a verified gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub width_source: Option<Box<str>>,
     /// Power-budget time scale of the planned motion (1 = as planned, < 1 slowed to fit);
     /// absent without a power budget or for motions it does not plan (gripper).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3372,6 +3376,7 @@ impl ActionStatus {
         self.final_offset_px = src.final_offset_px;
         self.acquire_height_m = src.acquire_height_m;
         self.label_flip.clone_from(&src.label_flip);
+        self.width_source.clone_from(&src.width_source);
         self.power_scale = src.power_scale;
         self.episode.clone_from(&src.episode);
         self.t_s = src.t_s;
