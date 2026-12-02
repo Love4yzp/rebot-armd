@@ -74,3 +74,28 @@ impl BeginMacroSpec {
         Ok(self)
     }
 }
+
+pub(super) fn set_request_metadata(
+    inner: &mut crate::SupervisorInner,
+    id: u64,
+    spec: &BeginMacroSpec,
+    legacy_task: Option<String>,
+) {
+    let task = (!spec.task.is_empty()).then_some(spec.task);
+    if inner.rt_executor_owned {
+        inner.update_action(id, |action| {
+            action.rt_macro_metadata = crate::motion::InlineMacroMetadata {
+                task,
+                orientation_levelled: spec.orientation_levelled,
+            };
+        });
+    } else {
+        let task = legacy_task.or_else(|| task.map(|label| label.as_str().to_owned()));
+        if task.is_some() || spec.orientation_levelled {
+            inner.update_action(id, |action| {
+                action.task = task;
+                action.orientation = spec.orientation_levelled.then(|| "levelled".into());
+            });
+        }
+    }
+}

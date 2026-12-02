@@ -1754,6 +1754,7 @@ impl StateHub {
     pub fn attach_action_diag(&self, obs: &mut ArmObservation) {
         for action in [&mut obs.action, &mut obs.previous_action].into_iter().flatten() {
             crate::motion::InlinePoseApproach::attach(action);
+            crate::motion::InlineMacroMetadata::attach(action);
         }
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
@@ -1769,6 +1770,7 @@ impl StateHub {
     /// frozen diagnostics onto a committed terminal `ActionStatus`.
     pub fn seal_and_attach_action_diag_to_action(&self, action: &mut crate::motion::ActionStatus) {
         crate::motion::InlinePoseApproach::attach(action);
+        crate::motion::InlineMacroMetadata::attach(action);
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
         }

@@ -4655,17 +4655,7 @@ fn install_begin_macro_committed(
     }
     this.macro_run = Some(run);
     this.set_action_phase(id, "start", 0.0, None, None);
-    if !this.rt_executor_owned {
-        if spec.orientation_levelled {
-            this.update_action(id, |a| a.orientation = Some("levelled".into()));
-        }
-        let task = legacy_task.or_else(|| {
-            (!spec.task.is_empty()).then(|| spec.task.as_str().to_owned())
-        });
-        if let Some(task) = task {
-            this.update_action(id, |a| a.task = Some(task));
-        }
-    }
+    begin_macro::set_request_metadata(this, id, spec, legacy_task);
     id
 }
 
