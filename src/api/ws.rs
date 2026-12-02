@@ -430,7 +430,6 @@ struct QueuedOrdinary {
     value: Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
-    reader_jog_gen: u64,
     jog_reply_tag: Option<servo::JogReplyTag>,
 }
 
@@ -461,12 +460,11 @@ impl OrdinaryQueue {
         value: Value,
         stamp: crate::supervisor::AdmissionStamp,
         received_at: Instant,
-        reader_jog_gen: u64,
         jog_reply_tag: Option<servo::JogReplyTag>,
     ) -> Result<(), Value> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.closed || g.items.len() >= ORDINARY_IN_CAPACITY { return Err(value); }
-        g.items.push_back(QueuedOrdinary { value, stamp, received_at, reader_jog_gen, jog_reply_tag });
+        g.items.push_back(QueuedOrdinary { value, stamp, received_at, jog_reply_tag });
         drop(g);
         self.notify.notify_one();
         Ok(())
@@ -1567,19 +1565,15 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     executor_routing_reject(&value, crate::supervisor::OWNER_TRANSFERRING)
                 };
                 if let Some(mut reply) = reply {
-                    servo::apply_ws_jog_reject_for_frame(
-                        &reader_supervisor, &value, &reader_generation, &reader_client_label,
-                        jog_reply_tag, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused, &mut reply,
-                    );
+                    servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                     reader_writer.try_send_ordinary_control(reply);
                 }
                 continue;
             }
 
-            // Capture AdmissionStamp, jog_gen, and ingress timestamp ONCE in the reader before queuing
+            // Capture AdmissionStamp and ingress timestamp ONCE in the reader before queuing
             // (never re-sampled downstream).
             let received_at = Instant::now();
-            let reader_jog_gen = reader_supervisor.hub().jog_fence().current();
             let stamp = crate::supervisor::AdmissionStamp {
                 stop_gen: reader_supervisor.current_stop_gen(),
                 estop_epoch: value
@@ -1594,7 +1588,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 request_id: crate::supervisor::next_admission_request_id(),
             };
             // Every other frame goes onto the connection's bounded ordinary queue (non-blocking).
-            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at, reader_jog_gen, jog_reply_tag) {
+            if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at, jog_reply_tag) {
                 if let Some(mut reply) = backlog_full_reject(&value) {
                     servo::apply_ws_jog_reject_for_frame(
                         &reader_supervisor, &value, &reader_generation, &reader_client_label,
@@ -1741,7 +1735,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     None => break,
                 }
             };
-            let QueuedOrdinary { value, stamp, received_at, reader_jog_gen, jog_reply_tag } = queued;
+            let QueuedOrdinary { value, stamp, received_at, jog_reply_tag } = queued;
             if worker_reg_rx.borrow().is_none() {
                 let _ = worker_reg_rx.wait_for(|v| v.is_some()).await;
             }
@@ -1763,10 +1757,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if let Some(rid) = value.get("request_id").cloned() {
                     reply["request_id"] = rid;
                 }
-                servo::apply_ws_jog_reject_for_frame(
-                    &recv_supervisor, &value, &recv_generation, &recv_client_label,
-                    jog_reply_tag, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused, &mut reply,
-                );
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }
@@ -1782,10 +1773,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     "type": "servo_reject",
                     "reason": "not_rt_executor",
                 });
-                servo::apply_ws_jog_reject_for_frame(
-                    &recv_supervisor, &value, &recv_generation, &recv_client_label,
-                    jog_reply_tag, crate::rt_core::jog_fence::OffRtAbortClass::IngressRefused, &mut reply,
-                );
+                servo::tag_ws_reject_if_needed(jog_reply_tag, &mut reply);
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }
@@ -1953,7 +1941,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                                     &value,
                                     stamp,
                                     received_at,
-                                    reader_jog_gen,
                                     jog_reply_tag,
                                     recv_conn_id,
                                     &recv_connection,
@@ -2199,9 +2186,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                     }
                 }
-                if let Some(reply) = reject::owner_routing_reject_for_frame(
+                if let Some(reply) = reject::owner_routing_reject(
                     &value, jog_reply_tag, &recv_supervisor, &recv_connection,
-                    &recv_generation, &recv_client_label,
+                    recv_generation.load(Ordering::SeqCst),
                 ) {
                     if !worker_writer.send_ordinary_control(reply).await {
                         break;
@@ -2257,9 +2244,9 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 inner.set_command(command_label);
                 if inner.detached {
                     drop(inner);
-                    if let Some(reply) = reject::owner_routing_reject_for_frame(
+                    if let Some(reply) = reject::owner_routing_reject(
                         &value, jog_reply_tag, &recv_supervisor, &recv_connection,
-                        &recv_generation, &recv_client_label,
+                        recv_generation.load(Ordering::SeqCst),
                     ) {
                         if !worker_writer.send_ordinary_control(reply).await { break; }
                     }

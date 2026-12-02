@@ -360,7 +360,7 @@ impl TargetPort {
         if self.is_servo_closed(lease_gen) {
             return Some(json!({"type":"lease_lost", "generation": lease_gen}));
         }
-        if msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
+        if msg.jog_armed == 0 && msg.calibration_busy { return Some(json!({"type":"servo_reject", "reason":"calibration_busy"})); }
         let Some(sequence) = msg.sequence_id else { return Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})); };
         if stream.last_sequence.is_some_and(|last| { let delta = sequence.wrapping_sub(last); delta == 0 || delta > 1000 }) {
             return Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"}));

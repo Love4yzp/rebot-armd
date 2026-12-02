@@ -404,7 +404,6 @@ pub(super) async fn handle_executor_ws_servo(
     value: &Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
-    reader_jog_gen: u64,
     jog_reply_tag: Option<JogReplyTag>,
     conn_id: u64,
     recv_connection: &str,
@@ -417,12 +416,11 @@ pub(super) async fn handle_executor_ws_servo(
     supervisor: &ArmSupervisor,
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Option<Option<Value>> {
-    let (mut reply_opt, class, lease_authorized) = handle_executor_ws_servo_inner(
+    let (mut reply_opt, abort_class) = handle_executor_ws_servo_inner(
         frame_kind,
         value,
         stamp,
         received_at,
-        reader_jog_gen,
         conn_id,
         recv_connection,
         recv_generation,
@@ -437,16 +435,17 @@ pub(super) async fn handle_executor_ws_servo(
     .await?;
     if let Some(ref mut reply) = reply_opt {
         if reply.get("type").and_then(Value::as_str) != Some("command_ack") {
-            let verified_frame_lease = lease_authorized
-                .then(|| lease::check_local_command_lease(value, recv_generation, recv_client_label))
-                .flatten();
-            apply_ws_jog_reject(
-                supervisor,
-                verified_frame_lease,
-                jog_reply_tag,
-                class,
-                reply,
-            );
+            tag_ws_reject_if_needed(jog_reply_tag, reply);
+            if let (Some(tag), Some(class)) = (jog_reply_tag, abort_class) {
+                if let Some(frame_lease) =
+                    lease::check_local_command_lease(value, recv_generation, recv_client_label)
+                {
+                    let _ = supervisor
+                        .hub()
+                        .jog_fence()
+                        .request_abort(frame_lease, tag.armed, class);
+                }
+            }
         }
     }
     Some(reply_opt)
@@ -458,7 +457,6 @@ async fn handle_executor_ws_servo_inner(
     value: &Value,
     stamp: crate::supervisor::AdmissionStamp,
     received_at: Instant,
-    reader_jog_gen: u64,
     conn_id: u64,
     recv_connection: &str,
     recv_generation: &AtomicU64,
@@ -471,11 +469,11 @@ async fn handle_executor_ws_servo_inner(
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Option<(
     Option<Value>,
-    crate::rt_core::jog_fence::OffRtAbortClass,
-    bool,
+    Option<crate::rt_core::jog_fence::OffRtAbortClass>,
 )> {
     use crate::rt_core::executor::{ServoCommandOutcome, ServoCommandSubmitError};
     use crate::rt_core::jog_fence::OffRtAbortClass;
+    use crate::rt_core::publish::kin_model::KinModelHub;
     use crate::supervisor::targets::ServoMessage;
 
     let is_servo_cmd = frame_kind == FrameKind::Command
@@ -490,16 +488,14 @@ async fn handle_executor_ws_servo_inner(
     if frame_kind == FrameKind::Servo && value.get("generation").and_then(Value::as_u64).is_none() {
         return Some((
             Some(json!({"type":"servo_reject", "reason":"missing_generation"})),
-            OffRtAbortClass::IngressRefused,
-            false,
+            None,
         ));
     }
 
     let Some(handle) = supervisor.executor_handle() else {
         return Some((
             executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
-            OffRtAbortClass::IngressRefused,
-            true,
+            None,
         ));
     };
     let mut snap = match supervisor.latest_executor_snapshot().await {
@@ -507,8 +503,7 @@ async fn handle_executor_ws_servo_inner(
         Err(_) => {
             return Some((
                 executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
-                OffRtAbortClass::IngressRefused,
-                true,
+                None,
             ));
         }
     };
@@ -518,8 +513,10 @@ async fn handle_executor_ws_servo_inner(
         }
     }
 
-    // 2. Lease authority check against local generation, client label, published owner snapshot,
-    //    and off-thread closed-generation fence.
+    // 2. Lease authority check: local socket identity + closed-generation transport fence apply
+    //    to all frames (tagging only, no abort). Jog-tagged streaming frames defer live lease
+    //    expiry/ownership to RT `Authority::admits`; untagged frames keep sampled `owner_matches`.
+    let is_jog_tagged = is_streaming && value.get("jog").is_some();
     let local_generation = recv_generation.load(Ordering::SeqCst);
     let supplied_generation = value.get("generation").and_then(Value::as_u64).unwrap_or(0);
     let label_matches = {
@@ -539,11 +536,11 @@ async fn handle_executor_ws_servo_inner(
                     .as_ref()
                     .is_some_and(|o| o.as_str() == recv_connection)));
     let owner_matches = snap.owner.is_lease_active_at(now) && owner_identity_matches;
-    let authorized = local_generation != 0
+    let local_identity_ok = local_generation != 0
         && supplied_generation == local_generation
         && label_matches
-        && owner_matches
         && !handle.is_servo_closed(local_generation);
+    let authorized = local_identity_ok && (is_jog_tagged || owner_matches);
 
     let req_id_val = value.get("request_id").unwrap_or(&Value::Null);
     if !authorized {
@@ -558,13 +555,14 @@ async fn handle_executor_ws_servo_inner(
                 "reason": snap.owner.lease_loss_reason(recv_connection, local_generation),
             })
         };
-        return Some((Some(reply), OffRtAbortClass::IngressRefused, false));
+        return Some((Some(reply), None));
     }
 
-    // 3. Epoch check (matching legacy `ws.rs:2792`).
+    // 3. Epoch check: syntax error (`epoch_id` missing/non-integer) is frame-intrinsic (aborts);
+    //    jog-tagged frames carry the supplied numeric epoch to RT `Authority::admits`, while
+    //    non-jog frames keep the legacy sampled comparison.
     let epoch = snap.obs.epoch_id;
-    let supplied_epoch = value.get("epoch_id").and_then(Value::as_u64);
-    if supplied_epoch != Some(epoch) {
+    let Some(supplied_epoch) = value.get("epoch_id").and_then(Value::as_u64) else {
         let reply = if is_servo_cmd {
             lease::format_command_epoch_mismatch(req_id_val, epoch)
         } else {
@@ -574,64 +572,57 @@ async fn handle_executor_ws_servo_inner(
                 "safety_state": snap.obs.safety_state,
             })
         };
-        // Missing/non-integer `epoch_id` is frame-intrinsic; a numeric mismatch compares against
-        // sampled `snap.obs.epoch_id`, so never post an off-RT abort from a sampled comparison.
-        return Some((
-            Some(reply),
-            OffRtAbortClass::IngressRefused,
-            supplied_epoch.is_none(),
-        ));
+        return Some((Some(reply), Some(OffRtAbortClass::IngressRefused)));
+    };
+    if !is_jog_tagged && supplied_epoch != epoch {
+        let reply = if is_servo_cmd {
+            lease::format_command_epoch_mismatch(req_id_val, epoch)
+        } else {
+            json!({
+                "type": "epoch_sync",
+                "epoch_id": epoch,
+                "safety_state": snap.obs.safety_state,
+            })
+        };
+        return Some((Some(reply), None));
     }
 
     // Preserve ingress stop generation from reader's `AdmissionStamp` (never re-sample)
     // unless overridden by a validated `jog` header below.
     let mut authority = crate::rt_core::broker::Authority {
         lease_generation: local_generation,
-        epoch,
+        epoch: supplied_epoch,
         stop_generation: stamp.stop_gen,
         config_revision: snap.owner.config_revision,
         parent_generation: 0,
     };
 
-    // Ownership may have moved since the route was selected.
+    // Ownership may have moved since the route was selected (routing refusal: tagging only).
     if (value.get("model_rev").is_some() || value.get("jog").is_some())
         && supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR
     {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "not_rt_executor"})),
-            OffRtAbortClass::IngressRefused,
-            true,
+            None,
         ));
     }
     if is_servo_cmd && (has_body_model_rev(value) || value.get("jog").is_some()) {
         let reason = if has_body_model_rev(value) { "invalid_model_rev" } else { "invalid_jog" };
         return Some((
             Some(json!({"type": "servo_reject", "reason": reason})),
-            OffRtAbortClass::IngressRefused,
-            true,
+            Some(OffRtAbortClass::IngressRefused),
         ));
     }
     if value.get("model_rev").is_some() && value.get("jog").is_none() {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "jog_required"})),
-            OffRtAbortClass::IngressRefused,
-            true,
+            Some(OffRtAbortClass::IngressRefused),
         ));
-    }
-    if value.get("jog").is_some() && supervisor.hub().kin_model().is_feetech_unsupported() {
-        let mut v = crate::supervisor::targets::servo_reject(
-            "JOG_UNSUPPORTED",
-            "WASM jog is not supported on Feetech profiles",
-            epoch,
-        );
-        v["reason"] = json!("jog_unsupported");
-        return Some((Some(v), OffRtAbortClass::IngressRefused, true));
     }
     if value.get("jog").is_some() && value.get("model_rev").is_none() {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "invalid_jog"})),
-            OffRtAbortClass::IngressRefused,
-            true,
+            Some(OffRtAbortClass::IngressRefused),
         ));
     }
     let strict_jog = match parse_jog_tag_strict(value) {
@@ -639,22 +630,20 @@ async fn handle_executor_ws_servo_inner(
         Err(reason) => {
             return Some((
                 Some(json!({"type": "servo_reject", "reason": reason})),
-                OffRtAbortClass::IngressRefused,
-                true,
+                Some(OffRtAbortClass::IngressRefused),
             ));
         }
     };
-    let kin_hash = match supervisor.hub().kin_model().servo_kin_hash(value.get("model_rev")) {
+    let kin_hash = match KinModelHub::parse_servo_kin_hash(value.get("model_rev")) {
         Ok(hash) => hash,
         Err(reason) => {
             return Some((
                 Some(json!({"type":"servo_reject", "reason": reason})),
-                OffRtAbortClass::IngressRefused,
-                true,
+                Some(OffRtAbortClass::IngressRefused),
             ));
         }
     };
-    let (jog_armed, jog_seq, min_live_gen) = if let Some(tag) = strict_jog {
+    let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
         authority.stop_generation = tag.stop_generation;
         if tag.stop_generation > stamp.stop_gen {
             let mut v = crate::supervisor::targets::servo_reject(
@@ -663,40 +652,15 @@ async fn handle_executor_ws_servo_inner(
                 epoch,
             );
             v["reason"] = json!("stopped");
-            // Never post an off-RT abort from a comparison against sampled `stamp.stop_gen`.
-            return Some((Some(v), OffRtAbortClass::IngressRefused, false));
+            // Causal future-stop refusal: tagging only, never posts an off-RT abort.
+            return Some((Some(v), None));
         }
-        let min_live_gen = reader_jog_gen.max(supervisor.hub().jog_fence().current());
-        if tag.armed < min_live_gen {
-            let applied_stop = snap
-                .obs
-                .stop_generation
-                .max(handle.stop_requests().applied());
-            let v = if tag.stop_generation < applied_stop {
-                let mut v = crate::supervisor::targets::servo_reject(
-                    "STOPPED",
-                    "Stopped before motion began",
-                    epoch,
-                );
-                v["reason"] = json!("stopped");
-                v
-            } else {
-                let mut v = crate::supervisor::targets::servo_reject(
-                    "JOG_ENDED",
-                    "Jog gesture has ended",
-                    epoch,
-                );
-                v["reason"] = json!("jog_ended");
-                v
-            };
-            // Stale armed must neither abort the live gesture nor advance shared `sequence_id`.
-            return Some((Some(v), OffRtAbortClass::IngressRefused, false));
-        }
-        (tag.armed, tag.seq, min_live_gen)
+        (tag.armed, tag.seq)
     } else {
-        (0, 0, 0)
+        (0, 0)
     };
-    let allow_seq_advance = strict_jog.is_none() || jog_armed == min_live_gen;
+    let allow_seq_advance =
+        strict_jog.is_none() || jog_armed == supervisor.hub().jog_fence().current();
 
     if is_streaming {
         if streaming_servo.last_sequence() != *last_sequence {
@@ -730,28 +694,28 @@ async fn handle_executor_ws_servo_inner(
                             streaming_servo.sync_from(local_generation, prev_seq);
                         }
                         *last_sequence = streaming_servo.last_sequence();
+                        let mut abort_class = None;
                         if let Some(ref mut reply) = immediate {
-                            if reply.get("type").and_then(Value::as_str) == Some("lease_lost")
-                                && local_generation != 0
-                                && reply.get("reason").is_none()
-                            {
-                                reply["reason"] = json!(snap
-                                    .owner
-                                    .lease_loss_reason(recv_connection, local_generation));
+                            if reply.get("type").and_then(Value::as_str) == Some("lease_lost") {
+                                if local_generation != 0 && reply.get("reason").is_none() {
+                                    reply["reason"] = json!(snap
+                                        .owner
+                                        .lease_loss_reason(recv_connection, local_generation));
+                                }
+                            } else {
+                                abort_class = Some(OffRtAbortClass::SubmitRefused);
                             }
                         }
-                        Some((immediate, OffRtAbortClass::SubmitRefused, true))
+                        Some((immediate, abort_class))
                     }
                     Err(()) => Some((
                         executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
-                        OffRtAbortClass::SubmitRefused,
-                        true,
+                        None,
                     )),
                 }
             }
             Err(api_err) => {
-                // Preserve exact legacy precedence: closed lease -> calibration_busy ->
-                // sequence_id checks (advancing sequence once validated) -> positions error.
+                // Closed-generation transport fence applies to all frames (tagging only).
                 if handle.is_servo_closed(local_generation) {
                     return Some((
                         Some(json!({
@@ -759,22 +723,29 @@ async fn handle_executor_ws_servo_inner(
                             "generation": local_generation,
                             "reason": snap.owner.lease_loss_reason(recv_connection, local_generation),
                         })),
-                        OffRtAbortClass::IngressRefused,
-                        false,
+                        None,
                     ));
                 }
+                // Tagged jog frames bypass sampled calibration_busy and sequence_id on malformed
+                // positions and return the positions parse error directly (frame-intrinsic abort).
+                if strict_jog.is_some() {
+                    return Some((
+                        Some(rejection(api_err, "servo_reject", epoch)),
+                        Some(OffRtAbortClass::IngressRefused),
+                    ));
+                }
+                // Preserve exact legacy precedence for untagged frames: calibration_busy ->
+                // sequence_id checks (advancing sequence once validated) -> positions error.
                 if snap.owner.calibration_busy {
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"calibration_busy"})),
-                        OffRtAbortClass::IngressRefused,
-                        true,
+                        None,
                     ));
                 }
                 let Some(sequence) = seq_opt else {
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"missing_sequence_id"})),
-                        OffRtAbortClass::IngressRefused,
-                        true,
+                        None,
                     ));
                 };
                 if streaming_servo.last_sequence().is_some_and(|last| {
@@ -783,8 +754,7 @@ async fn handle_executor_ws_servo_inner(
                 }) {
                     return Some((
                         Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"})),
-                        OffRtAbortClass::IngressRefused,
-                        true,
+                        None,
                     ));
                 }
                 if allow_seq_advance {
@@ -793,8 +763,7 @@ async fn handle_executor_ws_servo_inner(
                 }
                 Some((
                     Some(rejection(api_err, "servo_reject", epoch)),
-                    OffRtAbortClass::IngressRefused,
-                    true,
+                    None,
                 ))
             }
         }
@@ -807,8 +776,7 @@ async fn handle_executor_ws_servo_inner(
         {
             return Some((
                 Some(lease::format_command_invalid_request_id(req_id_val)),
-                OffRtAbortClass::IngressRefused,
-                true,
+                None,
             ));
         }
         *last_ordinary_request = parsed_request_id;
@@ -824,8 +792,7 @@ async fn handle_executor_ws_servo_inner(
                     ),
                     epoch,
                 )),
-                OffRtAbortClass::IngressRefused,
-                true,
+                None,
             ));
         }
         let body = &value["body"];
@@ -836,8 +803,7 @@ async fn handle_executor_ws_servo_inner(
                     invalid_command(msg),
                     epoch,
                 )),
-                OffRtAbortClass::IngressRefused,
-                true,
+                None,
             ));
         }
         let targets = match positions(body.get("targets")) {
@@ -845,8 +811,7 @@ async fn handle_executor_ws_servo_inner(
             Err(err) => {
                 return Some((
                     Some(lease::format_command_reject_api(req_id_val, err, epoch)),
-                    OffRtAbortClass::IngressRefused,
-                    true,
+                    None,
                 ));
             }
         };
@@ -872,15 +837,13 @@ async fn handle_executor_ws_servo_inner(
                     Some(translate_immediate_submit_to_command_reject(
                         req_id_val, reply, epoch,
                     )),
-                    OffRtAbortClass::SubmitRefused,
-                    true,
+                    None,
                 ));
             }
             Err(ServoCommandSubmitError::Unavailable) => {
                 return Some((
                     executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
-                    OffRtAbortClass::SubmitRefused,
-                    true,
+                    None,
                 ));
             }
         };
@@ -898,8 +861,7 @@ async fn handle_executor_ws_servo_inner(
                         post.obs.is_torqued,
                         post.owner.gravity_comp_active,
                     )),
-                    OffRtAbortClass::SubmitRefused,
-                    false,
+                    None,
                 ));
             }
             ServoCommandOutcome::Applied {
@@ -934,12 +896,11 @@ async fn handle_executor_ws_servo_inner(
             ServoCommandOutcome::Stopped => {
                 return Some((
                     executor_routing_reject(value, crate::supervisor::OWNER_FAILED),
-                    OffRtAbortClass::SubmitRefused,
-                    true,
+                    None,
                 ));
             }
         };
-        Some((Some(reply), OffRtAbortClass::SubmitRefused, true))
+        Some((Some(reply), None))
     }
 }
 
