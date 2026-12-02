@@ -851,5 +851,7 @@ pub unsafe extern "C" fn armd_free_result(ptr: *mut u8, len: usize) {
     }
 }
 
+pub mod jog;
+
 #[cfg(test)]
 mod tests;

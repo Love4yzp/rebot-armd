@@ -305,3 +305,43 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
         eprintln!("wrote {path}; statuses {seen:?}, committed {committed}");
     }
 }
+
+#[test]
+fn abi_slot_handles_reseed_and_staleness() {
+    use armd::wasm_api::jog::{self as abi, IO_FLAGS, IO_Q_RESEED, IO_Q_TARGET, IO_STATUS};
+    let cfg = b601();
+    let r: Value = serde_json::from_str(&abi::init_json("{not json")).unwrap();
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["code"], "INVALID_COMMAND");
+    let body = json!({"snapshot": snapshot(&cfg), "model_rev": "b-1-abcd0123", "build_id": abi::BUILD_ID, "kin_abi": 1});
+    let r: Value = serde_json::from_str(&abi::init_json(&body.to_string())).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["model_rev"], "b-1-abcd0123");
+    assert_eq!(r["build_id"], abi::BUILD_ID);
+    let h = r["handle"].as_u64().unwrap() as u32;
+    let io = unsafe { std::slice::from_raw_parts_mut(abi::io_ptr(h), abi::IO_LEN) };
+    let mut seed = B601_INSPECT;
+    seed[6] = 0.42; // jaw: copied through
+    io[IO_Q_RESEED..IO_Q_RESEED + 8].copy_from_slice(&seed);
+    io[8..16].copy_from_slice(&seed);
+    io[16..24].copy_from_slice(&seed);
+    io[24] = 0.05;
+    io[31] = 0.02;
+    io[32] = 1.0;
+    io[IO_FLAGS] = 1.0;
+    assert_eq!(abi::step(h), status::OK);
+    assert_eq!(io[IO_FLAGS], 0.0, "reseed flag consumed");
+    assert_eq!(io[IO_STATUS], 0.0);
+    assert_eq!(io[IO_Q_TARGET + 6], 0.42);
+    assert_ne!(io[IO_Q_TARGET], seed[0] + 1.0);
+    assert_eq!(abi::commit(h), status::OK);
+    // a second init replaces the slot and invalidates the handle
+    let r2: Value = serde_json::from_str(&abi::init_json(&serde_json::to_string(&snapshot(&cfg)).unwrap())).unwrap();
+    let h2 = r2["handle"].as_u64().unwrap() as u32;
+    assert_ne!(h, h2);
+    assert_eq!(abi::step(h), status::INVALID_HANDLE);
+    assert!(abi::io_ptr(h).is_null());
+    assert_eq!(abi::free(h), status::INVALID_HANDLE);
+    assert_eq!(abi::free(h2), status::OK);
+    assert_eq!(abi::step(h2), status::INVALID_HANDLE);
+}
