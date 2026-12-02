@@ -489,6 +489,7 @@ impl SupervisorInner {
         self.invalidate_changed_motor_settings_targets();
         self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
         self.advance_model_generation();
+        self.recompute_active_kin_hash();
     }
 
     /// Bumps the motion config revision without a kinematic change (the jog model token stays).
@@ -507,6 +508,43 @@ impl SupervisorInner {
         // 24 bits, the width the exposed-token atomic carries (KinModelHub)
         self.model_generation = self.model_generation % 0x00ff_ffff + 1;
         self.core.hub().kin_model().advance(self.model_generation);
+    }
+
+    pub(crate) fn recompute_active_kin_hash(&mut self) {
+        self.active_kin_hash = self.kin_content_hash();
+        if self.rt_executor_owned {
+            self.core.hub().kin_model().publish_active_kin_hash(self.active_kin_hash);
+        }
+    }
+
+    fn kin_content_hash(&self) -> u64 {
+        crate::jog::content_hash::kin_content_hash(
+            &self.config,
+            &self.keepout,
+            &self.joint_zero_offsets,
+            self.jog_served_period_bits,
+            self.core.hub().kin_model().boot(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_active_kin_hash(&self) {
+        assert_eq!(self.active_kin_hash, self.kin_content_hash());
+    }
+
+    /// The release's schedule has already passed the driver and tracking gates.
+    pub(crate) fn update_jog_served_period(&mut self, scheduled: bool) {
+        let period = if scheduled {
+            super::tick::reference::accepted_step::SERVED_INTERVAL
+        } else {
+            1.0 / f64::from(self.config.control_frequency_hz.max(1))
+        };
+        let bits = period.to_bits();
+        if bits != self.jog_served_period_bits {
+            self.jog_served_period_bits = bits;
+            self.core.hub().kin_model().set_live_served_period(period);
+            self.recompute_active_kin_hash();
+        }
     }
 
     pub fn park_continuation(&self) -> Option<ParkContinuation> { self.park_continuation }

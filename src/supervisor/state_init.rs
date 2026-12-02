@@ -16,6 +16,7 @@ impl SupervisorInner {
                 .validate_runtime_narrowed()
                 .expect("Invalid ArmConfig: invariant violation");
         }
+        crate::jog::content_hash::prepare_jog_bulk_digest(&mut config);
         let dof = config.dof;
         let collision_policy = config.collision.unwrap_or_default();
         // power planning: build the dynamics chain now (the built-in model parses the embedded
@@ -152,6 +153,8 @@ impl SupervisorInner {
             servo_target_spare: Vec::with_capacity(crate::rt_core::mailbox::MAX_DOF.max(dof)),
             servo_target_model_gen: 0,
             model_generation: 1,
+            active_kin_hash: 0,
+            jog_served_period_bits: 0,
             servo_stream_active: false,
             servo_settled_ticks: vec![0; dof],
             servo_lead_stall: vec![None; dof],
@@ -497,6 +500,7 @@ impl SupervisorInner {
         }
         inner.prepare_workspace_eval_bufs();
         inner.prepare_park_release_spare();
+        inner.recompute_active_kin_hash();
         inner.refresh_schema_cache();
         inner
     }

@@ -92,7 +92,11 @@ impl SupervisorInner {
         let old = std::mem::replace(&mut self.joint_zero_offsets, offsets.to_vec());
         let changed = old != offsets;
         self.tracking.invalidate();
-        if changed { self.calibration_revision += 1; self.advance_model_generation(); self.refresh_effective_floor(); }
+        if changed {
+            self.calibration_revision += 1;
+            self.advance_model_generation();
+            self.refresh_effective_floor();
+        }
         if let Some(d) = self.driver.as_mut() {
             let dof = self.config.dof;
             #[cfg(not(target_arch = "wasm32"))]
@@ -103,9 +107,15 @@ impl SupervisorInner {
                     shadow_rt.drain_from_driver(drv);
                     drv.joint_zero_mut().set_joint_zero_offsets(offsets);
                     (0..dof).any(|i| drv.position_limits(i).is_some())
-                })
-                .ok_or_else(|| "driver unavailable".to_string())?;
+                });
+            let Some(has_pos_limits) = has_pos_limits else {
+                self.recompute_active_kin_hash();
+                return Err("driver unavailable".to_string());
+            };
             if has_pos_limits { self.reapply_driver_limits(); }
+        }
+        if changed {
+            self.recompute_active_kin_hash();
         }
         let mut gripper_zero_moved = false;
         for (i, (o, n)) in old.iter().zip(offsets).enumerate() {
@@ -250,12 +260,13 @@ impl SupervisorInner {
     /// Install a camera mount (calibration apply / restore / startup): bumps the workspace
     /// revision when it changes and keeps the grasp setup's tilt in sync with the mount's.
     pub fn set_camera_mount(&mut self, mount: crate::model::CameraMount) {
-        if self.config.camera_mount != mount {
+        let changed = self.config.camera_mount != mount;
+        self.config.camera_mount = mount;
+        if changed {
             self.workspace_revision += 1;
             self.bump_motion_config_revision();
             self.clear_servo_ws_min_depths_rt();
         }
-        self.config.camera_mount = mount;
         let tilt = f64::from(self.config.camera_mount.tilt_deg);
         if let Some(g) = self.config.grasp.as_mut() { g.camera_tilt_deg = tilt; }
         self.refresh_effective_floor();

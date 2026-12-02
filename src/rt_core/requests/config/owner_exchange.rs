@@ -266,6 +266,7 @@ pub fn handle_config_exchange(
                 }
                 core.calibration_revision = next_rev;
                 core.advance_model_generation();
+                core.recompute_active_kin_hash();
                 if !core.rt_executor_owned {
                     core.refresh_schema_cache();
                 }
@@ -285,6 +286,10 @@ pub fn handle_config_exchange(
             ConfigReply::IntermediateCalibrationCommitted(res)
         }
     };
+    #[cfg(test)]
+    if core.rt_executor_owned {
+        core.assert_active_kin_hash();
+    }
     ex.reply = Some(reply);
 }
 

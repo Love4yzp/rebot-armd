@@ -245,6 +245,10 @@ pub struct SupervisorInner {
     /// operation that activates a model-affecting change; servo frames and retained targets of
     /// another generation are refused / released. Mirrored to `KinModelHub` for off-RT readers.
     pub(crate) model_generation: u64,
+    /// Hash of the final owner-local jog model, checked at target intake and before output.
+    pub(crate) active_kin_hash: u64,
+    /// Last selected driver served period (f64 bits, 0 before the first release).
+    pub(crate) jog_served_period_bits: u64,
     /// True while a servo/policy stream owns output, including its braking tail after
     /// `servo_target` is cleared by stop, timeout, or dirty-jump discard.
     pub servo_stream_active: bool,
@@ -1195,6 +1199,9 @@ impl SupervisorInner {
         } else {
             None
         };
+        if !was_step2_poll {
+            self.update_jog_served_period(rx.feetech_schedule.is_some());
+        }
         self.begin_feetech_motion_release(rx.feetech_schedule);
         let invalid_feedback = rx.invalid_feedback;
         let driver_torque_lost = rx.driver_torque_lost;

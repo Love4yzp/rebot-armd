@@ -926,6 +926,8 @@ impl ControlState {
                 MaintenanceResult::ProbeReturned
             }
         };
+        #[cfg(test)]
+        core.assert_active_kin_hash();
         let returned_driver_config_error = core.retired_driver_config_error.take();
         self.pending_maint_reply = Some(MaintReply {
             id: req.id,

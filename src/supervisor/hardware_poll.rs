@@ -100,6 +100,7 @@ impl SupervisorInner {
             budget.schedule = None;
         }
         self.pending_rx_poll.feetech_schedule = budget.schedule;
+        self.update_jog_served_period(budget.schedule.is_some());
         if let Some(d) = self.driver.as_mut() {
             let seq = self.control_release_seq;
             #[cfg(not(target_arch = "wasm32"))]

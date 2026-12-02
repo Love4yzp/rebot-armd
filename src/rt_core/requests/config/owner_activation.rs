@@ -881,6 +881,7 @@ fn swap_config_candidate_in_place(
             }
         }
     }
+    core.recompute_active_kin_hash();
 }
 
 fn install_finish_reconcile(

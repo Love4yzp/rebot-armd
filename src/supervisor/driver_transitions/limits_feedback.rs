@@ -461,19 +461,7 @@ impl SupervisorInner {
     /// Commits validated candidate driver limits in place and retires any previous error string
     /// off-thread (zero heap ops; invoked ONLY after `clear_check` passes).
     pub(crate) fn commit_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) {
-        // the jog model changes only when an effective limit does (a Clear re-commits the same
-        // limits; advancing then would leave the token pending with nothing to publish)
-        let mut changed = false;
-        for i in 0..cand.dof {
-            let l = &self.config.limits[i];
-            changed |= l.min_position.to_bits() != cand.min[i].to_bits() || l.max_position.to_bits() != cand.max[i].to_bits()
-                || l.max_velocity.to_bits() != cand.vel[i].to_bits();
-            self.config.limits[i].min_position = cand.min[i];
-            self.config.limits[i].max_position = cand.max[i];
-            self.config.limits[i].max_velocity = cand.vel[i];
-            self.cached_driver_pos_limits[i] = cand.raw_pos[i];
-        }
-        if changed {
+        if self.install_driver_limits_bounded(cand) {
             self.bump_motion_config_revision();
             // owner-local commit: the worker publishes these limits with the new generation
             let mut lim = [[0.0f32; 3]; crate::rt_core::mailbox::MAX_DOF];
@@ -485,6 +473,19 @@ impl SupervisorInner {
         } else {
             self.bump_motion_config_revision_same_model();
         }
+    }
+
+    fn install_driver_limits_bounded(&mut self, cand: &CandidateDriverLimits) -> bool {
+        let mut changed = false;
+        for i in 0..cand.dof {
+            let l = &self.config.limits[i];
+            changed |= l.min_position.to_bits() != cand.min[i].to_bits() || l.max_position.to_bits() != cand.max[i].to_bits()
+                || l.max_velocity.to_bits() != cand.vel[i].to_bits();
+            self.config.limits[i].min_position = cand.min[i];
+            self.config.limits[i].max_position = cand.max[i];
+            self.config.limits[i].max_velocity = cand.vel[i];
+            self.cached_driver_pos_limits[i] = cand.raw_pos[i];
+        }
         if let Some(prev) = self.driver_config_error.take() {
             if self.retired_driver_config_error.is_none() {
                 self.retired_driver_config_error = Some(prev);
@@ -492,6 +493,7 @@ impl SupervisorInner {
                 self.driver_config_error = Some(prev);
             }
         }
+        changed
     }
 
     /// Pure read-only check of `positions` against either validated candidate limits (if
@@ -551,7 +553,9 @@ impl SupervisorInner {
     pub(crate) fn reapply_driver_limits_bounded(&mut self) -> Option<crate::safety::BoundedText<256>> {
         match self.probe_driver_limits_bounded() {
             Ok(cand) => {
-                self.commit_driver_limits_bounded(&cand);
+                self.install_driver_limits_bounded(&cand);
+                // The enclosing joint-zero activation publishes the final config after all swaps.
+                self.bump_motion_config_revision_same_model();
                 None
             }
             Err(err) => Some(err),

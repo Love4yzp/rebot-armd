@@ -77,6 +77,7 @@ struct Built {
 pub struct KinModelHub {
     boot: u64,
     exposed: AtomicU64,
+    active_kin_hash: AtomicU64,
     /// `f64` bits of the period the live reference path served targets at (0: not seen yet).
     live_period_bits: AtomicU64,
     /// Driver limits the owner committed outside a config commit (a Clear), for the worker to
@@ -141,6 +142,7 @@ impl KinModelHub {
         Self {
             boot,
             exposed: AtomicU64::new(1 << 40),
+            active_kin_hash: AtomicU64::new(0),
             live_period_bits: AtomicU64::new(0),
             limits_pub: std::array::from_fn(|_| AtomicU64::new(0)),
             #[cfg(any(test, feature = "testing"))]
@@ -150,6 +152,16 @@ impl KinModelHub {
             worker: Mutex::new(None),
             worker_checks: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn boot(&self) -> u64 { self.boot }
+
+    pub fn publish_active_kin_hash(&self, hash: u64) {
+        self.active_kin_hash.store(hash, Ordering::Release);
+    }
+
+    pub fn active_kin_hash(&self) -> u64 {
+        self.active_kin_hash.load(Ordering::Acquire)
     }
 
     /// (a) Owner side, RT-safe: generation `generation` (24 bits) is in force, no token until
