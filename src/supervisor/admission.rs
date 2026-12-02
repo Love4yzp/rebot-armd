@@ -1054,7 +1054,7 @@ impl SupervisorInner {
         self.gripper_stall_window.reset();
         self.gripper_force_capped = false;
         self.gripper_force_ticks = 0;
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_contact_detector.reset();
         self.gripper_stream_lease = None;
@@ -1067,7 +1067,7 @@ impl SupervisorInner {
     /// While that state was active and torque is on, J7 holds the measured jaw.
     pub fn end_gripper_stream(&mut self) {
         let active = self.gripper_stream_target.is_some() || self.gripper_stream_contact.is_some();
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_contact_detector.reset();
         self.gripper_stream_lease = None;

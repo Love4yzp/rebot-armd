@@ -234,6 +234,7 @@ impl SupervisorInner {
             gripper_force_trips: 0,
             gripper_motion_hold: None,
             gripper_stream_target: None,
+            gripper_stream_kin_hash: 0,
             gripper_stream_contact: None,
             gripper_stream_contact_detector: crate::motion::GripperContactDetector::default(),
             gripper_stream_lease: None,

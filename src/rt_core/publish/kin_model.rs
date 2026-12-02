@@ -65,6 +65,8 @@ pub struct KinModelHub {
     #[cfg(test)]
     after_first_limit_word: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    before_clear_promotion: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     before_model_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -94,6 +96,8 @@ impl KinModelHub {
             worker_checks: AtomicU64::new(0),
             #[cfg(test)]
             after_first_limit_word: Mutex::new(None),
+            #[cfg(test)]
+            before_clear_promotion: Mutex::new(None),
             #[cfg(test)]
             before_model_install: Mutex::new(None),
         }
@@ -271,9 +275,14 @@ impl KinModelHub {
             let Some(patched) = self.config_with_clear_limits(&base) else {
                 return;
             };
-            if self.content_hash(&patched, live_bits) != hash
-                || !cfgs.replace_if_current(&base, Arc::clone(&patched), is_active)
-            {
+            if self.content_hash(&patched, live_bits) != hash {
+                return;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_clear_promotion.lock().unwrap().take() {
+                hook();
+            }
+            if !cfgs.replace_if_current(&base, Arc::clone(&patched), is_active) {
                 return;
             }
             patched
@@ -422,7 +431,10 @@ impl KinModelHub {
         let g = self.current.read().unwrap_or_else(|e| e.into_inner());
         let active = self.active_kin_hash();
         let rt_executor_owned = owner_is_executor();
-        let matches = rt_executor_owned && active != 0 && active == g.kin_hash;
+        let matches = rt_executor_owned
+            && active != 0
+            && active == g.kin_hash
+            && active == self.active_kin_hash();
         let model = g
             .model
             .as_ref()

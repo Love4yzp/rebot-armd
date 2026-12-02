@@ -387,6 +387,8 @@ pub struct SupervisorInner {
     /// when no stream drives the gripper (no frame for `motion_frame_timeout`, an action or a
     /// whole-arm reference runs, torque changes).
     pub gripper_stream_target: Option<f32>,
+    /// The jaw may keep regulating a stream after the arm reference settles.
+    pub(crate) gripper_stream_kin_hash: u64,
     /// Contact regulator of the stream (`gripper_policy.stream_contact_speed_rad_s`).
     pub gripper_stream_contact: Option<GripperStreamContact>,
     /// Shared net-progress / moving-floor contact detector for the stream contact regulator.

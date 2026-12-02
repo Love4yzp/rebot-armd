@@ -299,12 +299,14 @@ impl SupervisorInner {
 
     /// Replace the runtime setup; `camera_tilt_deg` also sets `camera_mount.tilt_deg`.
     pub fn set_grasp_setup(&mut self, setup: crate::grasp::GraspSetup) {
-        if self.config.camera_mount.tilt_deg != setup.camera_tilt_deg as f32 {
+        let tilt = setup.camera_tilt_deg as f32;
+        let changed = self.config.camera_mount.tilt_deg != tilt;
+        self.config.camera_mount.tilt_deg = tilt;
+        if changed {
             self.workspace_revision += 1;
             self.bump_motion_config_revision();
             self.clear_servo_ws_min_depths_rt();
         }
-        self.config.camera_mount.tilt_deg = setup.camera_tilt_deg as f32;
         self.config.grasp = Some(setup);
     }
 

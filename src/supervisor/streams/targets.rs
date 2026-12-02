@@ -607,9 +607,7 @@ impl SupervisorInner {
             frame.authority.lease_generation,
         );
         let admitted = self.check_admission(stamp).map_err(|e| Refusal::code(safety_code(&e)))?;
-        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch)?;
-        self.servo_target_kin_hash = frame.kin_hash;
-        Ok(())
+        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch, frame.kin_hash)
     }
 
     #[cfg(not(feature = "policy-runtime"))]

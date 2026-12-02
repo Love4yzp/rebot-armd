@@ -42,10 +42,11 @@ fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
     assert_eq!(r.fx.core.servo_target_kin_hash, a);
     r.fx.core.release_servo_target();
     assert_eq!(r.fx.core.servo_target_kin_hash, 0);
-    assert!(r.fx.core.gripper_stream_target.is_none());
+    assert_eq!(r.fx.core.gripper_stream_kin_hash, a);
 
     let plain = TargetFrame { kin_hash: 0, ..tagged };
     assert_eq!(r.consume(&plain), Ok(()));
+    assert_eq!(r.fx.core.gripper_stream_kin_hash, 0);
     r.fx.core.config.servo_max_lead_rad += 0.015625;
     r.fx.core.bump_motion_config_revision();
     r.fx.core.fence_stale_model_target();

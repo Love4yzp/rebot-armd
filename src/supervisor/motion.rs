@@ -283,7 +283,7 @@ impl SupervisorInner {
         self.watchdog_park_pending = None;
         self.retire_motion_payloads();
         self.pending_deferred_done = None;
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_contact_detector.reset();
         self.gripper_stream_lease = None;
@@ -711,7 +711,7 @@ impl SupervisorInner {
                 self.pending_normal_unload = false;
                 self.retire_motion_payloads();
                 self.pending_deferred_done = None;
-                self.gripper_stream_target = None;
+                self.clear_gripper_stream_target();
                 self.gripper_stream_contact = None;
                 self.gripper_stream_contact_detector.reset();
                 self.gripper_stream_lease = None;
@@ -1092,7 +1092,7 @@ impl SupervisorInner {
             self.pending_normal_unload = false;
             self.retire_motion_payloads();
             self.pending_deferred_done = None;
-            self.gripper_stream_target = None;
+            self.clear_gripper_stream_target();
             self.gripper_stream_contact = None;
             self.gripper_stream_contact_detector.reset();
             self.gripper_stream_lease = None;

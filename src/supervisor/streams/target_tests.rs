@@ -824,7 +824,7 @@ fn servo_j7_admitted_stamp_updates_only_when_frame_moves_j7() {
     q_j1_only[0] += 0.05;
     let st1 = crate::supervisor::AdmissionStamp::for_rt_internal(0, ep, g1);
     let ad1 = inner.check_admission(st1).unwrap();
-    SupervisorInner::servo_slice_rt(ad1, &q_j1_only, ep).expect("j1-only frame accepted");
+    SupervisorInner::servo_slice_rt(ad1, &q_j1_only, ep, 0).expect("j1-only frame accepted");
     assert_eq!(
         inner.j7_admitted_stamp, None,
         "servo frame that does not move J7 must not advance j7_admitted_stamp"
@@ -842,7 +842,7 @@ fn servo_j7_admitted_stamp_updates_only_when_frame_moves_j7() {
     };
     let st2 = crate::supervisor::AdmissionStamp::for_rt_internal(0, ep, g1);
     let ad2 = inner.check_admission(st2).unwrap();
-    SupervisorInner::servo_slice_rt(ad2, &q_j7, ep).expect("j7-moving frame accepted");
+    SupervisorInner::servo_slice_rt(ad2, &q_j7, ep, 0).expect("j7-moving frame accepted");
     assert_eq!(
         inner.j7_admitted_stamp,
         Some(crate::driver::PosForceIntentStamp {

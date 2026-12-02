@@ -886,7 +886,7 @@ impl SupervisorInner {
         self.pending_normal_unload = false;
         self.clear_unload_settle();
         self.zero_check_persisting = None;
-        self.gripper_stream_target = None;
+        self.clear_gripper_stream_target();
         self.gripper_stream_contact = None;
         self.gripper_stream_lease = None;
         self.tracking.invalidate();

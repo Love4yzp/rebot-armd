@@ -366,7 +366,7 @@ impl SupervisorInner {
                             self.target_positions[g] = fp;
                         }
                     }
-                    self.gripper_stream_target = None;
+                    self.clear_gripper_stream_target();
                 }
             }
             // the target, copied into the scratch (the stream may replace it meanwhile)
@@ -682,4 +682,55 @@ impl SupervisorInner {
         }
     }
 
+}
+
+#[cfg(test)]
+mod jog_settled_gripper {
+    use super::*;
+
+    #[test]
+    fn settled_tagged_arm_keeps_gripper_regulation_until_model_change() {
+        let mut inner = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+        inner.tick(0.02);
+        let stamp = inner.current_admission_stamp();
+        let admitted = inner.check_admission(stamp).unwrap();
+        SupervisorInner::enable_torque(admitted).unwrap();
+        inner.rt_executor_owned = true;
+        inner.bump_motion_config_revision();
+
+        let g = inner.config.gripper_index().unwrap();
+        let jaw = inner.commanded_positions[g];
+        let gp = inner.config.gripper_policy.as_mut().unwrap();
+        gp.max_close_torque_nm = Some(0.5);
+        let dir = (gp.closed_rad - gp.open_rad).signum();
+        let lease = inner.acquire_lease("jog-settle").unwrap();
+        inner.gripper_stream_lease = Some(lease);
+        inner.gripper_stream_target = Some(jaw + 0.2 * dir);
+        inner.gripper_stalled = true;
+        inner.gripper_force_capped = true;
+        inner.gripper_stall_sign = dir;
+        inner.gripper_cap_ramp = Some(crate::motion::CapRamp::from_trip(0.7, 0.1));
+        inner.last_motion_frame = Instant::now();
+        let positions = inner.commanded_positions.clone();
+        inner.set_servo_target(&positions, inner.active_kin_hash);
+
+        inner.finish_servo_reference();
+        assert!(inner.servo_target.is_none());
+        assert_eq!(inner.servo_target_kin_hash, 0);
+        assert_eq!(inner.gripper_stream_kin_hash, inner.active_kin_hash);
+        assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
+        inner.tick_gripper_stall(0.02);
+        let regulated = inner.commanded_positions[g];
+        assert!((regulated - jaw) * dir > 0.0, "force-cap ramp stopped on settle");
+
+        inner.config.servo_max_lead_rad += 0.015625;
+        inner.bump_motion_config_revision();
+        inner.fence_stale_model_target();
+        assert!(inner.gripper_stream_target.is_none());
+        assert!(inner.gripper_cap_ramp.is_none());
+        assert_eq!(inner.gripper_stream_kin_hash, 0);
+        assert_eq!(inner.target_positions[g], regulated);
+        inner.tick_gripper_stall(0.02);
+        assert_eq!(inner.commanded_positions[g], regulated);
+    }
 }

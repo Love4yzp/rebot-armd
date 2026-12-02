@@ -890,7 +890,7 @@ impl SupervisorInner {
         j7_gate: crate::supervisor::J7PosForceGate,
     ) {
         if j7_gate.stale {
-            self.gripper_stream_target = None;
+            self.clear_gripper_stream_target();
             return;
         }
         if let Some(g_idx) = self.config.gripper_index() {
@@ -986,7 +986,7 @@ impl SupervisorInner {
 
         // 2. Store servo target for tick(dt) to step with actual dt and velocity limits
         copy_into(&mut self.target_positions, targets);
-        self.set_servo_target(targets);
+        self.set_servo_target(targets, 0);
         self.servo_stream_active = true;
         self.servo_settled_ticks.fill(0);
 
@@ -1000,6 +1000,7 @@ impl SupervisorInner {
         admitted: Admitted<'_>,
         targets_in: &[f32],
         epoch_id: u64,
+        kin_hash: u64,
     ) -> Result<(), crate::rt_core::mailbox::Refusal> {
         use crate::rt_core::mailbox::Refusal;
         let prev_j7_stamp = admitted.inner.j7_admitted_stamp;
@@ -1052,7 +1053,7 @@ impl SupervisorInner {
         }
         let _ = this.safety.mark_motion_started();
         copy_into(&mut this.target_positions, targets);
-        this.set_servo_target(targets);
+        this.set_servo_target(targets, kin_hash);
         this.servo_stream_active = true;
         this.servo_settled_ticks.fill(0);
         Ok(())

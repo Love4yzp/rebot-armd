@@ -217,11 +217,29 @@ async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
         q[0] += 0.001;
         (inner.safety.epoch_id(), q, inner.target_positions.clone())
     };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    struct DuplexListener(Option<tokio::io::DuplexStream>);
+    impl axum::serve::Listener for DuplexListener {
+        type Io = tokio::io::DuplexStream;
+        type Addr = ();
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.0.take() {
+                Some(stream) => (stream, ()),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> std::io::Result<Self::Addr> {
+            Ok(())
+        }
+    }
+    let (client, server) = tokio::io::duplex(1 << 18);
     let router = create_router(sup.clone(), OperatorAuth::disabled());
+    let listener = DuplexListener(Some(server));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async("ws://localhost/api/v1/ws", client)
+        .await
+        .unwrap();
     let next = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, kind: &str| -> Value {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -236,7 +254,7 @@ async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
     let generation = next(&mut ws, "lease_granted").await["generation"].as_u64().unwrap();
     for mut msg in [
         json!({ "type":"servo", "sequence_id":1, "positions":q }),
-        json!({ "type":"cartesian_joint_stream", "sequence_id":1, "positions":q }),
+        json!({ "mode":"cartesian_joint_stream", "sequence_id":1, "positions":q }),
         json!({ "sequence_id":1, "positions":q }),
         json!({ "type":"command", "request_id":1, "path":"/api/v1/motion/servo", "body":{ "targets":q } }),
     ] {
@@ -250,6 +268,15 @@ async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
         assert_eq!(inner.target_positions, baseline);
         assert!(inner.servo_target.is_none());
     }
+
+    let misplaced = json!({
+        "type": "command", "request_id": 1, "generation": generation, "epoch_id": epoch,
+        "path": "/api/v1/motion/servo",
+        "body": {"targets": q, "model_rev": "0000000000000001"},
+    });
+    ws.send(Message::Text(misplaced.to_string().into())).await.unwrap();
+    assert_eq!(next(&mut ws, "servo_reject").await["reason"], "not_rt_executor");
+    assert_eq!(sup.inner().read().await.target_positions, baseline);
 
     // Rejections do not consume a sequence number or disable the untagged route.
     let plain = json!({ "type":"servo", "sequence_id":1, "positions":q, "epoch_id":epoch, "generation":generation });
@@ -266,21 +293,42 @@ async fn legacy_ws_token_frames_are_rejected_without_mutating_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn take_back_hashes_legacy_changes_before_exposing_the_model() {
-    let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
-    let old = wait_obs_rev(addr, None, 2000).await;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let _h = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
+    let wait_for_model = async || {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(model) = sup.kin_model() {
+                    break model;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("worker published a model")
+    };
+    let old = wait_for_model().await.model_rev.clone();
     sup.handback_to_legacy(Duration::from_secs(3)).await.unwrap();
+
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+    let request = Request::builder().uri("/api/v1/observation").body(Body::empty()).unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let observation: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(observation["model_rev"].is_null(), "cached legacy observation: {observation}");
+    assert!(sup.kin_model().is_none());
+
     sup.inner().write().await.set_keepout_boxes(vec![armd::model::KeepoutBox {
         name: "legacy-change".into(),
         min_m: [0.3, 0.2, 0.0],
         max_m: [0.4, 0.3, 0.1],
     }]).unwrap();
-
     let _h = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
-    let new = wait_obs_rev(addr, None, 2000).await;
-    assert_ne!(new, old);
-    let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
-    assert_eq!(status, reqwest::StatusCode::OK);
-    assert_eq!(body["model_rev"], new);
-    assert_eq!(body["snapshot"]["keepout"][0]["name"], "legacy-change");
+    let model = wait_for_model().await;
+    assert_ne!(model.model_rev, old);
+    assert_eq!(model.snapshot.keepout[0].name, "legacy-change");
     assert_eq!(sup.hub().kin_model().servo_kin_hash(Some(&serde_json::json!(old))), Err("model_stale"));
 }

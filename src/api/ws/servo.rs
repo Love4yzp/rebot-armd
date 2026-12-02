@@ -51,8 +51,15 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
 
 /// Legacy has no authority to use a WASM jog model. Handle this before owner dispatch.
 pub(super) fn has_legacy_model_rev(entry: Option<&DispatchEntry>, value: &Value) -> bool {
-    entry.is_some_and(|e| e.executor_route == ExecutorWsRoute::Servo)
-        && value.get("model_rev").is_some()
+    entry.is_some_and(|e| {
+        e.executor_route == ExecutorWsRoute::Servo
+            && (value.get("model_rev").is_some()
+                || (e.key.path == Some("/api/v1/motion/servo") && has_body_model_rev(value)))
+    })
+}
+
+fn has_body_model_rev(value: &Value) -> bool {
+    value.get("body").and_then(|body| body.get("model_rev")).is_some()
 }
 
 fn dispatch_servo_frame(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
@@ -393,6 +400,9 @@ pub(super) async fn handle_executor_ws_servo(
     if value.get("model_rev").is_some() && supervisor.owner_mode() != crate::supervisor::OWNER_EXECUTOR {
         return Some(Some(json!({"type": "servo_reject", "reason": "not_rt_executor"})));
     }
+    if is_servo_cmd && has_body_model_rev(value) {
+        return Some(Some(json!({"type": "servo_reject", "reason": "invalid_model_rev"})));
+    }
     let kin_hash = match supervisor.hub().kin_model().servo_kin_hash(value.get("model_rev")) {
         Ok(hash) => hash,
         Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),
@@ -596,7 +606,7 @@ mod legacy_model_rev_tests {
     fn every_legacy_servo_route_rejects_presence_of_the_token() {
         for mut frame in [
             json!({"type": "servo", "positions": []}),
-            json!({"type": "cartesian_joint_stream", "positions": []}),
+            json!({"mode": "cartesian_joint_stream", "positions": []}),
             json!({"positions": []}),
             json!({"type": "command", "path": "/api/v1/motion/servo", "body": {"targets": []}}),
         ] {

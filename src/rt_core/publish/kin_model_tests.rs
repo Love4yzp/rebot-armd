@@ -314,11 +314,15 @@ fn a_torn_clear_read_never_publishes_and_the_next_poll_recovers() {
     let worker = Arc::clone(&rig);
     let jh = std::thread::spawn(move || worker.check());
     pause.recv_timeout(Duration::from_secs(2)).unwrap();
-    let second = rig.clear_limits(|cfg| {
-        let limit = &mut cfg.config.limits[0];
-        (limit.min_position, limit.max_position, limit.max_velocity) = (lo, hi, velocity);
-    });
-    assert_ne!(first, second);
+    // The next Clear writes its side words before committing its active hash.
+    let mut second_config = (*base).clone();
+    let limit = &mut second_config.config.limits[0];
+    (limit.min_position, limit.max_position, limit.max_velocity) = (lo, hi, velocity);
+    let limits: Vec<_> = second_config.config.limits.iter()
+        .map(|l| [l.min_position, l.max_position, l.max_velocity])
+        .collect();
+    rig.kin.request_limits_publication(&limits);
+    assert_eq!(rig.kin.active_kin_hash(), first);
     resume.send(()).unwrap();
     jh.join().unwrap();
     assert!(
@@ -328,6 +332,8 @@ fn a_torn_clear_read_never_publishes_and_the_next_poll_recovers() {
     assert!(rig.kin.observation_rev().is_none());
     assert!(rig.kin.model_and_capability(|| true).0.is_none());
 
+    let second = rig.activate(&second_config, 0.02);
+    assert_ne!(first, second);
     rig.check();
     let model = rig.assert_model(second);
     assert_eq!(model.snapshot.position_limits[0], [lo, hi]);
@@ -437,4 +443,45 @@ fn hashing_and_token_checks_do_not_wait_for_worker_locks() {
     drop(build);
     read.join().unwrap();
     assert_eq!(observed.unwrap(), (hash, Ok(hash)));
+}
+
+#[test]
+fn a_clear_overlay_cannot_promote_after_handback() {
+    let rig = Arc::new(Rig::new());
+    rig.check();
+    let base = rig.cfgs.latest().unwrap();
+    let hash = rig.clear_limits(|cfg| cfg.config.limits[0].max_position -= 0.1);
+    let weak = Arc::downgrade(&rig);
+    *rig.kin.before_clear_promotion.lock().unwrap() = Some(Box::new(move || {
+        weak.upgrade().unwrap().handback();
+    }));
+    rig.check();
+    assert!(Arc::ptr_eq(&base, &rig.cfgs.latest().unwrap()));
+    assert!(rig.kin.model_and_capability(|| rig.is_executor()).0.is_none());
+
+    rig.kin.publish_active_kin_hash(hash);
+    rig.owner.store(OWNER_EXECUTOR, Ordering::Release);
+    rig.check();
+    assert_eq!(rig.assert_model(hash).snapshot.position_limits[0][1],
+        base.config.limits[0].max_position - 0.1);
+}
+
+#[test]
+fn endpoint_rechecks_content_after_sampling_committed_ownership() {
+    let rig = Rig::new();
+    rig.check();
+    let a = rig.kin.active_kin_hash();
+    let mut changed = (*rig.cfgs.latest().unwrap()).clone();
+    changed.config.tcp_offset[2] += 0.001;
+    let b = rig.kin.content_hash(&changed, 0.02f64.to_bits());
+    assert_ne!(a, b);
+
+    rig.owner.store(crate::supervisor::OWNER_TRANSFERRING, Ordering::Release);
+    let (model, _) = rig.kin.model_and_capability(|| {
+        rig.handback();
+        rig.kin.publish_active_kin_hash(b);
+        rig.owner.store(OWNER_EXECUTOR, Ordering::Release);
+        rig.is_executor()
+    });
+    assert!(model.is_none(), "the endpoint mixed A with B's committed owner");
 }
