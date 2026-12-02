@@ -82,3 +82,14 @@ assert.match(present('en', 'main', { setting_mismatch: bound_mismatch }), /Servo
 assert.match(present('zh', 'main', { setting_mismatch: bound_mismatch }), /舵机 2 的最小角度限位读回 500，应不大于 400/);
 assert.equal(run('presentations.length'), 10);
 console.log('PASS cockpit Feetech qualification notice and EN/ZH refusal ledger');
+
+const mismatch = { ...refusal, code: 'FEETECH_GOAL_MISMATCH' };
+const goal_mismatch = { servo_id: 4, expected: 2114, observed: 0, register: 'goal' };
+run(`LANG = 'en'; lgInject('main', ${JSON.stringify({ ...mismatch, goal_mismatch })})`);
+assert.match(run('presentations.at(-1).text'), /Servo 4 goal reads 0 steps, expected 2114/);
+run(`LANG = 'zh'; lgInject('rest', ${JSON.stringify({ ...mismatch, details: { goal_mismatch } })})`);
+assert.match(run('presentations.at(-1).text'), /舵机 4 的目标位置读回为 0 步，预期为 2114 步/);
+assert.match(run('presentations.at(-1).text'), /已请求保护性断扭/);
+
+assert.match(run(`LANG = 'en'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /Protective torque disable requested/);
+assert.match(run(`LANG = 'zh'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /已请求保护性断扭/);
