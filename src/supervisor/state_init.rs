@@ -681,7 +681,10 @@ impl SupervisorInner {
                 fenced_any = true;
             }
         }
-        let _ = self.jog_gen_now_at(now);
+        let lease = self.active_lease_gen_at(now);
+        let _ = self.jog_gen_now_with_lease(lease);
+        #[cfg(any(test, feature = "testing"))]
+        self.assert_jog_key_synced_with_lease(lease);
         fenced_any
     }
 

@@ -1060,7 +1060,7 @@ pub trait CoreOps {
         _now_fn: &mut dyn FnMut() -> Instant,
     ) {}
     #[cfg(any(test, feature = "testing"))]
-    fn assert_jog_key_synced_at(&self, _now: Instant) {}
+    fn assert_jog_key_synced_rt(&self) {}
 }
 
 /// The protocol code of a delegated error, as a static string without allocating
@@ -2051,8 +2051,8 @@ impl CoreOps for SupervisorInner {
         }
     }
     #[cfg(any(test, feature = "testing"))]
-    fn assert_jog_key_synced_at(&self, now: Instant) {
-        SupervisorInner::assert_jog_key_synced_at(self, now);
+    fn assert_jog_key_synced_rt(&self) {
+        SupervisorInner::assert_jog_key_synced_rt(self);
     }
 }
 
@@ -2454,7 +2454,7 @@ impl ReleaseEngine {
         let stopped = estop || urgent_handoff || stop;
         let consumed_any = stopped || lifecycle || fence;
         #[cfg(any(test, feature = "testing"))]
-        core.assert_jog_key_synced_at(now);
+        core.assert_jog_key_synced_rt();
         (stopped, consumed_any, stop_generation)
     }
 
@@ -2835,7 +2835,7 @@ impl ReleaseEngine {
             self.intake.retire_plan(cp);
         }
         #[cfg(any(test, feature = "testing"))]
-        core.assert_jog_key_synced_at(ctx.now);
+        core.assert_jog_key_synced_rt();
         // 4. Unconditional urgent recheck + consume at most one latest target
         //    Defer reporting `TargetOutcome` until Step 7 (strictly AFTER Step 6 `core.publish`)
         //    so off-thread command waiters always observe the post-motion published snapshot.
@@ -2887,7 +2887,7 @@ impl ReleaseEngine {
             || report.poll.park_wake.is_some();
         let post_out_now = now_fn();
         #[cfg(any(test, feature = "testing"))]
-        core.assert_jog_key_synced_at(post_out_now);
+        core.assert_jog_key_synced_rt();
         report.poll.urgent_wake =
             core.post_output_urgent_wake(transition_active, post_out_now, report.poll.urgent_wake);
         // 6. Publish

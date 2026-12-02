@@ -223,13 +223,19 @@ impl SupervisorInner {
     }
 
     #[cfg(any(test, feature = "testing"))]
-    pub fn assert_jog_key_synced_at(&self, now: Instant) {
-        self.assert_jog_key_synced_with_lease(self.active_lease_gen_at(now));
-    }
-
-    #[cfg(any(test, feature = "testing"))]
-    pub fn assert_jog_key_synced(&self) {
-        self.assert_jog_key_synced_at(Instant::now());
+    pub fn assert_jog_key_synced_rt(&self) {
+        self.assert_jog_key_synced_with_lease(self.jog_rt.seen.lease);
+        if self.jog_rt.seen.lease != 0 {
+            assert!(
+                self.active_lease.as_ref().is_some_and(|a| {
+                    a.generation == self.jog_rt.seen.lease
+                        && a.generation > self.fenced_lease_generation
+                }),
+                "jog_rt.seen.lease ({}) out of sync with RT-owned active_lease / fenced_lease_generation ({})",
+                self.jog_rt.seen.lease,
+                self.fenced_lease_generation,
+            );
+        }
     }
 
     /// End the servo reference and any tagged jaw intent on an abort or supersession.

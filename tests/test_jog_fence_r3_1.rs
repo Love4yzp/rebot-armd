@@ -260,7 +260,7 @@ async fn wait_snap(
 
 /// Item 1 (Blocker 1): A concurrent disconnect injected mid-`publish_at` (via
 /// `PersistTestHooks::before_publish`, executed off-RT on a helper thread while `publish_at`
-/// is in progress) MUST NOT tear the published snapshot or panic `assert_jog_key_synced_at`:
+/// is in progress) MUST NOT tear the published snapshot or panic `assert_jog_key_synced_with_lease`:
 /// every published snapshot must keep `(obs.jog_gen, owner.lease_generation, rt.lease_generation)`
 /// coherent with a single lease sample, and the subsequent release must transition cleanly to
 /// lease `0` with bumped `jog_gen` (`LEASE_CHANGE`).
@@ -561,5 +561,64 @@ async fn non_servo_command_with_top_level_jog_armed_tagged_on_lease_reject() {
         failures.is_empty(),
         "missing/wrong jog tag on non-servo lease rejection:\n{}",
         failures.join("\n")
+    );
+}
+
+/// B1 r4.1 Item 3: The test-build jog-key oracle must compare against the reconciled lease sample
+/// (or RT-owned state only) and never resample live lease expiry or off-RT disconnect atomics,
+/// while still panicking if RT-owned authority (`stop_gen`) diverges without reconciliation.
+#[tokio::test]
+async fn jog_key_oracle_uses_reconciled_lease_sample_and_catches_unreconciled_stop_gen() {
+    // (a) Lease expiry after reconciliation must not panic `assert_jog_key_synced_with_lease`
+    //     or `assert_jog_key_synced_rt`.
+    {
+        let mut inner = SupervisorInner::new(ArmConfig {
+            lease_timeout_ms: 30,
+            ..ArmConfig::rebot_dm()
+        });
+        inner.register_live_connection(1).expect("register live conn");
+        let lease = inner.acquire_lease(CONN).expect("acquire lease");
+        let _ = inner.publish_at(0.0, 1, false);
+        inner.assert_jog_key_synced_with_lease(lease);
+        inner.assert_jog_key_synced_rt();
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            inner.current_active_lease_gen(),
+            0,
+            "lease must be expired by live clock"
+        );
+        inner.assert_jog_key_synced_with_lease(lease);
+        inner.assert_jog_key_synced_rt();
+    }
+
+    // (b) Off-RT disconnect fence atomic mutated after reconciliation must not panic
+    //     `assert_jog_key_synced_with_lease` or `assert_jog_key_synced_rt`.
+    let sup = ArmSupervisor::new(dm_cfg());
+    let conn = ConnectionHandle::from_ws_id(1).expect("valid ws conn handle");
+    let mut inner = sup.inner().write().await;
+    inner.register_live_connection(conn.id()).expect("register live conn");
+    let lease = inner.acquire_lease(conn.as_str()).expect("acquire lease");
+    let _ = inner.publish_at(0.0, 1, false);
+    inner.assert_jog_key_synced_with_lease(lease);
+    inner.assert_jog_key_synced_rt();
+
+    // Write guard is held, so `fence_ws_connection_immediate` only sets off-RT disconnect
+    // atomics (`atomic_fenced_lease_gen` and `closed_bitset`) without running RT reconciliation.
+    sup.fence_ws_connection_immediate(conn, lease);
+    assert!(sup.atomic_fenced_lease_gen() >= lease);
+    assert_eq!(inner.current_active_lease_gen(), 0);
+    inner.assert_jog_key_synced_with_lease(lease);
+    inner.assert_jog_key_synced_rt();
+
+    // (c) Mutating `stop_gen` without reconciling must still panic `assert_jog_key_synced_rt`.
+    inner.stop_gen.fetch_max(1, Ordering::SeqCst);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        inner.assert_jog_key_synced_rt();
+    }))
+    .is_err();
+    assert!(
+        panicked,
+        "assert_jog_key_synced_rt must panic when stop_gen advances without reconciliation"
     );
 }
