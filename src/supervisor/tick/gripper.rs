@@ -6,9 +6,7 @@ use super::super::*;
 impl SupervisorInner {
     pub(in crate::supervisor) fn tick_gripper_stall(&mut self, dt: f64) {
         if self.active_trajectory.is_some() || self.macro_run.is_some() || self.pending_normal_unload
-            || self.gravity_comp.is_some() || self.last_motion_frame.elapsed() > self.motion_frame_timeout
-            || (self.servo_target_model_gen != 0 && self.servo_target_model_gen != self.model_generation) {
-            // (a stream of another jog model ends here, before the gripper stage advances J7)
+            || self.gravity_comp.is_some() || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
             // stream end: no further advance, the last command stays (it may hold a grip)
             self.gripper_stream_target = None;
         }

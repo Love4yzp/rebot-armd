@@ -375,16 +375,8 @@ impl SupervisorInner {
             let target = &target_buf;
             // Check continuous motion frame timeout:
             // If > 200ms without a new pose frame, clear servo_target to begin controlled smooth deceleration
-            // a model commit releases a target computed with the previous jog model
-            let model_fenced = self.servo_target_model_gen != 0
-                && self.servo_target_model_gen != self.model_generation;
-            if model_fenced || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
+            if self.last_motion_frame.elapsed() > self.motion_frame_timeout {
                 self.release_servo_target();
-                if model_fenced {
-                    // the jaw holds its current command (tick_gripper_stall ended the stream)
-                    self.gripper_stream_target = None;
-                    self.servo_target_model_gen = 0;
-                }
                 self.servo_settled_ticks.fill(0);
                 if self.rt_executor_owned {
                     self.fail_live_policy_from_control_static(
@@ -690,4 +682,21 @@ impl SupervisorInner {
         }
     }
 
+}
+
+impl SupervisorInner {
+    /// The jog model fence, once per tick before any stage reads the servo target: a target
+    /// (arm and gripper) computed with another model generation than the one in force is
+    /// released, the gripper stream target and its contact regulation dropped, so the jaw
+    /// holds its current command and no stale close can latch a hold. RT-safe.
+    pub(crate) fn fence_stale_model_target(&mut self) {
+        if self.servo_target_model_gen == 0 || self.servo_target_model_gen == self.model_generation {
+            return;
+        }
+        self.servo_target_model_gen = 0;
+        self.release_servo_target();
+        self.servo_settled_ticks.fill(0);
+        self.gripper_stream_target = None;
+        self.gripper_stream_contact = None;
+    }
 }

@@ -1440,6 +1440,9 @@ impl SupervisorInner {
         #[cfg(feature = "policy-runtime")]
         self.enforce_policy_deadline_and_auth_rt(now_fn());
 
+        // 0.0c Jog model fence: before the gripper and reference stages read the servo target
+        self.fence_stale_model_target();
+
         // 0.1 Gripper stall protection state machine
         self.tick_gripper_stall(dt);
 

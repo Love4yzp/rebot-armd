@@ -2014,23 +2014,29 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
 fn a_model_fence_also_drops_the_retained_gripper_target() {
     let mut r = rig();
     let g_idx = r.fx.core.config.gripper_index().expect("B601-DM has a gripper");
+    // a force cap: a stale close would latch a hold through the cap regulator
+    if let Some(p) = r.fx.core.config.gripper_policy.as_mut() {
+        p.max_close_torque_nm = Some(0.5);
+    }
     let stream = servo_stream(r.gen);
     let gen = r.fx.core.model_generation;
     let mut f = TargetFrame { model_generation: gen, ..r.raw_frame(stream, r.authority(), 0.0) };
     let jaw0 = r.fx.core.commanded_positions[g_idx];
-    f.q[g_idx] = jaw0 - 0.2; // the stream asks the jaw to move
+    f.q[g_idx] = jaw0 - 0.2; // the stream closes the jaw
     assert_eq!(r.consume(&f), Ok(()));
     assert!(r.fx.core.gripper_stream_target.is_some(), "the frame retained a gripper target");
-    // activation of a new model with publication paused
+    // activation of a new model with publication paused, then the next tick
     r.fx.core.advance_model_generation();
+    let jaw_before = r.fx.core.commanded_positions[g_idx];
     r.fx.step();
     assert!(r.fx.core.gripper_stream_target.is_none(), "gripper target of model {gen} survived the fence");
     assert!(r.target0().is_none());
-    let jaw1 = r.fx.core.commanded_positions[g_idx];
+    assert_eq!(r.fx.core.commanded_positions[g_idx], jaw_before, "the fenced tick moved the jaw");
+    assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none(), "a stale close latched a hold");
     for _ in 0..5 {
         r.fx.step();
     }
-    let jaw2 = r.fx.core.commanded_positions[g_idx];
-    assert!((jaw2 - jaw1).abs() < 1e-6, "the jaw holds its command: {jaw1} -> {jaw2}");
+    assert_eq!(r.fx.core.commanded_positions[g_idx], jaw_before, "the jaw holds its command");
+    assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none());
     assert_eq!(r.consume(&f), Err("MODEL_STALE"));
 }
