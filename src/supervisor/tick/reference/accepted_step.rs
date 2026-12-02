@@ -124,6 +124,7 @@ impl SupervisorInner {
     pub(in crate::supervisor) fn begin_feetech_motion_release(&mut self, schedule: Option<ReleaseSchedule>) {
         if !self.is_torqued || self.torque_transition.is_some() || self.disable_pending || !self.rt_executor_owned {
             self.feetech_motion_baseline = None;
+            self.jog_rt.pending_feetech_gripper_hold = None;
         }
         if schedule.is_some() && self.feetech_motion_baseline.is_none() {
             self.feetech_motion_baseline = Some(MotionBaseline::from_owner(self));
@@ -445,6 +446,7 @@ impl SupervisorInner {
                             accepted.velocities.fill(0.0);
                             accepted.settled_ticks.fill(0);
                         }
+                        self.jog_rt.pending_feetech_gripper_hold = None;
                     }
                     return output;
                 }
@@ -490,6 +492,14 @@ impl SupervisorInner {
                         let n = self.config.dof.min(self.servo_settled_ticks.len());
                         accepted.settled_ticks[..n].copy_from_slice(&self.servo_settled_ticks[..n]);
                         accepted.echo = self.jog_rt.echo;
+                    }
+                    if let Some((g_idx, hold)) = self.jog_rt.pending_feetech_gripper_hold {
+                        let reached = self.scratch.targets.get(g_idx).is_some_and(|t| {
+                            (t.position - hold).abs() <= 1e-4 && t.velocity.unwrap_or(0.0).abs() <= 1e-4
+                        });
+                        if reached || !self.gripper_stalled {
+                            self.jog_rt.pending_feetech_gripper_hold = None;
+                        }
                     }
                 }
             }

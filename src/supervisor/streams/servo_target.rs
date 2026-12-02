@@ -28,6 +28,10 @@ pub(crate) struct JogTargetState {
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
     pub(crate) active_inactivity: Option<(u64, Instant)>,
     pub(crate) echo: Option<crate::model::JogEcho>,
+    /// Deferred scheduled-Feetech gripper hold `(joint_idx, hold_pos)` armed on odd (non-write)
+    /// slots or stepped cleanly on even write slots so `commanded_positions` stays paired with
+    /// the accepted bus write and `jog_echo`.
+    pub(crate) pending_feetech_gripper_hold: Option<(usize, f32)>,
 }
 
 impl Default for JogTargetState {
@@ -45,6 +49,7 @@ impl Default for JogTargetState {
             gripper_armed: 0,
             active_inactivity: None,
             echo: None,
+            pending_feetech_gripper_hold: None,
         }
     }
 }

@@ -781,6 +781,7 @@ impl SupervisorInner {
                 };
                 if reversed {
                     self.gripper_stalled = false;
+                    self.jog_rt.pending_feetech_gripper_hold = None;
                     self.gripper_high_torque_ticks = 0;
                     self.gripper_low_torque_ticks = 0;
                     self.gripper_stall_window.reset();

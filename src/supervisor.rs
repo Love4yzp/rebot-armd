@@ -1451,7 +1451,7 @@ impl SupervisorInner {
         self.fence_tick_targets_rt(fenced_before_intake);
 
         // 0.1 Gripper stall protection state machine
-        self.tick_gripper_stall(dt);
+        self.tick_gripper_stall_for_schedule(dt, rx.feetech_schedule);
 
         // 0.2 Compute gravity torques if gravity compensation is enabled, driver feedback is valid, and measured positions available
         let driver_feedback_ok = self.hardware_feedback_fresh(Duration::from_millis(250));

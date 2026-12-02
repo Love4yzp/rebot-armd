@@ -468,7 +468,13 @@ impl SupervisorInner {
                             let limit = &step_limits[i];
                             let clamped_tgt = tgt.clamp(limit.min_position, limit.max_position);
                             let mut actual_tgt = if Some(i) == gripper_idx && self.gripper_stalled {
-                                self.commanded_positions.get(i).copied().unwrap_or(clamped_tgt)
+                                self.jog_rt
+                                    .pending_feetech_gripper_hold
+                                    .filter(|&(g, _)| g == i)
+                                    .map_or_else(
+                                        || self.commanded_positions.get(i).copied().unwrap_or(clamped_tgt),
+                                        |(_, hold)| hold.clamp(limit.min_position, limit.max_position),
+                                    )
                             } else {
                                 clamped_tgt
                             };
@@ -612,10 +618,19 @@ impl SupervisorInner {
             copy_into(&mut next_velocities, &self.commanded_velocities);
             let mut infeasible = None;
             // braking a stream: same limits as streaming (`config.limits`)
+            let gripper_idx = self.config.gripper_index();
             for i in 0..self.config.dof {
+                let target_i = if Some(i) == gripper_idx && self.gripper_stalled {
+                    self.jog_rt
+                        .pending_feetech_gripper_hold
+                        .filter(|&(g, _)| g == i)
+                        .map_or(self.commanded_positions[i], |(_, hold)| hold)
+                } else {
+                    self.commanded_positions[i]
+                };
                 let step = Self::bounded_servo_step_with_jerk(
                     self.commanded_positions[i],
-                    self.commanded_positions[i],
+                    target_i,
                     self.commanded_velocities[i],
                     servo_dt,
                     &self.config.limits[i],

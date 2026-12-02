@@ -4,7 +4,87 @@
 use super::super::*;
 
 impl SupervisorInner {
+    #[cfg(test)]
     pub(in crate::supervisor) fn tick_gripper_stall(&mut self, dt: f64) {
+        self.tick_gripper_stall_for_schedule(dt, None);
+    }
+
+    fn apply_or_defer_gripper_cmd_hold(
+        &mut self,
+        g_idx: usize,
+        hold: f32,
+        zero_vel: bool,
+        update_servo_target: bool,
+        schedule: Option<crate::driver::rt_contract::ReleaseSchedule>,
+    ) {
+        if !hold.is_finite() {
+            return;
+        }
+        let hold = self
+            .config
+            .limits
+            .get(g_idx)
+            .map_or(hold, |lim| hold.clamp(lim.min_position, lim.max_position));
+        if g_idx < self.target_positions.len() {
+            self.target_positions[g_idx] = hold;
+        }
+        if update_servo_target {
+            if let Some(ref mut st) = self.servo_target {
+                if st.len() > g_idx {
+                    st[g_idx] = hold;
+                }
+            }
+        }
+        if let Some(slot) = schedule {
+            let defer_cmd_write = slot.index % 2 != 0;
+            let streaming_step = self.servo_target.is_some()
+                || self.servo_stream_active
+                || self.gripper_stream_target.is_some();
+            if defer_cmd_write || streaming_step {
+                self.jog_rt.pending_feetech_gripper_hold = Some((g_idx, hold));
+                return;
+            }
+        }
+        if g_idx < self.commanded_positions.len() {
+            self.commanded_positions[g_idx] = hold;
+        }
+        if zero_vel && g_idx < self.commanded_velocities.len() {
+            self.commanded_velocities[g_idx] = 0.0;
+        }
+    }
+
+    pub(in crate::supervisor) fn tick_gripper_stall_for_schedule(
+        &mut self,
+        dt: f64,
+        schedule: Option<crate::driver::rt_contract::ReleaseSchedule>,
+    ) {
+        if !self.gripper_stalled {
+            self.jog_rt.pending_feetech_gripper_hold = None;
+        } else if let Some((g_idx, hold)) = self.jog_rt.pending_feetech_gripper_hold {
+            if schedule.is_some_and(|s| s.index % 2 == 0) {
+                if let Some(ref mut st) = self.servo_target {
+                    if st.len() > g_idx {
+                        st[g_idx] = hold;
+                    }
+                }
+                if g_idx < self.target_positions.len() {
+                    self.target_positions[g_idx] = hold;
+                }
+                if self.servo_target.is_none()
+                    && !self.servo_stream_active
+                    && self.gripper_stream_target.is_none()
+                    && self.active_trajectory.is_some()
+                {
+                    if g_idx < self.commanded_positions.len() {
+                        self.commanded_positions[g_idx] = hold;
+                    }
+                    if g_idx < self.commanded_velocities.len() {
+                        self.commanded_velocities[g_idx] = 0.0;
+                    }
+                    self.jog_rt.pending_feetech_gripper_hold = None;
+                }
+            }
+        }
         if self.active_trajectory.is_some() || self.macro_run.is_some() || self.pending_normal_unload
             || self.gravity_comp.is_some() || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
             // stream end: no further advance, the last command stays (it may hold a grip)
@@ -238,12 +318,7 @@ impl SupervisorInner {
                 } else {
                     p_cmd
                 };
-                if g_idx < self.commanded_positions.len() { self.commanded_positions[g_idx] = hold_q; }
-                if g_idx < self.commanded_velocities.len() { self.commanded_velocities[g_idx] = 0.0; }
-                if g_idx < self.target_positions.len() { self.target_positions[g_idx] = hold_q; }
-                if let Some(ref mut st) = self.servo_target {
-                    if st.len() > g_idx { st[g_idx] = hold_q; }
-                }
+                self.apply_or_defer_gripper_cmd_hold(g_idx, hold_q, true, true, schedule);
                 self.gripper_motion_hold = Some((hold_q, close_dir));
                 self.note_motion_limit(MotionLimitReason::GripperForce, Some(g_idx));
             } else if !is_bus_fresh {
@@ -282,12 +357,7 @@ impl SupervisorInner {
                 self.gripper_stall_window.reset();
                 self.gripper_stream_contact_detector.reset();
                 if p_meas.is_finite() {
-                    if g_idx < self.commanded_positions.len() { self.commanded_positions[g_idx] = p_meas; }
-                    if g_idx < self.commanded_velocities.len() { self.commanded_velocities[g_idx] = 0.0; }
-                    if g_idx < self.target_positions.len() { self.target_positions[g_idx] = p_meas; }
-                    if let Some(ref mut st) = self.servo_target {
-                        if st.len() > g_idx { st[g_idx] = p_meas; }
-                    }
+                    self.apply_or_defer_gripper_cmd_hold(g_idx, p_meas, true, true, schedule);
                     if let Some(h) = self.gripper_motion_hold.as_mut() { *h = (p_meas, cap_dir); }
                 }
                 self.note_motion_limit(MotionLimitReason::GripperForce, Some(g_idx));
@@ -323,17 +393,7 @@ impl SupervisorInner {
                 self.gripper_stall_window.reset();
                 self.gripper_stream_contact_detector.reset();
                 if let Some(&hold) = self.measured_positions.get(g_idx) {
-                    if g_idx < self.commanded_positions.len() {
-                        self.commanded_positions[g_idx] = hold;
-                    }
-                    if g_idx < self.target_positions.len() {
-                        self.target_positions[g_idx] = hold;
-                    }
-                    if let Some(ref mut st) = self.servo_target {
-                        if st.len() > g_idx {
-                            st[g_idx] = hold;
-                        }
-                    }
+                    self.apply_or_defer_gripper_cmd_hold(g_idx, hold, false, true, schedule);
                 }
             } else if !self.gripper_stalled && !gripper_hw_overload {
                 let active_gripper_motion = self.active_trajectory.as_ref().and_then(|a| match &a.reference {
@@ -408,13 +468,7 @@ impl SupervisorInner {
                     self.gripper_stall_sign = if dir >= 0.0 { 1.0 } else { -1.0 };
                     self.gripper_low_torque_ticks = 0;
                     if let Some(&hold) = self.measured_positions.get(g_idx) {
-                        if g_idx < self.commanded_positions.len() { self.commanded_positions[g_idx] = hold; }
-                        if g_idx < self.target_positions.len() { self.target_positions[g_idx] = hold; }
-                        if let Some(ref mut st) = self.servo_target {
-                            if st.len() > g_idx {
-                                st[g_idx] = hold;
-                            }
-                        }
+                        self.apply_or_defer_gripper_cmd_hold(g_idx, hold, false, true, schedule);
                     }
                 }
             } else if self.gripper_stalled && self.gripper_force_capped && self.gripper_stream_target.is_some() {
@@ -439,9 +493,7 @@ impl SupervisorInner {
                             if p_meas.is_finite() && (next - p_meas) * close_dir > lead { next = p_meas + close_dir * lead; }
                         }
                         if let Some(lim) = self.config.limits.get(g_idx) { next = next.clamp(lim.min_position, lim.max_position); }
-                        if g_idx < self.commanded_positions.len() { self.commanded_positions[g_idx] = next; }
-                        if g_idx < self.commanded_velocities.len() { self.commanded_velocities[g_idx] = 0.0; }
-                        if g_idx < self.target_positions.len() { self.target_positions[g_idx] = next; }
+                        self.apply_or_defer_gripper_cmd_hold(g_idx, next, true, false, schedule);
                         if let Some(h) = self.gripper_motion_hold.as_mut() { h.0 = next; }
                     }
                 }
@@ -457,6 +509,7 @@ impl SupervisorInner {
                     self.gripper_low_torque_ticks += 1;
                     if self.gripper_low_torque_ticks >= 6 {
                         self.gripper_stalled = false;
+                        self.jog_rt.pending_feetech_gripper_hold = None;
                         self.gripper_low_torque_ticks = 0;
                     }
                 } else {
