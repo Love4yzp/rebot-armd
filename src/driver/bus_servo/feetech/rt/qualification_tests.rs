@@ -1491,7 +1491,7 @@ mod goal_failure_tests;
 
 /// SO-ARM101 profile pose in raw steps (zero 2048), J4 drooped to -1.786 rad.
 fn drooped_wrist_bus() -> QualificationBus {
-    let rest = [0.0f32, -1.65, 1.55, 0.5, 0.0, 0.0];
+    let rest = [0.0f32, -1.94, 1.66, 0.12, 0.0, 0.0]; // profiles/so_arm101.json resting_pose
     let mut present = [2048u16; 6];
     for (raw, q) in present.iter_mut().zip(rest) {
         *raw = (2048.0 + q / (std::f32::consts::TAU / 4096.0)).round() as u16;
