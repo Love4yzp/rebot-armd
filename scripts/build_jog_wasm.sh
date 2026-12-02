@@ -5,7 +5,8 @@
 #
 #   scripts/build_jog_wasm.sh [OUT]      default OUT: target/jog-wasm/armd_jog.wasm
 #
-# wasm-opt (binaryen) shrinks the module when it is on PATH; the build is the same without it.
+# One build path, no optional post-processing: CI and build_deb.sh produce the same bytes
+# from the same tree and toolchain. Set ARMD_JOG_WASM_SHA256 to require a known artifact.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$root/target/jog-wasm/armd_jog.wasm}"
@@ -17,9 +18,10 @@ CARGO_TARGET_DIR="$root/target/jog-wasm/cargo" \
   cargo rustc --manifest-path "$root/Cargo.toml" --locked --lib --release \
   --target wasm32-unknown-unknown --no-default-features --crate-type cdylib
 src="$root/target/jog-wasm/cargo/wasm32-unknown-unknown/release/armd.wasm"
-if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -Oz --strip-debug "$src" -o "$out"
-else
-  cp "$src" "$out"
+cp "$src" "$out"
+sha="$(sha256sum "$out" | cut -d' ' -f1)"
+if [ -n "${ARMD_JOG_WASM_SHA256:-}" ] && [ "$sha" != "$ARMD_JOG_WASM_SHA256" ]; then
+  echo "jog wasm: sha256 $sha differs from ARMD_JOG_WASM_SHA256 $ARMD_JOG_WASM_SHA256" >&2
+  exit 1
 fi
 echo "jog wasm: $out $(wc -c <"$out") bytes sha256 $(sha256sum "$out" | cut -d' ' -f1)"

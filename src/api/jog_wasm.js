@@ -15,12 +15,20 @@
   const enc = new TextEncoder();
   const dec = new TextDecoder();
 
+  // One wrapper per instance: the module has one model slot, so two wrappers would hold views
+  // into storage the other one frees.
+  const wrappers = new WeakMap();
+
   class JogWasm {
     constructor(instance) {
+      const existing = wrappers.get(instance.exports);
+      if (existing) return existing;
+      wrappers.set(instance.exports, this);
       this.x = instance.exports;
       this.handle = 0;
       this._io = null;
       this._ioBuf = null;
+      this._ioPtr = 0;
       if (this.x.armd_jog_abi() !== KIN_ABI) throw new Error(`kin_abi ${this.x.armd_jog_abi()} != ${KIN_ABI}`);
     }
 
@@ -59,11 +67,12 @@
       return r;
     }
 
-    /** The IO block; rebuilt when memory grew. */
+    /** The IO block of the current slot; rebuilt when the slot or the memory changed. */
     io() {
-      if (!this._io || this._ioBuf !== this.x.memory.buffer) {
-        const p = this.x.armd_jog_io(this.handle);
-        if (!p) throw new Error('INVALID_HANDLE');
+      const p = this.x.armd_jog_io(this.handle);
+      if (!p) { this._io = null; throw new Error('INVALID_HANDLE'); }
+      if (!this._io || this._ioPtr !== p || this._ioBuf !== this.x.memory.buffer) {
+        this._ioPtr = p;
         this._ioBuf = this.x.memory.buffer;
         this._io = new Float64Array(this._ioBuf, p, IO.LEN);
       }

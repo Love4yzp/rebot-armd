@@ -52,6 +52,7 @@ jobs:
         run: scripts/build_jog_wasm.sh "$PWD/target/jog-wasm/armd_jog.wasm"
       - name: Native vectors and served bytes
         run: |
+          set -euo pipefail
           export ARMD_JOG_WASM="$PWD/target/jog-wasm/armd_jog.wasm"
           ARMD_JOG_VECTORS_OUT="$PWD/target/jog-wasm/vectors.json" \
             cargo test --locked --features testing --test test_jog parity -- --exact parity_vectors_are_deterministic_and_exercise_statuses
@@ -59,9 +60,15 @@ jobs:
             cargo test --locked --features testing --test api jog_wasm_route
       - name: Parity replay in WASM
         run: |
+          set -euo pipefail
           node scripts/jog_wasm_parity.mjs target/jog-wasm/armd_jog.wasm target/jog-wasm/vectors.json target/jog-wasm/served.wasm | tee target/jog-wasm/parity.json
           echo "jog wasm: $(wc -c < target/jog-wasm/armd_jog.wasm) bytes, gzip $(gzip -9c target/jog-wasm/armd_jog.wasm | wc -c) bytes" >> "$GITHUB_STEP_SUMMARY"
           cat target/jog-wasm/parity.json >> "$GITHUB_STEP_SUMMARY"
+          echo "sha256 $(sha256sum target/jog-wasm/armd_jog.wasm | cut -d' ' -f1) (pin a deb build with ARMD_JOG_WASM_SHA256)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: armd-jog-wasm
+          path: target/jog-wasm/armd_jog.wasm
 
   web:
     # Self-tests of the web cockpit (src/api/index.html), run in Node without a browser.

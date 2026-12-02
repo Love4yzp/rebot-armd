@@ -26,7 +26,21 @@ for (const e of ['armd_alloc', 'armd_dealloc', 'armd_free_result', 'armd_call_js
   check(typeof jog.x[e] === 'function', `export ${e}`);
 }
 
-let maxQ = 0, maxTcp = 0, steps = 0, statusMismatch = 0;
+// one wrapper per instance; a re-init invalidates the old handle and the cached view
+check(new JogWasm({ exports: jog.x }) === jog, 'second wrapper on the same instance');
+{
+  const r1 = jog.init(vectors.profiles[0].snapshot);
+  const io1 = jog.io();
+  const h1 = jog.handle;
+  const r2 = jog.init(vectors.profiles[0].snapshot);
+  check(r1.ok && r2.ok && jog.handle !== h1, 're-init issues a new handle');
+  check(jog.x.armd_jog_step(h1) === 5, 'old handle -> INVALID_HANDLE after re-init');
+  const io2 = jog.io();
+  check(io2.byteOffset === jog.x.armd_jog_io(jog.handle) && io1 !== io2, 'view follows the slot');
+  jog.free();
+}
+const angDiff = (a, b) => { const d = Math.abs(a - b) % (2 * Math.PI); return Math.min(d, 2 * Math.PI - d); };
+let maxQ = 0, maxTcp = 0, maxRpy = 0, steps = 0, statusMismatch = 0;
 for (const prof of vectors.profiles) {
   const r = jog.init(prof.snapshot);
   check(r.ok, `${prof.name} init: ${JSON.stringify(r)}`);
@@ -47,6 +61,7 @@ for (const prof of vectors.profiles) {
       if (st !== s.status) { statusMismatch++; check(false, `${prof.name} step ${steps}: status ${st} != ${s.status}`); }
       for (let i = 0; i < prof.arm_dof; i++) maxQ = Math.max(maxQ, Math.abs(out[IO.Q_TARGET + i] - s.q_target[i]));
       for (let i = 0; i < 3; i++) maxTcp = Math.max(maxTcp, Math.abs(out[IO.TCP + i] - s.tcp[i]));
+      for (let i = 3; i < 6; i++) maxRpy = Math.max(maxRpy, angDiff(out[IO.TCP + i], s.tcp[i]));
       check(out[IO.LIMITED] === s.limited, `${prof.name} step ${steps}: limited ${out[IO.LIMITED]} != ${s.limited}`);
       if (s.commit) jog.commit();
     }
@@ -56,6 +71,9 @@ for (const prof of vectors.profiles) {
 check(jog.step() === 5, 'stale handle -> INVALID_HANDLE');
 check(maxQ <= 1e-9, `max |dq| ${maxQ}`);
 check(maxTcp <= 1e-9, `max |dtcp| ${maxTcp}`);
+check(maxRpy <= 1e-9, `max |drpy| ${maxRpy}`);
+const seen = new Set(vectors.profiles.flatMap((p) => p.sequences.flatMap((q) => q.steps.map((s) => s.status))));
+for (const st of [0, 1, 2, 3]) check(seen.has(st), `vectors lack status ${st}`);
 if (servedPath) check(sha(readFileSync(servedPath)) === sha(bytes), 'served bytes sha256 differs from the artifact');
-console.log(JSON.stringify({ wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, failures: fail }));
+console.log(JSON.stringify({ wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, statuses: [...seen].sort(), status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, max_rpy_diff_rad: maxRpy, failures: fail }));
 process.exit(fail ? 1 : 0);
