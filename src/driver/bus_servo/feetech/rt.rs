@@ -23,6 +23,7 @@ use super::torque_sequence::TorqueSequence;
 mod disable_write;
 mod release_adapter;
 mod qualification_enable;
+mod shutdown_rest;
 use qualification_enable::{EnableSurvey, QUALIFICATION_ENABLE_WINDOW};
 
 const MAX_TX: u16 = 3;
@@ -38,6 +39,8 @@ const TORQUE_WINDOW: Duration = Duration::from_millis(500);
 #[derive(Clone, Copy)]
 enum Phase {
     ScheduledRest,
+    ShutdownRest { last_round: Option<u64>, rounds: u8 },
+    ShutdownVerify,
     Preseed,
     Actuate,
     Verify,
@@ -63,6 +66,14 @@ impl Transition {
         } else {
             TorqueReg::On
         }
+    }
+
+    fn shutdown_preserves_hold(self) -> bool {
+        matches!(self.phase, Phase::ShutdownRest { .. })
+    }
+
+    fn shutdown_rest(self) -> bool {
+        matches!(self.phase, Phase::ShutdownRest { .. } | Phase::ShutdownVerify)
     }
 
     fn protective(self) -> bool {
@@ -137,6 +148,11 @@ impl FeetechRt {
         }
     }
 
+    pub(super) fn shutdown_preserves_hold(&self) -> bool {
+        self.transition.is_some_and(Transition::shutdown_preserves_hold)
+            && self.schedule.staged_index().is_some_and(|index| index.is_multiple_of(2))
+    }
+
     pub(in crate::driver::bus_servo) fn pending(&self) -> bool {
         self.transition.is_some()
     }
@@ -174,7 +190,7 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub(super) fn rt_expects_on(&self, axis: usize) -> bool {
         self.torque_enable_commanded && self.disable_dispatched_mask & (1 << axis) == 0
-            && self.rt.transition.is_none_or(|job| job.disable.is_none())
+            && self.rt.transition.is_none_or(|job| job.disable.is_none() || job.shutdown_preserves_hold())
     }
 
     pub(super) fn axis_mask(&self) -> u64 {
@@ -522,6 +538,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         deadline: Instant,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if let Some(job) = self.rt.transition.filter(|job| job.shutdown_rest()) {
+            return Ok(TorqueProgress::Pending { wake: job.expires });
+        }
         self.rt_check_scheduled_disable_scope()?;
         let active_requested = self.rt.transition.map(|job| job.requested_ctx);
         let decision = self.rt.disable_keys.evaluate_poll(active_requested)?;
@@ -580,10 +599,16 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         let now = self.clock_now();
         let expired = now >= job.expires
+            || (job.shutdown_rest() && !self.rt_shutdown_fence_is_live(job))
             || (self.rt.schedule.enabled() && !job.protective()
                 && !self.rt_job_fence_is_live(job, now));
+        if expired && job.shutdown_rest() {
+            self.rt_cancel_shutdown_rest();
+            self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
+            return;
+        }
         let confirmed = !expired
-            && matches!(job.phase, Phase::Verify)
+            && matches!(job.phase, Phase::Verify | Phase::ShutdownVerify)
             && (!self.rt.schedule.enabled() || job.disable.is_some() || !self.has_hardware_fault())
             && (0..self.servo_ids.len())
                 .all(|axis| self.rt_torque_verified(axis, job.target(), now));
@@ -642,6 +667,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         if self.rt.read_active
             || !job.protective()
+            || job.shutdown_rest()
             || job.retry_after.is_some_and(|at| self.clock_now() < at)
         {
             return Ok(());
@@ -1039,7 +1065,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(report);
         }
         if self.rt.schedule.enabled() {
-            return self.rt_scheduled_output(requested, targets, hold);
+            // A partial or unconfirmed torque write can leave an axis off.
+            // Scheduled goals, including Hold, can implicitly turn it back on.
+            return self.rt_scheduled_output(requested & !self.disable_dispatched_mask, targets, hold);
         }
         let mut report = HoldPassReport::empty(self.servo_ids.len());
         let excluded = self

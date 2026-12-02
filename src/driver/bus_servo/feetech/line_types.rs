@@ -31,6 +31,8 @@ pub enum TxClass {
     PoseRead = 9,
     /// Ancillary 8-byte telemetry / grouped pose read (`SYNC_READ 0x38/8`).
     AncillaryRead = 10,
+    /// Process-exit torque disable with rest, normal release metering and live stop fencing.
+    TorqueOffShutdownRest = 11,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +127,14 @@ impl FenceSources<'_> {
     ) -> bool {
         if matches!(class, TxClass::TorqueOffProtective) {
             return true;
+        }
+        if class == TxClass::TorqueOffShutdownRest
+            && (!self.estop_state.is_some_and(EstopState::is_latched)
+                || fence.expected_stop_stamp.is_none()
+                || !fence.check_estop_pending
+                || fence.authority_deadline.is_none())
+        {
+            return false;
         }
         let enforce_motion_fence =
             enforce_class_motion_fence && matches!(class, TxClass::Motion | TxClass::TorqueOn);

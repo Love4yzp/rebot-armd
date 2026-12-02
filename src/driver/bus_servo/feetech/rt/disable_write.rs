@@ -223,7 +223,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
     }
 
-    fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
+    pub(super) fn rt_record_disable_dispatch(&mut self, job: Transition, mask: u64, at: Instant) {
         self.rt.sequence.invalidate(mask);
         for axis in 0..self.servo_ids.len() {
             if mask & (1 << axis) != 0 {
@@ -234,8 +234,8 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.disable_dispatched_mask |= mask;
         self.rt.transition = Some(Transition {
-            phase: Phase::Verify,
-            retry_after: Some(at + FIRST_PROOF_WINDOW),
+            phase: if job.shutdown_rest() { Phase::ShutdownVerify } else { Phase::Verify },
+            retry_after: (!job.shutdown_rest()).then_some(at + FIRST_PROOF_WINDOW),
             ..job
         });
     }

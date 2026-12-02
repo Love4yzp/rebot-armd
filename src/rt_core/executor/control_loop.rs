@@ -729,13 +729,17 @@ pub(super) fn run(
             let end_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _guard = ReleaseGuard::enter();
                 let deferred_shutdown_can_read = state.deferred_shutdown_can_read(core);
-                driver_release::end_executor_release(
+                let result = driver_release::end_executor_release(
                     core, &mut engine, step_res.is_ok(), stopped_this_release || progress.tripped(),
                     deferred_shutdown_can_read, &control_stop, &mut || now_inst(),
-                )
+                );
+                if matches!(result, Ok(Ok(true))) && step_sample.is_some() && !progress.tripped() {
+                    state.complete_deferred_commit_in_tail(core, &engine, now_inst());
+                }
+                result
             }));
             match end_res.and_then(|result| result) {
-                Ok(Ok(())) => step_res,
+                Ok(Ok(_)) => step_res,
                 Ok(Err(err)) => {
                     tracing::error!(error = %err, "RT driver post-output service failed");
                     post_output_failed = true;

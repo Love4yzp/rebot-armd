@@ -230,6 +230,51 @@ impl SupervisorInner {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_scheduled_shutdown(
+        &mut self,
+        deadline: Instant,
+        now_fn: &mut dyn FnMut() -> Instant,
+    ) -> bool {
+        if self.disable_pending
+            || self.torque_transition_pending()
+            || self.gravity_comp.is_some()
+            || self.urgent_stop_unapplied()
+            || self.sessions.is_safe_hold_requested()
+            || self.internal_fault_lane.is_fenced()
+        {
+            return false;
+        }
+        let lease_gen = self.active_lease.as_ref().map(|lease| lease.generation);
+        if lease_gen.is_some_and(|generation| generation <= self.effective_fenced_lease_generation()) {
+            return false;
+        }
+        let Some(drv) = self.driver.as_mut().and_then(|slot| slot.as_exclusive_mut()) else {
+            return false;
+        };
+        let Ok((_, _, cutoff)) = translate_driver_cutoff_conservative(drv, deadline, now_fn) else {
+            return false;
+        };
+        drv.rt_ext_mut().is_some_and(|rt| rt.begin_scheduled_shutdown(cutoff, lease_gen))
+    }
+
+    pub(crate) fn scheduled_shutdown_pending(&self) -> bool {
+        self.driver.as_ref()
+            .and_then(|slot| slot.as_exclusive_ref())
+            .and_then(ArmDriver::rt_ext)
+            .is_some_and(|rt| rt.scheduled_shutdown_pending())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_scheduled_shutdown(&mut self) {
+        if let Some(rt) = self.driver.as_mut()
+            .and_then(|slot| slot.as_exclusive_mut())
+            .and_then(ArmDriver::rt_ext_mut)
+        {
+            rt.cancel_scheduled_shutdown();
+        }
+    }
+
     /// True when this supervisor is idle/disarmed with no active torque, gravity-comp, or
     /// disable transition (never enabled or cleanly disarmed), making a bounded read-only
     /// hardware status poll (`0xCC`) safe to confirm physical disarm on shutdown/teardown.
@@ -387,6 +432,11 @@ impl SupervisorInner {
         {
             return false;
         }
+        self.commit_shutdown_from_cached_proof()
+    }
+
+    /// Finalize a scheduled shutdown without opening another bus exchange.
+    pub(crate) fn commit_shutdown_from_cached_proof(&mut self) -> bool {
         let ready = self.driver.is_none()
             || (self.shutdown_ready()
                 && !self.is_torqued
