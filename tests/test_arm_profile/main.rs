@@ -196,7 +196,7 @@ fn kit_profile_collision_section_from_sysid() {
     assert_eq!(c["thresholds_nm"], serde_json::json!([3.0, 4.0, 3.9, 1.43, 0.87, 0.45]));
     assert_eq!(c["rest_exempt_joints"], serde_json::json!([false, true, true, true, false, false]));
     let policy = ArmConfig::rebot_dm().collision.expect("rebot_dm collision section");
-    assert_eq!(c["rest_tolerances"], serde_json::json!([0.5, 0.08, 0.08, 0.08, 0.08, 0.08]));
+    assert_eq!(c["rest_tolerances"], serde_json::json!([0.5, 0.08, 0.08, 0.5, 0.5, 0.5]));
     assert_eq!(serde_json::from_value::<armd::collision::CollisionPolicy>(c.clone()).unwrap(), policy);
     let defaults = armd::collision::CollisionPolicy::default();
     assert_eq!(armd::collision::CollisionPolicy { thresholds_nm: defaults.thresholds_nm, rest_exempt_joints: None, rest_tolerances: None, ..policy }, defaults);

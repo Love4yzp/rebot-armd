@@ -473,10 +473,10 @@ fn b601_dm_support_exemption_allows_base_offset_at_rest() {
     assert!((obs.residual_torques.unwrap()[2] - 7.6).abs() < 0.001);
     assert!(inner.collision.hold.is_none(), "supported J3 must not trip");
 
-    // Moving another axis outside its tolerance ends the whole exemption.
-    arm.0.lock().unwrap().q[5] += 0.09;
-    inner.commanded_positions[5] += 0.09;
-    inner.target_positions[5] += 0.09;
+    // Moving a wrist axis beyond its 0.5 rad support tolerance ends the whole exemption.
+    arm.0.lock().unwrap().q[5] += 0.55;
+    inner.commanded_positions[5] += 0.55;
+    inner.target_positions[5] += 0.55;
     ticks(&mut inner, 5);
     assert_eq!(inner.collision_supported_joints(), [false; 6]);
     assert_eq!(inner.collision.hold.map(|h| h.joint), Some(2));
