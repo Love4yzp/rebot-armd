@@ -157,6 +157,7 @@ pub struct AdmissionStamp {
 pub struct Admitted<'g> {
     pub(super) inner: &'g mut SupervisorInner,
     pub(super) stamp: AdmissionStamp,
+    pub(super) expected_stop_gen: Option<u64>,
     pub(super) _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
@@ -399,19 +400,27 @@ impl<'g> Admitted<'g> {
         self.stamp
     }
 
-    /// Re-verifies this token against live owner state (including lock-free atomic E-stop
-    /// and urgent-stop counters) without consuming it.
+    /// Re-verifies this token against live owner state (using any checkpoint-captured stop
+    /// generation bound at RT admission) without consuming it.
     pub(crate) fn verify_live(&self) -> Result<AdmissionStamp, SafetyError> {
-        self.inner.verify_admission_stamp(self.stamp)?;
+        let stop_gen = self
+            .expected_stop_gen
+            .unwrap_or_else(|| self.inner.current_stop_gen());
+        self.inner
+            .verify_admission_stamp_with_stop_gen(self.stamp, stop_gen)?;
         Ok(self.stamp)
     }
 
-    /// Consumes this single-use token by value, re-verifies its stamp against live owner
-    /// state, and yields `&'g mut SupervisorInner` plus a crate-private [`AdmittedProof`].
+    /// Consumes this single-use token by value, re-verifies its stamp against owner state
+    /// (using any checkpoint-captured stop generation bound at RT admission), and yields
+    /// `&'g mut SupervisorInner` plus a crate-private [`AdmittedProof`].
     pub(crate) fn consume(self) -> Result<(&'g mut SupervisorInner, AdmittedProof), SafetyError> {
         let stamp = self.stamp;
+        let stop_gen = self
+            .expected_stop_gen
+            .unwrap_or_else(|| self.inner.current_stop_gen());
         let inner = self.inner;
-        inner.verify_admission_stamp(stamp)?;
+        inner.verify_admission_stamp_with_stop_gen(stamp, stop_gen)?;
         // Record the A1 admission `(stop_gen, estop_epoch)` directly from the admitted command's
         // stamp so J7 `Target` intents carry their admission stamp and are never re-stamped later
         // (and never stamped with `max(local, requested)`).
@@ -804,10 +813,18 @@ impl SupervisorInner {
     }
 
     pub(super) fn verify_admission_stamp(&self, stamp: AdmissionStamp) -> Result<(), SafetyError> {
+        self.verify_admission_stamp_with_stop_gen(stamp, self.current_stop_gen())
+    }
+
+    pub(super) fn verify_admission_stamp_with_stop_gen(
+        &self,
+        stamp: AdmissionStamp,
+        current_stop_gen: u64,
+    ) -> Result<(), SafetyError> {
         if stamp.connection_id != 0 && self.is_connection_closed(stamp.connection_id) {
             return Err(SafetyError::LeaseLost);
         }
-        if stamp.stop_gen != self.current_stop_gen() {
+        if stamp.stop_gen != current_stop_gen {
             return Err(SafetyError::Stopped);
         }
         let active_gen = self.current_active_lease_gen();
@@ -893,6 +910,28 @@ impl SupervisorInner {
         Ok(Admitted {
             inner: self,
             stamp,
+            expected_stop_gen: None,
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+
+    /// RT target-consumption admission gate: compares `stamp.stop_gen` against the checkpoint's
+    /// loaded `expected_stop_gen` (`CommitCtx::stop_generation`) instead of re-reading live
+    /// `StopRequests::current()` after `BeforeTarget` (pending stops belong to the output gate).
+    pub(crate) fn check_admission_at_stop_gen<'g>(
+        &'g mut self,
+        stamp: AdmissionStamp,
+        expected_stop_gen: u64,
+    ) -> Result<Admitted<'g>, SafetyError> {
+        if self.is_stamp_consumed(stamp.request_id) {
+            return Err(SafetyError::StampAlreadyConsumed);
+        }
+        self.verify_admission_stamp_with_stop_gen(stamp, expected_stop_gen)?;
+        self.record_consumed_stamp(stamp.request_id);
+        Ok(Admitted {
+            inner: self,
+            stamp,
+            expected_stop_gen: Some(expected_stop_gen),
             _not_send_sync: std::marker::PhantomData,
         })
     }

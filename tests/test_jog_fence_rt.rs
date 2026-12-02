@@ -731,47 +731,44 @@ fn t5_jog_abort_property_and_interleaved_stop_rearm() {
     );
 }
 
-/// T6 (Spec F §6.4): Off-RT `stops.request()` pending BEFORE RT applies the stop:
-/// - Observation `stop_generation` still reports `stops.applied()` (0).
-/// - On the next RT release checkpoint (`BeforeTarget`), RT applies the pending stop (`applied == 1`,
-///   `jog_gen` advances `"STOPPED"`) and refuses the in-flight jog frame carrying `stop_generation = 0`
-///   at RT consumption with `STOPPED`, installing nothing.
+/// T6 (Spec F §6.4): Off-RT `stops.request()` pending BEFORE vs AFTER `BeforeTarget` checkpoint:
+/// - Before checkpoint: `checkpoint` applies the pending stop and refuses the queued frame `STOPPED`.
+/// - After checkpoint: `consume_target_frame` uses `ctx.stop_generation` (not live `current()`),
+///   leaving the unapplied stop to the output gate until the next checkpoint applies it.
 #[test]
 fn t6_pending_off_rt_stop_request_refuses_frames_before_rt_applies() {
     let mut r = RtJogRig::default_dm();
-    let obs0 = r.fill_obs(0.0);
-    assert_eq!(obs0.stop_generation, 0);
-    assert_eq!(r.stop.current(), 0);
-    assert_eq!(r.stop.applied(), 0);
-
     let armed = r.jog_snapshot().0;
     let now = r.fx.now();
     let q = r.pose_offset(0.04);
-    // Frame built with `stop_generation == 0` BEFORE the off-RT stop request and queued in mailbox.
-    let frame = r.build_jog_frame(&q, armed, 1, now, now + Duration::from_secs(1));
-    assert_eq!(frame.authority.stop_generation, 0);
-    assert_eq!(r.port.writer_mut().submit(frame), Submitted::Accepted);
 
-    // Off-RT stop request advances `stops.current()` to 1 while `stops.applied()` stays 0.
+    // Part A: Stop arrives AFTER `BeforeTarget` (`ctx.stop_generation == 0`, `current() == 1`).
+    let ctx = r.fx.ctx(now);
+    let post_cp = r.build_jog_frame(&q, armed, 1, now, now + Duration::from_secs(1));
     assert_eq!(r.stop.request(), 1);
-    assert_eq!(r.stop.current(), 1);
-    assert_eq!(r.stop.applied(), 0);
+    assert_eq!((r.stop.current(), r.stop.applied(), r.fill_obs(0.01).stop_generation), (1, 0, 0));
+    assert_eq!(r.fx.core.consume_target_frame_with_validity(&post_cp, Default::default(), &ctx), Ok(()));
+    assert!(r.stop.pending() && r.fx.core.estop_gate().pending() && r.fx.core.servo_target.is_some());
+    assert_eq!(r.jog_snapshot().0, armed);
 
-    // Observation still reports applied stop generation (0).
-    let obs_pending = r.fill_obs(0.02);
-    assert_eq!(
-        obs_pending.stop_generation, 0,
-        "observation stop_generation must report stops.applied() while stop is pending"
-    );
+    // Next release checkpoint applies Stop 1, releasing the target and bumping `jog_gen`.
+    let rep1 = r.fx.step();
+    assert!(rep1.stopped && r.stop.applied() == 1 && r.fx.core.servo_target.is_none());
+    let (armed1, cause1) = r.jog_snapshot();
+    assert!(armed1 > armed && cause1 == "STOPPED");
 
-    // On the next RT release, `checkpoint` applies the pending stop and builds `CommitCtx` from
-    // that single loaded stop_generation, refusing the queued frame `STOPPED` with nothing installed.
-    let rep = r.fx.step();
-    assert!(rep.stopped);
-    assert_eq!(rep.target, Some((frame.seq, Err("STOPPED"))));
-    assert_eq!(r.stop.applied(), 1, "pending stop applied in the same checkpoint");
+    // Part B: Stop 2 arrives BEFORE checkpoint while a frame for `stop_generation == 1` is queued.
+    let now2 = r.fx.now();
+    let pre_cp = r.build_jog_frame(&q, armed1, 2, now2, now2 + Duration::from_secs(1));
+    assert_eq!(r.port.writer_mut().submit(pre_cp), Submitted::Accepted);
+    assert_eq!(r.stop.request(), 2);
+    assert_eq!((r.stop.current(), r.stop.applied(), r.fill_obs(0.02).stop_generation), (2, 1, 1));
+    let rep2 = r.fx.step();
+    assert!(rep2.stopped);
+    assert_eq!(rep2.target, Some((pre_cp.seq, Err("STOPPED"))));
+    assert_eq!(r.stop.applied(), 2);
     assert!(r.fx.core.servo_target.is_none());
-    assert_eq!(r.jog_snapshot(), (armed + 1, "STOPPED".to_string()));
+    assert_eq!(r.jog_snapshot(), (armed1 + 1, "STOPPED".to_string()));
 }
 
 /// T10: Serialized `ArmObservation` wire format & `jog_echo` semantics:

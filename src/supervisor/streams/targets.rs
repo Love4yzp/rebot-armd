@@ -648,7 +648,9 @@ impl SupervisorInner {
             frame.authority.epoch,
             frame.authority.lease_generation,
         );
-        let admitted = self.check_admission(stamp).map_err(|e| Refusal::code(safety_code(&e)))?;
+        let admitted = self
+            .check_admission_at_stop_gen(stamp, ctx.stop_generation)
+            .map_err(|e| Refusal::code(safety_code(&e)))?;
         Self::servo_slice_rt(
             admitted,
             frame.positions(),
