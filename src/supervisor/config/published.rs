@@ -545,31 +545,22 @@ impl ArmSupervisor {
         &self.published_config
     }
 
-    /// The WASM jog's kinematic model, brought up to date with the published config (off-RT;
-    /// `wait = false` does not wait for a concurrent build).
-    pub fn kin_model(&self, wait: bool) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
-        self.hub.kin_model().ensure(&self.published_config, wait)
+    /// The exposed jog kinematic model (read-only; the build worker installs and exposes it).
+    pub fn kin_model(&self) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
+        self.kin_model_and_capability().0
     }
 
-    /// The model and its `ui.wasm_jog` from one read, after bringing the model up to date.
+    /// The exposed model and its `ui.wasm_jog`, from one read of the exposed token.
     pub fn kin_model_and_capability(&self) -> (Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>>, crate::jog::WasmJogCapability) {
-        let _ = self.kin_model(true);
         self.hub.kin_model().model_and_capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 
-    /// `ui.wasm_jog`: available only with an embedded artifact, a model that passed
+    /// `ui.wasm_jog`: available only with an embedded artifact, an exposed model that passed
     /// the self-test and the RT executor owning the arm.
-    pub fn wasm_jog_capability(&self) -> crate::jog::WasmJogCapability {
-        let _ = self.kin_model(true);
-        self.hub.kin_model().capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
-    }
+    pub fn wasm_jog_capability(&self) -> crate::jog::WasmJogCapability { self.kin_model_and_capability().1 }
 
-    /// Off-RT, without waiting: brings the model up to date after a publication (servo
-    /// ingress of a frame with `model_rev`). The observation path does not build: a client that
-    /// sees no token re-reads `GET /api/v1/kinematics/model`, which builds.
-    pub fn keep_kin_model_fresh(&self) {
-        let _ = self.kin_model(false);
-    }
+    /// Stops and joins the jog model build worker (also done on drop of the supervisor).
+    pub fn stop_kin_model_worker(&self) { self.hub.kin_model().stop_worker(); }
 
     /// Filters `PublishedConfig::sequences.pins` on `OWNER_EXECUTOR` against the live published
     /// `StateHub` action state so stale sequence pins are never exposed once the owning action has

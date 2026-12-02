@@ -384,9 +384,6 @@ pub(super) async fn handle_executor_ws_servo(
     };
 
     // 4. Jog model token (wasm-jog-spec 2 "Token path"): optional `model_rev`.
-    if value.get("model_rev").is_some() {
-        supervisor.keep_kin_model_fresh();
-    }
     let model_generation = match supervisor.hub().kin_model().servo_model_generation(value.get("model_rev")) {
         Ok(generation) => generation,
         Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),

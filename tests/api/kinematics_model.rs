@@ -117,21 +117,53 @@ async fn a_committed_config_change_restores_the_token_without_a_fetch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_token_after_handback_to_legacy() {
     let (addr, sup, _h) = serve_with(OperatorAuth::disabled()).await;
-    let _ = wait_obs_rev(addr, None, 2000).await;
+    let rev = wait_obs_rev(addr, None, 2000).await;
     sup.handback_to_legacy(Duration::from_secs(3)).await.unwrap();
+    // in the handback operation itself: no polling
+    assert!(sup.hub().kin_model().observation_rev().is_none());
+    assert_eq!(sup.hub().kin_model().servo_model_generation(Some(&serde_json::json!(rev))), Err("model_stale"));
+    let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
+    assert!(reason == "not_rt_executor" || reason == "no_artifact", "{body}");
+    assert!(body["wasm_jog"]["model_rev"].is_null(), "{body}");
+    let (_, _, obs) = get(addr, "/api/v1/observation").await;
+    assert!(obs["model_rev"].is_null(), "a cached sample carried the token: {}", obs["model_rev"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_comes_back_after_estop_and_clear_without_a_fetch() {
+    let (addr, _sup, _h) = serve_with(OperatorAuth::disabled()).await;
+    let _ = wait_obs_rev(addr, None, 2000).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let next = async |ws: &mut tokio_tungstenite::WebSocketStream<_>, kinds: &[&str]| -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v: serde_json::Value = serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if kinds.iter().any(|k| v["type"] == *k) { return v; }
+            }
+        }).await.expect("reply")
+    };
+    ws.send(Message::Text(serde_json::json!({"type":"acquire_lease","client_id":"jog_clear"}).to_string().into())).await.unwrap();
+    let generation = next(&mut ws, &["lease_granted"]).await["generation"].as_u64().unwrap();
+    ws.send(Message::Text(serde_json::json!({"type":"estop","request_id":1}).to_string().into())).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    let epoch = loop {
         let (_, _, obs) = get(addr, "/api/v1/observation").await;
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && obs["model_rev"].is_null() {
-            let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
-            assert!(reason == "not_rt_executor" || reason == "no_artifact", "{body}");
-            assert!(body["wasm_jog"]["model_rev"].is_null(), "{body}");
-            break;
+        if obs["safety_state"] == "EStop" || obs["safety_state"]["EStop"].is_object() || obs["safety_state"].to_string().contains("EStop") {
+            break obs["epoch_id"].as_u64().unwrap();
         }
-        assert!(Instant::now() < deadline, "legacy owner still exposes a token: {status} {body} obs {}", obs["model_rev"]);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        assert!(Instant::now() < deadline, "no E-stop: {}", obs["safety_state"]);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    ws.send(Message::Text(serde_json::json!({"type":"command","request_id":2,"generation":generation,"epoch_id":epoch,
+        "path":"/api/v1/safety/clear_fault","body":{}}).to_string().into())).await.unwrap();
+    let reply = next(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(reply["type"], "command_ack", "{reply}");
+    // no endpoint or schema call: the observation carries a token again
+    let t0 = Instant::now();
+    let rev = wait_obs_rev(addr, None, 500).await;
+    eprintln!("token {rev} present {} ms after the Clear ack", t0.elapsed().as_millis());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

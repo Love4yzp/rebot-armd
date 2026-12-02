@@ -491,12 +491,21 @@ impl SupervisorInner {
         self.advance_model_generation();
     }
 
-    /// Advances the jog model generation (RT-safe: one atomic store). Called by every
+    /// Bumps the motion config revision without a kinematic change (the jog model token stays).
+    pub fn bump_motion_config_revision_same_model(&mut self) {
+        self.invalidate_changed_motor_settings_targets();
+        self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
+    }
+
+    /// (a) of `KinModelHub`: THE one function for a kinematics-relevant change. In the same
+    /// operation it advances the owner's jog model generation and sets the exposed token to
+    /// pending (RT-safe: one atomic store); only the build worker exposes a token again. Every
     /// activation that can change the kinematic model, limits, tool, workspace, calibration or
-    /// joint zero; a conservative superset of the snapshot's inputs.
+    /// joint zero calls it (a conservative superset of the snapshot's inputs); nothing else
+    /// writes `model_generation`.
     pub(crate) fn advance_model_generation(&mut self) {
         self.model_generation = self.model_generation.wrapping_add(1).max(1);
-        self.core.hub().kin_model().set_owner_generation(self.model_generation);
+        self.core.hub().kin_model().advance(self.model_generation);
     }
 
     pub fn park_continuation(&self) -> Option<ParkContinuation> { self.park_continuation }

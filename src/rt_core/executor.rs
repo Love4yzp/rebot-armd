@@ -764,6 +764,7 @@ fn control_thread_main_inner(
         core.attach_closed_bitset(closed_bitset_init);
         let staged_prep_env = Arc::new(super::requests::actions::ActionPrepEnv::from_inner(core));
         core.rt_executor_owned = true;
+        core.core.hub().kin_model().set_rt_executor_owned(true);
         core.advance_owner_generation();
         core.schema_revision = core.schema_revision.saturating_add(1).max(1);
         let staged_schema = (core.schema_revision, Arc::new(core.schema()));

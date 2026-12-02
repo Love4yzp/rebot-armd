@@ -500,7 +500,10 @@ impl From<ArmError> for ApiError {
 pub async fn get_observation(
     State(supervisor): State<Arc<ArmSupervisor>>,
 ) -> Result<Json<ArmObservation>, ApiError> {
-    Ok(Json(supervisor.observation().await?))
+    let mut obs = supervisor.observation().await?;
+    // a cached sample keeps its token only while it is still the exposed one
+    supervisor.hub().kin_model().filter_sampled(&mut obs.model_rev);
+    Ok(Json(obs))
 }
 
 /// GET /api/v1/observation/schema

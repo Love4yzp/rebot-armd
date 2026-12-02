@@ -151,6 +151,7 @@ impl Drop for SupervisorInner {
 
 impl Drop for ArmSupervisor {
     fn drop(&mut self) {
+        self.hub.kin_model().stop_worker();
         // DRV-F1 B2: NEVER destroy an energized or unconfirmed Legacy driver on Drop — even after
         // an unconfirmed/timed-out Legacy `ProcessExit` (`process_exit_requested == true`).
         // If this Legacy shell still holds a non-disarmed driver, extract it and hand it to a
@@ -1412,6 +1413,7 @@ impl ArmSupervisor {
                 }
                 core.detached = false;
                 core.rt_executor_owned = false;
+                core.core.hub().kin_model().withdraw_for_legacy(); // (c): no token from here on
                 core.advance_owner_generation();
                 core.internal_fault_lane = Arc::clone(&self.internal_fault_lane);
                 #[cfg(not(target_arch = "wasm32"))]
