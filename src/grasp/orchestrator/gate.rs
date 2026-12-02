@@ -430,6 +430,39 @@ mod sealed_token_tests {
     use super::*;
 
     #[test]
+    fn tilted_live_jaw_gate_includes_target_height_in_physical_opening() {
+        let cam = CamModel {
+            rec: kinematics::axis_r(&[1.0, 0.0, 0.0], 0.0),
+            offset: [0.0; 3],
+            fx: 400.0,
+            fy: 400.0,
+            cx: 320.0,
+            cy: 180.0,
+            size: [640.0, 360.0],
+        };
+        let pose = Pose::new(kinematics::axis_r(&[1.0, 0.0, 0.0], std::f64::consts::PI), [0.0, 0.0, 0.3]);
+        let det = crate::grasp::parse_detections(
+            &serde_json::json!([{"box_norm": [0.4375, 0.4444444444444444, 0.5625, 0.5555555555555556]}]),
+            cam.size,
+        ).pop().unwrap();
+        let views = [View { det, pose, obb_corners_norm: None, label: "tilt_replay" }];
+        let span = HeightSpan { lo_z: 0.1, hi_z: 0.1, source: "exact" };
+        let contact = [0.0; 3];
+        let horizontal = evaluate_gate_3d(&cam, &views, span, contact, [1.0, 0.0, 0.0], 0.0, 0.06, None).unwrap();
+        assert!((horizontal.fit().unwrap().hi_m - 0.02).abs() < 1e-9);
+
+        let (sin, cos) = 20.0f64.to_radians().sin_cos();
+        let jaw = [cos, 0.0, sin];
+        let err = evaluate_gate_3d(&cam, &views, span, contact, jaw, 0.0, 0.06, None).unwrap_err();
+        assert!(matches!(err, Stop::Fail(ref code, _) if code == "OPENING"));
+        let pass = evaluate_gate_3d(&cam, &views, span, contact, jaw, 0.0, 0.12, None).unwrap();
+        let hi = pass.fit().unwrap().hi_m;
+        assert!((hi - (0.02 * cos + 0.1 * sin)).abs() < 1e-9);
+        assert!(matches!(pass.recheck_opening(0.06), Err(Stop::Fail(ref code, _)) if code == "OPENING"));
+        println!("Tilted live jaw gate: horizontal edge 0.020 m, tilted edge {hi:.6} m, 0.060 m opening refused");
+    }
+
+    #[test]
     fn unverified_no_lens_centre_fails_closed_when_lens_known() {
         let err = unverified_no_lens_centre(true).expect_err("must refuse when lens_known == true");
         match err {

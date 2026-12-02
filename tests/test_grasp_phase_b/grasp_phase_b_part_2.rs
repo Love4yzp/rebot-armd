@@ -381,11 +381,12 @@ async fn phase_b_dry_run_parity_and_lease_free_executor() {
     assert_eq!(dry_heavy["code"], json!("LIFT_TORQUE"), "{dry_heavy:?}");
     assert_eq!(dry_heavy["failing_phase"], json!("lift"), "{dry_heavy:?}");
 
-    // 5d) Legacy dry-run on OWNER_EXECUTOR stays completely untouched (zero adaptive keys!)
+    // 5d) Legacy dry-run reports its failing phase without adaptive selection fields.
     let mut legacy_dry = dry_req.clone();
     legacy_dry.as_object_mut().unwrap().remove("strategy");
     let leg = grasp::dry_run_task(&rig.sup, rig.vision.as_ref(), &legacy_dry).await.fields();
-    assert!(!leg.contains_key("strategy") && !leg.contains_key("failing_phase") && !leg.contains_key("selected_candidate"), "{leg:?}");
+    assert!(!leg.contains_key("strategy") && !leg.contains_key("selected_candidate"), "{leg:?}");
+    assert_eq!(leg["failing_phase"], json!("transition"), "{leg:?}");
 
     rig.shutdown();
 }
