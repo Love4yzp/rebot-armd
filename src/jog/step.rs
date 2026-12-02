@@ -198,11 +198,22 @@ impl JogState {
     pub fn q_cand(&self) -> &[f64; JOG_MAX_DOF] { &self.q_cand }
     pub fn seeded(&self) -> bool { self.seeded }
 
-    /// Seed both targets with `q` (a non-finite arm joint leaves the state unseeded).
-    pub fn reseed(&mut self, m: &JogModel, q: &[f64; JOG_MAX_DOF]) {
-        self.q_ref = *q;
-        self.q_cand = *q;
-        self.seeded = all_finite(&q[..m.arm_dof]);
+    /// Seed both targets with `q`. A non-finite or out-of-range joint (`dof` joints, beyond
+    /// the widened limits by more than 0.5 rad) is not stored: the state stays as it was and is
+    /// left unseeded. Entries past `dof` are stored as 0.
+    pub fn reseed(&mut self, m: &JogModel, q: &[f64; JOG_MAX_DOF]) -> bool {
+        let ok = (0..m.dof).all(|i| q[i].is_finite() && q[i] >= m.lo[i] - 0.5 && q[i] <= m.hi[i] + 0.5);
+        if !ok {
+            self.q_cand = self.q_ref;
+            self.seeded = false;
+            return false;
+        }
+        let mut s = [0.0; JOG_MAX_DOF];
+        s[..m.dof].copy_from_slice(&q[..m.dof]);
+        self.q_ref = s;
+        self.q_cand = s;
+        self.seeded = true;
+        true
     }
 
     /// `q_ref = q_cand`.

@@ -507,10 +507,10 @@ pub async fn get_observation(
 /// `capabilities.vision` carries the provider's modes and current mode when it reports them.
 /// `GET /api/v1/kinematics/model`: the WASM jog's kinematic snapshot with its `model_rev`
 /// (wasm-jog-spec §2), `Cache-Control: no-store`. 503 `MODEL_UNAVAILABLE` without a model.
+/// Operator-only: it carries the calibrated geometry, the camera mount and the keep-out boxes.
 pub async fn get_kinematics_model(State(supervisor): State<Arc<ArmSupervisor>>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let model = supervisor.kin_model(true);
-    let cap = supervisor.wasm_jog_capability();
+    let (model, cap) = supervisor.kin_model_and_capability();
     let headers = [(axum::http::header::CACHE_CONTROL, "no-store")];
     let Some(m) = model else {
         let body = serde_json::json!({"code": "MODEL_UNAVAILABLE", "message": "no kinematic model is published", "wasm_jog": cap});

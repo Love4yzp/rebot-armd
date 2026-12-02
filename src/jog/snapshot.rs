@@ -87,23 +87,39 @@ pub struct KinSnapshot {
     pub servo_max_lead_rad: f32,
     /// Period at which the driver serves targets (s).
     pub served_period_s: f64,
+    /// Joint zero offsets in effect (calibration.json `joint_zero`, rad per joint): every
+    /// measured and commanded position is relative to them, so a zero change is a model change.
+    pub joint_zero_offsets: Vec<f32>,
     pub caps: JogCaps,
     pub tuning: JogTuning,
 }
 
-/// Period at which the owner serves servo targets: the Feetech release grid (40 ms,
-/// `accepted_step::SERVED_INTERVAL`) for a Feetech bus, else the control period.
+/// Period at which the profile expects servo targets to be served: the Feetech release grid
+/// (40 ms, `accepted_step::SERVED_INTERVAL`) for a Feetech bus at 50 Hz, else the control
+/// period. The self-test compares it with [`live_served_period_s`].
 pub fn served_period_s(cfg: &ArmConfig) -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
-    if cfg.feetech.is_some() {
+    if cfg.feetech.is_some() && cfg.control_frequency_hz == 50 {
         return 0.040;
     }
     1.0 / f64::from(cfg.control_frequency_hz.max(1))
 }
 
+/// Period the live reference path uses: the Feetech 40 ms grid only when the RT executor owns
+/// the arm (`begin_feetech_motion_release` drops the baseline otherwise) and the control period
+/// is 20 ms (`driver_release::scheduled_release`); `servo_dt` (the control period) otherwise.
+pub fn live_served_period_s(cfg: &ArmConfig, rt_executor_owned: bool) -> f64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    if cfg.feetech.is_some() && rt_executor_owned && cfg.control_frequency_hz == 50 {
+        return 0.040;
+    }
+    let _ = rt_executor_owned;
+    1.0 / f64::from(cfg.control_frequency_hz.max(1))
+}
+
 impl KinSnapshot {
     /// Snapshot of the committed `cfg` with the effective keep-out boxes.
-    pub fn from_config(cfg: &ArmConfig, keepout: Vec<KeepoutBox>, served_period_s: f64) -> Result<Self, String> {
+    pub fn from_config(cfg: &ArmConfig, keepout: Vec<KeepoutBox>, served_period_s: f64, joint_zero_offsets: Vec<f32>) -> Result<Self, String> {
         let model = match &cfg.arm_model {
             ArmModel::RebotDevArm(off, corr) => KinModelSpec::Builtin {
                 model_offsets_rad: *off,
@@ -111,6 +127,9 @@ impl KinSnapshot {
             },
             ArmModel::Chain(c) => KinModelSpec::Chain { geometry: c.geometry() },
         };
+        if !joint_zero_offsets.iter().all(|v| v.is_finite()) || !served_period_s.is_finite() {
+            return Err("joint zero offsets and the served period must be finite".into());
+        }
         let servo = cfg.servo_limits();
         let cap = cfg.speed_cap.as_ref();
         Ok(Self {
@@ -134,6 +153,7 @@ impl KinSnapshot {
             servo_max_velocity: servo.iter().map(|l| l.max_velocity).collect(),
             servo_max_lead_rad: cfg.servo_max_lead_rad,
             served_period_s,
+            joint_zero_offsets,
             caps: JogCaps {
                 linear_mps: cap.and_then(|c| c.linear_mps).map_or(DEFAULT_LINEAR_CAP_MPS, f64::from),
                 angular_rps: cap.and_then(|c| c.angular_rps).map_or(DEFAULT_ANGULAR_CAP_RPS, f64::from),
@@ -195,8 +215,11 @@ impl JogModel {
         if s.model_joint_map != model.joint_map() {
             return Err("model_joint_map does not match the model".into());
         }
-        if s.joint_names.len() != s.dof || s.position_limits.len() != s.dof || s.servo_max_velocity.len() != s.dof {
-            return Err("joint_names / position_limits / servo_max_velocity need one entry per joint".into());
+        if s.joint_names.len() != s.dof || s.position_limits.len() != s.dof || s.servo_max_velocity.len() != s.dof
+            || !(s.joint_zero_offsets.is_empty() || s.joint_zero_offsets.len() == s.dof)
+            || !s.joint_zero_offsets.iter().all(|v| v.is_finite())
+        {
+            return Err("joint_names / position_limits / servo_max_velocity / joint_zero_offsets need one finite entry per joint".into());
         }
         if s.gripper_index.is_some_and(|g| g < arm_dof || g >= s.dof) {
             return Err("gripper_index must follow the arm joints".into());

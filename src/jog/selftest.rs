@@ -64,8 +64,19 @@ pub fn probe_poses(cfg: &ArmConfig) -> Vec<[f64; MAX_CHAIN_JOINTS]> {
     out
 }
 
-/// Run every check of the table on `snap` against the live `cfg` and the driver's served period.
-pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, driver_served_period_s: f64) -> Result<(), SelfTestFailure> {
+/// Owner state outside `ArmConfig` that the snapshot must match.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveState<'a> {
+    /// Period the live reference path serves targets at ([`crate::jog::live_served_period_s`]).
+    pub served_period_s: f64,
+    /// Joint zero offsets in effect.
+    pub joint_zero_offsets: &'a [f32],
+}
+
+/// Run every check of the table on `snap` against the live `cfg` and owner state.
+pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> Result<(), SelfTestFailure> {
+    let live_state = live;
+    let driver_served_period_s = live_state.served_period_s;
     let json = serde_json::to_string(snap).map_err(|e| SelfTestFailure { check: "rebuild", detail: e.to_string() })?;
     let (back, model) = JogModel::from_json(&json).map_err(|e| SelfTestFailure { check: "rebuild", detail: e })?;
     let live = &cfg.arm_model;
@@ -106,11 +117,7 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, driver_served_period_s: f6
     if (0..3).any(|i| (cfg.tcp_offset[i] - back.tcp_offset[i]).abs() > VALUE_TOL) {
         return fail("tcp_offset", format!("live {:?}, snapshot {:?}", cfg.tcp_offset, back.tcp_offset));
     }
-    // camera mount
     let rec = live.r_end_cam(&cfg.camera_mount, f64::from(cfg.camera_mount.tilt_deg));
-    if (0..3).any(|r| (0..3).any(|c| (rec[r][c] - model.r_end_cam()[r][c]).abs() > VALUE_TOL)) {
-        return fail("r_end_cam", "R_end_cam elements differ");
-    }
     // FK parity at the probe poses
     for (pi, q) in probe_poses(cfg).iter().enumerate() {
         let end = live.fk(q);
@@ -128,6 +135,16 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, driver_served_period_s: f6
         if dc.is_nan() || dc > ROT_TOL_RAD {
             return fail("camera_rotation", format!("probe {pi}: {dc:e} rad"));
         }
+    }
+    // camera mount elements (after the camera-rotation probes, which catch a rotated mount)
+    if (0..3).any(|r| (0..3).any(|c| (rec[r][c] - model.r_end_cam()[r][c]).abs() > VALUE_TOL)) {
+        return fail("r_end_cam", "R_end_cam elements differ");
+    }
+    // joint zero, bitwise
+    let jz_live = live_state.joint_zero_offsets;
+    let jz_snap = &back.joint_zero_offsets;
+    if jz_live.len() != jz_snap.len() || jz_live.iter().zip(jz_snap).any(|(a, b)| a.to_bits() != b.to_bits()) {
+        return fail("joint_zero", format!("live {jz_live:?}, snapshot {jz_snap:?}"));
     }
     // effective limits, bitwise
     let servo = cfg.servo_limits();

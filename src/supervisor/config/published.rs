@@ -545,8 +545,14 @@ impl ArmSupervisor {
     /// The WASM jog's kinematic model, brought up to date with the published config (off-RT;
     /// `wait = false` does not wait for a concurrent build).
     pub fn kin_model(&self, wait: bool) -> Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>> {
-        let cfg = self.published_config.latest()?;
-        self.hub.kin_model().ensure(&cfg, wait)
+        let rt_owned = self.owner_mode() == crate::supervisor::OWNER_EXECUTOR;
+        self.hub.kin_model().ensure(&self.published_config, rt_owned, wait)
+    }
+
+    /// The model and its `ui.wasm_jog` from one read, after bringing the model up to date.
+    pub fn kin_model_and_capability(&self) -> (Option<Arc<crate::rt_core::publish::kin_model::PublishedKinModel>>, crate::jog::WasmJogCapability) {
+        let _ = self.kin_model(true);
+        self.hub.kin_model().model_and_capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 
     /// `ui.wasm_jog`: available only with an embedded artifact, a model that passed
@@ -556,10 +562,11 @@ impl ArmSupervisor {
         self.hub.kin_model().capability(self.owner_mode() == crate::supervisor::OWNER_EXECUTOR)
     }
 
-    /// Off-RT: stamps the current `model_rev` into an observation about to be sent.
-    pub fn refresh_kin_model_rev(&self, obs: &mut crate::model::ArmObservation) {
+    /// Off-RT, without waiting: brings the model up to date after a publication so the next
+    /// sampled observation carries the new revision. The observation being sent keeps the
+    /// revision the tick sampled with its positions.
+    pub fn keep_kin_model_fresh(&self) {
         let _ = self.kin_model(false);
-        obs.model_rev = self.hub.kin_model().observation_rev();
     }
 
     /// Filters `PublishedConfig::sequences.pins` on `OWNER_EXECUTOR` against the live published

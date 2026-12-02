@@ -36,7 +36,7 @@ static GLOBAL: Counting = Counting;
 fn jog_step_is_alloc_free_on_both_profiles() {
     let so101 = ArmConfig::from_profile_file(concat!(env!("CARGO_MANIFEST_DIR"), "/profiles/so_arm101.json")).unwrap();
     for cfg in [ArmConfig::rebot_dm(), so101] {
-        let snap = KinSnapshot::from_config(&cfg, Vec::new(), served_period_s(&cfg)).unwrap();
+        let snap = KinSnapshot::from_config(&cfg, Vec::new(), served_period_s(&cfg), Vec::new()).unwrap();
         let m = JogModel::from_snapshot(&snap).unwrap();
         let mut q = [0.0f64; 8];
         q[1] = -0.6;

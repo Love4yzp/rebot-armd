@@ -3,9 +3,9 @@
 //! Set `ARMD_JOG_VECTORS_OUT=<file>` to write the vectors.
 
 use armd::jog::selftest::probe_poses;
-use armd::jog::snapshot::{served_period_s, JogModel, KinModelSpec, KinSnapshot};
+use armd::jog::snapshot::{live_served_period_s, served_period_s, JogModel, KinModelSpec, KinSnapshot};
 use armd::jog::step::{status, FRAME_BASE, FRAME_CAMERA, FRAME_TOOL};
-use armd::jog::{self_test, JogInput, JogState};
+use armd::jog::{self_test, JogInput, JogState, LiveState};
 use armd::kinematics::{self as k, JointCorrection};
 use armd::model::ArmConfig;
 use serde_json::{json, Value};
@@ -40,7 +40,10 @@ fn so101_modified() -> ArmConfig {
     c
 }
 
-fn snapshot(cfg: &ArmConfig) -> KinSnapshot { KinSnapshot::from_config(cfg, Vec::new(), served_period_s(cfg)).unwrap() }
+fn snapshot(cfg: &ArmConfig) -> KinSnapshot { KinSnapshot::from_config(cfg, Vec::new(), served_period_s(cfg), Vec::new()).unwrap() }
+
+/// Live owner state of an RT-executor-owned arm without a joint zero.
+fn live(cfg: &ArmConfig) -> LiveState<'static> { LiveState { served_period_s: live_served_period_s(cfg, true), joint_zero_offsets: &[] } }
 
 fn model(cfg: &ArmConfig) -> JogModel { JogModel::from_snapshot(&snapshot(cfg)).unwrap() }
 
@@ -62,7 +65,7 @@ fn input(q: &[f64; 8], twist: [f64; 6], frame: u8) -> JogInput {
 fn self_test_passes_on_both_profiles_with_modifications() {
     for cfg in [b601(), so101(), b601_modified(), so101_modified()] {
         let s = snapshot(&cfg);
-        self_test(&cfg, &s, served_period_s(&cfg)).unwrap_or_else(|e| panic!("{e:?}"));
+        self_test(&cfg, &s, &live(&cfg)).unwrap_or_else(|e| panic!("{e:?}"));
     }
 }
 
@@ -78,7 +81,11 @@ fn self_test_rejects_each_altered_row() {
             geometry.tip_rot = k::mat_mul(&geometry.tip_rot, &k::axis_r(&k::unit(&[0.01, 0.0, 0.03]), 1e-6));
         }, 2),
         ("correction", |s| if let KinModelSpec::Builtin { correction: Some(c), .. } = &mut s.model { c[2].scale += 1e-6 }, 1),
-        ("r_end_cam", |s| s.r_end_cam[0][1] += 1e-9, 0),
+        // a rotated mount: only the camera-rotation probes see it before the element check
+        ("camera_rotation", |s| s.r_end_cam = k::mat_mul(&s.r_end_cam, &k::axis_r(&[1.0, 0.0, 0.0], 1e-6)), 0),
+        // below the rotation tolerance, above the element tolerance
+        ("r_end_cam", |s| s.r_end_cam[0][1] += 1e-11, 0),
+        ("joint_zero", |s| s.joint_zero_offsets = vec![0.01; s.dof], 0),
         ("joint_mapping", |s| s.joint_names.swap(0, 1), 0),
         ("joint_mapping", |s| s.gripper_index = None, 0),
         ("correction", |s| if let KinModelSpec::Builtin { correction, .. } = &mut s.model { *correction = None; }, 1),
@@ -87,6 +94,7 @@ fn self_test_rejects_each_altered_row() {
         ("servo_velocity_limits", |s| s.servo_max_velocity[0] *= 0.5, 0),
         ("servo_max_lead_rad", |s| s.servo_max_lead_rad *= 1.5, 0),
         ("served_period", |s| s.served_period_s = 0.025, 0),
+        ("servo_velocity_limits", |s| s.servo_max_velocity[1] = f32::from_bits(s.servo_max_velocity[1].to_bits() + 1), 0),
     ];
     for cfg in [b601_modified(), so101_modified()] {
         let is_builtin = cfg.arm_model.chain().is_none();
@@ -96,14 +104,45 @@ fn self_test_rejects_each_altered_row() {
             }
             let mut s = snapshot(&cfg);
             alter(&mut s);
-            let err = self_test(&cfg, &s, served_period_s(&cfg)).expect_err(check);
+            let err = self_test(&cfg, &s, &live(&cfg)).expect_err(check);
             assert_eq!(err.check, *check, "{err:?}");
         }
         // a structurally broken snapshot fails at the rebuild
         let mut s = snapshot(&cfg);
         s.arm_joints.reverse();
-        assert_eq!(self_test(&cfg, &s, served_period_s(&cfg)).unwrap_err().check, "rebuild");
+        assert_eq!(self_test(&cfg, &s, &live(&cfg)).unwrap_err().check, "rebuild");
     }
+}
+
+#[test]
+fn self_test_compares_with_the_live_reference_period() {
+    // SO-ARM101 (Feetech): the 40 ms grid is served only while the RT executor owns the arm;
+    // otherwise the reference path uses the control period and the snapshot's 40 ms is wrong.
+    let cfg = so101();
+    let s = snapshot(&cfg);
+    assert_eq!(s.served_period_s, 0.040);
+    let not_rt = LiveState { served_period_s: live_served_period_s(&cfg, false), joint_zero_offsets: &[] };
+    assert_eq!(self_test(&cfg, &s, &not_rt).unwrap_err().check, "served_period");
+    self_test(&cfg, &s, &live(&cfg)).unwrap();
+}
+
+#[test]
+fn non_finite_seed_is_not_stored_and_outputs_stay_finite() {
+    let cfg = b601();
+    let m = model(&cfg);
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let mut bad = B601_INSPECT;
+    bad[2] = f64::NAN;
+    assert!(!st.reseed(&m, &bad));
+    assert!(!st.seeded());
+    let out = st.step(&m, &input(&B601_INSPECT, [0.05, 0.0, 0.0, 0.0, 0.0, 0.0], FRAME_BASE));
+    assert_eq!(out.status, status::INVALID_INPUT);
+    assert!(out.q_target.iter().chain(out.tcp.iter()).all(|v| v.is_finite()), "{out:?}");
+    assert_eq!(out.q_target, B601_INSPECT, "the previous committed target is kept");
+    let mut far = B601_INSPECT;
+    far[0] = 50.0;
+    assert!(!st.reseed(&m, &far));
 }
 
 #[test]
@@ -241,8 +280,15 @@ fn lcg(seed: &mut u64) -> f64 {
 /// Native vectors: per profile the snapshot JSON, FK probes and step sequences with every output.
 fn parity_vectors() -> Value {
     let mut profiles = Vec::new();
-    for (name, cfg) in [("b601_dm", b601_modified()), ("so_arm101", so101_modified()), ("b601_dm_stock", b601()), ("so_arm101_stock", so101())] {
-        let snap = snapshot(&cfg);
+    // the last profile lifts the caps and lowers σ0 so the stretched seed makes solver steps
+    // above BRANCH_RAD (a BRANCH vector)
+    for (name, cfg, fast) in [("b601_dm", b601_modified(), false), ("so_arm101", so101_modified(), false),
+        ("b601_dm_stock", b601(), false), ("so_arm101_stock", so101(), false), ("b601_dm_branch", b601(), true)] {
+        let mut snap = snapshot(&cfg);
+        if fast {
+            snap.caps.linear_mps = 3.0;
+            snap.tuning.sigma0 = 1e-9;
+        }
         let snap_json = serde_json::to_string(&snap).unwrap();
         let (_, m) = JogModel::from_json(&snap_json).unwrap();
         let fk: Vec<Value> = probe_poses(&cfg).iter().map(|q| {
@@ -253,13 +299,18 @@ fn parity_vectors() -> Value {
         let mut seed = 0x5eed_u64 ^ (cfg.arm_dof() as u64);
         let mut starts = vec![start_pose(&cfg)];
         starts.extend(probe_poses(&cfg).into_iter().skip(2).take(3));
+        // near the stretched singular pose: large solver steps, refused as BRANCH
+        let mut stretched = [0.0; 8];
+        stretched[1] = 1e-3;
+        starts.push(stretched);
         for q0 in starts {
             let mut st = JogState::default();
             st.reseed(&m, &q0);
             let mut q = q0;
             let mut steps = Vec::new();
             for i in 0..40 {
-                let twist: [f64; 6] = std::array::from_fn(|a| if a < 3 { 0.08 * lcg(&mut seed) } else { 0.6 * lcg(&mut seed) });
+                let lin = if fast { 3.0 } else { 0.08 };
+                let twist: [f64; 6] = std::array::from_fn(|a| if a < 3 { lin * lcg(&mut seed) } else { 0.6 * lcg(&mut seed) });
                 let frame = (i % 3) as u8;
                 let mut meas = q;
                 meas[0] += 0.002 * lcg(&mut seed);
@@ -300,6 +351,9 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
         }
     }
     assert!(committed > 100, "committed {committed}, statuses {seen:?}");
+    for want in [status::OK, status::SINGULAR, status::REFUSED, status::BRANCH] {
+        assert!(seen.contains(&u64::from(want)), "status {want} missing from the vectors: {seen:?}");
+    }
     if let Ok(path) = std::env::var("ARMD_JOG_VECTORS_OUT") {
         std::fs::write(&path, serde_json::to_vec(&a).unwrap()).unwrap();
         eprintln!("wrote {path}; statuses {seen:?}, committed {committed}");

@@ -11,7 +11,7 @@
 //! | `[24..30)` | in: twist `[vx, vy, vz, wx, wy, wz]` |
 //! | `30` / `31` / `32` | in: frame (0 base, 1 tool, 2 camera), `dt_s`, `speed_scale` |
 //! | `33` | in: flags, bit 0 reseed (cleared by the step that consumes it) |
-//! | `[40..48)` | out: `q_target`; indices >= `arm_dof` are copied from `[0..8)` |
+//! | `[40..48)` | out: `q_target`; indices >= `arm_dof` are copied from `[0..8)` when finite |
 //! | `[48..54)` | out: TCP xyz + rpy |
 //! | `54` .. `58` | out: status, limited bits, applied scale, lag (rad), residual (m) |
 //!
@@ -120,7 +120,9 @@ pub fn step(handle: u32) -> u32 {
         let out = s.state.step(&s.model, &inp);
         let n = s.model.arm_dof();
         for i in 0..8 {
-            io[IO_Q_TARGET + i] = if i < n { out.q_target[i] } else { io[IO_Q_RESEED + i] };
+            // past the arm joints: the reseed input (the jaw target), never a non-finite value
+            let pass = io[IO_Q_RESEED + i];
+            io[IO_Q_TARGET + i] = if i < n { out.q_target[i] } else if pass.is_finite() { pass } else { out.q_target[i] };
         }
         io[IO_TCP..IO_TCP + 6].copy_from_slice(&out.tcp);
         io[IO_STATUS] = f64::from(out.status);

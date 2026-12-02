@@ -102,3 +102,93 @@ async fn jog_wasm_route_serves_the_embedded_artifact_or_404() {
         None => assert_eq!(res.status(), reqwest::StatusCode::NOT_FOUND),
     }
 }
+
+async fn rev_of(addr: SocketAddr) -> (u64, String, serde_json::Value) {
+    let (_, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    let rev = body["model_rev"].as_str().map(str::to_string).unwrap_or_default();
+    let gen = if rev.is_empty() { 0 } else { rev_parts(&rev).1 };
+    (gen, rev, body)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joint_zero_change_is_a_model_change() {
+    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
+    let (g1, _, _) = rev_of(addr).await;
+    let dof = ArmConfig::rebot_dm().dof;
+    sup.published_config_hub().update(|c| c.joint_zero_offsets = vec![0.01; dof]);
+    let (g2, _, body) = rev_of(addr).await;
+    assert!(g2 > g1, "joint zero change kept generation {g1}");
+    assert_eq!(body["snapshot"]["joint_zero_offsets"][0], 0.01);
+    assert_eq!(body["self_test"]["ok"], true, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generation_stays_monotonic_across_a_failed_build() {
+    let (addr, sup) = serve(ArmConfig::rebot_dm()).await;
+    let (g1, rev1, _) = rev_of(addr).await;
+    let saved = sup.published_config_hub().latest().unwrap().joint_zero_offsets.clone();
+    // a snapshot that cannot be built (non-finite joint zero): no model
+    sup.published_config_hub().update(|c| c.joint_zero_offsets = vec![f32::NAN; 7]);
+    let res = reqwest::get(format!("http://{addr}/api/v1/kinematics/model")).await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(body["wasm_jog"]["reason"].as_str().unwrap().starts_with("no_model") || body["wasm_jog"]["reason"] == "no_artifact", "{body}");
+    assert!(sup.hub().kin_model().observation_rev().is_none());
+    // restoring the original config issues a new generation, never the pre-failure token
+    sup.published_config_hub().update(|c| c.joint_zero_offsets = saved.clone());
+    let (g2, rev2, _) = rev_of(addr).await;
+    assert!(g2 > g1, "generation reissued: {rev1} -> {rev2}");
+    assert_ne!(rev1, rev2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_readers_never_stamp_an_older_config() {
+    let (_, sup) = serve(ArmConfig::rebot_dm()).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..3 {
+        let (sup, stop) = (sup.clone(), stop.clone());
+        readers.push(std::thread::spawn(move || {
+            let mut last = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = sup.kin_model(true);
+                let g = sup.hub().kin_model().generation();
+                assert!(g >= last, "generation went back {last} -> {g}");
+                last = g;
+            }
+        }));
+    }
+    for i in 0..200 {
+        let z = 0.001 * f64::from(i % 50 + 1);
+        sup.published_config_hub().update(|c| c.config.tcp_offset = [0.0, 0.0, z]);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for r in readers {
+        r.join().unwrap();
+    }
+    // the model in force is built from the config that is the latest
+    let m = sup.kin_model(true).unwrap();
+    let latest = sup.published_config_hub().latest().unwrap();
+    assert_eq!(m.snapshot.tcp_offset, latest.config.tcp_offset);
+    assert_eq!(sup.hub().kin_model().generation(), m.generation);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_endpoint_is_operator_only_under_pin_enforcement() {
+    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let router = create_router(sup.clone(), OperatorAuth::enforced("123456", 600));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::new();
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::FORBIDDEN);
+    let unlock = client.post(format!("http://{addr}/api/v1/auth/unlock")).json(&serde_json::json!({"pin": "123456", "set_cookie": false})).send().await.unwrap();
+    assert_eq!(unlock.status(), 200);
+    let token = unlock.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/model")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::OK);
+    // the artifact itself is code, not calibration: public
+    let res = client.get(format!("http://{addr}/api/v1/kinematics/jog.wasm")).send().await.unwrap();
+    assert_ne!(res.status(), reqwest::StatusCode::FORBIDDEN);
+}
