@@ -71,6 +71,8 @@ pub struct FeetechArmDriver<T: Transport> {
     /// Present-position steps from the previous startup survey; a speed-register reading
     /// counts as motion only when the position also changed since that survey.
     pub(super) feetech_probe_prev_steps: [Option<i32>; crate::rt_core::mailbox::MAX_DOF],
+    /// A startup survey already ran on this line (a repeated survey waits out reply-width reuse).
+    pub(super) feetech_probe_ran: bool,
     pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
@@ -175,6 +177,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
             feetech_startup_probe_complete: false,
             feetech_probe_prev_steps: [None; crate::rt_core::mailbox::MAX_DOF],
+            feetech_probe_ran: false,
             feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
