@@ -117,15 +117,15 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, driver_served_period_s: f6
         let tcp_live = cfg.end_to_tcp(&end);
         let tcp_snap = model.tcp_pose(q);
         let dp = k::norm(&k::sub(&tcp_live.p, &tcp_snap.p));
-        if !(dp <= POS_TOL_M) {
+        if dp.is_nan() || dp > POS_TOL_M {
             return fail("tcp_position", format!("probe {pi}: {dp:e} m"));
         }
         let dr = k::angle_between(&tcp_live.r, &tcp_snap.r);
-        if !(dr <= ROT_TOL_RAD) {
+        if dr.is_nan() || dr > ROT_TOL_RAD {
             return fail("tcp_rotation", format!("probe {pi}: {dr:e} rad"));
         }
         let dc = k::angle_between(&k::cam_rotation(&end, &rec), &model.cam_rotation(q));
-        if !(dc <= ROT_TOL_RAD) {
+        if dc.is_nan() || dc > ROT_TOL_RAD {
             return fail("camera_rotation", format!("probe {pi}: {dc:e} rad"));
         }
     }
