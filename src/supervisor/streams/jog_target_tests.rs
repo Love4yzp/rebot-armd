@@ -2,6 +2,8 @@ fn jog_rig() -> Rig {
     let mut r = rig();
     r.fx.core.rt_executor_owned = true;
     r.fx.core.recompute_active_kin_hash();
+    let h = r.fx.core.active_kin_hash;
+    r.fx.core.core.hub().kin_model().set_hash_for_test(h);
     r
 }
 
@@ -19,6 +21,7 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
     assert_ne!(a, b);
     assert_eq!(r.consume(&a_frame), Err("MODEL_STALE"));
     assert!(r.target0().is_none());
+    r.fx.core.core.hub().kin_model().set_hash_for_test(b);
     let b_frame = TargetFrame { kin_hash: b, ..a_frame };
     assert_eq!(r.consume(&b_frame), Ok(()));
     assert!(close(r.target0(), q0 + 0.002));
@@ -29,6 +32,7 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
     r.fx.step();
     assert!(r.target0().is_none(), "B's retained target survived the return to A");
     assert_eq!(r.consume(&b_frame), Err("MODEL_STALE"));
+    r.fx.core.core.hub().kin_model().set_hash_for_test(a);
     assert_eq!(r.consume(&a_frame), Ok(()));
 }
 
@@ -138,7 +142,9 @@ fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
     r.fx.core.fence_stale_model_target();
     assert!(r.target0().is_some(), "the released target's tag fenced a new plain target");
 
-    let current = TargetFrame { kin_hash: r.fx.core.active_kin_hash, ..tagged };
+    let current_hash = r.fx.core.active_kin_hash;
+    r.fx.core.core.hub().kin_model().set_hash_for_test(current_hash);
+    let current = TargetFrame { kin_hash: current_hash, ..tagged };
     assert_eq!(r.consume(&current), Ok(()));
     r.fx.core.rt_executor_owned = false;
     assert_eq!(r.consume(&current), Err("MODEL_STALE"));
@@ -151,6 +157,7 @@ fn a_served_period_change_fences_the_retained_and_queued_targets_before_intake()
     let mut r = jog_rig();
     r.fx.core.update_jog_served_period(true);
     let old = r.fx.core.active_kin_hash;
+    r.fx.core.core.hub().kin_model().set_hash_for_test(old);
     let stream = servo_stream(r.gen);
     let tagged = TargetFrame { kin_hash: old, ..r.raw_frame(stream, r.authority(), 0.002) };
     assert_eq!(r.consume(&tagged), Ok(()));

@@ -1004,6 +1004,7 @@ fn tagged_target_refusal_and_retained_fence_are_allocation_free() {
     inner.bump_motion_config_revision();
     let hash = inner.core.hub().kin_model().active_kin_hash();
     assert_ne!(hash, 0);
+    inner.core.hub().kin_model().set_hash_for_test(hash);
     let stamp = inner.current_admission_stamp();
     let admitted = inner.check_admission(stamp).unwrap();
     SupervisorInner::authorize_servo_stream(admitted, gen).unwrap();

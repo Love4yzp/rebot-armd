@@ -157,13 +157,17 @@ impl KinModelHub {
         (bits != 0).then(|| f64::from_bits(bits))
     }
 
-    /// RT-safe observation fill. The caller supplies the live owner-local hash.
-    pub fn rev_for(&self, active_hash: u64) -> Option<HolderLabel> {
-        (!self.feetech_unsupported.load(Ordering::Acquire)
+    /// RT-safe readiness predicate: the worker has installed a self-tested model for `active_hash`.
+    pub fn is_ready_hash(&self, active_hash: u64) -> bool {
+        !self.feetech_unsupported.load(Ordering::Acquire)
             && !self.jog_gen_exhausted.load(Ordering::Acquire)
             && active_hash != 0
-            && self.ready_kin_hash.load(Ordering::Acquire) == active_hash)
-            .then(|| label(active_hash))
+            && self.ready_kin_hash.load(Ordering::Acquire) == active_hash
+    }
+
+    /// RT-safe observation fill. The caller supplies the live owner-local hash.
+    pub fn rev_for(&self, active_hash: u64) -> Option<HolderLabel> {
+        self.is_ready_hash(active_hash).then(|| label(active_hash))
     }
 
     /// The hash currently matching the owner and a self-tested worker model.
@@ -189,20 +193,33 @@ impl KinModelHub {
         }
     }
 
-    /// Validate the exact spelling of the current wire token. Missing means untagged.
-    pub fn servo_kin_hash(&self, rev: Option<&serde_json::Value>) -> Result<u64, &'static str> {
+    /// Validate wire token syntax without comparing against live model state.
+    /// Missing means untagged (`Ok(0)`).
+    pub fn parse_servo_kin_hash(rev: Option<&serde_json::Value>) -> Result<u64, &'static str> {
         let Some(rev) = rev else { return Ok(0) };
         let rev = rev.as_str().ok_or("invalid_model_rev")?;
         if rev.len() != 16
             || !rev
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || rev == "0000000000000000"
         {
             return Err("invalid_model_rev");
         }
+        let parsed = u64::from_str_radix(rev, 16).map_err(|_| "invalid_model_rev")?;
+        if parsed == 0 {
+            return Err("invalid_model_rev");
+        }
+        Ok(parsed)
+    }
+
+    /// Validate the exact spelling of the current wire token. Missing means untagged.
+    pub fn servo_kin_hash(&self, rev: Option<&serde_json::Value>) -> Result<u64, &'static str> {
+        let parsed = Self::parse_servo_kin_hash(rev)?;
+        if parsed == 0 {
+            return Ok(0);
+        }
         self.exposed_hash()
-            .filter(|&hash| label(hash).as_str() == rev)
+            .filter(|&hash| hash == parsed)
             .ok_or("model_stale")
     }
 

@@ -260,6 +260,10 @@ fn jog_fence_rt_consume_step_release_and_observation_are_alloc_free() {
         inner.target_positions = pose.to_vec();
         inner.commanded_velocities = vec![0.0; 7];
         inner.commanded_accelerations = vec![0.0; 7];
+        let kin_hash = inner.core.hub().kin_model().active_kin_hash();
+        if kin_hash != 0 {
+            inner.core.hub().kin_model().set_hash_for_test(kin_hash);
+        }
         inner.prewarm_rt_buffers();
         inner.prewarm_observation_slots();
         (inner, gen)

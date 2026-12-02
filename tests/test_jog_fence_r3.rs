@@ -108,6 +108,10 @@ impl RtJogRig {
             inner.commanded_velocities = vec![0.0; q.len()];
             inner.commanded_accelerations = vec![0.0; q.len()];
         }
+        let kin_hash = inner.core.hub().kin_model().active_kin_hash();
+        if kin_hash != 0 {
+            inner.core.hub().kin_model().set_hash_for_test(kin_hash);
+        }
         inner.prewarm_rt_buffers();
         inner.prewarm_observation_slots();
 

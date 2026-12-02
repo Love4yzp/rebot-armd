@@ -342,6 +342,7 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             inner.fill_observation(0.0, &mut obs);
 
             let hash = inner.core.hub().kin_model().active_kin_hash();
+            inner.core.hub().kin_model().set_hash_for_test(hash);
             let fence = inner.core.hub().jog_fence().clone();
             let ep = inner.safety.epoch_id();
             let rev = inner.workspace_revision;

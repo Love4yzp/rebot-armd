@@ -340,7 +340,17 @@ impl SupervisorInner {
     }
 
     pub(crate) fn stale_jog_hash(&self, kin_hash: u64) -> bool {
-        kin_hash != 0 && (!self.rt_executor_owned || kin_hash != self.active_kin_hash)
+        if kin_hash == 0 {
+            return false;
+        }
+        if !self.rt_executor_owned || kin_hash != self.active_kin_hash {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.core.hub().kin_model().is_ready_hash(self.active_kin_hash) {
+            return true;
+        }
+        false
     }
 
     pub(in crate::supervisor) fn has_tagged_servo_intent(&self) -> bool {
