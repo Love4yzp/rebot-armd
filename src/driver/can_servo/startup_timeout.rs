@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::driver::can_servo::{ContinuityBypass, DamiaoArmDriver, StopStamp, TxKind, TxRefusal};
 use crate::driver::{
-    ArmDriver, ArmDriverError, CommissioningExt, Deadline, RestPoseGateStatus,
+    ArmDriver, ArmDriverError, CommissioningExt, Deadline,
     StartupTimeoutOutcome, StartupTimeoutSubmission,
 };
 use crate::protocol::damiao;
@@ -250,10 +250,13 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             let (gate_seq, oldest_round_three) = self.gather_startup_write_evidence(stamp)?;
             estop_ok()?;
             self.strict_stop_check(Some(stamp))?;
-            let envelope = self.rest_envelope.ok_or(ArmDriverError::ProtocolStatic(
-                "startup TIMEOUT write requires a configured rest envelope",
-            ))?;
-            let deadline = Deadline::after(oldest_round_three, envelope.feedback_max_age);
+            // The write needs fresh disarm proof only: TIMEOUT is a RAM register of a disabled
+            // motor, so the arm's pose does not matter (B601-DM 2026-12-02: J4 0.105 rad off rest
+            // blocked the restore and every Enable until armd restarted).
+            let max_age = self
+                .rest_envelope
+                .map_or(crate::driver::ZERO_FEEDBACK_MAX_AGE, |envelope| envelope.feedback_max_age);
+            let deadline = Deadline::after(oldest_round_three, max_age);
             self.clear_startup_reply_log();
             self.ensure_release_tx_tick();
             let mut gate_error = None;
@@ -268,11 +271,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         driver.check_startup_disarm_evidence(gate_seq)?;
                         driver.drain_startup_rx()?;
                         driver.check_startup_disarm_evidence(gate_seq)?;
-                        if !driver.is_hardware_disarmed_confirmed()
-                            || driver.evaluate_rest_pose_gate() != RestPoseGateStatus::Confirmed
-                        {
+                        if !driver.is_hardware_disarmed_confirmed() {
                             return Err(ArmDriverError::ProtocolStatic(
-                                "startup TIMEOUT write requires fresh disarm and confirmed rest",
+                                "startup TIMEOUT write requires fresh confirmed disarm of every motor",
                             ));
                         }
                         estop_ok()?;
