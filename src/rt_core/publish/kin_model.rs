@@ -286,9 +286,11 @@ impl KinModelHub {
         let stop_w = Arc::clone(&stop);
         let spawned = std::thread::Builder::new().name("armd-kin-model".into()).spawn(move || {
             #[cfg(target_os = "linux")]
-            // SAFETY: sched_setscheduler on the calling thread (pid 0) with a valid param.
+            // SAFETY: sched_param is plain data (zeroed is valid; musl has extra fields);
+            // sched_setscheduler on the calling thread (pid 0).
             unsafe {
-                let p = libc::sched_param { sched_priority: 0 };
+                let mut p: libc::sched_param = std::mem::zeroed();
+                p.sched_priority = 0;
                 let _ = libc::sched_setscheduler(0, libc::SCHED_OTHER, &p);
             }
             while !stop_w.load(Ordering::Acquire) {
