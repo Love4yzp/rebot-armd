@@ -7,6 +7,7 @@ mod gripper_calib;
 mod gripper_force;
 mod macro_children;
 mod move_path_joint;
+mod move_relative_jog;
 mod place;
 mod planned_speed_cap;
 mod planning_limits;
