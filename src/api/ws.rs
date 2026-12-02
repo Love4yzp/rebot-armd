@@ -39,6 +39,9 @@ use config::*;
 mod servo;
 #[allow(unused_imports)]
 use servo::*;
+mod reject;
+#[allow(unused_imports)]
+use reject::*;
 pub(crate) mod dispatch;
 mod urgent_stop;
 #[cfg(test)]
@@ -232,34 +235,6 @@ fn runs_during_macro_check(value: &Value) -> bool {
         .is_some_and(|e| e.admission == AdmissionClass::OrdinarySession)
 }
 
-/// The reply to a message cancelled by a stop / e-stop before it ran (`code` STOPPED /
-/// ESTOP_ACTIVE). None for messages that are not acknowledged.
-/// Preserves the legacy cancellation precedence (`command` > `preset` > `servo::is_servo_frame`),
-/// including mixed-field lease frames carrying `positions` or `mode: "cartesian_joint_stream"`.
-fn cancelled_reply(value: &Value, code: &str, epoch: Option<u64>) -> Option<Value> {
-    let raw_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    let mut reply = json!({"status":409, "code":code, "error":code, "message":"Cancelled by a stop before it began"});
-    if let Some(ep) = epoch {
-        reply["epoch_id"] = json!(ep);
-    }
-    if raw_kind == "command" {
-        reply["type"] = json!("command_reject");
-        reply["request_id"] = value.get("request_id").cloned().unwrap_or(Value::Null);
-    } else if raw_kind == "preset" {
-        reply["type"] = json!("preset_reject");
-        reply["name"] = value.get("name").cloned().unwrap_or(Value::Null);
-    } else if servo::is_servo_frame(raw_kind, value) {
-        reply["type"] = json!("servo_reject");
-        reply["reason"] = json!("stopped");
-        if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-            servo::attach_jog_tag(&mut reply, armed, seq);
-        }
-    } else {
-        return None;
-    }
-    Some(reply)
-}
-
 pub(super) fn validate_command_body_common(body: &Value) -> Result<(), &'static str> {
     if !body.is_object() { return Err("Command body must be an object"); }
     if body.get("duration_secs").filter(|v| !v.is_null()).is_some_and(|d| d.as_f64().is_none()) {
@@ -268,88 +243,8 @@ pub(super) fn validate_command_body_common(body: &Value) -> Result<(), &'static 
     Ok(())
 }
 
-fn ws_status_reject(value: &Value, status: u16, code: &str, msg: &str, servo_reason: &str) -> Option<Value> {
-    let (kind, entry) = dispatch::classify(value);
-    match (kind, entry.map(|e| e.reply)) {
-        (FrameKind::AcquireLease, Some(ReplyPolicy::LeaseReply)) => {
-            let mut r = json!({"type":"lease_rejected", "status":status, "code":code, "error":code, "message":msg});
-            if let Some(s) = value.get("seq").and_then(Value::as_u64) { r["seq"] = json!(s); }
-            Some(r)
-        }
-        (FrameKind::ReleaseLease, Some(ReplyPolicy::LeaseReply)) => {
-            Some(json!({"type":"lease_released", "success":false, "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Command, _) => {
-            Some(json!({"type":"command_reject", "request_id":value.get("request_id"), "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Preset, Some(ReplyPolicy::PresetReply)) => {
-            Some(json!({"type":"preset_reject", "name":value.get("name"), "status":status, "code":code, "error":code, "message":msg}))
-        }
-        (FrameKind::Servo | FrameKind::ImplicitServo, Some(ReplyPolicy::ServoRejectOnly)) => {
-            let mut r = json!({"type":"servo_reject", "reason":servo_reason, "status":status, "code":code, "error":code, "message":msg});
-            if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-                servo::attach_jog_tag(&mut r, armed, seq);
-            }
-            Some(r)
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod routing_tests;
-
-fn owner_routing_reject(
-    value: &Value,
-    supervisor: &ArmSupervisor,
-    connection: &str,
-    generation: u64,
-) -> Option<Value> {
-    let mut reply = if supervisor.startup_bus_silent() {
-        arm_silent_routing_reject(value)?
-    } else {
-        let owner_mode = supervisor.owner_mode();
-        if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-            if let Some(reply) = dispatch::executor_unrecognized_reply(value, supervisor, connection, generation) {
-                reply
-            } else {
-                executor_routing_reject(value, owner_mode)?
-            }
-        } else {
-            executor_routing_reject(value, owner_mode)?
-        }
-    };
-    if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-        if generation != 0 && value.get("generation").and_then(Value::as_u64) == Some(generation) {
-            let _ = supervisor.hub().jog_fence().abort(armed, servo::cause_from_reply(&reply));
-        }
-        servo::attach_jog_tag(&mut reply, armed, seq);
-    }
-    Some(reply)
-}
-
-fn arm_silent_routing_reject(value: &Value) -> Option<Value> {
-    ws_status_reject(
-        value,
-        503,
-        "ARM_SILENT",
-        crate::rt_core::executor::start_state::ARM_SILENT,
-        "arm_silent",
-    )
-}
-
-fn executor_routing_reject(value: &Value, owner_mode: u8) -> Option<Value> {
-    let (code, msg) = if owner_mode == crate::supervisor::OWNER_EXECUTOR {
-        ("EXECUTOR_ROUTING_PENDING", "WebSocket message is not yet routed through the RT executor")
-    } else {
-        ("EXECUTOR_UNAVAILABLE", "RT executor ownership is transitioning or unavailable")
-    };
-    ws_status_reject(value, 503, code, msg, "executor_routing_pending")
-}
-
-fn backlog_full_reject(value: &Value) -> Option<Value> {
-    ws_status_reject(value, 503, "BACKLOG_FULL", "WebSocket ordinary message backlog is full", "backlog_full")
-}
 
 /// Per-connection RAII gate pausing `subscribe_action_terminals` delivery for this connection
 /// while `worker_task` executes an immediate owner command and enqueues its reply on `ordinary_tx`.

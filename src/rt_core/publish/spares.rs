@@ -1,6 +1,35 @@
 use crate::model::{IsolatedAxisRecord, PositionInhibitRecord};
 
-use super::{ObservationSpares, StatePublisher};
+use super::StatePublisher;
+
+/// Preallocated per-slot spares reused across `None <-> Some(...)` action message and policy
+/// observation transitions so RT publication never allocates or drops heap storage.
+#[derive(Debug, Default)]
+pub struct ObservationSpares {
+    pub action_msg: String,
+    pub prev_action_msg: String,
+    pub action_durability_warning: String,
+    pub prev_action_durability_warning: String,
+    #[cfg(feature = "policy-runtime")]
+    pub policy_obs: Option<crate::model::PolicyObservation>,
+    #[cfg(feature = "policy-runtime")]
+    pub policy_shadow_vec: Vec<f32>,
+}
+
+impl ObservationSpares {
+    pub fn preallocated() -> Self {
+        Self {
+            action_msg: String::with_capacity(256),
+            prev_action_msg: String::with_capacity(256),
+            action_durability_warning: String::with_capacity(256),
+            prev_action_durability_warning: String::with_capacity(256),
+            #[cfg(feature = "policy-runtime")]
+            policy_obs: Some(crate::model::PolicyObservation::preallocated_rt()),
+            #[cfg(feature = "policy-runtime")]
+            policy_shadow_vec: Vec::with_capacity(super::super::mailbox::MAX_DOF),
+        }
+    }
+}
 
 /// Heap storage reserved once per publication slot and moved in and out of its optional fields.
 #[derive(Debug)]
