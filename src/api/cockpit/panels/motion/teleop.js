@@ -32,6 +32,9 @@ const IK_MSG = {
 // camera-view frame: only on the declared B601 client-IK family (index 4 = URDF joint5, index 5 = joint6).
 // Simple mode always uses it; the stored view/base choice applies to expert mode only.
 const viewActive = () => armUi.allows('view_frame') && (S.ui === 'simple' || C.frame === 'view');
+// Simple mode, every Cartesian family: the right wrist stick (#pad-srot). View frame (B601): J4 look up / down, J5 turn
+// (cartTickView); other families: J4 wrist pitch, J5 wrist roll / swing (cartTick). It replaces the Pose toggle.
+const wristStickOn = () => armUi.allows('cart_mode') && S.ui === 'simple';
 function cartSync(pos) {
   if (isSoArmProfile()) {
     const tcp = S.obs?.tcp;
@@ -848,6 +851,7 @@ for (const ev of ['touchstart', 'mousedown']) {
 function applyFrame() {
   const dof7 = armUi.allows('view_frame'), view = viewActive();
   document.body.classList.toggle('cart-view', view);
+  document.body.classList.toggle('wrist-stick', wristStickOn());
   $('frame-seg-e').hidden = !dof7;
   $('frame-row-e').hidden = !dof7;
   for (const b of $('frame-seg-e').children) {

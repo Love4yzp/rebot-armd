@@ -305,6 +305,7 @@ function setUi(ui) {
   const wasView = viewActive();
   S.ui = ui;
   if (viewActive() !== wasView) onFrameChange();
+  else applyFrame(); // the wrist stick follows the UI mode on every family
   document.body.classList.toggle('ui-simple', ui === 'simple');
   document.body.classList.toggle('ui-expert', ui === 'expert');
   for (const b of $('ui-seg').children) {
