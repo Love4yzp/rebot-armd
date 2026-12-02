@@ -182,8 +182,8 @@ const CAMERA_RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 /// The camera gate held open during one run (rebot-vision camera hold, a subscription without
 /// pipelines): with inference idle the gate runs at 1 fps and a trigger waits for the gate; held,
-/// the trigger is served by the next frame. Only for [`FrameSource::Gray`]: there the frame is
-/// fetched by its id, while `/snapshot.jpg` would refresh with frames that are not the trigger's.
+/// the trigger is served by the next frame. Measurement holds the camera for [`FrameSource::Gray`],
+/// where the frame is fetched by its id. Triggered grasps also hold the camera.
 /// [`CameraHold::release`] at the end of the run (every outcome); on a panic `Drop` stops the
 /// refresh and the hold expires after [`CAMERA_HOLD_TTL_MS`].
 pub struct CameraHold {
@@ -215,10 +215,10 @@ impl CameraHold {
                         match src.camera_hold(&client, CAMERA_HOLD_TTL_MS).await {
                             Ok(t) => {
                                 let mut cur = ticket.lock().unwrap_or_else(|e| e.into_inner());
-                                if *cur != t { tracing::info!("measure_multiview: camera hold now {t:?} (was {cur:?})"); }
+                                if *cur != t { tracing::info!("{client}: camera hold now {t:?} (was {cur:?})"); }
                                 *cur = t;
                             }
-                            Err(e) => tracing::warn!("measure_multiview: camera hold refresh failed: {e}"),
+                            Err(e) => tracing::warn!("{client}: camera hold refresh failed: {e}"),
                         }
                     }
                 }));
@@ -226,7 +226,7 @@ impl CameraHold {
             }
             Ok(None) => h.status = "unsupported",
             Err(e) => {
-                tracing::warn!("measure_multiview: camera hold not taken ({e}); triggers wait for the idle camera gate");
+                tracing::warn!("{}: camera hold not taken ({e}); triggers wait for the idle camera gate", h.client);
                 h.status = "failed";
             }
         }

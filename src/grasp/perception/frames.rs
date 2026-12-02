@@ -225,6 +225,8 @@ pub struct ModeInfo {
     pub reported: bool,
     /// `per_request_pipelines` (perception API 2).
     pub per_request_pipelines: bool,
+    /// Provider process identity from the same mode read as the model generation.
+    pub instance_id: Option<String>,
     /// `available.yolo` (true when not reported): a detector is loaded. An older provider
     /// reports `model.kind` `detect` with the slot empty, so the kind alone does not tell.
     pub yolo_available: bool,
@@ -326,7 +328,7 @@ impl ModeInfo {
                 reported: false, per_request_pipelines: false, yolo_available: true,
                 aruco_available: false, depth_available: false, gray_available: false,
                 gray_format: Ok(None), upstream_loopback: true, depth_metric: false,
-                model_kind: None, vision: Ok(None), models: None,
+                model_kind: None, vision: Ok(None), models: None, instance_id: None,
             };
         };
         let vision = match v.get("mode").and_then(Value::as_str) {
@@ -347,6 +349,7 @@ impl ModeInfo {
             model_kind: v.get("model").and_then(|m| m.get("kind")).and_then(Value::as_str).map(str::to_string),
             vision,
             models: ProviderModels::parse(v),
+            instance_id: v.get("instance_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned),
         }
     }
 
@@ -363,7 +366,7 @@ impl ModeInfo {
             reported: per_request_pipelines || matches!(vision, Ok(Some(_))),
             per_request_pipelines, yolo_available: true, aruco_available, depth_available,
             gray_available, gray_format: Ok(None), upstream_loopback: true, depth_metric: false,
-            model_kind: None, vision, models: None,
+            model_kind: None, vision, models: None, instance_id: None,
         })
     }
 }

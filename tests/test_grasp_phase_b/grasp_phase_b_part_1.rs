@@ -753,6 +753,7 @@ impl DetectionSource for PhaseBVision {
             }
             Ok(ModeInfo {
                 reported: true,
+                instance_id: None,
                 per_request_pipelines: per_req,
                 yolo_available: true,
                 aruco_available: false,

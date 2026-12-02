@@ -16,10 +16,9 @@ pub use gray::{
 };
 
 pub use http::{
-    grasp_mode, rescale_frame_to_cam, CameraHoldTicket, DetectionSource, HttpDetectionSource,
+    grasp_mode, rescale_frame_to_cam, CameraHoldTicket, DetectionSource, FrameRead, HttpDetectionSource,
     GRASP_PIPELINES,
 };
-pub(crate) use http::TRIGGER_WAIT_MS;
 
 pub use tracking::{box_centre, box_changed_px, iou, parse_detections, parse_markers, Tracker};
 pub(super) use tracking::{f, median};

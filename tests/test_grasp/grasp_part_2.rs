@@ -74,6 +74,95 @@ async fn delayed_detector_recovers_from_stale_frames() {
     }
 }
 
+/// The idle camera gate can take longer than a trigger's old one-second wait.
+#[tokio::test]
+async fn triggered_grasp_holds_camera_through_descent_and_releases_on_exit() {
+    for detector_fails in [false, true] {
+        let (rig, _) = v8_recheck_rig().await;
+        rig.sim.per_request.store(true, Ordering::SeqCst);
+        rig.sim.camera_gate_latency.store(true, Ordering::SeqCst);
+        rig.sim.failing.store(detector_fails, Ordering::SeqCst);
+        let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+        let mut held_at_descend = false;
+        let a = wait_done(&rig.sup, id, 60.0, |a| {
+            if a.phase.as_deref() == Some("descend") {
+                held_at_descend |= rig.sim.camera_held.load(Ordering::SeqCst);
+            }
+        }).await;
+        if detector_fails {
+            assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("DETECTION_UNAVAILABLE")), "{a:?}");
+        } else {
+            assert_eq!((a.state.as_str(), a.holding), ("done", Some(true)), "{a:?}");
+            assert!(held_at_descend, "camera hold must stay active through descent");
+        }
+        assert!(!rig.sim.camera_held.load(Ordering::SeqCst), "camera still held after {a:?}");
+        assert_eq!(rig.sim.camera_releases.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn triggered_grasp_stop_releases_camera_during_pending_read() {
+    let (rig, _) = v8_recheck_rig().await;
+    rig.sim.per_request.store(true, Ordering::SeqCst);
+    rig.sim.camera_gate_latency.store(true, Ordering::SeqCst);
+    rig.sim.stall_trigger.store(true, Ordering::SeqCst);
+    let id = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap().0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while rig.sim.trigger_calls.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("grasp reached the stalled detector");
+    assert!(rig.sim.camera_held.load(Ordering::SeqCst));
+    {
+        let mut inner = rig.sup.inner().write().await;
+        inner.stop_motion();
+        inner.request_macro_stop();
+    }
+    let a = wait_done(&rig.sup, id, 2.0, |_| {}).await;
+    assert_eq!((a.state.as_str(), a.code.as_deref()), ("cancelled", Some("STOPPED")), "{a:?}");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while rig.sim.camera_held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.expect("cancelled grasp released the camera");
+    assert_eq!(rig.sim.camera_releases.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.sim.trigger_calls.lock().unwrap().len(), 1, "no retry after stop");
+}
+
+/// Latest results can recover a timed-out trigger, but still need a capture after settle.
+#[tokio::test]
+async fn triggered_grasp_needs_fresh_late_frame_after_timeout() {
+    for stale in [false, true] {
+        let (rig, _) = v8_recheck_rig().await;
+        rig.sim.per_request.store(true, Ordering::SeqCst);
+        rig.sim.trigger_timeout.store(true, Ordering::SeqCst);
+        rig.sim.latest_returns_late_frame.store(true, Ordering::SeqCst);
+        rig.sim.stale.store(stale, Ordering::SeqCst);
+        let id = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap().0;
+        let a = wait_done(&rig.sup, id, 60.0, |_| {}).await;
+        if stale {
+            assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("TARGET_LOST")), "{a:?}");
+            assert!(a.message.as_deref().unwrap().contains("No frame captured after the motion settled"), "{a:?}");
+            assert!(!a.phase_ms.contains_key("descend"), "{a:?}");
+        } else {
+            assert_eq!((a.state.as_str(), a.holding), ("done", Some(true)), "{a:?}");
+            assert!(a.phase_ms.contains_key("descend"), "{a:?}");
+        }
+        assert!(rig.sim.next_frame_calls.load(Ordering::SeqCst) > 0);
+    }
+}
+
+#[tokio::test]
+async fn triggered_grasp_reports_inference_time_when_no_frames_arrive() {
+    let (rig, _) = v8_recheck_rig().await;
+    rig.sim.per_request.store(true, Ordering::SeqCst);
+    rig.sim.trigger_timeout.store(true, Ordering::SeqCst);
+    let id = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap().0;
+    let a = wait_done(&rig.sup, id, 60.0, |_| {}).await;
+    assert_eq!((a.state.as_str(), a.code.as_deref()), ("failed", Some("TARGET_LOST")), "{a:?}");
+    assert!(a.message.as_deref().unwrap().contains("No detection frames arrived (last inference_time_ms: 1524.5)"), "{a:?}");
+}
+
 // ---- J6 alignment ----
 
 /// The detector reports the long side at 30 deg from base x: the J6 roll turns the jaw closing
