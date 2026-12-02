@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::jog::content_hash::{keepout_lists, kin_content_hash};
 use crate::jog::{
-    self_test, served_period_s, KinSnapshot, LiveState, SelfTestFailure, WasmJogCapability, KIN_ABI,
+    self_test, KinSnapshot, LiveState, SelfTestFailure, WasmJogCapability, KIN_ABI,
 };
 use crate::model::HolderLabel;
 use crate::rt_core::ids::MAX_DOF;
@@ -379,7 +379,8 @@ impl KinModelHub {
             model: None,
             error: None,
         };
-        let (snapshot, snapshot_json) = match Self::build_snapshot(cfg) {
+        let live_period = f64::from_bits(live_bits);
+        let (snapshot, snapshot_json) = match Self::build_snapshot(cfg, live_period) {
             Ok(v) => v,
             Err(e) => {
                 next.error = Some(e);
@@ -388,7 +389,7 @@ impl KinModelHub {
         };
         let sha256 = crate::gravity::compute_sha256(snapshot_json.as_bytes());
         let live = LiveState {
-            served_period_s: f64::from_bits(live_bits),
+            served_period_s: live_period,
             joint_zero_offsets: &cfg.joint_zero_offsets,
         };
         let st = self_test(&cfg.config, &snapshot, &live);
@@ -410,13 +411,16 @@ impl KinModelHub {
         next
     }
 
-    fn build_snapshot(cfg: &PublishedConfig) -> Result<(KinSnapshot, String), String> {
+    fn build_snapshot(
+        cfg: &PublishedConfig,
+        served_period: f64,
+    ) -> Result<(KinSnapshot, String), String> {
         let (profile, runtime) = keepout_lists(&cfg.config, &cfg.keepout);
         let keepout = profile.iter().chain(runtime).cloned().collect();
         let snap = KinSnapshot::from_config(
             &cfg.config,
             keepout,
-            served_period_s(&cfg.config),
+            served_period,
             cfg.joint_zero_offsets.clone(),
         )?;
         let json = serde_json::to_string(&snap).map_err(|e| e.to_string())?;

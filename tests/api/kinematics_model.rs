@@ -12,14 +12,21 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn serve_with(auth: OperatorAuth) -> (SocketAddr, Arc<ArmSupervisor>, armd::rt_core::executor::RtExecutorHandle) {
-    let sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+async fn serve_with_config(
+    cfg: ArmConfig,
+    auth: OperatorAuth,
+) -> (SocketAddr, Arc<ArmSupervisor>, armd::rt_core::executor::RtExecutorHandle) {
+    let sup = Arc::new(ArmSupervisor::new(cfg));
     let handle = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.unwrap();
     let router = create_router(sup.clone(), auth);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (addr, sup, handle)
+}
+
+async fn serve_with(auth: OperatorAuth) -> (SocketAddr, Arc<ArmSupervisor>, armd::rt_core::executor::RtExecutorHandle) {
+    serve_with_config(ArmConfig::rebot_dm(), auth).await
 }
 
 async fn get(addr: SocketAddr, path: &str) -> (reqwest::StatusCode, Option<String>, serde_json::Value) {
@@ -331,4 +338,26 @@ async fn take_back_hashes_legacy_changes_before_exposing_the_model() {
     assert_ne!(model.model_rev, old);
     assert_eq!(model.snapshot.keepout[0].name, "legacy-change");
     assert_eq!(sup.hub().kin_model().servo_kin_hash(Some(&serde_json::json!(old))), Err("model_stale"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn so_arm101_mock_executor_publishes_verified_20ms_model() {
+    let cfg = ArmConfig::from_profile_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/profiles/so_arm101.json"
+    ))
+    .unwrap();
+    let (addr, sup, _h) = serve_with_config(cfg, OperatorAuth::disabled()).await;
+    let obs_rev = wait_obs_rev(addr, None, 2000).await;
+    let (status, _, body) = get(addr, "/api/v1/kinematics/model").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["self_test"]["ok"], true, "{body}");
+    assert_eq!(body["model_rev"].as_str(), Some(obs_rev.as_str()));
+    assert_eq!(parse_hash(&obs_rev), sup.hub().kin_model().active_kin_hash());
+    let snap: armd::jog::KinSnapshot = serde_json::from_value(body["snapshot"].clone()).unwrap();
+    assert_eq!(snap.served_period_s, 0.02);
+    let m = JogModel::from_snapshot(&snap).unwrap();
+    assert_eq!(m.arm_dof(), 5);
+    let reason = body["wasm_jog"]["reason"].as_str().unwrap_or("");
+    assert!(reason.is_empty() || reason == "no_artifact", "{body}");
 }

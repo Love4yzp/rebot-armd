@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::chain::{ArmModel, ChainGeometry, KinematicChain};
-use crate::jog::KinSnapshot;
+use crate::jog::{served_period_s, KinSnapshot};
 use crate::kinematics::Correction;
 use crate::model::{LinkCapsule, SpeedCap, WorkspacePolicy};
 
@@ -60,7 +60,7 @@ impl Inputs {
         let snapshot = KinSnapshot::from_config(
             &self.cfg,
             profile.iter().chain(runtime).cloned().collect(),
-            served_period_s(&self.cfg),
+            self.live_period,
             self.offsets.clone(),
         )
         .unwrap();
@@ -181,7 +181,7 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
     });
     m.check("servo lead cap", |x| x.cfg.servo_max_lead_rad += 0.01);
     m.check("served-period snapshot", |x| {
-        x.cfg.control_frequency_hz += 10
+        x.live_period *= 2.0;
     });
     m.check("joint zero offsets", |x| x.offsets[3] += 0.02);
     m.check("linear cap", |x| {
@@ -267,7 +267,7 @@ fn boot_and_live_period_change_hash_but_home_probe_does_not() {
     assert_eq!(m.json(), json);
     assert_eq!(m.hash(), original);
     m.live_period *= 2.0;
-    assert_eq!(m.json(), json);
+    assert_ne!(m.json(), json);
     assert_ne!(m.hash(), original);
 }
 

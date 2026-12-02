@@ -10,7 +10,7 @@ use crate::model::{
 };
 
 use super::snapshot::{
-    served_period_s, DEFAULT_ANGULAR_CAP_RPS, DEFAULT_LINEAR_CAP_MPS, DEFAULT_SIGMA0, JOG_MAX_DOF,
+    DEFAULT_ANGULAR_CAP_RPS, DEFAULT_LINEAR_CAP_MPS, DEFAULT_SIGMA0, JOG_MAX_DOF,
     JOINT_MAP_CONVENTION, KIN_ABI, SNAPSHOT_SCHEMA,
 };
 
@@ -36,7 +36,7 @@ pub(crate) fn keepout_lists<'a>(
 
 /// Digest of the exact kinematic inputs, including the daemon's boot identity. This is
 /// a local content identifier. Zero means an input exceeds the bounded jog domain.
-/// The configured period is hashed alongside the live period used by the self-test.
+/// The live served period is hashed alongside the kinematic configuration.
 pub fn kin_content_hash(
     cfg: &ArmConfig,
     keepout: &Keepout,
@@ -101,7 +101,6 @@ pub fn kin_content_hash(
         h.write_u32(cfg.servo_velocity_cap(index, limit.max_velocity).to_bits());
     }
     h.write_u32(cfg.servo_max_lead_rad.to_bits());
-    h.write_u64(served_period_s(cfg).to_bits());
     h.write_u64(served_period_bits);
     joint_zero_offsets.len().hash(&mut h);
     for z in joint_zero_offsets {

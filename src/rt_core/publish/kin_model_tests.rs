@@ -9,7 +9,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        let inner = crate::supervisor::SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+        Self::with_config(crate::model::ArmConfig::rebot_dm())
+    }
+
+    fn with_config(cfg: crate::model::ArmConfig) -> Self {
+        let inner = crate::supervisor::SupervisorInner::new(cfg);
         let cfgs = Arc::new(PublishedConfigHub::new(
             PublishedConfig::from_inner(&inner),
             0,
@@ -185,6 +189,7 @@ fn period_flip_withdraws_before_the_worker_checks() {
     let cfg = rig.cfgs.latest().unwrap();
     rig.check();
     let a = rig.assert_model(rig.kin.active_kin_hash());
+    assert_eq!(a.snapshot.served_period_s, 0.02);
     let alternate = rig.activate(&cfg, 0.04);
     assert_ne!(alternate, a.kin_hash);
     let mut sampled = Some(label(a.kin_hash));
@@ -195,20 +200,49 @@ fn period_flip_withdraws_before_the_worker_checks() {
         "the owner already changed cadence"
     );
     rig.check();
-    assert!(
-        rig.kin.observation_rev().is_none(),
-        "profile period parity failed"
-    );
-    if artifact::JOG_WASM.is_some() {
-        assert_eq!(
-            rig.kin.capability(true).reason.as_deref(),
-            Some("self_test:served_period")
-        );
-    }
+    let b = rig.assert_model(alternate);
+    assert_eq!(b.snapshot.served_period_s, 0.04);
+    assert_ne!(b.model_rev, a.model_rev);
+
     let restored = rig.activate(&cfg, 0.02);
     assert_eq!(restored, a.kin_hash);
+    assert!(
+        rig.kin.observation_rev().is_none(),
+        "the owner restored cadence before the worker check"
+    );
     rig.check();
-    assert_eq!(rig.assert_model(restored).model_rev, a.model_rev);
+    let c = rig.assert_model(restored);
+    assert_eq!(c.model_rev, a.model_rev);
+    assert_eq!(c.snapshot.served_period_s, 0.02);
+}
+
+#[test]
+fn so_arm101_mock_publishes_live_20ms_and_scheduled_40ms_models() {
+    let cfg = crate::model::ArmConfig::from_profile_file(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/profiles/so_arm101.json"
+    ))
+    .unwrap();
+    let rig = Rig::with_config(cfg);
+    let pub_cfg = rig.cfgs.latest().unwrap();
+    let mock_hash = rig.activate(&pub_cfg, 0.02);
+    rig.check();
+    let mock_model = rig.assert_model(mock_hash);
+    assert_eq!(mock_model.self_test, Ok(()));
+    assert_eq!(mock_model.snapshot.served_period_s, 0.02);
+    assert!(rig.kin.observation_rev().is_some());
+
+    let sched_hash = rig.activate(&pub_cfg, 0.04);
+    assert_ne!(sched_hash, mock_hash);
+    assert!(
+        rig.kin.observation_rev().is_none(),
+        "old token must be withdrawn immediately when cadence changes"
+    );
+    rig.check();
+    let sched_model = rig.assert_model(sched_hash);
+    assert_eq!(sched_model.self_test, Ok(()));
+    assert_eq!(sched_model.snapshot.served_period_s, 0.04);
+    assert_ne!(sched_model.model_rev, mock_model.model_rev);
 }
 
 #[test]

@@ -274,6 +274,55 @@ fn joint_limit_clamp_is_refused_by_the_residual() {
     assert_eq!(st.q_cand(), st.q_ref());
 }
 
+#[test]
+fn so_arm101_extended_pose_pitch_refuses_on_rot_only_drift_while_regular_poses_pass() {
+    let m = model(&so101());
+    let q_ext = [0.0, 0.809, -0.937, 0.921, 0.0, 0.0, 0.0, 0.0];
+    let reach = k::norm(&m.tcp_pose(&q_ext).p);
+    assert!(reach > 0.40, "expected reach > 0.40 m, got {reach}");
+
+    let mut st = JogState::default();
+    for dt_s in [0.04, 0.02] {
+        for wy in [-0.5, 0.5, -1.0, 1.0] {
+            assert!(st.reseed(&m, &q_ext));
+            let inp = JogInput {
+                dt_s,
+                ..input(&q_ext, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
+            };
+            let out = st.step(&m, &inp);
+            assert_eq!(out.status, status::REFUSED, "dt={dt_s} wy={wy}: {out:?}");
+            assert_eq!(st.q_cand(), st.q_ref());
+        }
+        for wy in [-0.1, 0.1] {
+            assert!(st.reseed(&m, &q_ext));
+            let inp = JogInput {
+                dt_s,
+                ..input(&q_ext, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
+            };
+            let out = st.step(&m, &inp);
+            assert_eq!(out.status, status::SINGULAR, "dt={dt_s} wy={wy}: {out:?}");
+            assert!(out.residual <= 0.3e-3, "dt={dt_s} wy={wy}: residual={}", out.residual);
+        }
+    }
+
+    let home = [0.0, -0.2, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0];
+    let inspect = [0.0, -0.45, 0.45, 0.95, 0.0, 0.0, 0.0, 0.0];
+    for (name, q) in [("home", home), ("inspect", inspect)] {
+        for dt_s in [0.02, 0.04] {
+            for wy in [-0.1, 0.1, -0.5, 0.5, -1.0, 1.0] {
+                assert!(st.reseed(&m, &q));
+                let inp = JogInput {
+                    dt_s,
+                    ..input(&q, [0.0, 0.0, 0.0, 0.0, wy, 0.0], FRAME_BASE)
+                };
+                let out = st.step(&m, &inp);
+                assert_eq!(out.status, status::OK, "{name} dt={dt_s} wy={wy}: {out:?}");
+                assert!(out.residual < 1e-4, "{name} dt={dt_s} wy={wy}: residual={}", out.residual);
+            }
+        }
+    }
+}
+
 fn lcg(seed: &mut u64) -> f64 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     ((*seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
