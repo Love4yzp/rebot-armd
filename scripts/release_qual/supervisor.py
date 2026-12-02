@@ -23,6 +23,9 @@ BASE_ENV_ALLOWLIST: Tuple[str, ...] = (
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "TERM",
     "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "RUSTUP_HOME", "CARGO_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
 )
+# The CI-tested jog WASM artifact and its digest pin, passed through to the deb gate
+# (scripts/build_deb.sh refuses without ARMD_JOG_WASM_SHA256).
+JOG_WASM_ENV: Tuple[str, ...] = ("ARMD_JOG_WASM", "ARMD_JOG_WASM_SHA256")
 PLAYWRIGHT_MARKERS: Tuple[str, ...] = (
     "PASS Scenario 1:", "PASS Scenario 2:", "PASS Scenario 3:", "PASS Scenario 4:",
     "PASS 5(f):", "PASS 6(e):", "PASS 7(c):", "PASS Scenario 8:", "PASS Scenario 9:",
@@ -398,7 +401,8 @@ class LocalQualSupervisor:
             shutil.copytree(Path(sdk["rebot_sdk_dir"]) / "rebot", sdk_snap / "rebot", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
             sdk["rebot_tree_sha256"] = artifacts.tree_sha256(sdk_snap / "rebot", skip_pycache=True)
             deb_name = f"rebot-teleop_{deb_ver}_riscv64.deb"; (bdir / "out_raw").mkdir(parents=True, exist_ok=True)
-            deb_env = self._base_env({"CARGO_PROFILE_DEV_DEBUG": "0", "RUSTFLAGS": eff_rf, "RECAMERA_TOOLCHAIN": linker["toolchain_root"],
+            jog_env = {k: self.caller_env[k] for k in JOG_WASM_ENV if self.caller_env.get(k)}
+            deb_env = self._base_env({**jog_env, "CARGO_PROFILE_DEV_DEBUG": "0", "RUSTFLAGS": eff_rf, "RECAMERA_TOOLCHAIN": linker["toolchain_root"],
                                       "REBOT_SDK_DIR": str(sdk_snap), "REBOT_VISION_BIN": str(stamped_vis), "REBOT_MODELS_DIR": sdk["rebot_models_dir"] or str(bdir / "models-cache")})
             rc, to, clean = self._run_managed([str(self.checkout_dir / "scripts/build_deb.sh"), "--target-dir", str(bdir / "cargo_deb"),
                                                "--staging-dir", str(bdir / "staging"), "--output-deb", str(bdir / "out_raw" / deb_name), deb_ver],
