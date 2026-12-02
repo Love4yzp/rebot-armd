@@ -595,7 +595,7 @@ impl SupervisorInner {
     ) -> Result<(), Refusal> {
         let res = self.consume_target_frame_inner(frame, validity, ctx);
         if let Err(ref refusal) = res {
-            self.jog_end_if(frame.jog_armed, frame.authority.lease_generation, refusal.code);
+            self.jog_end_if(frame.jog_armed, frame.authority.lease_generation, refusal.code, ctx.now);
         }
         res
     }

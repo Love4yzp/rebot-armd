@@ -166,7 +166,7 @@ impl SupervisorInner {
         if frame.jog_armed == 0 {
             return Ok(());
         }
-        let cur = self.jog_gen_now();
+        let cur = self.jog_gen_now_at(ctx.now);
         if self.jog_rt.exhausted || frame.jog_armed != cur {
             return Err(crate::rt_core::mailbox::Refusal::code("JOG_ENDED"));
         }
@@ -181,10 +181,10 @@ impl SupervisorInner {
     }
 
     /// Ends the current jog gesture iff `armed` matches the live `jog_gen` and `lease_gen`
-    /// matches the live lease authority (full 64-bit identity).
-    pub(crate) fn jog_end_if(&mut self, armed: u64, lease_gen: u64, cause: &'static str) {
-        let cur = self.jog_gen_now();
-        let active_lease = self.current_active_lease_gen();
+    /// matches the live lease authority at `now` (full 64-bit identity).
+    pub(crate) fn jog_end_if(&mut self, armed: u64, lease_gen: u64, cause: &'static str, now: Instant) {
+        let cur = self.jog_gen_now_at(now);
+        let active_lease = self.active_lease_gen_at(now);
         if armed != 0
             && !self.jog_rt.exhausted
             && armed == cur
