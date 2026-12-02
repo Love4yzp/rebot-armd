@@ -1083,7 +1083,7 @@ pub fn clipped_at_ends(last: &Detection, alpha_deg: f64, size: [f64; 2]) -> bool
     let ext = |i: usize| st.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q[i]), hi.max(q[i])));
     let ((a_lo, a_hi), (n_lo, n_hi)) = (ext(0), ext(1));
     let (along, across) = (a_hi - a_lo, n_hi - n_lo);
-    if !(across > 0.0) || along / across < END_CLIP_MIN_ASPECT { return false; }
+    if across.is_nan() || across <= 0.0 || along / across < END_CLIP_MIN_ASPECT { return false; }
     let half = across / 2.0;
     let m = super::gate::BORDER_MARGIN_PX;
     let sides: Vec<u8> = px.iter().map(|p| super::gate::border_sides(*p, size)).collect();
