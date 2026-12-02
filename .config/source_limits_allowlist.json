@@ -5,19 +5,18 @@
     "crates/mview-stereo/src/pose.rs": 3238,
     "sim/mujoco/src/rebot_sim/perception.py": 3656,
     "src/api/sandbox.rs": 8656,
-    "src/calibration.rs": 3787,
+    "src/calibration.rs": 3783,
     "src/diagnostics/tick.rs": 3337,
     "src/measure_multiview.rs": 3317,
-    "src/mit.rs": 7568,
-    "src/model.rs": 5210,
-    "src/motion.rs": 3685,
+    "src/mit.rs": 7131,
+    "src/model.rs": 4897,
+    "src/motion.rs": 3602,
     "src/motor_mode.rs": 3646,
     "src/policy_runtime/runner.rs": 7468,
-    "src/rt_core/ops.rs": 3689,
-    "src/rt_core/requests/actions.rs": 6200,
-    "src/safety.rs": 3036,
+    "src/rt_core/ops.rs": 3371,
+    "src/rt_core/requests/actions.rs": 6005,
     "src/torque/reducer.rs": 3788,
-    "src/torque/shadow.rs": 5032,
-    "src/tracking.rs": 3530
+    "src/torque/shadow.rs": 5029,
+    "src/tracking.rs": 3386
   }
 }
