@@ -151,6 +151,9 @@ impl ArmSupervisor {
                 core.rt_executor_owned = false;
                 core.advance_owner_generation();
                 core.internal_fault_lane = Arc::clone(&self.internal_fault_lane);
+                if let Some(slot) = core.driver.take() {
+                    core.driver = Some(slot.into_legacy(Arc::clone(&self.driver_lock_attempts)));
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     if let Some(stops) = core.stop_requests.take() {
@@ -163,9 +166,6 @@ impl ArmSupervisor {
                     core.torque_shadow
                         .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
                     self.torque_shadow.wake();
-                }
-                if let Some(slot) = core.driver.take() {
-                    core.driver = Some(slot.into_legacy(Arc::clone(&self.driver_lock_attempts)));
                 }
                 *guard = *core;
                 guard.refresh_schema_cache();
