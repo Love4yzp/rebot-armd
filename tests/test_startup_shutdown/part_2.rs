@@ -187,3 +187,132 @@ fn init_stop_keeps_companions_running_when_armd_refuses_stop() {
         assert!(!pidfile.exists());
     }
 }
+
+/// Index of the first log line equal to `line` (panics when absent).
+#[cfg(unix)]
+fn log_line(log: &str, line: &str) -> usize {
+    log.lines().position(|l| l == line).unwrap_or_else(|| panic!("no line {line:?} in log:\n{log}"))
+}
+
+/// One radio: while wlan0 is associated, the AP starts on wlan0's channel and band (2.4 GHz:
+/// hw_mode g, 802.11n, no 802.11ac); without an association it stays on 5 GHz channel 44.
+#[cfg(unix)]
+#[test]
+fn init_ap_follows_the_sta_channel_at_start() {
+    let env = ApEnv::new();
+    std::fs::write(env.p("sta_channel"), "6").unwrap();
+    let out = env.run("start_wifi");
+    let conf = env.read("run/hostapd_arm.conf");
+    assert!(conf.contains("hw_mode=g\nchannel=6\nieee80211n=1\nwmm_enabled=1\n"), "{conf}");
+    assert!(!conf.contains("ieee80211ac"), "{conf}");
+    assert!(env.read("calls").contains("ap-guard 2g4 6"), "{}", env.read("calls"));
+    assert!(env.read("log").contains("AP follows wlan0: band 2g4 channel 6"), "{}", env.read("log"));
+    assert!(out.contains(&format!("hostapd now: {} \n", env.own_pid())), "{out}");
+
+    let env = ApEnv::new();
+    std::fs::write(env.p("sta_channel"), "149").unwrap();
+    env.run("start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("hw_mode=a\nchannel=149\nieee80211n=1\nieee80211ac=1\n"));
+    assert!(env.read("calls").contains("ap-guard 5g 149"), "{}", env.read("calls"));
+
+    let env = ApEnv::new();
+    env.run("start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("hw_mode=a\nchannel=44\n"), "{}", env.read("run/hostapd_arm.conf"));
+    assert!(env.read("calls").contains("ap-guard 5g 44"), "{}", env.read("calls"));
+}
+
+/// network.ap_channel / ap_band 2g4 pin the channel; a different STA channel only logs a warning.
+#[cfg(unix)]
+#[test]
+fn init_pinned_ap_channel_is_kept_with_a_warning() {
+    for (vars, sta, want, guard) in [
+        ("AP_CHANNEL=44; ", "6", "hw_mode=a\nchannel=44\n", "ap-guard 5g 44"),
+        ("AP_BAND=2g4; ", "36", "hw_mode=g\nchannel=6\n", "ap-guard 2g4 6"),
+        ("AP_BAND=2g4; AP_CHANNEL=11; ", "6", "hw_mode=g\nchannel=11\n", "ap-guard 2g4 11"),
+    ] {
+        let env = ApEnv::new();
+        std::fs::write(env.p("sta_channel"), sta).unwrap();
+        let out = env.run(&format!("{vars}start_wifi"));
+        assert!(env.read("run/hostapd_arm.conf").contains(want), "{vars}: {}", env.read("run/hostapd_arm.conf"));
+        assert!(env.read("calls").contains(guard), "{vars}: {}", env.read("calls"));
+        assert!(env.read("log").contains(&format!("but wlan0 is associated on channel {sta}")), "{vars}: {}", env.read("log"));
+        assert!(out.contains("warning: AP channel"), "{out}");
+    }
+    // pinned and equal to the STA channel: no warning
+    let env = ApEnv::new();
+    std::fs::write(env.p("sta_channel"), "44").unwrap();
+    env.run("AP_CHANNEL=44; start_wifi");
+    assert!(!env.read("log").contains("pinned"), "{}", env.read("log"));
+}
+
+/// The default SSID ends in the last 4 hex digits of the wlan1 MAC (else wlan0), upper case; a
+/// configured SSID is used unchanged.
+#[cfg(unix)]
+#[test]
+fn init_default_ssid_has_a_per_unit_suffix() {
+    let env = ApEnv::new();
+    env.run("start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("ssid=reCamera-Arm-Teleop-EEFF\n"), "wlan0 MAC");
+
+    let env = ApEnv::new();
+    std::fs::create_dir_all(env.p("sys/class/net/wlan1")).unwrap();
+    std::fs::write(env.p("sys/class/net/wlan1/address"), "02:11:22:33:4a:0b\n").unwrap();
+    env.run("start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("ssid=reCamera-Arm-Teleop-4A0B\n"), "{}", env.read("run/hostapd_arm.conf"));
+
+    let env = ApEnv::new();
+    env.run("AP_SSID='My Arm'; start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("ssid=My Arm\n"), "{}", env.read("run/hostapd_arm.conf"));
+
+    let env = ApEnv::new();
+    std::fs::remove_file(env.p("sys/class/net/wlan0/address")).unwrap();
+    env.run("start_wifi");
+    assert!(env.read("run/hostapd_arm.conf").contains("ssid=reCamera-Arm-Teleop\n"), "no MAC: no suffix");
+}
+
+/// After the boot ticks the guard watches wlan0: it moves our hostapd to the STA channel when
+/// wlan0 associates and again when it roams, at most once per 30 s; only our hostapd is signalled.
+#[cfg(unix)]
+#[test]
+fn init_ap_guard_follows_the_sta_channel_rate_limited() {
+    let env = ApEnv::new();
+    let t = env.p("").display().to_string();
+    // ticks: 1, 2 boot (2 s each, now 2, 4); 3.. follow (5 s each, now 9, 14, 19, ...)
+    std::fs::write(env.p("tick_3"), format!("echo 6 > {t}/sta_channel")).unwrap();
+    std::fs::write(env.p("tick_5"), format!("echo 11 > {t}/sta_channel")).unwrap();
+    env.process(700, "hostapd -B /etc/other_unrelated.conf");
+    std::fs::write(env.p("tick_1"), format!("rm -rf {t}/proc/700")).unwrap();
+    let out = env.run("AP_SSID=x; start_own_ap; first=$(cat \"$AP_PIDFILE\"); AP_GUARD_TICKS=2 AP_FOLLOW_MAX=12 ap_guard 5g 44; echo first=$first");
+    let log = env.read("log");
+    let moves: Vec<&str> = log.lines().filter(|l| l.contains("restarting our hostapd there")).collect();
+    assert_eq!(moves.len(), 2, "{log}");
+    let to6 = log_line(&log, "AP guard: wlan0 associated on band 2g4 channel 6; restarting our hostapd there (was 5g 44)");
+    assert!(log_line(&log, "tick 3") < to6 && to6 < log_line(&log, "tick 4"), "{log}");
+    // roam at tick 5 (now 19): rate limited until now >= 39 (tick 9)
+    let to11 = log_line(&log, "AP guard: wlan0 associated on band 2g4 channel 11; restarting our hostapd there (was 2g4 6)");
+    assert!(log_line(&log, "tick 9") < to11 && to11 < log_line(&log, "tick 10"), "{log}");
+    assert!(env.read("run/hostapd_arm.conf").contains("hw_mode=g\nchannel=11\n"));
+    let own = env.own_pid();
+    assert!(out.contains(&format!("hostapd now: {own} \n")), "exactly one hostapd, ours: {out}");
+    assert!(!out.contains(&format!("first={own}\n")), "{out}");
+    // only our own hostapd processes were signalled (pids from 1000 on), never pid 700
+    for l in env.read("signals").lines() {
+        assert!(l.starts_with("-TERM 10"), "{l}");
+    }
+    assert!(!env.p("run/apguard.pid").exists(), "the guard removes its pidfile when it ends");
+}
+
+/// A pinned channel: the guard logs a warning when wlan0 moves elsewhere and leaves the AP.
+#[cfg(unix)]
+#[test]
+fn init_ap_guard_warns_but_keeps_a_pinned_channel() {
+    let env = ApEnv::new();
+    let t = env.p("").display().to_string();
+    std::fs::write(env.p("tick_3"), format!("echo 6 > {t}/sta_channel")).unwrap();
+    env.run("AP_CHANNEL=44; start_own_ap; AP_GUARD_TICKS=2 AP_FOLLOW_MAX=4 ap_guard 5g 44");
+    let log = env.read("log");
+    assert!(log.contains("AP channel 44 is pinned by network.ap_channel/ap_band but wlan0 is associated on channel 6"), "{log}");
+    assert!(!log.contains("restarting our hostapd there"), "{log}");
+    assert_eq!(env.read("signals"), "", "nothing signalled");
+    assert!(env.read("run/hostapd_arm.conf").contains("channel=44\n"));
+}
