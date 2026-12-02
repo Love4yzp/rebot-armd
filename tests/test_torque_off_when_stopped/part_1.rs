@@ -405,10 +405,16 @@ async fn legacy_raised_in_fault_refuses_with_torque_off_would_drop_and_no_force_
             joint,
             position,
             rest,
+            tolerance,
             reason,
             message,
         }) => {
             assert_eq!(joint.as_deref(), Some("joint_2"));
+            assert!((tolerance.unwrap() - 0.08).abs() < 1e-4, "J2 rest limit: {tolerance:?}");
+            assert!(
+                message.contains("joint_2 is 0.350 rad from the resting pose (limit 0.080 rad"),
+                "message must name the joint, deviation and limit: {message}"
+            );
             assert_eq!(reason.as_deref(), Some("outside_rest_pose"));
             assert!((position.unwrap() - 0.35).abs() < 1e-4);
             assert!(rest.unwrap().abs() < 1e-4);
@@ -918,7 +924,7 @@ fn cockpit_html_exposes_stopped_torque_off_inline_message_without_override() {
     assert!(html.contains("id=\"btn-torque-off\""), "stopped torque-off button missing");
     assert!(html.contains("id=\"torque-off-msg\""), "inline TORQUE_OFF_WOULD_DROP container missing");
     assert!(
-        html.contains("Torque stays on: {joint} is at {pos} rad (rest {rest}); the arm would drop. Clear the fault and park, or cut power."),
+        html.contains("Torque stays on: {joint} is {dev} rad from the resting pose (limit {limit} rad; at {pos} rad, rest {rest} rad); the arm would drop. Clear the fault and park, or cut power."),
         "exact required inline refusal template missing"
     );
     assert!(html.contains("TORQUE_OFF_WOULD_DROP"), "TORQUE_OFF_WOULD_DROP handler missing");
