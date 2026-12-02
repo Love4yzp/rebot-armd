@@ -232,7 +232,7 @@ impl SupervisorInner {
             clock_now: Some(clock_now),
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
-            stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
+            stop_generation: self.applied_stop_gen(),
             lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
@@ -305,7 +305,7 @@ impl SupervisorInner {
             clock_now: Some(clock_now),
             workspace_revision: self.workspace_revision,
             motion_config_revision: self.motion_config_revision,
-            stop_generation: self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()),
+            stop_generation: self.applied_stop_gen(),
             lease_generation: lease_sample.active_gen,
             config_inhibited: self.core.motion_inhibited_by_config(),
             calibration_busy: self.calibration_busy,
@@ -621,17 +621,7 @@ impl SupervisorInner {
         out.disable_pending = self.disable_pending;
         out.feedback_valid = self.hardware_feedback_fresh(OBSERVATION_FEEDBACK_MAX_AGE);
         out.commanded_positions.clone_from(&self.commanded_positions);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            out.stop_generation = self
-                .stop_requests
-                .as_ref()
-                .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied());
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            out.stop_generation = self.stop_gen.load(Ordering::Acquire);
-        }
+        out.stop_generation = self.applied_stop_gen();
         out.jog_gen = self.jog_rt.gen;
         out.jog_cause = crate::model::JogCause {
             gen: self.jog_rt.gen,

@@ -854,6 +854,10 @@ impl SupervisorInner {
         Ok(())
     }
 
+    pub(crate) fn reset_consumed_broker_stamps(&mut self) {
+        self.consumed_broker_stamps = ConsumedStamps::new();
+    }
+
     pub(crate) fn is_stamp_consumed(&self, request_id: u64) -> bool {
         if request_id == 0 {
             return true;

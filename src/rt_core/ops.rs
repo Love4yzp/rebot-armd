@@ -2611,7 +2611,7 @@ impl ReleaseEngine {
         let finished_transition = self.take_finished_transition(&mut report);
         // 2b. Owner persistence and bounded maintenance/sessions run strictly after Step 2 feedback
         // intake and strictly before Step 3–6 commit, output, and publication, sharing `ledger`.
-        let pre_ctx = self.ctx(now_fn());
+        let pre_ctx = self.ctx_at(now_fn(), stop_generation);
         let stopping = pre_commit(core, &pre_ctx, &mut ledger, &mut now_fn);
         if stopping {
             self.release_budget = Some(ledger);

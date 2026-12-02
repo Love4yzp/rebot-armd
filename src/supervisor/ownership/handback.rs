@@ -147,19 +147,25 @@ impl ArmSupervisor {
         // deadline, carrying `live_receiver.is_some()` to the owner-side commit point (DRV-F1 B4).
         match handle.take_handback_core_until(deadline, live_receiver.is_some()) {
             Ok(mut core) => {
-                if let Some(slot) = core.driver.take() {
-                    core.driver = Some(slot.into_legacy(Arc::clone(&self.driver_lock_attempts)));
-                }
                 core.detached = false;
                 core.rt_executor_owned = false;
                 core.advance_owner_generation();
                 core.internal_fault_lane = Arc::clone(&self.internal_fault_lane);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    if let Some(stops) = core.stop_requests.take() {
+                        core.sync_stop_generation(stops.applied());
+                    }
+                    core.reset_consumed_broker_stamps();
+                    let ts = crate::rt_core::ops::CoreOps::now_timestamp(&*core);
+                    let _ = core.publish_at(ts, self.inner.generation(), false);
                     core.flush_torque_shadow();
                     core.torque_shadow
                         .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
                     self.torque_shadow.wake();
+                }
+                if let Some(slot) = core.driver.take() {
+                    core.driver = Some(slot.into_legacy(Arc::clone(&self.driver_lock_attempts)));
                 }
                 *guard = *core;
                 guard.refresh_schema_cache();

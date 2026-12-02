@@ -37,7 +37,7 @@ impl SupervisorInner {
         #[cfg(not(feature = "policy-runtime"))]
         let policy_tag = 0u64;
         mix(policy_tag);
-        mix(self.stop_requests.as_ref().map_or_else(|| self.current_stop_gen(), |s| s.applied()));
+        mix(self.applied_stop_gen());
         mix(self.safety.epoch_id());
         h.max(1)
     }

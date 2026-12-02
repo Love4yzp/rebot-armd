@@ -56,16 +56,7 @@ impl Default for JogTargetState {
 
 impl SupervisorInner {
     pub(crate) fn applied_stop_gen(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.stop_requests
-                .as_ref()
-                .map_or_else(|| self.stop_gen.load(Ordering::Acquire), |s| s.applied())
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.stop_gen.load(Ordering::Acquire)
-        }
+        self.stop_gen.load(Ordering::Acquire)
     }
 
     pub(crate) fn current_jog_key_with_lease(&self, lease: u64) -> JogKey {
