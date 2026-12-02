@@ -631,6 +631,8 @@ thread_local! {
     static IK_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+mod ik_diagnosis;
+
 /// Total DLS iterations run by [`plan_cartesian_opts`] and [`solve_goal_joints`] on the calling
 /// thread since it started; callers take differences to count the work of one plan.
 pub fn ik_iterations() -> u64 { IK_ITERATIONS.with(std::cell::Cell::get) }
@@ -828,12 +830,6 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
     let (lo, hi) = ik_search_bounds(&input.limits, arm_dof)?;
     let arm_scope = PlanningScope::first_n(arm_dof);
     check_start_planning_limits_f64(&input.q0, &input.limits, arm_scope, Some(0.0))?;
-    let has_custom_planning = input
-        .limits
-        .iter()
-        .take(arm_dof)
-        .any(JointLimit::has_custom_planning_limits);
-    let (hard_lo, hard_hi) = hard_ik_search_bounds(&input.limits, arm_dof);
     let start_q32: [f32; 7] = std::array::from_fn(|i| if i < arm_dof { input.q0[i] as f32 } else if i == arm_dof { input.j7 } else { 0.0 });
     check_start_planning_limits_f32(&start_q32, &input.limits, arm_scope, Some(0.0))?;
     let ws_eval = input.ws.as_ref().map(|ws| crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset));
@@ -886,18 +882,10 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
         if let Some(off) = outward_hint(arm_dof, opts, &p, &r) {
             yaw_off_deg = Some(yaw_off_deg.map_or(off, |m| m.max(off)));
         }
-        let sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &lo, &hi, yaw_free);
+        let sample = Pose::new(r, p);
+        let sol = solve_ik_in_frame(input, &sample, &prev, &lo, &hi, yaw_free);
         if !sol.ok {
-            if has_custom_planning {
-                let hard_sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &hard_lo, &hard_hi, yaw_free);
-                if hard_sol.ok {
-                    let jump_ok = (0..arm_dof)
-                        .all(|i| (hard_sol.q[i] - prev[i]).abs() <= MAX_SAMPLE_JUMP_RAD);
-                    if jump_ok {
-                        check_planning_limits_f64(&hard_sol.q, &input.limits, arm_scope, Some(s))?;
-                    }
-                }
-            }
+            ik_diagnosis::check_sample_limit(input, &sample, &prev, (&lo, &hi), yaw_free, s)?;
             return Err(MotionError::IkUnreachable { s, ep: sol.ep, er: sol.er, yaw_off_deg });
         }
         check_planning_limits_f64(&sol.q, &input.limits, arm_scope, Some(s))?;
@@ -3197,6 +3185,9 @@ pub struct ActionStatus {
     pub align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_turn_rad: Option<f32>,
+    /// Grasp insertion tool tilt from vertical, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tilt_deg: Option<f32>,
     /// Grasp J6 alignment: angle dispersion across centring frames (deg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_spread_deg: Option<f32>,
@@ -3350,7 +3341,7 @@ pub struct ActionStatus {
     pub measurement: Option<serde_json::Value>,
 }
 
-crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
+crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, tool_tilt_deg, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
 
 mod action_metadata;
 pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
@@ -3370,7 +3361,7 @@ impl ActionStatus {
             task: None, phase: None, iteration: None, error_px: None, final_offset_px: None, acquire_height_m: None,
             episode: None, t_s: None, power_scale: None,
             sequence_id: None, step_index: None, step_type: None, repeat_index: None, repeats: None, failed_step: None, episodes: Vec::new(),
-            align: None, align_turn_rad: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),
+            align: None, align_turn_rad: None, tool_tilt_deg: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),
             recentre: None, recentre_iterations: None, descend_peak_residual_nm: None, descend_peak_tracking_rad: None,
             descend_contact: None, descend_contact_height_m: None, post_lift: None,
             pre_open: None, pre_open_m: None, held_width_m: None,
@@ -3416,6 +3407,7 @@ impl ActionStatus {
         self.episodes.clone_from(&src.episodes);
         self.align.clone_from(&src.align);
         self.align_turn_rad = src.align_turn_rad;
+        self.tool_tilt_deg = src.tool_tilt_deg;
         self.angle_spread_deg = src.angle_spread_deg;
         self.orientation.clone_from(&src.orientation);
         self.grasp_width_m = src.grasp_width_m;

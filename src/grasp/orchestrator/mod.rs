@@ -1,6 +1,7 @@
 mod adaptive;
 pub mod gate;
 mod probes;
+mod tilt;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +26,8 @@ pub use gate::{
 };
 pub use probes::{
     align_guard, border_free_aim, frames_angle, frames_angle_by, frames_width_px,
-    parallax_distance, roll_across_long_side, scale_height, scale_height_bounds, top_face_u,
+    parallax_distance, roll_about_tool_across_long_side, roll_across_long_side, scale_height,
+    scale_height_bounds, top_face_u,
     touches_border, yaw_chain, Centred, Lateral, ScaleHeightOutcome, YawOutcome, BORDER_SHIFTS,
     HEIGHT_PROBE_TOL_M, LATERAL_MIN_SHIFT_PX, PROBE_FALLBACK_DZ_M,
 };
@@ -61,7 +63,7 @@ pub struct Orchestrator {
 struct Insertion {
     goal_tcp: Vec3,
     speed_mps: f64,
-    approach: crate::backlash::Request,
+    approach: Option<crate::backlash::Request>,
 }
 
 impl std::ops::Deref for Orchestrator {
@@ -403,8 +405,12 @@ impl Orchestrator {
         gripper_uncalibrated: bool,
         max_w_cap: Option<f64>,
         stage: &'static str,
+        contact: Option<Vec3>,
     ) -> Result<JawGatePass, Stop> {
         if !self.lens_known {
+            if planned.tool_tilt_deg > 0.0 {
+                return Err(fail("NO_WIDTH_EVIDENCE", "tilted insertion requires a calibrated lens centre"));
+            }
             let pass = unverified_no_lens_centre(self.lens_known)?;
             tracing::warn!(
                 "Grasp {}: live jaw gate ({stage}) unverified:no_lens_centre — calibrate camera_mount.offset_m to enable live jaw width verification",
@@ -421,15 +427,23 @@ impl Orchestrator {
         }
         let tcp_now = self.tcp_pose().await;
         let u3 = kinematics::column(&tcp_now.r, 1);
-        let u = [u3[0], u3[1]];
+        let jaw = if contact.is_some() { u3 } else { [u3[0], u3[1], 0.0] };
+        let p = contact.unwrap_or(tcp_now.p);
+        let xy = [p[0], p[1]];
         let view_pose = views.first().map(|v| v.pose).unwrap_or(tcp_now);
-        let hard_error_m = self.live_hard_error_m(planned, &view_pose, [tcp_now.p[0], tcp_now.p[1]], span.lo_z);
-        let pass = evaluate_gate(
+        let hard_error_m = self.live_hard_error_m(planned, &view_pose, xy, span.lo_z);
+        // Tilted jaws project the occupied slab, including material below the estimated top.
+        let span = if contact.is_some() {
+            HeightSpan { lo_z: span.lo_z.min(self.setup.table_z_m), ..span }
+        } else {
+            span
+        };
+        let pass = gate::evaluate_gate_3d(
             &self.cam,
             views,
             span,
-            [tcp_now.p[0], tcp_now.p[1]],
-            u,
+            p,
+            jaw,
             hard_error_m,
             open_width_m,
             max_w_cap,
@@ -461,6 +475,7 @@ impl Orchestrator {
     /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         if let Some(pa) = planned.adaptive.as_ref() {
+            self.report_tool_tilt(planned.tool_tilt_deg).await;
             self.run_adaptive(planned, pa).await
         } else {
             self.run(planned).await
@@ -474,6 +489,10 @@ impl Orchestrator {
         // coarse approach: tool axis down, or (camera-down) optical axis down with the camera
         // centre above the estimate
         let camera_down = planned.camera_down;
+        let tilt_deg = planned.tool_tilt_deg;
+        if tilt_deg == 0.0 {
+            self.report_tool_tilt(0.0).await;
+        }
         let pose0 = self.pose().await;
         let tcp0 = self.tcp_pose().await;
         // depth capture runs when depth is a height source or recorded (`height_record`), or
@@ -702,26 +721,32 @@ impl Orchestrator {
             self.move_arm_in(GoalFrame::Tcp, "shift", GoalSpec::Relative { frame: RelFrame::Base, d, dyaw: 0.0, dpitch: 0.0, droll: 0.0, level: false, auto_yaw: None }, s.approach_speed_mps).await?;
         }
 
-        // camera-down: re-orient to the tool-vertical pose above the target's table point
+        // Camera-down transitions use the refreshed ray and the chosen tool orientation.
+        let mut tilted_target = None;
         if camera_down {
             self.phase("transition", 0.5).await?;
             // the ray of the last centring box from the pose it was seen at (before the probe)
             let Some((t, goal)) = transition_pose(&c.pose, self.cam.to_px(box_centre(&last.box_norm)), plane, s, &self.cam) else {
                 return Err(fail("CENTRING_FAILED", "The target ray does not meet the table plane"));
             };
+            let goal = if tilt_deg == 0.0 {
+                goal
+            } else {
+                let contact = [t[0], t[1], s.table_z_m + close_h];
+                tilted_target = Some(contact);
+                crate::grasp::tilted_pregrasp(goal, contact, tilt_deg)
+            };
             let done = self.move_arm_in(GoalFrame::Tcp, "transition", GoalSpec::Absolute { p: goal.p, r: Some(goal.r) }, s.approach_speed_mps).await?;
+            if tilted_target.is_some() {
+                self.report_tool_tilt(tilt_deg).await;
+            }
             // verify the target where the model expects it before descending
             self.recheck(&planned.request.label, &last, &t, grip_px, done.at, &mut after).await?;
         }
 
         // J6 alignment: close the jaws across the object's short side
         self.phase("align", 0.55).await?;
-        let (turn, align) = if s.align_j6 { self.align_turn(&c, plane).await } else { (None, "off".to_string()) };
-        self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Align {
-            align: crate::rt_core::action_diag::ShortLabel::new_truncated(&align),
-            turn_rad: turn.map(|t| t as f32),
-        });
-        self.update_action_if_legacy(|a| { a.align = Some(align.clone()); a.align_turn_rad = turn.map(|t| t as f32); }).await;
+        let (turn, mut align) = self.choose_alignment(&c, plane, tilted_target.is_some()).await;
 
         // grasp width: `width_record` sources first (reported only), then `width_sources` in
         // order until one accepts (reporting and pre-open sizing only; scalars never enter the
@@ -795,6 +820,7 @@ impl Orchestrator {
         if let Some(v) = probe_evidence.high_view.take() {
             gate_views.push(v);
         }
+        let mut contact = self.check_tilted_contact(tilted_target).await?;
         let mut gate_pass = self
             .run_live_jaw_gate(
                 planned,
@@ -804,11 +830,27 @@ impl Orchestrator {
                 gripper_uncalibrated,
                 max_w_cap,
                 "pre_descend",
+                contact,
             )
             .await?;
+        let mut recentered_for_preopen = None;
+        // Recenter while upright, then recompute the gate before sizing the tilted opening.
+        if !camera_down && tilt_deg > 0.0 {
+            let recentred = self.recentre_and_report(&c, plane, close_h, &planned.request.label, &mut after, true).await?;
+            self.replace_recentre_view(&mut gate_views, recentred.as_deref())?;
+            let (target, tilt_alignment) = self.transition_look_down_tilt(recentred.as_deref().unwrap_or(&c), plane, close_h, tilt_deg).await?;
+            align = tilt_alignment;
+            recentered_for_preopen = recentred;
+            contact = self.check_tilted_contact(Some(target)).await?;
+            gate_pass = self.run_live_jaw_gate(
+                planned, &gate_views, height_span, full_open_width_m,
+                gripper_uncalibrated, max_w_cap, "tilted_pregrasp", contact,
+            ).await?;
+        }
         let mut active_open_width_m = full_open_width_m;
 
         // width-based pre-open before descend (floored by live geometric fit.min_opening_m)
+        let opening_view = recentered_for_preopen.as_deref().unwrap_or(&c);
         let (pre_open_decision, pre_open_target) = {
             match policy.as_ref() {
                 None => (Some("skipped:no_policy".to_string()), None),
@@ -819,13 +861,13 @@ impl Orchestrator {
                     } else if s.pre_open == PreOpen::Auto && !calibrated {
                         (Some("skipped:uncalibrated".to_string()), None)
                     } else if !matches!(align.as_str(), "turned:angle" | "kept:angle")
-                        && frames_angle(&c.frames, s.align_min_angle_conf).is_some()
+                        && frames_angle(&opening_view.frames, s.align_min_angle_conf).is_some()
                     {
                         // an elongated mask (confident angle): its narrowest cross-section is the
                         // width across the jaws only once J6 is aligned to it; a round or square
                         // mask (no confident angle) has about the same width in every direction
                         (Some("skipped:not_aligned".to_string()), None)
-                    } else if let Err(reason) = align_guard(&c.last, &c.frames, self.cam.size) {
+                    } else if let Err(reason) = align_guard(&opening_view.last, &opening_view.frames, self.cam.size) {
                         (Some(format!("skipped:{reason}")), None)
                     } else if let Some(w) = measured_width_m {
                         let base_target = w + s.pre_open_margin_m;
@@ -875,7 +917,7 @@ impl Orchestrator {
 
         if let Some((fraction, target_w)) = pre_open_target {
             gate_pass = gate_pass.recheck_opening(f64::from(target_w))?;
-            self.phase("preopen", 0.6).await?;
+            self.phase("preopen", if !camera_down && tilt_deg > 0.0 { 0.72 } else { 0.6 }).await?;
             let pre_done = self.gripper_move("preopen", fraction).await?;
             let (effective_w, pre_uncalibrated) = if self.lens_known {
                 Self::effective_opening_m(policy.as_ref(), f64::from(target_w), pre_done)?
@@ -915,56 +957,19 @@ impl Orchestrator {
             }
         }
 
-        // descend (look-down: re-centre at mid height on the way), close, check
-        self.phase("descend", 0.65).await?;
-        if !camera_down {
-            let rc_outcome = self.recentre(&c, plane, close_h, &planned.request.label, &mut after).await?;
-            let (rc_status, rc_iters) = match &rc_outcome {
-                probes::RecentreOutcome::Unmoved { status, iterations }
-                | probes::RecentreOutcome::MovedFailed { status, iterations, .. } => {
-                    (status.clone(), *iterations)
-                }
-                probes::RecentreOutcome::MovedConverged { centred } => {
-                    ("done".to_string(), Some(centred.iterations))
-                }
-            };
-            if self.is_executor() {
-                let status = self.sup.hub().intern_action_diag_str(self.id, &rc_status);
-                self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Recentre {
-                    status,
-                    iterations: rc_iters,
-                });
-            } else {
-                self.update_action_if_legacy(|a| { a.recentre = Some(rc_status); a.recentre_iterations = rc_iters; }).await;
-            }
-            match rc_outcome {
-                probes::RecentreOutcome::Unmoved { .. } => {}
-                probes::RecentreOutcome::MovedFailed { stop, .. } => return Err(stop),
-                probes::RecentreOutcome::MovedConverged { centred: rc } => {
-                    if self.lens_known {
-                        let Some(rc_view) = View::from_centred(&rc, self.cam.size, "recentre") else {
-                            return Err(fail(
-                                "NO_WIDTH_EVIDENCE",
-                                "post-recentre frame is clipped or fails align_guard",
-                            ));
-                        };
-                        gate_pass = self
-                            .run_live_jaw_gate(
-                                planned,
-                                std::slice::from_ref(&rc_view),
-                                height_span,
-                                active_open_width_m,
-                                gripper_uncalibrated,
-                                max_w_cap,
-                                "post_recentre",
-                            )
-                            .await?;
-                    }
-                }
+        // The vertical look-down route recenters after pre-open, as before.
+        self.phase("descend", if !camera_down && tilt_deg > 0.0 { 0.75 } else { 0.65 }).await?;
+        if !camera_down && tilt_deg == 0.0 {
+            let recentred = self.recentre_and_report(&c, plane, close_h, &planned.request.label, &mut after, false).await?;
+            if self.replace_recentre_view(&mut gate_views, recentred.as_deref())? {
+                gate_pass = self.run_live_jaw_gate(
+                    planned, &gate_views, height_span, active_open_width_m,
+                    gripper_uncalibrated, max_w_cap, "post_recentre", None,
+                ).await?;
             }
             self.phase("descend", 0.75).await?;
         }
-        self.descend(&gate_pass, close_h, planned.request.approach).await?;
+        self.descend(&gate_pass, close_h, planned.request.approach, contact).await?;
         let closed = self.gripper_phase("close", 0.8, GripperCommand::Close).await?;
         if let Some(w) = self.held_width_m().await {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });

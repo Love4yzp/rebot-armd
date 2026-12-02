@@ -146,6 +146,13 @@ pub fn edge_normal(p: &[V2], i: usize) -> V2 {
     unit2([d[1], -d[0]])
 }
 
+/// Physical interval of a plane's footprint along the jaw axis through the TCP contact.
+pub(crate) fn jaw_extent_at_height(poly: &[V2], contact: Vec3, jaw: Vec3, z: f64) -> (f64, f64) {
+    let (lo, hi) = extent_along(poly, [contact[0], contact[1]], [jaw[0], jaw[1]]);
+    let shift = (z - contact[2]) * jaw[2];
+    (lo + shift, hi + shift)
+}
+
 /// Range of `dot(v - origin, dir)` over the vertices.
 pub fn extent_along(p: &[V2], origin: V2, dir: V2) -> (f64, f64) {
     p.iter().map(|v| dot2(sub2(*v, origin), dir))

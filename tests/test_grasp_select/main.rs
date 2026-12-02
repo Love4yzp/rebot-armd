@@ -149,14 +149,15 @@ fn phases(v: &Value) -> Vec<&str> { v.as_array().unwrap().iter().map(|p| p.as_st
 
 const ALL_PHASES: [&str; 8] = ["acquisition", "transition", "pre_open", "insertion", "closure", "separation", "lift", "withdrawal"];
 
-/// The reported banana at 0.40 m: the legacy dry run (vertical descent from approach height)
+/// With tilt fallback disabled, the banana at 0.40 m: the legacy vertical descent
 /// is IK_UNREACHABLE, the adaptive search checks a radial oblique completely; at 0.42 m only
 /// obliques remain and one is selected.
 #[tokio::test]
 async fn banana_at_0_40_m_legacy_unreachable_adaptive_finds_an_oblique() {
     let sc = mounted_scene(0.40, 0.0, 0.26).await;
     let poly = banana([0.40, 0.0], 0.12, 30.0, 0.034, 90.0);
-    let body = request(&sc, &poly, 0.035);
+    let mut body = request(&sc, &poly, 0.035);
+    body["overrides"]["max_tool_tilt_deg"] = json!(0);
     let v = dry(&sc, &body).await;
     println!("0.40: {}", summary(&v));
     assert_eq!(v["legacy"]["reachable"], false, "{}", v["legacy"]);
@@ -172,7 +173,9 @@ async fn banana_at_0_40_m_legacy_unreachable_adaptive_finds_an_oblique() {
 
     let sc = mounted_scene(0.42, 0.0, 0.26).await;
     let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
-    let v = dry(&sc, &request(&sc, &poly, 0.035)).await;
+    let mut body = request(&sc, &poly, 0.035);
+    body["overrides"]["max_tool_tilt_deg"] = json!(0);
+    let v = dry(&sc, &body).await;
     println!("0.42: {}", summary(&v));
     assert_eq!(v["legacy"]["code"], "IK_UNREACHABLE");
     assert_eq!(v["reachable"], true, "{}", v["message"]);

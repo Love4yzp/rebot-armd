@@ -17,10 +17,10 @@ use super::snapshot::{self, FootprintSource, Snapshot, Target};
 use super::{score, Candidate};
 use crate::api::rest::ApiError;
 use crate::grasp::{
-    table_violation, top_down_pose, transition_estimate, TopDown, TABLE_CLEARANCE_M,
+    table_violation, tilted_pregrasp, top_down_pose, transition_estimate, TopDown, TABLE_CLEARANCE_M,
 };
-use crate::kinematics::{self, Mat3};
-use crate::motion::{self, GoalFrame, Speed};
+use crate::kinematics::{self, Mat3, Pose};
+use crate::motion::{self, GoalFrame, JointPath, MotionError, PlanInput, Speed};
 use crate::supervisor::ArmError;
 
 /// Hypothesis index of the top-down candidate (ids `<snapshot>-top`).
@@ -320,6 +320,7 @@ impl LegacyVerdict {
     pub fn from_ok(tr: &TopDownRoute) -> Self {
         let mut m = Map::new();
         m.insert("jaw".into(), tr.jaw.to_json());
+        m.insert("tool_tilt_deg".into(), json!(tr.tool_tilt_deg));
         Self { reachable: true, code: None, message: None, admission: Some(m) }
     }
 
@@ -362,6 +363,7 @@ impl LegacyVerdict {
 #[derive(Debug, Clone)]
 pub struct TopDownRoute {
     pub td: TopDown,
+    pub tool_tilt_deg: f64,
     pub approach_duration: f64,
     pub transition_duration: f64,
     pub q_acq: [f64; 6],
@@ -377,7 +379,7 @@ pub struct TopDownRoute {
 impl TopDownRoute {
     /// Legacy planning phases verified by [`plan_legacy_top_down`].
     pub fn checked_phases(&self) -> Vec<&'static str> {
-        if self.td.camera_down {
+        if self.td.camera_down || self.tool_tilt_deg > 0.0 {
             vec!["acquisition", "transition", "insertion"]
         } else {
             vec!["acquisition", "insertion"]
@@ -438,6 +440,7 @@ fn resolve_top_down_alignment(
     s: &Snapshot,
     t: Option<&Target>,
     grasp_r: &Mat3,
+    tool_tilt_deg: f64,
     mut q_tool: [f64; 6],
     mut q_grasp: [f64; 6],
 ) -> (Mat3, g::V2, [f64; 6], [f64; 6]) {
@@ -456,7 +459,12 @@ fn resolve_top_down_alignment(
                     qt >= lo && qt <= hi && qg >= lo && qg <= hi
                 };
                 let jaw = kinematics::column(&r, 1);
-                let t0 = crate::grasp::roll_across_long_side(jaw, [t.axis[0], t.axis[1], 0.0]);
+                let long = [t.axis[0], t.axis[1], 0.0];
+                let t0 = if tool_tilt_deg > 0.0 {
+                    crate::grasp::roll_about_tool_across_long_side(&r, long)
+                } else {
+                    crate::grasp::roll_across_long_side(jaw, long)
+                };
                 let pi = std::f64::consts::PI;
                 if let Some(turn) = [t0, t0 + pi, t0 - pi]
                     .into_iter()
@@ -495,11 +503,140 @@ fn legacy_refusal(s: &Snapshot, t: Option<&Target>, r: &Rejection, id: Option<St
     }
 }
 
+// Keep the existing status and workspace detail for non-IK motion failures.
+fn path_refusal(s: &Snapshot, e: MotionError, r: &Rejection) -> ArmError {
+    if r.code == "IK_UNREACHABLE" || r.code == "IK_BRANCH_FLIP" {
+        legacy_refusal(s, None, r, Some(top_down_id(s)))
+    } else {
+        e.into()
+    }
+}
+
 fn is_cancelled(s: &Snapshot) -> bool {
     s.budget
         .cancel
         .as_ref()
         .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+struct TopDownTail {
+    q_tool: [f64; 6],
+    q_grasp: [f64; 6],
+    transition_duration: f64,
+}
+
+fn check_tail_table(s: &Snapshot, path: &JointPath) -> Result<(), MotionError> {
+    crate::backlash::check_table_clear(
+        &s.input.arm,
+        &s.envelope,
+        s.setup.table_z_m + TABLE_CLEARANCE_M,
+        path.q.iter().map(|q| q.as_slice()),
+    )
+    .map_err(|e| e.into_motion_error())
+}
+
+fn top_down_tail(
+    s: &Snapshot,
+    input: &PlanInput,
+    td: &TopDown,
+    tilted: bool,
+    work: &mut Work,
+) -> Result<TopDownTail, (&'static str, MotionError)> {
+    let mut cur = input.clone();
+    let setup = &s.setup;
+    let is_5dof = cur.arm.arm_dof() == 5;
+    let mut plan = |input: &PlanInput, phase, goal, linear| -> Result<JointPath, (_, MotionError)> {
+        let before = motion::ik_iterations();
+        work.path_checks += 1;
+        let result = motion::plan_cartesian_ex(
+            input,
+            goal,
+            Speed { linear, angular: motion::DEFAULT_ANGULAR_RPS },
+            is_5dof,
+        );
+        work.ik_iterations += motion::ik_iterations() - before;
+        let path = result.map_err(|e| (phase, e))?;
+        work.path_samples += path.q.len();
+        Ok(path)
+    };
+    let mut transition_duration = 0.0;
+    if td.camera_down || tilted {
+        if tilted {
+            let from = cur.arm.fk(&cur.q0);
+            let to = motion::tcp_to_end(&td.tool, &cur.tcp_offset);
+            if let Some(e) = table_violation(&from, &to, &s.envelope, setup.table_z_m) {
+                return Err(("transition", e));
+            }
+        }
+        let path = plan(&cur, "transition", td.tool, setup.approach_speed_mps)?;
+        check_tail_table(s, &path).map_err(|e| ("transition", e))?;
+        cur.q0 = q6_of(&path.last());
+        transition_duration = if tilted { path.duration } else { transition_estimate(&td.goal, &td.target, setup) };
+    }
+    if is_cancelled(s) {
+        return Err(("budget", MotionError::InvalidCommand("grasp planning cancelled".into())));
+    }
+    let path = plan(&cur, "insertion", td.grasp, setup.descend_speed_mps)?;
+    if tilted {
+        check_tail_table(s, &path).map_err(|e| ("insertion", e))?;
+    }
+    Ok(TopDownTail { q_tool: cur.q0, q_grasp: q6_of(&path.last()), transition_duration })
+}
+
+/// Check the J6 roll and the resulting aligned insertion, since both can move the envelope.
+fn check_tilted_alignment(
+    s: &Snapshot,
+    td: &TopDown,
+    target: Option<&Target>,
+    tilt_deg: f64,
+    tail: &mut TopDownTail,
+    work: &mut Work,
+) -> Result<(Mat3, g::V2), Rejection> {
+    let (r, axis, _, _) =
+        resolve_top_down_alignment(s, target, &td.grasp.r, tilt_deg, tail.q_tool, tail.q_grasp);
+    if r != td.grasp.r {
+        let align = feasibility::phase(
+            s, "align", tail.q_tool, s.open_rad, Pose::new(r, td.tool.p), s.setup.approach_speed_mps, work,
+        )?;
+        tail.q_tool = q6_of(&align.last());
+        let insertion = feasibility::phase(
+            s, "insertion", tail.q_tool, s.open_rad, Pose::new(r, td.grasp.p), s.setup.descend_speed_mps, work,
+        )?;
+        tail.q_grasp = q6_of(&insertion.last());
+    }
+    Ok((r, axis))
+}
+
+fn top_down_jaw_fit(
+    s: &Snapshot,
+    t: &Target,
+    td: &TopDown,
+    grasp_r: &Mat3,
+    closing_axis: g::V2,
+    tilted: bool,
+) -> Result<JawFit, Rejection> {
+    let p_contact = [td.target[0], td.target[1]];
+    candidates::cut_interval_near(&t.poly, p_contact, closing_axis, None)
+        .ok_or_else(|| {
+            Rejection::new(
+                "geometry",
+                "NO_CROSS_SECTION",
+                "the closing line through the top-down target misses the footprint",
+            )
+        })
+        .and_then(|(lo_m, hi_m)| {
+            let (lo_m, hi_m) = if tilted {
+                let jaw = kinematics::column(grasp_r, 1);
+                let p = td.grasp.p;
+                let (lo_a, hi_a) = g::jaw_extent_at_height(&t.poly_lo, p, jaw, t.table_z);
+                let (lo_b, hi_b) = g::jaw_extent_at_height(&t.poly_hi, p, jaw, t.table_z + t.height[1]);
+                (lo_a.min(lo_b), hi_a.max(hi_b))
+            } else {
+                (lo_m, hi_m)
+            };
+            let cut = JawCut::new(lo_m, hi_m, t.source.name());
+            jaw_check(&cut, t.hard_error_m, s.tool.open_width_m, s.tool.max_grasp_width_cap)
+        })
 }
 
 /// The single shared builder and checker of the legacy vertical route (box-centre contact,
@@ -528,14 +665,14 @@ pub fn plan_legacy_top_down(
     let setup = &s.setup;
     let is_5dof = s.input.arm.arm_dof() == 5;
     let pose_end = s.input.arm.fk(&s.input.q0);
-    let td = match top_down_pose(&s.input, setup, &s.cam, &s.envelope, &s.box_norm) {
+    let mut td = match top_down_pose(&s.input, setup, &s.cam, &s.envelope, &s.box_norm) {
         Ok(td) => td,
         Err(e) => {
             let r = arm_error_to_rejection("acquisition", &e);
             return TopDownOutcome { route: Err(e), acq: Err(r.clone()), rejection: Some((r, false)) };
         }
     };
-    let TopDown { target, goal, tool, camera_down, .. } = td;
+    let TopDown { goal, tool, camera_down, .. } = td;
     // Envelope stays above the table on the approach and (camera-down) the transition.
     if camera_down {
         let tool_end = motion::tcp_to_end(&tool, &s.input.tcp_offset);
@@ -568,7 +705,7 @@ pub fn plan_legacy_top_down(
         Err(e) => {
             work.ik_iterations += motion::ik_iterations() - before;
             let r = feasibility::motion_rejection("acquisition", &e);
-            return TopDownOutcome { route: Err(e.into()), acq: Err(r.clone()), rejection: Some((r, true)) };
+            return TopDownOutcome { route: Err(path_refusal(s, e, &r)), acq: Err(r.clone()), rejection: Some((r, true)) };
         }
     };
     if let Err(r) = feasibility::grasp_table_clear(s, "acquisition", &path) {
@@ -588,70 +725,6 @@ pub fn plan_legacy_top_down(
     }
     cur.q0 = q_acq;
     cur.goal_frame = GoalFrame::Tcp;
-    let (q_tool, transition_duration) = if camera_down {
-        let before = motion::ik_iterations();
-        work.path_checks += 1;
-        let trans_path = match motion::plan_cartesian_ex(
-            &cur,
-            tool,
-            Speed { linear: setup.approach_speed_mps, angular: motion::DEFAULT_ANGULAR_RPS },
-            is_5dof,
-        ) {
-            Ok(p) => {
-                work.ik_iterations += motion::ik_iterations() - before;
-                work.path_samples += p.q.len();
-                p
-            }
-            Err(e) => {
-                work.ik_iterations += motion::ik_iterations() - before;
-                let r = feasibility::motion_rejection("transition", &e);
-                return TopDownOutcome { route: Err(e.into()), acq: Ok(q_acq), rejection: Some((r, true)) };
-            }
-        };
-        if let Err(r) = feasibility::grasp_table_clear(s, "transition", &trans_path) {
-            let e = crate::backlash::check_table_clear(
-                &s.input.arm,
-                &s.envelope,
-                setup.table_z_m + TABLE_CLEARANCE_M,
-                trans_path.q.iter().map(|q| q.as_slice()),
-            )
-            .unwrap_err()
-            .into_motion_error();
-            return TopDownOutcome { route: Err(e.into()), acq: Ok(q_acq), rejection: Some((r, true)) };
-        }
-        let qt = q6_of(&trans_path.last());
-        cur.q0 = qt;
-        (qt, transition_estimate(&goal, &target, setup))
-    } else {
-        (q_acq, 0.0)
-    };
-    if is_cancelled(s) {
-        return cancel_err(Ok(q_acq));
-    }
-    let before = motion::ik_iterations();
-    work.path_checks += 1;
-    let descend_path = match motion::plan_cartesian_ex(
-        &cur,
-        td.grasp,
-        Speed { linear: setup.descend_speed_mps, angular: motion::DEFAULT_ANGULAR_RPS },
-        is_5dof,
-    ) {
-        Ok(p) => {
-            work.ik_iterations += motion::ik_iterations() - before;
-            work.path_samples += p.q.len();
-            p
-        }
-        Err(e) => {
-            work.ik_iterations += motion::ik_iterations() - before;
-            let r = feasibility::motion_rejection("insertion", &e);
-            return TopDownOutcome { route: Err(e.into()), acq: Ok(q_acq), rejection: Some((r, true)) };
-        }
-    };
-    let q_grasp = q6_of(&descend_path.last());
-    if is_cancelled(s) {
-        return cancel_err(Ok(q_acq));
-    }
-
     // Target footprint and shared jaw rule on the exact box-centre contact along the actual
     // closing axis (checking whether `align_j6` fits in J6 planning limits).
     let owned_target;
@@ -665,6 +738,61 @@ pub fn plan_legacy_top_down(
             }
             Err(m) => Err(m),
         },
+    };
+    let mut tool_tilt_deg = 0.0;
+    let mut tilted_alignment = None;
+    let mut tail = top_down_tail(s, &cur, &td, false, work);
+    // The oblique tool needs a verified 3D jaw gate using the calibrated lens centre.
+    if cur.arm.arm_dof() == 6 && s.input.cam.offset_m.is_some() && matches!(&tail, Err((
+        "transition" | "insertion",
+        MotionError::PlanningLimitExceeded { s: Some(sample), .. },
+    )) if *sample > 0.0) {
+        let max_tilt = setup.max_tool_tilt_deg.min(s.prefs.hard_max_tilt_deg.unwrap_or(f64::INFINITY));
+        let mut best = None;
+        for tilt in [10.0, 20.0].into_iter().take_while(|tilt| *tilt <= max_tilt) {
+            if is_cancelled(s) {
+                return cancel_err(Ok(q_acq));
+            }
+            let mut candidate = td;
+            candidate.tool = tilted_pregrasp(td.tool, td.grasp.p, tilt);
+            candidate.grasp.r = candidate.tool.r;
+            if let Ok(mut planned) = top_down_tail(s, &cur, &candidate, true, work) {
+                let alignment = check_tilted_alignment(s, &candidate, t_res.as_ref().ok().copied(), tilt, &mut planned, work);
+                let Ok(alignment) = alignment else { continue };
+                let jaw_admitted = t_res.as_ref().ok().is_none_or(|t| {
+                    t.source == FootprintSource::Box
+                        || top_down_jaw_fit(s, t, &candidate, &alignment.0, alignment.1, true).is_ok()
+                });
+                // If every reachable tilt fails the jaw rule, preserve its refusal.
+                if jaw_admitted || best.is_none() {
+                    best = Some((candidate, tilt, planned, alignment));
+                }
+                if jaw_admitted {
+                    break;
+                }
+            }
+        }
+        if let Some((candidate, tilt, planned, alignment)) = best {
+            tilted_alignment = Some(alignment);
+            td = candidate;
+            tool_tilt_deg = tilt;
+            tail = Ok(planned);
+        }
+    }
+    if is_cancelled(s) {
+        return cancel_err(Ok(q_acq));
+    }
+    let TopDownTail { q_tool, q_grasp, transition_duration } = match tail {
+        Ok(tail) => tail,
+        Err((phase, e)) => {
+            let r = feasibility::motion_rejection(phase, &e);
+            return TopDownOutcome { route: Err(path_refusal(s, e, &r)), acq: Ok(q_acq), rejection: Some((r, true)) };
+        }
+    };
+
+    let align = |t| match tilted_alignment {
+        Some((r, y)) => (r, y, q_tool, q_grasp),
+        None => resolve_top_down_alignment(s, t, &td.grasp.r, 0.0, q_tool, q_grasp),
     };
     let id = top_down_id(s);
     let lens_known = s.input.cam.offset_m.is_some();
@@ -687,11 +815,12 @@ pub fn plan_legacy_top_down(
         Ok(t) => t,
         Err(m) if !has_footprint_evidence(s) => {
             let (grasp_r, closing_axis, q_tool, q_grasp) =
-                resolve_top_down_alignment(s, None, &td.grasp.r, q_tool, q_grasp);
+                align(None);
             let jaw = make_deferred(fallback_margin(s), closing_axis, format!("box-only evidence: {m}"));
             return TopDownOutcome {
                 route: Ok(TopDownRoute {
                     td,
+                    tool_tilt_deg,
                     approach_duration: path.duration,
                     transition_duration,
                     q_acq,
@@ -712,20 +841,8 @@ pub fn plan_legacy_top_down(
         }
     };
     let (grasp_r, closing_axis, q_tool, q_grasp) =
-        resolve_top_down_alignment(s, Some(t), &td.grasp.r, q_tool, q_grasp);
-    let p_contact = [td.target[0], td.target[1]];
-    let jaw_res = candidates::cut_interval_near(&t.poly, p_contact, closing_axis, None)
-        .ok_or_else(|| {
-            Rejection::new(
-                "geometry",
-                "NO_CROSS_SECTION",
-                "the closing line through the top-down target misses the footprint",
-            )
-        })
-        .and_then(|(lo_m, hi_m)| {
-            let cut = JawCut::new(lo_m, hi_m, t.source.name());
-            jaw_check(&cut, t.hard_error_m, s.tool.open_width_m, s.tool.max_grasp_width_cap)
-        });
+        align(Some(t));
+    let jaw_res = top_down_jaw_fit(s, t, &td, &grasp_r, closing_axis, tool_tilt_deg > 0.0);
     match (t.source, jaw_res) {
         (_, Ok(fit)) => {
             let jaw = JawAdmission {
@@ -745,6 +862,7 @@ pub fn plan_legacy_top_down(
             TopDownOutcome {
                 route: Ok(TopDownRoute {
                     td,
+                    tool_tilt_deg,
                     approach_duration: path.duration,
                     transition_duration,
                     q_acq,
@@ -767,6 +885,7 @@ pub fn plan_legacy_top_down(
             TopDownOutcome {
                 route: Ok(TopDownRoute {
                     td,
+                    tool_tilt_deg,
                     approach_duration: path.duration,
                     transition_duration,
                     q_acq,
@@ -842,15 +961,15 @@ pub(super) fn advisory_preflight_top_down(
     let gz = tr.td.grasp.p[2];
     let top_lo = t.table_z + t.height[0];
     let pad_overlap_m = (top_lo - gz).clamp(0.0, tool.pad_length_m);
-    let insertion_m = (tr.td.tool.p[2] - gz).max(0.0);
+    let insertion_m = kinematics::norm(&kinematics::sub(&tr.td.grasp.p, &tr.td.tool.p));
     let hy = Hypothesis {
         index: TOP_DOWN_INDEX,
         chord: 0,
-        class: DirClass::Vertical,
-        tilt_deg: 0.0,
+        class: if tr.tool_tilt_deg > 0.0 { DirClass::Outward } else { DirClass::Vertical },
+        tilt_deg: tr.tool_tilt_deg,
         deep: false,
         half_turn: false,
-        a: [0.0, 0.0, -1.0],
+        a: kinematics::column(&tr.grasp_r, 0),
         r: tr.grasp_r,
         g: tr.td.grasp.p,
         insertion_m,
@@ -858,7 +977,7 @@ pub(super) fn advisory_preflight_top_down(
         pad_overlap_m,
         opening_reserve_m: fit.reserve_m,
         table_clearance_m: gz + finger_low.min(env_low) - t.table_z,
-        jaw_elevation_deg: 0.0,
+        jaw_elevation_deg: kinematics::column(&tr.grasp_r, 1)[2].clamp(-1.0, 1.0).asin().abs().to_degrees(),
     };
     let (checked, _route) = super::preflight_candidate_from_start(
         s,

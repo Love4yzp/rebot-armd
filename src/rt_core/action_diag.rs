@@ -260,6 +260,7 @@ pub enum ActionDiagKind {
     CloseHeight {
         close_height_m: f32,
     },
+    ToolTilt { tool_tilt_deg: f32 },
     Align {
         align: ShortLabel<32>,
         turn_rad: Option<f32>,
@@ -395,6 +396,7 @@ pub(crate) struct ActionDiagEntry {
     acquire_height_m: Option<f32>,
     align: Option<String>,
     align_turn_rad: Option<f32>,
+    tool_tilt_deg: Option<f32>,
     angle_spread_deg: Option<f32>,
     grasp_width_m: Option<f32>,
     height_source: Option<String>,
@@ -456,6 +458,7 @@ impl ActionDiagEntry {
             acquire_height_m: None,
             align: None,
             align_turn_rad: None,
+            tool_tilt_deg: None,
             angle_spread_deg: None,
             grasp_width_m: None,
             height_source: None,
@@ -681,6 +684,9 @@ impl ActionDiagEntry {
             ActionDiagKind::CloseHeight { close_height_m } => {
                 self.close_height_m = Some(close_height_m);
             }
+            ActionDiagKind::ToolTilt { tool_tilt_deg } => {
+                self.tool_tilt_deg = Some(tool_tilt_deg);
+            }
             ActionDiagKind::Align { align, turn_rad } => {
                 self.align = Some(align.as_str().to_owned());
                 self.align_turn_rad = turn_rad;
@@ -822,6 +828,9 @@ impl ActionDiagEntry {
         }
         if a.align.is_none() {
             a.align = self.align.clone();
+        }
+        if a.tool_tilt_deg.is_none() {
+            a.tool_tilt_deg = self.tool_tilt_deg;
         }
         if a.align_turn_rad.is_none() {
             a.align_turn_rad = self.align_turn_rad;

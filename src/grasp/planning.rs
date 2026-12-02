@@ -136,6 +136,7 @@ pub struct PlannedGrasp {
     pub camera_down: bool,
     /// Estimated duration of the camera-down → tool-vertical move (0 without camera-down).
     pub transition_duration: f64,
+    pub tool_tilt_deg: f64,
     /// The provider's mode read by [`crate::grasp::preflight`] (a task with requirements or adaptive grasp);
     /// the orchestrator reads it itself when None.
     pub mode: Option<Result<ModeInfo, String>>,
@@ -405,6 +406,7 @@ pub fn planned_top_down(
         approach_duration: tr.approach_duration,
         camera_down: tr.td.camera_down,
         transition_duration: tr.transition_duration,
+        tool_tilt_deg: tr.tool_tilt_deg,
         mode: None,
         adaptive: None,
         jaw: Some(tr.jaw),
@@ -438,6 +440,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                         approach_duration,
                         camera_down: pa.snapshot.camera_down,
                         transition_duration: 0.0,
+                        tool_tilt_deg: route.tilt_deg,
                         mode: None,
                         adaptive: Some(Box::new(PlannedAdaptive {
                             route,
@@ -521,6 +524,17 @@ pub fn top_down_pose(input: &PlanInput, setup: &GraspSetup, cam: &CamModel, pts:
     Ok(TopDown { target, goal, tool, grasp, camera_down })
 }
 
+/// Tilt tool X down and radially outward while keeping the pregrasp height and TCP contact.
+pub(crate) fn tilted_pregrasp(vertical: Pose, contact: Vec3, tilt_deg: f64) -> Pose {
+    let azimuth = contact[1].atan2(contact[0]);
+    let axis = [-azimuth.sin(), azimuth.cos(), 0.0];
+    let tilt = kinematics::axis_r(&axis, -tilt_deg.to_radians());
+    let r = kinematics::mat_mul(&tilt, &vertical.r);
+    let a = kinematics::column(&r, 0);
+    let distance = (vertical.p[2] - contact[2]) / -a[2];
+    Pose::new(r, kinematics::sub(&contact, &a.map(|v| v * distance)))
+}
+
 /// Duration of the transition from the camera-down pose `from` to the tool-vertical pose
 /// above `target`, from the planner's Cartesian speed bound (quintic peak 1.875 / T, +10 %);
 /// joint speed limits can make it longer.
@@ -548,7 +562,7 @@ pub fn legacy_expected_duration(
     let lift_check = s.post_lift_settle_ms as f64 / 1000.0;
     let base = lift_check + 6.5 + approach_duration + 4.0 * 1.5 + descend + 2.0 + lift + probe + recentre;
     // camera-down: the transition move and its re-check frame
-    if camera_down { base + transition_duration + 1.5 } else { base }
+    base + transition_duration + if camera_down { 1.5 } else { 0.0 }
 }
 
 /// Rough total duration for the ack.
@@ -667,16 +681,21 @@ type DryRunPlan = (bool, Option<String>, Option<String>, Option<(Option<String>,
 
 /// The admission evidence of a legacy plan result: `jaw` on a pass, the structured refusal
 /// fields of an admission refusal ([`ArmError::Detailed`] details), nothing otherwise.
-fn admission_fields(r: &Result<Option<Value>, ArmError>) -> Option<serde_json::Map<String, Value>> {
+fn admission_fields(r: &Result<PlannedGrasp, ArmError>) -> Option<serde_json::Map<String, Value>> {
     let mut m = serde_json::Map::new();
     match r {
-        Ok(Some(jaw)) => { m.insert("jaw".into(), jaw.clone()); }
+        Ok(plan) => {
+            m.insert("tool_tilt_deg".into(), serde_json::json!(plan.tool_tilt_deg));
+            if let Some(jaw) = &plan.jaw {
+                m.insert("jaw".into(), jaw.to_json());
+            }
+        }
         Err(ArmError::Detailed { details, .. }) => {
             for k in ["best_refusal", "failing_phase", "error_margin"] {
                 if let Some(v) = details.get(k) { m.insert(k.into(), v.clone()); }
             }
         }
-        _ => {}
+        Err(_) => {}
     }
     (!m.is_empty()).then_some(m)
 }
@@ -726,7 +745,7 @@ async fn dry_run_plan(supervisor: &Arc<ArmSupervisor>, body: &Value) -> DryRunPl
                         (None, Some((pa.snapshot, sel)))
                     }
                     None => {
-                        let legacy = plan(pending).map(|p| p.jaw.map(|j| j.to_json()));
+                        let legacy = plan(pending);
                         (Some(legacy), None)
                     }
                 }
