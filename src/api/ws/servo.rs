@@ -563,7 +563,8 @@ async fn handle_executor_ws_servo_inner(
 
     // 3. Epoch check (matching legacy `ws.rs:2792`).
     let epoch = snap.obs.epoch_id;
-    if value.get("epoch_id").and_then(Value::as_u64) != Some(epoch) {
+    let supplied_epoch = value.get("epoch_id").and_then(Value::as_u64);
+    if supplied_epoch != Some(epoch) {
         let reply = if is_servo_cmd {
             lease::format_command_epoch_mismatch(req_id_val, epoch)
         } else {
@@ -573,7 +574,13 @@ async fn handle_executor_ws_servo_inner(
                 "safety_state": snap.obs.safety_state,
             })
         };
-        return Some((Some(reply), OffRtAbortClass::IngressRefused, true));
+        // Missing/non-integer `epoch_id` is frame-intrinsic; a numeric mismatch compares against
+        // sampled `snap.obs.epoch_id`, so never post an off-RT abort from a sampled comparison.
+        return Some((
+            Some(reply),
+            OffRtAbortClass::IngressRefused,
+            supplied_epoch.is_none(),
+        ));
     }
 
     // Preserve ingress stop generation from reader's `AdmissionStamp` (never re-sample)
@@ -647,6 +654,7 @@ async fn handle_executor_ws_servo_inner(
             ));
         }
     };
+    let _ = reader_jog_gen;
     let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
         authority.stop_generation = tag.stop_generation;
         if tag.stop_generation > stamp.stop_gen {
@@ -656,16 +664,8 @@ async fn handle_executor_ws_servo_inner(
                 epoch,
             );
             v["reason"] = json!("stopped");
-            return Some((Some(v), OffRtAbortClass::IngressRefused, true));
-        }
-        if tag.armed > reader_jog_gen {
-            let mut v = crate::supervisor::targets::servo_reject(
-                "JOG_ENDED",
-                "Jog gesture has ended",
-                epoch,
-            );
-            v["reason"] = json!("jog_ended");
-            return Some((Some(v), OffRtAbortClass::IngressRefused, true));
+            // Never post an off-RT abort from a comparison against sampled `stamp.stop_gen`.
+            return Some((Some(v), OffRtAbortClass::IngressRefused, false));
         }
         (tag.armed, tag.seq)
     } else {
