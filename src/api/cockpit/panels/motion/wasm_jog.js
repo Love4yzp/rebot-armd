@@ -309,7 +309,7 @@ function wjActiveTick(inp, now) {
   const seq = g.seq + 1;
   let sent = false;
   try {
-    sent = armSendFrame({ type: 'servo', client_id: CLIENT_ID, generation: g.leaseGen, sequence_id: ++S.sequenceId, epoch_id: g.epoch, positions: out,
+    sent = armSendFrame({ type: 'servo', client_id: CLIENT_ID, generation: g.leaseGen, epoch_id: g.epoch, positions: out,
       model_rev: g.modelRev, jog: { armed: g.armed, stop_generation: g.stopGen, seq } }, { via: ARM.family });
   } catch (_) { sent = false; }
   if (!sent) { if (!g.ws || g.ws.readyState !== 1) return wjEnd('socket'); return wjEnd('refused'); }
