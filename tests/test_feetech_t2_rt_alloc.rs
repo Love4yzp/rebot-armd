@@ -161,6 +161,9 @@ struct RegisterBus {
     omit_goal_echo: bool,
     delay_goal_return: Option<Duration>,
     delay_next_torque: Option<Duration>,
+    /// Axes whose present position alternates by one step on every read (a loaded servo).
+    present_jitter_mask: u8,
+    jitter_phase: bool,
     rx_ready_at: Option<Instant>,
     read_chunk: Option<usize>,
     scheduled_trace: [(u8, u8, u8, usize); 4],
@@ -206,6 +209,8 @@ impl RegisterBus {
             omit_goal_echo: false,
             delay_goal_return: None,
             delay_next_torque: None,
+            present_jitter_mask: 0,
+            jitter_phase: false,
             rx_ready_at: None,
             read_chunk: None,
             scheduled_trace: [(0, 0, 0, 0); 4],
@@ -251,6 +256,15 @@ impl RegisterBus {
 
     fn read_regs(&mut self, id: u8, reg: u8, count: u8) {
         let axis = usize::from(id - ID);
+        if self.present_jitter_mask & (1 << axis) != 0 && reg <= REG_PRESENT_POSITION_L {
+            if axis == self.present_jitter_mask.trailing_zeros() as usize {
+                self.jitter_phase = !self.jitter_phase;
+            }
+            let present = usize::from(REG_PRESENT_POSITION_L);
+            let raw = u16::from_le_bytes([self.regs[axis][present], self.regs[axis][present + 1]]);
+            let raw = if self.jitter_phase { raw + 1 } else { raw - 1 };
+            self.regs[axis][present..][..2].copy_from_slice(&raw.to_le_bytes());
+        }
         let silent = if self.disables == 0 {
             self.silent_mask
         } else {
