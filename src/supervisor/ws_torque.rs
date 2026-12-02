@@ -1184,6 +1184,22 @@ impl ArmSupervisor {
             c if pi::is_position_inhibit_code(c) => pi::build_observed_position_inhibit_api_error(
                 c, Some(obs), self.hub.prep_env().as_ref().map(|e| &e.config), safety_state_hint,
             ),
+            crate::driver::FEETECH_GOAL_MISMATCH => {
+                let info = handle.broker().lock().ok()
+                    .and_then(|mut broker| broker.take_enable_witness(request))
+                    .and_then(|witness| match witness {
+                        crate::rt_core::enable_witness::EnableWitness::FeetechGoalMismatch(info) => Some(info),
+                        _ => None,
+                    });
+                let message = info.map_or_else(
+                    || "Feetech Enable verification failed. Check that torque is off, then power-cycle the servos before retrying Enable.".into(),
+                    |info| info.to_string(),
+                );
+                let mut error = crate::api::rest::ApiError(axum::http::StatusCode::CONFLICT, message, code.into());
+                error.safety_state = safety_state_hint.map(|state| format!("{state:?}"));
+                error.details = info.map(|info| Box::new(serde_json::json!({ "goal_mismatch": info })));
+                error
+            }
             crate::model::FEETECH_POSITION_OUTSIDE_LIMITS => {
                 let info = handle.broker().lock().ok()
                     .and_then(|mut broker| broker.take_enable_witness(request))

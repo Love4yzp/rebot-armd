@@ -197,7 +197,8 @@ fn test_feetech_driver_mock_loopback() {
     assert_eq!(states.len(), 3);
     for s in &states {
         assert!((s.position - 0.0).abs() < 1e-4);
-        assert!((s.temperature - 38.0).abs() < 1e-4);
+        // One 38 °C reply is held back until three samples confirm it.
+        assert_eq!(s.temperature, 0.0);
     }
     assert!(driver.is_feedback_valid());
     let _ = driver.transport_mut().take_tx();

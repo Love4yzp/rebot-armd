@@ -72,7 +72,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if frame.late { self.motor_status[axis] |= frame.error; } else {
                     let mut params = [0; 8];
                     params.copy_from_slice(&frame.params[..8]);
-                    self.apply_decoded_position_reply(frame.id, frame.error, &params, frame.rx_at, frame.req_started_at);
+                    if self.apply_decoded_position_reply(frame.id, frame.error, &params, frame.rx_at, frame.req_started_at) {
+                        self.rt_check_enable_drift(axis, self.cached_raw_steps[axis], frame.req_started_at, frame.rx_at);
+                    }
                     self.motor_status[axis] |= self.rt.torque_status[axis];
                 }
             }
@@ -88,7 +90,19 @@ impl<T: Transport> FeetechArmDriver<T> {
         let direction = if self.config.joints.get(axis).is_some_and(|calib| calib.drive_mode_invert) { -1.0 } else { 1.0 };
         self.cached_states[axis].velocity = direction * feetech::raw_speed_to_rad_s(u16::from_le_bytes([frame.params[2], frame.params[3]]));
         self.cached_loads[axis] = direction * feetech::raw_load_to_fraction(u16::from_le_bytes([frame.params[4], frame.params[5]]));
-        self.cached_states[axis].temperature = feetech::raw_to_temperature(frame.params[7]);
+        let at = frame.req_started_at.unwrap_or(frame.rx_at);
+        self.cached_states[axis].temperature = self.filtered_temperature(axis, frame.params[7], at);
+    }
+
+    /// Publishes a present-temperature byte through the axis plausibility filter
+    /// ([`super::temperature`]); out-of-range axes publish NaN.
+    pub(in crate::driver::bus_servo) fn filtered_temperature(&mut self, axis: usize, raw: u8, at: Instant) -> f32 {
+        let Some(filter) = self.temperature_filters.get_mut(axis) else { return f32::NAN };
+        let (published, verdict) = filter.sample(raw, at);
+        if verdict != super::temperature::TemperatureSample::Accepted {
+            tracing::debug!(axis, raw, ?verdict, "Feetech temperature sample rejected");
+        }
+        published
     }
 
     fn rt_apply_torque_withdrawal(&mut self, axis: usize, raw: u8) {
@@ -113,6 +127,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.last_feedback_instant[axis] = Some(req_started_at.unwrap_or(rx_at));
         self.feedback_seq[axis] = self.feedback_seq[axis].wrapping_add(1);
         self.record_rest_pose_only(axis, req_started_at.unwrap_or(rx_at), error == 0);
+        self.rt_check_enable_drift(axis, raw_pos, req_started_at, rx_at);
     }
 
     #[cfg(feature = "testing")]

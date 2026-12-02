@@ -229,7 +229,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             position: calib.steps_to_rad(pos_steps),
             velocity,
             torque: 0.0,
-            temperature: feetech::raw_to_temperature(temp_raw),
+            temperature: self.filtered_temperature(joint_idx, temp_raw, pkt_rx_at),
         };
         self.cached_loads[joint_idx] = load;
         self.motor_status[joint_idx] = pkt_error;
@@ -507,7 +507,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                                     position: calib.steps_to_rad(pos_steps),
                                     velocity,
                                     torque: 0.0,
-                                    temperature: feetech::raw_to_temperature(temp_raw),
+                                    temperature: self.filtered_temperature(joint_idx, temp_raw, pkt_rx_at),
                                 };
                                 self.cached_loads[joint_idx] = load;
                                 self.motor_status[joint_idx] = pkt.error;

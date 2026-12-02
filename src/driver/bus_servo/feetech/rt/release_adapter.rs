@@ -66,10 +66,12 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             self.rt_check_disable_or_retire(ctx)?;
         }
         self.rt_finalize();
+        self.rt_service_goal_protection()?;
         if self.rt.schedule.enabled() && self.rt.transition.is_none()
             && self.torque_enable_commanded && self.relock_mask == 0
         {
-            return self.rt_scheduled_background();
+            self.rt_scheduled_background()?;
+            return self.rt_service_goal_protection();
         }
         if !self.rt_qualification_read_pending()
             && (!self.rt_pump(true)? || self.line.has_exchange())
@@ -87,7 +89,7 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                         self.rt_cancel_read();
                         self.rt.transition = None;
                         self.rt.enable_survey = None;
-                        self.rt.finished = Some(Err(info));
+                        self.rt.finished = Some(Err(ArmDriverError::FeetechPositionOutsideLimits(info)));
                         return Ok(());
                     }
                     if result.is_err() {
@@ -97,6 +99,16 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                         self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
                     }
                     return result;
+                }
+                Phase::GoalReadback => {
+                    if let Some(cutoff) = self.rt_claim_enable_cutoff() {
+                        match self.qualification_goal_readback(job, cutoff) {
+                            Ok(true) => self.rt.transition = Some(Transition { phase: Phase::Verify, ..job }),
+                            Ok(false) => {}
+                            Err(error) => self.rt_fail_goal_readback(error),
+                        }
+                    }
+                    return self.rt_service_goal_protection();
                 }
                 Phase::Actuate if !job.protective() => {
                     let result = if self.rt.schedule.enabled() {
@@ -157,10 +169,11 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             }
         }
         if self.rt.schedule.enabled() {
-            self.rt_scheduled_background()
+            self.rt_scheduled_background()?;
         } else {
-            self.rt_background()
+            self.rt_background()?;
         }
+        self.rt_service_goal_protection()
     }
 
     fn begin_scheduled_shutdown(&mut self, deadline: Instant, lease_gen: Option<u64>) -> bool {

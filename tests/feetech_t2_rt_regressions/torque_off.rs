@@ -371,3 +371,24 @@ async fn executor_shutdown_missing_readback_keeps_unproven_axes_masked() {
     assert_eq!(wire.goals_by_axis, goals);
     assert_eq!(wire.regs[AXES - 1][TORQUE], 1);
 }
+
+#[tokio::test]
+async fn executor_reports_feetech_goal_mismatch_after_enable() {
+    let arm = Arm::enabled(0.0, false).await;
+    let servo = 3;
+    {
+        let mut wire = arm.bus.wire.lock().unwrap();
+        let registers = &mut wire.regs[servo];
+        let offset = usize::from(REG_PRESENT_POSITION);
+        let present = u16::from_le_bytes([registers[offset], registers[offset + 1]]);
+        registers[offset..offset + 2].copy_from_slice(&(present - 400).to_le_bytes());
+    }
+    let hold = arm.handle.safe_hold_control();
+    arm.clock.run_full_releases_until(PERIOD_NS, 4, || hold.is_active());
+    use armd::model::SafeHoldReason;
+    let reason = hold.reason();
+    assert_eq!(reason, SafeHoldReason::FeetechGoalMismatch);
+    assert_eq!(serde_json::to_value(reason).unwrap(), "FEETECH_GOAL_MISMATCH");
+    assert!(arm.bus.wire.lock().unwrap().regs.iter().all(|regs| regs[TORQUE] == 0));
+    arm.handle.stop_and_join();
+}

@@ -11,6 +11,9 @@ use super::*;
 struct QualificationBus {
     clock: MockClock,
     present: Vec<u16>,
+    goal: Vec<u16>,
+    drop_goal_row: Option<u8>,
+    position_alarm: Option<u8>,
     speed: Vec<u16>,
     min: Vec<u16>,
     max: Vec<u16>,
@@ -21,6 +24,7 @@ struct QualificationBus {
     reply_delay: Duration,
     reply_latency: Option<Duration>,
     short_goal_write: bool,
+    torque_after_short_write: Option<Vec<u8>>,
     rx: Vec<u8>,
     last_range_reply: Vec<u8>,
     replay_range_reply: bool,
@@ -40,6 +44,9 @@ impl QualificationBus {
         Self {
             clock: MockClock::default(),
             present: present.to_vec(),
+            goal: vec![0; N],
+            drop_goal_row: None,
+            position_alarm: None,
             speed: vec![0; N],
             min: vec![856; N],
             max: vec![3000; N],
@@ -50,6 +57,7 @@ impl QualificationBus {
             reply_delay: Duration::ZERO,
             reply_latency: None,
             short_goal_write: false,
+            torque_after_short_write: None,
             rx: Vec::new(),
             last_range_reply: Vec::new(),
             replay_range_reply: false,
@@ -97,6 +105,10 @@ impl QualificationBus {
                 params[..2].copy_from_slice(&self.present[axis].to_le_bytes());
                 params[2..4].copy_from_slice(&self.speed[axis].to_le_bytes());
             }
+            feetech::REG_GOAL_POSITION => {
+                assert_eq!(size, 2);
+                params[..2].copy_from_slice(&self.goal[axis].to_le_bytes());
+            }
             feetech::REG_TORQUE_ENABLE => params[0] = self.torque[axis],
             _ => panic!("unexpected register {register:#x}"),
         }
@@ -105,11 +117,15 @@ impl QualificationBus {
             self.rx.extend_from_slice(&self.last_range_reply);
             self.replay_range_reply = false;
         }
+        let status = if register == feetech::REG_PRESENT_POSITION && self.position_alarm == Some(id) {
+            0x20 // Overload
+        } else {
+            0
+        };
         let start = self.rx.len();
-        self.rx.extend_from_slice(&[0xff, 0xff, id, size + 2, 0]);
+        self.rx.extend_from_slice(&[0xff, 0xff, id, size + 2, status]);
         self.rx.extend_from_slice(params);
-        self.rx
-            .push(feetech::calculate_checksum(id, size + 2, 0, params));
+        self.rx.push(feetech::calculate_checksum(id, size + 2, status, params));
         if register == feetech::REG_MIN_ANGLE_LIMIT_L {
             self.last_range_reply.clear();
             self.last_range_reply.extend_from_slice(&self.rx[start..]);
@@ -165,22 +181,36 @@ impl Transport for QualificationBus {
                     writes.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if packet[5] == feetech::REG_GOAL_POSITION && self.short_goal_write {
-                self.writes.push(packet[..packet.len() - 1].to_vec());
-                return Err(BoundedIoError::ShortWrite {
-                    written: packet.len() - 1,
-                });
-            }
-            self.writes.push(packet.to_vec());
-            if packet[5] == feetech::REG_GOAL_POSITION {
-                for row in packet[7..packet.len() - 1].chunks_exact(3) {
+            let goal_write = packet[5] == feetech::REG_GOAL_POSITION;
+            let short = goal_write && self.short_goal_write;
+            // Conservatively model complete rows as applied when a partial
+            // transfer stops within the last goal row.
+            let written = if short { packet.len() - 2 } else { packet.len() };
+            self.writes.push(packet[..written].to_vec());
+            if goal_write {
+                let rows_end = if short { written } else { written - 1 };
+                for row in packet[7..rows_end].chunks_exact(3) {
                     let axis = usize::from(row[0] - 1);
-                    let goal = u16::from_le_bytes([row[1], row[2]]);
-                    self.present[axis] = goal.clamp(self.min[axis], self.max[axis]);
                     self.torque[axis] = 1; // STS3215 goal writes enable torque.
+                    if self.drop_goal_row == Some(row[0]) {
+                        self.drop_goal_row = None;
+                    } else {
+                        self.goal[axis] = u16::from_le_bytes([row[1], row[2]]);
+                    }
                 }
-            } else if packet[4] == feetech::INST_WRITE && packet[5] == feetech::REG_TORQUE_ENABLE {
-                self.torque[usize::from(packet[2] - 1)] = packet[6];
+            } else if packet[5] == feetech::REG_TORQUE_ENABLE {
+                if packet[4] == feetech::INST_SYNC_WRITE {
+                    assert_eq!(packet[6], 1);
+                    for row in packet[7..packet.len() - 1].chunks_exact(2) {
+                        self.torque[usize::from(row[0] - 1)] = row[1];
+                    }
+                } else {
+                    self.torque[usize::from(packet[2] - 1)] = packet[6];
+                }
+            }
+            if short {
+                self.torque_after_short_write = Some(self.torque.clone());
+                return Err(BoundedIoError::ShortWrite { written });
             }
             return Ok(());
         }
@@ -466,7 +496,7 @@ fn feetech_qualification_preseeds_inside_pose_and_rejects_outside_goal() {
     assert_eq!(driver.transport().torque, [1; 6]);
     assert_eq!(driver.feetech_servo_limits()[5].unwrap().min, 1000);
     let enable_reads = &driver.transport().reads[startup_reads..];
-    for (register, width) in [(0x09, 4), (0x1c, 9), (0x38, 8)] {
+    for (register, width) in [(0x09, 4), (0x1c, 9), (0x38, 8), (0x2a, 2), (0x38, 2)] {
         let coverage = enable_reads
             .iter()
             .filter(|read| read.0 == register && read.1 == width)
@@ -505,12 +535,32 @@ fn feetech_qualification_six_axis_enable_accepts_13_6_ms_replies() {
     }
     assert!(confirmed, "six-axis Enable with 13.6 ms replies did not confirm");
     assert!(driver.clock_now() - started < QUALIFICATION_ENABLE_WINDOW);
+    eprintln!("six axes, 13.6 ms reply delay: {} ms through confirmation release", (driver.clock_now() - started).as_millis());
     assert_eq!(driver.transport().writes.len(), 1);
     assert_eq!(driver.transport().writes[0][5], feetech::REG_GOAL_POSITION);
     assert_eq!(driver.transport().torque, [1; 6]);
     let reads = &driver.transport().reads[startup_reads..];
     assert!(reads.iter().all(|read| read.2 <= 62), "{reads:?}");
-    assert_eq!(reads.len(), 19, "{reads:?}");
+    assert_eq!(reads.len(), 17, "{reads:?}");
+    let now = driver.clock_now();
+    assert!(driver.last_feedback_instant[..6].iter().all(|sample| {
+        sample.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(250))
+    }));
+    let pairs = &[0b00_0011, 0b00_1100, 0b11_0000][..];
+    let proof_groups = &[0b00_1111, 0b11_0000][..];
+    for (register, width, expected_masks) in [
+        (feetech::REG_MIN_ANGLE_LIMIT_L, 4, pairs),
+        (feetech::REG_PROTECTION_CURRENT_L, 9, pairs),
+        (feetech::REG_GOAL_POSITION, 2, proof_groups),
+        (feetech::REG_PRESENT_POSITION, 2, proof_groups),
+    ] {
+        let masks: Vec<_> = reads
+            .iter()
+            .filter(|read| (read.0, read.1) == (register, width))
+            .map(|read| read.3)
+            .collect();
+        assert_eq!(masks, expected_masks, "{reads:?}");
+    }
 }
 
 #[test]
@@ -533,7 +583,10 @@ fn feetech_qualification_retries_a_dropped_reply_once_and_confirms() {
     assert!(driver.clock_now() - started < QUALIFICATION_ENABLE_WINDOW);
     let reads = &driver.transport().reads[startup_reads..];
     assert_eq!(
-        reads.iter().filter(|read| (read.0, read.1, read.3) == (dropped.1, 4, 1 << 3)).count(),
+        reads
+            .iter()
+            .filter(|read| (read.0, read.1, read.3) == (dropped.1, 4, 0b00_1100))
+            .count(),
         2,
         "{reads:?}"
     );
@@ -796,19 +849,32 @@ fn feetech_qualification_never_retries_preseed_after_short_write() {
     let mut driver = qualified([2048; 2], [0; 2]);
     probe(&mut driver);
     driver.line.transport_mut().short_goal_write = true;
-    enable_until_write_or_refusal(&mut driver).unwrap();
-    assert!(driver.rt.enable_dispatched);
-    assert!(driver
-        .rt
-        .transition
-        .is_some_and(|job| matches!(job.phase, Phase::Verify)));
-    let now = driver.clock_now();
-    driver.rt_apply_pose2_reply(0, 0, 800u16.to_le_bytes(), now, Some(now));
-    assert!(matches!(
-        driver.rt_poll_torque(now),
-        Ok(TorqueProgress::Pending { .. })
-    ));
-    assert_eq!(driver.transport().writes.len(), 1);
+    let mut error = None;
+    for seq in 1..=38 {
+        match release(&mut driver, seq, seq == 1) {
+            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed)) => {
+                panic!("Enable confirmed after a short preseed write");
+            }
+            Err(err) => {
+                error = Some(err.to_string());
+                break;
+            }
+            _ => {}
+        }
+    }
+    let error = error.expect("short preseed write did not report failure");
+    assert!(error.contains("FEETECH_GOAL_MISMATCH"), "{error}");
+    let bus = driver.transport();
+    assert_eq!(bus.torque_after_short_write.as_deref(), Some(&[1, 0][..]));
+    assert_eq!(bus.goal, [2048, 0]);
+    assert_eq!(
+        bus.writes
+            .iter()
+            .filter(|p| p[5] == feetech::REG_GOAL_POSITION)
+            .count(),
+        1
+    );
+    assert_protective_disable_all(bus);
 }
 
 #[test]
@@ -1332,3 +1398,85 @@ fn feetech_qualification_profile_range_failure_withholds_goal_and_hold() {
     assert_eq!(driver.transport().torque, [1]);
     driver.end_release();
 }
+
+fn assert_protective_disable_all(bus: &QualificationBus) {
+    let mut disabled = 0;
+    for packet in &bus.writes {
+        if packet[5] == feetech::REG_TORQUE_ENABLE {
+            assert_eq!(packet[4], feetech::INST_SYNC_WRITE, "{packet:?}");
+            for row in packet[7..packet.len() - 1].chunks_exact(2) {
+                assert_eq!(row[1], 0, "{packet:?}");
+                disabled |= 1 << (row[0] - 1);
+            }
+        }
+    }
+    assert_eq!(disabled, (1u64 << bus.torque.len()) - 1, "{:?}", bus.writes);
+    assert!(
+        bus.torque.iter().all(|&torque| torque == 0),
+        "{:?}",
+        bus.torque
+    );
+}
+
+#[test]
+fn feetech_goal_readback_refuses_missing_preseed_row() {
+    let mut driver = qualified([2114; 6], [0; 6]);
+    probe(&mut driver);
+    driver.line.transport_mut().drop_goal_row = Some(4);
+    enable_until_write_or_refusal(&mut driver).unwrap();
+    assert_eq!(driver.transport().goal, [2114, 2114, 2114, 0, 2114, 2114]);
+    assert_eq!(driver.transport().torque, [1; 6]);
+
+    let first = driver.control_release_id + 1;
+    let targets: [JointTarget; 6] = std::array::from_fn(|_| JointTarget::position(0.0));
+    let mut error = None;
+    for seq in first..first + 40 {
+        let now = driver.clock_now();
+        let cutoff = now + Duration::from_millis(18);
+        driver.begin_release(ReleaseIo {
+            release_seq: seq,
+            tx_cutoff: cutoff,
+            rx_remaining: 64,
+            tx_remaining: 3,
+        });
+        driver.set_release_schedule(Some(ReleaseSchedule {
+            index: seq,
+            scheduled_at: now,
+            cutoff,
+        }));
+        driver.rt_output(0b11_1111, &targets, false).unwrap();
+        let result = driver
+            .service_post_output()
+            .and_then(|()| driver.rt_poll_torque(cutoff));
+        let used = driver.end_release();
+        assert!(used.tx <= 3 && used.rx <= 64, "{used:?}");
+        let clock = &driver.transport().clock;
+        clock.advance((now + Duration::from_millis(20)).saturating_duration_since(clock.now()));
+        match result {
+            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed)) => {
+                panic!("Enable confirmed with stale GOAL_POSITION on servo 4");
+            }
+            Err(err) => error = Some(err),
+            _ => {}
+        }
+        if error.is_some() && driver.transport().torque == [0; 6] {
+            break;
+        }
+    }
+
+    assert!(matches!(error, Some(ArmDriverError::FeetechGoalMismatch(FeetechGoalMismatchInfo {
+        servo_id: 4, register: "goal", expected: 2114, observed: Some(0),
+    }))), "{error:?}");
+    let bus = driver.transport();
+    assert_eq!(
+        bus.writes
+            .iter()
+            .filter(|p| p[5] == feetech::REG_GOAL_POSITION)
+            .count(),
+        1
+    );
+    assert_protective_disable_all(bus);
+}
+
+#[path = "qualification_goal_failure_tests.rs"]
+mod goal_failure_tests;

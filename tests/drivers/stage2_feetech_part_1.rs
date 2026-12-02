@@ -919,7 +919,8 @@ fn test_feetech_split_rx_frame_reassembly() {
     let states = driver.read_joint_states().unwrap();
     assert_eq!(states.len(), 1);
     assert!((states[0].position - 0.0).abs() < 1e-4);
-    assert!((states[0].temperature - 42.0).abs() < 1e-4);
+    // One reply decodes 42 °C; the plausibility filter publishes after three samples.
+    assert_eq!(states[0].temperature, 0.0);
     assert!(driver.feedback_ages()[0].is_some());
 }
 
@@ -953,7 +954,8 @@ fn test_feetech_split_after_first_byte_0xff_survives_cross_call_destructive_mock
     let states = driver.read_joint_states().expect("Reassembly from [0xFF] split must succeed");
     assert_eq!(states.len(), 1);
     assert!((states[0].position - 0.0).abs() < 1e-4);
-    assert!((states[0].temperature - 42.0).abs() < 1e-4);
+    // One reply decodes 42 °C; the plausibility filter publishes after three samples.
+    assert_eq!(states[0].temperature, 0.0);
     assert_eq!(driver.incomplete_chunk_idx(), None);
 }
 

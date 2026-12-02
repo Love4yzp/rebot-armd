@@ -84,3 +84,14 @@ assert.equal(run('presentations.length'), 10);
 assert.equal(run(`LANG = 'en'; t('owner.reason.auto_qualified')`), 'auto: the executor was selected for this follower and profile');
 assert.equal(run(`LANG = 'zh'; t('owner.reason.auto_qualified')`), '自动选择：此从手与配置使用实时执行器');
 console.log('PASS cockpit Feetech qualification notice and EN/ZH refusal ledger');
+
+const mismatch = { ...refusal, code: 'FEETECH_GOAL_MISMATCH' };
+const goal_mismatch = { servo_id: 4, expected: 2114, observed: 0, register: 'goal' };
+run(`LANG = 'en'; lgInject('main', ${JSON.stringify({ ...mismatch, goal_mismatch })})`);
+assert.match(run('presentations.at(-1).text'), /Servo 4 goal reads 0 steps, expected 2114/);
+run(`LANG = 'zh'; lgInject('rest', ${JSON.stringify({ ...mismatch, details: { goal_mismatch } })})`);
+assert.match(run('presentations.at(-1).text'), /舵机 4 的目标位置读回为 0 步，预期为 2114 步/);
+assert.match(run('presentations.at(-1).text'), /已请求保护性断扭/);
+
+assert.match(run(`LANG = 'en'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /Protective torque disable requested/);
+assert.match(run(`LANG = 'zh'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /已请求保护性断扭/);

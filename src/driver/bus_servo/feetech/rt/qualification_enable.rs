@@ -6,7 +6,7 @@ use crate::model::{
 };
 
 use super::super::line::Line;
-use super::super::line_shapes::{ClosureOutcome, PumpBudget, QuarantineReason, TxRequest};
+use super::super::line_shapes::{ClosureOutcome, PumpBudget, QuarantineReason, TxRequest, ENABLE_READBACK_AXES};
 use super::super::line_types::RxFrame;
 use super::super::qualification::{
     qualification_mode_mismatch, qualification_range, SETTINGS_LEN, SETTINGS_START,
@@ -15,20 +15,22 @@ use super::super::qualification::{
 // With vision on, first RX took up to 13.6 ms and the RX tail was about 12 ms.
 // Wait past that combined bound from TX end or any more recent RX activity.
 const REPLY_QUIET: Duration = Duration::from_millis(26);
-// At 50 Hz the quiet interval can span two releases. Six joints need 15 reads
-// plus readback verification, subject to the existing request and lease fence.
+// At 50 Hz, 13.6 ms reply latency plus RX quiet typically spaces reads by two
+// releases. Six axes use six settings, three preseed pose and four proof exchanges.
+// The four grouped torque reads follow in separate 20 ms releases.
 pub(super) const QUALIFICATION_ENABLE_WINDOW: Duration = Duration::from_millis(750);
 
 // Line expiry is exclusive. Include frames observed exactly at the endpoint.
 const REPLY_WINDOW: Duration = Duration::from_millis(16).saturating_add(Duration::from_nanos(1));
-const POSES_PER_EXCHANGE: usize = 2;
+const AXES_PER_EXCHANGE: usize = 2;
+const PRESEED_POSITION_TOLERANCE_STEPS: u32 = 40;
 const MAX_RETRIES: u8 = 2;
 
 type Preseed = ([(u8, u16); MAX_DOF], Instant);
 
 struct PendingRead {
     started_at: Instant,
-    matched: [Option<RxFrame>; POSES_PER_EXCHANGE],
+    matched: [Option<RxFrame>; ENABLE_READBACK_AXES],
 }
 
 impl PendingRead {
@@ -44,13 +46,20 @@ impl PendingRead {
     }
 }
 
+pub(super) struct GoalReadback {
+    pub(super) rows: [(u8, u16); MAX_DOF],
+    pub(super) goal_axis: usize,
+    pub(super) pose_axis: usize,
+}
+
 pub(super) struct EnableSurvey {
     pending: Option<PendingRead>,
     retries: u8,
     limits: [Option<FeetechServoLimits>; MAX_DOF],
     raw: [i32; MAX_DOF],
     settings_axis: usize,
-    range: Option<(u16, u16)>,
+    range: [Option<(u16, u16)>; AXES_PER_EXCHANGE],
+    pub(super) goal: Option<GoalReadback>,
     pose_axis: usize,
     oldest_pose_request: Option<Instant>,
 }
@@ -63,7 +72,8 @@ impl EnableSurvey {
             limits: [None; MAX_DOF],
             raw: [0; MAX_DOF],
             settings_axis: 0,
-            range: None,
+            range: [None; AXES_PER_EXCHANGE],
+            goal: None,
             pose_axis: 0,
             oldest_pose_request: None,
         }
@@ -108,6 +118,18 @@ impl EnableSurvey {
                 .find_map(|limits| qualification_mode_mismatch(limits.id, limits.mode))
         });
         refusal
+    }
+
+    pub(super) fn proof_expiry_axis(&self, count: usize) -> Option<usize> {
+        let goal = self.goal.as_ref()?;
+        let start = if goal.goal_axis < count { goal.goal_axis } else { goal.pose_axis };
+        if start == count {
+            return None;
+        }
+        let end = (start + ENABLE_READBACK_AXES).min(count);
+        let mask = group_mask(start, end);
+        let unreadable = self.pending.as_ref().map_or(mask, |read| read.unreadable_mask(mask));
+        Some(if unreadable == 0 { start } else { unreadable.trailing_zeros() as usize })
     }
 
     pub(super) fn expired(&self, mask: u8) -> FeetechLimitRefusal {
@@ -198,36 +220,109 @@ impl<T: Transport> FeetechArmDriver<T> {
         cutoff: Instant,
         survey: &mut EnableSurvey,
     ) -> Result<(), FeetechLimitRefusal> {
-        let axis = survey.settings_axis;
-        let id = self.servo_ids[axis];
-        let (reg, width) = if survey.range.is_some() {
+        let start = survey.settings_axis;
+        let end = (start + AXES_PER_EXCHANGE).min(self.servo_ids.len());
+        let ids = &self.servo_ids[start..end];
+        let checking_settings = survey.range[0].is_some();
+        let (reg, width) = if checking_settings {
             (SETTINGS_START, SETTINGS_LEN)
         } else {
             (feetech::REG_MIN_ANGLE_LIMIT_L, 4)
         };
-        let packet = feetech::build_read_array(id, reg, width);
-        let mask = 1 << axis;
-        let Some([Some(frame), _]) =
-            self.qualification_exchange(job, cutoff, survey, TxClass::Read, &packet, &[id], reg, width, mask)?
-        else {
+        let mask = group_mask(start, end);
+        let mut packet = [0; 8 + AXES_PER_EXCHANGE];
+        let mut read_ids = [0; AXES_PER_EXCHANGE];
+        let read_ids = &mut read_ids[..ids.len()];
+        read_ids.copy_from_slice(ids);
+        let used = feetech::write_sync_read_slice(read_ids, reg, width, &mut packet)
+            .map_err(|_| EnableSurvey::failed(mask))?;
+        let Some(frames) = self.qualification_exchange(
+            job, cutoff, survey, TxClass::Read, &packet[..used], read_ids, reg, width, mask,
+        )? else {
             return Ok(());
         };
-        if let Some((min, max)) = survey.range.take() {
-            let (offset, mode) = self
-                .qualification_verified_settings(axis, &frame)
-                .map_err(EnableSurvey::mismatch)?;
-            survey.limits[axis] = Some(FeetechServoLimits {
-                id,
-                min,
-                max,
-                offset,
-                mode,
-            });
-            survey.settings_axis += 1;
-        } else {
-            survey.range = Some(qualification_range(id, &frame).map_err(EnableSurvey::mismatch)?);
+        for (i, frame) in frames.into_iter().flatten().enumerate() {
+            let axis = start + i;
+            let id = frame.id;
+            if checking_settings {
+                let (min, max) = survey.range[i].take().expect("checked range");
+                let (offset, mode) = self.qualification_verified_settings(axis, &frame)
+                    .map_err(EnableSurvey::mismatch)?;
+                survey.limits[axis] = Some(FeetechServoLimits { id, min, max, offset, mode });
+            } else {
+                survey.range[i] = Some(qualification_range(id, &frame).map_err(EnableSurvey::mismatch)?);
+            }
+        }
+        if checking_settings {
+            survey.settings_axis = end;
         }
         Ok(())
+    }
+
+    pub(super) fn qualification_goal_readback(
+        &mut self,
+        job: Transition,
+        cutoff: Instant,
+    ) -> Result<bool, ArmDriverError> {
+        let mut survey = self.rt.enable_survey.take().expect("Enable survey");
+        let result = self.qualification_goal_step(job, cutoff, &mut survey);
+        self.rt.enable_survey = Some(survey);
+        result
+    }
+
+    fn qualification_goal_step(
+        &mut self,
+        job: Transition,
+        cutoff: Instant,
+        survey: &mut EnableSurvey,
+    ) -> Result<bool, ArmDriverError> {
+        let goal = survey.goal.as_ref().expect("preseed rows");
+        let count = self.servo_ids.len();
+        let checking_goal = goal.goal_axis < count;
+        let (start, register, class) = if checking_goal {
+            (goal.goal_axis, feetech::REG_GOAL_POSITION, TxClass::Read)
+        } else {
+            (goal.pose_axis, feetech::REG_PRESENT_POSITION, TxClass::PoseRead)
+        };
+        let end = (start + ENABLE_READBACK_AXES).min(count);
+        let rows = goal.rows;
+        let mut read_ids = [0; ENABLE_READBACK_AXES];
+        let ids = &mut read_ids[..end - start];
+        ids.copy_from_slice(&self.servo_ids[start..end]);
+        let mask = group_mask(start, end);
+        let mut packet = [0; 8 + ENABLE_READBACK_AXES];
+        let used = feetech::write_sync_read_slice(ids, register, 2, &mut packet)
+            .expect("validated servo IDs");
+        let register_name = if checking_goal { "goal" } else { "present position" };
+        let Some(frames) = self.qualification_exchange(
+            job, cutoff, survey, class, &packet[..used], ids, register, 2, mask,
+        ).map_err(|failure| {
+            let axis = failure.unreadable_mask.trailing_zeros() as usize;
+            let (id, expected) = rows[axis];
+            goal_mismatch(id, expected, None, register_name)
+        })? else {
+            return Ok(false);
+        };
+        for (axis, frame) in (start..end).zip(frames.into_iter().flatten()) {
+            let bytes = [frame.params[0], frame.params[1]];
+            let raw = u16::from_le_bytes(bytes);
+            let observed = if checking_goal { i32::from(raw) } else { feetech::decode_present_position(raw) };
+            let (id, expected) = rows[axis];
+            let tolerance = if checking_goal { 0 } else { PRESEED_POSITION_TOLERANCE_STEPS };
+            if observed.abs_diff(i32::from(expected)) > tolerance {
+                return Err(goal_mismatch(id, expected, Some(observed), register_name));
+            }
+            if !checking_goal {
+                self.rt_apply_pose2_reply(axis, frame.error, bytes, frame.rx_at, frame.req_started_at);
+            }
+        }
+        let goal = survey.goal.as_mut().expect("preseed rows");
+        if checking_goal {
+            goal.goal_axis = end;
+        } else {
+            goal.pose_axis = end;
+        }
+        Ok(goal.pose_axis == count)
     }
 
     fn qualification_poses(
@@ -237,12 +332,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         survey: &mut EnableSurvey,
     ) -> Result<(), FeetechLimitRefusal> {
         let start = survey.pose_axis;
-        let end = (start + POSES_PER_EXCHANGE).min(self.servo_ids.len());
-        let mut ids = [0; POSES_PER_EXCHANGE];
+        let end = (start + AXES_PER_EXCHANGE).min(self.servo_ids.len());
+        let mut ids = [0; AXES_PER_EXCHANGE];
         let ids = &mut ids[..end - start];
         ids.copy_from_slice(&self.servo_ids[start..end]);
-        let mask = (((1u16 << end) - 1) ^ ((1u16 << start) - 1)) as u8;
-        let mut packet = [0; 8 + POSES_PER_EXCHANGE];
+        let mask = group_mask(start, end);
+        let mut packet = [0; 8 + AXES_PER_EXCHANGE];
         let register = feetech::REG_PRESENT_POSITION;
         let used = feetech::write_sync_read_slice(ids, register, 8, &mut packet)
             .map_err(|_| EnableSurvey::failed(mask))?;
@@ -291,7 +386,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         register: u8,
         width: u8,
         mask: u8,
-    ) -> Result<Option<[Option<RxFrame>; POSES_PER_EXCHANGE]>, FeetechLimitRefusal> {
+    ) -> Result<Option<[Option<RxFrame>; ENABLE_READBACK_AXES]>, FeetechLimitRefusal> {
         let authority = job.expires.min(job.fence.authority_deadline.unwrap_or(job.expires));
         let cutoff = cutoff.min(authority);
         let now = self.clock_now();
@@ -415,6 +510,10 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 }
 
+fn group_mask(start: usize, end: usize) -> u8 {
+    (((1u16 << end) - 1) ^ ((1u16 << start) - 1)) as u8
+}
+
 fn start_read<T: Transport>(
     line: &mut Line<T>,
     req: TxRequest,
@@ -454,7 +553,7 @@ fn start_read<T: Transport>(
         }
         Tx::Proven { .. } => Ok(Some(PendingRead {
             started_at: tx.started_at,
-            matched: [None; POSES_PER_EXCHANGE],
+            matched: [None; ENABLE_READBACK_AXES],
         })),
     }
 }

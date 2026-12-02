@@ -612,6 +612,15 @@ function lgAdd({ owner, kind, req, d, err, evidence = null }) {
     const msg = String(d.message || d.error || (err && err.message) || '');
     if (e.code === 'FEETECH_POSITION_OUTSIDE_LIMITS') {
       e.evidence = { message: msg, text: t('toast.enable_fail') + formatFeetechLimitRefusal(d.joints, d.unreadable_joints, d.setting_mismatch) };
+    } else if (e.code === 'FEETECH_GOAL_MISMATCH') {
+      const info = d.goal_mismatch;
+      const detail = Number.isInteger(info?.servo_id) && Number.isInteger(info.expected)
+        ? t(Number.isInteger(info.observed) ? 'feetech.goal.mismatch' : 'feetech.goal.unverified', {
+            ...info,
+            register: t(info.register === 'present position' ? 'feetech.goal.present' : 'feetech.goal.target'),
+          })
+        : '';
+      e.evidence = { message: msg, text: t('toast.enable_fail') + detail + t('feetech.goal.recovery') };
     } else {
       e.evidence = hook ? hook(e, d, err) : { message: msg, text: kind === 'inline' && typeof formatTorqueOffWouldDrop === 'function' ? formatTorqueOffWouldDrop(err) : e.flow === 'enable' ? t('toast.enable_fail') + ((err && err.message) || t('toast.enable_fail_def')) : (err && err.message) || msg };
     }

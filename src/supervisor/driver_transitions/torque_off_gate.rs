@@ -14,7 +14,7 @@ impl SupervisorInner {
             && !self.disable_pending
             && self.torque_transition.is_none()
             && self.active_disable_kind.is_none()
-            && !matches!(self.background_disable_retry, Some(BackgroundDisableRetry::Active { .. }))
+            && !matches!(self.background_disable_retry, Some(BackgroundDisableRetry::Active { .. } | BackgroundDisableRetry::Persistent { .. }))
             && !self.calibration_busy
             && !self.motor_zero_busy
             && !self.commissioning.is_occupied()

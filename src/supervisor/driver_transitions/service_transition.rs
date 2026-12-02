@@ -216,7 +216,7 @@ impl SupervisorInner {
                                             });
                                     }
                                 }
-                                Some(BackgroundDisableRetry::Exhausted) => {}
+                                Some(BackgroundDisableRetry::Exhausted | BackgroundDisableRetry::Persistent { .. }) => {}
                             }
                         } else {
                             self.disable_pending = false;
@@ -303,7 +303,7 @@ impl SupervisorInner {
                                         });
                                 }
                             }
-                            Some(BackgroundDisableRetry::Exhausted) => {}
+                            Some(BackgroundDisableRetry::Exhausted | BackgroundDisableRetry::Persistent { .. }) => {}
                             None => {
                                 let kind = self.active_disable_kind.unwrap_or(
                                     crate::driver::DisableKind::DisableRequested {
@@ -338,16 +338,21 @@ impl SupervisorInner {
             }
         };
 
-        let Some(BackgroundDisableRetry::Active {
-            attempts,
-            kind,
-            started_at,
-            next_retry_at,
-            client_park,
-        }) = self.background_disable_retry
-        else {
-            return None;
-        };
+        let (attempts, kind, started_at, next_retry_at, client_park, persistent) =
+            match self.background_disable_retry {
+                Some(BackgroundDisableRetry::Active {
+                    attempts,
+                    kind,
+                    started_at,
+                    next_retry_at,
+                    client_park,
+                }) => (attempts, kind, started_at, next_retry_at, client_park, false),
+                // A persistent protective retry has no window: each attempt starts a fresh one.
+                Some(BackgroundDisableRetry::Persistent { kind, next_retry_at }) => {
+                    (0, kind, drv_now, next_retry_at, None, true)
+                }
+                _ => return None,
+            };
         if let Some(expected_stop_gen) = client_park {
             if self.client_park_stop_invalidated(expected_stop_gen) {
                 self.clear_active_disable_retry_state();
@@ -478,7 +483,12 @@ impl SupervisorInner {
 
         let next_attempts = attempts.saturating_add(1);
         let window_expired = post_now.saturating_duration_since(started_at) >= window;
-        if window_expired
+        if persistent {
+            self.background_disable_retry = Some(BackgroundDisableRetry::Persistent {
+                kind,
+                next_retry_at: post_now + PROTECTIVE_DISABLE_PERSISTENT_INTERVAL,
+            });
+        } else if window_expired
             && matches!(kind, crate::driver::DisableKind::DisableRequested { .. })
             && self.torque_off_stopped()
             && !frames_dispatched

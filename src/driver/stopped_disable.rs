@@ -14,6 +14,8 @@ pub enum DisableProtectiveReason {
     Thermal,
     /// Actual process exit / panic / forced teardown disable.
     ProcessExit,
+    /// Feetech GOAL/present proof failed during or immediately after Enable.
+    FeetechEnableVerification,
 }
 
 /// Intent of a hardware torque-disable operation, enforced at the driver transmit choke point.
@@ -28,7 +30,7 @@ pub enum DisableKind {
         started_at: Instant,
     },
     /// Protective disable exempt from the rest-pose gate and 1 s request lifetime:
-    /// used ONLY by `Thermal` and `ProcessExit`.
+    /// used only for the reasons in `DisableProtectiveReason`.
     DisableProtective {
         reason: DisableProtectiveReason,
     },
