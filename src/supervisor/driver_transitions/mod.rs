@@ -999,6 +999,8 @@ pub const BACKGROUND_DISABLE_MAX_RETRIES: u8 = 8;
 pub const BACKGROUND_DISABLE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 /// Upper time bound for bounded background hardware disable retries before latching a fault.
 pub const BACKGROUND_DISABLE_MAX_WINDOW: Duration = Duration::from_millis(500);
+/// Spacing of protective disable retries after the initial burst latched `DisableUnconfirmed`.
+pub const PROTECTIVE_DISABLE_PERSISTENT_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Single executor-owned bounded retry state machine for a background hardware disable whose
 /// initial disable attempt failed on transport TX.
@@ -1007,7 +1009,10 @@ pub const BACKGROUND_DISABLE_MAX_WINDOW: Duration = Duration::from_millis(500);
 /// (`send(TxKind::DisableRequested | DisableProtective, ...)`) choke point carrying the ORIGINAL
 /// `DisableKind` (`started_at`) so the rest-pose gate and single 1 s lifetime apply uniformly.
 /// Once [`Self::Exhausted`] is entered, retries stop permanently until an accepted disable or
-/// explicit recovery clears the fault.
+/// explicit recovery clears the fault. A protective disable (thermal, process exit) never
+/// exhausts: after its initial burst it latches `DisableUnconfirmed` and continues as
+/// [`Self::Persistent`] every [`PROTECTIVE_DISABLE_PERSISTENT_INTERVAL`], independent of lease,
+/// later temperature samples and `BusLoss`, until the driver proves every axis off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackgroundDisableRetry {
     Active {
@@ -1018,6 +1023,11 @@ pub(crate) enum BackgroundDisableRetry {
         /// When `Some(expected_stop_gen)`, this retry belongs to a client-initiated park and MUST
         /// dispatch via `begin_client_park_disable_with_kind` (cancelling immediately if Stop arrived).
         client_park: Option<Option<u64>>,
+    },
+    /// Protective disable still unproven after its initial burst; retried at a bounded rate.
+    Persistent {
+        kind: crate::driver::DisableKind,
+        next_retry_at: Instant,
     },
     Exhausted,
 }
