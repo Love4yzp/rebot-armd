@@ -35,7 +35,7 @@ use super::ids::ArmId;
 use super::triple::{triple_buffer, Consumer, Producer};
 
 /// Joints a frame carries at most.
-pub const MAX_DOF: usize = 8;
+pub use super::ids::MAX_DOF;
 
 /// Streams whose sequence state a writer keeps.
 pub const MAX_STREAMS: usize = 8;

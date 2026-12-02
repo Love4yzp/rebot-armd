@@ -26,7 +26,7 @@ impl CanLinkState {
     }
 }
 
-type FeetechLimitSnapshot = [Option<super::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF];
+type FeetechLimitSnapshot = [Option<super::FeetechServoLimits>; crate::rt_core::ids::MAX_DOF];
 
 /// Storage kept in the observation slot while the EEPROM survey is unavailable.
 #[derive(Debug, Default)]
@@ -227,7 +227,7 @@ impl ArmObservation {
         if self.feetech_qualification && self.feetech_servo_limits.is_none() {
             self.feetech_limit_spare
                 .0
-                .get_or_insert_with(|| Box::new([None; crate::rt_core::mailbox::MAX_DOF]));
+                .get_or_insert_with(|| Box::new([None; crate::rt_core::ids::MAX_DOF]));
         }
         let needed = crate::safety::SAFETY_LOG_TEXT_CAPACITY;
         match &mut self.safety_state {
