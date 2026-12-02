@@ -448,7 +448,7 @@ fn dual_owner_static_overload_trip_alarm_independent_of_torque_limit_and_restric
                 deadline: now + Duration::from_secs(5),
                 dof: 7,
                 q,
-                replaceable: true,
+                replaceable: true, model_generation: 0,
             }
         };
         st.lock().unwrap().rx_at = Some(Instant::now());

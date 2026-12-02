@@ -62,7 +62,7 @@ impl Rig {
 
     fn servo(&mut self, seq: Option<u64>, dq: f32) -> Option<Value> {
         let q = self.pose(dq);
-        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false };
+        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false , model_generation: 0};
         self.port.submit_servo(&mut self.stream, &msg)
     }
 
@@ -91,7 +91,7 @@ impl Rig {
         let pose = self.pose(dq);
         q[..pose.len()].copy_from_slice(&pose);
         TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream, seq: 1, authority, policy_generation: 0, input_at: self.fx.now(),
-            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true }
+            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true , model_generation: 0}
     }
 
     fn consume(&mut self, f: &TargetFrame) -> Result<(), &'static str> {
@@ -459,7 +459,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false,
+        calibration_busy: false, model_generation: 0,
     };
     assert_eq!(r.port.submit_servo(&mut r.stream, &msg1), None);
     assert_eq!(r.fx.step().target, Some((1, Ok(()))));
@@ -474,7 +474,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false,
+        calibration_busy: false, model_generation: 0,
     };
     let reject = r.port.submit_servo(&mut r.stream, &late).expect("late submission must be refused");
     assert_eq!(reject["type"], json!("lease_lost"));
@@ -497,7 +497,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
             positions: &q,
             authority: auth,
             received_at: r.fx.now(),
-            calibration_busy: false,
+            calibration_busy: false, model_generation: 0,
         };
         assert_eq!(
             r.port.submit_servo(&mut s, &msg),
@@ -579,7 +579,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false,
+        calibration_busy: false, model_generation: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg1), None);
     // Advance past lease timeout (250 ms > 200 ms lease_timeout), keeping deadline > now by using a
@@ -591,7 +591,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false,
+        calibration_busy: false, model_generation: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg2), None);
     fx.clock().advance(Duration::from_millis(110));
@@ -765,7 +765,7 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
                 positions: &q,
                 authority: auth1,
                 received_at: fx.now(),
-                calibration_busy: false,
+                calibration_busy: false, model_generation: 0,
             }
         ),
         None
@@ -1979,4 +1979,31 @@ mod pr_y_policy_unit_tests {
             Some("QUALIFICATION_REQUIRED")
         );
     }
+}
+
+#[test]
+fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_target() {
+    let mut r = rig();
+    let q0 = r.fx.core.commanded_positions[0];
+    let hub = std::sync::Arc::clone(r.fx.core.core.hub().kin_model());
+    let stream = servo_stream(r.gen);
+    // no model yet: a frame naming a generation is stale
+    let f = TargetFrame { model_generation: 5, ..r.raw_frame(stream, r.authority(), 0.002) };
+    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
+    assert!(r.target0().is_none());
+    // the current generation: installed
+    hub.set_generation_for_test(5, 0xabcd);
+    assert_eq!(r.consume(&f), Ok(()));
+    assert!(close(r.target0(), q0 + 0.002));
+    // a model commit (generation 6) releases the retained target at the next reference step
+    hub.set_generation_for_test(6, 0x1234);
+    r.fx.step();
+    assert!(r.target0().is_none(), "target computed with model 5 kept after commit of model 6");
+    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
+    // frames without a model generation behave as before
+    let plain = r.raw_frame(stream, r.authority(), 0.001);
+    assert_eq!(r.consume(&plain), Ok(()));
+    hub.set_generation_for_test(7, 0x1);
+    r.fx.step();
+    assert!(r.target0().is_some(), "a target without a model generation is not fenced");
 }

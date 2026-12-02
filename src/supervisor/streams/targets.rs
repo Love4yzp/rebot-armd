@@ -158,6 +158,8 @@ pub struct ServoMessage<'a> {
     pub received_at: Instant,
     /// A calibration apply / restore runs (the loop's snapshot; the RT checks again).
     pub calibration_busy: bool,
+    /// Jog model generation named by the frame's `model_rev` (0: none).
+    pub model_generation: u64,
 }
 
 /// One policy target, stamped when its inputs were sampled.
@@ -318,7 +320,7 @@ impl TargetPort {
         a[..q.len()].copy_from_slice(q);
         self.seq += 1;
         Some(TargetFrame { arm: self.arm, boot: self.boot, stream, seq: self.seq, authority, policy_generation, input_at, vision_at,
-            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable })
+            vision_frame_id, deadline, dof: q.len() as u8, q: a, replaceable, model_generation: 0 })
     }
 
     /// Submits one WS servo message; returns the WS reply (None: queued, no reply).
@@ -338,10 +340,11 @@ impl TargetPort {
         stream.last_sequence = Some(sequence);
         let epoch = msg.authority.epoch;
         let stream_id = servo_stream(lease_gen);
-        let Some(frame) = self.frame(stream_id, msg.authority, 0, msg.positions, msg.received_at, None, None,
+        let Some(mut frame) = self.frame(stream_id, msg.authority, 0, msg.positions, msg.received_at, None, None,
             msg.received_at + SERVO_TARGET_TTL, true) else {
             return Some(servo_reject("SAFETY_ERROR", "servo target is empty, has non-finite values or more joints than the arm", epoch));
         };
+        frame.model_generation = msg.model_generation;
         match self.writer.submit(frame) {
             Submitted::Accepted | Submitted::Coalesced { .. } => {
                 if lease_gen != 0 && !self.open_servo_gens.contains(&lease_gen) {
@@ -594,6 +597,10 @@ impl SupervisorInner {
         if self.sessions.blocks_ordinary_output(None) { return Err(Refusal::code("MOTION_BUSY")); }
         if policy { return self.consume_policy_target(frame, ctx.now); }
         if self.calibration_busy { return Err(Refusal::code("CALIBRATION_BUSY")); }
+        // computed with another jog model than the one in force (wasm-jog-spec 2 "Token path")
+        if frame.model_generation != 0 && frame.model_generation != self.core.hub().kin_model().generation() {
+            return Err(Refusal::code("MODEL_STALE"));
+        }
         self.sync_stop_generation(ctx.stop_generation);
         let stamp = crate::supervisor::AdmissionStamp::for_rt_internal(
             frame.authority.stop_generation,
@@ -601,7 +608,9 @@ impl SupervisorInner {
             frame.authority.lease_generation,
         );
         let admitted = self.check_admission(stamp).map_err(|e| Refusal::code(safety_code(&e)))?;
-        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch)
+        Self::servo_slice_rt(admitted, frame.positions(), frame.authority.epoch)?;
+        self.servo_target_model_gen = frame.model_generation;
+        Ok(())
     }
 
     #[cfg(not(feature = "policy-runtime"))]

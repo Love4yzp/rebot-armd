@@ -383,6 +383,15 @@ pub(super) async fn handle_executor_ws_servo(
         parent_generation: 0,
     };
 
+    // 4. Jog model token (wasm-jog-spec 2 "Token path"): optional `model_rev`.
+    if value.get("model_rev").is_some() {
+        supervisor.keep_kin_model_fresh();
+    }
+    let model_generation = match supervisor.hub().kin_model().servo_model_generation(value.get("model_rev")) {
+        Ok(generation) => generation,
+        Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),
+    };
+
     if is_streaming {
         if streaming_servo.last_sequence() != *last_sequence {
             streaming_servo.sync_from(local_generation, *last_sequence);
@@ -397,7 +406,7 @@ pub(super) async fn handle_executor_ws_servo(
                     positions: &targets,
                     authority,
                     received_at,
-                    calibration_busy: snap.owner.calibration_busy,
+                    calibration_busy: snap.owner.calibration_busy, model_generation,
                 };
                 match handle.submit_servo_stream(
                     conn_id,
@@ -503,7 +512,7 @@ pub(super) async fn handle_executor_ws_servo(
             positions: &targets,
             authority,
             received_at,
-            calibration_busy: snap.owner.calibration_busy,
+            calibration_busy: snap.owner.calibration_busy, model_generation,
         };
         let waiter = match handle.submit_servo_command(cmd_servo, &msg) {
             Ok(w) => w,

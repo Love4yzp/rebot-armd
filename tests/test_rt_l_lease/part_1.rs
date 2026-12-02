@@ -743,7 +743,7 @@ async fn executor_full_broker_ring_disconnect_before_ack_and_fencing() {
         deadline: now0 + Duration::from_secs(5),
         dof: 7,
         q: q_ok,
-        replaceable: true,
+        replaceable: true, model_generation: 0,
     });
     let mut saw_pre_ok = false;
     wait_until(Duration::from_secs(1), || {
@@ -805,7 +805,7 @@ async fn executor_full_broker_ring_disconnect_before_ack_and_fencing() {
         deadline,
         dof: 7,
         q: q_ok,
-        replaceable: true,
+        replaceable: true, model_generation: 0,
     };
     handle.target_writer().lock().unwrap().submit(tgt_frame);
 

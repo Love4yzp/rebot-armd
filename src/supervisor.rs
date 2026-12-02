@@ -239,6 +239,8 @@ pub struct SupervisorInner {
     /// The buffer `servo_target` reuses while it is None (`release_servo_target`), so a
     /// stop and the next target neither free nor allocate it.
     pub(crate) servo_target_spare: Vec<f32>,
+    /// Jog model generation of the installed servo target (0: none); a model commit releases it.
+    pub(crate) servo_target_model_gen: u64,
     /// True while a servo/policy stream owns output, including its braking tail after
     /// `servo_target` is cleared by stop, timeout, or dirty-jump discard.
     pub servo_stream_active: bool,

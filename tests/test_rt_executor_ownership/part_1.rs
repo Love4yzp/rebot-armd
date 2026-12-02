@@ -1024,7 +1024,7 @@ fn exact_release_order_and_unconditional_checkpoints() {
         deadline,
         dof: 7,
         q: [0.0; MAX_DOF],
-        replaceable: true,
+        replaceable: true, model_generation: 0,
     };
     tw.submit(frame(10));
     tw.submit(frame(11));

@@ -89,6 +89,10 @@ pub struct TargetFrame {
     pub q: [f32; MAX_DOF],
     /// The protocol lets a newer frame replace this one before it is consumed.
     pub replaceable: bool,
+    /// Generation of the jog kinematic model the frame was computed with (`model_rev` of a WS
+    /// servo frame); 0 = absent. A non-zero value other than the current generation is refused
+    /// at consumption with `MODEL_STALE`.
+    pub model_generation: u64,
 }
 
 /// Why a target (or a command) was refused: the code and what the client needs to act on
@@ -402,7 +406,7 @@ mod tests {
     fn frame(stream: u64, seq: u64, replaceable: bool) -> TargetFrame {
         let now = Instant::now();
         TargetFrame { arm: ArmId::LOCAL, boot: BootId(1), stream: StreamId(stream), seq, authority: Authority::default(), policy_generation: 0,
-            input_at: now, vision_at: None, vision_frame_id: None, deadline: now + Duration::from_secs(5), dof: 2, q: [seq as f32; MAX_DOF], replaceable }
+            input_at: now, vision_at: None, vision_frame_id: None, deadline: now + Duration::from_secs(5), dof: 2, q: [seq as f32; MAX_DOF], replaceable, model_generation: 0}
     }
 
     #[test]
