@@ -548,6 +548,10 @@ async fn msr_executor_reprobe_aborts_on_untimestamped_adverse_status() {
 async fn msr_executor_reprobe_checks_timeout_before_mode_write_then_restores_at_rest() {
     let (rig, mut ws, generation, epoch) = start_after_silent_probe(|bus| {
         bus.motors[6].set_reg_u32(damiao::RID_CTRL_MODE, damiao::CTRL_MODE_POS_VEL);
+        // The motors do not keep Enable's TIMEOUT restore: Enable refuses after one attempt.
+        for motor in &mut bus.motors[..6] {
+            motor.ignore_timeout_writes = true;
+        }
     })
     .await;
     let rejected = ws_enable(&mut ws, 1, generation, epoch).await;
@@ -558,7 +562,16 @@ async fn msr_executor_reprobe_checks_timeout_before_mode_write_then_restores_at_
     assert_clean_refusal(&rig, epoch).await;
     let mut expected = range_reads(1..=7);
     expected.extend(timeout_reads());
-    assert_refusal_frames(&rig.bus, &expected);
+    expected.extend(timeout_reads());
+    let frames = rig.bus.tx_log();
+    assert_eq!(register_reads(&frames), expected);
+    let writes: Vec<_> = frames.iter().filter(|frame| !is_read_only(frame)).collect();
+    assert!(
+        writes.iter().all(|f| f.id == 0x7ff && f.data[2] == damiao::REG_WRITE && f.data[3] == damiao::RID_TIMEOUT),
+        "the refusal may only emit Enable's TIMEOUT restore writes: {writes:?}"
+    );
+    assert_eq!(writes.len(), 6);
+    rig.bus.with(|bus| bus.motors.iter_mut().for_each(|m| m.ignore_timeout_writes = false));
     assert_eq!(rig.bus.with(|bus| bus.motors[6].ctrl_mode()), damiao::CTRL_MODE_POS_VEL);
     assert_eq!(
         rig.sup.observation().await.unwrap().driver_range_check.unwrap().status,

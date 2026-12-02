@@ -366,6 +366,7 @@ async fn executor_ws_motor_timeout_unset_details_unchanged_and_rest_helper_flatt
     let (bus, drv) = make_bus_and_driver(&cfg);
     bus.with(|s| {
         s.motors[1].set_reg_u32(damiao::RID_TIMEOUT, 0);
+        s.motors[1].ignore_timeout_writes = true; // Enable's restore attempt does not stick
     });
     let sup = Arc::new(ArmSupervisor::new(cfg));
     sup.try_set_driver(Box::new(drv)).await.unwrap();

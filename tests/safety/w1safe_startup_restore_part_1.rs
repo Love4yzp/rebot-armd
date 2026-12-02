@@ -392,82 +392,70 @@ async fn w1safe_b1_exact_match_skips_and_nonzero_mismatch_is_overwritten() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_startup_restore_off_rest_envelope_or_enabled_motor_writes_zero_frames_logs_warn_and_enable_refuses() {
+async fn w1safe_startup_restore_needs_only_disarm_proof_off_rest_restores_enabled_motor_writes_zero_frames() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
     };
-    let cases: &[(&str, fn(&mut mit_support::FakeBusState, &ArmConfig))] = &[
+    // TIMEOUT is a RAM register of a disabled motor: the arm's pose does not gate the write
+    // (B601-DM 2026-12-02: J4 0.105 rad off rest blocked the restore until armd restarted).
+    let restored: &[(&str, fn(&mut mit_support::FakeBusState, &ArmConfig))] = &[
+        ("incident_j4_0_105_off_rest", |s, cfg| {
+            s.motors[3].q = cfg.home_positions[3] + 0.105;
+        }),
+        ("j4_beyond_any_rest_limit", |s, cfg| {
+            s.motors[3].q = cfg.home_positions[3] + 0.25;
+        }),
         ("off_rest_position", |s, cfg| {
             s.motors[1].q = cfg.home_positions[1] + 0.25;
         }),
         ("aggregate_total_dev", |s, cfg| {
             for j in 0..6 {
-                s.motors[j].q = cfg.home_positions[j] + 0.04; // sum 0.24 > 0.22
+                s.motors[j].q = cfg.home_positions[j] + 0.04;
             }
         }),
         ("joint_moving_velocity", |s, _cfg| {
-            s.motors[0].v = 0.02; // > 0.005
+            s.motors[0].v = 0.02;
         }),
         ("support_torque_exceeded", |s, _cfg| {
-            s.motors[1].tau = 5.0; // > 3.5
-        }),
-        ("motor_physically_enabled", |s, _cfg| {
-            s.motors[2].enabled = true; // state == 1
+            s.motors[1].tau = 5.0;
         }),
     ];
-
-    for (label, mutate) in cases {
-        let (bus, clock) = make_clocked_bus();
+    for (label, mutate) in restored {
+        let (bus, _clock) = make_clocked_bus();
         bus.with(|s| mutate(s, &cfg));
         let drv = make_dm_driver(bus.clone(), &cfg);
         let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
         sup.try_set_driver(Box::new(drv)).await.unwrap();
         bus.clear_log();
-
-        let (report, logs) = {
-            let mut inner = sup.inner().write().await;
-            with_captured_logs(|| inner.startup_restore_motor_timeout())
-        };
+        let report = sup.inner().write().await.startup_restore_motor_timeout();
+        assert!(report.failed.is_empty() && report.skipped_reason.is_none(), "[{label}] {report:?}");
+        assert!(!report.written.is_empty(), "[{label}] must restore TIMEOUT: {report:?}");
         assert!(
-            report.written.is_empty(),
-            "[{label}] must restore 0 joints, got: {report:?}"
+            report.written.iter().all(|w| w.readback == Some(2000)),
+            "[{label}] readback must confirm 2000: {report:?}"
         );
-        assert!(
-            report.skipped_reason.is_some(),
-            "[{label}] must report skipped_reason, got: {report:?}"
-        );
-        assert!(
-            count_timeout_writes(&bus).is_empty(),
-            "[{label}] must emit 0 TIMEOUT write frames"
-        );
+        assert!(!count_timeout_writes(&bus).is_empty(), "[{label}] must write TIMEOUT");
         assert_eq!(count_cmd_enables(&bus), 0, "[{label}] must emit 0 CMD_ENABLE frames");
-        assert!(
-            logs.lines().any(|l| l.contains("WARN")),
-            "[{label}] must emit a WARN log, got:\n{logs}"
-        );
-        if *label == "motor_physically_enabled" {
-            assert!(!report.disarmed_confirmed, "[{label}] must not confirm disarm when state=1");
-        } else {
-            // Subsequent enable on disarmed off-rest arm must refuse cleanly with MOTOR_TIMEOUT_UNSET.
-            bus.clear_log();
-            let mut inner = sup.inner().write().await;
-            inner.lease_enabled = false;
-            clock.advance(ms(20));
-            bus.with(|s| s.push_all_feedback());
-            inner.tick_control(0.02);
-            let stamp = inner.current_admission_stamp();
-            let adm = inner.check_admission(stamp).unwrap();
-            let err = SupervisorInner::enable_torque(adm).unwrap_err();
-            assert!(
-                matches!(err, SafetyError::MotorTimeoutUnset(_)),
-                "[{label}] enable must refuse with MotorTimeoutUnset, got: {err:?}"
-            );
-            assert_eq!(count_cmd_enables(&bus), 0);
-            assert_eq!(*inner.safety.state(), SafetyState::Idle);
-            assert!(!inner.is_torqued);
-        }
     }
+
+    // A motor that reports enabled (state 1) gives no disarm proof: zero writes, WARN, refusal.
+    let (bus, _clock) = make_clocked_bus();
+    bus.with(|s| s.motors[2].enabled = true);
+    let drv = make_dm_driver(bus.clone(), &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+    bus.clear_log();
+    let (report, logs) = {
+        let mut inner = sup.inner().write().await;
+        with_captured_logs(|| inner.startup_restore_motor_timeout())
+    };
+    assert!(report.written.is_empty(), "{report:?}");
+    assert!(report.skipped_reason.is_some(), "{report:?}");
+    assert!(count_timeout_writes(&bus).is_empty(), "no TIMEOUT write while a motor is enabled");
+    assert_eq!(count_cmd_enables(&bus), 0);
+    assert!(logs.lines().any(|l| l.contains("WARN")), "{logs}");
+    assert!(!report.disarmed_confirmed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -734,7 +722,7 @@ fn make_intercept_dm_driver(bus: InterceptBus, cfg: &ArmConfig) -> DamiaoArmDriv
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_immediately_before_each_0x55() {
+async fn w1safe_b1_startup_write_gate_rechecks_disarm_freshness_immediately_before_each_0x55() {
     let cfg = ArmConfig {
         lease_timeout_ms: 600_000,
         ..ArmConfig::rebot_dm()
@@ -746,12 +734,6 @@ async fn w1safe_b1_startup_write_gate_rechecks_disarm_envelope_freshness_immedia
     let pre_j1_cases: &[(&str, fn(&mut mit_support::FakeBusState, &ArmConfig))] = &[
         ("enabled_mid_identity", |s, _cfg| {
             s.motors[2].enabled = true; // J3 flips to state=1 during J1 identity_of
-        }),
-        ("moved_off_rest_mid_identity", |s, cfg| {
-            s.motors[1].q = cfg.home_positions[1] + 0.25; // J2 moves off rest during J1 identity_of
-        }),
-        ("moving_velocity_mid_identity", |s, _cfg| {
-            s.motors[0].v = 0.05; // J1 starts moving during J1 identity_of
         }),
         ("feedback_muted_after_gather", |s, _cfg| {
             // J3 stops answering 0xCC polls (cached gather feedback is still < 100 ms old!)
@@ -1027,8 +1009,8 @@ async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_
             "{name} must not claim the RT path never writes any registers (CTRL_MODE restore exists)"
         );
         assert!(
-            doc.contains("no automatic TIMEOUT writes on the RT path"),
-            "{name} must state 'no automatic TIMEOUT writes on the RT path'"
+            doc.contains("confirmed disabled") && !doc.contains("no automatic TIMEOUT writes on the RT path"),
+            "{name} must state that Enable restores TIMEOUT on confirmed disabled motors"
         );
         assert!(
             doc.contains("CTRL_MODE"),
@@ -1040,8 +1022,8 @@ async fn w1safe_m1_doc_mit_midrun_timeout_mismatch_surfaces_mit_unqualified_and_
         );
     }
     assert!(
-        api_doc.contains("RT 路径不自动写入 TIMEOUT 寄存器"),
-        "agent_action_api.md Chinese text must state 'RT 路径不自动写入 TIMEOUT 寄存器'"
+        api_doc.contains("确认全部电机失能（不检查机械臂姿态）"),
+        "agent_action_api.md Chinese text must state that Enable restores TIMEOUT on disabled motors"
     );
 }
 
@@ -1142,11 +1124,17 @@ async fn w1safe_b1_t5_lost_write_with_stale_ack_and_readback_remains_advisory() 
         }
     });
     let mut stale_from_write = None;
+    let mut forged = false;
     let ibus = InterceptBus::new(bus.clone(), move |frame, bus| {
         if is_timeout_frame(frame, 1, damiao::REG_WRITE) {
             bus.with(|s| {
                 assert!(s.tx_lost);
                 s.tx_lost = false;
+                // Only the startup write gets a forged ACK and readback; Enable's own restore
+                // write is lost too and its readback sees the motor's real 0.
+                if std::mem::replace(&mut forged, true) {
+                    return;
+                }
                 let mut stale = *frame;
                 stale.id = u32::from(s.motors[0].reply_id);
                 s.push_rx_at(stale, s.now());
@@ -1187,6 +1175,7 @@ async fn w1safe_b1_t5_lost_write_with_stale_ack_and_readback_remains_advisory() 
     let adm = inner.check_admission(stamp).unwrap();
     assert!(matches!(SupervisorInner::enable_torque(adm), Err(SafetyError::MotorTimeoutUnset(_))));
     assert_eq!(count_cmd_enables(&bus), 0);
+    assert_eq!(count_timeout_writes(&bus), [(1, 2000), (1, 2000)], "Enable retried the restore once");
 }
 
 #[tokio::test]
