@@ -340,6 +340,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             diag::set_axis(axis, diag::A_READS, u32::from(evidence.reads));
             diag::set_axis(axis, diag::A_PROOF_AGE_US, diag::micros(self.rt.sequence.latest_at(axis), now));
             diag::set_axis(axis, diag::A_REST_FULL, u32::from(self.rest_evidence_has_full(axis)));
+            diag::set_axis(axis, diag::A_GOAL_STEPS, self.rt.last_goal_steps[axis].map_or(u32::MAX, u32::from));
+            diag::set_axis(axis, diag::A_PRESENT_STEPS, self.cached_raw_steps[axis] as u32);
         }
     }
 }

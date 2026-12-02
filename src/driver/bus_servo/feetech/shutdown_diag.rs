@@ -38,7 +38,7 @@ pub(super) const PROOF_READS: usize = 24;
 pub(crate) const SUP_ADMISSION: usize = 25;
 pub(crate) const EXEC_END_US: usize = 26;
 const AXES: usize = 32;
-const AXIS_WORDS: usize = 12;
+const AXIS_WORDS: usize = 14;
 const MAX_AXES: usize = 6;
 const WORDS: usize = AXES + AXIS_WORDS * MAX_AXES;
 
@@ -55,6 +55,8 @@ pub(super) const A_TORQUE: usize = 8;
 pub(super) const A_READS: usize = 9;
 pub(super) const A_PROOF_AGE_US: usize = 10;
 pub(super) const A_REST_FULL: usize = 11;
+pub(super) const A_GOAL_STEPS: usize = 12;
+pub(super) const A_PRESENT_STEPS: usize = 13;
 
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU32 = AtomicU32::new(0);
@@ -119,7 +121,7 @@ pub(super) fn violation_code(violation: Option<RestEnvelopeViolation>) -> (u32, 
 
 pub(super) fn set_gate(status: u32, violation: Option<RestEnvelopeViolation>) {
     let (code, joint, values) = violation_code(violation);
-    set(GATE, status | (code << 8) | (joint << 16));
+    set(GATE, (status + 1) | (code << 8) | (joint << 16));
     set_f(VIOL_A, values[0]);
     set_f(VIOL_B, values[1]);
     set_f(VIOL_C, values[2]);
@@ -151,7 +153,7 @@ const ENDS: [&str; 10] = [
 ];
 const EXEC_ENDS: [&str; 5] = ["running", "interrupted", "work_expired", "driver_done", "deadline"];
 const WRITES: [&str; 4] = ["none", "slot_refused", "proven", "unproven"];
-const GATES: [&str; 4] = ["confirmed", "pending", "refused", "none"];
+const GATES: [&str; 4] = ["none", "confirmed", "pending", "refused"];
 
 fn name(table: &[&'static str], code: u32) -> &'static str {
     table.get(code as usize).copied().unwrap_or("?")
@@ -219,10 +221,12 @@ pub fn report() -> Option<String> {
         let _ = write!(
             out,
             " | axis{axis}: pos={:.4} rest={:.4} tol={:.4} vel={:.4} vmax={:.4} load={:.3} verdict={} \
-             status=0x{:02x} torque={torque} reads={} proof_age={} rest_sample={}",
+             status=0x{:02x} torque={torque} reads={} proof_age={} rest_sample={} goal_steps={} present_steps={}",
             f(A_POS), f(A_REST), f(A_TOL), f(A_VEL), f(A_VMAX), f(A_LOAD),
             name(&VIOLATIONS, w(A_VERDICT)), w(A_STATUS), w(A_READS), us(w(A_PROOF_AGE_US)),
             w(A_REST_FULL) != 0,
+            if w(A_GOAL_STEPS) == u32::MAX { "-".to_string() } else { w(A_GOAL_STEPS).to_string() },
+            w(A_PRESENT_STEPS) as i32,
         );
     }
     Some(out)
