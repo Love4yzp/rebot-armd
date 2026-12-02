@@ -15,7 +15,6 @@
     "src/policy_runtime/runner.rs": 7468,
     "src/rt_core/ops.rs": 3689,
     "src/rt_core/requests/actions.rs": 6200,
-    "src/rt_core/requests/config.rs": 8088,
     "src/safety.rs": 3036,
     "src/torque/reducer.rs": 3788,
     "src/torque/shadow.rs": 5032,
