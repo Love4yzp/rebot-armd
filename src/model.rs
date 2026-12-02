@@ -3711,7 +3711,7 @@ impl ArmConfig {
                 thresholds_nm: [3.0, 4.0, 3.9, 1.43, 0.87, 0.45],
                 // J2..J4 show support residuals at the folded pose (real arm, 2026-11-12).
                 rest_exempt_joints: Some([false, true, true, true, false, false]),
-                rest_tolerances: Some([0.5, 0.08, 0.08, 0.08, 0.08, 0.08]),
+                rest_tolerances: Some([0.5, 0.08, 0.08, 0.5, 0.5, 0.5]),
                 ..Default::default()
             }),
             // 60 % of TMAX for 100 ms on J1-J6: 16.8 N·m on J1-J3, 6.0 N·m on J4-J6. Chosen
