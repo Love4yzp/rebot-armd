@@ -53,6 +53,13 @@ struct SimCamera {
     no_yolo: AtomicBool,
     /// Perception API 2: triggers name their pipelines.
     per_request: AtomicBool,
+    camera_gate_latency: AtomicBool,
+    camera_held: AtomicBool,
+    camera_releases: AtomicU64,
+    /// A timed-out trigger can publish a result later on the continuous results route.
+    trigger_timeout: AtomicBool,
+    stall_trigger: AtomicBool,
+    latest_returns_late_frame: AtomicBool,
     trigger_calls: Mutex<Vec<Vec<String>>>,
     next_frame_calls: AtomicU64,
     /// The object moved by this much (m, base x, y) since the rig was built.
@@ -252,6 +259,10 @@ impl DetectionSource for SimCamera {
         Box::pin(async move {
             self.next_frame_calls.fetch_add(1, Ordering::SeqCst);
             if self.failing.load(Ordering::SeqCst) { return Err("detector returned 503".into()); }
+            if self.latest_returns_late_frame.load(Ordering::SeqCst) {
+                assert_eq!(wait_ms, 500);
+                return Ok(Some(self.frame_now(20).await));
+            }
             if !self.yolo_running() {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 return Ok(None);
@@ -314,12 +325,47 @@ impl DetectionSource for SimCamera {
         }
         self.trigger(pipelines, wait_ms)
     }
-    fn trigger(&self, pipelines: &'static [&'static str], _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+    fn camera_hold(&self, client: &str, _ttl_ms: u64) -> BoxFuture<'_, Result<Option<grasp::CameraHoldTicket>, String>> {
+        let ticket = grasp::CameraHoldTicket { id: client.to_owned(), instance_id: None };
+        Box::pin(async move {
+            if !self.camera_gate_latency.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.camera_held.store(true, Ordering::SeqCst);
+            Ok(Some(ticket))
+        })
+    }
+    fn camera_release(&self, ticket: &grasp::CameraHoldTicket, client: &str) -> BoxFuture<'_, Result<(), String>> {
+        assert_eq!(ticket.id, client);
+        Box::pin(async move {
+            assert!(self.camera_held.swap(false, Ordering::SeqCst));
+            self.camera_releases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+    fn tracking_trigger(&self, pipelines: &'static [&'static str], wait_ms: u64, focus: Option<&grasp::MaskFocus>) -> BoxFuture<'_, Result<grasp::FrameRead, String>> {
+        let future = self.trigger_with_focus(pipelines, wait_ms, focus);
+        Box::pin(async move { future.await.map(|frame| (frame, Some(1524.5))) })
+    }
+    fn trigger(&self, pipelines: &'static [&'static str], wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async move {
             self.trigger_calls.lock().unwrap().push(pipelines.iter().map(|p| p.to_string()).collect());
             if self.failing.load(Ordering::SeqCst) { return Err("detector returned 503".into()); }
             if self.no_yolo.load(Ordering::SeqCst) && pipelines.contains(&"yolo") {
                 return Err("detector returned 409 Conflict yolo unavailable".into());
+            }
+            if self.stall_trigger.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.camera_gate_latency.load(Ordering::SeqCst) {
+                let latency_ms = if self.camera_held.load(Ordering::SeqCst) { 50 } else { 1200 };
+                tokio::time::sleep(Duration::from_millis(wait_ms.min(latency_ms))).await;
+                if wait_ms < latency_ms {
+                    return Ok(None);
+                }
+            }
+            if self.trigger_timeout.load(Ordering::SeqCst) {
+                return Ok(None);
             }
             // runs whatever the global mode is: no continuous inference needed
             Ok(Some(self.frame_now(0).await))
@@ -423,6 +469,9 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         sup: sup.clone(), cam, object: Object { centre: object, half: [0.025, 0.015], height: 0.05 }, label: "cup".into(),
         visible: AtomicBool::new(true), enabled: AtomicBool::new(false), frame: AtomicU64::new(0), inference_calls: Mutex::new(Vec::new()),
         vision: Mutex::new(None), mode_calls: Mutex::new(Vec::new()), no_yolo: AtomicBool::new(false),
+        camera_gate_latency: AtomicBool::new(false), camera_held: AtomicBool::new(false),
+        camera_releases: AtomicU64::new(0), trigger_timeout: AtomicBool::new(false),
+        latest_returns_late_frame: AtomicBool::new(false), stall_trigger: AtomicBool::new(false),
         per_request: AtomicBool::new(false), trigger_calls: Mutex::new(Vec::new()), next_frame_calls: AtomicU64::new(0),
         shift: Mutex::new([0.0; 2]), turned: AtomicBool::new(false), half_override: Mutex::new(None), failing: AtomicBool::new(false), stale: AtomicBool::new(false), delayed: AtomicBool::new(false),
         angle: Mutex::new(None), top: Mutex::new(None), width_px: Mutex::new(None), angle_noise: Mutex::new(None),

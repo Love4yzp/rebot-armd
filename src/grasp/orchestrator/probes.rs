@@ -5,13 +5,13 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::macro_action::{fail, ContactGuard, Stop};
 use crate::motion::{self, GoalFrame, GoalSpec, RelFrame, Speed};
 
+use super::tracking::GRASP_TRIGGER_WAIT_MS;
 use super::{Insertion, Orchestrator};
 use crate::grasp::{
     box_centre, box_changed_px, calibrate_depth_why, extract_table_obs, grasp_plane,
     measure_detection_depth_with_cal_why, median, metric_table_contradicts_fk,
     rescale_frame_to_cam, table_violation, DepthCache, DepthMeasurement, Detection, GraspSetup,
     HeightProbeMode, MaskFocus, PlannedGrasp, Tracker, View, YawSource, TABLE_CLEARANCE_M,
-    TRIGGER_WAIT_MS,
 };
 
 impl Orchestrator {
@@ -144,7 +144,7 @@ impl Orchestrator {
             ttl_ms: 2000,
         };
         // a frame of another model set is no depth frame (the next centring frame fails the grasp)
-        if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+        if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], GRASP_TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             frame_id = Some(frame0.frame_id);
             rescale_frame_to_cam(&mut frame0, &self.cam);
             if let Some(ref d) = frame0.depth {
@@ -195,7 +195,7 @@ impl Orchestrator {
             box_norm: c.last.box_norm,
             ttl_ms: 2000,
         };
-        if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+        if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], GRASP_TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
             let has_upstream_ts = overhead_frame.policy_captured_at.is_some();
             let is_settled = overhead_frame.captured_at >= not_before

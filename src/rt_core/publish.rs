@@ -1280,6 +1280,8 @@ pub enum Poll {
 /// The readers' side (the dispatcher): the newest sample, and the wake-up of the dispatcher
 /// thread that forwards samples to subscribers.
 pub struct StateHub {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) residual_peaks: crate::diagnostics::blackbox::ResidualPeaks,
     state: super::rt_gate::RtGuardedMutex<HubState>,
     feetech_qualification: OnceLock<bool>,
     /// `seq` of the newest publication (0: none yet).
@@ -1361,6 +1363,8 @@ pub fn state_channel(dof: usize) -> (StatePublisher, Arc<StateHub>) {
     let (action_diag_tx, action_diag_store) =
         super::action_diag::ActionDiagStore::new_channel(super::action_diag::ACTION_DIAG_STREAM_CAP);
     let hub = Arc::new(StateHub {
+        #[cfg(not(target_arch = "wasm32"))]
+        residual_peaks: Default::default(),
         state: super::rt_gate::RtGuardedMutex::new("StateHub::state", HubState {
             consumer,
             latest: None,
@@ -1750,6 +1754,7 @@ impl StateHub {
     pub fn attach_action_diag(&self, obs: &mut ArmObservation) {
         for action in [&mut obs.action, &mut obs.previous_action].into_iter().flatten() {
             crate::motion::InlinePoseApproach::attach(action);
+            crate::motion::InlineMacroMetadata::attach(action);
         }
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
@@ -1765,6 +1770,7 @@ impl StateHub {
     /// frozen diagnostics onto a committed terminal `ActionStatus`.
     pub fn seal_and_attach_action_diag_to_action(&self, action: &mut crate::motion::ActionStatus) {
         crate::motion::InlinePoseApproach::attach(action);
+        crate::motion::InlineMacroMetadata::attach(action);
         if self.action_diag_consumer_paused.load(Ordering::Acquire) {
             return;
         }

@@ -1184,7 +1184,7 @@ fn tracking_safety_references() {
         let lead_before = drv.with(|s| s.written.last().unwrap()[0].position) - inner.commanded_positions[0];
         assert!(lead_before > 0.008, "expected active lead before collision, got {lead_before}");
 
-        // Inject +5.0 N·m residual on J1 (threshold 2.0 N·m) for 3 ticks.
+        // Inject +5.0 N·m residual on J1 (threshold 3.0 N·m) for 3 ticks.
         drv.with(|s| s.tau[0] = 5.0);
         for _ in 0..3 {
             inner.tick(DT);

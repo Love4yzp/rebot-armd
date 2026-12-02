@@ -940,6 +940,8 @@ async fn test_5dof_orchestrator_probe_lateral_returns_fallback() {
         depth_available: false,
         generation: None,
         tcp_offset: [0.0; 3],
+        instance_id: None,
+        last_inference_time_ms: Default::default(),
     };
     let dummy_det = grasp::Detection {
         label: "cup".into(),

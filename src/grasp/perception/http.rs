@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -22,8 +23,6 @@ pub fn grasp_mode(current: &str) -> &'static str {
 
 /// Pipelines a grasp triggers per centring step. A marker target would add `"aruco"`.
 pub const GRASP_PIPELINES: &[&str] = &["yolo"];
-/// How long one centring trigger waits for a fresh frame.
-pub(crate) const TRIGGER_WAIT_MS: u64 = 1000;
 
 /// Where the orchestrator gets detections; tests inject a simulated camera.
 pub trait DetectionSource: Send + Sync {
@@ -71,6 +70,11 @@ pub trait DetectionSource: Send + Sync {
     fn trigger_with_focus(&self, _pipelines: &'static [&'static str], _wait_ms: u64, _focus: Option<&MaskFocus>) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async { Err("per-request pipelines not supported".to_string()) })
     }
+    /// Tracking trigger with the provider's last inference timing, even if the trigger timed out.
+    fn tracking_trigger(&self, pipelines: &'static [&'static str], wait_ms: u64, focus: Option<&MaskFocus>) -> BoxFuture<'_, Result<FrameRead, String>> {
+        let future = self.trigger_with_focus(pipelines, wait_ms, focus);
+        Box::pin(async move { future.await.map(|frame| (frame, None)) })
+    }
     /// Sets mask focus for subsequent frames until expiry or clears it (`ttl_ms` = 0).
     fn set_mask_focus(&self, _label: Option<String>, _box_norm: [f64; 4], _ttl_ms: u64) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -99,6 +103,10 @@ pub trait DetectionSource: Send + Sync {
     /// The next frame with `frame_id > after` (any frame when `after` is None), waiting up to
     /// `wait_ms`. `Ok(None)` = no new frame in time.
     fn next_frame(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>>;
+    /// Wait for a late YOLO result from the provider instance and generation pinned at admission.
+    fn tracking_next_frame<'a>(&'a self, after: Option<u64>, wait_ms: u64, _identity: Option<(&'a str, u64)>, _not_before: Instant) -> BoxFuture<'a, Result<FrameRead, String>> {
+        Box::pin(async move { self.next_frame(after, wait_ms).await.map(|frame| (frame, None)) })
+    }
     /// The current camera image as JPEG (rebot-vision `GET /snapshot.jpg`: the frame letterboxed
     /// into a square, used by the multi-view measurement). Default: not available.
     fn snapshot_jpeg(&self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
@@ -129,6 +137,9 @@ pub struct CameraHoldTicket {
     pub id: String,
     pub instance_id: Option<String>,
 }
+
+/// A detection response and the provider's last reported inference time in milliseconds.
+pub type FrameRead = (Option<DetectionFrame>, Option<f64>);
 
 /// The camera app's detection API (the same upstream armd proxies under /api/v1/detection).
 pub struct HttpDetectionSource {
@@ -259,6 +270,11 @@ pub fn rescale_frame_to_cam(frame: &mut DetectionFrame, cam: &CamModel) {
 /// A subscription id, instance id or client name armd puts into a query: 1..64 of [A-Za-z0-9_-].
 fn hold_token_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn inference_time_ms(v: &Value) -> Option<f64> {
+    v.get("inference_time_ms").and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
 }
 
 impl DetectionSource for HttpDetectionSource {
@@ -410,6 +426,10 @@ impl DetectionSource for HttpDetectionSource {
         })
     }
     fn trigger_with_focus(&self, pipelines: &'static [&'static str], wait_ms: u64, focus: Option<&MaskFocus>) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        let future = self.tracking_trigger(pipelines, wait_ms, focus);
+        Box::pin(async move { future.await.map(|(frame, _)| frame) })
+    }
+    fn tracking_trigger(&self, pipelines: &'static [&'static str], wait_ms: u64, focus: Option<&MaskFocus>) -> BoxFuture<'_, Result<FrameRead, String>> {
         let focus = focus.cloned();
         Box::pin(async move {
             let wait_ms = wait_ms.min(5000);
@@ -436,7 +456,7 @@ impl DetectionSource for HttpDetectionSource {
                 }
                 Err(e) => return Err(e),
             };
-            Ok(self.frame(&v, None, req_started, Instant::now(), wait_ms))
+            Ok((self.frame(&v, None, req_started, Instant::now(), wait_ms), inference_time_ms(&v)))
         })
     }
     fn set_mask_focus(&self, label: Option<String>, box_norm: [f64; 4], ttl_ms: u64) -> BoxFuture<'_, Result<(), String>> {
@@ -493,16 +513,84 @@ impl DetectionSource for HttpDetectionSource {
         Box::pin(crate::api::proxy::fetch_snapshot(&self.upstream, Duration::from_secs(3)))
     }
     fn next_frame(&self, after: Option<u64>, wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+        Box::pin(async move { self.read_latest(after, wait_ms, None).await.map(|(frame, _)| frame) })
+    }
+    fn tracking_next_frame<'a>(&'a self, after: Option<u64>, wait_ms: u64, identity: Option<(&'a str, u64)>, not_before: Instant) -> BoxFuture<'a, Result<FrameRead, String>> {
         Box::pin(async move {
-            let wait_ms = wait_ms.min(5000);
-            let path = format!("/api/results/latest?after={}&wait_ms={wait_ms}", after.unwrap_or(0));
-            let req_started = Instant::now();
-            let v = crate::api::proxy::request_json(&self.upstream, "GET", &path, None, Duration::from_millis(wait_ms + 2000)).await?;
-            Ok(self.frame(&v, after, req_started, Instant::now(), wait_ms))
+            let Some(identity) = identity else {
+                return Ok((None, None));
+            };
+            poll_late_frame(after, wait_ms, not_before, move |cursor, remaining_ms| {
+                self.read_latest(cursor, remaining_ms, Some(identity))
+            }).await
         })
     }
 }
 
+impl HttpDetectionSource {
+    async fn read_latest(&self, after: Option<u64>, wait_ms: u64, late_identity: Option<(&str, u64)>) -> Result<FrameRead, String> {
+        let wait_ms = wait_ms.min(5000);
+        let path = format!("/api/results/latest?after={}&wait_ms={wait_ms}", after.unwrap_or(0));
+        let req_started = Instant::now();
+        let v = crate::api::proxy::request_json(&self.upstream, "GET", &path, None, Duration::from_millis(wait_ms + 2000)).await?;
+        Ok(self.parse_latest(&v, after, req_started, Instant::now(), wait_ms, late_identity))
+    }
+
+    fn parse_latest(&self, v: &Value, after: Option<u64>, req_started: Instant, received: Instant, wait_ms: u64, late_identity: Option<(&str, u64)>) -> FrameRead {
+        let credited_wait_ms = if let Some((instance_id, generation)) = late_identity {
+            if v["instance_id"].as_str() != Some(instance_id)
+                || v["model_generation"].as_u64() != Some(generation)
+                || v["pipelines"]["yolo"]["ran"].as_bool() != Some(true)
+            {
+                return (None, None);
+            }
+            // A late poll may return a cached result immediately. Charge the full RTT against
+            // capture freshness because wait_ms only caps the provider wait.
+            0
+        } else {
+            wait_ms
+        };
+        (self.frame(v, after, req_started, received, credited_wait_ms), inference_time_ms(v))
+    }
+}
+
+async fn poll_late_frame<Fut>(
+    mut after: Option<u64>,
+    wait_ms: u64,
+    not_before: std::time::Instant,
+    mut read: impl FnMut(Option<u64>, u64) -> Fut,
+) -> Result<FrameRead, String>
+where
+    Fut: Future<Output = Result<FrameRead, String>>,
+{
+    use tokio::time::{sleep_until, timeout_at, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut remaining_ms = wait_ms;
+    let mut last_inference_ms = None;
+    while remaining_ms > 0 {
+        let Ok(result) = timeout_at(deadline, read(after, remaining_ms)).await else {
+            break;
+        };
+        let (frame, inference_ms) = result?;
+        last_inference_ms = inference_ms.or(last_inference_ms);
+        if let Some(frame) = frame {
+            if frame.captured_at >= not_before
+                && frame.policy_captured_at.is_some_and(|captured| captured >= not_before)
+            {
+                return Ok((Some(frame), last_inference_ms));
+            }
+            // This frame failed the settle bound. Keep waiting for a newer result in this
+            // poll only: the caller's tracking cursor advances when it accepts a frame.
+            after = Some(after.map_or(frame.frame_id, |id| id.max(frame.frame_id)));
+        }
+        // The provider may return early when the trigger's processing scope has ended
+        // even though inference is running. Leave time for the result to be published.
+        sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
+        remaining_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+    }
+    Ok((None, last_inference_ms))
+}
 
 // Private-seam unit test (`HttpDetectionSource::frame`); move to tests/grasp/ once S6 adds `feature = "testing"`.
 #[cfg(test)]
@@ -510,6 +598,64 @@ mod tests {
     use super::*;
     use crate::grasp::{measure_detection_depth_with_cal, DepthCalibration, Detection};
     use crate::kinematics::Pose;
+
+    #[test]
+    fn delayed_latest_result_cannot_turn_a_cached_frame_into_post_settle_evidence() {
+        let src = HttpDetectionSource {
+            upstream: DetectorUpstream::parse("http://127.0.0.1:8090").unwrap(),
+            image_size_px: [640.0, 360.0],
+        };
+        let settle = Instant::now();
+        let started = settle + Duration::from_millis(100);
+        let received = started + Duration::from_millis(300);
+        let raw = serde_json::json!({
+            "frame_id": 11, "age_ms": 150, "inference_time_ms": 1200.5,
+            "instance_id": "cam-a", "model_generation": 2, "pipelines": {"yolo": {"ran": true}},
+        });
+        let (late, inference_ms) = src.parse_latest(&raw, Some(10), started, received, 500, Some(("cam-a", 2)));
+        let late = late.unwrap();
+        let continuous = src.parse_latest(&raw, Some(10), started, received, 500, None).0.unwrap();
+
+        assert_eq!(late.captured_at, settle + Duration::from_millis(250));
+        assert_eq!(late.policy_captured_at, Some(settle - Duration::from_millis(50)));
+        assert_eq!(continuous.policy_captured_at, Some(settle + Duration::from_millis(250)));
+        assert_eq!(inference_ms, Some(1200.5));
+        let parse_late = |raw: &Value, identity| src.parse_latest(raw, Some(10), started, received, 500, Some(identity)).0;
+        assert!(parse_late(&raw, ("cam-b", 2)).is_none());
+        assert!(parse_late(&raw, ("cam-a", 1)).is_none());
+        let mut missing_pipeline = raw.clone();
+        missing_pipeline.as_object_mut().unwrap().remove("pipelines");
+        assert!(parse_late(&missing_pipeline, ("cam-a", 2)).is_none());
+    }
+
+    #[tokio::test]
+    async fn late_poll_survives_early_empty_and_stale_results() {
+        let src = HttpDetectionSource {
+            upstream: DetectorUpstream::parse("http://127.0.0.1:8090").unwrap(),
+            image_size_px: [640.0, 360.0],
+        };
+        let now = Instant::now();
+        let stale = src.frame(&serde_json::json!({"frame_id": 11, "age_ms": 10}), Some(10), now, now, 0).unwrap();
+        let fresh = src.frame(&serde_json::json!({"frame_id": 12, "age_ms": 0}), Some(11), now, now, 0).unwrap();
+        let mut calls = Vec::new();
+        let (late, inference_ms) = poll_late_frame(Some(10), 500, now, |cursor, remaining_ms| {
+            calls.push((cursor.unwrap(), remaining_ms));
+            let result = match calls.len() {
+                1 => (None, None),
+                2 => (Some(stale.clone()), Some(1200.5)),
+                _ => (Some(fresh.clone()), None),
+            };
+            std::future::ready(Ok(result))
+        }).await.unwrap();
+        assert_eq!(late.unwrap().frame_id, 12);
+        assert_eq!(inference_ms, Some(1200.5));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], (10, 500));
+        assert_eq!(calls[1].0, 10);
+        assert_eq!(calls[2].0, 11);
+        assert!(calls[1].1 <= 450);
+        assert!(calls[2].1 <= 400);
+    }
 
     #[test]
     fn test_http_detection_source_rescaling() {

@@ -344,8 +344,16 @@ impl ExecutorClock for ReleaseClock {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
+    use armd::diagnostics::blackbox::{self, BlackBox, Sink};
     use armd::driver::rt_contract::testing::{PostReadySetup, arm_executor_stepped};
     use std::sync::atomic::AtomicU64;
+
+    struct Discard;
+    impl Sink for Discard {
+        fn write_line(&mut self, _: &[u8], _: bool) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     let contact = Arc::new(AtomicBool::new(false));
     let driver = CollisionDriver::new(true, contact.clone());
@@ -385,6 +393,7 @@ async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
         )
         .await
         .unwrap();
+    let recorder = blackbox::spawn_recorder(&sup, BlackBox::start(Discard, 1, std::time::Instant::now()).unwrap()).unwrap();
     arm_executor_stepped(&handle, || clock.allow_releases(1)).await;
     setup.request();
 
@@ -417,6 +426,7 @@ async fn executor_collision_trip_during_jog_does_not_allocate_or_free() {
     let trip_allocs = handle.stats().total_allocs().delta_since(before_trip);
     let tripped = sup.hub().latest().unwrap();
     handle.stop_and_join();
+    recorder.abort();
 
     let action = tripped.obs.action.as_ref().unwrap();
     assert_eq!(

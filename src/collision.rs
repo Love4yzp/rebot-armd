@@ -8,9 +8,8 @@
 //! measured J1 ±1.1, J2 ~1.2, J3 ~7.0-7.5, J4 ~2.2 (4.4 during a J4 move), J5 ~0.9 N·m, above
 //! several placeholder thresholds.
 //!
-//! Joints listed in `resting_pose.support_torque_limits` are not watched while every joint is
-//! within `resting_pose.position_tolerances` of home: they rest on their mechanical support and
-//! the support force shows up as residual.
+//! Supported joints are exempt when all arm joints are within `collision.rest_tolerances` of home
+//! (default: `resting_pose.position_tolerances`). Support force shows up as residual.
 //!
 //! Per tick the guard costs O(6) and allocates nothing; strings are built only on a trip.
 
@@ -56,10 +55,12 @@ pub struct CollisionPolicy {
     /// Trips within `escalate_window_s` that still auto-resume; the next one latches Fault.
     pub max_auto_resumes: u32,
     pub escalate_window_s: f64,
-    /// J1..J6 not watched while every arm joint is within `resting_pose.position_tolerances`
-    /// of home (they rest on a mechanical support, which shows up as residual). `None`: the
-    /// joints listed in `resting_pose.support_torque_limits`.
+    /// J1..J6 not watched while every arm joint is within its rest tolerance of home.
+    /// `None`: the joints listed in `resting_pose.support_torque_limits`.
     pub rest_exempt_joints: Option<[bool; 6]>,
+    /// Collision exemption tolerances in rad. `None`: use `resting_pose.position_tolerances`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rest_tolerances: Option<[f32; 6]>,
 }
 
 impl Default for CollisionPolicy {
@@ -73,6 +74,7 @@ impl Default for CollisionPolicy {
             max_auto_resumes: 3,
             escalate_window_s: 60.0,
             rest_exempt_joints: None,
+            rest_tolerances: None,
         }
     }
 }
@@ -81,6 +83,9 @@ impl CollisionPolicy {
     pub fn validate(&self) -> Result<(), String> {
         if self.thresholds_nm.iter().any(|t| !t.is_finite() || *t <= 0.0) {
             return Err("collision.thresholds_nm: six positive finite values".into());
+        }
+        if self.rest_tolerances.is_some_and(|tolerances| tolerances.iter().any(|t| !t.is_finite() || *t < 0.0)) {
+            return Err("collision.rest_tolerances: six nonnegative finite values".into());
         }
         if self.persist_ticks == 0 || self.persist_ticks > 1000 {
             return Err("collision.persist_ticks must be in 1..=1000".into());
@@ -381,26 +386,27 @@ impl SupervisorInner {
         }
     }
 
-    /// One control tick of the guard, after the residuals of this tick are known and
-    /// before the motion reference is stepped. `dt` is the control-loop step (s).
     /// J1..J6 resting on their support: listed in `collision.rest_exempt_joints` (default: the
-    /// joints of `resting_pose.support_torque_limits`) and every arm joint (`ArmConfig::resting_arm_joints`) within `resting_pose.position_tolerances`
-    /// of home (measured positions).
+    /// joints of `resting_pose.support_torque_limits`) when every measured arm joint is within
+    /// its tolerance of home.
     pub fn collision_supported_joints(&self) -> [bool; 6] {
         let mut out = [false; 6];
         let Some(policy) = self.config.resting_pose.as_ref() else { return out; };
+        let collision = self.collision_policy();
+        let tolerances = collision.rest_tolerances.as_ref()
+            .map_or(policy.position_tolerances.as_slice(), |t| t.as_slice());
         let home = self.config.resting_positions();
         // Every arm joint needs a tolerance and a reading within it (a short tolerance vector
         // would leave the joints past its end unchecked).
         let n = self.config.resting_arm_joints();
         let at_rest = n > 0 && (0..n).all(|i| {
-            match (self.measured_positions.get(i), home.get(i), policy.position_tolerances.get(i)) {
+            match (self.measured_positions.get(i), home.get(i), tolerances.get(i)) {
                 (Some(q), Some(h), Some(tol)) => (q - h).abs() <= *tol,
                 _ => false,
             }
         });
         if at_rest {
-            match self.collision_policy().rest_exempt_joints {
+            match collision.rest_exempt_joints {
                 Some(exempt) => out = exempt,
                 None => for &(i, _) in &policy.support_torque_limits { if i < 6 { out[i] = true; } },
             }
@@ -408,6 +414,7 @@ impl SupervisorInner {
         out
     }
 
+    /// Evaluate the guard after computing the tick's residuals, before stepping motion.
     pub(crate) fn collision_tick(&mut self, dt: f64) {
         let p = self.collision_policy();
         let active_arm = self.is_torqued
@@ -632,6 +639,32 @@ pub async fn load_into(supervisor: &ArmSupervisor, path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b601_dm_j1_guard_trips_after_free_motion_ramp() {
+        let policy = crate::model::ArmConfig::rebot_dm().collision.unwrap();
+        let mut guard = CollisionGuard::from_policy(&policy);
+        guard.enabled = true;
+        let supported = [false; 6];
+        let dt = 0.004;
+        let mut t = 0.0;
+        for residual in [1.03, 1.91, 2.003] {
+            for _ in 0..20 {
+                let torque = [residual, 0.0, 0.0, 0.0, 0.0, 0.0];
+                let step = guard.step_guard(Some(&torque), dt, t, &policy, true, true, &supported);
+                assert!(step.trip.is_none(), "free motion tripped at {residual} N·m");
+                t += dt;
+            }
+        }
+        let contact = [3.2, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for _ in 1..policy.persist_ticks {
+            let step = guard.step_guard(Some(&contact), dt, t, &policy, true, true, &supported);
+            assert!(step.trip.is_none());
+            t += dt;
+        }
+        let step = guard.step_guard(Some(&contact), dt, t, &policy, true, true, &supported);
+        assert_eq!(step.trip, Some((0, 3.2, 3.0)));
+    }
+
     #[test]
     fn persistence_resume_and_escalation_use_simulation_time() {
         let mut p = CollisionPolicy { enabled: true, thresholds_nm: [1.0; 6], persist_ticks: 2, resume_after_s: 0.5, max_auto_resumes: 1, escalate_window_s: 2.0, ..Default::default() };

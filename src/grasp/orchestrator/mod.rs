@@ -2,8 +2,9 @@ mod adaptive;
 pub mod gate;
 mod probes;
 mod tilt;
+mod tracking;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::estimate::{EstimateChain, SourceResult};
@@ -12,13 +13,12 @@ use crate::macro_action::{fail, ContactGuard, MacroCtx, Stop, SubDone};
 use crate::model::HoldingMode;
 use crate::motion::{self, GoalFrame, GoalSpec, GripperCommand, MotionError, RelFrame, Speed};
 use crate::supervisor::ArmSupervisor;
-
+use tracking::{GRASP_TRIGGER_WAIT_MS, LATE_FRAME_WAIT_MS};
 use super::{
     approach_pose, box_centre, camera_down_pose, envelope_with_contact, grasp_mode, grasp_plane,
     median, rescale_frame_to_cam, table_violation, transition_pose, CamModel, DepthCache,
     Detection, DetectionFrame, DetectionSource, GraspSetup, HeightSource, MaskFocus, PlannedGrasp,
-    PreOpen, Tracker, VisionMode, WidthSource, YawSource, GRASP_PIPELINES, TABLE_CLEARANCE_M,
-    TRIGGER_WAIT_MS,
+    PreOpen, Tracker, VisionMode, WidthSource, YawSource, TABLE_CLEARANCE_M,
 };
 
 pub use gate::{
@@ -55,6 +55,10 @@ pub struct Orchestrator {
     pub depth_available: bool,
     /// The provider's model generation at the start: a frame from another one fails the grasp.
     pub generation: Option<u64>,
+    /// Provider instance pinned with the mode reading at admission.
+    pub instance_id: Option<String>,
+    /// Latest inference timing reported by the active grasp's triggered detector.
+    pub last_inference_time_ms: Mutex<Option<f64>>,
 }
 
 /// A guarded grasp insertion ([`Orchestrator::insert`]): the TCP goal, the linear speed and
@@ -231,32 +235,40 @@ impl Orchestrator {
     /// Next fresh frame (captured after `since` + settle delay) containing the target.
     /// TARGET_LOST when: frames keep arriving but all predate the settle time, `lost_timeout_s`
     /// after max(now, settle time) (stale frames do not extend it); no frame arrives for
-    /// max(3 s, `lost_timeout_s`); fresh frames miss the target `lost_frames` times or for
-    /// `lost_timeout_s` from the call.
+    /// max(3 s, `lost_timeout_s`, two trigger waits plus 500 ms in triggered mode);
+    /// fresh frames miss the target `lost_frames` times or for `lost_timeout_s` from the call.
     async fn fresh_match(&self, tracker: &Tracker, since: Instant, after: &mut Option<u64>) -> Result<Detection, Stop> {
         let not_before = since + Duration::from_secs_f64(self.setup.settle_delay_s);
         let started = Instant::now();
         let observe_until = started.max(not_before) + Duration::from_secs_f64(self.setup.lost_timeout_s);
-        let mut last_frame = Instant::now();
+        let mut last_frame = if self.triggered { started.max(not_before) } else { started };
+        let no_frame_limit = self.setup.lost_timeout_s.max(3.0);
+        let no_frame_limit = if self.triggered {
+            no_frame_limit.max((2 * GRASP_TRIGGER_WAIT_MS + LATE_FRAME_WAIT_MS) as f64 / 1000.0)
+        } else {
+            no_frame_limit
+        };
         let mut unmatched = 0u32;
         let mut saw_untrusted_ts = false;
         loop {
             self.check().await?;
-            let source = self.source.clone();
             let a = *after;
-            let triggered = self.triggered;
             let focus = MaskFocus {
                 label: Some(tracker.label.clone()),
                 box_norm: tracker.predicted,
                 ttl_ms: 2000,
             };
-            let get = async move {
-                if triggered {
-                    // the triggered frame is taken once the arm has settled
+            let get = async {
+                if self.triggered {
+                    // The triggered frame is taken once the arm has settled.
                     tokio::time::sleep(not_before.saturating_duration_since(Instant::now())).await;
-                    source.trigger_with_focus(GRASP_PIPELINES, TRIGGER_WAIT_MS, Some(&focus)).await
+                    let until = last_frame + Duration::from_secs_f64(no_frame_limit);
+                    tokio::time::timeout_at(
+                        until.into(),
+                        self.trigger_tracking_frame(a, &focus, not_before, until, false),
+                    ).await.unwrap_or(Ok(None))
                 } else {
-                    source.next_frame(a, 200).await
+                    self.source.next_frame(a, 200).await
                 }
             };
             let next = tokio::select! {
@@ -275,8 +287,8 @@ impl Orchestrator {
                             ),
                         ));
                     }
-                    if last_frame.elapsed().as_secs_f64() > self.setup.lost_timeout_s.max(3.0) {
-                        return Err(fail("TARGET_LOST", "No detection frames arrived"));
+                    if last_frame.elapsed().as_secs_f64() >= no_frame_limit {
+                        return Err(fail("TARGET_LOST", self.no_frame_message("No detection frames arrived")));
                     }
                     continue;
                 }
@@ -1235,7 +1247,7 @@ pub(in crate::grasp) async fn run(
     let triggered = per_request == Ok(true);
     let depth_available = mode.as_ref().is_ok_and(|m| m.depth_available);
     let generation = mode.as_ref().ok().and_then(|m| m.models.as_ref()).map(|pm| pm.generation);
-    let vision = mode.map_or(Ok(None), |m| m.vision);
+    let (instance_id, vision) = mode.map_or((None, Ok(None)), |m| (m.instance_id, m.vision));
     let ctx = MacroCtx {
         sup: sup.clone(), id, stamp, deadline, phase_timeout_s: setup.phase_timeout_s, timeout_code: "GRASP_TIMEOUT",
         timeout_message: format!("Grasp did not finish within {:.0} s", setup.timeout_s),
@@ -1249,7 +1261,10 @@ pub(in crate::grasp) async fn run(
     };
     let envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
     let lens_known = planned.input.cam.offset_m.is_some();
-    let orch = Orchestrator { ctx, source: source.clone(), setup, cam, envelope, tcp_offset: planned.input.tcp_offset, triggered, lens_known, depth_available, generation };
+    let orch = Orchestrator {
+        ctx, source: source.clone(), setup, cam, envelope, tcp_offset: planned.input.tcp_offset,
+        triggered, lens_known, depth_available, generation, instance_id, last_inference_time_ms: Mutex::new(None),
+    };
     if orch.is_executor() {
         orch.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Phase {
             phase: crate::rt_core::action_diag::ShortLabel::new_truncated("start"),
@@ -1262,8 +1277,13 @@ pub(in crate::grasp) async fn run(
     let result = if let Err(e) = per_request {
         Err(fail("DETECTION_UNAVAILABLE", format!("Cannot reach the vision provider: {e}")))
     } else if triggered {
-        // perception API 2: a ["yolo"] trigger per centring step, no mode change to restore
-        orch.run_selected(&planned).await
+        // Hold the camera at its active frame rate between triggers for this action.
+        let hold = crate::measure_multiview::CameraHold::start(
+            source.clone(), true, format!("armd-grasp-{id}"),
+        ).await;
+        let result = orch.run_selected(&planned).await;
+        hold.release().await;
+        result
     } else { match vision {
         // perception API 1 (rebot-vision 1.2): YOLO (both when ArUco was running) with inference
         // on for the duration, then the previous mode
@@ -1459,7 +1479,7 @@ mod tests {
             triggered: false,
             lens_known: false,
             depth_available: false,
-            generation: None,
+            generation: None, instance_id: None, last_inference_time_ms: Mutex::new(None),
         };
 
         let (holding, gap) = orch.holding_now().await.expect("holding_now should succeed");

@@ -1,15 +1,15 @@
 //! Black box: compact JSON lines of the arm state, written by a thread of their own so
 //! that the last seconds before a power cut or reset are on the flash.
 //!
-//! The control loop is not involved: a tokio task takes observations from the telemetry
-//! broadcast (which never blocks the sender), picks samples at [`ACTIVE_PERIOD`] while the
-//! arm is torqued or moving and at [`IDLE_PERIOD`] otherwise, formats them and hands them
+//! The control loop updates the residual peak counters. A tokio task takes observations
+//! from the telemetry broadcast, picks samples at [`ACTIVE_PERIOD`] while the arm is torqued or
+//! moving and at [`IDLE_PERIOD`] otherwise, formats them and hands them
 //! to the writer thread through a one-slot channel with `try_send`. A sample is dropped
 //! (and counted in `dropped`) when the writer is still busy with the previous one.
 
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use serde::{Serialize, Serializer};
 
 use super::rotating::RotatingFile;
 use crate::model::ArmObservation;
+use crate::rt_core::publish::StateHub;
 
 pub const BB_FILE: &str = "bb.jsonl";
 /// Rotation size of `bb.jsonl`.
@@ -60,6 +61,50 @@ impl Sampler {
     }
 }
 
+/// Six independent per-joint maxima shared by the control owner and the recorder.
+/// A racing tick can straddle a sample boundary, but each joint contributes to
+/// one window because its update and reset are atomic.
+#[derive(Debug, Default)]
+pub(crate) struct ResidualPeaks {
+    recording: AtomicBool,
+    peaks: [AtomicU32; 6],
+}
+
+impl ResidualPeaks {
+    pub(crate) fn observe(&self, residual: &[f32; 6]) {
+        if self.recording.load(Ordering::Relaxed) {
+            for (peak, value) in self.peaks.iter().zip(residual) {
+                // Finite, nonnegative f32 bits sort numerically. Zero encodes no samples.
+                peak.fetch_max(value.abs().to_bits() + 1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn take(&self) -> Option<[f32; 6]> {
+        let bits = self.peaks.each_ref().map(|peak| peak.swap(0, Ordering::Relaxed));
+        bits.iter().any(|&b| b != 0)
+            .then(|| bits.map(|b| f32::from_bits(b.saturating_sub(1))))
+    }
+}
+
+struct ResidualPeakReader(Arc<StateHub>);
+
+impl Drop for ResidualPeakReader {
+    fn drop(&mut self) {
+        let _ = self.0.residual_peaks.take();
+        self.0.residual_peaks.recording.store(false, Ordering::Release);
+    }
+}
+
+fn merge_peaks(peak: &mut Option<[f32; 6]>, incoming: Option<[f32; 6]>) {
+    if let Some(incoming) = incoming {
+        let peak = peak.get_or_insert([0.0; 6]);
+        for (peak, value) in peak.iter_mut().zip(incoming) {
+            *peak = peak.max(value);
+        }
+    }
+}
+
 /// f32 written with 3 decimals.
 struct R3<'a>(&'a [f32]);
 impl Serialize for R3<'_> {
@@ -95,6 +140,8 @@ struct Record<'a> {
     temperatures: R3<'a>,
     /// Measured minus model gravity torque, J1..J6; null when unavailable.
     residual_torques: Option<R3<'a>>,
+    /// Per-joint absolute residual maximum since the last queued sample.
+    residual_peak: Option<R3<'a>>,
     /// Collision guard state (trip joint, residual, hold); omitted while the guard is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     collision: Option<&'a crate::collision::CollisionObservation>,
@@ -128,47 +175,17 @@ pub fn record_line_with_shadow(
     obs: &ArmObservation,
     torque_shadow: Option<crate::torque::shadow::ShadowBbCompact>,
 ) -> String {
-    let record = Record {
-        boot,
-        t_ms,
-        safety_state: &obs.safety_state,
-        is_torqued: obs.is_torqued,
-        enable_state: &obs.enable_state,
-        lease_holder: &obs.lease_holder,
-        control_mode: &obs.control_mode,
-        positions: R3(&obs.positions),
-        commanded_positions: R3(&obs.commanded_positions),
-        velocities: R3(&obs.velocities),
-        torques: R3(&obs.torques),
-        temperatures: R3(&obs.temperatures),
-        residual_torques: obs.residual_torques.as_ref().map(|r| R3(r)),
-        collision: obs.collision.as_ref(),
-        feedback_valid: obs.feedback_valid,
-        feedback_age_ms: &obs.feedback_age_ms,
-        motor_errors: &obs.motor_errors,
-        motion_limit: &obs.motion_limit,
-        power: obs.power.as_ref().filter(|p| p.valid).map(|p| PowerRec {
-            a: (p.bus_a * 100.0).round() / 100.0,
-            pk: (p.peak_a * 100.0).round() / 100.0,
-            s: (p.scale * 100.0).round() / 100.0,
-            hold: p.hold,
-        }),
-        action: obs.action.as_ref().map(|a| format!("{}:{}", a.kind, a.state)),
-        dropped,
-        torque_shadow,
-    };
-    let mut line = serde_json::to_string(&record).unwrap_or_else(|_| format!("{{\"boot\":{boot},\"t_ms\":{t_ms}}}"));
-    line.push('\n');
-    line
+    let peak = obs.residual_torques.map(|residual| residual.map(f32::abs));
+    record_line_with_peak(boot, t_ms, dropped, obs, peak.as_ref(), torque_shadow)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn record_line_with_shadow(
+fn record_line_with_peak(
     boot: u64,
     t_ms: u64,
     dropped: u64,
     obs: &ArmObservation,
-    _torque_shadow: Option<()>,
+    residual_peak: Option<&[f32; 6]>,
+    torque_shadow: Option<crate::torque::shadow::ShadowBbCompact>,
 ) -> String {
     let record = Record {
         boot,
@@ -184,6 +201,7 @@ fn record_line_with_shadow(
         torques: R3(&obs.torques),
         temperatures: R3(&obs.temperatures),
         residual_torques: obs.residual_torques.as_ref().map(|r| R3(r)),
+        residual_peak: residual_peak.map(|r| R3(r)),
         collision: obs.collision.as_ref(),
         feedback_valid: obs.feedback_valid,
         feedback_age_ms: &obs.feedback_age_ms,
@@ -197,6 +215,7 @@ fn record_line_with_shadow(
         }),
         action: obs.action.as_ref().map(|a| format!("{}:{}", a.kind, a.state)),
         dropped,
+        torque_shadow,
     };
     let mut line = serde_json::to_string(&record).unwrap_or_else(|_| format!("{{\"boot\":{boot},\"t_ms\":{t_ms}}}"));
     line.push('\n');
@@ -237,6 +256,8 @@ pub struct BlackBox {
     start: Instant,
     dropped: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
+    residual_reader: Option<ResidualPeakReader>,
+    residual_peak: Option<[f32; 6]>,
     #[cfg(not(target_arch = "wasm32"))]
     shadow_atomics: Option<Arc<crate::torque::shadow::ShadowOverflowAtomics>>,
 }
@@ -270,6 +291,8 @@ impl BlackBox {
             start,
             dropped: Arc::default(),
             written,
+            residual_reader: None,
+            residual_peak: None,
             #[cfg(not(target_arch = "wasm32"))]
             shadow_atomics: None,
         })
@@ -288,23 +311,33 @@ impl BlackBox {
 
     /// Takes a sample of `obs` when one is due. Never blocks.
     pub fn offer(&mut self, obs: &ArmObservation, now: Instant) -> Offer {
+        if self.residual_reader.is_none() {
+            merge_peaks(&mut self.residual_peak, obs.residual_torques.map(|r| r.map(f32::abs)));
+        }
         if !self.sampler.due(now, is_active(obs)) {
             return Offer::Skipped;
+        }
+        if let Some(reader) = &self.residual_reader {
+            merge_peaks(&mut self.residual_peak, reader.0.residual_peaks.take());
         }
         let t_ms = now.saturating_duration_since(self.start).as_millis() as u64;
         #[cfg(not(target_arch = "wasm32"))]
         let shadow_compact = self.shadow_atomics.as_ref().and_then(|a| a.blackbox_compact());
         #[cfg(target_arch = "wasm32")]
         let shadow_compact = None;
-        let line = record_line_with_shadow(
+        let line = record_line_with_peak(
             self.boot,
             t_ms,
             self.dropped.load(Ordering::Relaxed),
             obs,
+            self.residual_peak.as_ref(),
             shadow_compact,
         );
         match self.tx.try_send((line, obs.is_torqued)) {
-            Ok(()) => Offer::Queued,
+            Ok(()) => {
+                self.residual_peak = None;
+                Offer::Queued
+            }
             Err(_) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 Offer::Dropped
@@ -330,6 +363,17 @@ pub fn open(dir: &Path, boot: u64, start: Instant) -> io::Result<BlackBox> {
 /// Feeds the black box from the supervisor's telemetry broadcast until it closes.
 pub fn spawn_recorder(supervisor: &crate::supervisor::ArmSupervisor, mut bb: BlackBox) -> Result<tokio::task::JoinHandle<()>, crate::supervisor::ArmError> {
     let mut rx = supervisor.subscribe_telemetry()?;
+    let hub = supervisor.hub();
+    if hub.residual_peaks.recording.compare_exchange(
+        false, true, Ordering::Acquire, Ordering::Relaxed,
+    ).is_err() {
+        return Err(crate::supervisor::ArmError::Rejected {
+            status: 409,
+            code: "BLACKBOX_BUSY".into(),
+            message: "A black box recorder is already running".into(),
+        });
+    }
+    bb.residual_reader = Some(ResidualPeakReader(hub.clone()));
     Ok(tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         loop {
@@ -400,7 +444,7 @@ mod tests {
         assert_eq!(v["velocities"][0], 0.123);
         assert_eq!(v["positions"].as_array().unwrap().len(), 7);
         assert_eq!(v["dropped"], 2);
-        for key in ["safety_state", "torques", "temperatures", "residual_torques", "feedback_age_ms", "motor_errors", "motion_limit", "action"] {
+        for key in ["safety_state", "torques", "temperatures", "residual_torques", "residual_peak", "feedback_age_ms", "motor_errors", "motion_limit", "action"] {
             assert!(v.get(key).is_some(), "{key}");
         }
         assert!(line.len() < 1024, "{} bytes", line.len());
@@ -408,6 +452,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&record_line(7, 1234, 2, &o)).unwrap();
         assert_eq!(v["residual_torques"][1], -1.25);
         assert_eq!(v["residual_torques"][5], 0.123);
+        assert_eq!(v["residual_peak"], serde_json::json!([0.5, 1.25, 0.0, 0.0, 0.0, 0.123]));
         // power: compact, omitted while no estimate exists
         assert!(v.get("power").is_none(), "no estimate without torque feedback");
         let mut p = o.power.clone().expect("rebot_dm has a power budget");
@@ -442,6 +487,50 @@ mod tests {
         assert!(!got[0].1 && got[1].1, "fdatasync only while torqued");
         assert!(got[1].0.starts_with("{\"boot\":3,\"t_ms\":20,"));
         assert_eq!(bb.written(), 2);
+    }
+
+    #[test]
+    fn residual_peaks_include_unsampled_ticks_and_survive_writer_drops() {
+        let t0 = Instant::now();
+        let mut sample = obs(true, 0.0);
+        let (_, hub) = crate::rt_core::publish::state_channel(7);
+        hub.residual_peaks.recording.store(true, Ordering::Relaxed);
+        let (tx, rx) = sync_channel(1);
+        let mut bb = BlackBox {
+            tx,
+            sampler: Sampler::default(),
+            boot: 1,
+            start: t0,
+            dropped: Arc::default(),
+            written: Arc::default(),
+            residual_reader: Some(ResidualPeakReader(hub.clone())),
+            residual_peak: None,
+            shadow_atomics: None,
+        };
+
+        hub.residual_peaks.observe(&[9.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bb.offer(&sample, t0), Offer::Queued);
+
+        hub.residual_peaks.observe(&[-4.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bb.offer(&sample, t0 + ACTIVE_PERIOD / 2), Offer::Skipped);
+        hub.residual_peaks.observe(&[1.0, -5.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bb.offer(&sample, t0 + ACTIVE_PERIOD), Offer::Dropped);
+        let first: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap().0).unwrap();
+        assert_eq!(first["residual_peak"], serde_json::json!([9.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+
+        sample.residual_torques = Some([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        hub.residual_peaks.observe(&[1.0, 1.0, -2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bb.offer(&sample, t0 + 2 * ACTIVE_PERIOD), Offer::Queued);
+        let next: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap().0).unwrap();
+        assert_eq!(next["residual_peak"], serde_json::json!([4.0, 5.0, 2.0, 0.0, 0.0, 0.0]));
+        assert_eq!(next["residual_torques"], serde_json::json!([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(next["dropped"], 1);
+
+        // The remaining telemetry snapshot can be stale. With no new valid readings this
+        // interval, the previous peak must stay cleared.
+        assert_eq!(bb.offer(&sample, t0 + 3 * ACTIVE_PERIOD), Offer::Queued);
+        let empty: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap().0).unwrap();
+        assert!(empty["residual_peak"].is_null());
     }
 
     struct Slow;

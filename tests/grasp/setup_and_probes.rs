@@ -81,9 +81,9 @@ fn mode_info_parse_and_task_requirement_check() {
     let legacy = ModeInfo::parse(None);
     assert!(!legacy.reported && legacy.vision == Ok(None));
     let full = ModeInfo::parse(Some(&serde_json::json!({"mode": "yolo", "enabled": true, "per_request_pipelines": true,
-        "model": {"kind": "segment"}, "available": {"depth": true}, "depth_model": {"metric": true}})));
+        "instance_id": "revcam1", "model": {"kind": "segment"}, "available": {"depth": true}, "depth_model": {"metric": true}})));
     assert_eq!(full, ModeInfo { reported: true, per_request_pipelines: true, yolo_available: true, aruco_available: false, depth_available: true, gray_available: false, gray_format: Ok(None), upstream_loopback: true, depth_metric: true,
-        model_kind: Some("segment".into()), vision: Ok(Some(VisionMode { mode: "yolo".into(), enabled: true })), models: None });
+        model_kind: Some("segment".into()), vision: Ok(Some(VisionMode { mode: "yolo".into(), enabled: true })), models: None, instance_id: Some("revcam1".into()) });
     // available.depth is read independently of depth_model.metric
     let depth_off = ModeInfo::parse(Some(&serde_json::json!({"available": {"depth": false}, "depth_model": {"metric": true}})));
     assert!(!depth_off.depth_available && depth_off.depth_metric && depth_off.vision.is_err());

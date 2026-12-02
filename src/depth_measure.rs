@@ -403,7 +403,8 @@ pub async fn measure(supervisor: &Arc<ArmSupervisor>, source: &dyn DetectionSour
         Ok(false) => return Err(rejected(422, "UNSUPPORTED", "The vision provider does not take per-request pipelines (perception API 2)")),
         Err(e) => return Err(rejected(503, "DETECTION_UNAVAILABLE", format!("Cannot reach the vision provider: {e}"))),
     }
-    let mut frame = match source.trigger(req.pipelines, grasp::TRIGGER_WAIT_MS).await {
+    const MEASURE_TRIGGER_WAIT_MS: u64 = 1000;
+    let mut frame = match source.trigger(req.pipelines, MEASURE_TRIGGER_WAIT_MS).await {
         Ok(Some(f)) => f,
         Ok(None) => return Err(rejected(504, "DETECTION_UNAVAILABLE", "The vision provider returned no frame")),
         Err(e) => return Err(rejected(503, "DETECTION_UNAVAILABLE", format!("Trigger failed: {e}"))),

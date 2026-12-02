@@ -979,3 +979,36 @@ fn captured_pose_approach_survives_cancellation_without_ack() {
         }
     }
 }
+
+#[test]
+fn captured_macro_request_fields_survive_without_a_live_action() {
+    use crate::motion::InlineMacroMetadata;
+
+    let inner = SupervisorInner::new(ArmConfig::rebot_dm());
+    for (kind, task, levelled) in [
+        ("grasp", Some("plain"), false),
+        ("place", None, true),
+        ("place", None, false),
+    ] {
+        let mut action = ActionStatus::blank();
+        action.id = 1;
+        action.kind = HolderLabel::new(kind);
+        action.state = HolderLabel::new("cancelled");
+        action.rt_macro_metadata = InlineMacroMetadata {
+            task: task.map(HolderLabel::new),
+            orientation_levelled: levelled,
+        };
+
+        let record = TerminalCaptureRecord::capture_from(&inner, &action, 1, 0.01);
+        let mut overlay = ActionStatus::blank();
+        record.apply_terminal_overlay(&mut overlay);
+        for action in [record.build_action_status(), overlay] {
+            let json = serde_json::to_value(action).unwrap();
+            assert_eq!(json.get("task").and_then(serde_json::Value::as_str), task);
+            assert_eq!(
+                json.get("orientation").and_then(serde_json::Value::as_str),
+                levelled.then_some("levelled"),
+            );
+        }
+    }
+}

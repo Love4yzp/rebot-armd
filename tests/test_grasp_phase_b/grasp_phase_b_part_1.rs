@@ -562,6 +562,7 @@ struct PhaseBVision {
     cam: CamModel,
     arm_model: armd::chain::ArmModel,
     next_id: AtomicU64,
+    mode_info_calls: AtomicU64,
     state: Mutex<VisionState>,
 }
 
@@ -579,6 +580,7 @@ impl PhaseBVision {
             cam,
             arm_model,
             next_id: AtomicU64::new(10),
+            mode_info_calls: AtomicU64::new(0),
             state: Mutex::new(VisionState {
                 poly,
                 height_m,
@@ -744,6 +746,7 @@ impl DetectionSource for PhaseBVision {
     }
     fn mode_info(&self) -> BoxFuture<'_, Result<ModeInfo, String>> {
         Box::pin(async move {
+            self.mode_info_calls.fetch_add(1, Ordering::Relaxed);
             let (per_req, gen, delay) = {
                 let st = self.state.lock().unwrap();
                 (st.per_request, st.mode_generation, st.preflight_delay)
@@ -753,6 +756,7 @@ impl DetectionSource for PhaseBVision {
             }
             Ok(ModeInfo {
                 reported: true,
+                instance_id: None,
                 per_request_pipelines: per_req,
                 yolo_available: true,
                 aruco_available: false,
@@ -1310,14 +1314,18 @@ impl Rig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn phase_b_oblique_grasp_and_place_both_owners() {
     for owner in Owner::BOTH {
-        let (cfg, setup) = fast_mounted_config();
+        let (cfg, mut setup) = fast_mounted_config();
+        setup.tasks.insert("plain".into(), serde_json::from_value(json!({})).unwrap());
+        setup.spill_safe_labels.push("banana".into());
+        setup.spill_max_tilt_deg = 1.0;
         let gp = cfg.gripper_policy.clone().unwrap();
         let obj_j7 = gp.closed_rad + 0.35 * (gp.open_rad - gp.closed_rad);
         let q0 = solve_camera_down(&cfg, &setup, [0.42, 0.0, 0.26]);
         let poly = banana([0.42, 0.0], 0.12, 30.0, 0.034, 90.0);
         let rig = Rig::start(owner, cfg.clone(), setup.clone(), q0, poly.clone(), 0.035, Some(obj_j7), false).await;
 
-        let req = adaptive_request(&rig.cam, &rig.start_end, setup.table_z_m, &poly, 0.035);
+        let mut req = adaptive_request(&rig.cam, &rig.start_end, setup.table_z_m, &poly, 0.035);
+        req["task"] = json!("plain");
         let mut dry_req = req.clone();
         dry_req["dry_run"] = json!(true);
         let dry = grasp::dry_run_task(&rig.sup, rig.vision.as_ref(), &dry_req).await.fields();
@@ -1330,6 +1338,7 @@ async fn phase_b_oblique_grasp_and_place_both_owners() {
         assert!(tilt > 5.0, "{owner:?}: expected oblique tilt > 5 deg, got {tilt}");
         assert!(dry["expected_duration_s"].as_f64().unwrap() > 0.0);
 
+        let mode_calls_before = rig.vision.mode_info_calls.load(Ordering::Relaxed);
         let planned = rig.plan_adaptive(&req).await.expect("adaptive plan");
         let route = planned.adaptive.as_ref().unwrap().route.clone();
         assert!(route.tilt_deg > 5.0, "live route must select oblique pose");
@@ -1343,6 +1352,9 @@ async fn phase_b_oblique_grasp_and_place_both_owners() {
         let (state, code, holding) = rig.wait_action_end(id, Duration::from_secs(20)).await;
         assert_eq!((state.as_str(), code.as_deref(), holding), ("done", None, Some(true)), "{owner:?}");
         assert_eq!(rig.held_label().await.as_deref(), Some("banana"), "{owner:?}");
+        let action = rig.sup.get_observation().await.action.unwrap();
+        assert_eq!((action.id, action.task.as_deref()), (id, Some("plain")), "{owner:?}");
+        assert_eq!(rig.vision.mode_info_calls.load(Ordering::Relaxed) - mode_calls_before, 1, "{owner:?}");
         if owner == Owner::Executor {
             assert_eq!(rig.executor_terminal_count(id), 1, "exactly one terminal");
         }
@@ -1391,6 +1403,7 @@ async fn phase_b_oblique_grasp_and_place_both_owners() {
                     place::prepare(&inner, &place_body, inner.safety.epoch_id()).unwrap()
                 };
                 let planned_p = place::plan(pending_p).unwrap();
+                assert!(planned_p.orientation_levelled);
                 let adm = rig.admission_stamp().await;
                 let mut inner = rig.sup.inner().write().await;
                 place::begin_with_stamp(&mut inner, adm, &rig.sup, planned_p).unwrap().0
@@ -1400,12 +1413,15 @@ async fn phase_b_oblique_grasp_and_place_both_owners() {
                 let snap = ActionSnapshot::capture(&rig.sup, adm, Instant::now() + DEFAULT_ACTION_DEADLINE).await.unwrap();
                 let pending_p = place::prepare_from_snapshot(&snap, &place_body, snap.owner.authority.epoch).unwrap();
                 let planned_p = place::plan(pending_p).unwrap();
+                assert!(planned_p.orientation_levelled);
                 place::begin_executor(&rig.sup, adm, planned_p).await.unwrap().0
             }
         };
         let (p_state, p_code, _) = rig.wait_action_end(place_id, Duration::from_secs(20)).await;
         assert_eq!((p_state.as_str(), p_code.as_deref()), ("done", None), "{owner:?}: place failed");
         assert_eq!(rig.held_label().await, None, "{owner:?}: place must clear HeldObject");
+        let action = rig.sup.get_observation().await.action.unwrap();
+        assert_eq!((action.id, action.orientation.as_deref()), (place_id, Some("levelled")), "{owner:?}");
 
         rig.shutdown();
     }

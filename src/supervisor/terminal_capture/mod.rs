@@ -217,7 +217,7 @@ pub(crate) struct TerminalCaptureRecord {
     pub(crate) message: BoundedText<256>,
     pub(crate) tag: Option<HolderLabel>,
     pub(crate) rt_pose_approach: Option<crate::motion::InlinePoseApproach>,
-    pub(crate) task: Option<HolderLabel>,
+    pub(crate) rt_macro_metadata: crate::motion::InlineMacroMetadata,
     pub(crate) sequence_id: Option<HolderLabel>,
     pub(crate) step_type: Option<HolderLabel>,
     pub(crate) phase: Option<HolderLabel>,
@@ -351,7 +351,11 @@ impl TerminalCaptureRecord {
             None => (false, BoundedText::empty()),
         };
         let tag = action.tag.as_deref().map(HolderLabel::new);
-        let task = opt_label(action.task.as_ref());
+        let rt_macro_metadata = crate::motion::InlineMacroMetadata {
+            task: action.rt_macro_metadata.task.or_else(|| opt_label(action.task.as_ref())),
+            orientation_levelled: action.rt_macro_metadata.orientation_levelled
+                || action.orientation.as_deref() == Some("levelled"),
+        };
         let sequence_id = opt_label(action.sequence_id.as_ref());
         let step_type = opt_label(action.step_type.as_ref());
         let (constraint_id, t_c) = opt_label_tracked(action.constraint_id.as_ref());
@@ -533,7 +537,7 @@ impl TerminalCaptureRecord {
             message,
             tag,
             rt_pose_approach: action.rt_pose_approach,
-            task,
+            rt_macro_metadata,
             sequence_id,
             step_type,
             phase: action.phase,
@@ -622,7 +626,8 @@ impl TerminalCaptureRecord {
         a.holding = self.holding;
         a.gripper_gap_rad = self.gripper_gap_rad;
         a.settled = self.settled;
-        a.task = self.task.map(|l| l.as_str().to_owned());
+        a.rt_macro_metadata = self.rt_macro_metadata;
+        crate::motion::InlineMacroMetadata::attach(&mut a);
         a.phase = self.phase;
         a.power_scale = self.power_scale;
         a.episode = self.episode;
@@ -661,6 +666,8 @@ impl TerminalCaptureRecord {
     /// full untruncated strings while updating terminal state, phase, and timing fields).
     pub(crate) fn apply_terminal_overlay(&self, dst: &mut ActionStatus) {
         dst.rt_pose_approach = self.rt_pose_approach;
+        dst.rt_macro_metadata = self.rt_macro_metadata;
+        crate::motion::InlineMacroMetadata::attach(dst);
         dst.state = self.state;
         dst.code = self.code;
         if self.has_message {
