@@ -695,6 +695,9 @@ impl SupervisorInner {
         }
         self.servo_target_model_gen = 0;
         self.release_servo_target();
+        // intake copied the stale frame into target_positions; the stages read the command
+        let n = self.target_positions.len().min(self.commanded_positions.len());
+        self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
         self.servo_settled_ticks.fill(0);
         self.gripper_stream_target = None;
         self.gripper_stream_contact = None;

@@ -2028,11 +2028,17 @@ fn a_model_fence_also_drops_the_retained_gripper_target() {
     // activation of a new model with publication paused, then the next tick
     r.fx.core.advance_model_generation();
     let jaw_before = r.fx.core.commanded_positions[g_idx];
+    assert_ne!(r.fx.core.target_positions[g_idx], jaw_before, "intake copied the stale close into target_positions");
+    // the fence as the tick runs it, before the gripper stage: what that stage then reads
+    r.fx.core.fence_stale_model_target();
+    assert_eq!(r.fx.core.target_positions[g_idx], jaw_before, "the gripper stage would read the stale close");
     r.fx.step();
     assert!(r.fx.core.gripper_stream_target.is_none(), "gripper target of model {gen} survived the fence");
     assert!(r.target0().is_none());
     assert_eq!(r.fx.core.commanded_positions[g_idx], jaw_before, "the fenced tick moved the jaw");
     assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none(), "a stale close latched a hold");
+    // intake had copied the stale close into target_positions; the fence restores the command
+    assert_eq!(r.fx.core.target_positions[g_idx], r.fx.core.commanded_positions[g_idx], "stale gripper target kept for the force stage");
     for _ in 0..5 {
         r.fx.step();
     }
