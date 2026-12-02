@@ -611,6 +611,15 @@ async fn handle_executor_ws_servo_inner(
             true,
         ));
     }
+    if value.get("jog").is_some() && supervisor.hub().kin_model().is_feetech_unsupported() {
+        let mut v = crate::supervisor::targets::servo_reject(
+            "JOG_UNSUPPORTED",
+            "WASM jog is not supported on Feetech profiles",
+            epoch,
+        );
+        v["reason"] = json!("jog_unsupported");
+        return Some((Some(v), OffRtAbortClass::IngressRefused, true));
+    }
     if value.get("jog").is_some() && value.get("model_rev").is_none() {
         return Some((
             Some(json!({"type": "servo_reject", "reason": "invalid_jog"})),

@@ -57,6 +57,8 @@ pub struct KinModelHub {
     live_period_bits: AtomicU64,
     /// Latched once `jog_gen` reaches `u64::MAX` exhaustion; permanently disables WASM jog exposure.
     jog_gen_exhausted: AtomicBool,
+    /// Latched for Feetech profiles (`config.feetech.is_some()`); disables WASM jog exposure.
+    feetech_unsupported: AtomicBool,
     /// Effective [min, max, velocity] bits from a Clear, with bit 32 marking a written word.
     /// A read can tear. The worker only promotes it when the entire content hash matches.
     limits_pub: [AtomicU64; 3 * MAX_DOF],
@@ -92,6 +94,7 @@ impl KinModelHub {
             ready_kin_hash: AtomicU64::new(0),
             live_period_bits: AtomicU64::new(0),
             jog_gen_exhausted: AtomicBool::new(false),
+            feetech_unsupported: AtomicBool::new(false),
             limits_pub: std::array::from_fn(|_| AtomicU64::new(0)),
             current: RwLock::new(Built::default()),
             build: Mutex::new(()),
@@ -124,6 +127,15 @@ impl KinModelHub {
         self.jog_gen_exhausted.store(true, Ordering::Release);
     }
 
+    /// RT-safe. Permanently disables WASM jog exposure on Feetech profiles.
+    pub fn set_feetech_unsupported(&self) {
+        self.feetech_unsupported.store(true, Ordering::Release);
+    }
+
+    pub fn is_feetech_unsupported(&self) -> bool {
+        self.feetech_unsupported.load(Ordering::Acquire)
+    }
+
     /// RT-safe. Record effective limits committed outside a config publication.
     pub fn request_limits_publication(&self, limits: &[[f32; 3]]) {
         for (target, limit) in self.limits_pub.chunks_exact(3).zip(limits) {
@@ -147,7 +159,8 @@ impl KinModelHub {
 
     /// RT-safe observation fill. The caller supplies the live owner-local hash.
     pub fn rev_for(&self, active_hash: u64) -> Option<HolderLabel> {
-        (!self.jog_gen_exhausted.load(Ordering::Acquire)
+        (!self.feetech_unsupported.load(Ordering::Acquire)
+            && !self.jog_gen_exhausted.load(Ordering::Acquire)
             && active_hash != 0
             && self.ready_kin_hash.load(Ordering::Acquire) == active_hash)
             .then(|| label(active_hash))
@@ -155,7 +168,9 @@ impl KinModelHub {
 
     /// The hash currently matching the owner and a self-tested worker model.
     fn exposed_hash(&self) -> Option<u64> {
-        if self.jog_gen_exhausted.load(Ordering::Acquire) {
+        if self.feetech_unsupported.load(Ordering::Acquire)
+            || self.jog_gen_exhausted.load(Ordering::Acquire)
+        {
             return None;
         }
         let ready = self.ready_kin_hash.load(Ordering::Acquire);
@@ -445,6 +460,18 @@ impl KinModelHub {
         &self,
         owner_is_executor: impl FnOnce() -> bool,
     ) -> (Option<Arc<PublishedKinModel>>, WasmJogCapability) {
+        if self.feetech_unsupported.load(Ordering::Acquire) {
+            return (
+                None,
+                WasmJogCapability {
+                    available: false,
+                    kin_abi: KIN_ABI,
+                    build_id: crate::wasm_api::jog::BUILD_ID.to_string(),
+                    model_rev: None,
+                    reason: Some("feetech_unsupported".to_string()),
+                },
+            );
+        }
         if self.jog_gen_exhausted.load(Ordering::Acquire) {
             return (
                 None,
