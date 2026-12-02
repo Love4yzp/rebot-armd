@@ -56,7 +56,7 @@ pub use geometry::{
 
 pub(crate) use orchestrator::roll_about_tool_across_long_side;
 pub use orchestrator::{
-    align_guard, border_free_aim, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
+    align_guard, border_free_aim, clipped_at_ends, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
     jaw_cut, parallax_distance, roll_across_long_side, scale_height, scale_height_bounds,
     top_face_u, touches_border, unverified_no_lens_centre, yaw_chain, Centred, HeightSpan,
     JawGatePass, Lateral, Orchestrator, ScaleHeightOutcome, View, YawOutcome, BORDER_SHIFTS,

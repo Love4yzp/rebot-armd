@@ -24,7 +24,7 @@ pub use gate::{
     evaluate_gate, jaw_cut, unverified_no_lens_centre, HeightSpan, JawGatePass, View,
 };
 pub use probes::{
-    align_guard, border_free_aim, frames_angle, frames_angle_by, frames_width_px,
+    align_guard, border_free_aim, clipped_at_ends, frames_angle, frames_angle_by, frames_width_px,
     parallax_distance, roll_about_tool_across_long_side, roll_across_long_side, scale_height,
     scale_height_bounds, top_face_u,
     touches_border, yaw_chain, Centred, Lateral, ScaleHeightOutcome, YawOutcome, BORDER_SHIFTS,

@@ -368,7 +368,7 @@ fn project_poly(cam: &CamModel, pose: &Pose, px: &[V2], z: f64) -> Option<Vec<V2
 }
 
 /// Image-border sides (bit mask) within [`BORDER_MARGIN_PX`] of pixel `p`.
-fn border_sides(p: V2, size: [f64; 2]) -> u8 {
+pub(super) fn border_sides(p: V2, size: [f64; 2]) -> u8 {
     let m = BORDER_MARGIN_PX;
     u8::from(p[0] <= m)
         | (u8::from(p[1] <= m) << 1)

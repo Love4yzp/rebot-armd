@@ -958,7 +958,10 @@ fn yaw_angle(src: YawSource, frames: &[Detection], min_conf: f64) -> Option<(f64
 }
 
 /// The J6 yaw estimate chain (`yaw_sources`, `yaw_record`). Record-only sources are evaluated
-/// first (value only, no turn). [`align_guard`] then decides for every source (`skipped:<why>`).
+/// first (value only, no turn). [`align_guard`] then decides for every source (`skipped:<why>`),
+/// except a box cut by the border only at the ends of its long side ([`clipped_at_ends`] for the
+/// first deciding source with a confident angle): the angle sources then decide as below and
+/// `box` passes on `border`.
 /// The deciding sources run in order: `mask` / `depth` without a confident angle pass to the
 /// next source; with one, they decide: `skipped:angle_spread` (frames disagree), `skipped:ray`
 /// / `skipped:j6_limits` (from `angle_turn`), else `kept:angle` / `turned:angle` (`mask`) or
@@ -999,11 +1002,23 @@ pub fn yaw_chain(
         };
         chain.offer(src.name(), r.0, r.1, true);
     }
-    if let Err(reason) = align_guard(last, frames, size) {
-        return finish(chain, out, None, format!("skipped:{reason}"));
-    }
+    // a box cut by the border only at the ends of its long side keeps the mask / depth angle
+    // (the first deciding source with a confident angle); the clipped box itself does not decide
+    let border_ends = match align_guard(last, frames, size) {
+        Ok(()) => false,
+        Err("border")
+            if occlusion_guard(last, frames).is_ok()
+                && s.yaw_sources.iter().find_map(|src| yaw_angle(*src, frames, s.align_min_angle_conf))
+                    .is_some_and(|(alpha, _)| clipped_at_ends(last, alpha, size)) => true,
+        Err(reason) => return finish(chain, out, None, format!("skipped:{reason}")),
+    };
     let mut passed = "no_source";
     for src in &s.yaw_sources {
+        if *src == YawSource::Box && border_ends {
+            chain.offer("box", Some(box_alpha), SourceResult::Reject("border".into()), false);
+            passed = "border";
+            continue;
+        }
         if *src == YawSource::Box {
             if !aspect_ok {
                 chain.offer("box", Some(box_alpha), SourceResult::Reject("aspect".into()), false);
@@ -1041,6 +1056,49 @@ pub fn yaw_chain(
         };
     }
     finish(chain, out, None, format!("skipped:{passed}"))
+}
+
+/// Smallest long-to-short extent ratio of the visible part for [`clipped_at_ends`].
+pub const END_CLIP_MIN_ASPECT: f64 = 1.5;
+
+/// True when the border cuts `last` only at the ends of its long side, along the image angle
+/// `alpha_deg` (deg, from +x toward +y): the visible polygon (contour, else box) is at least
+/// [`END_CLIP_MIN_ASPECT`] times longer along the angle than across it; no vertex within
+/// [`super::gate::BORDER_MARGIN_PX`] of the border, and no edge along one border side, lies in the
+/// band across the long axis through the box centre whose half-width is the visible half-width;
+/// and that cross-section's ends are inside the image by the margin.
+pub fn clipped_at_ends(last: &Detection, alpha_deg: f64, size: [f64; 2]) -> bool {
+    let b = last.box_norm;
+    let px: Vec<[f64; 2]> = match last.contour_norm.as_ref() {
+        Some(Ok(c)) if c.len() >= 3 => c.iter().map(|p| [p[0] * size[0], p[1] * size[1]]).collect(),
+        _ => [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]].iter().map(|p| [p[0] * size[0], p[1] * size[1]]).collect(),
+    };
+    if !alpha_deg.is_finite() || px.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { return false; }
+    let c = [(b[0] + b[2]) / 2.0 * size[0], (b[1] + b[3]) / 2.0 * size[1]];
+    let (sn, cs) = alpha_deg.to_radians().sin_cos();
+    let st: Vec<[f64; 2]> = px.iter().map(|p| {
+        let d = [p[0] - c[0], p[1] - c[1]];
+        [d[0] * cs + d[1] * sn, -d[0] * sn + d[1] * cs]
+    }).collect();
+    let ext = |i: usize| st.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q[i]), hi.max(q[i])));
+    let ((a_lo, a_hi), (n_lo, n_hi)) = (ext(0), ext(1));
+    let (along, across) = (a_hi - a_lo, n_hi - n_lo);
+    if !(across > 0.0) || along / across < END_CLIP_MIN_ASPECT { return false; }
+    let half = across / 2.0;
+    let m = super::gate::BORDER_MARGIN_PX;
+    let sides: Vec<u8> = px.iter().map(|p| super::gate::border_sides(*p, size)).collect();
+    for i in 0..st.len() {
+        let j = (i + 1) % st.len();
+        if sides[i] != 0 && st[i][0].abs() <= half { return false; }
+        if sides[i] & sides[j] != 0 {
+            let (lo, hi) = (st[i][0].min(st[j][0]), st[i][0].max(st[j][0]));
+            if lo <= half && hi >= -half { return false; }
+        }
+    }
+    // the cross-section through the centre, across the long axis, must end inside the image
+    let inside = |q: [f64; 2]| q[0] >= m && q[1] >= m && q[0] <= size[0] - m && q[1] <= size[1] - m;
+    let n = [-sn, cs];
+    inside([c[0] + n[0] * n_lo, c[1] + n[1] * n_lo]) && inside([c[0] + n[0] * n_hi, c[1] + n[1] * n_hi])
 }
 
 /// Lateral probe outcome: a height estimate (or why it is unreliable), or why the up probe runs instead.
