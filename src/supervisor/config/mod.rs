@@ -94,7 +94,6 @@ impl SupervisorInner {
         self.tracking.invalidate();
         if changed {
             self.calibration_revision += 1;
-            self.advance_model_generation();
             self.refresh_effective_floor();
         }
         if let Some(d) = self.driver.as_mut() {

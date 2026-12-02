@@ -177,7 +177,7 @@ impl SupervisorInner {
                 );
             }
             self.stop_motion();
-            self.servo_target = None;
+            self.discard_servo_target();
             self.servo_stream_active = false;
             self.drop_macro_run("failed", Some("INTERNAL_FAULT"));
             #[cfg(feature = "policy-runtime")]

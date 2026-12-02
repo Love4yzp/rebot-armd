@@ -414,3 +414,27 @@ fn worker_thread_is_named_sched_other_stoppable_and_cheap() {
     assert_eq!(workers().len(), before, "worker joined on stop");
     rig.kin.stop_worker();
 }
+
+#[test]
+fn hashing_and_token_checks_do_not_wait_for_worker_locks() {
+    let rig = Rig::new();
+    let cfg = rig.cfgs.latest().unwrap();
+    rig.check();
+    let kin = Arc::clone(&rig.kin);
+    let hash = kin.active_kin_hash();
+    let build = kin.build.lock().unwrap();
+    let model = kin.current.write().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = Arc::clone(&kin);
+    let read = std::thread::spawn(move || {
+        let calculated = reader.content_hash(&cfg, 0.02f64.to_bits());
+        let token = reader.rev_for(calculated).unwrap();
+        let wire = serde_json::Value::String(token.as_str().into());
+        tx.send((calculated, reader.servo_kin_hash(Some(&wire)))).unwrap();
+    });
+    let observed = rx.recv_timeout(Duration::from_secs(2));
+    drop(model);
+    drop(build);
+    read.join().unwrap();
+    assert_eq!(observed.unwrap(), (hash, Ok(hash)));
+}

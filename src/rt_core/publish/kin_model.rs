@@ -112,9 +112,6 @@ impl KinModelHub {
         self.active_kin_hash.load(Ordering::Acquire)
     }
 
-    // Compatibility for the remaining model generation call sites during the migration.
-    pub(crate) fn advance(&self, _generation: u64) {}
-
     /// RT-safe. Record effective limits committed outside a config publication.
     pub fn request_limits_publication(&self, limits: &[[f32; 3]]) {
         for (target, limit) in self.limits_pub.chunks_exact(3).zip(limits) {

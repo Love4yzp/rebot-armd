@@ -1341,7 +1341,6 @@ async fn commit_software_zero_via_worker(
         }
         cfg.calibration_revision = act.calibration_revision;
         cfg.workspace_revision = act.workspace_revision;
-        cfg.model_generation = act.model_generation;
     };
     let commit_res = match held_reservation {
         Some(res) => {
@@ -2251,10 +2250,10 @@ pub(crate) async fn run_motor_executor_with_guard(
                                     )
                                     .await
                                 {
-                                    Ok(ConfigReply::IntermediateCalibrationCommitted(Ok((new_r, new_rev, new_gen)))) => {
+                                    Ok(ConfigReply::IntermediateCalibrationCommitted(Ok((new_r, new_rev)))) => {
                                         sup_w.published_config_hub().update(|cfg| {
                                             cfg.calibration = pub_c;
-                                            cfg.calibration_revision = new_rev; cfg.model_generation = new_gen;
+                                            cfg.calibration_revision = new_rev;
                                         });
                                         if let Some(cfg) = sup_w.published_config_hub().latest() {
                                             sup_w.hub().update_service_identity_from_config(&cfg);

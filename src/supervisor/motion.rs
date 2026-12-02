@@ -498,7 +498,7 @@ impl SupervisorInner {
                         self.pending_normal_unload = false;
                         self.unload_settle = None;
                         self.replace_active_trajectory(None);
-                        self.servo_target = None;
+                        self.discard_servo_target();
                     }
                     return;
                 }
@@ -649,7 +649,7 @@ impl SupervisorInner {
                     self.pending_normal_unload = false;
                     self.unload_settle = None;
                     self.replace_active_trajectory(None);
-                    self.servo_target = None;
+                    self.discard_servo_target();
                     return;
                 }
                 // Already cleanly disarmed (`!is_torqued && torque_intent == Off`): clean up motion state

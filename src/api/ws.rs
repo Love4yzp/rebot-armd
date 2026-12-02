@@ -2075,8 +2075,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             // dispatched strictly through `entry.handler` (single authority in `dispatch.rs`).
             let owner_mode = recv_supervisor.owner_mode();
             if owner_mode == crate::supervisor::OWNER_LEGACY
-                && entry.is_some_and(|e| e.executor_route == ExecutorWsRoute::Servo)
-                && value.get("model_rev").is_some()
+                && servo::has_legacy_model_rev(entry, &value)
             {
                 if !worker_writer.send_ordinary_control(json!({
                     "type": "servo_reject",

@@ -141,7 +141,7 @@ impl SupervisorInner {
             } else {
                 run.stop_reason = Some("SUPERSEDED".to_string());
                 if run.mode == crate::policy_runtime::PolicyMode::Live {
-                    self.servo_target = None;
+                    self.discard_servo_target();
                     self.servo_settled_ticks.fill(0);
                     self.servo_ws_min_depths = None;
                 }

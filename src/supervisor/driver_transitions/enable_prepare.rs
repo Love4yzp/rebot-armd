@@ -179,7 +179,7 @@ impl SupervisorInner {
             if self.driver.is_some() && self.driver_supports_nonblocking_mode_switch() {
                 self.mit.armed_ok = false;
                 self.active_trajectory = None;
-                self.servo_target = None;
+                self.discard_servo_target();
                 self.mit.revoke_pending = true;
                 return Err(SafetyError::ClearFaultRejected(
                     "MIT_HAND_BACK_REQUIRED: MIT tracking must hand back via PosVelHandback before rearm".into(),
@@ -191,7 +191,7 @@ impl SupervisorInner {
                 // hands back there (the tick); no motion starts meanwhile
                 if self.mit_active() {
                     self.active_trajectory = None;
-                    self.servo_target = None;
+                    self.discard_servo_target();
                     self.mit.revoke_pending = true;
                 }
                 return Err(SafetyError::ClearFaultRejected(e));

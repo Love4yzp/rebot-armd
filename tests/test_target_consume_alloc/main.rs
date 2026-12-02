@@ -996,3 +996,38 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
         Some("STOPPED")
     );
 }
+
+#[test]
+fn tagged_target_refusal_and_retained_fence_are_allocation_free() {
+    let (mut inner, gen) = supervisor();
+    inner.rt_executor_owned = true;
+    inner.bump_motion_config_revision();
+    let hash = inner.core.hub().kin_model().active_kin_hash();
+    assert_ne!(hash, 0);
+    let stamp = inner.current_admission_stamp();
+    let admitted = inner.check_admission(stamp).unwrap();
+    SupervisorInner::authorize_servo_stream(admitted, gen).unwrap();
+    let stream = inner.core.target_authority().stream.unwrap();
+    let base = inner.commanded_positions.clone();
+    let now = Instant::now();
+    let authority = Authority {
+        lease_generation: gen,
+        epoch: inner.safety.epoch_id(),
+        ..Authority::default()
+    };
+    let mut tagged = frame(&inner, stream, authority, 0, &base, 0.002, 1, now);
+    tagged.kin_hash = hash;
+    inner.consume_target(&tagged, &ctx(now)).unwrap();
+    assert!(inner.servo_target.is_some());
+
+    let (code, allocs, frees) = counted(|| {
+        inner.config.servo_max_lead_rad += 0.015625;
+        inner.bump_motion_config_revision();
+        CoreOps::fence_stale_model_target(&mut inner);
+        inner.consume_target(&tagged, &ctx(now)).unwrap_err().code
+    });
+    assert_eq!((allocs, frees), (0, 0));
+    assert_eq!(code, "MODEL_STALE");
+    assert!(inner.servo_target.is_none());
+    assert_eq!(inner.target_positions, inner.commanded_positions);
+}

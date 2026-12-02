@@ -52,7 +52,7 @@ impl SupervisorInner {
         if baseline_cmd == GripperBaselineCmd::Reset { self.reset_gripper_baseline(); }
         let learn = if baseline_cmd == GripperBaselineCmd::None { crate::motion::LearnMode::Opening } else { crate::motion::LearnMode::Calibration };
         let motion = motion.with_baseline(self.gripper_baseline_for_motion(), learn);
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_settled_ticks.fill(0);
         self.clear_servo_ws_min_depths_rt();
         let mut target = self.commanded_positions.clone();
@@ -124,7 +124,7 @@ impl SupervisorInner {
         )?.with_ceiling_torque_estimate(ceiling_est);
         let duration = motion.expected_duration();
         self.gripper_hold_vel_ceiling = Some(motion.wire_velocity_ceiling());
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_settled_ticks.fill(0);
         self.clear_servo_ws_min_depths_rt();
         let mut target = self.commanded_positions.clone();

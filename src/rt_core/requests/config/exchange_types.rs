@@ -348,8 +348,6 @@ pub struct ConfigActivated {
     pub limit_max: [f32; crate::rt_core::mailbox::MAX_DOF],
     pub limit_vel: [f32; crate::rt_core::mailbox::MAX_DOF],
     pub limit_len: usize,
-    /// Owner jog model generation after the activation.
-    pub model_generation: u64,
 }
 
 impl ConfigActivated {
@@ -390,7 +388,6 @@ impl ConfigActivated {
             limit_max,
             limit_vel,
             limit_len,
-            model_generation: core.model_generation,
         }
     }
 }
@@ -595,7 +592,7 @@ pub enum ConfigReply {
     ModeSwitchCancelled(Option<crate::motor_mode::ModeSwitchSnapshot>),
     ModeSwitchCleared(bool),
     /// Reservation, calibration revision and model generation after the commit.
-    IntermediateCalibrationCommitted(Result<(Reservation, u64, u64), ConfigError>),
+    IntermediateCalibrationCommitted(Result<(Reservation, u64), ConfigError>),
     OperatorAuthEnforced(bool),
 }
 

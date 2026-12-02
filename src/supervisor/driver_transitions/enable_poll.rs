@@ -865,7 +865,7 @@ impl SupervisorInner {
         self.clear_unload_settle();
         self.watchdog_park = None;
         self.watchdog_park_pending = None;
-        self.servo_target = None;
+        self.discard_servo_target();
         self.servo_stream_active = false;
         self.clear_servo_ws_min_depths_rt();
         self.gripper_hold_vel_ceiling = None;

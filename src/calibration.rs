@@ -2939,7 +2939,7 @@ async fn run_executor_calibration_txn(
                 }
             }
             cfg.calibration_revision = act.calibration_revision;
-            cfg.workspace_revision = act.workspace_revision; cfg.model_generation = act.model_generation;
+            cfg.workspace_revision = act.workspace_revision;
         },
     )
     .await;

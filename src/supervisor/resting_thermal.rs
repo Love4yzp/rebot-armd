@@ -486,28 +486,14 @@ impl SupervisorInner {
     }
 
     pub fn bump_motion_config_revision(&mut self) {
-        self.invalidate_changed_motor_settings_targets();
-        self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
-        self.advance_model_generation();
+        self.bump_motion_config_revision_only();
         self.recompute_active_kin_hash();
     }
 
-    /// Bumps the motion config revision without a kinematic change (the jog model token stays).
-    pub fn bump_motion_config_revision_same_model(&mut self) {
+    /// The caller either kept kinematic content unchanged or will publish the final swap.
+    pub(crate) fn bump_motion_config_revision_only(&mut self) {
         self.invalidate_changed_motor_settings_targets();
         self.motion_config_revision = self.motion_config_revision.wrapping_add(1).max(1);
-    }
-
-    /// (a) of `KinModelHub`: THE one function for a kinematics-relevant change. In the same
-    /// operation it advances the owner's jog model generation and sets the exposed token to
-    /// pending (RT-safe: one atomic store); only the build worker exposes a token again. Every
-    /// activation that can change the kinematic model, limits, tool, workspace, calibration or
-    /// joint zero calls it (a conservative superset of the snapshot's inputs); nothing else
-    /// writes `model_generation`.
-    pub(crate) fn advance_model_generation(&mut self) {
-        // 24 bits, the width the exposed-token atomic carries (KinModelHub)
-        self.model_generation = self.model_generation % 0x00ff_ffff + 1;
-        self.core.hub().kin_model().advance(self.model_generation);
     }
 
     pub(crate) fn recompute_active_kin_hash(&mut self) {

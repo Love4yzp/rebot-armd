@@ -13,7 +13,7 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
     let a = r.fx.core.active_kin_hash;
     let a_frame = TargetFrame { kin_hash: a, ..r.raw_frame(stream, r.authority(), 0.002) };
 
-    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.config.servo_max_lead_rad += 0.015625;
     r.fx.core.bump_motion_config_revision();
     let b = r.fx.core.active_kin_hash;
     assert_ne!(a, b);
@@ -23,7 +23,7 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
     assert_eq!(r.consume(&b_frame), Ok(()));
     assert!(close(r.target0(), q0 + 0.002));
 
-    r.fx.core.config.tcp_offset[0] -= 0.001;
+    r.fx.core.config.servo_max_lead_rad -= 0.015625;
     r.fx.core.bump_motion_config_revision();
     assert_eq!(r.fx.core.active_kin_hash, a);
     r.fx.step();
@@ -46,7 +46,7 @@ fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
 
     let plain = TargetFrame { kin_hash: 0, ..tagged };
     assert_eq!(r.consume(&plain), Ok(()));
-    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.config.servo_max_lead_rad += 0.015625;
     r.fx.core.bump_motion_config_revision();
     r.fx.core.fence_stale_model_target();
     assert!(r.target0().is_some(), "the released target's tag fenced a new plain target");
@@ -100,7 +100,7 @@ fn a_model_fence_drops_a_force_capped_gripper_close_before_intake_and_output() {
     assert!(r.fx.core.gripper_stream_target.is_some());
     assert_ne!(r.fx.core.target_positions[g_idx], jaw);
 
-    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.config.servo_max_lead_rad += 0.015625;
     r.fx.core.bump_motion_config_revision();
     let msg = ServoMessage {
         sequence_id: Some(1),

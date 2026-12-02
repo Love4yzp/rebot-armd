@@ -683,20 +683,3 @@ impl SupervisorInner {
     }
 
 }
-
-impl SupervisorInner {
-    pub(crate) fn stale_jog_hash(&self, kin_hash: u64) -> bool {
-        kin_hash != 0 && (!self.rt_executor_owned || kin_hash != self.active_kin_hash)
-    }
-
-    /// Release stale arm and gripper intent before intake or either output stage reads it.
-    pub(crate) fn fence_stale_model_target(&mut self) {
-        if !self.stale_jog_hash(self.servo_target_kin_hash) {
-            return;
-        }
-        self.release_servo_target();
-        let n = self.target_positions.len().min(self.commanded_positions.len());
-        self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
-        self.servo_settled_ticks.fill(0);
-    }
-}

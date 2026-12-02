@@ -567,8 +567,6 @@ fn swap_config_candidate_in_place(
     candidate: ConfigCandidate,
     retired: &mut ConfigRetiredPayloads,
 ) {
-    // Every activation (commit or FinishReconcile) advances the jog model generation.
-    core.advance_model_generation();
     match candidate {
         ConfigCandidate::Keepout {
             profile_boxes,

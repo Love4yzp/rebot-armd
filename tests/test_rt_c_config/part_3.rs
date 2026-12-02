@@ -975,6 +975,21 @@ async fn legacy_zero_and_staged_pose_write_are_mutually_exclusive_and_stale_mark
 // 16. Round 4 M1 — Bounded post-rename reconciliation retry + non-recoverable fault
 // ============================================================================
 
+async fn wait_for_reconcile_jog_token(rig: &Rig, want: Option<&str>) -> HolderLabel {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(rev) = rig.sup.hub().latest().and_then(|s| s.obs.model_rev) {
+                if want.is_none_or(|expected| rev.as_str() == expected) {
+                    return rev;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the observation never published the expected jog token")
+}
+
 async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     use std::sync::atomic::AtomicU32;
 
@@ -983,6 +998,16 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     let rig = Rig::new(owner, |_| {}).await;
     let _detached = if owner == RtOwner::Executor {
         Some(rig.sup.inner().write().await)
+    } else {
+        None
+    };
+    let kin = rig.sup.hub().kin_model();
+    let jog_before = if owner == RtOwner::Executor {
+        let token = wait_for_reconcile_jog_token(&rig, None).await;
+        let hash = kin.active_kin_hash();
+        assert_ne!(hash, 0);
+        assert_eq!(token.as_str(), format!("{hash:016x}"));
+        Some((token, hash))
     } else {
         None
     };
@@ -1004,11 +1029,11 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     });
 
     let pub0 = rig.sup.published_config().await.unwrap();
-    let kin = std::sync::Arc::clone(rig.sup.hub().kin_model());
+    let runtime_box = make_box("transient_reconciled_box", 0.35);
     let (plan, pb, rb, eb) = keepout_plan(
         &rig,
         &pub0,
-        vec![make_box("transient_reconciled_box", 0.35)],
+        vec![runtime_box.clone()],
         pub0.keepout.revision,
         10,
         rig.lease_gen,
@@ -1042,8 +1067,9 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     );
     let pub_during = rig.sup.published_config().await.unwrap();
     assert_eq!(pub_during.keepout.revision, 1, "old policy must stay active before dir fsync succeeds");
-    // the jog model generation before the reconciled activation (wasm-jog-spec 2)
-    let gen_before_reconcile = kin.owner_generation();
+    if let Some((_, hash)) = jog_before {
+        assert_eq!(kin.active_kin_hash(), hash, "reconciling changed the active model");
+    }
 
     // Wait for bounded retry #3 (4th total dir-fsync call) to succeed and lift the inhibit.
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1065,25 +1091,30 @@ async fn run_reconciling_bounded_retry_and_fault_test(owner: RtOwner) {
     );
     let pub_after = rig.sup.published_config().await.unwrap();
     assert_eq!(pub_after.keepout.revision, 2, "reconciled keepout revision must activate");
-    // FinishReconcile activated the candidate: the owner generation advanced, so a frame
-    // tagged with the pre-reconcile generation is MODEL_STALE at consumption
-    assert!(
-        kin.owner_generation() > gen_before_reconcile,
-        "reconciled activation kept jog model generation {gen_before_reconcile}"
-    );
-    assert_eq!(pub_after.model_generation, kin.owner_generation(), "published config carries the owner generation");
-    let stale = format!("{:016x}-{gen_before_reconcile}-00000000", armd::rt_core::broker::BootId::process().0);
-    assert_eq!(kin.servo_model_generation(Some(&serde_json::json!(stale))), Err("model_stale"));
-    assert!(
-        pub_after
-            .keepout
-            .runtime_boxes
-            .iter()
-            .any(|b| b.name == "transient_reconciled_box"),
-        "reconciled keepout box must be published"
-    );
+    assert_eq!(pub_after.keepout.runtime_boxes.as_slice(), std::slice::from_ref(&runtime_box));
+    if let Some((token, hash)) = jog_before {
+        let active = kin.active_kin_hash();
+        assert_ne!(active, 0);
+        assert_ne!(active, hash, "FinishReconcile kept the previous active model");
+        assert_eq!(kin.servo_kin_hash(Some(&json!(token.as_str()))), Err("model_stale"));
+
+        let expected = format!("{active:016x}");
+        let observation_token = wait_for_reconcile_jog_token(&rig, Some(&expected)).await;
+        assert_eq!(kin.servo_kin_hash(Some(&json!(observation_token.as_str()))), Ok(active));
+        let model = rig.sup.kin_model().expect("observed token must have a published model");
+        assert_eq!(model.model_rev, observation_token.as_str());
+        let mut effective_boxes = pub0.profile_keepout();
+        effective_boxes.push(runtime_box);
+        assert_eq!(model.snapshot.keepout, effective_boxes);
+        assert_eq!(
+            model.snapshot.workspace.as_ref().unwrap().keepout_boxes,
+            effective_boxes
+        );
+    }
     let obs_ok = if owner == RtOwner::Legacy {
-        rig.sup.get_observation().await
+        let observation = rig.sup.get_observation().await;
+        assert!(observation.model_rev.is_none());
+        observation
     } else {
         rig.sup.hub().latest().unwrap().obs.clone()
     };

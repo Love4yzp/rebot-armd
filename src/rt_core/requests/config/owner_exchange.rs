@@ -265,12 +265,11 @@ pub fn handle_config_exchange(
                     ex.retired.string_a = Some(std::mem::replace(&mut core.calibration_digest, d));
                 }
                 core.calibration_revision = next_rev;
-                core.advance_model_generation();
                 core.recompute_active_kin_hash();
                 if !core.rt_executor_owned {
                     core.refresh_schema_cache();
                 }
-                Ok((reservation, next_rev, core.model_generation))
+                Ok((reservation, next_rev))
             })();
             if res.is_err() {
                 ex.retired.calibration_file = cal_slot;

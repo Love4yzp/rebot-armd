@@ -241,10 +241,6 @@ pub struct SupervisorInner {
     pub(crate) servo_target_spare: Vec<f32>,
     /// Kinematic hash of the retained servo target (0: untagged).
     pub(crate) servo_target_kin_hash: u64,
-    /// Jog model generation of the configuration in force (wasm-jog-spec 2): advanced in the
-    /// operation that activates a model-affecting change; servo frames and retained targets of
-    /// another generation are refused / released. Mirrored to `KinModelHub` for off-RT readers.
-    pub(crate) model_generation: u64,
     /// Hash of the final owner-local jog model, checked at target intake and before output.
     pub(crate) active_kin_hash: u64,
     /// Last selected driver served period (f64 bits, 0 before the first release).

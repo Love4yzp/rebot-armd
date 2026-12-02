@@ -181,8 +181,6 @@ pub struct PublishedConfig {
     pub floor_source: &'static str,
     pub workspace_revision: u64,
     pub joint_zero_offsets: Vec<f32>,
-    /// Owner jog model generation the config was activated with.
-    pub model_generation: u64,
     pub zero_convention: crate::joint_zero::ZeroConvention,
     pub feetech_qualification: bool,
     pub operator_auth_enforced: bool,
@@ -1035,6 +1033,10 @@ pub(crate) use authority::{check_config_authority, check_config_authority_inner}
 include!("config/exchange_types.rs");
 include!("config/owner_exchange.rs");
 include!("config/owner_activation.rs");
+
+#[cfg(test)]
+#[path = "config/owner_kin_hash_tests.rs"]
+mod owner_kin_hash_tests;
 include!("config/commit_types.rs");
 include!("config/commit_pipeline.rs");
 include!("config/commit_backend.rs");

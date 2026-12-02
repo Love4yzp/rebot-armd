@@ -471,7 +471,7 @@ impl SupervisorInner {
             self.core.hub().kin_model().request_limits_publication(&lim[..n]);
             self.bump_motion_config_revision();
         } else {
-            self.bump_motion_config_revision_same_model();
+            self.bump_motion_config_revision_only();
         }
     }
 
@@ -555,7 +555,7 @@ impl SupervisorInner {
             Ok(cand) => {
                 self.install_driver_limits_bounded(&cand);
                 // The enclosing joint-zero activation publishes the final config after all swaps.
-                self.bump_motion_config_revision_same_model();
+                self.bump_motion_config_revision_only();
                 None
             }
             Err(err) => Some(err),

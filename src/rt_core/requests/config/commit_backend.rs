@@ -561,7 +561,6 @@ where
             .expect("update_published called once");
         self.sup.published_config_hub().update(|cfg| {
             cfg.workspace_revision = activated.workspace_revision;
-            cfg.model_generation = activated.model_generation;
             for i in 0..activated.limit_len.min(cfg.config.limits.len()) {
                 cfg.config.limits[i].min_position = activated.limit_min[i];
                 cfg.config.limits[i].max_position = activated.limit_max[i];
@@ -1091,7 +1090,6 @@ fn spawn_config_reconcile_retry<FAuth, FPub>(
                     if let Some(update_pub) = update_pub_opt.take() {
                         sup.published_config_hub().update(|cfg| {
                             cfg.workspace_revision = activated.workspace_revision;
-                            cfg.model_generation = activated.model_generation;
                             for i in 0..activated.limit_len.min(cfg.config.limits.len()) {
                                 cfg.config.limits[i].min_position = activated.limit_min[i];
                                 cfg.config.limits[i].max_position = activated.limit_max[i];

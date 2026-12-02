@@ -49,6 +49,12 @@ pub(super) const ENTRIES: &[DispatchEntry] = &[
     },
 ];
 
+/// Legacy has no authority to use a WASM jog model. Handle this before owner dispatch.
+pub(super) fn has_legacy_model_rev(entry: Option<&DispatchEntry>, value: &Value) -> bool {
+    entry.is_some_and(|e| e.executor_route == ExecutorWsRoute::Servo)
+        && value.get("model_rev").is_some()
+}
+
 fn dispatch_servo_frame(ctx: &mut OwnerDispatchCtx<'_>) -> Option<OwnerReply> {
     handle_servo_frame(ctx.inner, ctx.stamp, ctx.value, ctx.epoch, ctx.last_sequence)
 }
@@ -579,5 +585,25 @@ pub(super) async fn handle_executor_ws_servo(
             }
         };
         Some(Some(reply))
+    }
+}
+
+#[cfg(test)]
+mod legacy_model_rev_tests {
+    use super::*;
+
+    #[test]
+    fn every_legacy_servo_route_rejects_presence_of_the_token() {
+        for mut frame in [
+            json!({"type": "servo", "positions": []}),
+            json!({"type": "cartesian_joint_stream", "positions": []}),
+            json!({"positions": []}),
+            json!({"type": "command", "path": "/api/v1/motion/servo", "body": {"targets": []}}),
+        ] {
+            let (_, entry) = super::super::dispatch::classify(&frame);
+            assert!(!has_legacy_model_rev(entry, &frame));
+            frame["model_rev"] = Value::Null;
+            assert!(has_legacy_model_rev(entry, &frame));
+        }
     }
 }
