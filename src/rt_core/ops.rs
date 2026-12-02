@@ -940,6 +940,9 @@ pub trait CoreOps {
         poll.budget_exhausted |= budget.rx_exhausted();
         poll
     }
+    /// Release stale retained jog intent before target intake reads the previous command.
+    fn fence_stale_model_target(&mut self) {}
+
     /// One release of the control tick (`generation`: the publication's lock generation).
     fn advance(&mut self, dt: f64, generation: u64);
     /// Advances control output for `dt` seconds and returns the observation timestamp for
@@ -1894,6 +1897,10 @@ impl CoreOps for SupervisorInner {
         }
     }
 
+    fn fence_stale_model_target(&mut self) {
+        SupervisorInner::fence_stale_model_target(self);
+    }
+
     fn advance(&mut self, dt: f64, generation: u64) {
         drop(self.tick_publish(dt, generation, false));
     }
@@ -1930,7 +1937,7 @@ impl CoreOps for SupervisorInner {
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> f64 {
         let before = self.sync_driver_budget_before(budget);
-        let ts = self.tick_control_with_clock(dt, now_fn, budget.deadline());
+        let ts = self.tick_control_after_target_intake(dt, now_fn, budget.deadline());
         self.charge_driver_budget_after(budget, before, 0, false, 0);
         ts
     }
@@ -2837,6 +2844,7 @@ impl ReleaseEngine {
         //    Defer reporting `TargetOutcome` until Step 7 (strictly AFTER Step 6 `core.publish`)
         //    so off-thread command waiters always observe the post-motion published snapshot.
         let ctx = self.checkpoint(core, Checkpoint::BeforeTarget, &mut now_fn, &mut report);
+        core.fence_stale_model_target();
         let mut deferred_target_outcome: Option<TargetOutcome> = None;
         if let Some((f, validity)) = self.targets.take_with_validity() {
             let cur_refusal_gen = self.targets.policy_refusal_gen();

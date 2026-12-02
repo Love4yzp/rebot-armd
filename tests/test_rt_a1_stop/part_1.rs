@@ -86,7 +86,7 @@ fn fill_ordinary_queues(
     let tseq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let frame = TargetFrame {
         arm: ArmId::LOCAL, boot, stream: StreamId(1), seq: tseq, authority: auth, policy_generation: 0,
-        input_at: Instant::now(), vision_at: None, vision_frame_id: None, deadline: dl, dof, q, replaceable: true, model_generation: 0,
+        input_at: Instant::now(), vision_at: None, vision_frame_id: None, deadline: dl, dof, q, replaceable: true, kin_hash: 0,
     };
     let sub = handle.target_writer().lock().unwrap().submit(frame);
     assert!(matches!(sub, Submitted::Accepted | Submitted::Coalesced { .. }), "target submit failed: {sub:?}");

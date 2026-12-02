@@ -685,21 +685,18 @@ impl SupervisorInner {
 }
 
 impl SupervisorInner {
-    /// The jog model fence, once per tick before any stage reads the servo target: a target
-    /// (arm and gripper) computed with another model generation than the one in force is
-    /// released, the gripper stream target and its contact regulation dropped, so the jaw
-    /// holds its current command and no stale close can latch a hold. RT-safe.
+    pub(crate) fn stale_jog_hash(&self, kin_hash: u64) -> bool {
+        kin_hash != 0 && (!self.rt_executor_owned || kin_hash != self.active_kin_hash)
+    }
+
+    /// Release stale arm and gripper intent before intake or either output stage reads it.
     pub(crate) fn fence_stale_model_target(&mut self) {
-        if self.servo_target_model_gen == 0 || self.servo_target_model_gen == self.model_generation {
+        if !self.stale_jog_hash(self.servo_target_kin_hash) {
             return;
         }
-        self.servo_target_model_gen = 0;
         self.release_servo_target();
-        // intake copied the stale frame into target_positions; the stages read the command
         let n = self.target_positions.len().min(self.commanded_positions.len());
         self.target_positions[..n].copy_from_slice(&self.commanded_positions[..n]);
         self.servo_settled_ticks.fill(0);
-        self.gripper_stream_target = None;
-        self.gripper_stream_contact = None;
     }
 }

@@ -24,6 +24,12 @@ pub(super) fn set_vec(dst: &mut Option<Vec<f32>>, src: &[f32]) {
 impl SupervisorInner {
     /// Clears the servo target, keeping its buffer for the next one (no free).
     pub(crate) fn release_servo_target(&mut self) {
+        if std::mem::take(&mut self.servo_target_kin_hash) != 0 {
+            self.gripper_stream_target = None;
+            self.gripper_stream_contact = None;
+            self.gripper_stream_contact_detector.reset();
+            self.gripper_cap_ramp = None;
+        }
         if let Some(v) = self.servo_target.take() {
             self.bump_motion_generation();
             // the spare is empty (capacity 0) while a target holds the buffer: nothing is freed
@@ -34,6 +40,7 @@ impl SupervisorInner {
     /// Sets the servo target, in the existing or the spare buffer (no allocation while one
     /// has the capacity).
     pub(super) fn set_servo_target(&mut self, src: &[f32]) {
+        self.servo_target_kin_hash = 0;
         if self.servo_target.is_none() {
             self.bump_motion_generation();
             let mut v = std::mem::take(&mut self.servo_target_spare);

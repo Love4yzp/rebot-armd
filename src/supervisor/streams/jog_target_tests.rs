@@ -1,0 +1,124 @@
+fn jog_rig() -> Rig {
+    let mut r = rig();
+    r.fx.core.rt_executor_owned = true;
+    r.fx.core.recompute_active_kin_hash();
+    r
+}
+
+#[test]
+fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_target() {
+    let mut r = jog_rig();
+    let q0 = r.fx.core.commanded_positions[0];
+    let stream = servo_stream(r.gen);
+    let a = r.fx.core.active_kin_hash;
+    let a_frame = TargetFrame { kin_hash: a, ..r.raw_frame(stream, r.authority(), 0.002) };
+
+    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.bump_motion_config_revision();
+    let b = r.fx.core.active_kin_hash;
+    assert_ne!(a, b);
+    assert_eq!(r.consume(&a_frame), Err("MODEL_STALE"));
+    assert!(r.target0().is_none());
+    let b_frame = TargetFrame { kin_hash: b, ..a_frame };
+    assert_eq!(r.consume(&b_frame), Ok(()));
+    assert!(close(r.target0(), q0 + 0.002));
+
+    r.fx.core.config.tcp_offset[0] -= 0.001;
+    r.fx.core.bump_motion_config_revision();
+    assert_eq!(r.fx.core.active_kin_hash, a);
+    r.fx.step();
+    assert!(r.target0().is_none(), "B's retained target survived the return to A");
+    assert_eq!(r.consume(&b_frame), Err("MODEL_STALE"));
+    assert_eq!(r.consume(&a_frame), Ok(()));
+}
+
+#[test]
+fn equal_hash_needs_rt_owner_and_releasing_clears_the_tag() {
+    let mut r = jog_rig();
+    let stream = servo_stream(r.gen);
+    let a = r.fx.core.active_kin_hash;
+    let tagged = TargetFrame { kin_hash: a, ..r.raw_frame(stream, r.authority(), 0.002) };
+    assert_eq!(r.consume(&tagged), Ok(()));
+    assert_eq!(r.fx.core.servo_target_kin_hash, a);
+    r.fx.core.release_servo_target();
+    assert_eq!(r.fx.core.servo_target_kin_hash, 0);
+    assert!(r.fx.core.gripper_stream_target.is_none());
+
+    let plain = TargetFrame { kin_hash: 0, ..tagged };
+    assert_eq!(r.consume(&plain), Ok(()));
+    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.bump_motion_config_revision();
+    r.fx.core.fence_stale_model_target();
+    assert!(r.target0().is_some(), "the released target's tag fenced a new plain target");
+
+    let current = TargetFrame { kin_hash: r.fx.core.active_kin_hash, ..tagged };
+    assert_eq!(r.consume(&current), Ok(()));
+    r.fx.core.rt_executor_owned = false;
+    assert_eq!(r.consume(&current), Err("MODEL_STALE"));
+    r.fx.core.fence_stale_model_target();
+    assert!(r.target0().is_none(), "legacy owner kept a tagged target of equal content");
+}
+
+#[test]
+fn a_served_period_change_fences_the_retained_and_queued_targets_before_intake() {
+    let mut r = jog_rig();
+    r.fx.core.update_jog_served_period(true);
+    let old = r.fx.core.active_kin_hash;
+    let stream = servo_stream(r.gen);
+    let tagged = TargetFrame { kin_hash: old, ..r.raw_frame(stream, r.authority(), 0.002) };
+    assert_eq!(r.consume(&tagged), Ok(()));
+
+    let positions = r.pose(0.003);
+    let msg = ServoMessage {
+        sequence_id: Some(1),
+        positions: &positions,
+        authority: r.authority(),
+        received_at: r.fx.now(),
+        calibration_busy: false,
+        kin_hash: old,
+    };
+    assert!(r.port.submit_servo(&mut r.stream, &msg).is_none());
+    // The mock driver has no Feetech schedule, so Step 2 selects the 20 ms period.
+    let (refusal, _) = r.step_reply();
+    assert_eq!(refusal.unwrap().code, "MODEL_STALE");
+    assert_ne!(r.fx.core.active_kin_hash, old);
+    assert!(r.target0().is_none());
+}
+
+#[test]
+fn a_model_fence_drops_a_force_capped_gripper_close_before_intake_and_output() {
+    let mut r = jog_rig();
+    let core = &mut r.fx.core;
+    let g_idx = core.config.gripper_index().expect("B601-DM has a gripper");
+    core.config.gripper_policy.as_mut().unwrap().max_close_torque_nm = Some(0.5);
+    let old = core.active_kin_hash;
+    let stream = servo_stream(r.gen);
+    let mut tagged = TargetFrame { kin_hash: old, ..r.raw_frame(stream, r.authority(), 0.0) };
+    let jaw = r.fx.core.commanded_positions[g_idx];
+    tagged.q[g_idx] = jaw - 0.2;
+    assert_eq!(r.consume(&tagged), Ok(()));
+    assert!(r.fx.core.gripper_stream_target.is_some());
+    assert_ne!(r.fx.core.target_positions[g_idx], jaw);
+
+    r.fx.core.config.tcp_offset[0] += 0.001;
+    r.fx.core.bump_motion_config_revision();
+    let msg = ServoMessage {
+        sequence_id: Some(1),
+        positions: tagged.positions(),
+        authority: r.authority(),
+        received_at: r.fx.now(),
+        calibration_busy: false,
+        kin_hash: old,
+    };
+    assert!(r.port.submit_servo(&mut r.stream, &msg).is_none());
+    let (refusal, _) = r.step_reply();
+    assert_eq!(refusal.unwrap().code, "MODEL_STALE");
+    for _ in 0..5 {
+        r.fx.step();
+    }
+    assert!(r.target0().is_none());
+    assert!(r.fx.core.gripper_stream_target.is_none());
+    assert_eq!(r.fx.core.target_positions[g_idx], jaw);
+    assert_eq!(r.fx.core.commanded_positions[g_idx], jaw);
+    assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none());
+}

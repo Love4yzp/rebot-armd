@@ -62,7 +62,7 @@ impl Rig {
 
     fn servo(&mut self, seq: Option<u64>, dq: f32) -> Option<Value> {
         let q = self.pose(dq);
-        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false , model_generation: 0};
+        let msg = ServoMessage { sequence_id: seq, positions: &q, authority: self.authority(), received_at: self.fx.now(), calibration_busy: false , kin_hash: 0};
         self.port.submit_servo(&mut self.stream, &msg)
     }
 
@@ -91,7 +91,7 @@ impl Rig {
         let pose = self.pose(dq);
         q[..pose.len()].copy_from_slice(&pose);
         TargetFrame { arm: ArmId::LOCAL, boot: BOOT, stream, seq: 1, authority, policy_generation: 0, input_at: self.fx.now(),
-            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true , model_generation: 0}
+            vision_at: None, vision_frame_id: None, deadline: self.fx.now() + Duration::from_secs(1), dof: pose.len() as u8, q, replaceable: true , kin_hash: 0}
     }
 
     fn consume(&mut self, f: &TargetFrame) -> Result<(), &'static str> {
@@ -459,7 +459,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false, model_generation: 0,
+        calibration_busy: false, kin_hash: 0,
     };
     assert_eq!(r.port.submit_servo(&mut r.stream, &msg1), None);
     assert_eq!(r.fx.step().target, Some((1, Ok(()))));
@@ -474,7 +474,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
         positions: &q,
         authority: auth1,
         received_at: r.fx.now(),
-        calibration_busy: false, model_generation: 0,
+        calibration_busy: false, kin_hash: 0,
     };
     let reject = r.port.submit_servo(&mut r.stream, &late).expect("late submission must be refused");
     assert_eq!(reject["type"], json!("lease_lost"));
@@ -497,7 +497,7 @@ fn close_servo_rejects_late_submissions_and_reclaims_stream_slots() {
             positions: &q,
             authority: auth,
             received_at: r.fx.now(),
-            calibration_busy: false, model_generation: 0,
+            calibration_busy: false, kin_hash: 0,
         };
         assert_eq!(
             r.port.submit_servo(&mut s, &msg),
@@ -579,7 +579,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false, model_generation: 0,
+        calibration_busy: false, kin_hash: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg1), None);
     // Advance past lease timeout (250 ms > 200 ms lease_timeout), keeping deadline > now by using a
@@ -591,7 +591,7 @@ fn lease_commit_authorizes_servo_stream_expiry_revokes_before_target_and_clear_f
         positions: &q,
         authority: auth1,
         received_at: fx.now(),
-        calibration_busy: false, model_generation: 0,
+        calibration_busy: false, kin_hash: 0,
     };
     assert_eq!(port.submit_servo(&mut s1, &msg2), None);
     fx.clock().advance(Duration::from_millis(110));
@@ -765,7 +765,7 @@ fn expired_lease_during_pending_torque_enable_preserves_step2_timing_and_revokes
                 positions: &q,
                 authority: auth1,
                 received_at: fx.now(),
-                calibration_busy: false, model_generation: 0,
+                calibration_busy: false, kin_hash: 0,
             }
         ),
         None
@@ -1981,68 +1981,4 @@ mod pr_y_policy_unit_tests {
     }
 }
 
-#[test]
-fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_target() {
-    let mut r = rig();
-    let q0 = r.fx.core.commanded_positions[0];
-    let stream = servo_stream(r.gen);
-    let g = r.fx.core.model_generation;
-    // a generation the owner never had: stale
-    let f_old = TargetFrame { model_generation: g + 5, ..r.raw_frame(stream, r.authority(), 0.002) };
-    assert_eq!(r.consume(&f_old), Err("MODEL_STALE"));
-    assert!(r.target0().is_none());
-    // the owner's generation: installed
-    let f = TargetFrame { model_generation: g, ..r.raw_frame(stream, r.authority(), 0.002) };
-    assert_eq!(r.consume(&f), Ok(()));
-    assert!(close(r.target0(), q0 + 0.002));
-    // a model-affecting activation, its publication paused (no off-RT build ran): the frame
-    // is refused and the retained target released at the next reference step
-    r.fx.core.advance_model_generation();
-    assert_eq!(r.fx.core.core.hub().kin_model().owner_generation(), g + 1);
-    r.fx.step();
-    assert!(r.target0().is_none(), "target computed with model {g} kept after activation of {}", g + 1);
-    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
-    // frames without a model generation behave as before
-    let plain = r.raw_frame(stream, r.authority(), 0.001);
-    assert_eq!(r.consume(&plain), Ok(()));
-    r.fx.core.advance_model_generation();
-    r.fx.step();
-    assert!(r.target0().is_some(), "a target without a model generation is not fenced");
-}
-
-#[test]
-fn a_model_fence_also_drops_the_retained_gripper_target() {
-    let mut r = rig();
-    let g_idx = r.fx.core.config.gripper_index().expect("B601-DM has a gripper");
-    // a force cap: a stale close would latch a hold through the cap regulator
-    if let Some(p) = r.fx.core.config.gripper_policy.as_mut() {
-        p.max_close_torque_nm = Some(0.5);
-    }
-    let stream = servo_stream(r.gen);
-    let gen = r.fx.core.model_generation;
-    let mut f = TargetFrame { model_generation: gen, ..r.raw_frame(stream, r.authority(), 0.0) };
-    let jaw0 = r.fx.core.commanded_positions[g_idx];
-    f.q[g_idx] = jaw0 - 0.2; // the stream closes the jaw
-    assert_eq!(r.consume(&f), Ok(()));
-    assert!(r.fx.core.gripper_stream_target.is_some(), "the frame retained a gripper target");
-    // activation of a new model with publication paused, then the next tick
-    r.fx.core.advance_model_generation();
-    let jaw_before = r.fx.core.commanded_positions[g_idx];
-    assert_ne!(r.fx.core.target_positions[g_idx], jaw_before, "intake copied the stale close into target_positions");
-    // the fence as the tick runs it, before the gripper stage: what that stage then reads
-    r.fx.core.fence_stale_model_target();
-    assert_eq!(r.fx.core.target_positions[g_idx], jaw_before, "the gripper stage would read the stale close");
-    r.fx.step();
-    assert!(r.fx.core.gripper_stream_target.is_none(), "gripper target of model {gen} survived the fence");
-    assert!(r.target0().is_none());
-    assert_eq!(r.fx.core.commanded_positions[g_idx], jaw_before, "the fenced tick moved the jaw");
-    assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none(), "a stale close latched a hold");
-    // intake had copied the stale close into target_positions; the fence restores the command
-    assert_eq!(r.fx.core.target_positions[g_idx], r.fx.core.commanded_positions[g_idx], "stale gripper target kept for the force stage");
-    for _ in 0..5 {
-        r.fx.step();
-    }
-    assert_eq!(r.fx.core.commanded_positions[g_idx], jaw_before, "the jaw holds its command");
-    assert!(!r.fx.core.gripper_stalled && r.fx.core.gripper_motion_hold.is_none());
-    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
-}
+include!("jog_target_tests.rs");

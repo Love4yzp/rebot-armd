@@ -239,8 +239,8 @@ pub struct SupervisorInner {
     /// The buffer `servo_target` reuses while it is None (`release_servo_target`), so a
     /// stop and the next target neither free nor allocate it.
     pub(crate) servo_target_spare: Vec<f32>,
-    /// Jog model generation of the installed servo target (0: none); a model commit releases it.
-    pub(crate) servo_target_model_gen: u64,
+    /// Kinematic hash of the retained servo target (0: untagged).
+    pub(crate) servo_target_kin_hash: u64,
     /// Jog model generation of the configuration in force (wasm-jog-spec 2): advanced in the
     /// operation that activates a model-affecting change; servo frames and retained targets of
     /// another generation are refused / released. Mirrored to `KinModelHub` for off-RT readers.
@@ -948,6 +948,7 @@ impl SupervisorInner {
         dt: f64,
         release_deadline: Option<Instant>,
         now_fn: &mut dyn FnMut() -> Instant,
+        fenced_before_intake: bool,
     ) -> f64 {
         if release_deadline.is_some() {
             self.last_clock_now = Some(now_fn());
@@ -1447,8 +1448,9 @@ impl SupervisorInner {
         #[cfg(feature = "policy-runtime")]
         self.enforce_policy_deadline_and_auth_rt(now_fn());
 
-        // 0.0c Jog model fence: before the gripper and reference stages read the servo target
-        self.fence_stale_model_target();
+        if !fenced_before_intake {
+            self.fence_stale_model_target();
+        }
 
         // 0.1 Gripper stall protection state machine
         self.tick_gripper_stall(dt);

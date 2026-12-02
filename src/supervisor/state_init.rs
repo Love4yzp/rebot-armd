@@ -151,7 +151,7 @@ impl SupervisorInner {
             target_positions,
             servo_target: None,
             servo_target_spare: Vec::with_capacity(crate::rt_core::mailbox::MAX_DOF.max(dof)),
-            servo_target_model_gen: 0,
+            servo_target_kin_hash: 0,
             model_generation: 1,
             active_kin_hash: 0,
             jog_served_period_bits: 0,

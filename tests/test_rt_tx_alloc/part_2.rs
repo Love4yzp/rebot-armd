@@ -922,7 +922,7 @@ fn rt_r2_stale_j7_refusals_and_r1_epilogue_zero_alloc_and_zero_free() {
             deadline: now + Duration::from_secs(1),
             dof: 7,
             q: q_close,
-            replaceable: false, model_generation: 0,
+            replaceable: false, kin_hash: 0,
         };
 
         let (res, a_pol, f_pol) = counted(|| inner.consume_target_frame(&frame, &ctx));

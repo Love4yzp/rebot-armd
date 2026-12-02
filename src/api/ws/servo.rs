@@ -384,7 +384,7 @@ pub(super) async fn handle_executor_ws_servo(
     };
 
     // 4. Jog model token (wasm-jog-spec 2 "Token path"): optional `model_rev`.
-    let model_generation = match supervisor.hub().kin_model().servo_model_generation(value.get("model_rev")) {
+    let kin_hash = match supervisor.hub().kin_model().servo_model_generation(value.get("model_rev")) {
         Ok(generation) => generation,
         Err(reason) => return Some(Some(json!({"type":"servo_reject", "reason": reason}))),
     };
@@ -403,7 +403,7 @@ pub(super) async fn handle_executor_ws_servo(
                     positions: &targets,
                     authority,
                     received_at,
-                    calibration_busy: snap.owner.calibration_busy, model_generation,
+                    calibration_busy: snap.owner.calibration_busy, kin_hash,
                 };
                 match handle.submit_servo_stream(
                     conn_id,
@@ -509,7 +509,7 @@ pub(super) async fn handle_executor_ws_servo(
             positions: &targets,
             authority,
             received_at,
-            calibration_busy: snap.owner.calibration_busy, model_generation,
+            calibration_busy: snap.owner.calibration_busy, kin_hash,
         };
         let waiter = match handle.submit_servo_command(cmd_servo, &msg) {
             Ok(w) => w,

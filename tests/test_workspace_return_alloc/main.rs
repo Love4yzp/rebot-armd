@@ -96,7 +96,7 @@ fn make_frame(
         deadline: now + Duration::from_secs(1),
         dof: q_vec.len() as u8,
         q,
-        replaceable: true, model_generation: 0,
+        replaceable: true, kin_hash: 0,
     }
 }
 

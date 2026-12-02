@@ -599,7 +599,7 @@ impl SupervisorInner {
         release_deadline: Option<Instant>,
     ) -> TickPublished {
         let mut sys_now = Instant::now;
-        let timestamp = self.tick_control_inner(dt, release_deadline, &mut sys_now);
+        let timestamp = self.tick_control_inner(dt, release_deadline, &mut sys_now, false);
         // Keep `nonblocking_driver_release` active through `publish_at` whenever a legacy torque
         // transition ran or remains pending so observation filling never blocks on a contended
         // driver mutex (R4 Major 3).

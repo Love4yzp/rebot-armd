@@ -133,14 +133,14 @@ impl SupervisorInner {
     /// [`Self::fill_observation`] at this timestamp.
     pub fn tick_control(&mut self, dt: f64) -> f64 {
         let mut sys_now = Instant::now;
-        self.tick_control_inner(dt, None, &mut sys_now)
+        self.tick_control_inner(dt, None, &mut sys_now, false)
     }
 
     /// [`Self::tick_control`] bounded by an explicit control release deadline (`now`,
     /// `release_deadline`) so TX start-cutoffs never run past `release_deadline - publish_margin`.
     pub fn tick_control_with_deadline(&mut self, dt: f64, now: Instant, release_deadline: Instant) -> f64 {
         let mut fixed_now = move || now;
-        self.tick_control_inner(dt, Some(release_deadline), &mut fixed_now)
+        self.tick_control_inner(dt, Some(release_deadline), &mut fixed_now, false)
     }
 
     /// [`Self::tick_control`] bounded by `release_deadline` with a live monotonic clock sampler
@@ -151,7 +151,17 @@ impl SupervisorInner {
         now_fn: &mut dyn FnMut() -> Instant,
         release_deadline: Instant,
     ) -> f64 {
-        self.tick_control_inner(dt, Some(release_deadline), now_fn)
+        self.tick_control_inner(dt, Some(release_deadline), now_fn, false)
+    }
+
+    /// Release-engine output following the stale-model fence and target intake.
+    pub(crate) fn tick_control_after_target_intake(
+        &mut self,
+        dt: f64,
+        now_fn: &mut dyn FnMut() -> Instant,
+        release_deadline: Instant,
+    ) -> f64 {
+        self.tick_control_inner(dt, Some(release_deadline), now_fn, true)
     }
 
     /// Legacy [`Self::tick_control`] with an injected clock sampler (for deterministic tests of
@@ -162,7 +172,7 @@ impl SupervisorInner {
         dt: f64,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> f64 {
-        self.tick_control_inner(dt, None, now_fn)
+        self.tick_control_inner(dt, None, now_fn, false)
     }
 
     /// Zero-lock immutable borrow in `DriverSlot::Exclusive`; non-blocking `try_with_ref` in
