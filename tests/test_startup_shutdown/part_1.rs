@@ -537,7 +537,9 @@ fn vision_runner_forwards_sigterm_and_exits() {
 
 /// The hotspot functions of K92rebot-teleop in a temp dir with a fake /proc and /var/run:
 /// `hostapd` creates a fake process, `kill` removes one and logs the signal, `iw` reports the
-/// channel of our running hostapd. `extra` runs before the scenario (pre-existing processes).
+/// channel of our running hostapd, and for wlan0 the STA channel in `sta_channel` (absent: not
+/// associated). Each guard `sleep` (2 s boot tick, 5 s follow tick) counts a tick, logs
+/// "tick N" and runs `tick_N` when present. wlan0's MAC is aa:bb:cc:dd:ee:ff.
 #[cfg(unix)]
 struct ApEnv {
     temp: tempfile::TempDir,
@@ -550,6 +552,7 @@ impl ApEnv {
         for d in ["proc", "run", "etc", "sys/class/net/wlan0"] {
             std::fs::create_dir_all(temp.path().join(d)).unwrap();
         }
+        std::fs::write(temp.path().join("sys/class/net/wlan0/address"), "aa:bb:cc:dd:ee:ff\n").unwrap();
         ApEnv { temp }
     }
 
@@ -577,7 +580,8 @@ impl ApEnv {
         let script = format!(
             r#"NAME=rebot-teleop
 T='{t}'
-AP_SSID=reCamera-Arm-Teleop; AP_PASS=12345678; AP_IP=192.168.16.1; AP_BAND=5g; AP_CHANNEL=; STA_SSID=
+AP_SSID=; AP_PASS=12345678; AP_IP=192.168.16.1; AP_BAND=5g; AP_CHANNEL=; STA_SSID=
+AP_FOLLOW_SECS=5; AP_FOLLOW_MAX=0; AP_FOLLOW_MIN_GAP=30
 AP_CONF="$T/run/hostapd_arm.conf"; AP_PIDFILE="$T/run/hostapd_arm.pid"; AP_GUARD_PIDFILE="$T/run/apguard.pid"
 INIT_SCRIPT=/etc/init.d/K92rebot-teleop
 echo 1000 > "$T/nextpid"
@@ -600,6 +604,16 @@ hostapd() {{
 }}
 iw() {{
     echo "iw $*" >> "$T/calls"
+    if [ "$2" = wlan0 ]; then
+        ch=$(cat "$T/sta_channel" 2>/dev/null)
+        if [ "$3" = link ]; then
+            if [ -n "$ch" ]; then echo "Connected to 11:22:33:44:55:66 (on wlan0)"; echo "	SSID: office"; else echo "Not connected."; fi
+        else
+            echo "Interface wlan0"
+            [ -n "$ch" ] && echo "	channel $ch (2437 MHz), width: 20 MHz, center1: 2437 MHz"
+        fi
+        return 0
+    fi
     p=$(cat "$AP_PIDFILE" 2>/dev/null)
     [ -n "$p" ] && [ -d "$T/proc/$p" ] && [ ! -f "$T/console_on_air" ] || return 0
     echo "Interface wlan1"
@@ -612,6 +626,11 @@ kill() {{
     return 0
 }}
 sleep() {{
+    if [ "$1" = 2 ] || [ "$1" = 5 ]; then
+        n=$(( $(cat "$T/ticks" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$T/ticks"
+        echo "tick $n" >> "$T/log"
+        [ -f "$T/tick_$n" ] && sh "$T/tick_$n"
+    fi
     if [ -f "$T/late" ]; then rm -f "$T/late"; sh -c "$(cat "$T/late_cmd")"; fi
 }}
 logger() {{ shift 2; echo "$*" >> "$T/log"; }}
@@ -898,7 +917,7 @@ fn init_takes_wlan1_over_from_the_console_hotspot_at_start() {
         let own = env.own_pid();
         assert!(env.p(&format!("proc/{own}")).is_dir(), "{mode}: {out}");
         assert!(out.contains(&format!("hostapd now: {own} \n")), "{mode}: exactly one hostapd, ours: {out}");
-        assert!(env.read("run/hostapd_arm.conf").contains("ssid=reCamera-Arm-Teleop\nhw_mode=a\nchannel=44\n"));
+        assert!(env.read("run/hostapd_arm.conf").contains("ssid=reCamera-Arm-Teleop-EEFF\nhw_mode=a\nchannel=44\n"));
         assert!(env.read("log").contains("AP takeover at start: stopped the console's hostapd (PID 500"), "{}", env.read("log"));
         assert!(env.read("calls").contains("ap-guard 5g 44"), "{}", env.read("calls"));
     }
