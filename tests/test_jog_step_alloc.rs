@@ -3,28 +3,38 @@
 //! branch and invalid-input steps.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use armd::jog::snapshot::{served_period_s, JogModel, KinSnapshot};
 use armd::jog::{JogInput, JogState};
 use armd::model::ArmConfig;
 
 struct Counting;
-static COUNTING: AtomicBool = AtomicBool::new(false);
+// per thread: only the measured thread's allocations count (the test harness and any other
+// thread of the process may allocate meanwhile)
+thread_local! { static COUNTING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+struct CountingFlag;
+impl CountingFlag {
+    fn store(&self, on: bool, _o: Ordering) { COUNTING_HERE.with(|c| c.set(on)); }
+}
+static COUNTING: CountingFlag = CountingFlag;
+
+fn counting() -> bool { COUNTING_HERE.try_with(|c| c.get()).unwrap_or(false) }
 
 // SAFETY: delegates to System with the original arguments; the counters never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        if COUNTING.load(Ordering::Relaxed) { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) { ALLOCS.fetch_add(1, Ordering::Relaxed); }
+        if counting() { ALLOCS.fetch_add(1, Ordering::Relaxed); }
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -74,18 +84,19 @@ fn jog_step_is_alloc_free_on_both_profiles() {
 
 #[test]
 fn observation_model_rev_is_alloc_free() {
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let _g = rt.enter();
-    let sup = armd::ArmSupervisor::new(ArmConfig::rebot_dm());
-    assert!(sup.kin_model(true).is_some());
-    let hub = std::sync::Arc::clone(sup.hub().kin_model());
+    // the RT tick's read: a standalone hub (no supervisor, so no build worker thread allocating
+    // while the global counter runs)
+    let hub = armd::rt_core::publish::kin_model::KinModelHub::new(0xabc);
+    hub.set_generation_for_test(7, 0x0123_abcd);
     ALLOCS.store(0, Ordering::Relaxed);
     COUNTING.store(true, Ordering::Relaxed);
     let mut n = 0;
     for _ in 0..100 {
-        n += hub.observation_rev().map_or(0, |r| r.as_str().len());
+        hub.set_rt_executor_owned(true);
+        hub.set_live_served_period(0.02);
+        n += hub.rev_for(7).map_or(0, |r| r.as_str().len());
     }
     COUNTING.store(false, Ordering::Relaxed);
     assert_eq!(ALLOCS.load(Ordering::Relaxed), 0);
-    assert!(n > 0);
+    assert_eq!(n, 100 * "0000000000000abc-7-0123abcd".len());
 }
