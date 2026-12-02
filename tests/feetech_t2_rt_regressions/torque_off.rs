@@ -21,6 +21,58 @@ struct Arm {
     watchdog_latched: Arc<AtomicBool>,
 }
 
+
+fn torque_on(
+    sup: &ArmSupervisor,
+    handle: &RtExecutorHandle,
+    clock: &ScriptedClock,
+    bus: &Bus,
+    seq: u64,
+) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let deadline = clock.now() + Duration::from_secs(2);
+    let mut enable = std::pin::pin!(handle.submit_transition_async(
+        ClientId(1),
+        seq,
+        Authority {
+            epoch: sup.hub().latest().unwrap().obs.epoch_id,
+            stop_generation: handle.stop_requests().current(),
+            ..Authority::default()
+        },
+        deadline,
+        TransitionOp::TorqueOn,
+    ));
+    assert!(enable.as_mut().poll(&mut cx).is_pending());
+    loop {
+        clock.run_full_releases(PERIOD_NS, 1);
+        handle.drain_broker_replies();
+        if let Poll::Ready(result) = enable.as_mut().poll(&mut cx) {
+            let result = result.unwrap();
+            assert!(
+                matches!(
+                    result,
+                    Reply::Terminal {
+                        outcome: armd::rt_core::broker::Outcome::Completed,
+                        ..
+                    }
+                ),
+                "{result:?}"
+            );
+            break;
+        }
+        assert!(clock.now() < deadline, "enable timed out");
+    }
+    clock.run_full_releases(PERIOD_NS, 20);
+    assert!(sup.hub().latest().unwrap().obs.is_torqued);
+    assert!(bus
+        .wire
+        .lock()
+        .unwrap()
+        .regs
+        .iter()
+        .all(|regs| regs[TORQUE] == 1));
+}
+
 impl Arm {
     async fn enabled(offset_rad: f32, fault_after_enable: bool) -> Self {
         let clock = ScriptedClock::new();
@@ -139,47 +191,7 @@ impl Arm {
         clock.run_full_releases(PERIOD_NS, 1);
         open.await.unwrap().unwrap();
         clock.run_full_releases(PERIOD_NS, 15);
-        let deadline = clock.now() + Duration::from_secs(2);
-        let mut enable = std::pin::pin!(handle.submit_transition_async(
-            ClientId(1),
-            1,
-            Authority {
-                epoch: sup.hub().latest().unwrap().obs.epoch_id,
-                stop_generation: handle.stop_requests().current(),
-                ..Authority::default()
-            },
-            deadline,
-            TransitionOp::TorqueOn,
-        ));
-        assert!(enable.as_mut().poll(&mut cx).is_pending());
-        loop {
-            clock.run_full_releases(PERIOD_NS, 1);
-            handle.drain_broker_replies();
-            if let Poll::Ready(result) = enable.as_mut().poll(&mut cx) {
-                let result = result.unwrap();
-                assert!(
-                    matches!(
-                        result,
-                        Reply::Terminal {
-                            outcome: armd::rt_core::broker::Outcome::Completed,
-                            ..
-                        }
-                    ),
-                    "{result:?}"
-                );
-                break;
-            }
-            assert!(clock.now() < deadline, "enable timed out");
-        }
-        clock.run_full_releases(PERIOD_NS, 20);
-        assert!(sup.hub().latest().unwrap().obs.is_torqued);
-        assert!(bus
-            .wire
-            .lock()
-            .unwrap()
-            .regs
-            .iter()
-            .all(|regs| regs[TORQUE] == 1));
+        torque_on(&sup, &handle, &clock, &bus, 1);
         if fault_after_enable {
             latch_watchdog.store(true, Ordering::Relaxed);
             clock.run_full_releases(PERIOD_NS, 2);
@@ -239,22 +251,28 @@ impl Arm {
     }
 }
 
+impl Arm {
+    fn park_to_rest(&self) -> Arc<armd::rt_core::publish::Snapshot> {
+        self.park.store(true, Ordering::Relaxed);
+        for _ in 0..150 {
+            self.clock.run_full_releases(PERIOD_NS, 1);
+            let obs = &self.sup.hub().latest().unwrap().obs;
+            if obs
+                .action
+                .as_ref()
+                .is_some_and(|action| !action.is_running())
+            {
+                break;
+            }
+        }
+        self.sup.hub().latest().unwrap()
+    }
+}
+
 #[tokio::test]
 async fn executor_park_at_rest_confirms_torque_off() {
     let arm = Arm::enabled(0.0, false).await;
-    arm.park.store(true, Ordering::Relaxed);
-    for _ in 0..150 {
-        arm.clock.run_full_releases(PERIOD_NS, 1);
-        let obs = &arm.sup.hub().latest().unwrap().obs;
-        if obs
-            .action
-            .as_ref()
-            .is_some_and(|action| !action.is_running())
-        {
-            break;
-        }
-    }
-    let snapshot = arm.sup.hub().latest().unwrap();
+    let snapshot = arm.park_to_rest();
     arm.handle.stop_and_join();
     let action = snapshot.obs.action.as_ref().unwrap();
     assert_eq!(
@@ -286,6 +304,29 @@ async fn executor_shutdown_at_rest_disables_before_confirming() {
             .await;
         assert_eq!(arm.watchdog_latched.load(Ordering::Relaxed), fault);
     }
+}
+
+/// Real SO-ARM101 rc10: enable, park (torque off), enable again at rest, SIGTERM refused the
+/// rest-qualified shutdown while rc4 confirmed it.
+#[tokio::test]
+async fn executor_shutdown_at_rest_after_park_and_reenable_disables() {
+    let arm = Arm::enabled(0.0, false).await;
+    let parked = arm.park_to_rest();
+    assert_eq!(parked.obs.action.as_ref().unwrap().state.as_str(), "done");
+    assert!(arm.bus.wire.lock().unwrap().regs.iter().all(|regs| regs[TORQUE] == 0));
+    arm.clock.run_full_releases(PERIOD_NS, 15);
+    torque_on(&arm.sup, &arm.handle, &arm.clock, &arm.bus, 2);
+    arm.bus.wire.lock().unwrap().disables = 0;
+    let deadline = arm.clock.now() + Duration::from_millis(600);
+    let confirmed = arm.request_shutdown(deadline);
+    if !confirmed {
+        arm.handle.stop_and_join();
+    }
+    arm.assert_disarmed();
+    assert!(confirmed, "shutdown admission refused");
+    let now = arm.clock.now();
+    arm.commit_shutdown(now + deadline.saturating_duration_since(now) / 2)
+        .await;
 }
 
 #[tokio::test]
