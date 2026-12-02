@@ -1,6 +1,7 @@
 //! Scheduled ProcessExit disable. The generic protective lane cannot service this job.
 
 use super::super::schedule::{disable_packet, Goal, Lane, Slot};
+use super::super::shutdown_diag as diag;
 use super::*;
 
 impl<T: Transport> FeetechArmDriver<T> {
@@ -32,13 +33,34 @@ impl<T: Transport> FeetechArmDriver<T> {
             requested_ctx: None,
             recovery: None,
         };
-        if !self.rt.schedule.enabled()
-            || self.servo_ids.len() != 6
-            || self.scheduled_rest_envelope.is_none()
-            || self.rt.pending()
-            || self.relock_mask != 0
-            || !self.rt_shutdown_fence_is_live(job)
-        {
+        let now = self.clock_now();
+        diag::start();
+        self.rt.shutdown_diag_t0 = Some(now);
+        diag::set(diag::EXPECTED_LEASE, lease_gen.unwrap_or(0) as u32);
+        diag::set(
+            diag::LEASE_CURRENT,
+            self.estop_gate.as_ref().and_then(crate::rt_core::urgent::EstopGate::lease_current_gen).map_or(u32::MAX, |g| g as u32),
+        );
+        diag::set(diag::DEADLINE_US, diag::micros(Some(now), deadline));
+        let refusal = if !self.rt.schedule.enabled() {
+            2
+        } else if self.servo_ids.len() != 6 {
+            3
+        } else if self.scheduled_rest_envelope.is_none() {
+            4
+        } else if self.rt.pending() {
+            5
+        } else if self.relock_mask != 0 {
+            6
+        } else if !self.rt_shutdown_fence_is_live(job) {
+            7
+        } else {
+            1
+        };
+        diag::set(diag::ADMISSION, refusal);
+        if refusal != 1 {
+            diag::set(diag::FENCE_BITS, self.diag_fence_bits(job));
+            self.diag_axes();
             return false;
         }
         self.rt_cancel_read();
@@ -108,7 +130,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         let Some(job) = self.rt.transition.filter(|job| job.shutdown_rest()) else {
             return Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed));
         };
+        diag::add(diag::SERVICES);
+        diag::set(diag::LAST_SERVICE_US, diag::micros(self.rt.shutdown_diag_t0, self.clock_now()));
         if !self.rt_shutdown_fence_is_live(job) {
+            self.diag_shutdown_end(job, 1);
             self.rt_cancel_shutdown_rest();
             return Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed));
         }
@@ -120,21 +145,35 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .staged_index()
                 .is_none_or(|index| index.is_multiple_of(2))
         {
+            diag::add(diag::HOLD_SKIPS);
             return Ok(pending);
         }
         let Some(mut slot) = self.rt.schedule.claim(self.clock_now(), Lane::Transition) else {
+            diag::add(diag::SLOT_MISSES);
             return Ok(pending);
         };
         slot.cutoff = slot.cutoff.min(job.expires);
         if matches!(job.phase, Phase::ShutdownVerify) {
-            self.rt_grouped_verify(&slot, job.mask, &job.fence, None)?;
+            diag::add(diag::PROOF_READS);
+            if let Err(error) = self.rt_grouped_verify(&slot, job.mask, &job.fence, None) {
+                self.diag_shutdown_end(job, 9);
+                return Err(error);
+            }
             self.rt_finalize();
             let now = self.clock_now();
             return match self.rt.finished.take() {
-                Some(Ok(outcome)) => Ok(TorqueProgress::Done(outcome)),
-                Some(Err(error)) => Err(error),
+                Some(Ok(outcome)) => {
+                    let code = if outcome == TorqueOutcome::Confirmed { 6 } else { 7 };
+                    self.diag_shutdown_end(job, code);
+                    Ok(TorqueProgress::Done(outcome))
+                }
+                Some(Err(error)) => {
+                    self.diag_shutdown_end(job, 9);
+                    Err(error)
+                }
                 None => {
                     if let Some(on) = self.rt_mixed_shutdown_on_mask(now) {
+                        self.diag_shutdown_end(job, 8);
                         self.rt_finish_mixed_shutdown(job, &slot, on);
                         Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
                     } else {
@@ -157,12 +196,24 @@ impl<T: Transport> FeetechArmDriver<T> {
         let envelope = match self.scheduled_rest_envelope {
             Some(envelope) => envelope,
             None => {
+                self.diag_shutdown_end(job, 4);
                 self.rt_cancel_shutdown_rest();
                 return Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed));
             }
         };
-        if self.rt_scheduled_rest_round(&slot, &job.fence, None, false) {
+        let round_ok = self.rt_scheduled_rest_round(&slot, &job.fence, None, false);
+        self.diag_axes();
+        if round_ok {
+            diag::add(diag::ROUNDS_OK);
             let (status, violation, expiry) = self.rest_gate_result();
+            diag::set_gate(
+                match status {
+                    RestPoseGateStatus::Confirmed => 0,
+                    RestPoseGateStatus::RefusedNonRest => 2,
+                    _ => 1,
+                },
+                violation,
+            );
             let adverse = envelope
                 .arm_joint_indices()
                 .iter()
@@ -171,10 +222,15 @@ impl<T: Transport> FeetechArmDriver<T> {
                 || (status == RestPoseGateStatus::RefusedNonRest
                     && !matches!(violation, Some(RestEnvelopeViolation::JointMoving { .. })))
             {
+                self.diag_shutdown_end(job, if adverse { 2 } else { 3 });
                 self.rt_cancel_shutdown_rest();
                 return Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed));
             }
             rounds = (rounds + 1).min(EVIDENCE_WINDOW_SAMPLES);
+            diag::set(diag::MAX_ROUNDS, u32::from(rounds));
+            if rounds == EVIDENCE_WINDOW_SAMPLES && expiry.is_none() {
+                diag::add(diag::EXPIRY_MISSING);
+            }
             if rounds == EVIDENCE_WINDOW_SAMPLES {
                 if let Some(expiry) = expiry {
                     let deadline = expiry.min(slot.cutoff);
@@ -193,15 +249,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                         estop_gate: self.estop_gate.as_ref(),
                         ..FenceSources::default()
                     };
-                    if let Some(write) = slot.write(&mut self.line, goal, deadline, &sources) {
-                        if let Tx::Proven { at } | Tx::Unproven { at } = write.tx.tx {
-                            self.rt_record_disable_dispatch(job, job.mask, at);
-                            return Ok(pending);
-                        }
+                    diag::add(diag::WRITE_ATTEMPTS);
+                    diag::set(diag::WRITE_US, diag::micros(self.rt.shutdown_diag_t0, self.clock_now()));
+                    diag::set(diag::FENCE_BITS, self.diag_fence_bits(Transition { fence, ..job }));
+                    let written = slot.write(&mut self.line, goal, deadline, &sources).map(|write| write.tx.tx);
+                    diag::set(diag::WRITE_RESULT, match written {
+                        Some(Tx::Proven { .. }) => 2,
+                        Some(Tx::Unproven { .. }) => 3,
+                        _ => 1,
+                    });
+                    if let Some(Tx::Proven { at } | Tx::Unproven { at }) = written {
+                        self.rt_record_disable_dispatch(job, job.mask, at);
+                        return Ok(pending);
                     }
                 }
             }
         } else {
+            diag::add(diag::ROUNDS_INCOMPLETE);
             self.reset_rest_evidence();
             rounds = 0;
         }
@@ -213,5 +277,69 @@ impl<T: Transport> FeetechArmDriver<T> {
             ..job
         });
         Ok(pending)
+    }
+
+    pub(super) fn diag_shutdown_end(&self, job: Transition, code: u32) {
+        diag::set(diag::END_REASON, code);
+        diag::set(diag::END_US, diag::micros(self.rt.shutdown_diag_t0, self.clock_now()));
+        diag::set(diag::FENCE_BITS, self.diag_fence_bits(job));
+        self.diag_axes();
+    }
+
+    /// Which part of the shutdown fence fails now (bits, see `shutdown_diag::report`).
+    fn diag_fence_bits(&self, job: Transition) -> u32 {
+        let mut bits = 0;
+        if !self.estop_state.as_deref().is_some_and(crate::rt_core::urgent::EstopState::is_latched) {
+            bits |= 1;
+        }
+        match self.estop_gate.as_ref() {
+            Some(gate) => {
+                if job.fence.check_estop_pending && gate.pending() {
+                    bits |= 2;
+                }
+                if job.fence.expected_stop_stamp.is_some_and(|stamp| stamp != gate.generations()) {
+                    bits |= 4;
+                }
+                if job.fence.expected_lease_gen.is_some_and(|lease| gate.is_lease_fenced(lease)) {
+                    bits |= 8;
+                }
+            }
+            None => bits |= 32,
+        }
+        if job.fence.authority_deadline.is_some_and(|deadline| self.clock_now() >= deadline) {
+            bits |= 16;
+        }
+        bits
+    }
+
+    /// Per-axis rest verdict, torque evidence and proof age from the driver cache.
+    fn diag_axes(&self) {
+        let now = self.clock_now();
+        let caps = self.capabilities();
+        let envelope = self.scheduled_rest_envelope;
+        for axis in 0..self.servo_ids.len() {
+            let state = self.cached_states[axis];
+            let load = self.cached_loads[axis];
+            diag::set_axis_f(axis, diag::A_POS, state.position);
+            diag::set_axis_f(axis, diag::A_VEL, state.velocity);
+            diag::set_axis_f(axis, diag::A_LOAD, load);
+            if let Some(env) = envelope.filter(|env| env.is_arm_joint(axis)) {
+                diag::set_axis_f(axis, diag::A_REST, env.rest_positions[axis]);
+                diag::set_axis_f(axis, diag::A_TOL, env.position_tolerances[axis]);
+                diag::set_axis_f(axis, diag::A_VMAX, env.max_velocities[axis]);
+                let verdict = env.check_joint(axis, &state, caps, Some(load)).err();
+                diag::set_axis(axis, diag::A_VERDICT, diag::violation_code(verdict).0);
+            }
+            diag::set_axis(axis, diag::A_STATUS, u32::from(self.motor_status[axis]));
+            let evidence = self.rt.sequence.evidence(axis);
+            diag::set_axis(axis, diag::A_TORQUE, match evidence.state {
+                TorqueReg::Unknown => 0,
+                TorqueReg::Off => 1,
+                TorqueReg::On => 2,
+            });
+            diag::set_axis(axis, diag::A_READS, u32::from(evidence.reads));
+            diag::set_axis(axis, diag::A_PROOF_AGE_US, diag::micros(self.rt.sequence.latest_at(axis), now));
+            diag::set_axis(axis, diag::A_REST_FULL, u32::from(self.rest_evidence_has_full(axis)));
+        }
     }
 }

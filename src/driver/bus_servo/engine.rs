@@ -797,6 +797,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         self.disable_dispatched_mask
     }
 
+    fn disable_unconfirmed_is_pending(&self) -> bool {
+        // The RT lane reports Unconfirmed when an axis never gave two Off replies.
+        self.rt.active
+    }
+
     fn abort_pending_disable(&mut self) -> bool {
         if self.rt.active {
             return self.rt_abort_disable();

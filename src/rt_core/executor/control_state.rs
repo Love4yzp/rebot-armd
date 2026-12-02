@@ -746,6 +746,20 @@ impl ControlState {
                 let work_expired = pending
                     && deferred.deadline.saturating_duration_since(now) <= deferred.phase.reserve() + period;
                 if interrupted || !pending || work_expired {
+                    {
+                        use crate::driver::bus_servo::feetech::shutdown_diag as diag;
+                        let code = if interrupted && now >= deferred.deadline {
+                            4
+                        } else if interrupted {
+                            1
+                        } else if work_expired {
+                            2
+                        } else {
+                            3
+                        };
+                        diag::set(diag::EXEC_END, code);
+                        diag::set(diag::EXEC_END_US, diag::micros(Some(now), deferred.deadline));
+                    }
                     let deferred = self.deferred_shutdown.take().unwrap();
                     *maint_req_id = deferred.req_id;
                     core.cancel_scheduled_shutdown();

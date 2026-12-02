@@ -121,6 +121,8 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
+    /// Start of the scheduled shutdown the decision record describes.
+    pub(super) shutdown_diag_t0: Option<Instant>,
 }
 
 impl FeetechRt {
@@ -153,6 +155,7 @@ impl FeetechRt {
             last_goal_steps: [None; MAX_DOF],
             motion_wait_since: None,
             hold_wait_since: None,
+            shutdown_diag_t0: None,
         }
     }
 
@@ -627,6 +630,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             || (self.rt.schedule.enabled() && !job.protective()
                 && !self.rt_job_fence_is_live(job, now));
         if expired && job.shutdown_rest() {
+            self.diag_shutdown_end(job, if now >= job.expires { 5 } else { 1 });
             self.rt_cancel_shutdown_rest();
             self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
             return;

@@ -942,8 +942,10 @@ impl SupervisorInner {
                 });
                 Ok(Rt::Pending { wake: post_now })
             }
-            Some((Ok(crate::driver::TorqueProgress::Done(_)), _, _, _, _, _)) => {
-                self.disable_accepted();
+            Some((Ok(crate::driver::TorqueProgress::Done(outcome)), post_now, _, _, _, _)) => {
+                if !self.disable_done(outcome, post_now) {
+                    return Err("FEEDBACK_UNCONFIRMED");
+                }
                 self.torque_off_finish_rt().map(|()| Rt::Done)
             }
             Some((Err(e @ crate::driver::ArmDriverError::PartialDisable { .. }), _, _, _, _, _)) => {

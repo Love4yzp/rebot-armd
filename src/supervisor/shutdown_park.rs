@@ -236,26 +236,46 @@ impl SupervisorInner {
         deadline: Instant,
         now_fn: &mut dyn FnMut() -> Instant,
     ) -> bool {
-        if self.disable_pending
-            || self.torque_transition_pending()
-            || self.gravity_comp.is_some()
-            || self.urgent_stop_unapplied()
-            || self.sessions.is_safe_hold_requested()
-            || self.internal_fault_lane.is_fenced()
-        {
-            return false;
-        }
+        use crate::driver::bus_servo::feetech::shutdown_diag as diag;
+        let refusal = if self.disable_pending {
+            2
+        } else if self.torque_transition_pending() {
+            3
+        } else if self.gravity_comp.is_some() {
+            4
+        } else if self.urgent_stop_unapplied() {
+            5
+        } else if self.sessions.is_safe_hold_requested() {
+            6
+        } else if self.internal_fault_lane.is_fenced() {
+            7
+        } else {
+            0
+        };
         let lease_gen = self.active_lease.as_ref().map(|lease| lease.generation);
-        if lease_gen.is_some_and(|generation| generation <= self.effective_fenced_lease_generation()) {
+        let refusal = if refusal == 0
+            && lease_gen.is_some_and(|generation| generation <= self.effective_fenced_lease_generation())
+        {
+            8
+        } else {
+            refusal
+        };
+        diag::set(diag::SUP_ADMISSION, if refusal == 0 { 1 } else { refusal });
+        if refusal != 0 {
             return false;
         }
         let Some(drv) = self.driver.as_mut().and_then(|slot| slot.as_exclusive_mut()) else {
+            diag::set(diag::SUP_ADMISSION, 9);
             return false;
         };
         let Ok((_, _, cutoff)) = translate_driver_cutoff_conservative(drv, deadline, now_fn) else {
+            diag::set(diag::SUP_ADMISSION, 9);
             return false;
         };
-        drv.rt_ext_mut().is_some_and(|rt| rt.begin_scheduled_shutdown(cutoff, lease_gen))
+        let begun = drv.rt_ext_mut().is_some_and(|rt| rt.begin_scheduled_shutdown(cutoff, lease_gen));
+        // The driver's record restarts on begin; keep the supervisor verdict in it.
+        diag::set(diag::SUP_ADMISSION, 1);
+        begun
     }
 
     pub(crate) fn scheduled_shutdown_pending(&self) -> bool {
