@@ -113,3 +113,24 @@ async fn frame_covering_box_falls_back_to_the_scan_view_width() {
     let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: true };
     assert_holding_done(&o, &s, &rig.object, 0.004);
 }
+
+/// The frame-filling box of the real banana with a mask angle along its long (vertical) side:
+/// cut only at its ends, J6 turns the jaws across it, the jaw gate measures the cross-section
+/// at the TCP and the grasp holds.
+#[tokio::test]
+async fn end_clipped_long_box_is_aligned_then_measured_across() {
+    let (rig, s) = v8_recheck_rig().await;
+    let (id, _) = grasp::start(&rig.sup, rig.sup.capture_admission_stamp(), rig.sim.clone(), &tap(&rig).await).await.unwrap();
+    wait_phase(&rig.sup, id, "centring", None).await;
+    *rig.sim.fill_angle.lock().unwrap() = Some((-89.0, 0.9));
+    rig.sim.fill.store(true, Ordering::SeqCst);
+    let a = wait_done(&rig.sup, id, 60.0, |a| {
+        if a.phase.as_deref() == Some("transition") { rig.sim.fill.store(false, Ordering::SeqCst); }
+    }).await;
+    println!("end-clipped: {} {:?} {:?}, align {:?} turn {:?}, width_source {:?}", a.state, a.code, a.message, a.align, a.align_turn_rad, a.width_source);
+    assert_eq!(a.border.as_deref(), Some("cut"), "{a:?}");
+    assert!(a.align.as_deref().is_some_and(|x| x.ends_with(":angle")), "{a:?}");
+    assert_eq!(a.width_source.as_deref(), Some("cross_section"), "{a:?}");
+    let o = Outcome { status: a, centred_err_m: f64::NAN, final_pose: start_pose(&rig).await, turned: rig.sim.turned.load(Ordering::SeqCst), oriented: true };
+    assert_holding_done(&o, &s, &rig.object, 0.004);
+}
