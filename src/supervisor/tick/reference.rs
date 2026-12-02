@@ -24,6 +24,7 @@ impl SupervisorInner {
         driver_feedback_ok: bool,
         deferred_done: &mut Option<DeferredActionDone>,
     ) -> RefStep {
+        self.fence_jog_targets_rt();
 
         // 3. Step trajectory if active, or step servo target
         if self.active_trajectory.is_none() && !self.pending_normal_unload { self.gripper_motion_hold = None; }
@@ -353,12 +354,7 @@ impl SupervisorInner {
         #[cfg(feature = "policy-runtime")]
         self.recheck_live_policy_authorization_rt();
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.gripper_stream_jog_armed != 0
-            && self.gripper_stream_jog_armed != self.core.hub().jog_fence().current()
-        {
-            self.release_tagged_jaw();
-        }
+        self.fence_jog_targets_rt();
 
         // 3.1 Servo streaming (park release / unload settle runs AFTER output acceptance below
         //     so park never advances or cuts torque on a deferred or rejected release).
@@ -380,24 +376,11 @@ impl SupervisorInner {
             let mut target_buf = std::mem::take(&mut self.scratch.servo_target);
             copy_into(&mut target_buf, self.servo_target.as_deref().unwrap_or(&[]));
             let target = &target_buf;
-            // Check jog fence release rule and continuous motion frame timeout:
-            // Keep a jog-tagged target only while `jog_armed == jog_gen`; otherwise release
-            // immediately into controlled deceleration (preserving the original cause).
-            // If > 200ms without a new pose frame (or past the capped jog inactivity deadline),
-            // clear servo_target to begin controlled smooth deceleration and advance `jog_gen`.
-            #[cfg(not(target_arch = "wasm32"))]
-            let jog_ended = self.servo_target_jog_armed != 0
-                && self.servo_target_jog_armed != self.core.hub().jog_fence().current();
-            #[cfg(target_arch = "wasm32")]
-            let jog_ended = false;
-            let timed_out = self.servo_target_inactivity_deadline.map_or_else(
-                || self.last_motion_frame.elapsed() > self.motion_frame_timeout,
-                |deadline| Instant::now() > deadline,
-            );
-            if jog_ended {
-                self.release_servo_target();
-                self.servo_settled_ticks.fill(0);
-            } else if timed_out {
+            // Non-jog motion frame timeout (jog fence and gesture-level inactivity timeout
+            // are enforced by `fence_jog_targets_rt` above).
+            let timed_out = self.jog_rt.target_armed == 0
+                && self.last_motion_frame.elapsed() > self.motion_frame_timeout;
+            if timed_out {
                 self.release_servo_target();
                 self.servo_settled_ticks.fill(0);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -577,12 +560,12 @@ impl SupervisorInner {
                                     std::mem::swap(&mut self.commanded_velocities, &mut next_velocities);
                                     copy_into(&mut self.target_positions, &self.commanded_positions);
 
-                                    if self.servo_target_jog_armed != 0 {
+                                    if self.jog_rt.target_armed != 0 {
                                         let driven_reached = reached_flags[..self.config.dof].iter().all(|&r| r);
-                                        self.jog_echo = Some(crate::model::JogEcho {
-                                            lease_generation: self.servo_target_jog_lease_gen,
-                                            armed: self.servo_target_jog_armed,
-                                            driven_seq: self.servo_target_jog_seq,
+                                        self.jog_rt.echo = Some(crate::model::JogEcho {
+                                            lease_generation: self.jog_rt.target_lease_gen,
+                                            armed: self.jog_rt.target_armed,
+                                            driven_seq: self.jog_rt.target_seq,
                                             driven_reached,
                                         });
                                     }

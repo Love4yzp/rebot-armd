@@ -796,14 +796,12 @@ impl SupervisorInner {
         let _ = self.stop_gen.fetch_max(gen, Ordering::SeqCst);
     }
 
-    /// Keep `lease_gen_mirror` synchronized with `active_lease` under the owner lock.
+    /// Keep `lease_gen_mirror` and `JogFence`'s packed lease synchronized with `active_lease`.
     pub(crate) fn sync_lease_gen_mirror(&self) {
         let next = self.current_active_lease_gen();
-        let prev = self.lease_gen_mirror.swap(next, Ordering::SeqCst);
+        self.lease_gen_mirror.store(next, Ordering::SeqCst);
         #[cfg(not(target_arch = "wasm32"))]
-        if next != prev {
-            self.core.hub().jog_fence().advance(crate::rt_core::jog_fence::JogCauseCode::Lease);
-        }
+        let _ = self.core.hub().jog_fence().set_lease(next);
     }
 
     pub(super) fn verify_admission_stamp(&self, stamp: AdmissionStamp) -> Result<(), SafetyError> {

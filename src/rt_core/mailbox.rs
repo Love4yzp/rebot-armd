@@ -324,6 +324,14 @@ impl TargetWriter {
         &self.jog_fence
     }
 
+    /// True when an unconsumed jog frame for the active `jog_gen` is waiting in the mailbox.
+    pub fn has_active_jog_pending(&self) -> bool {
+        self.producer.unconsumed()
+            && self
+                .last
+                .is_some_and(|l| l.jog_armed != 0 && l.jog_armed == self.jog_fence.current())
+    }
+
     pub fn submit(&mut self, frame: TargetFrame) -> Submitted {
         self.submit_with_validity(frame, PolicyValidityBounds::default())
     }
@@ -351,7 +359,9 @@ impl TargetWriter {
                 }
                 if last.jog_armed != 0
                     && last.jog_armed == self.jog_fence.current()
-                    && (frame.stream != last.stream || frame.jog_armed != last.jog_armed)
+                    && (frame.stream != last.stream
+                        || frame.jog_armed != last.jog_armed
+                        || frame.jog_seq <= last.jog_seq)
                 {
                     return Submitted::Busy;
                 }

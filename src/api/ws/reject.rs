@@ -92,15 +92,7 @@ pub(super) fn owner_routing_reject(
             executor_routing_reject(value, owner_mode)?
         }
     };
-    if let Some((armed, seq)) = servo::parse_jog_tag_loose(value) {
-        if generation != 0 && value.get("generation").and_then(Value::as_u64) == Some(generation) {
-            let _ = supervisor
-                .hub()
-                .jog_fence()
-                .abort(armed, servo::cause_from_reply(&reply));
-        }
-        servo::attach_jog_tag(&mut reply, armed, seq);
-    }
+    servo::finalize_ws_jog_reject(supervisor, generation, value, &mut reply);
     Some(reply)
 }
 

@@ -113,6 +113,7 @@ impl SupervisorInner {
         }
         if schedule.is_some() && self.feetech_motion_baseline.is_none() {
             self.feetech_motion_baseline = Some(MotionBaseline::from_owner(self));
+            self.jog_rt.feetech_accepted_echo = self.jog_rt.echo;
         }
     }
 
@@ -125,7 +126,9 @@ impl SupervisorInner {
         done: &mut Option<DeferredActionDone>,
     ) -> (RefStep, Option<AcceptedStep>) {
         if schedule.is_none() && self.feetech_motion_baseline.is_none() {
-            return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
+            let step = self.tick_step_reference(servo_dt, dt, feedback_fresh, done);
+            self.jog_rt.feetech_accepted_echo = self.jog_rt.echo;
+            return (step, None);
         }
         self.retire_feetech_inhibited_motion();
         let Some(schedule) = schedule else {
@@ -133,8 +136,11 @@ impl SupervisorInner {
             return (RefStep { reference_stepped, time_scale: self.motion_time_scale() }, None);
         };
         if self.active_trajectory.is_none() {
-            self.feetech_prev_jog_echo = self.jog_echo;
-            return (self.tick_step_reference(servo_dt, dt, feedback_fresh, done), None);
+            let step = self.tick_step_reference(servo_dt, dt, feedback_fresh, done);
+            if schedule.index % 2 != 0 {
+                self.jog_rt.echo = self.jog_rt.feetech_accepted_echo;
+            }
+            return (step, None);
         }
         if self.pending_normal_unload {
             self.last_heartbeat = Instant::now();
@@ -331,7 +337,7 @@ impl SupervisorInner {
         }
         copy_into(&mut self.last_commanded_velocities, &self.commanded_velocities);
         self.servo_settled_ticks.fill(0);
-        self.jog_echo = self.feetech_prev_jog_echo;
+        self.jog_rt.echo = self.jog_rt.feetech_accepted_echo;
     }
 
     pub(in crate::supervisor) fn retire_feetech_inhibited_motion(&mut self) {
@@ -472,9 +478,14 @@ impl SupervisorInner {
                 if *sent_mask == (1u64 << self.config.dof) - 1);
             if !paid {
                 self.restore_feetech_stream();
-            } else if self.servo_target.is_some() && self.servo_settled_ticks.iter().all(|&ticks| ticks >= 2) {
-                self.finish_servo_reference();
+            } else {
+                self.jog_rt.feetech_accepted_echo = self.jog_rt.echo;
+                if self.servo_target.is_some() && self.servo_settled_ticks.iter().all(|&ticks| ticks >= 2) {
+                    self.finish_servo_reference();
+                }
             }
+        } else if candidate.is_none() && schedule.is_some_and(|release| release.index % 2 == 0) {
+            self.jog_rt.echo = self.jog_rt.feetech_accepted_echo;
         }
         let Some(candidate) = candidate else { return };
         let mask = (1u64 << self.config.dof) - 1;

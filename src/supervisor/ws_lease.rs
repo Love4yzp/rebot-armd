@@ -495,16 +495,11 @@ impl ArmSupervisor {
         if local_gen > 0 {
             self.atomic_fenced_lease_gen
                 .fetch_max(local_gen, Ordering::SeqCst);
-            if self
+            let _ = self
                 .lease_gen_mirror
-                .compare_exchange(local_gen, 0, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                #[cfg(not(target_arch = "wasm32"))]
-                self.hub()
-                    .jog_fence()
-                    .advance(crate::rt_core::jog_fence::JogCauseCode::Lease);
-            }
+                .compare_exchange(local_gen, 0, Ordering::SeqCst, Ordering::SeqCst);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = self.hub().jog_fence().clear_lease_if(local_gen);
         }
         if conn.id() != 0 {
             self.closed_bitset.mark_closed(conn.id());

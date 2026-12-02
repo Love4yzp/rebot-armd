@@ -351,7 +351,12 @@ impl TargetPort {
                 .or_else(|| reply.get("type").and_then(Value::as_str))
                 .unwrap_or("REFUSED");
             let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(code_str);
-            let _ = self.writer.jog_fence().abort(msg.jog_armed, cause);
+            let lease_gen = msg.authority.lease_generation;
+            if lease_gen == 0 && self.writer.jog_fence().active_lease() == 0 {
+                let _ = self.writer.jog_fence().abort(msg.jog_armed, cause);
+            } else {
+                let _ = self.writer.jog_fence().abort_for_lease(lease_gen, msg.jog_armed, cause);
+            }
             reply["jog"] = json!({"armed": msg.jog_armed, "seq": msg.jog_seq});
         }
         Some(reply)
@@ -384,7 +389,14 @@ impl TargetPort {
                 }
                 None
             }
-            Submitted::Busy => Some(servo_reject("MOTION_BUSY", "a policy target is waiting to be applied", epoch)),
+            Submitted::Busy => {
+                let msg = if self.writer.has_active_jog_pending() {
+                    "a jog target is waiting to be applied"
+                } else {
+                    "a policy target is waiting to be applied"
+                };
+                Some(servo_reject("MOTION_BUSY", msg, epoch))
+            }
             Submitted::StreamsFull => Some(servo_reject("STREAMS_FULL", "too many open target streams", epoch)),
             Submitted::OutOfOrder => Some(json!({"type":"servo_reject", "reason":"invalid_sequence_id"})),
         }
@@ -601,7 +613,12 @@ impl SupervisorInner {
         if let Err(ref refusal) = res {
             if frame.jog_armed != 0 {
                 let cause = crate::rt_core::jog_fence::JogCauseCode::from_refusal_code(refusal.code);
-                let _ = self.core.hub().jog_fence().abort(frame.jog_armed, cause);
+                let lease_gen = frame.authority.lease_generation;
+                if !self.lease_enabled && lease_gen == 0 {
+                    let _ = self.core.hub().jog_fence().abort(frame.jog_armed, cause);
+                } else {
+                    let _ = self.core.hub().jog_fence().abort_for_lease(lease_gen, frame.jog_armed, cause);
+                }
             }
         }
         res

@@ -71,6 +71,17 @@ pub(super) struct JogTag {
     pub seq: u32,
 }
 
+/// Extracts `jog.armed` (`>= 1`) independently of `jog.seq` so malformed jog headers
+/// (e.g. `seq: 0` or `seq > u32::MAX`) still fence the active gesture for the lease holder.
+pub(super) fn parse_jog_armed(value: &Value) -> Option<u64> {
+    value
+        .get("jog")?
+        .as_object()?
+        .get("armed")?
+        .as_u64()
+        .filter(|&a| a >= 1)
+}
+
 /// Loose extractor of `(armed, seq)` for tagging replies and reader `BACKLOG_FULL` aborts.
 pub(super) fn parse_jog_tag_loose(value: &Value) -> Option<(u64, u32)> {
     let jog = value.get("jog")?.as_object()?;
@@ -83,6 +94,27 @@ pub(super) fn parse_jog_tag_loose(value: &Value) -> Option<(u64, u32)> {
 /// Attaches `jog: { armed, seq }` to any WS refusal reply for a jog frame (§2.1).
 pub(super) fn attach_jog_tag(reply: &mut Value, armed: u64, seq: u32) {
     reply["jog"] = json!({"armed": armed, "seq": seq});
+}
+
+/// Atomically aborts the active jog gesture (bound to `local_gen`) on any WS refusal
+/// and attaches `jog: { armed, seq }` when both fields are loosely parseable.
+pub(super) fn finalize_ws_jog_reject(
+    supervisor: &ArmSupervisor,
+    local_gen: u64,
+    value: &Value,
+    reply: &mut Value,
+) {
+    if let Some(armed) = parse_jog_armed(value) {
+        if local_gen != 0 {
+            let _ = supervisor
+                .hub()
+                .jog_fence()
+                .abort_for_lease(local_gen, armed, cause_from_reply(reply));
+        }
+    }
+    if let Some((armed, seq)) = parse_jog_tag_loose(value) {
+        attach_jog_tag(reply, armed, seq);
+    }
 }
 
 /// Strict parser for `jog { armed, stop_generation, seq }` on ingress.
@@ -357,8 +389,6 @@ pub(super) async fn handle_executor_ws_servo(
     supervisor: &ArmSupervisor,
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Option<Option<Value>> {
-    let loose_jog = parse_jog_tag_loose(value);
-    let mut abort_eligible = false;
     let mut result = handle_executor_ws_servo_inner(
         frame_kind,
         value,
@@ -374,15 +404,12 @@ pub(super) async fn handle_executor_ws_servo(
         last_ordinary_request,
         supervisor,
         servo_reply_sink,
-        &mut abort_eligible,
     )
     .await;
-    if let (Some((armed, seq)), Some(Some(ref mut reply))) = (loose_jog, result.as_mut()) {
+    if let Some(Some(ref mut reply)) = result {
         if reply.get("type").and_then(Value::as_str) != Some("command_ack") {
-            if abort_eligible {
-                let _ = supervisor.hub().jog_fence().abort(armed, cause_from_reply(reply));
-            }
-            attach_jog_tag(reply, armed, seq);
+            let local_gen = recv_generation.load(Ordering::SeqCst);
+            finalize_ws_jog_reject(supervisor, local_gen, value, reply);
         }
     }
     result
@@ -404,7 +431,6 @@ async fn handle_executor_ws_servo_inner(
     last_ordinary_request: &mut Option<u64>,
     supervisor: &ArmSupervisor,
     servo_reply_sink: &Arc<dyn Fn(Value) + Send + Sync>,
-    abort_eligible: &mut bool,
 ) -> Option<Option<Value>> {
     use crate::rt_core::executor::{ServoCommandOutcome, ServoCommandSubmitError};
     use crate::supervisor::targets::ServoMessage;
@@ -419,36 +445,15 @@ async fn handle_executor_ws_servo_inner(
     // 1. Explicit `servo` / `cartesian_joint_stream` require an explicit `generation` field
     //    before lease or snapshot checks (exact legacy precedence).
     if frame_kind == FrameKind::Servo && value.get("generation").and_then(Value::as_u64).is_none() {
-        let local_gen = recv_generation.load(Ordering::SeqCst);
-        if local_gen != 0
-            && supervisor.hub().latest().is_some_and(|s| {
-                s.owner.is_lease_active_at(Instant::now())
-                    && s.owner.lease_generation == local_gen
-                    && (s.owner.lease_owner_conn_id == conn_id
-                        || (s.owner.lease_owner_conn_id == 0
-                            && s.owner
-                                .lease_owner
-                                .as_ref()
-                                .is_some_and(|o| o.as_str() == recv_connection)))
-            })
-        {
-            *abort_eligible = true;
-        }
         return Some(Some(json!({"type":"servo_reject", "reason":"missing_generation"})));
     }
 
     let Some(handle) = supervisor.executor_handle() else {
-        if recv_generation.load(Ordering::SeqCst) != 0 {
-            *abort_eligible = true;
-        }
         return Some(executor_routing_reject(value, crate::supervisor::OWNER_FAILED));
     };
     let mut snap = match supervisor.latest_executor_snapshot().await {
         Ok(s) => s,
         Err(_) => {
-            if recv_generation.load(Ordering::SeqCst) != 0 {
-                *abort_eligible = true;
-            }
             return Some(executor_routing_reject(value, crate::supervisor::OWNER_FAILED));
         }
     };
@@ -487,9 +492,6 @@ async fn handle_executor_ws_servo_inner(
 
     let req_id_val = value.get("request_id").unwrap_or(&Value::Null);
     if !authorized {
-        if owner_identity_matches {
-            *abort_eligible = true;
-        }
         if is_servo_cmd {
             return Some(Some(lease::format_command_lease_lost(
                 req_id_val,
@@ -506,7 +508,6 @@ async fn handle_executor_ws_servo_inner(
             })
         }));
     }
-    *abort_eligible = true;
 
     // 3. Epoch check (matching legacy `ws.rs:2792`).
     let epoch = snap.obs.epoch_id;
@@ -557,7 +558,7 @@ async fn handle_executor_ws_servo_inner(
     };
     let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
         authority.stop_generation = tag.stop_generation;
-        if tag.stop_generation != supervisor.current_stop_gen() {
+        if handle.stop_requests().pending() || tag.stop_generation != supervisor.current_stop_gen() {
             let mut v = crate::supervisor::targets::servo_reject(
                 "STOPPED",
                 "Stopped before motion began",

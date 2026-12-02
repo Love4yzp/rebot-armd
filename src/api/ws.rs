@@ -1566,13 +1566,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 } else {
                     executor_routing_reject(&value, crate::supervisor::OWNER_TRANSFERRING)
                 };
-                if let Some(reply) = reply {
-                    if let Some((armed, _)) = servo::parse_jog_tag_loose(&value) {
-                        let local_gen = reader_generation.load(Ordering::SeqCst);
-                        if local_gen != 0 && value.get("generation").and_then(Value::as_u64) == Some(local_gen) {
-                            let _ = reader_supervisor.hub().jog_fence().abort(armed, servo::cause_from_reply(&reply));
-                        }
-                    }
+                if let Some(mut reply) = reply {
+                    servo::finalize_ws_jog_reject(
+                        &reader_supervisor,
+                        reader_generation.load(Ordering::SeqCst),
+                        &value,
+                        &mut reply,
+                    );
                     reader_writer.try_send_ordinary_control(reply);
                 }
                 continue;
@@ -1596,16 +1596,13 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
             };
             // Every other frame goes onto the connection's bounded ordinary queue (non-blocking).
             if let Err(value) = reader_ordinary_queue.try_push(value, stamp, received_at) {
-                if let Some(reply) = backlog_full_reject(&value) {
-                    if let Some((armed, _)) = servo::parse_jog_tag_loose(&value) {
-                        let local_gen = reader_generation.load(Ordering::SeqCst);
-                        if local_gen != 0 && value.get("generation").and_then(Value::as_u64) == Some(local_gen) {
-                            let _ = reader_supervisor.hub().jog_fence().abort(
-                                armed,
-                                crate::rt_core::jog_fence::JogCauseCode::BacklogFull,
-                            );
-                        }
-                    }
+                if let Some(mut reply) = backlog_full_reject(&value) {
+                    servo::finalize_ws_jog_reject(
+                        &reader_supervisor,
+                        reader_generation.load(Ordering::SeqCst),
+                        &value,
+                        &mut reply,
+                    );
                     reader_writer.try_send_ordinary_control(reply);
                     if reader_writer.is_writer_closed() {
                         break;
@@ -1773,6 +1770,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                 if let Some(rid) = value.get("request_id").cloned() {
                     reply["request_id"] = rid;
                 }
+                servo::finalize_ws_jog_reject(
+                    &recv_supervisor,
+                    recv_generation.load(Ordering::SeqCst),
+                    &value,
+                    &mut reply,
+                );
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }
@@ -1788,9 +1791,12 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                     "type": "servo_reject",
                     "reason": "not_rt_executor",
                 });
-                if let Some((armed, seq)) = servo::parse_jog_tag_loose(&value) {
-                    servo::attach_jog_tag(&mut reply, armed, seq);
-                }
+                servo::finalize_ws_jog_reject(
+                    &recv_supervisor,
+                    recv_generation.load(Ordering::SeqCst),
+                    &value,
+                    &mut reply,
+                );
                 if !worker_writer.send_ordinary_control(reply).await {
                     break;
                 }

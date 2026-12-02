@@ -22,7 +22,7 @@ pub(super) fn set_vec(dst: &mut Option<Vec<f32>>, src: &[f32]) {
     }
 }
 
-mod servo_target;
+pub(crate) mod servo_target;
 
 /// Copies `src` into `dst`, reusing `vec_spare` for `last_shadow_target` (0 RT alloc/free).
 #[cfg(feature = "policy-runtime")]

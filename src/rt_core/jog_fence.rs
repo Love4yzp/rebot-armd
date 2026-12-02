@@ -1,13 +1,19 @@
 //! Monotonic per-arm `jog_gen` gesture fence and atomic cause code (wasm-jog §2.1).
 //!
-//! Packs the 56-bit monotonic generation (starting at 1, never 0) and 8-bit [`JogCauseCode`]
-//! into a single `AtomicU64` so observation snapshots read `(jog_gen, jog_cause)` atomically
-//! with zero tearing, zero allocations, and zero locks.
+//! Packs `(code: 6 bits, lease_gen: 26 bits, gen: 32 bits)` into a single `AtomicU64` so
+//! lease transitions, lease-bound aborts, and `(jog_gen, jog_cause)` observation snapshots
+//! linearize atomically with zero tearing, zero allocations, and zero locks.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-const GEN_MASK: u64 = (1u64 << 56) - 1;
+const GEN_BITS: u32 = 32;
+const GEN_MASK: u64 = (1u64 << GEN_BITS) - 1;
+const LEASE_SHIFT: u32 = GEN_BITS;
+const LEASE_BITS: u32 = 26;
+const LEASE_MASK: u64 = (1u64 << LEASE_BITS) - 1;
+const CODE_SHIFT: u32 = LEASE_SHIFT + LEASE_BITS;
+const CODE_MASK: u64 = (1u64 << (64 - CODE_SHIFT)) - 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,8 @@ pub enum JogCauseCode {
     TargetClosed = 35,
     Refused = 36,
 }
+
+const _: () = assert!((JogCauseCode::Refused as u64) <= CODE_MASK);
 
 impl JogCauseCode {
     #[inline]
@@ -197,8 +205,25 @@ impl JogCauseCode {
 }
 
 #[inline]
-const fn pack(gen: u64, code: JogCauseCode) -> u64 {
-    ((code as u64) << 56) | (gen & GEN_MASK)
+const fn pack(gen: u64, lease_gen: u64, code: JogCauseCode) -> u64 {
+    (((code as u64) & CODE_MASK) << CODE_SHIFT)
+        | ((lease_gen & LEASE_MASK) << LEASE_SHIFT)
+        | (gen & GEN_MASK)
+}
+
+#[inline]
+const fn packed_gen(word: u64) -> u64 {
+    word & GEN_MASK
+}
+
+#[inline]
+const fn packed_lease(word: u64) -> u64 {
+    (word >> LEASE_SHIFT) & LEASE_MASK
+}
+
+#[inline]
+const fn packed_code(word: u64) -> JogCauseCode {
+    JogCauseCode::from_u8(((word >> CODE_SHIFT) & CODE_MASK) as u8)
 }
 
 #[inline]
@@ -207,7 +232,7 @@ const fn next_gen(cur: u64) -> u64 {
     if next == 0 { 1 } else { next }
 }
 
-/// Shared lock-free, zero-allocation monotonic `jog_gen` fence with atomic cause tracking.
+/// Shared lock-free, zero-allocation monotonic `jog_gen` fence with atomic lease and cause tracking.
 #[derive(Debug, Clone)]
 pub struct JogFence {
     state: Arc<AtomicU64>,
@@ -222,34 +247,82 @@ impl Default for JogFence {
 impl JogFence {
     pub fn new() -> Self {
         Self {
-            state: Arc::new(AtomicU64::new(pack(1, JogCauseCode::Init))),
+            state: Arc::new(AtomicU64::new(pack(1, 0, JogCauseCode::Init))),
         }
     }
 
     #[inline]
     pub fn current(&self) -> u64 {
-        self.state.load(Ordering::Acquire) & GEN_MASK
+        packed_gen(self.state.load(Ordering::Acquire))
     }
 
     #[inline]
     pub fn snapshot(&self) -> (u64, JogCauseCode) {
         let word = self.state.load(Ordering::Acquire);
-        (word & GEN_MASK, JogCauseCode::from_u8((word >> 56) as u8))
+        (packed_gen(word), packed_code(word))
     }
 
-    /// Unconditionally advances `jog_gen` by 1 and records `code`.
+    #[inline]
+    pub fn active_lease(&self) -> u64 {
+        packed_lease(self.state.load(Ordering::Acquire))
+    }
+
+    /// Unconditionally advances `jog_gen` by 1 and records `code`, preserving the packed lease.
     #[inline]
     pub fn advance(&self, code: JogCauseCode) -> u64 {
         let mut out = 1;
         let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
             let next = next_gen(cur);
             out = next;
-            Some(pack(next, code))
+            Some(pack(next, packed_lease(cur), code))
         });
         out
     }
 
-    /// Compare-and-advance `armed -> armed + 1` with `code`.
+    /// Atomically updates the packed lease generation to `new_lease`.
+    ///
+    /// Returns `None` without bumping `jog_gen` if the packed lease already equals `new_lease`;
+    /// otherwise atomically sets `lease = new_lease`, increments `jog_gen`, and records
+    /// [`JogCauseCode::Lease`].
+    #[inline]
+    pub fn set_lease(&self, new_lease: u64) -> Option<u64> {
+        let target_lease = new_lease & LEASE_MASK;
+        let mut out = None;
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if packed_lease(cur) == target_lease {
+                out = None;
+                None
+            } else {
+                let next = next_gen(cur);
+                out = Some(next);
+                Some(pack(next, target_lease, JogCauseCode::Lease))
+            }
+        });
+        out
+    }
+
+    /// Atomically clears the packed lease to `0` and advances `jog_gen` with
+    /// [`JogCauseCode::Lease`] iff the packed lease currently equals `expected_lease` (`!= 0`).
+    #[inline]
+    pub fn clear_lease_if(&self, expected_lease: u64) -> Option<u64> {
+        if expected_lease == 0 || expected_lease > LEASE_MASK {
+            return None;
+        }
+        let mut out = None;
+        let _ = self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if packed_lease(cur) == expected_lease {
+                let next = next_gen(cur);
+                out = Some(next);
+                Some(pack(next, 0, JogCauseCode::Lease))
+            } else {
+                out = None;
+                None
+            }
+        });
+        out
+    }
+
+    /// Compare-and-advance `armed -> armed + 1` with `code`, preserving the packed lease.
     ///
     /// Returns `Ok(new_gen)` if `jog_gen` equalled `armed`, or `Err(current_gen)` without
     /// modifying state if `armed == 0` or `jog_gen` already differs.
@@ -260,14 +333,41 @@ impl JogFence {
         }
         let next = next_gen(armed);
         match self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-            if (cur & GEN_MASK) == armed {
-                Some(pack(next, code))
+            if packed_gen(cur) == armed {
+                Some(pack(next, packed_lease(cur), code))
             } else {
                 None
             }
         }) {
             Ok(_) => Ok(next),
-            Err(cur) => Err(cur & GEN_MASK),
+            Err(cur) => Err(packed_gen(cur)),
+        }
+    }
+
+    /// Lease-bound compare-and-advance `armed -> armed + 1` with `code` in a single atomic CAS.
+    ///
+    /// Succeeds iff `lease_gen` is non-zero, equals the packed active lease, and `armed` equals
+    /// the current `jog_gen`. Displaced sockets and non-holders are guaranteed no-ops.
+    #[inline]
+    pub fn abort_for_lease(
+        &self,
+        lease_gen: u64,
+        armed: u64,
+        code: JogCauseCode,
+    ) -> Result<u64, u64> {
+        if lease_gen == 0 || lease_gen > LEASE_MASK || armed == 0 || armed > GEN_MASK {
+            return Err(self.current());
+        }
+        let next = next_gen(armed);
+        match self.state.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            if packed_lease(cur) == lease_gen && packed_gen(cur) == armed {
+                Some(pack(next, lease_gen, code))
+            } else {
+                None
+            }
+        }) {
+            Ok(_) => Ok(next),
+            Err(cur) => Err(packed_gen(cur)),
         }
     }
 }

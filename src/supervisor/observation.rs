@@ -599,7 +599,7 @@ impl SupervisorInner {
         {
             out.stop_generation = self.stop_gen.load(Ordering::Acquire);
         }
-        out.jog_echo = self.jog_echo;
+        out.jog_echo = self.jog_rt.echo;
         let (action_spare, prev_action_spare) = match spares.as_mut() {
             Some(s) => (
                 Some((&mut s.action_msg, &mut s.action_durability_warning)),

@@ -102,7 +102,11 @@ impl ServoTargetDispatcherInner {
         for owner in self.stream_owners.values() {
             for p in &owner.pending_seqs {
                 if p.jog_armed != 0 {
-                    let _ = fence.abort(p.jog_armed, crate::rt_core::jog_fence::JogCauseCode::TargetClosed);
+                    let _ = fence.abort_for_lease(
+                        owner.lease_generation,
+                        p.jog_armed,
+                        crate::rt_core::jog_fence::JogCauseCode::TargetClosed,
+                    );
                 }
             }
         }
@@ -118,7 +122,11 @@ impl ServoTargetDispatcherInner {
             if owner.lease_generation != 0 && owner.lease_generation <= closed {
                 for p in &owner.pending_seqs {
                     if p.jog_armed != 0 {
-                        let _ = fence.abort(p.jog_armed, crate::rt_core::jog_fence::JogCauseCode::TargetClosed);
+                        let _ = fence.abort_for_lease(
+                            owner.lease_generation,
+                            p.jog_armed,
+                            crate::rt_core::jog_fence::JogCauseCode::TargetClosed,
+                        );
                     }
                 }
             }
@@ -532,7 +540,8 @@ impl ServoTargetDispatcher {
             g.pop_outcomes_locked(hub, &mut resolved_cmds, &mut stream_refusals);
             if g.closed || self.exited.load(Ordering::Acquire) {
                 if msg.jog_armed != 0 {
-                    let _ = hub.jog_fence().abort(
+                    let _ = hub.jog_fence().abort_for_lease(
+                        msg.authority.lease_generation,
                         msg.jog_armed,
                         crate::rt_core::jog_fence::JogCauseCode::TargetClosed,
                     );
