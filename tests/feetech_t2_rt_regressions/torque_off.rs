@@ -451,6 +451,34 @@ async fn executor_shutdown_after_park_under_second_lease_disables() {
         .await;
 }
 
+/// Real SO-ARM101 rc11 record after park, re-enable under lease 2 and SIGTERM: rounds ok=8
+/// max=3 expiry_missing=6 gate=pending, no write. A loaded servo reads +-1 step; each stopped
+/// hold at the new measured position counted as motion and reset the rest window.
+#[tokio::test]
+async fn executor_shutdown_at_rest_with_one_step_position_jitter_disables() {
+    let arm = Arm::enabled(0.0, false).await;
+    assert_eq!(arm.park_to_rest().obs.action.as_ref().unwrap().state.as_str(), "done");
+    arm.clock.run_full_releases(PERIOD_NS, 15);
+    torque_on(&arm.sup, &arm.handle, &arm.clock, &arm.bus, 2);
+    {
+        let mut wire = arm.bus.wire.lock().unwrap();
+        wire.present_jitter_mask = 0b10;
+        wire.disables = 0;
+    }
+    arm.clock.run_full_releases(PERIOD_NS, 10);
+    let deadline = arm.clock.now() + Duration::from_millis(600);
+    let confirmed = arm.request_shutdown(deadline);
+    let record = armd::driver::feetech_shutdown_report();
+    if !confirmed {
+        arm.handle.stop_and_join();
+        panic!("shutdown refused with jitter: {record:?}");
+    }
+    arm.assert_disarmed();
+    let now = arm.clock.now();
+    arm.commit_shutdown(now + deadline.saturating_duration_since(now) / 2)
+        .await;
+}
+
 #[tokio::test]
 async fn executor_shutdown_outside_rest_holds_torque() {
     let arm = Arm::enabled(0.25, true).await;
@@ -562,3 +590,4 @@ async fn executor_reports_feetech_goal_mismatch_after_enable() {
     assert!(arm.bus.wire.lock().unwrap().regs.iter().all(|regs| regs[TORQUE] == 0));
     arm.handle.stop_and_join();
 }
+

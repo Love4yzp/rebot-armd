@@ -38,6 +38,8 @@ const TORQUE_FRESH: Duration = Duration::from_millis(100);
 const FIRST_PROOF_WINDOW: Duration = Duration::from_millis(40);
 const TORQUE_WINDOW: Duration = Duration::from_millis(500);
 const ENABLE_DRIFT_WINDOW: Duration = Duration::from_millis(500);
+/// Present-position steps around a repeated hold goal that still count as "at the goal".
+const HOLD_AT_GOAL_DEADBAND_STEPS: i32 = 3;
 
 #[derive(Clone, Copy)]
 enum Phase {
@@ -118,7 +120,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) disable_keys: RequestedDisableKeyState,
     pub(super) output_lease: Option<u64>,
     pub(super) target_sent: u64,
-    last_goal_steps: [Option<u16>; MAX_DOF],
+    pub(super) last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
     /// Start of the scheduled shutdown the decision record describes.
@@ -1067,9 +1069,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             if !self.rt.schedule.enabled() && matches!(class, TxClass::Hold | TxClass::Motion) {
                 self.rt.legacy_goal_proof[axis] = LegacyGoalProof::AwaitingReadback { deadline: at + TORQUE_FRESH };
             }
+            // Repeating the same hold goal commands no motion while the servo reads within
+            // its deadband of it (a loaded STS3215 reads +-1 step around its goal).
             let repeated_rest_hold = proven && class == TxClass::Hold
                 && self.rt.last_goal_steps[axis] == Some(raw)
-                && self.cached_raw_steps[axis] == i32::from(raw)
+                && (self.cached_raw_steps[axis] - i32::from(raw)).abs() <= HOLD_AT_GOAL_DEADBAND_STEPS
                 && self.last_feedback_instant[axis].is_some_and(|sample| {
                     at.saturating_duration_since(sample) < STOPPED_DISABLE_FEEDBACK_MAX_AGE
                 });
