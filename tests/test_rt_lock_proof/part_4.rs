@@ -299,7 +299,8 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
     use armd::rt_core::ids::ArmId;
     use armd::rt_core::jog_fence::OffRtAbortClass;
     use armd::rt_core::mailbox::{PolicyValidityBounds, Submitted, TargetFrame, MAX_DOF};
-    use armd::rt_core::ops::CommitCtx;
+    use armd::rt_core::ops::{CommitCtx, CoreOps};
+    use armd::rt_core::rt_gate::thread_rt_lock_attempts;
     use armd::supervisor::targets::servo_stream;
     use armd::SupervisorInner;
 
@@ -412,19 +413,40 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             ft_frame.authority.config_revision = ft_inner.workspace_revision;
             ft_frame.dof = 6;
 
+            let hub = inner.core.hub().clone();
+            let read_latest_off_rt = || {
+                let h = Arc::clone(&hub);
+                thread::spawn(move || h.latest().expect("published snapshot"))
+                    .join()
+                    .unwrap()
+            };
+
             let _rt_thread = ControlThreadGuard::enter();
             let _release = ReleaseGuard::enter();
+            let locks_before = thread_rt_lock_attempts();
             let ctx0 = CommitCtx { arm: ArmId::LOCAL, boot: BootId(1), now, stop_generation: 0 };
 
-            // `jog_gen_now` observes off-RT `request_abort` via `matching_abort_class_rt` -> `bump_jog_gen_rt` -> `publish_rt`
-            inner.tick_control(0.02);
-            inner.fill_observation(0.01, &mut obs);
+            // 1. Direct `publish_at` BEFORE `tick_control` consumes the pending off-RT abort
+            //    (`BacklogFull`), proving `publish_at` reconciles `jog_fence` and publishes with 0 locks.
+            let _ = inner.publish_at(0.01, 2, false);
+            assert_eq!(thread_rt_lock_attempts(), locks_before);
             let a0 = a_abort + 1;
-            assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a0, "BACKLOG_FULL"));
+            let snap_abort = read_latest_off_rt();
+            assert_eq!(
+                (snap_abort.obs.jog_gen, snap_abort.obs.jog_cause.code.as_str()),
+                (a0, "BACKLOG_FULL")
+            );
             assert_eq!(fence.current(), a0);
 
+            // 2. Accept and step an active jog target (`tick_control`), then call `publish_at`
+            //    directly inside the active RT guards to prove active `jog_echo` publishes with 0 locks.
             assert!(inner.consume_target_frame_with_validity(&mk(1, hash, a0, 2, 0, dl), PolicyValidityBounds::default(), &ctx0).is_ok());
             inner.tick_control(0.02);
+            let _ = inner.publish_at(0.02, 3, false);
+            assert_eq!(thread_rt_lock_attempts(), locks_before);
+            let snap_active = read_latest_off_rt();
+            assert_eq!(snap_active.obs.jog_gen, a0);
+            assert_eq!(snap_active.obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((a0, 2)));
             inner.fill_observation(0.02, &mut obs);
             assert_eq!(obs.jog_echo.map(|e| (e.armed, e.driven_seq)), Some((a0, 2)));
 
@@ -474,10 +496,18 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
             inner.tick_control(0.02);
             inner.fill_observation(0.045, &mut obs);
             assert_eq!((obs.jog_gen, obs.jog_cause.code.as_str()), (a4 + 1, "SUBMIT_REFUSED"));
-            assert_eq!(inner.advance_stop_generation(), 1);
-            inner.fill_observation(0.05, &mut obs);
-            assert_eq!(obs.stop_generation, 1);
-            assert_eq!(obs.jog_cause.code.as_str(), "STOPPED");
+            // 3. Apply Stop (`authorized_stop` + `sync_stop_generation` via `CoreOps::apply_stop_at`)
+            //    and call `publish_at` directly inside the active RT guards, proving `STOPPED` +
+            //    bumped `jog_gen` publish with 0 lock attempts.
+            let a_before_stop = fence.current();
+            CoreOps::apply_stop_at(&mut inner, 1, now);
+            let _ = inner.publish_at(0.05, 4, false);
+            assert_eq!(thread_rt_lock_attempts(), locks_before);
+            let snap_stop = read_latest_off_rt();
+            assert_eq!(snap_stop.obs.stop_generation, 1);
+            assert_eq!(snap_stop.rt.stop_generation, 1);
+            assert_eq!(snap_stop.obs.jog_gen, a_before_stop + 1);
+            assert_eq!(snap_stop.obs.jog_cause.code.as_str(), "STOPPED");
 
             // r4 Feetech `JOG_UNSUPPORTED` refusal under zero-lock RT guard
             assert_eq!(
@@ -487,6 +517,7 @@ fn rt_executor_jog_fence_consume_step_release_and_observation_zero_locks() {
                     .code,
                 "JOG_UNSUPPORTED"
             );
+            assert_eq!(thread_rt_lock_attempts(), locks_before);
         }
 
         // Part B: Live `armd-control` executor thread with detached SupervisorLock writer held throughout.

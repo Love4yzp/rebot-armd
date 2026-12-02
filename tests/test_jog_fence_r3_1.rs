@@ -21,6 +21,7 @@ use armd::rt_core::publish::Snapshot;
 use armd::rt_core::requests::lease::ConnectionHandle;
 use armd::rt_core::urgent::StopRequests;
 use armd::supervisor::targets::{servo_stream, ServoStream, TargetPort};
+use armd::supervisor::ActiveLease;
 use armd::{create_router, ArmSupervisor, OperatorAuth, SupervisorInner};
 use common::{controller, rpc, send, ws_reply, TestSocket};
 use serde_json::{json, Value};
@@ -594,6 +595,30 @@ async fn jog_key_oracle_uses_reconciled_lease_sample_and_catches_unreconciled_st
         );
         inner.assert_jog_key_synced_with_lease(lease);
         inner.assert_jog_key_synced_rt();
+
+        // Reconciling the expiry (`seen.lease == 0`, `last_zeroed_lease_gen == lease`) must also
+        // pass `assert_jog_key_synced_rt` without false-panicking.
+        let _ = inner.publish_at(0.05, 2, false);
+        inner.assert_jog_key_synced_with_lease(0);
+        inner.assert_jog_key_synced_rt();
+
+        // Injecting a new lease (`0 -> lease + 1`) WITHOUT reconciling must panic `assert_jog_key_synced_rt`.
+        let lease2 = lease + 1;
+        inner.active_lease = Some(ActiveLease {
+            client_id: CONN.to_string(),
+            generation: lease2,
+            label: String::new(),
+            acquired_at: Instant::now(),
+            last_valid_motion_instant: None,
+        });
+        let panicked_reacquire = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inner.assert_jog_key_synced_rt();
+        }))
+        .is_err();
+        assert!(
+            panicked_reacquire,
+            "assert_jog_key_synced_rt must panic on unreconciled 0 -> {lease2} lease acquisition after expiry"
+        );
     }
 
     // (b) Off-RT disconnect fence atomic mutated after reconciliation must not panic
@@ -625,4 +650,30 @@ async fn jog_key_oracle_uses_reconciled_lease_sample_and_catches_unreconciled_st
         panicked,
         "assert_jog_key_synced_rt must panic when stop_gen advances without reconciliation"
     );
+
+    // (d) Fresh unreconciled `0 -> 1` lease acquisition (`seen.lease == 0`, `active_lease == Some(1)`)
+    //     must panic `assert_jog_key_synced_rt`.
+    {
+        let mut fresh = SupervisorInner::new(dm_cfg());
+        fresh.register_live_connection(1).expect("register live conn");
+        let _ = fresh.publish_at(0.0, 1, false);
+        fresh.assert_jog_key_synced_rt();
+
+        let new_gen = 1;
+        fresh.active_lease = Some(ActiveLease {
+            client_id: CONN.to_string(),
+            generation: new_gen,
+            label: String::new(),
+            acquired_at: Instant::now(),
+            last_valid_motion_instant: None,
+        });
+        let panicked_grant = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fresh.assert_jog_key_synced_rt();
+        }))
+        .is_err();
+        assert!(
+            panicked_grant,
+            "assert_jog_key_synced_rt must panic on unreconciled 0 -> {new_gen} lease acquisition"
+        );
+    }
 }

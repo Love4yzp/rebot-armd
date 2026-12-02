@@ -28,6 +28,11 @@ pub(crate) struct JogTargetState {
     /// Gesture-level inactivity deadline `(armed, deadline)` that survives single-target settle.
     pub(crate) active_inactivity: Option<(u64, Instant)>,
     pub(crate) echo: Option<crate::model::JogEcho>,
+    /// In test builds, records the `active_lease.generation` that was observed zeroed (expired or
+    /// fenced) during the most recent `jog_gen_now_with_lease(0)` reconciliation, so the RT oracle
+    /// can distinguish an already-reconciled expired lease from an unreconciled `0 -> N` grant.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) last_zeroed_lease_gen: u64,
 }
 
 impl Default for JogTargetState {
@@ -45,6 +50,8 @@ impl Default for JogTargetState {
             gripper_armed: 0,
             active_inactivity: None,
             echo: None,
+            #[cfg(any(test, feature = "testing"))]
+            last_zeroed_lease_gen: 0,
         }
     }
 }
@@ -122,6 +129,14 @@ impl SupervisorInner {
     /// pre-sampled `lease` generation and any matching off-RT abort intent, releasing stale jog
     /// intents before returning `jog_gen`.
     pub(crate) fn jog_gen_now_with_lease(&mut self, lease: u64) -> u64 {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.jog_rt.last_zeroed_lease_gen = if lease == 0 {
+                self.active_lease.as_ref().map_or(0, |a| a.generation)
+            } else {
+                0
+            };
+        }
         let key = self.current_jog_key_with_lease(lease);
         if key != self.jog_rt.seen {
             let cause = if key.stop != self.jog_rt.seen.stop {
@@ -234,6 +249,17 @@ impl SupervisorInner {
                 "jog_rt.seen.lease ({}) out of sync with RT-owned active_lease / fenced_lease_generation ({})",
                 self.jog_rt.seen.lease,
                 self.fenced_lease_generation,
+            );
+        } else {
+            assert!(
+                self.active_lease.as_ref().is_none_or(|a| {
+                    a.generation <= self.fenced_lease_generation
+                        || a.generation == self.jog_rt.last_zeroed_lease_gen
+                }),
+                "jog_rt.seen.lease is 0 while active_lease {:?} was neither fenced ({}) nor observed zeroed ({})",
+                self.active_lease.as_ref().map(|a| a.generation),
+                self.fenced_lease_generation,
+                self.jog_rt.last_zeroed_lease_gen,
             );
         }
     }
