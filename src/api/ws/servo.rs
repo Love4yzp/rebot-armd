@@ -654,8 +654,7 @@ async fn handle_executor_ws_servo_inner(
             ));
         }
     };
-    let _ = reader_jog_gen;
-    let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
+    let (jog_armed, jog_seq, min_live_gen) = if let Some(tag) = strict_jog {
         authority.stop_generation = tag.stop_generation;
         if tag.stop_generation > stamp.stop_gen {
             let mut v = crate::supervisor::targets::servo_reject(
@@ -667,10 +666,37 @@ async fn handle_executor_ws_servo_inner(
             // Never post an off-RT abort from a comparison against sampled `stamp.stop_gen`.
             return Some((Some(v), OffRtAbortClass::IngressRefused, false));
         }
-        (tag.armed, tag.seq)
+        let min_live_gen = reader_jog_gen.max(supervisor.hub().jog_fence().current());
+        if tag.armed < min_live_gen {
+            let applied_stop = snap
+                .obs
+                .stop_generation
+                .max(handle.stop_requests().applied());
+            let v = if tag.stop_generation < applied_stop {
+                let mut v = crate::supervisor::targets::servo_reject(
+                    "STOPPED",
+                    "Stopped before motion began",
+                    epoch,
+                );
+                v["reason"] = json!("stopped");
+                v
+            } else {
+                let mut v = crate::supervisor::targets::servo_reject(
+                    "JOG_ENDED",
+                    "Jog gesture has ended",
+                    epoch,
+                );
+                v["reason"] = json!("jog_ended");
+                v
+            };
+            // Stale armed must neither abort the live gesture nor advance shared `sequence_id`.
+            return Some((Some(v), OffRtAbortClass::IngressRefused, false));
+        }
+        (tag.armed, tag.seq, min_live_gen)
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
+    let allow_seq_advance = strict_jog.is_none() || jog_armed == min_live_gen;
 
     if is_streaming {
         if streaming_servo.last_sequence() != *last_sequence {
@@ -678,6 +704,7 @@ async fn handle_executor_ws_servo_inner(
         } else {
             streaming_servo.lease_granted(local_generation);
         }
+        let prev_seq = streaming_servo.last_sequence();
         let seq_opt = value.get("sequence_id").and_then(Value::as_u64);
         match positions(value.get("positions")) {
             Ok(targets) => {
@@ -699,6 +726,9 @@ async fn handle_executor_ws_servo_inner(
                     &msg,
                 ) {
                     Ok(mut immediate) => {
+                        if !allow_seq_advance {
+                            streaming_servo.sync_from(local_generation, prev_seq);
+                        }
                         *last_sequence = streaming_servo.last_sequence();
                         if let Some(ref mut reply) = immediate {
                             if reply.get("type").and_then(Value::as_str) == Some("lease_lost")
@@ -757,8 +787,10 @@ async fn handle_executor_ws_servo_inner(
                         true,
                     ));
                 }
-                streaming_servo.advance_sequence(sequence);
-                *last_sequence = streaming_servo.last_sequence();
+                if allow_seq_advance {
+                    streaming_servo.advance_sequence(sequence);
+                    *last_sequence = streaming_servo.last_sequence();
+                }
                 Some((
                     Some(rejection(api_err, "servo_reject", epoch)),
                     OffRtAbortClass::IngressRefused,
