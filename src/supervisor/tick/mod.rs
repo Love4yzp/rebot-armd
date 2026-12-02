@@ -4,6 +4,7 @@
 //! cleanup, scratch handoffs, and fences remain in `tick_control_inner`.
 
 mod gripper;
+mod output;
 mod reconcile;
 pub(super) mod reference;
 
