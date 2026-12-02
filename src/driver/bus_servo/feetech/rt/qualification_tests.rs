@@ -1557,3 +1557,6 @@ async fn feetech_unreadable_drooped_wrist_position_still_enters_safe_hold() {
     assert_eq!(status.start_state, "contradictory");
     assert_eq!(status.startup_warning, None);
 }
+
+#[path = "qualification_startup_retry_tests.rs"]
+mod startup_retry_tests;
