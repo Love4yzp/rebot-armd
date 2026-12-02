@@ -109,6 +109,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         self.enable_frames_sent_any = false;
         self.last_timeout_unset = None;
         self.enable_timeout_readbacks.fill(None);
+        self.enable_timeout_restore_attempted = false;
         self.attempt_verified_modes_mask = 0;
         self.enable_estop_inhibited()?;
         let budgeted_disarmed = max_rx_frames == Some(0)
@@ -802,6 +803,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                         };
                         continue;
                     }
+                    if let Some(restart) = self.try_restore_enable_timeout(&r.timeout_mismatch) {
+                        return restart;
+                    }
                     if let Some(err) = self.enable_timeout_mismatch(r.timeout_mismatch) {
                         return Err(err);
                     }
@@ -912,6 +916,11 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
             }
         }
+        if missing == 0 {
+            if let Some(restart) = self.try_restore_enable_timeout(&mismatch) {
+                return restart;
+            }
+        }
         if let Some(error) = self.enable_timeout_mismatch(mismatch) {
             return Err(error);
         }
@@ -921,6 +930,90 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         }
         self.enable_timeout_order = EnableTimeoutOrder::Prechecked;
         self.continue_enable_after_drain(true)
+    }
+
+    /// TIMEOUT read back unset (for example after a motor power cycle) while every motor is
+    /// confirmed disabled and no enable frame left the host: write the profile value (RAM, 0x55)
+    /// to each mismatched joint once per enable attempt, then read TIMEOUT back from all joints.
+    /// The enable continues only when that readback matches; otherwise it refuses
+    /// `MOTOR_TIMEOUT_UNSET`. `None` keeps today's refusal (not eligible or nothing written).
+    fn try_restore_enable_timeout(
+        &mut self,
+        mismatch: &MotorTimeoutUnsetInfo,
+    ) -> Option<Result<TorqueProgress, ArmDriverError>> {
+        if mismatch.is_empty()
+            || self.enable_timeout_restore_attempted
+            || self.is_enabled
+            || self.enable_frames_sent_any
+            || self.motor_energized_mask != 0
+            || self.awaiting_rx_boundary
+            || self.enable_preflight_disarm_changed()
+            || !self.disarm_proof_holds_while_enabling()
+            || !self.enable_register_authority_current()
+            || self.mit_fence_trip.is_some()
+        {
+            return None;
+        }
+        self.enable_timeout_restore_attempted = true;
+        let dof = self.motor_ids.len().min(MAX_MODE_JOINTS);
+        let mut written = 0u32;
+        for j in handshake::mask_joints(mismatch.joint_mask) {
+            let counts = self.expected_timeout_counts.get(j).copied().unwrap_or(0);
+            if j >= dof || !(1..=crate::mit::MAX_TIMEOUT_COUNTS).contains(&counts) {
+                break;
+            }
+            if self.motor_status.get(j).copied() != Some(0) {
+                break;
+            }
+            let id = self.motor_ids[j];
+            let mut revoked: Option<&'static str> = None;
+            match self.send(
+                TxKind::ModeWrite,
+                self.enable_stop_stamp,
+                None,
+                false,
+                ContinuityBypass::None,
+                None,
+                &mut revoked,
+                |_| Some(damiao::build_write_register_u32_frame(id, damiao::RID_TIMEOUT, counts)),
+            ) {
+                Ok(_) => written |= 1u32 << j,
+                Err(TxRefusal::StopInhibited | TxRefusal::StopStampChanged) => {
+                    self.abort_enable_for_estop();
+                    return Some(Err(ArmDriverError::EstopInhibited));
+                }
+                Err(TxRefusal::Transport(e)) if !e.is_tx_backpressure() => {
+                    return Some(Err(self.fail_enable_register_read(e.into(), "TIMEOUT restore transmit failed")));
+                }
+                Err(_) => break,
+            }
+        }
+        if written == 0 {
+            return None;
+        }
+        if let Err(e) = self.flush_can_and_commit() {
+            return Some(Err(self.fail_enable_register_read(e.into(), "TIMEOUT restore flush failed")));
+        }
+        tracing::info!(
+            joint_mask = format_args!("{written:#x}"),
+            "Enable found TIMEOUT unset on disabled motors; wrote the profile value and reads it back before enabling"
+        );
+        let all_mask = if dof >= 32 { u32::MAX } else { (1u32 << dof) - 1 };
+        self.timeout_verified.fill(false);
+        Some(self.start_enable_readback(ReadbackStage::Timeout, all_mask, 0))
+    }
+
+    /// The causal per-axis disarm proof of [`ArmDriver::is_hardware_disarmed_confirmed`], evaluated
+    /// for an enable attempt that has not sent any enable frame yet (`is_enabling` and the parked
+    /// handshake state are this attempt's own bookkeeping, not motor state).
+    fn disarm_proof_holds_while_enabling(&mut self) -> bool {
+        if self.enable_frames_sent_any || self.torque_hs.is_some() {
+            return false;
+        }
+        let enabling = std::mem::replace(&mut self.is_enabling, false);
+        let proof = self.is_hardware_disarmed_confirmed();
+        self.is_enabling = enabling;
+        proof
     }
 
     fn refuse_timeout_preflight(&mut self, reason: &'static str) -> Result<TorqueProgress, ArmDriverError> {

@@ -200,7 +200,7 @@ pub const MOTOR_TIMEOUT_UNSET_RECOVERY_ACTION: &str = "restore_motor_settings";
 
 /// Compatibility repair label attached to `MOTOR_TIMEOUT_UNSET` zero-frame enable refusals.
 pub const MOTOR_TIMEOUT_UNSET_REPAIR_HINT: &str =
-    "Restore motor settings from the cockpit banner with the arm at rest, or restart the service.";
+    "Enable restores it automatically when the motors are disabled; if it still fails, restore motor settings from the cockpit banner or restart the service.";
 
 /// Fixed-size, `Copy` details for a zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal (0 allocs on RT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

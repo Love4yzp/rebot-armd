@@ -141,20 +141,25 @@ TIMEOUT (`RID_TIMEOUT`, RID 9) is RAM only. A motor power cycle resets it to `0`
   profile's expected value (`2000` on B601-DM, RAM opcode `0x55`, never EEPROM `0xAA`) **only** to
   joints reading `0`, verifying the write ACK and a separate `0x33` readback. J7 (gripper) is never
   written; non-zero mismatched values are never overwritten. Each written joint emits one `INFO` log
-  line; off-rest poses, non-zero mismatches, or write/readback failures emit a non-fatal `WARN` and
-  leave motors untouched.
+  line; a missing disarm proof, non-zero mismatches, or write/readback failures emit a non-fatal `WARN`
+  and leave motors untouched.
 - **Zero-frame `MOTOR_TIMEOUT_UNSET` enable refusal:** When any J1–J6 `RID_TIMEOUT` does not match
   `expected_timeout_counts` at enable time (both legacy and RT executor owners, including
   `ParkRearm`), `armd` refuses enable before sending any `CMD_ENABLE` frame. The arm stays `Idle` +
   `Disarmed` with no fault latched, returning `409 MOTOR_TIMEOUT_UNSET` with
   `{joints, expected, observed, recovery_action: "restore_motor_settings", repair}` (`message`
   reports the affected joints and observed counts without embedding an English workflow; `repair`
-  carries the compatibility string `"Restore motor settings from the cockpit banner with the arm at
-  rest, or restart the service."`). On an MIT-configured profile, `mit_gate` checks the MIT joint's
+  carries the compatibility string `"Enable restores it automatically when the motors are disabled;
+  if it still fails, restore motor settings from the cockpit banner or restart the service."`). On an MIT-configured profile, `mit_gate` checks the MIT joint's
   `RID_TIMEOUT` against the qualification record before enable, so a mid-run `TIMEOUT` mismatch on
   an MIT joint surfaces as `MIT_UNQUALIFIED` (also with zero `CMD_ENABLE` frames).
-- **Mid-run power-loss recovery via cockpit banner:** There are no automatic TIMEOUT writes on the RT path
-  (`CTRL_MODE` restore still runs on the RT path). When Enable returns `MOTOR_TIMEOUT_UNSET` (or
+- **Enable restores TIMEOUT on disabled motors:** When the enable preflight reads a J1–J6 `RID_TIMEOUT`
+  that does not match while every motor is confirmed disabled from fresh causal feedback and no enable
+  frame has left the host, Enable writes the profile value (RAM `0x55`) to those joints once and reads
+  TIMEOUT back from all joints. It enables only when that readback matches; otherwise it refuses
+  `MOTOR_TIMEOUT_UNSET` as below. The arm's pose is not checked for this write (only the disarm proof);
+  the startup restore uses the same rule.
+- **Mid-run power-loss recovery via cockpit banner:** When Enable still returns `MOTOR_TIMEOUT_UNSET` (or
   when a supported observation reports a confirmed mismatch), the cockpit opens a single L1
   motor-settings recovery banner instead of routing operators to the Calibration page:
   - **Restore gates and action:** With the arm at folded rest, torque off, fresh feedback, an active
