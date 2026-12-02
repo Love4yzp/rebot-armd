@@ -894,6 +894,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(false) => {
                 warn!("Shutdown refused: hardware disable is not confirmed. Stop is latched; control loop and API remain available. Explicit fault recovery and rearming are required before further motion.");
+                if let Some(record) = armd::driver::feetech_shutdown_report() {
+                    warn!("{record}");
+                }
             }
             Err(e) => {
                 warn!("Shutdown request failed/timed out ({e}); keeping daemon active");

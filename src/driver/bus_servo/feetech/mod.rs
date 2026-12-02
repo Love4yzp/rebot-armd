@@ -15,5 +15,6 @@ mod rt_dispatch;
 pub(super) mod temperature;
 #[allow(dead_code)] // A2a stays dormant until A2b wires authority and trajectory.
 mod schedule;
+pub(crate) mod shutdown_diag;
 mod torque_sequence;
 pub(crate) mod table;

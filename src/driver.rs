@@ -24,6 +24,11 @@ pub enum RtWriterState {
 }
 pub(crate) mod common;
 pub(crate) mod bus_servo;
+
+/// Decision record of the last scheduled Feetech shutdown, for logging off-RT after a refusal.
+pub fn feetech_shutdown_report() -> Option<String> {
+    bus_servo::feetech::shutdown_diag::report()
+}
 pub use bus_servo::FashionStarArmDriver;
 pub use bus_servo::FeetechArmDriver;
 pub(crate) mod can_servo;
