@@ -2009,3 +2009,28 @@ fn a_frame_of_another_jog_model_is_refused_and_a_model_commit_releases_the_targe
     r.fx.step();
     assert!(r.target0().is_some(), "a target without a model generation is not fenced");
 }
+
+#[test]
+fn a_model_fence_also_drops_the_retained_gripper_target() {
+    let mut r = rig();
+    let g_idx = r.fx.core.config.gripper_index().expect("B601-DM has a gripper");
+    let stream = servo_stream(r.gen);
+    let gen = r.fx.core.model_generation;
+    let mut f = TargetFrame { model_generation: gen, ..r.raw_frame(stream, r.authority(), 0.0) };
+    let jaw0 = r.fx.core.commanded_positions[g_idx];
+    f.q[g_idx] = jaw0 - 0.2; // the stream asks the jaw to move
+    assert_eq!(r.consume(&f), Ok(()));
+    assert!(r.fx.core.gripper_stream_target.is_some(), "the frame retained a gripper target");
+    // activation of a new model with publication paused
+    r.fx.core.advance_model_generation();
+    r.fx.step();
+    assert!(r.fx.core.gripper_stream_target.is_none(), "gripper target of model {gen} survived the fence");
+    assert!(r.target0().is_none());
+    let jaw1 = r.fx.core.commanded_positions[g_idx];
+    for _ in 0..5 {
+        r.fx.step();
+    }
+    let jaw2 = r.fx.core.commanded_positions[g_idx];
+    assert!((jaw2 - jaw1).abs() < 1e-6, "the jaw holds its command: {jaw1} -> {jaw2}");
+    assert_eq!(r.consume(&f), Err("MODEL_STALE"));
+}

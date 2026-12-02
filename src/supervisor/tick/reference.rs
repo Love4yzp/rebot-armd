@@ -380,6 +380,11 @@ impl SupervisorInner {
                 && self.servo_target_model_gen != self.model_generation;
             if model_fenced || self.last_motion_frame.elapsed() > self.motion_frame_timeout {
                 self.release_servo_target();
+                if model_fenced {
+                    // the jaw holds its current command (tick_gripper_stall ended the stream)
+                    self.gripper_stream_target = None;
+                    self.servo_target_model_gen = 0;
+                }
                 self.servo_settled_ticks.fill(0);
                 if self.rt_executor_owned {
                     self.fail_live_policy_from_control_static(
