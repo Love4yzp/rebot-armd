@@ -481,7 +481,16 @@ pub struct StopRequests {
 }
 
 impl StopRequests {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self { Self::new_at(0) }
+
+    /// Creates a [`StopRequests`] pair with both `generation` and `applied` seeded at
+    /// `initial` (used on legacy-to-RT handover so `stop_generation` stays monotonic).
+    pub fn new_at(initial: u64) -> Self {
+        Self {
+            generation: Arc::new(AtomicU64::new(initial)),
+            applied: Arc::new(AtomicU64::new(initial)),
+        }
+    }
 
     /// Requests a stop; returns its generation (lock and allocation free).
     pub fn request(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
@@ -858,6 +867,20 @@ mod tests {
         assert_eq!(s.clone().request(), 1);
         assert!(s.stopped_since(admitted));
         assert!(!s.stopped_since(s.current()));
+    }
+
+    #[test]
+    fn stop_requests_new_at_seeds_both_generation_and_applied() {
+        let s = super::StopRequests::new_at(5);
+        assert_eq!(s.current(), 5);
+        assert_eq!(s.applied(), 5);
+        assert!(!s.pending());
+        assert!(!s.stopped_since(5));
+        assert_eq!(s.request(), 6);
+        assert!(s.pending());
+        s.mark_applied(6);
+        assert_eq!(s.applied(), 6);
+        assert!(!s.pending());
     }
 
     use super::*;

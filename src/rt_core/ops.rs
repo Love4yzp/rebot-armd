@@ -34,6 +34,7 @@ use crate::driver::EnableState;
 use crate::supervisor::{ArmError, SupervisorInner};
 
 mod diagnostics;
+mod engine_init;
 mod release_accounting;
 mod outcome;
 mod planning_snapshot;
@@ -2262,38 +2263,6 @@ pub struct ReleaseEngine {
 }
 
 impl ReleaseEngine {
-    /// Creates an engine with its broker, target writer, and authorized-stop handle.
-    pub fn new(boot: BootId, caps: Capacities) -> (Self, Broker<PlanSlot>, TargetWriter, StopRequests) {
-        let (broker, intake) = super::broker::channel(ArmId::LOCAL, boot, caps, PlanSlot::default);
-        let (tw, tr) = target_mailbox();
-        let stop = StopRequests::new();
-        (
-            Self {
-                intake,
-                targets: tr,
-                stop: stop.clone(),
-                urgent_stops: None,
-                urgent_replies_flushed: false,
-                conn_lifecycle: None,
-                lifecycle_replies_flushed: false,
-                eviction_tx: None,
-                servo_close_tx: None,
-                servo_closes_flushed: false,
-                active: None,
-                transition: None,
-                releases: 0,
-                release_budget: None,
-                next_release_schedule: None,
-                rx_budget_limit: RX_FRAME_BUDGET,
-                tx_budget_limit: None,
-                hook: None,
-            },
-            broker,
-            tw,
-            stop,
-        )
-    }
-
     /// Configures per-release RX frame and optional TX attempt ledger caps.
     pub fn set_release_budget_limits(&mut self, rx_limit: u16, tx_limit: Option<u16>) {
         self.rx_budget_limit = rx_limit;
