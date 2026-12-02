@@ -7,6 +7,8 @@ mod accepted_reference;
 mod deferred_shutdown;
 #[cfg(feature = "testing")]
 mod torque_off;
+#[cfg(feature = "testing")]
+mod thermal;
 
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;
