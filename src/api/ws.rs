@@ -2222,7 +2222,6 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                             recv_supervisor: &recv_supervisor,
                             recv_deps: &recv_deps,
                             recv_calib: &recv_calib,
-                            last_sequence: &mut last_sequence,
                             action_pending: &mut action_pending,
                             pending_motion: &mut pending_motion,
                             cached_motion_cfg: cached_motion_cfg.as_ref(),
@@ -2309,6 +2308,22 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                     } else if let Some(DispatchHandler::Owner(handler)) = entry.map(|e| e.handler) {
                         call_owner!(handler, "", epoch, local_generation)
+                    } else if entry.is_some_and(|e| matches!(e.handler, DispatchHandler::ExecutorOnly)) {
+                        match frame_kind {
+                            FrameKind::Servo | FrameKind::ImplicitServo => {
+                                Some(dispatch::OwnerReply::ServoRejectReason("not_rt_executor"))
+                            }
+                            FrameKind::Preset => Some(dispatch::OwnerReply::PresetReject {
+                                epoch: inner.safety.epoch_id(),
+                                name: value.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                                error: ApiError(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "RT executor ownership is required for this command".into(),
+                                    "EXECUTOR_UNAVAILABLE".into(),
+                                ),
+                            }),
+                            _ => None,
+                        }
                     } else {
                         None
                     }

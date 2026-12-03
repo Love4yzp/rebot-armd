@@ -15,6 +15,57 @@ use armd::api::rest::{
     JogRequest, RecordActionResponse, SafetyResponse, ServoRequest, StartRecordRequest,
 };
 
+struct ExecServerGuard {
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ExecServerGuard {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
+    }
+}
+
+async fn spawn_executor_test_server() -> (SocketAddr, Arc<ArmSupervisor>, ExecServerGuard) {
+    let mut config = ArmConfig::default();
+    config.dof = 2;
+    config.joint_names = vec!["joint_1".to_string(), "joint_2".to_string()];
+    config.limits = vec![
+        JointLimit::new("joint_1", -1.0, 1.0, 2.0, 5.0),
+        JointLimit::new("joint_2", -2.0, 2.0, 2.0, 5.0),
+    ];
+    config.home_positions = vec![0.0, 0.0];
+    config.lease_timeout_ms = 1000;
+
+    let supervisor = Arc::new(ArmSupervisor::new(config));
+    let handle = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
+    let router = create_router(supervisor.clone(), OperatorAuth::disabled());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    (
+        addr,
+        supervisor,
+        ExecServerGuard {
+            handle: Some(handle),
+            server,
+        },
+    )
+}
+
 async fn spawn_test_server() -> (SocketAddr, Arc<ArmSupervisor>) {
     let mut config = ArmConfig::default();
     config.dof = 2;
@@ -260,30 +311,35 @@ async fn test_websocket_telemetry_stream() {
 
 #[tokio::test]
 async fn test_rest_api_heartbeat_and_servo() {
-    let (addr,supervisor) = spawn_test_server().await;
+    let (addr, supervisor, _exec) = spawn_executor_test_server().await;
     let client = reqwest::Client::new();
     let response = client.post(format!("http://{}/api/v1/heartbeat",addr)).json(&serde_json::json!({"client_id":"test_controller","epoch_id":1})).send().await.unwrap();
     assert_eq!(response.status(),reqwest::StatusCode::CONFLICT);
     let (mut ws,generation) = controller(addr).await;
     let servo = serde_json::json!({"targets":[0.1,-0.2]});
     assert_eq!(rpc(&mut ws,generation,1,"/api/v1/motion/servo",servo.clone()).await["type"],"command_reject");
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    assert_eq!(rpc(&mut ws,generation,1,"/api/v1/torque",serde_json::json!({"enable":true})).await["type"],"command_ack");
     assert_eq!(rpc(&mut ws,generation,1,"/api/v1/motion/servo",servo).await["type"],"command_ack");
     assert_eq!(rpc(&mut ws,generation,1,"/api/v1/motion/servo",serde_json::json!({"targets":[50.0,0.0]})).await["type"],"command_reject");
-    let before = supervisor.inner().read().await.last_heartbeat;
     ws.send(Message::Text(serde_json::json!({"type":"heartbeat","generation":generation,"epoch_id":1}).to_string().into())).await.unwrap();
     // The following acknowledged command is an ordering barrier for the heartbeat.
     assert_eq!(rpc(&mut ws,generation,1,"/api/v1/motion/stop",serde_json::json!({})).await["type"],"command_ack");
-    assert!(supervisor.inner().read().await.last_heartbeat > before);
-    assert!(supervisor.inner().read().await.servo_target.is_none());
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let obs = supervisor.get_observation().await;
+        if obs.safety_state == SafetyState::Armed {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "expected Armed after stop, got {:?}", obs.safety_state);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
 async fn test_websocket_lease_handshake_generation_and_http_conflict() {
     use futures_util::{SinkExt, StreamExt};
 
-    let (addr, supervisor) = spawn_test_server().await;
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    let (addr, supervisor, _exec) = spawn_executor_test_server().await;
 
     let ws_url = format!("ws://{}/api/v1/ws", addr);
 
@@ -310,6 +366,7 @@ async fn test_websocket_lease_handshake_generation_and_http_conflict() {
     }
     let gen1 = gen1.expect("Client 1 should receive lease_granted");
     assert_eq!(gen1, 1);
+    assert_eq!(rpc(&mut ws1, gen1, 1, "/api/v1/torque", serde_json::json!({"enable": true})).await["type"], "command_ack");
 
     // 2. Client 2 attempts to acquire lease while Client 1 is active -> preemption intercepted (lease_rejected)
     let (mut ws2, _) = connect_async(&ws_url).await.expect("Failed to connect ws2");
@@ -371,14 +428,12 @@ async fn test_websocket_lease_handshake_generation_and_http_conflict() {
         "positions": [0.10, -0.10]
     });
     ws1.send(tokio_tungstenite::tungstenite::Message::Text(servo_frame.to_string().into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Tick supervisor and ensure arm moved towards target
-    supervisor.tick(0.02).await;
     let obs = supervisor.get_observation().await;
     assert!(obs.positions[0] > 0.0, "Position should advance towards servo target");
 
-    // 5. Client 1 sends frame with wrong generation -> silently dropped
+    // 5. Client 1 sends frame with wrong generation -> rejected/ignored
     let pos_before = obs.positions[0];
     let bad_gen_frame = serde_json::json!({
         "type": "servo",
@@ -389,10 +444,8 @@ async fn test_websocket_lease_handshake_generation_and_http_conflict() {
         "positions": [-0.5, 0.5]
     });
     ws1.send(tokio_tungstenite::tungstenite::Message::Text(bad_gen_frame.to_string().into())).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
 
-    // Tick supervisor: position should not have changed towards -0.5
-    supervisor.tick(0.02).await;
     let obs_after = supervisor.get_observation().await;
     assert!(obs_after.positions[0] >= pos_before, "Frame with invalid generation must be dropped");
 
@@ -411,21 +464,9 @@ async fn test_websocket_lease_handshake_generation_and_http_conflict() {
         "type": "acquire_lease",
         "client_id": "client_2"
     });
-    ws2.send(tokio_tungstenite::tungstenite::Message::Text(req2_retry.to_string().into())).await.unwrap();
-
-    let mut gen2 = None;
-    for _ in 0..10 {
-        if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = ws2.next().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if val.get("type").and_then(|t| t.as_str()) == Some("lease_granted") {
-                    assert_eq!(val["client_id"], "client_2");
-                    gen2 = val["generation"].as_u64();
-                    break;
-                }
-            }
-        }
-    }
-    let gen2 = gen2.expect("Client 2 should acquire lease after Client 1 released");
+    let val = ws_reply(&mut ws2, req2_retry, &["lease_granted"]).await;
+    assert_eq!(val["client_id"], "client_2");
+    let gen2 = val["generation"].as_u64().expect("Client 2 should acquire lease after Client 1 released");
     assert!(gen2 > gen1, "Generation counter must increment");
 }
 
@@ -433,8 +474,7 @@ async fn test_websocket_lease_handshake_generation_and_http_conflict() {
 async fn test_websocket_servo_rejects_missing_generation() {
     use futures_util::{SinkExt, StreamExt};
 
-    let (addr, supervisor) = spawn_test_server().await;
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    let (addr, supervisor, _exec) = spawn_executor_test_server().await;
 
     let ws_url = format!("ws://{}/api/v1/ws", addr);
     let (mut ws, _) = connect_async(&ws_url).await.expect("Failed to connect ws");
@@ -466,8 +506,7 @@ async fn test_websocket_servo_rejects_missing_generation() {
     }
     assert!(rejected, "WebSocket servo frame without generation must be rejected with missing_generation");
 
-    // Also verify that arm positions did not move towards the commanded target
-    supervisor.tick(0.02).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
     let obs = supervisor.get_observation().await;
     assert_eq!(obs.positions, vec![0.0, 0.0], "Arm positions must remain untouched when servo frame is rejected");
 }
@@ -476,8 +515,7 @@ async fn test_websocket_servo_rejects_missing_generation() {
 async fn test_ws_rejects_missing_or_invalid_sequence_id() {
     use futures_util::{SinkExt, StreamExt};
 
-    let (addr, supervisor) = spawn_test_server().await;
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    let (addr, _supervisor, _exec) = spawn_executor_test_server().await;
 
     let ws_url = format!("ws://{}/api/v1/ws", addr);
     let (mut ws, _) = connect_async(&ws_url).await.expect("Failed to connect ws");
@@ -503,6 +541,7 @@ async fn test_ws_rejects_missing_or_invalid_sequence_id() {
         }
     }
     let gen = gen.expect("Failed to acquire lease");
+    assert_eq!(rpc(&mut ws, gen, 1, "/api/v1/torque", serde_json::json!({"enable": true})).await["type"], "command_ack");
 
     // 1. Missing sequence_id: must reject with reason "missing_sequence_id"
     let missing_seq_frame = serde_json::json!({
@@ -939,8 +978,7 @@ async fn test_websocket_preset_ack_and_reject() {
 async fn test_websocket_empty_client_id_rejected_as_lease_lost() {
     use futures_util::{SinkExt, StreamExt};
 
-    let (addr, supervisor) = spawn_test_server().await;
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    let (addr, supervisor, _exec) = spawn_executor_test_server().await;
 
     let ws_url = format!("ws://{}/api/v1/ws", addr);
 
@@ -964,9 +1002,9 @@ async fn test_websocket_empty_client_id_rejected_as_lease_lost() {
         }
     }
     let gen = gen.expect("Failed to acquire lease");
-
     let obs = supervisor.get_observation().await;
     let current_epoch = obs.epoch_id;
+    assert_eq!(rpc(&mut ws1, gen, current_epoch, "/api/v1/torque", serde_json::json!({"enable": true})).await["type"], "command_ack");
 
     // 2. Client 2 connects without acquiring lease and sends preset with client_id: ""
     let (mut ws2, _) = connect_async(&ws_url).await.expect("Failed to connect ws2");
@@ -977,20 +1015,9 @@ async fn test_websocket_empty_client_id_rejected_as_lease_lost() {
         "generation": gen,
         "epoch_id": current_epoch
     });
-    ws2.send(tokio_tungstenite::tungstenite::Message::Text(empty_cid_preset.to_string().into())).await.unwrap();
-
-    let mut preset_lease_lost = false;
-    for _ in 0..10 {
-        if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = ws2.next().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if val.get("type").and_then(|t| t.as_str()) == Some("lease_lost") {
-                    preset_lease_lost = true;
-                    break;
-                }
-            }
-        }
-    }
-    assert!(preset_lease_lost, "Preset with empty client_id must be rejected with lease_lost");
+    let preset_reply = ws_reply(&mut ws2, empty_cid_preset, &["preset_reject"]).await;
+    assert_eq!(preset_reply["type"], "preset_reject", "Preset with empty client_id must be rejected: {preset_reply}");
+    assert_eq!(preset_reply["code"], "LEASE_LOST", "Preset with empty client_id must fail with LEASE_LOST: {preset_reply}");
 
     // 3. Client 2 sends servo with client_id: ""
     let empty_cid_servo = serde_json::json!({
@@ -1001,28 +1028,15 @@ async fn test_websocket_empty_client_id_rejected_as_lease_lost() {
         "epoch_id": current_epoch,
         "positions": [0.1, -0.1]
     });
-    ws2.send(tokio_tungstenite::tungstenite::Message::Text(empty_cid_servo.to_string().into())).await.unwrap();
-
-    let mut servo_lease_lost = false;
-    for _ in 0..10 {
-        if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = ws2.next().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                if val.get("type").and_then(|t| t.as_str()) == Some("lease_lost") {
-                    servo_lease_lost = true;
-                    break;
-                }
-            }
-        }
-    }
-    assert!(servo_lease_lost, "Servo with empty client_id must be rejected with lease_lost");
+    let servo_reply = ws_reply(&mut ws2, empty_cid_servo, &["lease_lost"]).await;
+    assert_eq!(servo_reply["type"], "lease_lost", "Servo with empty client_id must be rejected with lease_lost");
 }
 
 #[tokio::test]
 async fn test_websocket_servo_rejected_during_preset_trajectory() {
     use futures_util::{SinkExt, StreamExt};
 
-    let (addr, supervisor) = spawn_test_server().await;
-    supervisor.enable_torque(supervisor.capture_admission_stamp()).await.unwrap();
+    let (addr, supervisor, _exec) = spawn_executor_test_server().await;
 
     let ws_url = format!("ws://{}/api/v1/ws", addr);
     let (mut ws, _) = connect_async(&ws_url).await.expect("Failed to connect ws");
@@ -1049,6 +1063,7 @@ async fn test_websocket_servo_rejected_during_preset_trajectory() {
 
     let obs = supervisor.get_observation().await;
     let current_epoch = obs.epoch_id;
+    assert_eq!(rpc(&mut ws, gen, current_epoch, "/api/v1/torque", serde_json::json!({"enable": true})).await["type"], "command_ack");
 
     // 2. Start a preset trajectory to target [0.5, -0.5]
     let preset_cmd = serde_json::json!({
@@ -1073,7 +1088,7 @@ async fn test_websocket_servo_rejected_during_preset_trajectory() {
         }
     }
     assert!(got_ack, "Preset must be accepted with preset_ack");
-    assert!(supervisor.has_active_trajectory().await, "Trajectory must be active");
+    assert_eq!(supervisor.fresh_snapshot(None).await.unwrap().obs.safety_state, SafetyState::Moving, "Trajectory must be active");
 
     // 3. Send servo frame while preset trajectory is executing
     let servo_cmd = serde_json::json!({
@@ -1100,7 +1115,7 @@ async fn test_websocket_servo_rejected_during_preset_trajectory() {
     assert!(got_servo_reject, "Servo during active trajectory must be rejected with servo_reject");
 
     // 4. Verify trajectory was NOT truncated / cancelled
-    assert!(supervisor.has_active_trajectory().await, "Trajectory must remain active and not truncated");
+    assert_eq!(supervisor.fresh_snapshot(None).await.unwrap().obs.safety_state, SafetyState::Moving, "Trajectory must remain active and not truncated");
 }
 
 #[tokio::test]

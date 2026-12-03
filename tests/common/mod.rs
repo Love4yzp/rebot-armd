@@ -38,6 +38,86 @@ pub async fn spawn_server(config: ArmConfig) -> (SocketAddr, Arc<ArmSupervisor>)
     (addr, supervisor)
 }
 
+pub struct ExecutorRigGuard {
+    handle: Option<armd::rt_core::executor::RtExecutorHandle>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ExecutorRigGuard {
+    fn drop(&mut self) {
+        self.server.abort();
+        if let Some(h) = self.handle.take() {
+            h.stop_and_join();
+        }
+    }
+}
+
+pub async fn spawn_executor_server(
+    config: ArmConfig,
+) -> (SocketAddr, Arc<ArmSupervisor>, ExecutorRigGuard) {
+    spawn_executor_server_with_supervisor(Arc::new(ArmSupervisor::new(config))).await
+}
+
+pub async fn spawn_executor_server_with_supervisor(
+    supervisor: Arc<ArmSupervisor>,
+) -> (SocketAddr, Arc<ArmSupervisor>, ExecutorRigGuard) {
+    let handle = supervisor
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(10),
+        ))
+        .await
+        .expect("start RT executor");
+    let router = create_router(supervisor.clone(), OperatorAuth::disabled());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (
+        addr,
+        supervisor,
+        ExecutorRigGuard {
+            handle: Some(handle),
+            server,
+        },
+    )
+}
+
+pub async fn executor_torqued_rig(
+    supervisor: Arc<ArmSupervisor>,
+    q: &[f32],
+) -> (
+    TestSocket,
+    u64,
+    u64,
+    Arc<ArmSupervisor>,
+    SocketAddr,
+    ExecutorRigGuard,
+) {
+    {
+        let mut inner = supervisor.inner().write().await;
+        if inner.driver.is_none() {
+            inner.commanded_positions = q.to_vec();
+            inner.measured_positions = q.to_vec();
+            inner.target_positions = q.to_vec();
+        }
+    }
+    let (addr, supervisor, guard) = spawn_executor_server_with_supervisor(supervisor).await;
+    let (mut ws, generation) = controller(addr).await;
+    let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    let ack = rpc(
+        &mut ws,
+        generation,
+        epoch,
+        "/api/v1/torque",
+        serde_json::json!({"enable": true}),
+    )
+    .await;
+    assert_eq!(ack["type"], "command_ack", "{ack}");
+    let epoch = supervisor.fresh_snapshot(None).await.unwrap().obs.epoch_id;
+    (ws, generation, epoch, supervisor, addr, guard)
+}
+
 pub async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(ws: &mut WebSocketStream<S>, message: serde_json::Value) {
     ws.send(Message::Text(message.to_string().into())).await.unwrap();
 }

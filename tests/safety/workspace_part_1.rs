@@ -1,11 +1,12 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+use std::sync::Arc;
 use armd::chain::ArmModel;
 use armd::kinematics::{self, Violation};
 use armd::model::{ArmConfig, ObservationSchema, WorkspacePolicy};
 use armd::safety::SafetyError;
-use armd::{ArmError, SupervisorInner};
+use armd::{ArmError, ArmSupervisor, SupervisorInner};
 
 const HOME: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 const INSPECT: [f32; 7] = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0, 0.0];
@@ -189,46 +190,40 @@ fn workspace_config_validation_and_schema() {
 async fn ws_servo_and_preset_rejections_carry_the_workspace_code() {
     let mut config = ArmConfig::rebot_dm();
     config.lease_timeout_ms = 5000;
-    let (addr, supervisor) = common::spawn_server(config).await;
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = supervisor.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", serde_json::json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
     let (ok, bad) = floor_edge();
     {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = ok.clone();
-        inner.measured_positions = ok.clone();
+        let sup = Arc::new(ArmSupervisor::new(config.clone()));
+        let (mut ws, generation, epoch, _sup, _addr, _exec) =
+            common::executor_torqued_rig(sup, &ok).await;
+        common::servo(&mut ws, generation, epoch, &bad).await;
+        let reject = common::servo_reject_within(&mut ws, 1000).await.expect("servo_reject");
+        assert_eq!(reject["code"], "WORKSPACE_VIOLATION", "{reject}");
+        assert_eq!(reject["status"], 422);
     }
-    let epoch = supervisor.get_observation().await.epoch_id;
-    common::servo(&mut ws, generation, epoch, &bad).await;
-    let reject = common::servo_reject_within(&mut ws, 1000).await.expect("servo_reject");
-    assert_eq!(reject["code"], "WORKSPACE_VIOLATION", "{reject}");
-    assert_eq!(reject["status"], 422);
 
     {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = DIP_A.to_vec();
-        inner.measured_positions = DIP_A.to_vec();
+        let sup = Arc::new(ArmSupervisor::new(config.clone()));
+        let (mut ws, generation, epoch, _sup, _addr, _exec) =
+            common::executor_torqued_rig(sup, &DIP_A).await;
+        let reply = common::preset(&mut ws, generation, epoch, "custom", Some(DIP_B.to_vec())).await;
+        assert_eq!(reply["type"], "preset_reject", "{reply}");
+        assert_eq!(reply["code"], "WORKSPACE_VIOLATION");
+        let reply = common::rpc(&mut ws, generation, epoch, "/api/v1/motion/jog", serde_json::json!({"target_positions": DIP_B})).await;
+        assert_eq!(reply["type"], "command_reject");
+        assert_eq!(reply["code"], "WORKSPACE_VIOLATION");
+        let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
+        assert_eq!(reply["type"], "preset_reject", "park crossing floor must be rejected: {reply}");
+        assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
+        assert_eq!(reply["violation_phase"], "park", "{reply}");
     }
-    let reply = common::preset(&mut ws, generation, epoch, "custom", Some(DIP_B.to_vec())).await;
-    assert_eq!(reply["type"], "preset_reject", "{reply}");
-    assert_eq!(reply["code"], "WORKSPACE_VIOLATION");
-    let reply = common::rpc(&mut ws, generation, epoch, "/api/v1/motion/jog", serde_json::json!({"target_positions": DIP_B})).await;
-    assert_eq!(reply["type"], "command_reject");
-    assert_eq!(reply["code"], "WORKSPACE_VIOLATION");
-    let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
-    assert_eq!(reply["type"], "preset_reject", "park crossing floor must be rejected: {reply}");
-    assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
-    assert_eq!(reply["violation_phase"], "park", "{reply}");
     // From a clear starting pose (INSPECT), park succeeds.
     {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = INSPECT.to_vec();
-        inner.measured_positions = INSPECT.to_vec();
+        let sup = Arc::new(ArmSupervisor::new(config));
+        let (mut ws, generation, epoch, _sup, _addr, _exec) =
+            common::executor_torqued_rig(sup, &INSPECT).await;
+        let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
+        assert_eq!(reply["type"], "preset_ack", "park from INSPECT must succeed: {reply}");
     }
-    let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
-    assert_eq!(reply["type"], "preset_ack", "park from INSPECT must succeed: {reply}");
 }
 
 #[test]
@@ -551,54 +546,47 @@ async fn wire_contract_attaches_structured_fields_to_ws_rejects_and_action_statu
         max_m: p_park.map(|v| (v + 0.03) as f32),
     });
 
-    let (addr, supervisor) = common::spawn_server(cfg).await;
-    let (mut ws, generation) = common::controller(addr).await;
-    let epoch = supervisor.get_observation().await.epoch_id;
-    let ack = common::rpc(&mut ws, generation, epoch, "/api/v1/torque", serde_json::json!({"enable": true})).await;
-    assert_eq!(ack["type"], "command_ack", "{ack}");
-
     {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = INSPECT.to_vec();
-        inner.measured_positions = INSPECT.to_vec();
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        let (mut ws, generation, epoch, _sup, _addr, _exec) =
+            common::executor_torqued_rig(sup, &INSPECT).await;
+
+        // 1. WS command_reject from move_to into keepout:bin_wall
+        let reply = common::rpc(&mut ws, generation, epoch, "/api/v1/action/move_to",
+            serde_json::json!({"position": [p_inspect[0] + 0.05, p_inspect[1], p_inspect[2]], "orientation": null})).await;
+        assert_eq!(reply["type"], "command_reject", "{reply}");
+        assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
+        assert_eq!(reply["constraint_id"], "keepout:bin_wall", "{reply}");
+        assert!(reply["geometry_id"].as_str().is_some(), "{reply}");
+        assert!(matches!(reply["violation_phase"].as_str(), Some("plan" | "sweep")), "{reply}");
+        assert!(reply["reason"].as_str().is_some(), "{reply}");
+
+        // 2. WS preset_reject from park crossing keepout:park_box
+        let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
+        assert_eq!(reply["type"], "preset_reject", "{reply}");
+        assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
+        assert_eq!(reply["constraint_id"], "keepout:park_box", "{reply}");
+        assert_eq!(reply["violation_phase"], "park", "{reply}");
+        assert!(reply["reason"].as_str().is_some(), "{reply}");
     }
-    let epoch = supervisor.get_observation().await.epoch_id;
-
-    // 1. WS command_reject from move_to into keepout:bin_wall
-    let reply = common::rpc(&mut ws, generation, epoch, "/api/v1/action/move_to",
-        serde_json::json!({"position": [p_inspect[0] + 0.05, p_inspect[1], p_inspect[2]], "orientation": null})).await;
-    assert_eq!(reply["type"], "command_reject", "{reply}");
-    assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
-    assert_eq!(reply["constraint_id"], "keepout:bin_wall", "{reply}");
-    assert!(reply["geometry_id"].as_str().is_some(), "{reply}");
-    assert!(matches!(reply["violation_phase"].as_str(), Some("plan" | "sweep")), "{reply}");
-    assert!(reply["reason"].as_str().is_some(), "{reply}");
-
-    // 2. WS preset_reject from park crossing keepout:park_box
-    let reply = common::preset(&mut ws, generation, epoch, "park", None).await;
-    assert_eq!(reply["type"], "preset_reject", "{reply}");
-    assert_eq!(reply["code"], "WORKSPACE_VIOLATION", "{reply}");
-    assert_eq!(reply["constraint_id"], "keepout:park_box", "{reply}");
-    assert_eq!(reply["violation_phase"], "park", "{reply}");
-    assert!(reply["reason"].as_str().is_some(), "{reply}");
 
     // 3. WS servo_reject from floor_edge
     let (ok, bad) = floor_edge();
     {
-        let mut inner = supervisor.inner().write().await;
-        inner.commanded_positions = ok;
-        inner.measured_positions = bad.clone(); // unrelated to check
-        inner.measured_positions = inner.commanded_positions.clone();
+        let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+        let (mut ws, generation, epoch, _sup, _addr, _exec) =
+            common::executor_torqued_rig(sup, &ok).await;
+        common::servo(&mut ws, generation, epoch, &bad).await;
+        let reject = common::servo_reject_within(&mut ws, 1000).await.expect("servo_reject");
+        assert_eq!(reject["code"], "WORKSPACE_VIOLATION", "{reject}");
+        assert_eq!(reject["constraint_id"], "floor_z", "{reject}");
+        assert_eq!(reject["violation_phase"], "servo_target", "{reject}");
+        assert!(reject["geometry_id"].as_str().is_some(), "{reject}");
+        assert!(reject["reason"].as_str().is_some(), "{reject}");
     }
-    common::servo(&mut ws, generation, epoch, &bad).await;
-    let reject = common::servo_reject_within(&mut ws, 1000).await.expect("servo_reject");
-    assert_eq!(reject["code"], "WORKSPACE_VIOLATION", "{reject}");
-    assert_eq!(reject["constraint_id"], "floor_z", "{reject}");
-    assert_eq!(reject["violation_phase"], "servo_target", "{reject}");
-    assert!(reject["geometry_id"].as_str().is_some(), "{reject}");
-    assert!(reject["reason"].as_str().is_some(), "{reject}");
 
     // 4. ActionStatus JSON omits structured fields when non-workspace, includes them on WORKSPACE_VIOLATION
+    let supervisor = Arc::new(ArmSupervisor::new(cfg));
     {
         let mut inner = supervisor.inner().write().await;
         let id = inner.begin_action("place", None);

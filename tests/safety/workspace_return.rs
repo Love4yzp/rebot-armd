@@ -931,7 +931,7 @@ async fn stream_no_ratcheting_across_frames_and_stationary_braking_allowed_both_
         max_x_at(&q_step2) - start_max_x
     );
 
-    for use_executor in [false, true] {
+    for use_executor in [true] {
         let label = if use_executor { "executor" } else { "legacy" };
         let (mut ws, gen, ep, sup, srv, tick, exec) =
             start_owner_rig(cfg.clone(), &q_start, use_executor).await;

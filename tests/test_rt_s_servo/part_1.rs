@@ -413,15 +413,15 @@ async fn buffered_target_across_disconnect_and_preemption_then_replacement_owner
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_four_ws_servo_forms_sequence_rules_reply_correlation_and_rest_restriction() {
-    for executor_mode in [false, true] {
+    {
+        let executor_mode = true;
         let sup = Arc::new(ArmSupervisor::new(ArmConfig {
             lease_timeout_ms: 5_000,
             ..ArmConfig::rebot_dm()
         }));
         let addr = serve(sup.clone()).await;
         let delay: Arc<Mutex<Option<Duration>>> = Arc::new(Mutex::new(None));
-        let legacy_stop = Arc::new(AtomicBool::new(false));
-        let handle = if executor_mode {
+        let handle = {
             let h = sup
                 .start_executor_with_hooks(
                     ExecutorConfig::for_tests(Duration::from_millis(5)),
@@ -435,16 +435,6 @@ async fn all_four_ws_servo_forms_sequence_rules_reply_correlation_and_rest_restr
             wait_until(Duration::from_secs(2), || sup.hub().published_seq() >= 2).await;
             let _ = sup.fresh_snapshot(None).await.unwrap();
             Some(h)
-        } else {
-            let sup_tick = sup.clone();
-            let stop_flag = legacy_stop.clone();
-            tokio::spawn(async move {
-                while !stop_flag.load(Ordering::Acquire) {
-                    sup_tick.tick(0.01).await;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            });
-            None
         };
 
         // REST POST /api/v1/motion/servo MUST remain restricted on both owners.
@@ -591,7 +581,6 @@ async fn all_four_ws_servo_forms_sequence_rules_reply_correlation_and_rest_restr
         }
 
         drop(ws);
-        legacy_stop.store(true, Ordering::Release);
         if let Some(h) = handle {
             h.stop_and_join();
         }

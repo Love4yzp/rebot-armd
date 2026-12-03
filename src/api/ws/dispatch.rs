@@ -299,7 +299,6 @@ pub(super) struct OwnerDispatchCtx<'a> {
     pub(super) recv_supervisor: &'a Arc<ArmSupervisor>,
     pub(super) recv_deps: &'a crate::grasp::GraspDeps,
     pub(super) recv_calib: &'a crate::calibration::CalibrationDeps,
-    pub(super) last_sequence: &'a mut Option<u64>,
     pub(super) action_pending: &'a mut actions::ActionPending,
     pub(super) pending_motion: &'a mut Option<motion::PendingMotion>,
     pub(super) cached_motion_cfg: Option<&'a Arc<crate::rt_core::requests::motion::MotionConfigSnapshot>>,
@@ -333,10 +332,6 @@ pub(super) enum OwnerReply {
         epoch: u64,
     },
     ServoRejectReason(&'static str),
-    ServoRejectApi {
-        epoch: u64,
-        error: ApiError,
-    },
     LeaseLost {
         epoch: u64,
         local_generation: u64,
@@ -388,14 +383,6 @@ impl OwnerReply {
             }),
             Self::ServoRejectReason(reason) => {
                 serde_json::json!({"type": "servo_reject", "reason": reason})
-            }
-            Self::ServoRejectApi { epoch, error } => {
-                let stopped = error.code.as_deref() == Some("STOPPED");
-                let mut r = super::rejection(error, "servo_reject", epoch);
-                if stopped {
-                    r["reason"] = serde_json::json!("stopped");
-                }
-                r
             }
             Self::LeaseLost {
                 epoch,

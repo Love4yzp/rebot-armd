@@ -1200,47 +1200,7 @@ async fn run_legacy_ws_ordinary_owner_handlers_lock_hold_audit() {
     measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/mode/gravity_comp(off)", "/api/v1/mode/gravity_comp", json!({"enable": false}), false, &mut measurements).await;
     reset_test_arm_state(&arm, &sup, INSPECT).await;
 
-    // --- 2. Servo family (FrameKind::Servo, FrameKind::ImplicitServo, /api/v1/motion/servo) ---
-    {
-        let mut s_q = INSPECT;
-        s_q[0] += 0.02;
-        let before = sup.tick_samples().len();
-        let ep = sup.get_observation().await.epoch_id;
-        common::send(
-            &mut ws,
-            json!({"type": "servo", "generation": gen, "epoch_id": ep, "sequence_id": 100, "positions": s_q}),
-        )
-        .await;
-        let rej = common::servo_reject_within(&mut ws, 50).await;
-        assert!(rej.is_none(), "frame:servo rejected: {rej:?}");
-        let samples = sup.tick_samples();
-        let max_hold = samples[before.min(samples.len())..].iter().map(|s| s.writer_hold_us).max().unwrap_or(0);
-        measurements.push(("frame:servo", max_hold, "accepted".into()));
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-    }
-    {
-        let mut s_q = INSPECT;
-        s_q[0] += 0.015;
-        let before = sup.tick_samples().len();
-        let ep = sup.get_observation().await.epoch_id;
-        common::send(
-            &mut ws,
-            json!({"type": "joint_positions", "generation": gen, "epoch_id": ep, "sequence_id": 101, "positions": s_q}),
-        )
-        .await;
-        let rej = common::servo_reject_within(&mut ws, 50).await;
-        assert!(rej.is_none(), "frame:implicit_servo rejected: {rej:?}");
-        let samples = sup.tick_samples();
-        let max_hold = samples[before.min(samples.len())..].iter().map(|s| s.writer_hold_us).max().unwrap_or(0);
-        measurements.push(("frame:implicit_servo", max_hold, "accepted".into()));
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-    }
-    {
-        let mut s_q = INSPECT;
-        s_q[0] += 0.015;
-        measure_ws_rpc(&mut ws, gen, &sup, "/api/v1/motion/servo", "/api/v1/motion/servo", json!({"targets": s_q}), true, &mut measurements).await;
-        reset_test_arm_state(&arm, &sup, INSPECT).await;
-    }
+    // --- 2. Servo family is ExecutorOnly (verified in test_rt_s_servo) ---
 
     // --- 3. Actions family (all 12 DispatchHandler::Owner entries with real planning) ---
     let action_cases: Vec<(&'static str, &'static str, serde_json::Value, bool)> = vec![
