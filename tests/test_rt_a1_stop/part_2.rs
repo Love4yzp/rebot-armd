@@ -1036,7 +1036,7 @@ fn start_motion_wrapper_enforces_stamp_and_no_motion_entry_point_resamples() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let required_signatures = [
         ("src/supervisor/driver_transitions/enable_prepare.rs", "pub fn enable_torque("),
-        ("src/supervisor/driver_transitions/torque_off_gate.rs", "pub(crate) fn begin_enable_torque_transition("),
+        ("src/supervisor/driver_transitions/torque_off_gate.rs", "pub(crate) fn begin_enable_torque_transition_with_seq("),
         ("src/supervisor/motion.rs", "pub fn jog("),
         ("src/supervisor/motion.rs", "pub fn jog_action("),
         ("src/supervisor/motion.rs", "pub fn jog_action_with_speed_scale("),

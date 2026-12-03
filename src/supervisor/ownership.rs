@@ -764,23 +764,6 @@ impl ArmSupervisor {
         }
     }
 
-    /// Re-publishes the revision-tagged off-thread [`ActionPrepEnv`] snapshot into [`StateHub`]
-    /// from the Legacy owner lock (no-op in Executor mode, where config mutations update `StateHub`).
-    pub async fn refresh_prep_env(&self) {
-        if self.owner_mode() != OWNER_LEGACY {
-            return;
-        }
-        let inner = self.inner.read().await;
-        if !inner.detached {
-            self.hub.update_prep_env(Arc::new(
-                crate::rt_core::requests::actions::ActionPrepEnv::from_inner(&inner),
-            ));
-            self.hub.set_service_identity(Arc::new(
-                crate::rt_core::publish::ServiceIdentity::from_inner(&inner),
-            ));
-        }
-    }
-
     pub(super) fn check_legacy_under_guard(&self, inner: &SupervisorInner) -> Result<(), ArmError> {
         let mode = self.owner_mode.load(Ordering::Acquire);
         if !inner.detached && mode == OWNER_LEGACY && !self.has_detached_safe_hold() {

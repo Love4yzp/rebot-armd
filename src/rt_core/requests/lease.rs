@@ -650,14 +650,6 @@ pub fn prepare_torque(
     })
 }
 
-/// Single owner-side RT install function for `TransitionOp::TorqueOn` (consumes A1's `Admitted<'_>`
-/// by value; zero heap allocations).
-pub fn install_torque_on_transition(
-    admitted: crate::supervisor::Admitted<'_>,
-) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
-    SupervisorInner::begin_enable_torque_transition(admitted)
-}
-
 /// Broker-aware `TransitionOp::TorqueOn` install binding `client_seq` into `EnableAuthority`
 /// for one-shot admission-bound MIT qualification proof verification.
 pub fn install_torque_on_transition_with_seq(

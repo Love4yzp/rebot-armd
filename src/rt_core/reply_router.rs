@@ -1463,44 +1463,6 @@ impl ActionReplyRouter {
         })
     }
 
-    /// Reserves 1 bounded P-F1 terminal credit for an ACK-bearing session, preserving the full
-    /// `AwaitingAck -> (AwaitingAckCommit ->) AckCommitted` wire-ACK barrier.
-    #[allow(dead_code)]
-    pub(crate) fn reserve_session_terminal_with_ack(
-        &mut self,
-        client: ClientId,
-        action_id: ActionId,
-        policy: ExternalDestinationPolicy,
-        require_ack_commit: bool,
-        wire_tracker: Option<Arc<WsWireAckTracker>>,
-    ) -> Result<(SessionTerminalTicket, oneshot::Receiver<Result<Reply, OwnerError>>), ExternalSubmitError>
-    {
-        let target = self.check_external_admission(client, policy)?;
-        let request = self.alloc_session_request_id();
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.commit_external_route(
-            request,
-            client,
-            target,
-            ack_tx,
-            require_ack_commit,
-            wire_tracker,
-        );
-        let route_gen = self
-            .external_routes
-            .get(&request)
-            .map_or(0, |r| r.route_gen);
-        Ok((
-            SessionTerminalTicket {
-                request,
-                client,
-                action_id,
-                route_gen,
-            },
-            ack_rx,
-        ))
-    }
-
     /// Releases a reserved session terminal credit on admission rollback (exact `(request, client,
     /// route_gen)` match required; idempotent after consumption or close).
     pub(crate) fn release_session_terminal(&mut self, ticket: &SessionTerminalTicket) -> bool {

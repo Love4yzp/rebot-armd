@@ -474,17 +474,6 @@ impl SupervisorInner {
         })
     }
 
-    /// Starts a torque-enable transition without waiting for its confirmation (the RT's
-    /// `commit_transition`). Requires a valid [`AdmissionStamp`] checked first under the owner lock
-    /// and drives the single authoritative budgeted enable reducer (`Enable -> Validate -> Armed | FailedHold`)
-    /// carrying live [`EnableAuthority`] checks (lease generation, owner conn, epoch) into `FailedHold`.
-    pub(crate) fn begin_enable_torque_transition(
-        admitted: Admitted<'_>,
-    ) -> Result<Result<crate::rt_core::ops::TorqueProgress, &'static str>, &'static str> {
-        let req_id = admitted.stamp().request_id;
-        Self::begin_enable_torque_transition_with_seq(admitted, req_id)
-    }
-
     pub(crate) fn begin_enable_torque_transition_with_seq(
         admitted: Admitted<'_>,
         client_seq: u64,

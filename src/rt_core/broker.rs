@@ -1440,10 +1440,6 @@ impl<P> Taken<'_, P> {
         self.d.kind.plan().and_then(|plan| self.intake.plans.get(plan))
     }
 
-    /// Sends the terminal of an earlier install before this command's answer (an install
-    /// that supersedes the active one).
-    pub fn terminal_before(&mut self, i: Installed, outcome: Outcome) { self.intake.terminal(i, outcome); }
-
     /// Acknowledges the commit proven by `committed`, which must have been made for this
     /// request: a proof of another request refuses the command (`COMMIT_MISMATCH`) instead.
     /// An install or transition acknowledged without an action is refused too
