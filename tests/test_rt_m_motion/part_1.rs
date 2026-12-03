@@ -475,6 +475,44 @@ async fn validation_precedence_commissioning_motion_config_revision_and_zero_mut
     drop(ws);
     drop(_exec);
 
+    // Commissioning WS jog with `speed_scale: 0.2` populates `active_trajectory.motion_vel_caps`
+    // (driverless executor hands back the real `SupervisorInner` via `handback_to_legacy` without
+    // quiescing the trajectory, letting us inspect `motion_vel_caps` directly).
+    let sup_caps = Arc::new(ArmSupervisor::new(cfg.clone()));
+    let (mut ws_caps, gen_caps, epoch_caps, sup_caps, _, exec_caps) =
+        common::executor_torqued_rig(sup_caps, &start_q).await;
+    let mut target_caps = sup_caps.get_observation().await.commanded_positions;
+    target_caps[0] += 0.1;
+    let ok_caps = common::rpc(
+        &mut ws_caps,
+        gen_caps,
+        epoch_caps,
+        "/api/v1/motion/jog",
+        json!({"target_positions": target_caps, "speed_scale": 0.2}),
+    )
+    .await;
+    assert_eq!(ok_caps["type"], "command_ack", "{ok_caps}");
+    let (legacy_stop, legacy_jh) = sup_caps
+        .handback_to_legacy_with_live_loop(Duration::from_secs(2), Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert_eq!(sup_caps.owner_mode(), armd::supervisor::OWNER_LEGACY, "handback must restore real SupervisorInner");
+    {
+        let inner_caps = sup_caps.inner().read().await;
+        let (caps, cap_dof) = inner_caps
+            .active_trajectory
+            .as_ref()
+            .and_then(|t| t.motion_vel_caps)
+            .expect("commissioning WS jog must populate motion_vel_caps");
+        assert_eq!(cap_dof, cfg.dof);
+        assert!(caps[0] > 0.0 && caps[0] <= cfg.limits[0].max_velocity * 0.2 + 1e-4, "caps[0]={}", caps[0]);
+    }
+    legacy_stop.store(true, Ordering::SeqCst);
+    let _ = legacy_jh.join();
+    sup_caps.stop_motion().await;
+    drop(ws_caps);
+    drop(exec_caps);
+
     // 2c. motion_config_revision invalidation with unchanged workspace_revision + zero mutation on refusal.
     let (mut drv2, _) = MotionTestDriver::new(start_q.clone(), Duration::ZERO, Duration::ZERO, None);
     drv2.caps.torque_feedback = false;
