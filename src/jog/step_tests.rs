@@ -409,12 +409,11 @@ fn closed_loop_first_order_lag_stays_smooth_without_hard_hold() {
 }
 
 #[test]
-fn speed_scale_scales_lag_cap_without_exceeding_lead() {
+fn lag_cap_is_unscaled_by_speed_scale_and_small_twist_is_unclamped() {
     let m = make_model(&ArmConfig::rebot_dm());
     let dt = 0.02;
     let twist = [0.30, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let mut rates = [0.0f64; 3];
-    for (idx, speed_scale) in [0.3, 0.6, 1.0].into_iter().enumerate() {
+    for speed_scale in [0.3, 0.6, 1.0] {
         let mut st = JogState::default();
         assert!(st.reseed(&m, &B601_INSPECT));
         let out = st.step(
@@ -432,18 +431,34 @@ fn speed_scale_scales_lag_cap_without_exceeding_lead() {
         assert_eq!(out.status, status::OK);
         assert_ne!(out.limited & limited::LAG_CAP, 0, "speed={speed_scale}: {out:?}");
         assert_eq!(out.limited & limited::LAG_HOLD, 0);
-        let max_rate = (0..3)
-            .map(|j| (out.q_target[j] - B601_INSPECT[j]).abs() / dt)
+        let max_step = (0..3)
+            .map(|j| (out.q_target[j] - B601_INSPECT[j]).abs())
             .fold(0.0, f64::max);
         assert!(
-            (max_rate - m.v_lag[0] * speed_scale).abs() < 1e-9,
-            "speed={speed_scale}: got {max_rate}, want {}",
-            m.v_lag[0] * speed_scale
+            (max_step - m.v_lag[0] * dt).abs() < 1e-11,
+            "speed={speed_scale}: got {max_step}, want {}",
+            m.v_lag[0] * dt
         );
-        rates[idx] = max_rate;
     }
-    assert!(rates[2] > 1.5 * rates[1], "100% ({}) must beat 60% ({})", rates[2], rates[1]);
-    assert!(rates[1] > 1.5 * rates[0], "60% ({}) must beat 30% ({})", rates[1], rates[0]);
+
+    // A twist small enough at 30 % is not LAG_CAP-bound.
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let out_small = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.05, 0.0, 0.0, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            mode: MODE_CARTESIAN,
+            dt_s: dt,
+            speed_scale: 0.3,
+        },
+    );
+    assert_eq!(out_small.status, status::OK);
+    assert_eq!(out_small.limited & limited::LAG_CAP, 0, "small twist at 30%: {out_small:?}");
+    assert!((out_small.scale - 1.0).abs() < 1e-12, "expected unscaled step, got {}", out_small.scale);
 }
 
 #[test]
@@ -576,7 +591,7 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     let mut st = JogState::default();
     assert!(st.reseed(&m, &B601_INSPECT));
 
-    // 1) Look up (-0.8 rad/s on J4 at 60%): only J4 moves, clamped by speed-scaled LAG_CAP.
+    // 1) Look up (-0.8 rad/s on J4 at 60% -> -0.48 rad/s): only J4 moves, unscaled by LAG_CAP.
     let out_j4 = st.step(
         &m,
         &JogInput {
@@ -591,15 +606,14 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     );
     assert_eq!(out_j4.status, status::OK);
     assert_eq!(out_j4.residual, 0.0);
-    assert_ne!(out_j4.limited & limited::LAG_CAP, 0);
-    assert_ne!(out_j4.limited & (1 << 3), 0);
+    assert_eq!(out_j4.limited & limited::LAG_CAP, 0);
     for j in [0, 1, 2, 4, 5] {
         assert_eq!(out_j4.q_target[j], B601_INSPECT[j], "joint {j} must be unchanged");
     }
-    let want_dq4 = -(m.v_lag[3] * 0.6 * dt);
+    let want_dq4 = -(0.8 * 0.6 * dt).min(m.vmax[3].min(m.v_lag[3]) * dt);
     assert!((out_j4.q_target[3] - B601_INSPECT[3] - want_dq4).abs() < 1e-12);
 
-    // 2) Look right (+0.8 rad/s on J5 at 60%): only J5 moves.
+    // 2) Look right (+0.8 rad/s on J5 at 60% -> +0.48 rad/s): only J5 moves.
     let out_j5 = st.step(
         &m,
         &JogInput {
@@ -616,7 +630,7 @@ fn joint_rate_mode_moves_only_j4_j5_and_obeys_all_bounds() {
     for j in [0, 1, 2, 3, 5] {
         assert_eq!(out_j5.q_target[j], B601_INSPECT[j], "joint {j} must be unchanged");
     }
-    let want_dq5 = m.v_lag[4] * 0.6 * dt;
+    let want_dq5 = (0.8 * 0.6 * dt).min(m.vmax[4].min(m.v_lag[4]) * dt);
     assert!((out_j5.q_target[4] - B601_INSPECT[4] - want_dq5).abs() < 1e-12);
 
     // 3) LAG_HOLD and ECHO_HOLD still stop joint-rate steps cleanly.
