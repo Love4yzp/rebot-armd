@@ -28,6 +28,7 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 mod admission;
+pub mod backend;
 mod depth;
 mod geometry;
 mod orchestrator;
@@ -35,6 +36,8 @@ mod perception;
 mod planning;
 mod setup;
 mod tasks;
+
+pub use backend::{parse_explicit_strategy, Planner, PlannerSource, ResolvedPlanner};
 
 pub use admission::{
     begin, begin_executor, begin_macro_spec, begin_with_stamp, spawn, spawn_with_deadline, start,
