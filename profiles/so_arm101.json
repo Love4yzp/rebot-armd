@@ -67,6 +67,7 @@
   "max_temperature": 70.0,
   "control_frequency_hz": 50,
   "planned_max_velocity": 0.5,
+  "jog_speed_scale_max": 0.3,
   "kinematics": "Urdf",
   "gravity_model": "Urdf",
   "urdf": "../assets/so101_new_calib.urdf",
