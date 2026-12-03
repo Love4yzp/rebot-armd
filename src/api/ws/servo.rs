@@ -619,26 +619,11 @@ async fn handle_executor_ws_servo_inner(
             Some(OffRtAbortClass::IngressRefused),
         ));
     }
-    if value.get("jog").is_some() && value.get("model_rev").is_none() {
-        return Some((
-            Some(json!({"type": "servo_reject", "reason": "invalid_jog"})),
-            Some(OffRtAbortClass::IngressRefused),
-        ));
-    }
     let strict_jog = match parse_jog_tag_strict(value) {
         Ok(tag) => tag,
         Err(reason) => {
             return Some((
                 Some(json!({"type": "servo_reject", "reason": reason})),
-                Some(OffRtAbortClass::IngressRefused),
-            ));
-        }
-    };
-    let kin_hash = match KinModelHub::parse_servo_kin_hash(value.get("model_rev")) {
-        Ok(hash) => hash,
-        Err(reason) => {
-            return Some((
-                Some(json!({"type":"servo_reject", "reason": reason})),
                 Some(OffRtAbortClass::IngressRefused),
             ));
         }
@@ -658,6 +643,21 @@ async fn handle_executor_ws_servo_inner(
         (tag.armed, tag.seq)
     } else {
         (0, 0)
+    };
+    if strict_jog.is_some() && value.get("model_rev").is_none() {
+        return Some((
+            Some(json!({"type": "servo_reject", "reason": "invalid_jog"})),
+            Some(OffRtAbortClass::IngressRefused),
+        ));
+    }
+    let kin_hash = match KinModelHub::parse_servo_kin_hash(value.get("model_rev")) {
+        Ok(hash) => hash,
+        Err(reason) => {
+            return Some((
+                Some(json!({"type":"servo_reject", "reason": reason})),
+                Some(OffRtAbortClass::IngressRefused),
+            ));
+        }
     };
     if is_streaming {
         let seq_opt = if strict_jog.is_none() {
