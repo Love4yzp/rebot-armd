@@ -84,17 +84,26 @@ fn jog_caps_honour_speed_cap_and_jog_speed_scale_max() {
     assert!((dm_file_snap.caps.linear_mps - 0.30).abs() < 1e-12, "{:?}", dm_file_snap.caps);
     assert!((dm_file_snap.caps.angular_rps - 1.0).abs() < 1e-12, "{:?}", dm_file_snap.caps);
     assert!((dm_file_snap.caps.view_wmax_rps - 0.8).abs() < 1e-12, "{:?}", dm_file_snap.caps);
-    // Custom jog.view.wmax overrides the default; invalid values fail closed.
-    let mut custom_w = b601();
-    custom_w.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: 0.65 } });
-    custom_w.validate().unwrap();
-    assert!((snapshot(&custom_w).caps.view_wmax_rps - 0.65).abs() < 1e-12);
-    for bad in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+    // Custom jog.view.wmax overrides the default up to 3.0 rad/s; out-of-range values fail closed.
+    for ok_w in [0.65, 3.0] {
+        let mut custom_w = b601();
+        custom_w.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: ok_w } });
+        custom_w.validate().unwrap();
+        assert!((snapshot(&custom_w).caps.view_wmax_rps - ok_w).abs() < 1e-12);
+    }
+    for bad in [0.0, -0.5, 3.01, 12.0, f64::NAN, f64::INFINITY] {
         let mut c = b601();
         c.jog = Some(armd::jog::JogProfileConfig { view: armd::jog::JogViewConfig { wmax: bad } });
-        assert!(c.validate().is_err(), "validate view.wmax={bad:?}");
-        assert!(KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new()).is_err(), "from_config view.wmax={bad:?}");
+        let err = c.validate().expect_err(&format!("validate view.wmax={bad:?}"));
+        assert!(err.contains("jog.view.wmax") && err.contains("3.0"), "unexpected error: {err}");
+        let snap_err = KinSnapshot::from_config(&c, Vec::new(), served_period_s(&c), Vec::new())
+            .expect_err(&format!("from_config view.wmax={bad:?}"));
+        assert!(snap_err.contains("jog.view.wmax") && snap_err.contains("3.0"), "unexpected error: {snap_err}");
     }
+    let mut bad_snap = snapshot(&b601());
+    bad_snap.caps.view_wmax_rps = 3.01;
+    let model_err = JogModel::from_snapshot(&bad_snap).expect_err("from_snapshot must reject view_wmax_rps > 3.0");
+    assert!(model_err.contains("view_wmax_rps") && model_err.contains("3.0"), "unexpected error: {model_err}");
 
     // speed_cap below default combines with jog_speed_scale_max via min(default, speed_cap) * scale.
     let mut cfg = b601();
@@ -665,11 +674,37 @@ fn abi_slot_handles_reseed_and_staleness() {
     io[8..16].copy_from_slice(&committed);
     io[16..24].copy_from_slice(&committed);
     for bad_mode in [f64::NAN, 0.5, -1.0, 2.0, f64::INFINITY] {
+        let alt_seed = [0.1, -1.0, -1.4, 1.2, 0.2, 0.1, 0.42, 0.0];
+        io[IO_Q_RESEED..IO_Q_RESEED + 8].copy_from_slice(&alt_seed);
+        io[IO_FLAGS] = 1.0;
         io[24..30].copy_from_slice(&[0.0, 0.0, 0.0, -0.5, 0.0, 0.0]);
         io[IO_MODE] = bad_mode;
         assert_eq!(abi::step(h), status::INVALID_INPUT, "bad IO_MODE {bad_mode:?} must fail");
-        assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 8], &committed, "q_cand must stay unchanged on bad mode {bad_mode:?}");
+        assert_eq!(io[IO_FLAGS], 1.0, "bad IO_MODE {bad_mode:?} must not consume FLAG_RESEED");
+        assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 8], &committed, "q_ref/q_cand must stay unchanged on bad mode {bad_mode:?}");
+        // Restore reseed slot and clear flag before checking that the prior committed target survived.
+        io[IO_Q_RESEED..IO_Q_RESEED + 8].copy_from_slice(&committed);
+        io[IO_FLAGS] = 0.0;
     }
+    // Verify prior committed state survived and FLAG_RESEED still works on a subsequent valid mode.
+    io[IO_MODE] = 1.0;
+    io[24..30].copy_from_slice(&[0.0; 6]);
+    assert_eq!(abi::step(h), status::OK);
+    assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 8], &committed, "committed target must survive rejected reseed+bad-mode");
+    let new_seed = [0.05, -1.167, -1.565, 1.435, 0.0, 0.0, 0.42, 0.0];
+    io[IO_Q_RESEED..IO_Q_RESEED + 8].copy_from_slice(&new_seed);
+    io[8..16].copy_from_slice(&new_seed);
+    io[16..24].copy_from_slice(&new_seed);
+    io[IO_FLAGS] = 1.0;
+    io[IO_MODE] = 2.0;
+    assert_eq!(abi::step(h), status::INVALID_INPUT);
+    assert_eq!(io[IO_FLAGS], 1.0, "FLAG_RESEED preserved across invalid IO_MODE");
+    io[IO_MODE] = 1.0;
+    assert_eq!(abi::step(h), status::OK, "preserved FLAG_RESEED succeeds once IO_MODE is valid");
+    assert_eq!(io[IO_FLAGS], 0.0, "FLAG_RESEED consumed on valid IO_MODE");
+    assert_eq!(&io[IO_Q_TARGET..IO_Q_TARGET + 6], &new_seed[..6], "reseed applied on valid IO_MODE");
+    assert_eq!(abi::commit(h), status::OK);
+    let committed: [f64; 8] = std::array::from_fn(|i| io[IO_Q_TARGET + i]);
     io[IO_MODE] = 1.0;
     for off_axis in [[0.2, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.2]] {
         io[24..30].copy_from_slice(&off_axis);

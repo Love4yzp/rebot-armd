@@ -28,6 +28,8 @@ pub const DEFAULT_LINEAR_CAP_MPS: f64 = 0.30;
 pub const DEFAULT_ANGULAR_CAP_RPS: f64 = 1.0;
 /// Default view-frame look wrist rate for J4/J5 at 100% speed (rad/s, matches legacy `CFG.view.wmax`).
 pub const DEFAULT_VIEW_LOOK_WMAX_RPS: f64 = 0.8;
+/// Upper bound on profile `jog.view.wmax` (rad/s); keeps direct wrist steps well inside `ECHO_HOLD_RAD`.
+pub const MAX_VIEW_LOOK_WMAX_RPS: f64 = 3.0;
 /// Damping threshold on the smallest singular value of the weighted task Jacobian (§1.2 item 5).
 /// Placeholder until measured per profile in sim (open question 1).
 pub const DEFAULT_SIGMA0: f64 = 0.02;
@@ -57,8 +59,11 @@ pub struct JogProfileConfig {
 
 impl JogProfileConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.view.wmax.is_finite() || self.view.wmax <= 0.0 {
-            return Err(format!("jog.view.wmax must be positive and finite (got {})", self.view.wmax));
+        if !self.view.wmax.is_finite() || self.view.wmax <= 0.0 || self.view.wmax > MAX_VIEW_LOOK_WMAX_RPS {
+            return Err(format!(
+                "jog.view.wmax must be finite in (0, {MAX_VIEW_LOOK_WMAX_RPS:.1}] rad/s (got {})",
+                self.view.wmax
+            ));
         }
         Ok(())
     }
@@ -324,6 +329,12 @@ impl JogModel {
             || ![c.linear_mps, c.angular_rps, c.view_wmax_rps, t.rot_weight, t.sigma0].iter().all(|v| v.is_finite())
         {
             return Err("caps and tuning must be positive and finite".into());
+        }
+        if c.view_wmax_rps > MAX_VIEW_LOOK_WMAX_RPS {
+            return Err(format!(
+                "caps.view_wmax_rps must be <= {MAX_VIEW_LOOK_WMAX_RPS:.1} rad/s (got {})",
+                c.view_wmax_rps
+            ));
         }
         let v_lag = s.jog_lag.validate_and_extract(arm_dof, lead)?;
         Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, lead, period, caps: c, tuning: t })

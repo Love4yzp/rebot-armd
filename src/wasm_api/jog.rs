@@ -22,7 +22,7 @@ use std::cell::RefCell;
 
 use serde_json::{json, Value};
 
-use crate::jog::step::status;
+use crate::jog::step::{status, MODE_CARTESIAN, MODE_JOINT_RATE};
 use crate::jog::{JogInput, JogModel, JogState, KinSnapshot, KIN_ABI};
 
 /// Identity of the jog code (sources and ABI), equal in armd and in the WASM module built from
@@ -106,18 +106,19 @@ pub fn step(handle: u32) -> u32 {
     with_slot(handle, |s| {
         let io = &mut *s.io;
         let rd = |io: &[f64; IO_LEN], at: usize| -> [f64; 8] { std::array::from_fn(|i| io[at + i]) };
-        if (io[IO_FLAGS] as u32) & FLAG_RESEED != 0 {
+        let frame = io[IO_FRAME];
+        let mode_f = io[IO_MODE];
+        let mode = if (0.0..=255.0).contains(&mode_f) && mode_f.fract() == 0.0 { mode_f as u8 } else { u8::MAX };
+        if (mode == MODE_CARTESIAN || mode == MODE_JOINT_RATE) && ((io[IO_FLAGS] as u32) & FLAG_RESEED != 0) {
             s.state.reseed(&s.model, &rd(io, IO_Q_RESEED));
             io[IO_FLAGS] = f64::from((io[IO_FLAGS] as u32) & !FLAG_RESEED);
         }
-        let frame = io[IO_FRAME];
-        let mode = io[IO_MODE];
         let inp = JogInput {
             q_meas: rd(io, IO_Q_MEAS),
             echo: rd(io, IO_ECHO),
             twist: std::array::from_fn(|i| io[IO_TWIST + i]),
             frame: if (0.0..=255.0).contains(&frame) && frame.fract() == 0.0 { frame as u8 } else { u8::MAX },
-            mode: if (0.0..=255.0).contains(&mode) && mode.fract() == 0.0 { mode as u8 } else { u8::MAX },
+            mode,
             dt_s: io[IO_DT],
             speed_scale: io[IO_SPEED_SCALE],
         };
