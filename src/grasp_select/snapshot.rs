@@ -389,7 +389,7 @@ pub fn snapshot_id(s: &Snapshot) -> String {
     let st = &s.setup;
     for v in [
         st.table_z_m, st.approach_height_m, st.grasp_height_m, st.lift_height_m, st.camera_tilt_deg, st.fx_px, st.fy_px,
-        st.approach_speed_mps, st.descend_speed_mps, st.max_grasp_width_m,
+        st.approach_speed_mps, st.descend_speed_mps, st.max_grasp_width_m, st.max_tool_tilt_deg,
         st.timeout_s, st.phase_timeout_s, st.settle_delay_s, st.lost_timeout_s,
         st.post_lift_settle_ms as f64, st.descend_contact_stop_nm.unwrap_or(-1.0),
         f64::from(u8::from(st.align_j6)), st.align_min_angle_conf,

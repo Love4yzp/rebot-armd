@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::{ArmDriver, ArmDriverError, JointTarget, TorqueProgress, TxBatchOutcome};
+use super::{ArmDriver, ArmDriverError, JointTarget, TorqueOutcome, TorqueProgress, TxBatchOutcome};
 use crate::model::JointState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,9 @@ pub struct ProbeReport {
     pub failure: Option<ProbeFailure>,
     /// Attributable startup telemetry showed motion during this survey.
     pub measured_motion: bool,
+    /// Axes (bit per axis) whose startup reads gave no valid reply: missing,
+    /// malformed or a nonzero servo status. Their torque state is unproven.
+    pub unanswered: u64,
 }
 
 impl ProbeReport {
@@ -155,6 +158,7 @@ impl ProbeReport {
         complete: true,
         failure: None,
         measured_motion: false,
+        unanswered: 0,
     };
 }
 
@@ -262,6 +266,23 @@ pub trait RtDriverExt {
     /// All I/O here is budgeted. No exempt operations are permitted.
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
         Ok(())
+    }
+
+    /// Reserve scheduled post-output slots for a rest-qualified ProcessExit.
+    /// The cutoff is in the driver's clock domain. Admission performs no I/O.
+    fn begin_scheduled_shutdown(&mut self, _deadline: Instant, _lease_gen: Option<u64>) -> bool {
+        false
+    }
+
+    fn scheduled_shutdown_pending(&self) -> bool {
+        false
+    }
+
+    fn cancel_scheduled_shutdown(&mut self) {}
+
+    /// Metered service restricted to the owner's deferred shutdown request.
+    fn service_scheduled_shutdown(&mut self) -> Result<TorqueProgress, ArmDriverError> {
+        Ok(TorqueProgress::Done(TorqueOutcome::Unconfirmed))
     }
 
     /// Refreshes cached disarm evidence for a deferred shutdown commit under the same

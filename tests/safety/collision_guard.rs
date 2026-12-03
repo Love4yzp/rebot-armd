@@ -245,6 +245,10 @@ fn profile_section_is_validated() {
     assert!(c.validate().unwrap_err().contains("clear_ratio"));
     let mut c = profile(Some(CollisionPolicy { max_auto_resumes: 16, ..policy() }));
     assert!(c.validate().is_err());
+    for invalid in [-0.1, f32::INFINITY] {
+        let mut config = profile(Some(CollisionPolicy { rest_tolerances: Some([invalid; 6]), ..policy() }));
+        assert!(config.validate().unwrap_err().contains("rest_tolerances"));
+    }
     let v: ArmConfig = serde_json::from_value({
         let mut v = serde_json::to_value(ArmConfig::rebot_dm()).unwrap();
         v["collision"] = json!({"enabled": true, "persist_ticks": 6});
@@ -446,6 +450,36 @@ fn supported_joints_at_the_resting_pose_do_not_trip() {
     arm.set_residual(2, 7.5);
     ticks(&mut inner, 5);
     assert_eq!(inner.collision.hold.map(|h| h.joint), Some(2), "J3 away from home trips");
+}
+
+#[test]
+fn b601_dm_support_exemption_allows_base_offset_at_rest() {
+    let mut policy = ArmConfig::rebot_dm().collision.unwrap();
+    policy.enabled = true;
+    let (mut inner, arm) = rig(Some(policy));
+    let mut q = inner.config.resting_positions().to_vec();
+    let rest_tolerance = inner.config.resting_pose.as_ref().unwrap().position_tolerances[0];
+    assert_eq!(rest_tolerance, 0.15);
+    assert!((q[0] - (-0.163)).abs() > rest_tolerance);
+    q[0] = -0.163;
+    arm.0.lock().unwrap().q.copy_from_slice(&q);
+    inner.commanded_positions = q.clone();
+    inner.target_positions = q;
+    ticks(&mut inner, 3);
+
+    assert_eq!(inner.collision_supported_joints(), [false, true, true, true, false, false]);
+    arm.set_residual(2, 7.6);
+    let obs = ticks(&mut inner, 10);
+    assert!((obs.residual_torques.unwrap()[2] - 7.6).abs() < 0.001);
+    assert!(inner.collision.hold.is_none(), "supported J3 must not trip");
+
+    // Moving a wrist axis beyond its 0.5 rad support tolerance ends the whole exemption.
+    arm.0.lock().unwrap().q[5] += 0.55;
+    inner.commanded_positions[5] += 0.55;
+    inner.target_positions[5] += 0.55;
+    ticks(&mut inner, 5);
+    assert_eq!(inner.collision_supported_joints(), [false; 6]);
+    assert_eq!(inner.collision.hold.map(|h| h.joint), Some(2));
 }
 
 /// The support exemption needs a tolerance for every arm joint: a profile with a short

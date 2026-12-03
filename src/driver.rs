@@ -24,6 +24,11 @@ pub enum RtWriterState {
 }
 pub(crate) mod common;
 pub(crate) mod bus_servo;
+
+/// Decision record of the last scheduled Feetech shutdown, for logging off-RT after a refusal.
+pub fn feetech_shutdown_report() -> Option<String> {
+    bus_servo::feetech::shutdown_diag::report()
+}
 pub use bus_servo::FashionStarArmDriver;
 pub use bus_servo::FeetechArmDriver;
 pub(crate) mod can_servo;
@@ -1042,6 +1047,10 @@ pub trait ArmDriver: Send {
     /// Bitmask of 0-based joint indices that have already received a disable frame in the
     /// active/partial disable sequence (R12 B3). Cleared when all joints complete or on enable.
     fn disable_dispatched_mask(&self) -> u64 { 0 }
+
+    /// True when `Done(Unconfirmed)` for a disable means torque may still be on (the window
+    /// ended without proof), so the owner must keep the disable pending and retry it.
+    fn disable_unconfirmed_is_pending(&self) -> bool { false }
 
     /// Aborts any pending enable handshake without transmitting further enable frames
     /// (called when E-stop or a fault intervenes mid-enable).

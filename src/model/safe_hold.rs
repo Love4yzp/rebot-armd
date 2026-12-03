@@ -13,6 +13,8 @@ pub enum SafeHoldReason {
     HandbackStalled = 4,
     SessionUncertainState = 5,
     StartupEnergized = 6,
+    #[serde(rename = "FEETECH_GOAL_MISMATCH")]
+    FeetechGoalMismatch = 7,
 }
 
 impl SafeHoldReason {
@@ -24,6 +26,7 @@ impl SafeHoldReason {
             4 => Self::HandbackStalled,
             5 => Self::SessionUncertainState,
             6 => Self::StartupEnergized,
+            7 => Self::FeetechGoalMismatch,
             _ => Self::None,
         }
     }

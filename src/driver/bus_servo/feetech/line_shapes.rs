@@ -101,12 +101,33 @@ pub(super) fn validate_tx_packet(class: TxClass, packet: &[u8], expect_reply: bo
             check_ceiling(packet.len(), DEFAULT_BYTE_CEILING)?;
             Ok(ValidatedPacket { total_wire_bytes: packet.len(), exchange: None })
         }
-        TxClass::TorqueOffRequested | TxClass::TorqueOffProtective => {
+        TxClass::TorqueOffRequested | TxClass::TorqueOffProtective | TxClass::TorqueOffShutdownRest => {
             if expect_reply || !is_protective_disable(packet) { return Err(TxRefusal::InvalidShape("FEETECH_INVALID_TX_PACKET")); }
             check_ceiling(packet.len(), DEFAULT_BYTE_CEILING)?;
             Ok(ValidatedPacket { total_wire_bytes: packet.len(), exchange: None })
         }
     }
+}
+
+pub(super) const ENABLE_READBACK_AXES: usize = 4;
+
+pub(super) fn validate_qualification_read(req: TxRequest, packet: &[u8]) -> Result<ValidatedPacket, TxRefusal> {
+    use super::qualification::{SETTINGS_LEN, SETTINGS_START};
+    if req.class == TxClass::Read && req.expect_reply && valid_packet(packet) {
+        if let [_, _, id, _, INST_SYNC_READ, reg, len, ..] = packet {
+            let max_ids = match (*reg, *len) {
+                (REG_GOAL_POSITION, 2) => ENABLE_READBACK_AXES,
+                (super::table::REG_MIN_ANGLE_LIMIT_L, 4) | (SETTINGS_START, SETTINGS_LEN) => 2,
+                _ => 0,
+            };
+            if max_ids != 0 {
+                return validate_sync_read(req.class, ExchangeKind::OtherRead, *id, INST_SYNC_READ,
+                    &packet[5..packet.len() - 1], *reg, |width| width == *len,
+                    DEFAULT_BYTE_CEILING, true, Some(max_ids));
+            }
+        }
+    }
+    validate_tx_packet(req.class, packet, req.expect_reply, true)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1481,6 +1481,10 @@ impl SupervisorInner {
         self.residual_torques = model_gravity.filter(|_| self.collision_available() && self.feedback_numeric_valid && self.torques.len() >= 6)
             .map(|tau| std::array::from_fn(|i| self.torques[i] - tau[i]))
             .filter(|r: &[f32; 6]| r.iter().all(|v| v.is_finite()));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(residual) = &self.residual_torques {
+            self.core.hub().residual_peaks.observe(residual);
+        }
 
         // Apply Slew-Rate Limiter (15.0 N·m/s) and safety limits to gravity torques
         if self.gravity_torques_ramped.len() != self.config.dof {

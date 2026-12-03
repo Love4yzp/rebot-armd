@@ -874,7 +874,21 @@ impl SupervisorInner {
     }
 
     pub(in crate::supervisor) fn exhaust_background_disable_retry(&mut self) {
-        self.background_disable_retry = Some(BackgroundDisableRetry::Exhausted);
+        let protective = match self.background_disable_retry {
+            Some(BackgroundDisableRetry::Persistent { .. }) => return,
+            Some(BackgroundDisableRetry::Active { kind, .. }) => Some(kind),
+            _ => self.active_disable_kind,
+        }
+        .filter(|kind| matches!(kind, crate::driver::DisableKind::DisableProtective { .. }));
+        self.background_disable_retry = Some(match protective {
+            // Protective cuts keep retrying until proven; the fault only reports the delay.
+            Some(kind) => BackgroundDisableRetry::Persistent {
+                kind,
+                next_retry_at: self.driver_clock.as_ref().map_or_else(Instant::now, |c| c.now())
+                    + PROTECTIVE_DISABLE_PERSISTENT_INTERVAL,
+            },
+            None => BackgroundDisableRetry::Exhausted,
+        });
         self.safety.latch(
             crate::safety::FaultKind::Other,
             crate::safety::FaultDetail::Static(crate::safety::StaticFault::DisableUnconfirmed),
@@ -981,9 +995,10 @@ impl SupervisorInner {
             crate::driver::DisableKind::DisableRequested { started_at: post_now },
         );
         match poll_res {
-            Ok(crate::driver::TorqueProgress::Done(_)) => {
-                self.disable_accepted();
-                let _ = self.torque_off_finish_in_place();
+            Ok(crate::driver::TorqueProgress::Done(outcome)) => {
+                if self.disable_done(outcome, post_now) {
+                    let _ = self.torque_off_finish_in_place();
+                }
             }
             Ok(crate::driver::TorqueProgress::Pending { .. }) => {
                 if self.all_joints_dispatched_for_disable(frames_dispatched, dispatched_mask) {

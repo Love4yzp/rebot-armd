@@ -59,6 +59,9 @@ pub(super) fn qualification_mode_mismatch(servo_id: u8, mode: u8) -> Option<Feet
     })
 }
 
+/// Position change (steps) between startup surveys below which a joint stands still.
+const STARTUP_STILL_STEPS: u32 = 2;
+
 impl<T: Transport> FeetechArmDriver<T> {
     /// Verify configured protections and publish the initial EEPROM snapshot.
     pub(super) fn qualification_startup_probe(
@@ -82,6 +85,11 @@ impl<T: Transport> FeetechArmDriver<T> {
             return report;
         }
         self.line.set_echo_mode(EchoMode::from_option(self.tx_echo));
+        if self.feetech_probe_ran {
+            // A repeated survey reuses the previous survey's reply widths.
+            self.clock_pause(SHAPE_REUSE_GUARD);
+        }
+        self.feetech_probe_ran = true;
         let mut limits = [None; MAX_DOF];
         for (axis, slot) in out.iter_mut().enumerate() {
             let id = self.servo_ids[axis];
@@ -169,8 +177,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                 ) {
                     return None;
                 }
-                report.measured_motion |= self.cached_states[axis].velocity.abs()
-                    > crate::tracking::STATIONARY_VELOCITY_RAD_S;
+                // One speed-register sample is not proof of motion: a torque-off joint
+                // loaded by gravity can report speed while it stands still. Motion counts
+                // when the position also changed since the previous survey (or there was none).
+                let steps = self.cached_raw_steps[axis];
+                let moved = self.feetech_probe_prev_steps[axis]
+                    .is_none_or(|prev| prev.abs_diff(steps) > STARTUP_STILL_STEPS);
+                self.feetech_probe_prev_steps[axis] = Some(steps);
+                let velocity = self.cached_states[axis].velocity;
+                if moved && velocity.abs() > crate::tracking::STATIONARY_VELOCITY_RAD_S {
+                    report.measured_motion = true;
+                    tracing::warn!(
+                        servo_id = id,
+                        velocity_rad_s = velocity,
+                        "Feetech startup survey: joint {} is moving",
+                        axis + 1
+                    );
+                }
                 self.reported_enable[axis] = Some(torque.params[0]);
                 self.last_enable_confirmed[axis] = Some(torque.rx_at);
                 Some(AxisProbe::Answered {
@@ -184,13 +207,21 @@ impl<T: Transport> FeetechArmDriver<T> {
                     at: torque.rx_at,
                 })
             })();
-            let Some(probe) = result else {
+            if let Some(probe) = result {
+                *slot = probe;
+            } else {
+                tracing::warn!(
+                    servo_id = id,
+                    "Feetech startup survey: joint {} gave no valid reply; torque state unproven",
+                    axis + 1
+                );
                 if self.clock_now() >= deadline {
                     report.failure = Some(ProbeFailure::Deadline);
+                    return report;
                 }
-                return report;
-            };
-            *slot = probe;
+                // Keep surveying: a later servo that reports torque on must still be seen.
+                report.unanswered |= 1 << axis;
+            }
             // Read replies carry only ID and width. The bounded line also enforces
             // spacing between reuses of a width, even across different servo IDs.
             if axis + 1 < self.servo_ids.len() {
@@ -201,6 +232,17 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 self.clock_pause(settle.saturating_duration_since(self.clock_now()));
             }
+        }
+        if report.unanswered != 0 {
+            let missing: Vec<u8> = (0..out.len())
+                .filter(|axis| report.unanswered & (1 << axis) != 0)
+                .map(|axis| self.servo_ids[axis])
+                .collect();
+            tracing::warn!(
+                servo_ids = ?missing,
+                "Feetech startup survey incomplete: no valid reply from servo ids {missing:?}"
+            );
+            return report;
         }
         if limits[..out.len()].iter().all(Option::is_some) {
             self.feetech_limits = limits;
@@ -352,15 +394,24 @@ impl<T: Transport> FeetechArmDriver<T> {
             if status.ok()?.fenced || closure.outcome != ClosureOutcome::CleanComplete {
                 return None;
             }
-            frames.as_slice().iter().copied().find(|frame| {
+            let matching = frames.as_slice().iter().copied().find(|frame| {
                 frame.attributed
                     && !frame.late
                     && frame.id == id
                     && frame.request_register == Some(register)
                     && frame.req_started_at == Some(tx.started_at)
                     && frame.params_len == len
-                    && frame.error == 0
-            })
+            })?;
+            if matching.error != 0 {
+                tracing::warn!(
+                    servo_id = id,
+                    register,
+                    status = matching.error,
+                    "Feetech qualification read refused: nonzero servo status"
+                );
+                return None;
+            }
+            Some(matching)
         })();
         let used = self.line.end_release();
         report.tx += used.tx;

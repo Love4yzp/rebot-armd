@@ -56,6 +56,12 @@ AP_CONF=/var/run/hostapd_arm.conf
 AP_PIDFILE=/var/run/hostapd_arm.pid
 AP_GUARD_PIDFILE=/var/run/rebot-teleop-apguard.pid
 AP_GUARD_TICKS=30  # x 2 s
+# After those ticks the guard keeps watching wlan0's channel every AP_FOLLOW_SECS while our
+# hostapd runs (AP_FOLLOW_MAX ticks; empty = no limit) and moves our AP to it, at most once per
+# AP_FOLLOW_MIN_GAP seconds
+AP_FOLLOW_SECS=5
+AP_FOLLOW_MAX=""
+AP_FOLLOW_MIN_GAP=30
 # network.hotspot: "off" skips starting the AP hotspot, AP dnsmasq and guard (takes effect after reboot if already running)
 HOTSPOT="on"
 
@@ -70,11 +76,13 @@ RT_SETTLE_TICKS=${RT_SETTLE_TICKS:-30}
 FOLLOWER_MODEL="rebot-dm"
 FOLLOWER_PORT="can0"
 PORT="8765"
-AP_SSID="reCamera-Arm-Teleop"
+AP_SSID=""      # empty: reCamera-Arm-Teleop-XXXX (XXXX = last 4 hex digits of the wlan1/wlan0 MAC)
 AP_PASS="12345678"
 AP_IP="192.168.16.1"
 AP_BAND="5g"     # 5g | 2g4
 AP_CHANNEL=""    # empty: 44 on 5g, 6 on 2g4
+# 5g with no channel (the console's defaults): the AP follows wlan0's channel while wlan0 is
+# associated (one radio beacons only on the channel the STA holds), else 5 GHz channel 44.
 STA_SSID=""
 STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
@@ -99,7 +107,7 @@ try:
     if 'serial_port' in arm and arm['serial_port']: put('FOLLOWER_PORT', arm['serial_port'])
     port = str(cfg.get('port') or '').strip()
     if port: put('PORT', port)
-    if 'ap_ssid' in net and net['ap_ssid']: put('AP_SSID', net['ap_ssid'])
+    if net.get('ap_ssid') and net['ap_ssid'] != 'reCamera-Arm-Teleop': put('AP_SSID', net['ap_ssid'])
     if 'ap_password' in net and net['ap_password']: put('AP_PASS', net['ap_password'])
     if 'ap_ip' in net and net['ap_ip']: put('AP_IP', net['ap_ip'])
     if str(net.get('hotspot', 'on')).strip().lower() in ('off', 'false', '0'): put('HOTSPOT', 'off')
@@ -126,6 +134,7 @@ fi
 # Write the hostapd config for band $1 (5g | 2g4) on channel $2 and start hostapd.
 # Succeeds when our hostapd (AP_PIDFILE) is running and `iw dev wlan1 info` reports that channel.
 start_ap() {
+    [ -n "$AP_SSID" ] || AP_SSID=$(default_ap_ssid)
     if [ "$1" = "5g" ]; then
         AP_HW="hw_mode=a
 channel=$2
@@ -165,6 +174,38 @@ EOT
         w=$((w + 1))
     done
     return 1
+}
+
+# Default SSID with a per-unit suffix: reCamera-Arm-Teleop-XXXX, XXXX = last 4 hex digits of the
+# wlan1 MAC (else wlan0), upper case, so several arms in one room are told apart.
+default_ap_ssid() {
+    MAC=$(cat /sys/class/net/wlan1/address 2>/dev/null || cat /sys/class/net/wlan0/address 2>/dev/null)
+    SUF=$(echo "$MAC" | tr -d ':\n' | tr 'abcdef' 'ABCDEF')
+    SUF=${SUF#"${SUF%????}"}
+    case "$SUF" in
+        [0-9A-F][0-9A-F][0-9A-F][0-9A-F]) echo "reCamera-Arm-Teleop-$SUF" ;;
+        *) echo "reCamera-Arm-Teleop" ;;
+    esac
+}
+
+# "<band> <channel>" of wlan0 (the Wi-Fi client) while it is associated; fails otherwise.
+sta_channel() {
+    iw dev wlan0 link 2>/dev/null | grep -q '^Connected to' || return 1
+    STA_CH=$(iw dev wlan0 info 2>/dev/null | sed -n 's/^[ 	]*channel \([0-9][0-9]*\) .*/\1/p' | head -n 1)
+    case "$STA_CH" in ''|*[!0-9]*) return 1 ;; esac
+    if [ "$STA_CH" -le 14 ]; then echo "2g4 $STA_CH"; else echo "5g $STA_CH"; fi
+}
+
+# True when network.ap_band is 2g4 or network.ap_channel is set: the AP stays on that channel.
+ap_channel_pinned() {
+    [ -n "$AP_CHANNEL" ] || [ "$AP_BAND" = "2g4" ]
+}
+
+# Warn (stdout and syslog) when the pinned AP channel $1 differs from wlan0's channel $2: with
+# one radio the AP can then not beacon and clients do not see it.
+warn_pinned_channel() {
+    echo "[rebot-teleop] warning: AP channel $1 is set in network.ap_channel/ap_band but wlan0 is associated on channel $2; with one radio the hotspot may not be visible"
+    logger -t "$NAME" "AP channel $1 is pinned by network.ap_channel/ap_band but wlan0 is associated on channel $2; hotspot may not be visible" 2>/dev/null || true
 }
 
 # Command line of process $1, NULs as spaces.
@@ -236,25 +277,40 @@ restart_dnsmasq() {
     fi
 }
 
-# Start our AP on the configured band; 5 GHz falls back to 2.4 GHz channel 6. Sets
+# Start our AP on band $1, channel $2; 5 GHz falls back to 2.4 GHz channel 6. Sets
 # AP_RUN_BAND / AP_RUN_CHANNEL to what was started.
-start_own_ap() {
-    AP_RUN_BAND="$AP_BAND"
-    if [ "$AP_BAND" = "2g4" ]; then
-        AP_RUN_CHANNEL="${AP_CHANNEL:-6}"
-        start_ap 2g4 "$AP_RUN_CHANNEL" || true
-    else
-        AP_RUN_CHANNEL="${AP_CHANNEL:-44}"
-        if ! start_ap 5g "$AP_RUN_CHANNEL"; then
-            echo "[rebot-teleop] 5 GHz AP did not come up on channel $AP_RUN_CHANNEL; falling back to 2.4 GHz channel 6"
-            logger -t "$NAME" "5 GHz AP failed on channel $AP_RUN_CHANNEL; fell back to 2.4 GHz channel 6" 2>/dev/null || true
-            stop_own_ap
-            AP_RUN_BAND=2g4
-            AP_RUN_CHANNEL=6
-            start_ap 2g4 6 || true
-        fi
+start_ap_on() {
+    AP_RUN_BAND=$1
+    AP_RUN_CHANNEL=$2
+    if [ "$1" = "2g4" ]; then
+        start_ap 2g4 "$2" || true
+    elif ! start_ap 5g "$2"; then
+        echo "[rebot-teleop] 5 GHz AP did not come up on channel $2; falling back to 2.4 GHz channel 6"
+        logger -t "$NAME" "5 GHz AP failed on channel $2; fell back to 2.4 GHz channel 6" 2>/dev/null || true
+        stop_own_ap
+        AP_RUN_BAND=2g4
+        AP_RUN_CHANNEL=6
+        start_ap 2g4 6 || true
     fi
     ifconfig wlan1 "$AP_IP" netmask 255.255.255.0 up 2>/dev/null || true
+}
+
+# Start our AP. Pinned (network.ap_band 2g4 or network.ap_channel): that band and channel.
+# Otherwise wlan0's channel while it is associated (a single radio cannot beacon on another
+# channel), else 5 GHz channel 44.
+start_own_ap() {
+    STA=$(sta_channel) || STA=""
+    if ap_channel_pinned; then
+        if [ "$AP_BAND" = "2g4" ]; then WANT_CH="${AP_CHANNEL:-6}"; else WANT_CH="${AP_CHANNEL:-44}"; fi
+        [ -n "$STA" ] && [ "${STA#* }" != "$WANT_CH" ] && warn_pinned_channel "$WANT_CH" "${STA#* }"
+        start_ap_on "$AP_BAND" "$WANT_CH"
+    elif [ -n "$STA" ]; then
+        echo "[rebot-teleop] wlan0 is associated on channel ${STA#* }; starting the AP on the same channel"
+        logger -t "$NAME" "AP follows wlan0: band ${STA% *} channel ${STA#* }" 2>/dev/null || true
+        start_ap_on "${STA% *}" "${STA#* }"
+    else
+        start_ap_on 5g 44
+    fi
 }
 
 # Stop only our hostapd (its pidfile and config), SIGTERM.
@@ -284,9 +340,11 @@ ap_stack_running() {
     esac
 }
 
-# Background guard for the boot race (the console can start its hotspot just after ours):
-# every 2 s for AP_GUARD_TICKS ticks, stop a console hostapd that appeared and restart ours
-# (band $1, channel $2) when it is no longer running or no longer on its channel.
+# Background guard. Boot race (the console can start its hotspot just after ours): every 2 s for
+# AP_GUARD_TICKS ticks, stop a console hostapd that appeared and restart ours (band $1, channel
+# $2) when it is no longer running or no longer on its channel. Then, while our hostapd runs,
+# every AP_FOLLOW_SECS: when wlan0 associates or roams to another channel, restart our hostapd
+# on that channel (not pinned; at most once per AP_FOLLOW_MIN_GAP s) or log a warning (pinned).
 ap_guard() {
     has_wifi || { rm -f "$AP_GUARD_PIDFILE"; return 0; }
     if [ "${HOTSPOT:-on}" = off ]; then
@@ -294,29 +352,66 @@ ap_guard() {
         logger -t "$NAME" "hotspot off takes effect after reboot" 2>/dev/null || true
         return 0
     fi
+    B=$1
+    C=$2
     t=0
+    f=0
     off=0
-    while [ "$t" -lt "${AP_GUARD_TICKS:-30}" ]; do
-        sleep 2
-        t=$((t + 1))
+    now=0
+    moved_at=""
+    LAST_STA=$(sta_channel) || LAST_STA=""
+    while :; do
         changed=0
-        stop_console_ap "after boot (guard)" && changed=1
-        if ! own_ap_pid >/dev/null; then
-            off=2
-        elif iw dev wlan1 info 2>/dev/null | grep -q "channel $2 "; then
-            off=0
+        if [ "$t" -lt "${AP_GUARD_TICKS:-30}" ]; then
+            sleep 2
+            now=$((now + 2))
+            t=$((t + 1))
+            stop_console_ap "after boot (guard)" && changed=1
+            if ! own_ap_pid >/dev/null; then
+                off=2
+            elif iw dev wlan1 info 2>/dev/null | grep -q "channel $C "; then
+                off=0
+            else
+                off=$((off + 1))
+            fi
+            # a hostapd that is not ours or the console's owns wlan1: leave it
+            if [ "$off" -ge 2 ] && [ -z "$(other_ap_pids)" ]; then
+                echo "[rebot-teleop] our hotspot is down; restarting it"
+                logger -t "$NAME" "AP guard: our hostapd was not running on channel $C; restarting it" 2>/dev/null || true
+                stop_own_ap
+                start_ap "$B" "$C" || true
+                ifconfig wlan1 "$AP_IP" netmask 255.255.255.0 up 2>/dev/null || true
+                changed=1
+                off=0
+            fi
         else
-            off=$((off + 1))
+            [ -z "$AP_FOLLOW_MAX" ] || [ "$f" -lt "$AP_FOLLOW_MAX" ] || break
+            own_ap_pid >/dev/null || break
+            sleep "${AP_FOLLOW_SECS:-5}"
+            now=$((now + ${AP_FOLLOW_SECS:-5}))
+            f=$((f + 1))
         fi
-        # a hostapd that is not ours or the console's owns wlan1: leave it
-        if [ "$off" -ge 2 ] && [ -z "$(other_ap_pids)" ]; then
-            echo "[rebot-teleop] our hotspot is down; restarting it"
-            logger -t "$NAME" "AP guard: our hostapd was not running on channel $2; restarting it" 2>/dev/null || true
-            stop_own_ap
-            start_ap "$1" "$2" || true
-            ifconfig wlan1 "$AP_IP" netmask 255.255.255.0 up 2>/dev/null || true
-            changed=1
-            off=0
+        STA=$(sta_channel) || STA=""
+        if [ -n "$STA" ] && [ "$STA" != "$LAST_STA" ]; then
+            if ap_channel_pinned; then
+                [ "${STA#* }" != "$C" ] && warn_pinned_channel "$C" "${STA#* }"
+                LAST_STA=$STA
+            elif [ "$STA" = "$B $C" ]; then
+                LAST_STA=$STA
+            elif [ -z "$moved_at" ] || [ $((now - moved_at)) -ge "${AP_FOLLOW_MIN_GAP:-30}" ]; then
+                if [ -z "$(other_ap_pids)" ]; then
+                    echo "[rebot-teleop] wlan0 is now on channel ${STA#* }; moving the AP there"
+                    logger -t "$NAME" "AP guard: wlan0 associated on band ${STA% *} channel ${STA#* }; restarting our hostapd there (was $B $C)" 2>/dev/null || true
+                    stop_own_ap
+                    start_ap_on "${STA% *}" "${STA#* }"
+                    B=$AP_RUN_BAND
+                    C=$AP_RUN_CHANNEL
+                    changed=1
+                    off=0
+                fi
+                moved_at=$now
+                LAST_STA=$STA
+            fi
         fi
         [ "$changed" -eq 1 ] && restart_dnsmasq
     done

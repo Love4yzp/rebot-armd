@@ -53,6 +53,13 @@ struct SimCamera {
     no_yolo: AtomicBool,
     /// Perception API 2: triggers name their pipelines.
     per_request: AtomicBool,
+    camera_gate_latency: AtomicBool,
+    camera_held: AtomicBool,
+    camera_releases: AtomicU64,
+    /// A timed-out trigger can publish a result later on the continuous results route.
+    trigger_timeout: AtomicBool,
+    stall_trigger: AtomicBool,
+    latest_returns_late_frame: AtomicBool,
     trigger_calls: Mutex<Vec<Vec<String>>>,
     next_frame_calls: AtomicU64,
     /// The object moved by this much (m, base x, y) since the rig was built.
@@ -94,6 +101,16 @@ struct SimCamera {
     pub set_models_reply: Mutex<Option<(u16, Value)>>,
     /// Frames report this `model_generation` instead of the models' generation.
     pub frame_generation: Mutex<Option<u64>>,
+    /// The detector labels the object this instead of `label` (relabel seen close up).
+    pub relabel: Mutex<Option<String>>,
+    /// Further detections added to every frame.
+    pub extra: Mutex<Vec<Detection>>,
+    /// The object's box spans 0.98 of the image height about its centre (larger than the frame).
+    pub fill: AtomicBool,
+    /// Half-extent (normalised x, y) of the box while `fill` is set (default [0.15, 0.49]).
+    pub fill_half: Mutex<[f64; 2]>,
+    /// Mask angle (deg) and confidence reported while `fill` is set (the fill box's long axis).
+    pub fill_angle: Mutex<Option<(f64, f64)>>,
 }
 
 impl SimCamera {
@@ -165,17 +182,25 @@ impl SimCamera {
 
         let mut detections = vec![Detection { label: "person".into(), score: 0.5, raw_score_valid: true, box_norm: [0.0, 0.0, 0.08, 0.1], angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None, depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None }];
         if self.visible.load(Ordering::SeqCst) {
-            if let Some(b) = self.project_box(&pose) {
-                let (mut angle_deg, angle_conf) = match self.image_angle(&pose) { Some((a, c)) => (Some(a), Some(c)), None => (None, None) };
+            if let Some(mut b) = self.project_box(&pose) {
+                if self.fill.load(Ordering::SeqCst) {
+                    let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+                    let [hx, hy] = *self.fill_half.lock().unwrap();
+                    b = [(c[0] - hx).max(0.0), (c[1] - hy).max(0.0), (c[0] + hx).min(1.0), (c[1] + hy).min(1.0)];
+                }
+                let fill_angle = if self.fill.load(Ordering::SeqCst) { *self.fill_angle.lock().unwrap() } else { None };
+                let (mut angle_deg, angle_conf) = match fill_angle.or_else(|| self.image_angle(&pose)) { Some((a, c)) => (Some(a), Some(c)), None => (None, None) };
                 if let (Some(a), Some(noise)) = (angle_deg, *self.angle_noise.lock().unwrap()) {
                     let frame_id = self.frame.load(Ordering::SeqCst);
                     let sign = if frame_id.is_multiple_of(2) { 1.0 } else { -1.0 };
                     angle_deg = Some(a + sign * noise);
                 }
                 let grasp_width_px = *self.width_px.lock().unwrap();
-                detections.push(Detection { label: self.label.clone(), score: 0.9, raw_score_valid: true, box_norm: b, angle_deg, angle_conf, grasp_width_px, mask_focus: false, disp_fg, disp_bg, depth_conf, length_px, jaw_clear, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None });
+                let label = self.relabel.lock().unwrap().clone().unwrap_or_else(|| self.label.clone());
+                detections.push(Detection { label, score: 0.9, raw_score_valid: true, box_norm: b, angle_deg, angle_conf, grasp_width_px, mask_focus: false, disp_fg, disp_bg, depth_conf, length_px, jaw_clear, depth_angle_deg: None, depth_angle_conf: None, depth_width_px: None, contour_norm: None });
             }
         }
+        detections.extend(self.extra.lock().unwrap().iter().cloned());
         let frame_id = self.frame.fetch_add(1, Ordering::SeqCst) + 1;
         if self.delayed.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(120 + (frame_id * 37) % 131)).await;
@@ -252,6 +277,10 @@ impl DetectionSource for SimCamera {
         Box::pin(async move {
             self.next_frame_calls.fetch_add(1, Ordering::SeqCst);
             if self.failing.load(Ordering::SeqCst) { return Err("detector returned 503".into()); }
+            if self.latest_returns_late_frame.load(Ordering::SeqCst) {
+                assert_eq!(wait_ms, 500);
+                return Ok(Some(self.frame_now(20).await));
+            }
             if !self.yolo_running() {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                 return Ok(None);
@@ -314,12 +343,47 @@ impl DetectionSource for SimCamera {
         }
         self.trigger(pipelines, wait_ms)
     }
-    fn trigger(&self, pipelines: &'static [&'static str], _wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
+    fn camera_hold(&self, client: &str, _ttl_ms: u64) -> BoxFuture<'_, Result<Option<grasp::CameraHoldTicket>, String>> {
+        let ticket = grasp::CameraHoldTicket { id: client.to_owned(), instance_id: None };
+        Box::pin(async move {
+            if !self.camera_gate_latency.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.camera_held.store(true, Ordering::SeqCst);
+            Ok(Some(ticket))
+        })
+    }
+    fn camera_release(&self, ticket: &grasp::CameraHoldTicket, client: &str) -> BoxFuture<'_, Result<(), String>> {
+        assert_eq!(ticket.id, client);
+        Box::pin(async move {
+            assert!(self.camera_held.swap(false, Ordering::SeqCst));
+            self.camera_releases.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+    fn tracking_trigger(&self, pipelines: &'static [&'static str], wait_ms: u64, focus: Option<&grasp::MaskFocus>) -> BoxFuture<'_, Result<grasp::FrameRead, String>> {
+        let future = self.trigger_with_focus(pipelines, wait_ms, focus);
+        Box::pin(async move { future.await.map(|frame| (frame, Some(1524.5))) })
+    }
+    fn trigger(&self, pipelines: &'static [&'static str], wait_ms: u64) -> BoxFuture<'_, Result<Option<DetectionFrame>, String>> {
         Box::pin(async move {
             self.trigger_calls.lock().unwrap().push(pipelines.iter().map(|p| p.to_string()).collect());
             if self.failing.load(Ordering::SeqCst) { return Err("detector returned 503".into()); }
             if self.no_yolo.load(Ordering::SeqCst) && pipelines.contains(&"yolo") {
                 return Err("detector returned 409 Conflict yolo unavailable".into());
+            }
+            if self.stall_trigger.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.camera_gate_latency.load(Ordering::SeqCst) {
+                let latency_ms = if self.camera_held.load(Ordering::SeqCst) { 50 } else { 1200 };
+                tokio::time::sleep(Duration::from_millis(wait_ms.min(latency_ms))).await;
+                if wait_ms < latency_ms {
+                    return Ok(None);
+                }
+            }
+            if self.trigger_timeout.load(Ordering::SeqCst) {
+                return Ok(None);
             }
             // runs whatever the global mode is: no continuous inference needed
             Ok(Some(self.frame_now(0).await))
@@ -423,6 +487,9 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         sup: sup.clone(), cam, object: Object { centre: object, half: [0.025, 0.015], height: 0.05 }, label: "cup".into(),
         visible: AtomicBool::new(true), enabled: AtomicBool::new(false), frame: AtomicU64::new(0), inference_calls: Mutex::new(Vec::new()),
         vision: Mutex::new(None), mode_calls: Mutex::new(Vec::new()), no_yolo: AtomicBool::new(false),
+        camera_gate_latency: AtomicBool::new(false), camera_held: AtomicBool::new(false),
+        camera_releases: AtomicU64::new(0), trigger_timeout: AtomicBool::new(false),
+        latest_returns_late_frame: AtomicBool::new(false), stall_trigger: AtomicBool::new(false),
         per_request: AtomicBool::new(false), trigger_calls: Mutex::new(Vec::new()), next_frame_calls: AtomicU64::new(0),
         shift: Mutex::new([0.0; 2]), turned: AtomicBool::new(false), half_override: Mutex::new(None), failing: AtomicBool::new(false), stale: AtomicBool::new(false), delayed: AtomicBool::new(false),
         angle: Mutex::new(None), top: Mutex::new(None), width_px: Mutex::new(None), angle_noise: Mutex::new(None),
@@ -430,6 +497,7 @@ async fn rig_driven(setup: GraspSetup, truth: Truth, mount_rot_deg: f32, start: 
         depth_available: AtomicBool::new(false), depth_sim: Mutex::new(None),
         model_kind: Mutex::new(None), depth_metric: AtomicBool::new(false), mode_down: AtomicBool::new(false), mode_info_calls: AtomicU64::new(0),
         models: Mutex::new(None), set_models_calls: Mutex::new(Vec::new()), set_models_reply: Mutex::new(None), frame_generation: Mutex::new(None),
+        relabel: Mutex::new(None), extra: Mutex::new(Vec::new()), fill: AtomicBool::new(false), fill_half: Mutex::new([0.15, 0.49]), fill_angle: Mutex::new(None),
     });
     let hold = Arc::new(AtomicBool::new(true));
     let (ticker_sup, hold_t) = (sup.clone(), hold.clone());

@@ -1,4 +1,565 @@
 
+const CLIENT_A: &str = "client-a";
+const CLIENT_B: &str = "client-b";
+const Q0: [f32; 7] = [0.0, -0.5, -0.5, 0.5, 0.0, 0.0, -2.0];
+const TAU_S: [f32; 7] = [0.68, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
+
+#[inline(never)]
+fn rig_leased(mut cfg: ArmConfig) -> (SupervisorInner, TrackingTestDriver, u64) {
+    cfg.workspace = None;
+    cfg.joint_tracking = Some(lead_config(true, 0.68));
+    let drv = TrackingTestDriver::new(&Q0, TAU_S.to_vec());
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv.clone()));
+    assert!(inner.lease_enabled, "M7 transitions must run with leases enabled");
+    inner.acquire_lease(CLIENT_A).unwrap();
+    inner.commanded_positions = Q0.to_vec();
+    inner.measured_positions = Q0.to_vec();
+    inner.target_positions = Q0.to_vec();
+    inner.tick(DT);
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    inner.tick(DT);
+    assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.state());
+    let epoch = inner.safety.epoch_id();
+    (inner, drv, epoch)
+}
+
+// Drive J1 along a smooth quintic trajectory with lease heartbeats until active lead >= 0.015 rad.
+// Returns `(last_frame_before, nominal_before, lead_before, written_len_before)`.
+#[inline(never)]
+fn drive_active_lead(
+    inner: &mut SupervisorInner,
+    drv: &TrackingTestDriver,
+    client: &str,
+) -> (Vec<JointTarget>, f32, f32, usize) {
+    let start = inner.commanded_positions.clone();
+    let mut goal = start.clone();
+    goal[0] += 0.20;
+    let traj = TrajectoryPlanner::plan(
+        &start,
+        &vec![0.0; start.len()],
+        &goal,
+        &vec![0.0; start.len()],
+        Some(4.0),
+        &inner.config.limits,
+    )
+    .unwrap();
+    let _ = inner.safety.mark_motion_started();
+    inner.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj, None));
+    for _ in 0..65 {
+        let epoch = inner.safety.epoch_id();
+        inner.heartbeat(client, epoch).unwrap();
+        let obs = inner.tick(DT);
+        assert!(obs.safety_state.is_operational(), "active lead buildup faulted: {:?}", obs.fault);
+    }
+    let written_len = drv.with(|s| s.written.len());
+    let last_before = drv.with(|s| s.written.last().unwrap().clone());
+    let nominal_before = inner.commanded_positions[0];
+    let lead_before = last_before[0].position - nominal_before;
+    assert!(
+        lead_before >= 0.015,
+        "expected active lead >= 0.015 rad before transition, got {lead_before:.4}"
+    );
+    (last_before, nominal_before, lead_before, written_len)
+}
+
+fn hb(inner: &mut SupervisorInner, client: &str) {
+    let epoch = inner.safety.epoch_id();
+    let _ = inner.heartbeat(client, epoch);
+}
+
+// 1. STOP (stop_motion mid-stream with active lead)
+#[inline(never)]
+fn scenario_stop() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let max_v = inner.config.limits[0].max_velocity as f64;
+
+    inner.stop_motion();
+    let mut prev_pos = last_before[0].position;
+    for _ in 0..35 {
+        hb(&mut inner, CLIENT_A);
+        let obs = inner.tick(DT);
+        assert!(obs.safety_state.is_operational(), "stop transition faulted: {:?}", obs.fault);
+    }
+    let during_and_after = drv.with(|s| s.written[idx_before..].to_vec());
+    assert_eq!(during_and_after.len(), 35);
+    for (k, frame) in during_and_after.iter().enumerate() {
+        let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
+        assert!(step_v <= max_v + 1e-2, "stop tick {k} exceeded max velocity: {step_v:.3}");
+        prev_pos = frame[0].position;
+    }
+    // First frame after stop settles: zero velocity, zero lead.
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    let first_after = drv.with(|s| s.written.last().unwrap().clone());
+    assert!(obs_after.safety_state.is_operational());
+    assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4, "stop residual lead");
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 2. FAULT (FollowingError fault mid-motion -> clear_fault -> re-enable)
+#[inline(never)]
+fn scenario_fault() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+
+    // Induce a real supervisor FollowingError fault on J1.
+    let q_pin = inner.commanded_positions[0] - (inner.config.following_error.max_error_rad + 0.05);
+    inner.config.following_error.persistence_ms = 0;
+    drv.with(|s| {
+        s.pinned[0] = Some(q_pin);
+        s.q[0] = q_pin;
+        s.v[0] = 0.0;
+    });
+    for _ in 0..5 {
+        hb(&mut inner, CLIENT_A);
+        let obs = inner.tick(DT);
+        assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "expected FollowingError fault");
+    }
+    // Every frame during fault must carry zero velocity and hold measured (no added lead).
+    let during = drv.with(|s| s.written[idx_before..].to_vec());
+    assert!(!during.is_empty());
+    for (k, frame) in during.iter().enumerate() {
+        assert!(frame[0].velocity.unwrap_or(0.0).abs() <= 1e-4, "fault tick {k} must have zero velocity");
+        assert!((frame[0].position - q_pin).abs() < 1e-4, "fault tick {k} must hold measured pose");
+    }
+    // Unpin, clear fault, and confirm first frame after is clean stationary baseline.
+    drv.with(|s| s.pinned[0] = None);
+    inner.clear_fault().unwrap();
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3, "post-fault first frame must hold measured");
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 3. E-STOP (EStopLatch mid-motion -> active restorative hold at measured -> clear_fault)
+#[inline(never)]
+fn scenario_estop() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let hold_j0 = inner.measured_positions[0];
+
+    inner.apply_stop_policy(StopPolicy::EStopLatch);
+    for _ in 0..5 {
+        let obs = inner.tick(DT);
+        assert_eq!(obs.safety_state, SafetyState::EStop);
+        assert!(obs.is_torqued, "EStopLatch keeps restorative holding torque on");
+    }
+    // Every frame during E-stop holds measured pose with zero velocity and zero lead.
+    let during = drv.with(|s| s.written[idx_before..].to_vec());
+    assert_eq!(during.len(), 5, "expected restorative hold frames during E-stop");
+    for (k, frame) in during.iter().enumerate() {
+        assert!((frame[0].position - hold_j0).abs() < 1e-4, "E-stop tick {k} must hold measured pose");
+        assert!(frame[0].velocity.unwrap_or(0.0).abs() < 1e-4, "E-stop tick {k} must have zero velocity");
+    }
+
+    inner.clear_fault().unwrap();
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!(
+        (first_after[0].position - inner.measured_positions[0]).abs() < 1e-3,
+        "post-estop first frame must hold measured: {} vs {}",
+        first_after[0].position,
+        inner.measured_positions[0]
+    );
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 4. COLLISION (collision guard trip mid-stream -> hold -> quiet release)
+#[inline(never)]
+fn scenario_collision() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    inner.collision.enabled = true;
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+
+    // Inject high external torque spike on J1 until collision guard trips.
+    drv.with(|s| s.forced_torque[0] = Some(12.0));
+    let mut tripped = false;
+    let mut trip_meas = 0.0_f32;
+    for _ in 0..10 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+        if inner.collision.hold.is_some() {
+            tripped = true;
+            trip_meas = inner.measured_positions[0];
+            break;
+        }
+    }
+    assert!(tripped, "collision guard must trip on torque spike");
+    // Clear torque spike and wait through quiet hold period (resume_after_s = 2.0 s) until auto-resume.
+    drv.with(|s| s.forced_torque[0] = None);
+    let mut hold_frames = Vec::new();
+    for _ in 0..150 {
+        let before_tick = drv.with(|s| s.written.len());
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+        let frame = drv.with(|s| s.written[before_tick].clone());
+        if inner.collision.hold.is_some() {
+            hold_frames.push(frame);
+        } else {
+            break;
+        }
+    }
+    assert!(inner.collision.hold.is_none(), "collision hold must clear after quiet period");
+    // Every frame during collision hold must not push forward past last_before and must hold measured pose.
+    for (k, frame) in hold_frames.iter().enumerate() {
+        assert!(
+            frame[0].position <= last_before[0].position + 1e-4,
+            "collision hold tick {k} pushed forward past pre-trip lead"
+        );
+        assert!(
+            (frame[0].position - trip_meas).abs() < 0.02,
+            "collision hold tick {k} drifted from measured pose: {} vs {}",
+            frame[0].position,
+            trip_meas
+        );
+        assert!(frame[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+    }
+    assert!(drv.with(|s| s.written.len()) > idx_before);
+    // First frame after collision hold clears: clean stationary baseline, operational.
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4);
+}
+
+// 5. TORQUE HOLD (torque guard saturation trip -> relieving ramp-out -> release)
+#[inline(never)]
+fn scenario_torque_hold() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    cfg.torque_guard = Some(TorqueGuardPolicy {
+        enabled: true,
+        ratio: 0.60,
+        persist_ms: 40,
+        ..Default::default()
+    });
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let max_v = inner.config.limits[0].max_velocity as f64;
+
+    drv.with(|s| s.forced_torque[0] = Some(25.0));
+    let mut tripped = false;
+    let mut prev_pos = last_before[0].position;
+    for k in 0..25 {
+        let before_tick = drv.with(|s| s.written.len());
+        hb(&mut inner, CLIENT_A);
+        let obs = inner.tick(DT);
+        assert!(obs.safety_state.is_operational(), "torque hold must stay operational: {:?}", obs.fault);
+        if inner.torque_guard.hold.is_some() {
+            tripped = true;
+            drv.with(|s| s.forced_torque[0] = Some(5.0));
+        }
+        let frame = drv.with(|s| s.written[before_tick].clone());
+        let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
+        assert!(step_v <= max_v + 1e-2, "torque hold tick {k} velocity {step_v:.3} > {max_v:.3}");
+        if tripped {
+            assert!(frame[0].position <= prev_pos + 1e-6, "torque hold tick {k} advanced in +1 tripped direction");
+        }
+        prev_pos = frame[0].position;
+    }
+    assert!(tripped, "torque guard must trip");
+    assert!(drv.with(|s| s.written.len()) > idx_before);
+    // Drop overload and retreat in the relieving (-1) direction so torque hold releases cleanly.
+    drv.with(|s| s.forced_torque[0] = None);
+    let mut retreat = inner.commanded_positions.clone();
+    retreat[0] -= 0.08;
+    for _ in 0..80 {
+        let epoch = inner.safety.epoch_id();
+        inner.heartbeat(CLIENT_A, epoch).unwrap();
+        let _ = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::servo(__a, retreat.clone(), epoch)) } };
+        inner.tick(DT);
+        if inner.torque_guard.hold.is_none() {
+            break;
+        }
+    }
+    assert!(inner.torque_guard.hold.is_none(), "torque hold must clear after relieving retreat");
+    inner.stop_motion();
+    for _ in 0..20 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+    }
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-3);
+}
+
+// 6. LEASE LOSS (watchdog timeout while streaming with active lead -> re-acquire + re-arm)
+#[inline(never)]
+fn scenario_lease_loss() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 200;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let max_v = inner.config.limits[0].max_velocity as f64;
+
+    // Backdate both watchdog and lease heartbeats past lease_timeout_ms so lease loss fires.
+    let expired = std::time::Instant::now() - Duration::from_secs(5);
+    inner.last_heartbeat = expired;
+    if let Some(l) = inner.active_lease.as_mut() {
+        l.acquired_at = expired;
+    }
+    for _ in 0..250 {
+        inner.tick(DT);
+        if !inner.is_torqued || matches!(inner.safety.state(), SafetyState::Fault(_)) {
+            break;
+        }
+    }
+    let during = drv.with(|s| s.written[idx_before..].to_vec());
+    assert!(!during.is_empty(), "lease-loss transition must ramp/park smoothly");
+    let mut prev_pos = last_before[0].position;
+    for (k, frame) in during.iter().enumerate() {
+        let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
+        assert!(step_v <= max_v + 1e-2, "lease-loss tick {k} exceeded velocity cap: {step_v:.3}");
+        prev_pos = frame[0].position;
+    }
+    // Re-acquire lease, clear any watchdog fault, re-enable -> first frame after is clean hold.
+    inner.acquire_lease(CLIENT_B).unwrap();
+    if matches!(inner.safety.state(), SafetyState::Fault(_)) {
+        inner.clear_fault().unwrap();
+    }
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_B);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
+}
+
+// 7. PARK (NormalUnload with active lead -> smooth ramp-out -> settle -> torque off -> re-arm)
+#[inline(never)]
+fn scenario_park() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let max_v = inner.config.limits[0].max_velocity as f64;
+
+    // Simulate mechanical rest support at resting pose so support_torque_limits can clear.
+    drv.with(|s| s.include_gravity_torque = false);
+    inner.apply_stop_policy(StopPolicy::NormalUnload);
+    for _ in 0..400 {
+        let obs = inner.tick(DT);
+        if !obs.is_torqued {
+            break;
+        }
+    }
+    assert!(
+        !inner.is_torqued,
+        "park must complete and disable torque (state={:?}, pending={}, dur={:?}, q_m={:?}, q_c={:?})",
+        inner.safety.state(),
+        inner.pending_normal_unload,
+        inner.unload_planned_duration,
+        inner.measured_positions,
+        inner.commanded_positions,
+    );
+    let during = drv.with(|s| s.written[idx_before..].to_vec());
+    assert!(during.len() >= 5, "park must ramp lead out and settle before torque-off");
+    let mut prev_pos = last_before[0].position;
+    for (k, frame) in during.iter().enumerate() {
+        let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
+        assert!(step_v <= max_v + 1e-2, "park tick {k} exceeded velocity cap: {step_v:.3}");
+        prev_pos = frame[0].position;
+    }
+    // Re-arm -> first frame after is clean stationary hold at parked pose.
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 8. PARTIAL WRITE (apply earlier joints 0..2 on plant, fail joint 3 -> fault + history Unknown -> clear + re-arm)
+#[inline(never)]
+fn scenario_partial_write() {
+    use armd::tracking::TrackingHistoryState;
+
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let q0_before_partial = drv.with(|s| s.q[0]);
+
+    drv.with(|s| s.fail_write_at_joint = Some(2));
+    hb(&mut inner, CLIENT_A);
+    let obs_fail = inner.tick(DT);
+    assert!(matches!(obs_fail.safety_state, SafetyState::Fault(_)), "partial write failure must latch fault");
+    assert_eq!(inner.tracking.history_state, TrackingHistoryState::Unknown, "partial write must invalidate history");
+    assert_eq!(drv.with(|s| s.written.len()), idx_before, "partial write must not record a full confirmed frame");
+    assert_eq!(drv.with(|s| s.partial_written.len()), 1, "expected 1 partial write prefix");
+    assert_eq!(drv.with(|s| s.partial_written[0].len()), 2, "joints 0..2 must have been applied before J3 failed");
+    let q0_after_partial = drv.with(|s| s.q[0]);
+    assert!(
+        q0_after_partial > q0_before_partial + 1e-4,
+        "earlier joint J1 must actually have moved on the plant during partial write ({q0_before_partial:.5} -> {q0_after_partial:.5})"
+    );
+
+    // Let plant settle before re-enabling, then verify first frame after holds actual post-partial-write pose.
+    drv.with(|s| s.v.fill(0.0));
+    inner.clear_fault().unwrap();
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - q0_after_partial).abs() < 1e-3);
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 9. RECONNECT (bus feedback loss -> output_suspended / BusLoss -> restore feedback -> re-arm)
+#[inline(never)]
+fn scenario_reconnect() {
+    use armd::tracking::TrackingHistoryState;
+
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+
+    // Make feedback exceed BUS_LOSS_TIMEOUT (500 ms) so bus loss suspends all bus writes immediately.
+    drv.with(|s| s.feedback_age = Duration::from_millis(600));
+    for _ in 0..5 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+    }
+    let during = drv.with(|s| s.written[idx_before..].to_vec());
+    assert!(during.is_empty(), "stale/lost bus must suppress every write, wrote {}", during.len());
+    assert_eq!(inner.tracking.history_state, TrackingHistoryState::Unknown);
+
+    // Restore fresh feedback, clear any fault, and confirm clean first frame after reconnect.
+    drv.with(|s| s.feedback_age = Duration::ZERO);
+    hb(&mut inner, CLIENT_A);
+    inner.tick(DT);
+    if matches!(inner.safety.state(), SafetyState::Fault(_)) {
+        inner.clear_fault().unwrap();
+    }
+    { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
+// 10a. HANDOVER — moving lease preemption with active lead
+#[inline(never)]
+fn scenario_handover_moving() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    let max_v = inner.config.limits[0].max_velocity as f64;
+
+    inner.preempt_lease(CLIENT_B, "takeover").unwrap();
+    assert!(inner.handover_settling_since.is_some(), "moving handover must enter settling");
+    let mut prev_pos = last_before[0].position;
+    let mut settled = false;
+    for k in 0..60 {
+        let before_tick = drv.with(|s| s.written.len());
+        hb(&mut inner, CLIENT_B);
+        let obs = inner.tick(DT);
+        assert!(obs.safety_state.is_operational(), "handover tick {k} faulted: {:?}", obs.fault);
+        let frame = drv.with(|s| s.written[before_tick].clone());
+        let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
+        assert!(step_v <= max_v + 1e-2, "handover tick {k} exceeded velocity cap: {step_v:.3}");
+        prev_pos = frame[0].position;
+        if inner.handover_settling_since.is_none() {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "moving lease handover must finish settling");
+    assert!(drv.with(|s| s.written.len()) > idx_before);
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_B);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4);
+}
+
+// 10b. HANDOVER — gravity-comp mode-switch handover (honours mode-switch hold frames)
+#[inline(never)]
+fn scenario_handover_gravity_comp() {
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.lease_timeout_ms = 5_000;
+    let (mut inner, drv, _) = rig_leased(cfg);
+    let (_last_before, _nom, _lead, _idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
+    // Stop and settle to enter gravity comp cleanly.
+    inner.stop_motion();
+    for _ in 0..45 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+    }
+    drv.with(|s| s.v.fill(0.0));
+    hb(&mut inner, CLIENT_A);
+    inner.tick(DT);
+
+    { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::enter_gravity_comp(__a, Default::default())) } }.unwrap();
+    let enter_switches = drv.with(|s| s.mode_hold_frames.len());
+    assert_eq!(enter_switches, 1, "entering gravity comp must send MIT mode-switch hold frame");
+    assert_eq!(drv.with(|s| s.mode_hold_frames[0].0[0]), JointMode::Mit);
+
+    // Float for 2 ticks, then exit gravity comp.
+    for _ in 0..2 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+    }
+    let idx_during_exit = drv.with(|s| s.written.len());
+    inner.exit_gravity_comp("REQUESTED", "m7");
+    for _ in 0..10 {
+        hb(&mut inner, CLIENT_A);
+        inner.tick(DT);
+        if inner.gravity_comp.is_none() {
+            break;
+        }
+    }
+    assert!(inner.gravity_comp.is_none(), "gravity-comp handback must complete when stationary");
+    let switches = drv.with(|s| s.mode_hold_frames.clone());
+    assert_eq!(switches.len(), 2, "exiting gravity comp must send Position mode-switch hold frame");
+    assert_eq!(switches[1].0[0], JointMode::Position);
+    // Every MIT hold frame during Exiting had valid MIT gains and finite targets.
+    let during_exit = drv.with(|s| s.written[idx_during_exit..].to_vec());
+    assert!(!during_exit.is_empty());
+    // First POS_VEL frame after handback is a confirmed stationary baseline at the hold pose.
+    let idx_after = drv.with(|s| s.written.len());
+    hb(&mut inner, CLIENT_A);
+    let obs_after = inner.tick(DT);
+    assert!(obs_after.safety_state.is_operational());
+    let first_after = drv.with(|s| s.written[idx_after].clone());
+    let hold_j0 = switches[1].1[0].position;
+    assert!((first_after[0].position - hold_j0).abs() < 1e-4, "first POS_VEL frame after handback must match hold");
+    assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
+}
+
 /// M7: Drive active non-zero lead (`>= 0.015 rad`) through every safety/control transition
 /// with leases enabled and a fake driver that can fail writes and honours mode-switch holds:
 /// stop, fault, E-stop, collision, torque hold, lease loss, park, partial write, reconnect,
@@ -6,547 +567,17 @@
 /// Asserts last frame before, every frame during, and first frame after each transition.
 #[test]
 fn tracking_active_lead_transitions_with_leases_and_faulty_driver() {
-    use armd::tracking::TrackingHistoryState;
-
-    const CLIENT_A: &str = "client-a";
-    const CLIENT_B: &str = "client-b";
-    let q0 = [0.0, -0.5, -0.5, 0.5, 0.0, 0.0, -2.0];
-    let tau_s = vec![0.68, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
-
-    let rig_leased = |mut cfg: ArmConfig| -> (SupervisorInner, TrackingTestDriver, u64) {
-        cfg.workspace = None;
-        cfg.joint_tracking = Some(lead_config(true, 0.68));
-        let drv = TrackingTestDriver::new(&q0, tau_s.clone());
-        let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv.clone()));
-        assert!(inner.lease_enabled, "M7 transitions must run with leases enabled");
-        inner.acquire_lease(CLIENT_A).unwrap();
-        inner.commanded_positions = q0.to_vec();
-        inner.measured_positions = q0.to_vec();
-        inner.target_positions = q0.to_vec();
-        inner.tick(DT);
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        inner.tick(DT);
-        assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.state());
-        let epoch = inner.safety.epoch_id();
-        (inner, drv, epoch)
-    };
-
-    // Drive J1 along a smooth quintic trajectory with lease heartbeats until active lead >= 0.015 rad.
-    // Returns `(last_frame_before, nominal_before, lead_before, written_len_before)`.
-    let drive_active_lead = |inner: &mut SupervisorInner, drv: &TrackingTestDriver, client: &str| -> (Vec<JointTarget>, f32, f32, usize) {
-        let start = inner.commanded_positions.clone();
-        let mut goal = start.clone();
-        goal[0] += 0.20;
-        let traj = TrajectoryPlanner::plan(
-            &start,
-            &vec![0.0; start.len()],
-            &goal,
-            &vec![0.0; start.len()],
-            Some(4.0),
-            &inner.config.limits,
-        )
-        .unwrap();
-        let _ = inner.safety.mark_motion_started();
-        inner.active_trajectory = Some(armd::motion::ActiveTrajectory::quintic(traj, None));
-        for _ in 0..65 {
-            let epoch = inner.safety.epoch_id();
-            inner.heartbeat(client, epoch).unwrap();
-            let obs = inner.tick(DT);
-            assert!(obs.safety_state.is_operational(), "active lead buildup faulted: {:?}", obs.fault);
-        }
-        let written_len = drv.with(|s| s.written.len());
-        let last_before = drv.with(|s| s.written.last().unwrap().clone());
-        let nominal_before = inner.commanded_positions[0];
-        let lead_before = last_before[0].position - nominal_before;
-        assert!(
-            lead_before >= 0.015,
-            "expected active lead >= 0.015 rad before transition, got {lead_before:.4}"
-        );
-        (last_before, nominal_before, lead_before, written_len)
-    };
-
-    let hb = |inner: &mut SupervisorInner, client: &str| {
-        let epoch = inner.safety.epoch_id();
-        let _ = inner.heartbeat(client, epoch);
-    };
-
-    // 1. STOP (stop_motion mid-stream with active lead)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let max_v = inner.config.limits[0].max_velocity as f64;
-
-        inner.stop_motion();
-        let mut prev_pos = last_before[0].position;
-        for _ in 0..35 {
-            hb(&mut inner, CLIENT_A);
-            let obs = inner.tick(DT);
-            assert!(obs.safety_state.is_operational(), "stop transition faulted: {:?}", obs.fault);
-        }
-        let during_and_after = drv.with(|s| s.written[idx_before..].to_vec());
-        assert_eq!(during_and_after.len(), 35);
-        for (k, frame) in during_and_after.iter().enumerate() {
-            let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
-            assert!(step_v <= max_v + 1e-2, "stop tick {k} exceeded max velocity: {step_v:.3}");
-            prev_pos = frame[0].position;
-        }
-        // First frame after stop settles: zero velocity, zero lead.
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        let first_after = drv.with(|s| s.written.last().unwrap().clone());
-        assert!(obs_after.safety_state.is_operational());
-        assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4, "stop residual lead");
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 2. FAULT (FollowingError fault mid-motion -> clear_fault -> re-enable)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-
-        // Induce a real supervisor FollowingError fault on J1.
-        let q_pin = inner.commanded_positions[0] - (inner.config.following_error.max_error_rad + 0.05);
-        inner.config.following_error.persistence_ms = 0;
-        drv.with(|s| {
-            s.pinned[0] = Some(q_pin);
-            s.q[0] = q_pin;
-            s.v[0] = 0.0;
-        });
-        for _ in 0..5 {
-            hb(&mut inner, CLIENT_A);
-            let obs = inner.tick(DT);
-            assert!(matches!(obs.safety_state, SafetyState::Fault(_)), "expected FollowingError fault");
-        }
-        // Every frame during fault must carry zero velocity and hold measured (no added lead).
-        let during = drv.with(|s| s.written[idx_before..].to_vec());
-        assert!(!during.is_empty());
-        for (k, frame) in during.iter().enumerate() {
-            assert!(frame[0].velocity.unwrap_or(0.0).abs() <= 1e-4, "fault tick {k} must have zero velocity");
-            assert!((frame[0].position - q_pin).abs() < 1e-4, "fault tick {k} must hold measured pose");
-        }
-        // Unpin, clear fault, and confirm first frame after is clean stationary baseline.
-        drv.with(|s| s.pinned[0] = None);
-        inner.clear_fault().unwrap();
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3, "post-fault first frame must hold measured");
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 3. E-STOP (EStopLatch mid-motion -> active restorative hold at measured -> clear_fault)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let hold_j0 = inner.measured_positions[0];
-
-        inner.apply_stop_policy(StopPolicy::EStopLatch);
-        for _ in 0..5 {
-            let obs = inner.tick(DT);
-            assert_eq!(obs.safety_state, SafetyState::EStop);
-            assert!(obs.is_torqued, "EStopLatch keeps restorative holding torque on");
-        }
-        // Every frame during E-stop holds measured pose with zero velocity and zero lead.
-        let during = drv.with(|s| s.written[idx_before..].to_vec());
-        assert_eq!(during.len(), 5, "expected restorative hold frames during E-stop");
-        for (k, frame) in during.iter().enumerate() {
-            assert!((frame[0].position - hold_j0).abs() < 1e-4, "E-stop tick {k} must hold measured pose");
-            assert!(frame[0].velocity.unwrap_or(0.0).abs() < 1e-4, "E-stop tick {k} must have zero velocity");
-        }
-
-        inner.clear_fault().unwrap();
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!(
-            (first_after[0].position - inner.measured_positions[0]).abs() < 1e-3,
-            "post-estop first frame must hold measured: {} vs {}",
-            first_after[0].position,
-            inner.measured_positions[0]
-        );
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 4. COLLISION (collision guard trip mid-stream -> hold -> quiet release)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        inner.collision.enabled = true;
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-
-        // Inject high external torque spike on J1 until collision guard trips.
-        drv.with(|s| s.forced_torque[0] = Some(12.0));
-        let mut tripped = false;
-        let mut trip_meas = 0.0_f32;
-        for _ in 0..10 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-            if inner.collision.hold.is_some() {
-                tripped = true;
-                trip_meas = inner.measured_positions[0];
-                break;
-            }
-        }
-        assert!(tripped, "collision guard must trip on torque spike");
-        // Clear torque spike and wait through quiet hold period (resume_after_s = 2.0 s) until auto-resume.
-        drv.with(|s| s.forced_torque[0] = None);
-        let mut hold_frames = Vec::new();
-        for _ in 0..150 {
-            let before_tick = drv.with(|s| s.written.len());
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-            let frame = drv.with(|s| s.written[before_tick].clone());
-            if inner.collision.hold.is_some() {
-                hold_frames.push(frame);
-            } else {
-                break;
-            }
-        }
-        assert!(inner.collision.hold.is_none(), "collision hold must clear after quiet period");
-        // Every frame during collision hold must not push forward past last_before and must hold measured pose.
-        for (k, frame) in hold_frames.iter().enumerate() {
-            assert!(
-                frame[0].position <= last_before[0].position + 1e-4,
-                "collision hold tick {k} pushed forward past pre-trip lead"
-            );
-            assert!(
-                (frame[0].position - trip_meas).abs() < 0.02,
-                "collision hold tick {k} drifted from measured pose: {} vs {}",
-                frame[0].position,
-                trip_meas
-            );
-            assert!(frame[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-        }
-        assert!(drv.with(|s| s.written.len()) > idx_before);
-        // First frame after collision hold clears: clean stationary baseline, operational.
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4);
-    }
-
-    // 5. TORQUE HOLD (torque guard saturation trip -> relieving ramp-out -> release)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        cfg.torque_guard = Some(TorqueGuardPolicy {
-            enabled: true,
-            ratio: 0.60,
-            persist_ms: 40,
-            ..Default::default()
-        });
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let max_v = inner.config.limits[0].max_velocity as f64;
-
-        drv.with(|s| s.forced_torque[0] = Some(25.0));
-        let mut tripped = false;
-        let mut prev_pos = last_before[0].position;
-        for k in 0..25 {
-            let before_tick = drv.with(|s| s.written.len());
-            hb(&mut inner, CLIENT_A);
-            let obs = inner.tick(DT);
-            assert!(obs.safety_state.is_operational(), "torque hold must stay operational: {:?}", obs.fault);
-            if inner.torque_guard.hold.is_some() {
-                tripped = true;
-                drv.with(|s| s.forced_torque[0] = Some(5.0));
-            }
-            let frame = drv.with(|s| s.written[before_tick].clone());
-            let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
-            assert!(step_v <= max_v + 1e-2, "torque hold tick {k} velocity {step_v:.3} > {max_v:.3}");
-            if tripped {
-                assert!(frame[0].position <= prev_pos + 1e-6, "torque hold tick {k} advanced in +1 tripped direction");
-            }
-            prev_pos = frame[0].position;
-        }
-        assert!(tripped, "torque guard must trip");
-        assert!(drv.with(|s| s.written.len()) > idx_before);
-        // Drop overload and retreat in the relieving (-1) direction so torque hold releases cleanly.
-        drv.with(|s| s.forced_torque[0] = None);
-        let mut retreat = inner.commanded_positions.clone();
-        retreat[0] -= 0.08;
-        for _ in 0..80 {
-            let epoch = inner.safety.epoch_id();
-            inner.heartbeat(CLIENT_A, epoch).unwrap();
-            let _ = { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::servo(__a, retreat.clone(), epoch)) } };
-            inner.tick(DT);
-            if inner.torque_guard.hold.is_none() {
-                break;
-            }
-        }
-        assert!(inner.torque_guard.hold.is_none(), "torque hold must clear after relieving retreat");
-        inner.stop_motion();
-        for _ in 0..20 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-        }
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-3);
-    }
-
-    // 6. LEASE LOSS (watchdog timeout while streaming with active lead -> re-acquire + re-arm)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 200;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let max_v = inner.config.limits[0].max_velocity as f64;
-
-        // Backdate both watchdog and lease heartbeats past lease_timeout_ms so lease loss fires.
-        let expired = std::time::Instant::now() - Duration::from_secs(5);
-        inner.last_heartbeat = expired;
-        if let Some(l) = inner.active_lease.as_mut() {
-            l.acquired_at = expired;
-        }
-        for _ in 0..250 {
-            inner.tick(DT);
-            if !inner.is_torqued || matches!(inner.safety.state(), SafetyState::Fault(_)) {
-                break;
-            }
-        }
-        let during = drv.with(|s| s.written[idx_before..].to_vec());
-        assert!(!during.is_empty(), "lease-loss transition must ramp/park smoothly");
-        let mut prev_pos = last_before[0].position;
-        for (k, frame) in during.iter().enumerate() {
-            let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
-            assert!(step_v <= max_v + 1e-2, "lease-loss tick {k} exceeded velocity cap: {step_v:.3}");
-            prev_pos = frame[0].position;
-        }
-        // Re-acquire lease, clear any watchdog fault, re-enable -> first frame after is clean hold.
-        inner.acquire_lease(CLIENT_B).unwrap();
-        if matches!(inner.safety.state(), SafetyState::Fault(_)) {
-            inner.clear_fault().unwrap();
-        }
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_B);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
-    }
-
-    // 7. PARK (NormalUnload with active lead -> smooth ramp-out -> settle -> torque off -> re-arm)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let max_v = inner.config.limits[0].max_velocity as f64;
-
-        // Simulate mechanical rest support at resting pose so support_torque_limits can clear.
-        drv.with(|s| s.include_gravity_torque = false);
-        inner.apply_stop_policy(StopPolicy::NormalUnload);
-        for _ in 0..400 {
-            let obs = inner.tick(DT);
-            if !obs.is_torqued {
-                break;
-            }
-        }
-        assert!(
-            !inner.is_torqued,
-            "park must complete and disable torque (state={:?}, pending={}, dur={:?}, q_m={:?}, q_c={:?})",
-            inner.safety.state(),
-            inner.pending_normal_unload,
-            inner.unload_planned_duration,
-            inner.measured_positions,
-            inner.commanded_positions,
-        );
-        let during = drv.with(|s| s.written[idx_before..].to_vec());
-        assert!(during.len() >= 5, "park must ramp lead out and settle before torque-off");
-        let mut prev_pos = last_before[0].position;
-        for (k, frame) in during.iter().enumerate() {
-            let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
-            assert!(step_v <= max_v + 1e-2, "park tick {k} exceeded velocity cap: {step_v:.3}");
-            prev_pos = frame[0].position;
-        }
-        // Re-arm -> first frame after is clean stationary hold at parked pose.
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 8. PARTIAL WRITE (apply earlier joints 0..2 on plant, fail joint 3 -> fault + history Unknown -> clear + re-arm)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let q0_before_partial = drv.with(|s| s.q[0]);
-
-        drv.with(|s| s.fail_write_at_joint = Some(2));
-        hb(&mut inner, CLIENT_A);
-        let obs_fail = inner.tick(DT);
-        assert!(matches!(obs_fail.safety_state, SafetyState::Fault(_)), "partial write failure must latch fault");
-        assert_eq!(inner.tracking.history_state, TrackingHistoryState::Unknown, "partial write must invalidate history");
-        assert_eq!(drv.with(|s| s.written.len()), idx_before, "partial write must not record a full confirmed frame");
-        assert_eq!(drv.with(|s| s.partial_written.len()), 1, "expected 1 partial write prefix");
-        assert_eq!(drv.with(|s| s.partial_written[0].len()), 2, "joints 0..2 must have been applied before J3 failed");
-        let q0_after_partial = drv.with(|s| s.q[0]);
-        assert!(
-            q0_after_partial > q0_before_partial + 1e-4,
-            "earlier joint J1 must actually have moved on the plant during partial write ({q0_before_partial:.5} -> {q0_after_partial:.5})"
-        );
-
-        // Let plant settle before re-enabling, then verify first frame after holds actual post-partial-write pose.
-        drv.with(|s| s.v.fill(0.0));
-        inner.clear_fault().unwrap();
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - q0_after_partial).abs() < 1e-3);
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 9. RECONNECT (bus feedback loss -> output_suspended / BusLoss -> restore feedback -> re-arm)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (_last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-
-        // Make feedback exceed BUS_LOSS_TIMEOUT (500 ms) so bus loss suspends all bus writes immediately.
-        drv.with(|s| s.feedback_age = Duration::from_millis(600));
-        for _ in 0..5 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-        }
-        let during = drv.with(|s| s.written[idx_before..].to_vec());
-        assert!(during.is_empty(), "stale/lost bus must suppress every write, wrote {}", during.len());
-        assert_eq!(inner.tracking.history_state, TrackingHistoryState::Unknown);
-
-        // Restore fresh feedback, clear any fault, and confirm clean first frame after reconnect.
-        drv.with(|s| s.feedback_age = Duration::ZERO);
-        hb(&mut inner, CLIENT_A);
-        inner.tick(DT);
-        if matches!(inner.safety.state(), SafetyState::Fault(_)) {
-            inner.clear_fault().unwrap();
-        }
-        { let __s = inner.current_admission_stamp(); inner.check_admission(__s).and_then(|__a| armd::SupervisorInner::enable_torque(__a)) }.unwrap();
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.measured_positions[0]).abs() < 1e-3);
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
-
-    // 10a. HANDOVER — moving lease preemption with active lead
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (last_before, _nom, _lead, idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        let max_v = inner.config.limits[0].max_velocity as f64;
-
-        inner.preempt_lease(CLIENT_B, "takeover").unwrap();
-        assert!(inner.handover_settling_since.is_some(), "moving handover must enter settling");
-        let mut prev_pos = last_before[0].position;
-        let mut settled = false;
-        for k in 0..60 {
-            let before_tick = drv.with(|s| s.written.len());
-            hb(&mut inner, CLIENT_B);
-            let obs = inner.tick(DT);
-            assert!(obs.safety_state.is_operational(), "handover tick {k} faulted: {:?}", obs.fault);
-            let frame = drv.with(|s| s.written[before_tick].clone());
-            let step_v = ((frame[0].position - prev_pos) as f64 / DT).abs();
-            assert!(step_v <= max_v + 1e-2, "handover tick {k} exceeded velocity cap: {step_v:.3}");
-            prev_pos = frame[0].position;
-            if inner.handover_settling_since.is_none() {
-                settled = true;
-                break;
-            }
-        }
-        assert!(settled, "moving lease handover must finish settling");
-        assert!(drv.with(|s| s.written.len()) > idx_before);
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_B);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        assert!((first_after[0].position - inner.commanded_positions[0]).abs() < 1e-4);
-    }
-
-    // 10b. HANDOVER — gravity-comp mode-switch handover (honours mode-switch hold frames)
-    {
-        let mut cfg = ArmConfig::rebot_dm();
-        cfg.lease_timeout_ms = 5_000;
-        let (mut inner, drv, _) = rig_leased(cfg);
-        let (_last_before, _nom, _lead, _idx_before) = drive_active_lead(&mut inner, &drv, CLIENT_A);
-        // Stop and settle to enter gravity comp cleanly.
-        inner.stop_motion();
-        for _ in 0..45 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-        }
-        drv.with(|s| s.v.fill(0.0));
-        hb(&mut inner, CLIENT_A);
-        inner.tick(DT);
-
-        { let s = inner.current_admission_stamp(); { let __s = s; inner.check_admission(__s).map_err(armd::ArmError::from).and_then(|__a| armd::SupervisorInner::enter_gravity_comp(__a, Default::default())) } }.unwrap();
-        let enter_switches = drv.with(|s| s.mode_hold_frames.len());
-        assert_eq!(enter_switches, 1, "entering gravity comp must send MIT mode-switch hold frame");
-        assert_eq!(drv.with(|s| s.mode_hold_frames[0].0[0]), JointMode::Mit);
-
-        // Float for 2 ticks, then exit gravity comp.
-        for _ in 0..2 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-        }
-        let idx_during_exit = drv.with(|s| s.written.len());
-        inner.exit_gravity_comp("REQUESTED", "m7");
-        for _ in 0..10 {
-            hb(&mut inner, CLIENT_A);
-            inner.tick(DT);
-            if inner.gravity_comp.is_none() {
-                break;
-            }
-        }
-        assert!(inner.gravity_comp.is_none(), "gravity-comp handback must complete when stationary");
-        let switches = drv.with(|s| s.mode_hold_frames.clone());
-        assert_eq!(switches.len(), 2, "exiting gravity comp must send Position mode-switch hold frame");
-        assert_eq!(switches[1].0[0], JointMode::Position);
-        // Every MIT hold frame during Exiting had valid MIT gains and finite targets.
-        let during_exit = drv.with(|s| s.written[idx_during_exit..].to_vec());
-        assert!(!during_exit.is_empty());
-        // First POS_VEL frame after handback is a confirmed stationary baseline at the hold pose.
-        let idx_after = drv.with(|s| s.written.len());
-        hb(&mut inner, CLIENT_A);
-        let obs_after = inner.tick(DT);
-        assert!(obs_after.safety_state.is_operational());
-        let first_after = drv.with(|s| s.written[idx_after].clone());
-        let hold_j0 = switches[1].1[0].position;
-        assert!((first_after[0].position - hold_j0).abs() < 1e-4, "first POS_VEL frame after handback must match hold");
-        assert!(first_after[0].velocity.unwrap_or(0.0).abs() < 1e-4);
-    }
+    scenario_stop();
+    scenario_fault();
+    scenario_estop();
+    scenario_collision();
+    scenario_torque_hold();
+    scenario_lease_loss();
+    scenario_park();
+    scenario_partial_write();
+    scenario_reconnect();
+    scenario_handover_moving();
+    scenario_handover_gravity_comp();
 }
 
 /// T1: With tracking OFF, gravity-comp exit restores pre-change behavior (attempts POS_VEL

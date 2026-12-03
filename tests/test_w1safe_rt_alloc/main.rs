@@ -85,6 +85,8 @@ struct Motor {
     enabled: bool,
     ctrl_mode: u32,
     timeout_counts: u32,
+    /// False: the motor acknowledges TIMEOUT writes but does not keep them.
+    keeps_timeout_writes: bool,
     limits: DamiaoLimits,
 }
 
@@ -151,6 +153,7 @@ impl ZeroAllocW1Bus {
                 damiao::CTRL_MODE_POS_VEL
             },
             timeout_counts: if i == 6 { 0 } else { 2000 },
+            keeps_timeout_writes: true,
             limits: limits[i],
         });
         Self(Arc::new(Mutex::new(BusState {
@@ -223,7 +226,7 @@ impl CanTransport for ZeroAllocW1Bus {
             if let Some(m) = s.motors.iter_mut().find(|m| m.id == id) {
                 if rid == damiao::RID_CTRL_MODE {
                     m.ctrl_mode = u32::from_le_bytes(v);
-                } else if rid == damiao::RID_TIMEOUT {
+                } else if rid == damiao::RID_TIMEOUT && m.keeps_timeout_writes {
                     m.timeout_counts = u32::from_le_bytes(v);
                 }
                 let [lo, hi] = id.to_le_bytes();
@@ -354,6 +357,10 @@ fn w1safe_rt_zero_frame_motor_timeout_unset_refusal_and_witness_zero_alloc_zero_
     let (mut fx, mut b, bus, clock) = build_fixture(|s| {
         s.motors[1].timeout_counts = 0; // J2
         s.motors[5].timeout_counts = 0; // J6
+        // Enable's one restore attempt does not stick: the refusal path, write included, stays
+        // allocation- and lock-free.
+        s.motors[1].keeps_timeout_writes = false;
+        s.motors[5].keeps_timeout_writes = false;
     });
     // Reconcile initial cold-boot disarm proof before submitting TorqueOn.
     let auth: Authority = fx.core.authority(&fx.ctx(fx.now()));
@@ -427,6 +434,8 @@ fn w1safe_rt_zero_frame_motor_timeout_unset_refusal_and_witness_zero_alloc_zero_
     bus.with(|s| {
         s.motors[1].timeout_counts = 2000;
         s.motors[5].timeout_counts = 2000;
+        s.motors[1].keeps_timeout_writes = true;
+        s.motors[5].keeps_timeout_writes = true;
         s.push_all_feedback();
     });
     let auth2: Authority = fx.core.authority(&fx.ctx(fx.now()));

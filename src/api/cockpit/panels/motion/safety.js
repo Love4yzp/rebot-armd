@@ -85,6 +85,8 @@ function formatTorqueOffWouldDrop(e) {
   if (r && r.joint != null && typeof r.position === 'number' && typeof r.rest === 'number') {
     return t('en.torque_off.would_drop', {
       joint: r.joint,
+      dev: Math.abs(r.position - r.rest).toFixed(3),
+      limit: typeof r.tolerance === 'number' ? r.tolerance.toFixed(3) : '-',
       pos: r.position.toFixed(3),
       rest: r.rest.toFixed(3),
     });

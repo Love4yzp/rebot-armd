@@ -984,7 +984,8 @@ impl SupervisorInner {
                     Some(driver_transitions::BackgroundDisableRetry::Active {
                         kind: crate::driver::DisableKind::DisableProtective { .. },
                         ..
-                    }) | Some(driver_transitions::BackgroundDisableRetry::Exhausted)
+                    }) | Some(driver_transitions::BackgroundDisableRetry::Persistent { .. })
+                        | Some(driver_transitions::BackgroundDisableRetry::Exhausted)
                 );
             if !thermal_already_latched {
                 self.apply_stop_policy(StopPolicy::ThermalTrip);

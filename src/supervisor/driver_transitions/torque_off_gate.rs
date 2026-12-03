@@ -14,7 +14,7 @@ impl SupervisorInner {
             && !self.disable_pending
             && self.torque_transition.is_none()
             && self.active_disable_kind.is_none()
-            && !matches!(self.background_disable_retry, Some(BackgroundDisableRetry::Active { .. }))
+            && !matches!(self.background_disable_retry, Some(BackgroundDisableRetry::Active { .. } | BackgroundDisableRetry::Persistent { .. }))
             && !self.calibration_busy
             && !self.motor_zero_busy
             && !self.commissioning.is_occupied()
@@ -947,8 +947,10 @@ impl SupervisorInner {
                 });
                 Ok(Rt::Pending { wake: post_now })
             }
-            Some((Ok(crate::driver::TorqueProgress::Done(_)), _, _, _, _, _)) => {
-                self.disable_accepted();
+            Some((Ok(crate::driver::TorqueProgress::Done(outcome)), post_now, _, _, _, _)) => {
+                if !self.disable_done(outcome, post_now) {
+                    return Err("FEEDBACK_UNCONFIRMED");
+                }
                 self.torque_off_finish_rt().map(|()| Rt::Done)
             }
             Some((Err(e @ crate::driver::ArmDriverError::PartialDisable { .. }), _, _, _, _, _)) => {

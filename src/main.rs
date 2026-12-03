@@ -422,11 +422,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
     )?;
     validate_test_fail_executor_startup(cli.test_fail_executor_startup, follower)?;
-    let feetech_qualification = matches!(follower, "so-arm100" | "so-arm101")
-        && (cli.feetech_qualification
-            || std::env::var_os("ARMD_FEETECH_QUALIFICATION").is_some_and(|value| value == "1"));
+    let feetech_opt_in = cli.feetech_qualification
+        || std::env::var_os("ARMD_FEETECH_QUALIFICATION").is_some_and(|value| value == "1");
     use armd::rt_core::executor::FollowerRefusal;
-    match armd::rt_core::executor::follower_admission_with_feetech_qualification(follower, feetech_qualification) {
+    match armd::rt_core::executor::follower_admission_with_feetech_qualification(follower, feetech_opt_in) {
         Ok(()) => {}
         Err(FollowerRefusal::Unknown(message)) => return Err(message.into()),
         Err(FollowerRefusal::Pending(message)) => {
@@ -443,10 +442,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_rt_owner.as_ref().map(|(owner, _)| owner.as_str()),
         follower,
         &config,
-        feetech_qualification,
+        feetech_opt_in,
     )?;
+    let feetech_qualification = resolved_owner.feetech_qualification;
     if feetech_qualification {
-        warn!("Feetech hardware qualification enabled for {follower}");
+        info!("Feetech startup checks active for {follower}");
     }
     let mut source = config_rt_owner.map(|(_, source)| source).unwrap_or_else(|| {
         armd::rt_core::executor::StartupOwnerSource {
@@ -894,6 +894,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(false) => {
                 warn!("Shutdown refused: hardware disable is not confirmed. Stop is latched; control loop and API remain available. Explicit fault recovery and rearming are required before further motion.");
+                if let Some(record) = armd::driver::feetech_shutdown_report() {
+                    warn!("{record}");
+                }
             }
             Err(e) => {
                 warn!("Shutdown request failed/timed out ({e}); keeping daemon active");

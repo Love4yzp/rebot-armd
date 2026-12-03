@@ -631,6 +631,8 @@ thread_local! {
     static IK_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+mod ik_diagnosis;
+
 /// Total DLS iterations run by [`plan_cartesian_opts`] and [`solve_goal_joints`] on the calling
 /// thread since it started; callers take differences to count the work of one plan.
 pub fn ik_iterations() -> u64 { IK_ITERATIONS.with(std::cell::Cell::get) }
@@ -828,12 +830,6 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
     let (lo, hi) = ik_search_bounds(&input.limits, arm_dof)?;
     let arm_scope = PlanningScope::first_n(arm_dof);
     check_start_planning_limits_f64(&input.q0, &input.limits, arm_scope, Some(0.0))?;
-    let has_custom_planning = input
-        .limits
-        .iter()
-        .take(arm_dof)
-        .any(JointLimit::has_custom_planning_limits);
-    let (hard_lo, hard_hi) = hard_ik_search_bounds(&input.limits, arm_dof);
     let start_q32: [f32; 7] = std::array::from_fn(|i| if i < arm_dof { input.q0[i] as f32 } else if i == arm_dof { input.j7 } else { 0.0 });
     check_start_planning_limits_f32(&start_q32, &input.limits, arm_scope, Some(0.0))?;
     let ws_eval = input.ws.as_ref().map(|ws| crate::chain::WorkspaceEvaluator::new_with_tcp(&input.arm, ws, &input.cam, input.tcp_offset));
@@ -886,18 +882,10 @@ pub fn plan_cartesian_opts_from_measured(input: &PlanInput, measured: Option<&[f
         if let Some(off) = outward_hint(arm_dof, opts, &p, &r) {
             yaw_off_deg = Some(yaw_off_deg.map_or(off, |m| m.max(off)));
         }
-        let sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &lo, &hi, yaw_free);
+        let sample = Pose::new(r, p);
+        let sol = solve_ik_in_frame(input, &sample, &prev, &lo, &hi, yaw_free);
         if !sol.ok {
-            if has_custom_planning {
-                let hard_sol = solve_ik_in_frame(input, &Pose::new(r, p), &prev, &hard_lo, &hard_hi, yaw_free);
-                if hard_sol.ok {
-                    let jump_ok = (0..arm_dof)
-                        .all(|i| (hard_sol.q[i] - prev[i]).abs() <= MAX_SAMPLE_JUMP_RAD);
-                    if jump_ok {
-                        check_planning_limits_f64(&hard_sol.q, &input.limits, arm_scope, Some(s))?;
-                    }
-                }
-            }
+            ik_diagnosis::check_sample_limit(input, &sample, &prev, (&lo, &hi), yaw_free, s)?;
             return Err(MotionError::IkUnreachable { s, ep: sol.ep, er: sol.er, yaw_off_deg });
         }
         check_planning_limits_f64(&sol.q, &input.limits, arm_scope, Some(s))?;
@@ -1929,10 +1917,12 @@ pub struct PathTrajectory {
     /// When set, keeps this joint (J7 gripper) strictly at `ctx.commanded[g]` with zero velocity
     /// on every tick so arm-only adaptive children can never command J7 motion.
     hold_j7_idx: Option<usize>,
+    /// `move_relative` `jog: true`: ends at the end of the path, no settle (`jog.rs`).
+    jog: bool,
 }
 
 impl PathTrajectory {
-    pub fn new(path: JointPath) -> Self { Self { source: PathSource::Owned(path), elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None } }
+    pub fn new(path: JointPath) -> Self { Self { source: PathSource::Owned(path), elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None, jog: false } }
 
     /// Borrows a prepared Cartesian path directly from an immutable pinned plan slot
     /// without copying sample or parameter vectors.
@@ -1943,14 +1933,8 @@ impl PathTrajectory {
         arm_dof: usize,
         duration: f64,
     ) -> Self {
-        Self {
-            source: PathSource::Slot { slot, dof, arm_dof, duration },
-            elapsed: 0.0,
-            stalled_for: 0.0,
-            settle: None,
-            index: 0,
-            hold_j7_idx: None,
-        }
+        let jog = slot.jog;
+        Self { source: PathSource::Slot { slot, dof, arm_dof, duration }, elapsed: 0.0, stalled_for: 0.0, settle: None, index: 0, hold_j7_idx: None, jog }
     }
 
     /// Enforce owner-side J7 hold invariant on an arm-only trajectory (0 alloc).
@@ -2034,13 +2018,13 @@ impl PathTrajectory {
             q[g] = ctx.commanded[g];
         }
         if self.elapsed >= duration {
-            self.settle = Some(Settle::default());
+            let status = if self.jog { StepStatus::Done { settled: None, holding: None, gripper_gap_rad: None } } else { self.settle = Some(Settle::default()); StepStatus::Running };
             refill(&mut positions, self.source.last_slice(dof));
             if let Some(g) = self.hold_j7_idx.filter(|&g| g < dof) {
                 positions[g] = ctx.commanded[g];
             }
             zeros(&mut velocities, dof);
-            return StepOut { positions, velocities, status: StepStatus::Running, progress: 1.0, clear_gripper_stall: false };
+            return StepOut { positions, velocities, status, progress: 1.0, clear_gripper_stall: false };
         }
         velocities.clear();
         velocities.extend((0..dof).map(|i| {
@@ -3162,6 +3146,11 @@ pub struct ActionStatus {
     /// `approach_height_m`, raised for table clearance; absent when not raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acquire_height_m: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub label_flip: Option<Box<LabelFlip>>,
+    /// Grasp: evidence that decided the live jaw gate: `full_view`, `cross_section` (a view cut
+    /// by the image border, measured across the jaws at the TCP) or `scan_view` (the request box
+    /// at the start pose); absent before the gate or without a verified gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub width_source: Option<Box<str>>,
     /// Power-budget time scale of the planned motion (1 = as planned, < 1 slowed to fit);
     /// absent without a power budget or for motions it does not plan (gripper).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3197,6 +3186,9 @@ pub struct ActionStatus {
     pub align: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_turn_rad: Option<f32>,
+    /// Grasp insertion tool tilt from vertical, in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_tilt_deg: Option<f32>,
     /// Grasp J6 alignment: angle dispersion across centring frames (deg).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_spread_deg: Option<f32>,
@@ -3318,9 +3310,10 @@ pub struct ActionStatus {
     /// same_side, grasp / place: joints whose sign the from-above rule flipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approach_flipped: Option<Vec<String>>,
-    #[serde(skip)]
-    #[doc(hidden)]
+    #[serde(skip)] #[doc(hidden)]
     pub rt_pose_approach: Option<InlinePoseApproach>,
+    #[serde(skip)] #[doc(hidden)]
+    pub rt_macro_metadata: InlineMacroMetadata,
     /// Accumulated runtime per macro phase (ms).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub phase_ms: BTreeMap<String, u32>,
@@ -3350,37 +3343,15 @@ pub struct ActionStatus {
     pub measurement: Option<serde_json::Value>,
 }
 
-crate::fieldwise_clone!(ActionStatus { id, kind, tag, state, code, message, progress, started_at, finished_at, holding, gripper_gap_rad, settled, task, phase, iteration, error_px, final_offset_px, acquire_height_m, power_scale, episode, t_s, sequence_id, step_index, step_type, repeat_index, repeats, failed_step, episodes, align, align_turn_rad, angle_spread_deg, orientation, grasp_width_m, height_source, height_reason, object_height_m, height_estimates, yaw_estimates, width_estimates, close_height_m, probe_dz_m, depth_anchor, object_depth_m, object_length_m, jaw_clear, border, border_shift_px, probe_mode, lateral_baseline_m, lateral_baseline_err_mm, recentre, recentre_iterations, descend_peak_residual_nm, descend_peak_tracking_rad, descend_contact, descend_contact_height_m, post_lift, pre_open, pre_open_m, held_width_m, stop_rad, offset_rad, pass, approach, approach_reason, approach_signs, approach_flipped, rt_pose_approach, phase_ms, motions, constraint_id, geometry_id, violation_phase, reason, durability_confirmed, durability_warning, policy_stats, measurement });
-
 mod action_metadata;
-pub use action_metadata::{MacroMotionDiag, PolicyInferUs, PolicyStats};
+mod jog;
+pub use jog::{parse_jog, set_active_path_jog};
+pub use action_metadata::{LabelFlip, MacroMotionDiag, PolicyInferUs, PolicyStats};
 #[doc(hidden)]
-pub use action_metadata::InlinePoseApproach;
+pub use action_metadata::{InlineMacroMetadata, InlinePoseApproach};
 
 impl ActionStatus {
     pub fn is_running(&self) -> bool { self.state == "running" }
-
-    /// Zero-allocation empty shell used to place a preallocated string spare into
-    /// `ActionStatus::message` before `clone_from` on `armd-control`.
-    pub(crate) fn blank() -> Self {
-        Self {
-            id: 0, kind: crate::model::HolderLabel::new(""), tag: None,
-            state: crate::model::HolderLabel::new(""), code: None, message: None, progress: 0.0,
-            started_at: 0.0, finished_at: None, holding: None, gripper_gap_rad: None, settled: None,
-            task: None, phase: None, iteration: None, error_px: None, final_offset_px: None, acquire_height_m: None,
-            episode: None, t_s: None, power_scale: None,
-            sequence_id: None, step_index: None, step_type: None, repeat_index: None, repeats: None, failed_step: None, episodes: Vec::new(),
-            align: None, align_turn_rad: None, angle_spread_deg: None, orientation: None, grasp_width_m: None, height_source: None, height_reason: None, object_height_m: None, close_height_m: None, probe_dz_m: None, depth_anchor: None, object_depth_m: None, object_length_m: None, jaw_clear: None, border: None, border_shift_px: None, probe_mode: None, lateral_baseline_m: None, lateral_baseline_err_mm: None, height_estimates: Vec::new(), yaw_estimates: Vec::new(), width_estimates: Vec::new(),
-            recentre: None, recentre_iterations: None, descend_peak_residual_nm: None, descend_peak_tracking_rad: None,
-            descend_contact: None, descend_contact_height_m: None, post_lift: None,
-            pre_open: None, pre_open_m: None, held_width_m: None,
-            stop_rad: None, offset_rad: None, pass: None,
-            approach: None, approach_reason: None, approach_signs: None, approach_flipped: None, rt_pose_approach: None,
-            phase_ms: std::collections::BTreeMap::new(), motions: Vec::new(),
-            constraint_id: None, geometry_id: None, violation_phase: None, reason: None,
-            durability_confirmed: None, durability_warning: None, policy_stats: None, measurement: None,
-        }
-    }
 
     /// Zero-allocation fieldwise copy of every field except `message` and `durability_warning`,
     /// allowing `sync_action_obs` on `armd-control` to bound those two strings to preallocated
@@ -3404,6 +3375,8 @@ impl ActionStatus {
         self.error_px = src.error_px;
         self.final_offset_px = src.final_offset_px;
         self.acquire_height_m = src.acquire_height_m;
+        self.label_flip.clone_from(&src.label_flip);
+        self.width_source.clone_from(&src.width_source);
         self.power_scale = src.power_scale;
         self.episode.clone_from(&src.episode);
         self.t_s = src.t_s;
@@ -3416,6 +3389,7 @@ impl ActionStatus {
         self.episodes.clone_from(&src.episodes);
         self.align.clone_from(&src.align);
         self.align_turn_rad = src.align_turn_rad;
+        self.tool_tilt_deg = src.tool_tilt_deg;
         self.angle_spread_deg = src.angle_spread_deg;
         self.orientation.clone_from(&src.orientation);
         self.grasp_width_m = src.grasp_width_m;
@@ -3454,6 +3428,7 @@ impl ActionStatus {
         self.approach_signs.clone_from(&src.approach_signs);
         self.approach_flipped.clone_from(&src.approach_flipped);
         self.rt_pose_approach = src.rt_pose_approach;
+        self.rt_macro_metadata = src.rt_macro_metadata;
         self.phase_ms.clone_from(&src.phase_ms);
         self.motions.clone_from(&src.motions);
         self.constraint_id.clone_from(&src.constraint_id);

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::driver::rt_contract::{AxisProbe, ProbeReport, TorqueReg};
+use crate::driver::rt_contract::{AxisProbe, ProbeFailure, ProbeReport, TorqueReg};
 use crate::rt_core::mailbox::MAX_DOF;
 use crate::rt_core::writer_monitor::{Phase, WriterProgress};
 use crate::SupervisorInner;
@@ -11,6 +11,10 @@ use super::StartupGate;
 
 pub(crate) const SURVEY_BUDGET: Duration = Duration::from_millis(250);
 pub(crate) const SURVEY_INTERVAL: Duration = Duration::from_secs(1);
+/// Extra surveys while torque is proven off on every axis that replied, but a joint
+/// still moves or some axes gave no valid reply. A survey that is still unproven after
+/// them stays contradictory (SAFE-HOLD).
+pub(crate) const SETTLING_RESURVEYS: u8 = 3;
 pub(crate) const ARM_SILENT: &str =
     "Arm not powered / bus silent. Check motor power and bus connections.";
 pub(crate) const UNQUALIFIED_NOTICE: &str =
@@ -61,6 +65,12 @@ pub(super) struct Survey {
     pub hold_mask: u64,
     pub fault: Option<(usize, u8)>,
     partial: bool,
+    /// Every axis proved torque off, but at least one reported motion (for example a
+    /// joint still drooping under gravity after a torque-off park).
+    settling: bool,
+    /// Axes without a valid reply, while every axis that replied proved torque off
+    /// without a fault (for example one reply lost on the UART).
+    unanswered: u64,
 }
 
 fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Survey {
@@ -69,6 +79,8 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         hold_mask: 0,
         fault: None,
         partial: false,
+        settling: false,
+        unanswered: 0,
     };
     let mut answered = 0;
     let mut silent = 0;
@@ -104,6 +116,18 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
             }
         }
     }
+    let missing = report.unanswered.count_ones() as usize;
+    if missing != 0
+        && on == 0
+        && unknown == 0
+        && silent == 0
+        && survey.fault.is_none()
+        && off == answered
+        && answered + missing == axes.len()
+        && report.failure.is_none_or(|failure| failure == ProbeFailure::Incomplete)
+    {
+        survey.unanswered = report.unanswered;
+    }
     if !report.complete || report.failure.is_some() {
         // Failed proof cannot license output, even if some slots were written.
         survey.hold_mask = 0;
@@ -112,6 +136,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
     let count = axes.len();
     // A1': an attributable On preempts grace even in a partial survey.
     survey.partial = silent != 0 && silent != count && on == 0;
+    survey.settling = off == count && report.measured_motion && survey.fault.is_none();
     survey.state = if on != 0 && survey.fault.is_none() && silent == 0 && answered == count {
         StartState::Energized
     } else if on != 0 {
@@ -131,6 +156,49 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         StartState::Contradictory
     };
     survey
+}
+
+/// Joint farthest outside its resting-pose tolerance, as (joint index, distance rad).
+fn farthest_off_rest(positions: &[f32], rest: &[f32], tolerances: &[f32]) -> Option<(usize, f32)> {
+    positions
+        .iter()
+        .zip(rest)
+        .zip(tolerances)
+        .enumerate()
+        .filter_map(|(joint, ((&q, &r), &tol))| {
+            let distance = (q - r).abs();
+            (q.is_finite() && distance > tol).then_some((joint, distance))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+pub(crate) fn off_rest_warning(joint: usize, distance: f32) -> String {
+    format!(
+        "J{} is {distance:.2} rad from the resting pose; straighten it by hand (torque is off) or use Park after Enable",
+        joint + 1
+    )
+}
+
+/// A confirmed torque-off start away from the resting pose is a normal start:
+/// report the joint so the operator can put the arm back before relying on rest.
+pub(super) fn report_off_rest(core: &SupervisorInner, status: &crate::rt_core::safe_hold::SafeHoldControl) {
+    let Some(policy) = core.config.resting_pose.as_ref() else { return };
+    let Some(rest) = policy.positions.as_deref() else { return };
+    let mut states = Vec::with_capacity(core.config.dof);
+    let read = core
+        .driver
+        .as_ref()
+        .and_then(|slot| slot.with_ref(|driver| driver.read_cached_joint_states_into(&mut states)))
+        .flatten();
+    if read.is_none() {
+        return;
+    }
+    let positions: Vec<f32> = states.iter().map(|state| state.position).collect();
+    if let Some((joint, distance)) = farthest_off_rest(&positions, rest, &policy.position_tolerances) {
+        let warning = off_rest_warning(joint, distance);
+        tracing::warn!("Startup: {warning}");
+        let _ = status.startup_warning.set(warning);
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +235,7 @@ pub(super) fn commission(
     let mut axes = [AxisProbe::Unknown; MAX_DOF];
     let mut after_silent = false;
     let mut waiting = false;
+    let mut settling_resurveys = 0u8;
     loop {
         progress.enter(Phase::SilentWait);
         let started = Instant::now();
@@ -185,7 +254,9 @@ pub(super) fn commission(
         if unqualified {
             debug_assert_eq!(survey.hold_mask, 0);
         }
-        let defer_partial = after_silent && survey.partial;
+        let defer_settling = (survey.settling || survey.unanswered != 0)
+            && settling_resurveys < SETTLING_RESURVEYS;
+        let defer_partial = (after_silent && survey.partial) || defer_settling;
         let interrupted = progress.tripped() || gate.is_timed_out();
         // The caller can time out independently of the writer. A completed
         // unsafe survey still governs the writer's output after that race.
@@ -209,10 +280,28 @@ pub(super) fn commission(
             gate.publish_start_state(survey.state, survey.fault);
             return Commissioning::Classified(survey);
         }
-        after_silent = survey.state == StartState::Silent;
+        if defer_settling {
+            settling_resurveys += 1;
+            if survey.unanswered != 0 {
+                let joints: Vec<usize> =
+                    (0..dof).filter(|axis| survey.unanswered & (1 << axis) != 0).map(|axis| axis + 1).collect();
+                tracing::warn!(
+                    "Startup survey: no valid reply from joints {joints:?}, torque is off on every joint that replied; surveying again ({settling_resurveys}/{SETTLING_RESURVEYS})"
+                );
+            } else {
+                tracing::warn!(
+                    "Startup survey: torque is off on every joint but a joint is still moving; surveying again ({settling_resurveys}/{SETTLING_RESURVEYS})"
+                );
+            }
+        } else {
+            after_silent = survey.state == StartState::Silent;
+        }
         waiting = true;
         progress.enter(Phase::SilentDelay);
-        gate.publish_start_state(StartState::Silent, None);
+        gate.publish_start_state(
+            if defer_settling { StartState::Unclassified } else { StartState::Silent },
+            None,
+        );
         let next_survey = started + SURVEY_INTERVAL;
         if !gate.extend_silent_deadline(next_survey) {
             return Commissioning::TimedOut;

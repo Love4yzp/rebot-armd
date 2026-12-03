@@ -117,7 +117,7 @@ pub fn begin_with_stamp(
         planned.request.task.clone(),
     )
     .map_err(|r| r.into_arm_error(inner))?;
-    let duration = if planned.adaptive.is_some() {
+    let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
         expected_duration(&planned)
@@ -148,7 +148,7 @@ pub fn begin(admitted: crate::supervisor::Admitted<'_>, supervisor: &Arc<ArmSupe
         inner.config.gripper_index(),
         deadline,
     )?;
-    let duration = if planned.adaptive.is_some() {
+    let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
         expected_duration(&planned) + inner.approach_estimate_s("grasp_final", planned.request.approach)
@@ -290,7 +290,7 @@ async fn begin_executor_inner(
         wire_tracker,
     )
     .await?;
-    let duration = if planned.adaptive.is_some() {
+    let duration = if planned.adaptive.is_some() || planned.tool_tilt_deg > 0.0 {
         expected_duration(&planned)
     } else {
         let approach_extra = supervisor

@@ -316,6 +316,7 @@ impl ArmDriver for ZeroOffsetDriver {
     fn torque_transition_pending(&self) -> bool { self.inner.torque_transition_pending() }
     fn disable_frames_dispatched(&self) -> bool { self.inner.disable_frames_dispatched() }
     fn disable_dispatched_mask(&self) -> u64 { self.inner.disable_dispatched_mask() }
+    fn disable_unconfirmed_is_pending(&self) -> bool { self.inner.disable_unconfirmed_is_pending() }
     fn abort_enable(&mut self) { self.inner.abort_enable() }
     fn last_committed_wire_position(&self, joint: usize) -> Option<(u64, Instant, f32)> {
         let (seq, tx_at, wire_q) = self.inner.last_committed_wire_position(joint)?;
@@ -701,6 +702,22 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
 
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
         self.inner.rt_ext_mut().expect("RT adapter").service_post_output()
+    }
+
+    fn begin_scheduled_shutdown(&mut self, deadline: Instant, lease_gen: Option<u64>) -> bool {
+        self.inner.rt_ext_mut().expect("RT adapter").begin_scheduled_shutdown(deadline, lease_gen)
+    }
+
+    fn scheduled_shutdown_pending(&self) -> bool {
+        self.inner.rt_ext().is_some_and(rt_contract::RtDriverExt::scheduled_shutdown_pending)
+    }
+
+    fn cancel_scheduled_shutdown(&mut self) {
+        self.inner.rt_ext_mut().expect("RT adapter").cancel_scheduled_shutdown();
+    }
+
+    fn service_scheduled_shutdown(&mut self) -> Result<TorqueProgress, ArmDriverError> {
+        self.inner.rt_ext_mut().expect("RT adapter").service_scheduled_shutdown()
     }
 
     fn service_shutdown_disarm_reads(&mut self) -> Result<(), ArmDriverError> {

@@ -1,9 +1,9 @@
 // Run with node; verifies the cockpit's carried-over motor error hints, operator-only gating,
-// and clearFault toast handling against the real src/api/index.html source.
-const fs = require('node:fs');
+// and clearFault toast handling against the real assembled cockpit source. The arm UI descriptor comes from the
+// real armUiFromSchema; clearFault runs through the real api -> commandRPC -> WS command_ack handler -> ledger path
+// (only the socket and the toast sink are fakes).
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const path = require('node:path');
 
 const html = require('../src/api/cockpit/assembler/assemble.cjs').assemble();
 
@@ -11,6 +11,20 @@ function source(name) {
   const plain = html.indexOf('function ' + name + '(');
   assert.notEqual(plain, -1, 'missing function ' + name);
   return html.slice(plain, html.indexOf('\n}', plain) + 2);
+}
+
+function section(start, end) {
+  const first = html.indexOf(start);
+  assert.notEqual(first, -1, 'missing ' + start);
+  const last = html.indexOf(end, first + start.length);
+  assert.notEqual(last, -1, 'missing ' + end);
+  return html.slice(first, last);
+}
+
+function lineMatching(prefix) {
+  const idx = html.indexOf(prefix);
+  assert.notEqual(idx, -1, 'missing line starting with ' + prefix);
+  return html.slice(idx, html.indexOf('\n', idx));
 }
 
 function i18nSource() {
@@ -21,7 +35,11 @@ function i18nSource() {
   return html.slice(start, end + 1);
 }
 
-const context = vm.createContext({ console });
+// The socket's command terminal branch of ws.onmessage, as a function of (ws, o).
+const wsCommandBranch = section("    if (o.type === 'command_ack' || o.type === 'command_reject') {", "    if (o.type === 'lease_granted'");
+
+// No setInterval: the ledger's 100 ms freshness tick is not started in the harness.
+const context = vm.createContext({ console, setTimeout, clearTimeout });
 vm.runInContext(`
 ${i18nSource()}
 let LANG = 'en', I18N_VARIANT = '', I18N_VIEW = false;
@@ -39,6 +57,8 @@ let S = {
   },
   auth: { enforced: true, role: 'program' },
   epoch: 1,
+  controlEpoch: 1,
+  leaseGeneration: 2,
 };
 const isLive = () => true;
 const obsFresh = () => true;
@@ -50,8 +70,33 @@ const faultText = () => null;
 const leaseHolderDetail = () => '';
 const showTorqueOffInline = () => {};
 let toasts = [], calls = [];
-const toast = (msg, kind, code) => { toasts.push({ msg, kind, code }); };
-const api = async (path, body, opts) => { calls.push({ path, body, opts }); return { is_torqued: false }; };
+const toast = (msg, kind, code) => { toasts.push({ msg, kind, code }); return { isConnected: true, remove() {}, classList: { add() {} } }; };
+const fakeWs = {
+  readyState: 1,
+  send(s) {
+    const j = JSON.parse(s);
+    calls.push({ path: j.path, body: j.body });
+    setTimeout(() => wsCommandFrame(fakeWs, { type: 'command_ack', request_id: j.request_id, epoch_id: j.epoch_id, is_torqued: false }), 0);
+  },
+};
+S.ws = fakeWs;
+${lineMatching('const CLIENT_ID = ')}
+${lineMatching('const actuatorPaths = ')}
+${lineMatching('const pendingCommands = ')}
+${lineMatching('let nextRequestId = ')}
+${source('rejectPendingCommands')}
+${source('syncEpoch')}
+${lineMatching('const isCancelledErr = ')}
+${lineMatching('const cancelledError = ')}
+${section('const NO_JAW = ', 'const armUiKey = ')}
+${section('const armEnables = ', '// The only sender of raw WS motion frames')}
+${section('const LEDGER = {', '\nfunction parseState(')}
+function wsCommandFrame(ws, o) {
+${wsCommandBranch}}
+// A B601-DM-shaped schema (7 joints, jaw at J7) through the real descriptor builder.
+ARM = armUiFromSchema({ dof: 7, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+  limits: Array.from({ length: 7 }, () => ({ min_position: -3, max_position: 3 })), gripper_joint: 6,
+  gripper_policy: { closed_rad: 0, open_rad: 1 }, capabilities: { gripper: true }, ui: { cartesian: 'client_ik_b601' } });
 ${source('reportedMotorErrors')}
 ${source('hasCarriedOverMotorErrors')}
 ${source('motorErrorSummary')}
@@ -99,11 +144,14 @@ ${source('clearFault')}
   assert.match(zhLock, /操作员/);
   assert.match(zhLock, /断电重启/);
 
-  // 4. clearFault calls /api/v1/safety/clear_fault with undefined body and toasts motor_err_cleared.
+  // 4. clearFault calls /api/v1/safety/clear_fault without mit_recovery (body undefined, sent as {}) and toasts
+  //    motor_err_cleared.
+  assert.equal(run('ARM.valid'), true, 'the descriptor from the schema is valid');
   run("LANG = 'en'");
   await run('clearFault({ directLease: true })');
   assert.equal(run('calls[0].path'), '/api/v1/safety/clear_fault');
-  assert.equal(run('calls[0].body'), undefined);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(calls[0].body)')), {});
+  assert.equal(run('toasts.length'), 1);
   assert.match(run('toasts[0].msg'), /stays disabled|stay disabled/i);
 
   // 5. Once motor_errors are all null, carried-over flag and operator requirement clear.

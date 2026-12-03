@@ -174,7 +174,7 @@ fn adapter_table_covers_the_cli_followers() {
         ("sim", Ready),
         ("mock", Ready),
         ("so-arm100", Pending),
-        ("so-arm101", Pending),
+        ("so-arm101", if cfg!(target_os = "linux") { Ready } else { Pending }),
         ("rebot-rs", Ready),
         ("fashionstar", Pending),
         ("star-arm102", Pending),

@@ -136,6 +136,7 @@ pub struct ResolvedStartupOwner {
     pub requested: RequestedRtOwner,
     pub source: OwnerSource,
     pub effective: RtOwner,
+    pub feetech_qualification: bool,
     pub reason: crate::model::OwnerReason,
     pub alias_reason: Option<&'static str>,
 }
@@ -261,7 +262,7 @@ pub fn resolve_startup_owner(
     )
 }
 
-/// Resolves startup with an explicit process-level Feetech qualification opt-in.
+/// Resolves startup with the optional SO-ARM100 qualification opt-in.
 pub fn resolve_startup_owner_with_feetech_qualification(
     cli_owner: Option<&str>,
     env_owner: Option<&str>,
@@ -274,16 +275,15 @@ pub fn resolve_startup_owner_with_feetech_qualification(
     follower_admission_with_feetech_qualification(follower, feetech_qualification)
         .map_err(FollowerRefusal::into_message)?;
     check_executor_profile_eligibility(config)?;
-    if feetech_qualification
-        && matches!(follower, "so-arm100" | "so-arm101")
-        && config.feetech.is_none()
-    {
+    let feetech_qualification = feetech_checks_active(follower, feetech_qualification);
+    if feetech_qualification && config.feetech.is_none() {
         return Err(format!("{follower} requires feetech configuration in profile"));
     }
     Ok(ResolvedStartupOwner {
         requested,
         source,
         effective: RtOwner::Executor,
+        feetech_qualification,
         reason: match requested {
             RequestedRtOwner::Auto => crate::model::OwnerReason::AutoQualified,
             RequestedRtOwner::Executor => source.explicit_reason(),
@@ -306,7 +306,7 @@ pub const ADAPTER_STATUS: &[(&str, AdapterStatus)] = &[
     ("sim", AdapterStatus::Ready),
     ("mock", AdapterStatus::Ready),
     ("so-arm100", AdapterStatus::Pending),
-    ("so-arm101", AdapterStatus::Pending),
+    ("so-arm101", if cfg!(target_os = "linux") { AdapterStatus::Ready } else { AdapterStatus::Pending }),
     ("rebot-rs", AdapterStatus::Ready),
     ("fashionstar", AdapterStatus::Pending),
     ("star-arm102", AdapterStatus::Pending),
@@ -331,7 +331,11 @@ pub fn follower_admission(follower: &str) -> Result<(), FollowerRefusal> {
     follower_admission_with_feetech_qualification(follower, false)
 }
 
-/// The startup opt-in affects only SO-ARM100/101 with Linux bounded serial I/O.
+fn feetech_checks_active(follower: &str, opt_in: bool) -> bool {
+    follower == "so-arm101" || (follower == "so-arm100" && opt_in)
+}
+
+/// SO-ARM101 uses Feetech checks by default; SO-ARM100 requires the opt-in.
 pub fn follower_admission_with_feetech_qualification(
     follower: &str,
     feetech_qualification: bool,
@@ -339,11 +343,11 @@ pub fn follower_admission_with_feetech_qualification(
     use AdapterStatus::{Pending, Ready};
     match ADAPTER_STATUS.iter().find(|(name, _)| *name == follower) {
         Some((_, Ready)) => Ok(()),
-        Some(("so-arm100" | "so-arm101", Pending)) if feetech_qualification && cfg!(target_os = "linux") => Ok(()),
-        Some(("so-arm100" | "so-arm101", Pending)) if feetech_qualification => Err(FollowerRefusal::Pending(
+        Some(("so-arm100" | "so-arm101", Pending)) if feetech_checks_active(follower, feetech_qualification) && cfg!(target_os = "linux") => Ok(()),
+        Some(("so-arm100" | "so-arm101", Pending)) if feetech_checks_active(follower, feetech_qualification) => Err(FollowerRefusal::Pending(
             format!("Follower `{follower}` requires Linux bounded serial I/O for hardware qualification. Nothing was opened or sent to the arm."),
         )),
-        Some(("so-arm100" | "so-arm101", Pending)) => Err(FollowerRefusal::Pending(
+        Some(("so-arm100", Pending)) => Err(FollowerRefusal::Pending(
             format!("Follower `{follower}` cannot start: SO-ARM100/101 support is pending hardware qualification. Nothing was opened or sent to the arm. Fix: keep rebot-armd 1.6.2 on this device, or explicitly opt in with --feetech-qualification for a hardware qualification run on Linux."),
         )),
         Some(("fashionstar" | "star-arm102", Pending)) => Err(FollowerRefusal::Pending(

@@ -238,8 +238,9 @@ impl ApiError {
     /// Typed motor refusals with EEPROM limits, timeout, missing reply, or J7 mode details are
     /// stamped with the request's epoch on REST and WS.
     pub fn is_typed_enable_refusal(&self) -> bool {
-        self.code.as_deref() == Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS)
-            || self.is_typed_motor_settings_refusal()
+        matches!(self.code.as_deref(), Some(
+            crate::model::FEETECH_POSITION_OUTSIDE_LIMITS | crate::driver::FEETECH_GOAL_MISMATCH
+        )) || self.is_typed_motor_settings_refusal()
     }
 
     pub fn is_typed_motor_settings_refusal(&self) -> bool {
@@ -338,6 +339,7 @@ impl From<ArmError> for ApiError {
                     ref joint,
                     position,
                     rest,
+                    tolerance,
                     ref reason,
                     ref message,
                 } => ApiError {
@@ -352,6 +354,7 @@ impl From<ArmError> for ApiError {
                             "joint": j,
                             "position": pos,
                             "rest": r,
+                            "tolerance": tolerance,
                         }))),
                         _ => reason
                             .as_deref()
@@ -580,6 +583,9 @@ pub struct OwnerStatusResponse {
     pub start_state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_notice: Option<&'static str>,
+    /// Recoverable startup condition, e.g. a torque-off joint away from the resting pose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_warning: Option<String>,
     pub safe_hold_state: &'static str,
     pub safe_hold_reason: Option<&'static str>,
     /// "available" or the current refusal code while SAFE-HOLD owns the driver.
@@ -631,6 +637,7 @@ pub async fn get_owner_status(
         SafeHoldReason::HandbackStalled => Some("handback_stalled"),
         SafeHoldReason::SessionUncertainState => Some("session_uncertain_state"),
         SafeHoldReason::StartupEnergized => Some("startup_energized"),
+        SafeHoldReason::FeetechGoalMismatch => Some(crate::driver::FEETECH_GOAL_MISMATCH),
     };
     Json(OwnerStatusResponse {
         feetech_qualification: supervisor.feetech_qualification(),
@@ -650,6 +657,7 @@ pub async fn get_owner_status(
             "unclassified"
         },
         startup_notice: startup.startup_notice(),
+        startup_warning: startup.startup_warning.get().cloned(),
         safe_hold_state: if exited {
             "exited"
         } else if active {

@@ -151,7 +151,7 @@ impl SupervisorInner {
     /// off and fresh feedback, an arm in the rest pose with J6 about +-90 deg from the reference is
     /// reported as `legacy_j6`. Never moves the arm. A `legacy_j6` verdict stays until a zero of J6.
     pub(super) fn step_zero_convention(&mut self) {
-        const REBOT_DM_TOL: [f32; 6] = [0.15, 0.08, 0.08, 0.08, 0.08, 0.08];
+        const REBOT_DM_TOL: [f32; 6] = [0.15, 0.08, 0.08, 0.15, 0.15, 0.15];
         const DEFAULT_TOL: [f32; 6] = [0.08; 6];
         if self.zero_check_prev_torqued && !self.is_torqued { self.zero_check_pending = true; }
         self.zero_check_prev_torqued = self.is_torqued;

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::driver::{CtrlModeReadbackMismatchInfo, MotorTimeoutUnsetInfo};
+use crate::driver::{CtrlModeReadbackMismatchInfo, FeetechGoalMismatchInfo, MotorTimeoutUnsetInfo, FEETECH_GOAL_MISMATCH};
 use crate::model::{FeetechLimitRefusal, FEETECH_POSITION_OUTSIDE_LIMITS};
 
 use super::broker::RequestId;
@@ -17,6 +17,7 @@ pub enum EnableWitness {
     TimeoutUnset(MotorTimeoutUnsetInfo),
     MotorNoReply(u32),
     FeetechLimits(FeetechLimitRefusal),
+    FeetechGoalMismatch(FeetechGoalMismatchInfo),
     CtrlModeReadbackMismatch(CtrlModeReadbackMismatchInfo),
 }
 
@@ -41,6 +42,7 @@ impl EnableWitness {
     pub fn matches_rt_code(&self, code: &str) -> bool {
         match self {
             Self::MotorNoReply(_) => code == "MOTOR_NO_REPLY",
+            Self::FeetechGoalMismatch(_) => code == FEETECH_GOAL_MISMATCH,
             Self::FeetechLimits(_) => code == FEETECH_POSITION_OUTSIDE_LIMITS,
             Self::TimeoutUnset(_) => code == "MOTOR_TIMEOUT_UNSET",
             Self::CtrlModeReadbackMismatch(_) => code == "ENABLE_FAILED",
@@ -55,7 +57,7 @@ pub(crate) fn take_for_code(
     code: &str,
     take: impl FnOnce() -> Option<EnableWitness>,
 ) -> Option<EnableWitness> {
-    if matches!(code, "MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY" | "ENABLE_FAILED" | FEETECH_POSITION_OUTSIDE_LIMITS) {
+    if matches!(code, "MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY" | "ENABLE_FAILED" | FEETECH_POSITION_OUTSIDE_LIMITS | FEETECH_GOAL_MISMATCH) {
         take().filter(|w| w.matches_rt_code(code))
     } else {
         None

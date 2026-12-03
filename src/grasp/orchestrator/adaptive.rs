@@ -7,8 +7,8 @@ use crate::supervisor::ArmError;
 
 use super::{Orchestrator, POLL};
 use crate::grasp::{
-    box_centre, rescale_frame_to_cam, Detection, MaskFocus, PlannedAdaptive, PlannedGrasp,
-    GRASP_PIPELINES, TABLE_CLEARANCE_M, TRIGGER_WAIT_MS,
+    box_centre, relabel_matches, rescale_frame_to_cam, Detection, MaskFocus, PlannedAdaptive, PlannedGrasp,
+    TABLE_CLEARANCE_M,
 };
 
 /// Fresh-frame jaw-gate evidence cached from `fresh_match_adaptive` so `insert` can re-gate the
@@ -221,7 +221,8 @@ impl Orchestrator {
     /// - Rejects stale/cached frames (`frame_id <= after`, `captured_at < not_before`,
     ///   `policy_captured_at < not_before`, and in stream mode without `age_ms`, requires a
     ///   strictly newer frame past a post-settle barrier frame).
-    /// - Verifies target label, rejects ambiguous same-label duplicates, checks pixel error,
+    /// - Verifies target label (another label only when no same-label detection is near and
+    ///   [`relabel_matches`] holds against the projected footprint box), rejects ambiguous duplicates, checks pixel error,
     ///   base-frame XY displacement on the target mid-plane, projected box area ratio, and
     ///   orientation consistency (contour principal axis / angle / elongated box aspect).
     #[allow(clippy::too_many_arguments)]
@@ -303,12 +304,10 @@ impl Orchestrator {
                 }
                 return Err(fail(
                     "TARGET_LOST",
-                    format!("[{phase}] vision revalidation budget ({vision_budget_s:.2} s) exceeded"),
+                    self.no_frame_message(&format!("[{phase}] vision revalidation budget ({vision_budget_s:.2} s) exceeded")),
                 ));
             }
-            let source = self.source.clone();
             let prev_id = *after;
-            let triggered = self.triggered;
             let focus = MaskFocus {
                 label: Some(label.to_string()),
                 box_norm: focus_box,
@@ -317,22 +316,16 @@ impl Orchestrator {
             let rem_ms = observe_until
                 .saturating_duration_since(now_pre)
                 .as_millis()
-                .clamp(1, TRIGGER_WAIT_MS as u128) as u64;
-            let get = async move {
-                if triggered {
+                .clamp(1, 200) as u64;
+            let get = async {
+                if self.triggered {
                     let wait = not_before.saturating_duration_since(Instant::now());
                     if !wait.is_zero() {
                         tokio::time::sleep(wait).await;
                     }
-                    let trig_ms = observe_until
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .clamp(1, TRIGGER_WAIT_MS as u128) as u64;
-                    source
-                        .trigger_with_focus(GRASP_PIPELINES, trig_ms, Some(&focus))
-                        .await
+                    self.trigger_tracking_frame(prev_id, &focus, not_before, observe_until, true).await
                 } else {
-                    source.next_frame(prev_id, rem_ms.min(200)).await
+                    self.source.next_frame(prev_id, rem_ms).await
                 }
             };
             let next = tokio::select! {
@@ -354,7 +347,7 @@ impl Orchestrator {
                     }
                     return Err(fail(
                         "TARGET_LOST",
-                        format!("[{phase}] no fresh detection frame within vision budget ({vision_budget_s:.2} s)"),
+                        self.no_frame_message(&format!("[{phase}] no fresh detection frame within vision budget ({vision_budget_s:.2} s)")),
                     ));
                 }
             };
@@ -370,7 +363,7 @@ impl Orchestrator {
                         }
                         return Err(fail(
                             "TARGET_LOST",
-                            format!("[{phase}] no fresh detection frames arrived within {vision_budget_s:.2} s"),
+                            self.no_frame_message(&format!("[{phase}] no fresh detection frames arrived within {vision_budget_s:.2} s")),
                         ));
                     }
                     continue;
@@ -472,6 +465,20 @@ impl Orchestrator {
                 })
                 .filter(|(_, _, dist)| *dist <= s.acquire_dist_px)
                 .collect();
+            // none under the label: the detector may relabel the target seen from this pose
+            // (`relabel_matches` against the projected footprint box); same-label preferred
+            if matches.is_empty() {
+                matches = frame
+                    .detections
+                    .iter()
+                    .filter(|d| d.box_norm.iter().all(|v| v.is_finite()) && d.box_norm[2] > d.box_norm[0] && d.box_norm[3] > d.box_norm[1])
+                    .map(|d| {
+                        let c = self.cam.to_px(box_centre(&d.box_norm));
+                        (d, c, (c[0] - pred_px[0]).hypot(c[1] - pred_px[1]))
+                    })
+                    .filter(|(d, _, dist)| *dist <= s.acquire_dist_px && relabel_matches(&d.box_norm, &focus_box, *dist, s))
+                    .collect();
+            }
 
             if matches.is_empty() {
                 unmatched += 1;
@@ -657,6 +664,9 @@ impl Orchestrator {
                 }
             }
 
+            if !best.label.eq_ignore_ascii_case(label) {
+                self.record_label_flip(&best.label).await;
+            }
             return Ok((best.clone(), jaw_ev));
         }
     }

@@ -742,7 +742,10 @@ fn control_thread_main_inner(
                 StartState::Energized | StartState::Contradictory => {
                     return StartupStepOutcome::StartupHold(survey.hold_mask);
                 }
-                StartState::Disarmed => startup_gate.restore_timeout(core, progress),
+                StartState::Disarmed => {
+                    start_state::report_off_rest(core, &startup_gate.startup_status());
+                    startup_gate.restore_timeout(core, progress)
+                }
                 StartState::Faulted => core.startup_fault_status = Some(startup_gate.startup_status()),
                 StartState::UncertainQualified => {}
                 StartState::Unclassified | StartState::Silent => unreachable!(),

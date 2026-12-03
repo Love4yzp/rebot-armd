@@ -81,9 +81,9 @@
       0.15,
       0.08,
       0.08,
-      0.08,
-      0.08,
-      0.08
+      0.15,
+      0.15,
+      0.15
     ],
     "max_total_deviation": 0.22,
     "max_velocity": 0.015,
@@ -369,6 +369,7 @@
     "align_max_angle_spread_deg": 15.0,
     "approach_speed_mps": 0.05,
     "descend_speed_mps": 0.03,
+    "max_tool_tilt_deg": 20.0,
     "phase_timeout_s": 30.0,
     "timeout_s": 120.0,
     "acquire_camera_down": "auto",
@@ -622,8 +623,8 @@
   "collision": {
     "enabled": false,
     "thresholds_nm": [
-      2.0,
-      2.65,
+      3.0,
+      4.0,
       3.9,
       1.43,
       0.87,
@@ -641,6 +642,14 @@
       true,
       false,
       false
+    ],
+    "rest_tolerances": [
+      0.5,
+      0.08,
+      0.08,
+      0.5,
+      0.5,
+      0.5
     ]
   },
   "torque_guard": {

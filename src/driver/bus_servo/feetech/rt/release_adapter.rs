@@ -54,6 +54,9 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
     }
 
     fn service_post_output(&mut self) -> Result<(), ArmDriverError> {
+        if self.scheduled_shutdown_pending() {
+            return Ok(());
+        }
         self.rt_check_scheduled_disable_scope()?;
         if let Some(ctx) = self.rt.transition
             .filter(|job| !matches!(job.phase, Phase::ScheduledRest))
@@ -63,33 +66,49 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             self.rt_check_disable_or_retire(ctx)?;
         }
         self.rt_finalize();
+        self.rt_service_goal_protection()?;
         if self.rt.schedule.enabled() && self.rt.transition.is_none()
             && self.torque_enable_commanded && self.relock_mask == 0
         {
-            return self.rt_scheduled_background();
+            self.rt_scheduled_background()?;
+            return self.rt_service_goal_protection();
         }
-        if !self.rt_pump(true)? || self.line.has_exchange() {
+        if !self.rt_qualification_read_pending()
+            && (!self.rt_pump(true)? || self.line.has_exchange())
+        {
             return Ok(());
         }
         self.rt_finalize();
         if let Some(job) = self.rt.transition {
             match job.phase {
-                Phase::ScheduledRest => return Ok(()),
+                Phase::ScheduledRest | Phase::ShutdownRest { .. } | Phase::ShutdownVerify => return Ok(()),
                 Phase::Preseed if self.relock_mask != 0 => {}
                 Phase::Preseed => {
                     let result = self.rt_preseed(job);
                     if let Err(ArmDriverError::FeetechPositionOutsideLimits(info)) = result {
+                        self.rt_cancel_read();
                         self.rt.transition = None;
                         self.rt.enable_survey = None;
-                        self.rt.finished = Some(Err(info));
+                        self.rt.finished = Some(Err(ArmDriverError::FeetechPositionOutsideLimits(info)));
                         return Ok(());
                     }
                     if result.is_err() {
+                        self.rt_cancel_read();
                         self.rt.transition = None;
                         self.rt.enable_survey = None;
                         self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
                     }
                     return result;
+                }
+                Phase::GoalReadback => {
+                    if let Some(cutoff) = self.rt_claim_enable_cutoff() {
+                        match self.qualification_goal_readback(job, cutoff) {
+                            Ok(true) => self.rt.transition = Some(Transition { phase: Phase::Verify, ..job }),
+                            Ok(false) => {}
+                            Err(error) => self.rt_fail_goal_readback(error),
+                        }
+                    }
+                    return self.rt_service_goal_protection();
                 }
                 Phase::Actuate if !job.protective() => {
                     let result = if self.rt.schedule.enabled() {
@@ -150,10 +169,27 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
             }
         }
         if self.rt.schedule.enabled() {
-            self.rt_scheduled_background()
+            self.rt_scheduled_background()?;
         } else {
-            self.rt_background()
+            self.rt_background()?;
         }
+        self.rt_service_goal_protection()
+    }
+
+    fn begin_scheduled_shutdown(&mut self, deadline: Instant, lease_gen: Option<u64>) -> bool {
+        self.rt_begin_shutdown_rest(deadline, lease_gen)
+    }
+
+    fn scheduled_shutdown_pending(&self) -> bool {
+        self.rt.transition.is_some_and(Transition::shutdown_rest)
+    }
+
+    fn cancel_scheduled_shutdown(&mut self) {
+        self.rt_cancel_shutdown_rest();
+    }
+
+    fn service_scheduled_shutdown(&mut self) -> Result<TorqueProgress, ArmDriverError> {
+        self.rt_service_shutdown_rest()
     }
 
     fn service_shutdown_disarm_reads(&mut self) -> Result<(), ArmDriverError> {

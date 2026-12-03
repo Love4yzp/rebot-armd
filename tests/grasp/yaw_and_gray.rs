@@ -495,3 +495,41 @@ fn table_z_from_tcp_requires_vertical_closed_known_contact_and_measured_fk() {
         .expect("valid vertical closed pose must compute table_z_m");
     assert!((prep.setup.table_z_m - expected_z).abs() < 1e-6);
 }
+
+/// Real B601-DM 2026-12-02: a banana close up runs past the image border. Cut only at the ends of
+/// its long side, the mask angle still decides J6 and the box source does not; a border across
+/// the cross-section through the box centre, a short visible part or an angle that does not
+/// match the visible part keep `skipped:border`.
+#[test]
+fn yaw_chain_end_clipped_long_box_keeps_the_mask_angle() {
+    let s = GraspSetup::default();
+    let with = |b: [f64; 4], mask: f64| -> YawOutcome {
+        let (last, frames) = yaw_frames(&[mask, mask], &[]);
+        let frames: Vec<Detection> = frames.into_iter().map(|d| Detection { box_norm: b, ..d }).collect();
+        let last = Detection { box_norm: b, ..last };
+        yaw_chain(&s, &last, &frames, SIZE, &turn_by(0.3), &|_| Some(1.0))
+    };
+    // vertical box over the image height (real box [0.357, 0.004, 0.65, 0.987]), long axis -90 deg
+    let o = with([0.357, 0.004, 0.65, 0.987], -88.0);
+    println!("end-clipped vertical: {:?} {}", o.turn, o.align);
+    assert_eq!((o.turn, o.align.as_str()), (Some(0.3), "turned:angle"));
+    // horizontal box cut by the left border only
+    let o = with([0.0, 0.40, 0.5, 0.60], 2.0);
+    assert_eq!((o.turn, o.align.as_str()), (Some(0.3), "turned:angle"));
+    assert!(clipped_at_ends(&Detection { box_norm: [0.0, 0.40, 0.5, 0.60], ..yaw_frames(&[0.0], &[]).0 }, 0.0, SIZE));
+    // the top border runs across the band through the centre of a horizontal box
+    let o = with([0.3, 0.0, 0.7, 0.3], 0.0);
+    assert_eq!((o.turn, o.align.as_str()), (None, "skipped:border"));
+    // the angle claims a vertical long axis for a box cut at its left and right ends
+    let o = with([0.0, 0.45, 1.0, 0.55], -90.0);
+    assert_eq!((o.turn, o.align.as_str()), (None, "skipped:border"));
+    // visible part too short along the angle (aspect below 1.5)
+    let o = with([0.0, 0.3, 0.2, 0.7], 0.0);
+    assert_eq!((o.turn, o.align.as_str()), (None, "skipped:border"));
+    // no confident angle: the clipped box does not decide
+    let (last, frames) = yaw_frames(&[], &[]);
+    let cut = Detection { box_norm: [0.357, 0.004, 0.65, 0.987], ..last };
+    let frames: Vec<Detection> = frames.into_iter().map(|d| Detection { box_norm: cut.box_norm, ..d }).collect();
+    let o = yaw_chain(&s, &cut, &frames, SIZE, &turn_by(0.3), &|_| Some(1.0));
+    assert_eq!((o.turn, o.align.as_str()), (None, "skipped:border"));
+}

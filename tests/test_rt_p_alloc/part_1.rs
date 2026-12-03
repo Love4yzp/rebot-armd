@@ -519,7 +519,8 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
 
     // 5) Full A7 Macro Lifecycle: BeginMacro -> Cartesian child -> Joint child -> Gripper child -> FinishMacro(Done, Set held)
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
-    let begin = BeginMacroSpec::new(MacroKind::Grasp, boot);
+    let mut begin = BeginMacroSpec::new(MacroKind::Grasp, boot);
+    begin.task = HolderLabel::new("plain");
     let r_b = handle.broker().lock().unwrap()
         .submit(ClientId(1), 5, snap.owner.authority, clock.now() + DEFAULT_ACTION_DEADLINE, Submit::Action(ActionSubmit::BeginMacro(begin)))
         .unwrap();
@@ -529,6 +530,10 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         Reply::Ack { request, action: Some(a), .. } if *request == r_b => Some(*a),
         _ => None,
     }).expect("BeginMacro ACK");
+    let snapshot = sup.hub().latest().unwrap();
+    let running = snapshot.obs.action.as_ref().unwrap();
+    assert_eq!((running.id, running.state.as_str(), running.task.as_deref()), (parent.0, "running", Some("plain")));
+    assert!(serde_json::to_value(running).unwrap().get("orientation").is_none());
     assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "BeginMacro must be 0-alloc");
 
     // Child 1: Cartesian
@@ -599,11 +604,15 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         Some((HolderLabel::new("mug"), true))
     );
     assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "FinishMacro(Done) must be 0-alloc");
+    let snapshot = sup.hub().latest().unwrap();
+    let terminal = snapshot.obs.action.as_ref().unwrap();
+    assert_eq!((terminal.id, terminal.state.as_str(), terminal.task.as_deref()), (parent.0, "done", Some("plain")));
 
     // 6) Forced FinishMacro(Failed) during active gripper under REJECTED bus writes + duplicate
     //    finish -> PARENT_REPLACED + later acceptance (Blocker 2 + Major 7 pre-seeded held clear)!
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let mut begin2 = BeginMacroSpec::new(MacroKind::Place, boot);
+    begin2.orientation_levelled = true;
     begin2.macro_deadline = Some(clock.now() + Duration::from_secs(10));
     begin2.timeout_code = armd::safety::BoundedText::new("PLACE_TIMEOUT");
     let r_b2 = handle.broker().lock().unwrap()
@@ -615,6 +624,10 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
         Reply::Ack { request, action: Some(a), .. } if *request == r_b2 => Some(*a),
         _ => None,
     }).unwrap();
+    let snapshot = sup.hub().latest().unwrap();
+    let running = snapshot.obs.action.as_ref().unwrap();
+    assert_eq!((running.id, running.state.as_str(), running.orientation.as_deref()), (parent2.0, "running", Some("levelled")));
+    assert!(serde_json::to_value(running).unwrap().get("task").is_none());
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);
     let cg = ChildSpec { ticket: ChildTicket { parent: parent2, child_seq: 1 }, timeout_s: 10.0, timeout_code: "PLACE_TIMEOUT", contact: None };
     let cg_slot = prepare_child_gripper_slot(&snap.commanded_positions, GripperCommand::Move, Some(0.1), false, 0.4, Some(8.0), None, false, cg, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
@@ -647,6 +660,9 @@ async fn b2_pr_p_prepared_actions_and_macro_lifecycle_are_zero_alloc_on_rt() {
     let reps = drain(&handle);
     assert!(reps.iter().any(|r| matches!(r, Reply::Terminal { request, action, outcome: Outcome::Failed("TARGET_LOST"), .. } if *request == r_b2 && *action == parent2)), "{reps:?}");
     assert!(sup.hub().latest().unwrap().rt.owner.held.is_none(), "forced FinishMacro(HeldUpdate::Clear) must clear held with 0 dealloc");
+    let snapshot = sup.hub().latest().unwrap();
+    let terminal = snapshot.obs.action.as_ref().unwrap();
+    assert_eq!((terminal.id, terminal.state.as_str(), terminal.orientation.as_deref()), (parent2.0, "failed", Some("levelled")));
 
     // 7) Refused prepared action (wrong boot) -> 0 alloc!
     let snap = latest_snap(&sup, clock.now() + DEFAULT_ACTION_DEADLINE);

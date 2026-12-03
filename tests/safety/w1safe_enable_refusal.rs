@@ -75,6 +75,8 @@ struct BusState {
     saw_pos_force_hold: bool,
     drop_enable: bool,
     auto_keep_fresh_fb: bool,
+    /// Motors store RAM TIMEOUT writes (0x55) and ACK them, like a powered Damiao motor.
+    accept_timeout_writes: bool,
 }
 
 impl BusState {
@@ -134,6 +136,7 @@ impl W1Bus {
             saw_pos_force_hold: false,
             drop_enable: false,
             auto_keep_fresh_fb: false,
+            accept_timeout_writes: false,
         })))
     }
 
@@ -147,6 +150,16 @@ impl W1Bus {
                 .iter()
                 .filter(|f| f.data == damiao::CMD_ENABLE)
                 .count()
+        })
+    }
+
+    fn timeout_write_joints(&self) -> Vec<u16> {
+        self.with(|s| {
+            s.tx_log
+                .iter()
+                .filter(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE && f.data[3] == damiao::RID_TIMEOUT)
+                .map(|f| u16::from_le_bytes([f.data[0], f.data[1]]))
+                .collect()
         })
     }
 
@@ -214,6 +227,25 @@ impl CanTransport for W1Bus {
                     let rep = CanFrame::new_standard(
                         0x10 + id,
                         &[lo, hi, damiao::REG_READ, rid, v[0], v[1], v[2], v[3]],
+                    )
+                    .unwrap();
+                    s.rx.push_back((rep, Some(CanRxTime::Monotonic(now))));
+                }
+            }
+            return Ok(());
+        }
+
+        if frame.id == 0x7FF && frame.data[2] == damiao::REG_WRITE && frame.data[3] == damiao::RID_TIMEOUT {
+            let id = u16::from_le_bytes([frame.data[0], frame.data[1]]);
+            let accept = s.accept_timeout_writes;
+            if let Some(m) = s.motors.iter_mut().find(|m| m.id == id && !m.silent) {
+                if accept && !m.enabled {
+                    m.timeout_counts = u32::from_le_bytes([frame.data[4], frame.data[5], frame.data[6], frame.data[7]]);
+                    let [lo, hi] = id.to_le_bytes();
+                    let v = m.timeout_counts.to_le_bytes();
+                    let rep = CanFrame::new_standard(
+                        0x10 + id,
+                        &[lo, hi, damiao::REG_WRITE, damiao::RID_TIMEOUT, v[0], v[1], v[2], v[3]],
                     )
                     .unwrap();
                     s.rx.push_back((rep, Some(CanRxTime::Monotonic(now))));
@@ -430,6 +462,126 @@ async fn w1safe_legacy_ws_zero_frame_timeout_unset_stays_idle_disarmed_and_allow
         0,
         "read-only shutdown proof must transmit zero CMD_DISABLE frames"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_enable_after_motor_power_cycle_restores_timeout_then_enables() {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 5_000,
+        ..ArmConfig::rebot_dm()
+    };
+    let bus = W1Bus::wall_clock();
+    // B601-DM 2026-12-02: the motors were power-cycled (TIMEOUT 0) and J4 rests 0.105 rad off
+    // the resting pose with torque off. Enable restores TIMEOUT on the disabled motors first.
+    bus.with(|s| {
+        s.accept_timeout_writes = true;
+        s.motors[3].q = 0.105;
+        s.motors[1].timeout_counts = 0;
+        s.motors[3].timeout_counts = 0;
+        s.push_all_fb();
+    });
+    let drv = make_dm_driver(bus.clone(), &cfg);
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    sup.try_set_driver(Box::new(drv)).await.unwrap();
+
+    // Background feeder keeps wall-clock fake feedback fresh on the executor thread.
+    let bus_feed = bus.clone();
+    let stop_feed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_feed_bg = stop_feed.clone();
+    let feed_task = tokio::spawn(async move {
+        while !stop_feed_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            bus_feed.with(|s| s.push_all_fb());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = create_router(sup.clone(), OperatorAuth::disabled());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let handle = sup
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(10)))
+        .await
+        .unwrap();
+
+    // Wait for fresh published snapshot.
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl {
+        if sup.observation().await.is_ok_and(|o| o.feedback_valid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws?obs_hz=5"))
+        .await
+        .unwrap();
+
+    async fn ws_cmd(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: Value,
+        want_types: &[&str],
+    ) -> Value {
+        ws.send(Message::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let next = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+            if let Ok(Some(Ok(Message::Text(txt)))) = next {
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Some(t) = v["type"].as_str() {
+                        if want_types.contains(&t) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        panic!("timed out waiting for {want_types:?}");
+    }
+
+    let lease = ws_cmd(
+        &mut ws,
+        json!({"type": "acquire_lease", "client_id": "w1safe_exec_restore", "seq": 1}),
+        &["lease_granted"],
+    )
+    .await;
+    let gen = lease["generation"].as_u64().unwrap();
+    let ep = sup.observation().await.unwrap().epoch_id;
+
+    bus.with(|s| s.tx_log.clear());
+    let ack = ws_cmd(
+        &mut ws,
+        json!({"type": "command", "request_id": 1, "generation": gen, "epoch_id": ep, "path": "/api/v1/torque", "body": {"enable": true}}),
+        &["command_reject", "command_ack"],
+    )
+    .await;
+    assert_eq!(ack["type"], json!("command_ack"), "enable must restore TIMEOUT then enable: {ack}");
+    let writes = bus.timeout_write_joints();
+    assert_eq!(writes, vec![2, 4], "one RAM TIMEOUT write per unset joint, none elsewhere");
+    let first_write = bus.with(|s| {
+        s.tx_log.iter().position(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE && f.data[3] == damiao::RID_TIMEOUT)
+    });
+    let first_enable = bus.with(|s| s.tx_log.iter().position(|f| f.data == damiao::CMD_ENABLE));
+    assert!(first_write.unwrap() < first_enable.expect("enable frames after restore"), "TIMEOUT is written before any CMD_ENABLE");
+    assert!(bus.with(|s| s.motors[..6].iter().all(|m| m.timeout_counts == 2000)));
+    let dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < dl && !sup.observation().await.is_ok_and(|o| o.is_torqued) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sup.observation().await.unwrap().is_torqued);
+
+    let _ = ws.close(None).await;
+    let _ = handle.request_shutdown_async().await;
+    stop_feed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = feed_task.await;
+    server.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -894,15 +1046,15 @@ const ctx = {{
 vm.createContext(ctx);
 vm.runInContext(coreSrc, ctx);
 const r1 = ctx.rpcError({full});
-if (!r1.message.includes('joint_2=0') || !r1.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
+if (!r1.message.includes('joint_2=0') || !r1.message.includes('Enable restores it automatically when the motors are disabled; if it still fails, restore motor settings from the cockpit banner or restart the service.')) {{
   throw new Error('rpcError dropped new repair hint on full reply: ' + r1.message);
 }}
-const dupCount = r1.message.split('Restore motor settings from the cockpit banner').length - 1;
+const dupCount = r1.message.split('restore motor settings from the cockpit banner').length - 1;
 if (dupCount !== 1) {{
   throw new Error('rpcError duplicated repair hint (' + dupCount + 'x): ' + r1.message);
 }}
 const r2 = ctx.rpcError({sep});
-if (!r2.message.includes('Restore motor settings from the cockpit banner with the arm at rest, or restart the service.')) {{
+if (!r2.message.includes('Enable restores it automatically when the motors are disabled; if it still fails, restore motor settings from the cockpit banner or restart the service.')) {{
   throw new Error('rpcError failed to surface separate repair field: ' + r2.message);
 }}
 // rpcError only formats; the incident ledger routes MOTOR_TIMEOUT_UNSET from either Enable control to the
@@ -936,4 +1088,100 @@ console.log('COCKPIT_M5_OK');
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("COCKPIT_M5_OK"));
+}
+
+/// Enables at rest, disables, then power-cycles the motors while idle: J2 and J4 lose RAM TIMEOUT
+/// and J4 rests `j4_q` rad from the resting pose (torque off).
+fn idle_power_cycle_rig(accept_writes: bool, j4_q: f32) -> (SupervisorInner, W1Bus, Arc<MockClock>) {
+    let cfg = ArmConfig {
+        lease_timeout_ms: 600_000,
+        ..ArmConfig::rebot_dm()
+    };
+    let (bus, clock) = W1Bus::with_mock_clock();
+    let drv = make_dm_driver(bus.clone(), &cfg);
+    let mut inner = SupervisorInner::new(cfg).with_driver(Box::new(drv));
+    inner.lease_enabled = false;
+    for _ in 0..3 {
+        clock.advance(ms(15));
+        bus.with(|s| s.push_all_fb());
+        inner.tick(0.02);
+    }
+    let s = inner.current_admission_stamp();
+    inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a)).expect("first enable");
+    for _ in 0..5 {
+        clock.advance(ms(25));
+        bus.with(|s| s.push_all_fb());
+        inner.tick(0.02);
+    }
+    inner.disable_torque().expect("disable at rest");
+    for _ in 0..10 {
+        if !inner.is_torqued && !inner.disable_pending {
+            break;
+        }
+        clock.advance(ms(20));
+        bus.with(|s| s.push_all_fb());
+        inner.tick(0.02);
+    }
+    assert!(!inner.is_torqued);
+    bus.with(|s| {
+        s.accept_timeout_writes = accept_writes;
+        s.motors[1].timeout_counts = 0;
+        s.motors[3].timeout_counts = 0;
+        s.motors[3].q = j4_q;
+        s.tx_log.clear();
+        s.push_all_fb();
+    });
+    clock.advance(ms(20));
+    inner.tick(0.02);
+    (inner, bus, clock)
+}
+
+#[test]
+fn enable_after_idle_power_cycle_restores_timeout_on_disabled_motors_then_enables() {
+    // J4 0.25 rad off rest: beyond every resting-pose limit; the restore needs only the disarm proof.
+    let (mut inner, bus, _clock) = idle_power_cycle_rig(true, 0.25);
+    let s = inner.current_admission_stamp();
+    inner
+        .check_admission(s)
+        .and_then(|a| SupervisorInner::enable_torque(a))
+        .expect("enable restores TIMEOUT on disabled motors, then enables");
+    assert!(inner.is_torqued);
+    assert_eq!(bus.timeout_write_joints(), vec![2, 4]);
+    assert!(bus.with(|s| s.motors[..6].iter().all(|m| m.timeout_counts == 2000)));
+    let (first_write, first_enable) = bus.with(|s| {
+        (
+            s.tx_log.iter().position(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE),
+            s.tx_log.iter().position(|f| f.data == damiao::CMD_ENABLE),
+        )
+    });
+    assert!(first_write.unwrap() < first_enable.unwrap(), "TIMEOUT write precedes CMD_ENABLE");
+}
+
+#[test]
+fn enable_refuses_timeout_unset_when_restore_readback_still_mismatches() {
+    let (mut inner, bus, _clock) = idle_power_cycle_rig(false, 0.0);
+    let s = inner.current_admission_stamp();
+    let err = inner
+        .check_admission(s)
+        .and_then(|a| SupervisorInner::enable_torque(a))
+        .expect_err("a motor that does not keep the write still refuses");
+    let api = armd::api::rest::ApiError::from(armd::ArmError::Safety(err));
+    assert_eq!(api.code.as_deref(), Some("MOTOR_TIMEOUT_UNSET"), "{api:?}");
+    assert_eq!(bus.timeout_write_joints(), vec![2, 4], "exactly one restore attempt per enable");
+    assert_eq!(bus.enable_tx_count(), 0);
+    assert!(!inner.is_torqued);
+    assert_eq!(inner.enable_lifecycle(), EnableLifecycle::Disarmed);
+}
+
+#[test]
+fn enable_never_writes_timeout_while_a_motor_reports_enabled() {
+    let (mut inner, bus, _clock) = idle_power_cycle_rig(true, 0.0);
+    bus.with(|s| {
+        s.motors[2].enabled = true; // J3 reports state 1: no disarm proof
+        s.push_all_fb();
+    });
+    inner.tick(0.02);
+    let s = inner.current_admission_stamp();
+    let _ = inner.check_admission(s).and_then(|a| SupervisorInner::enable_torque(a));
+    assert!(bus.timeout_write_joints().is_empty(), "no TIMEOUT write without the disarm proof");
 }

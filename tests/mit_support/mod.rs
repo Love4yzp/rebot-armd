@@ -45,6 +45,8 @@ pub struct FakeMotor {
     pub silent_on_timeout_read: bool,
     /// Register writes are acknowledged but not stored.
     pub ignore_reg_writes: bool,
+    /// TIMEOUT writes are acknowledged but not stored (other registers are).
+    pub ignore_timeout_writes: bool,
     /// Value the write acknowledgement carries instead of the written one.
     pub ack_value_override: Option<u32>,
     /// Register writes get no acknowledgement.
@@ -107,7 +109,7 @@ impl FakeMotor {
         regs.insert(damiao::RID_TMAX, limits.t_max.to_le_bytes());
         regs.insert(damiao::RID_TIMEOUT, 0u32.to_le_bytes());
         Self { id, q: 0.0, v: 0.0, tau: 0.0, enabled: false, state_override: None, limits, regs, reply_id: 0x10 + id,
-            silent: false, silent_on_timeout_read: false, ignore_reg_writes: false, ack_value_override: None, no_write_ack: false, ack_value_override_once: None, silent_after_mode_ack: false,
+            silent: false, silent_on_timeout_read: false, ignore_reg_writes: false, ignore_timeout_writes: false, ack_value_override: None, no_write_ack: false, ack_value_override_once: None, silent_after_mode_ack: false,
             mute_feedback_after_mode_ack: false, mute_feedback: false, no_feedback: false, last_cmd: None, last_cmd_at: None, watchdog_expired_at: None, watchdog_expiry_count: 0, commands: 0,
             drop_torque_frames: 0, torque_reply_delay: Duration::ZERO, additional_status_delay: Duration::ZERO, torque_ready_at: None,
             stop_at: None, nm_per_raw: 0.0007, stop_stiffness: 250.0, last_pos_force: None, temperature_c: 30,
@@ -337,7 +339,7 @@ impl FakeBusState {
                 damiao::REG_READ => m.regs.get(&rid).map(|v| m.reg_reply(damiao::REG_READ, rid, *v)),
                 damiao::REG_WRITE => {
                     let value = [frame.data[4], frame.data[5], frame.data[6], frame.data[7]];
-                    if !m.ignore_reg_writes { m.regs.insert(rid, value); }
+                    if !m.ignore_reg_writes && !(m.ignore_timeout_writes && rid == damiao::RID_TIMEOUT) { m.regs.insert(rid, value); }
                     let ack = m.ack_value_override_once.take().or(m.ack_value_override).map_or(value, u32::to_le_bytes);
                     let r = (!m.no_write_ack).then(|| m.reg_reply(damiao::REG_WRITE, rid, ack));
                     if rid == damiao::RID_CTRL_MODE {

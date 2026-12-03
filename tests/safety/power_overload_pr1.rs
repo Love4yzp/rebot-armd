@@ -299,7 +299,8 @@ fn pre_enable_timeout_verification_missing_mismatch_stale_and_valid_j7_zero() {
         assert!(drv.is_enabled());
     }
 
-    // 2. J1-J6 TIMEOUT = 0 (expected 2000) -> refused with joint, expected, observed; no TIMEOUT write.
+    // 2. J1-J6 TIMEOUT = 0 (expected 2000), motor does not keep RAM writes -> one restore write to
+    // the unset joint, then refused with joint, expected, observed.
     {
         let (bus, clock) = FakeBus::new(&limits);
         bus.with(|s| s.motors[2].timeout_counts = 0); // J3 reset to 0
@@ -312,12 +313,14 @@ fn pre_enable_timeout_verification_missing_mismatch_stale_and_valid_j7_zero() {
         assert!(err.contains("joint 3"), "must name joint: {err}");
         assert!(err.contains("2000"), "must name expected: {err}");
         assert!(err.contains("0"), "must name observed: {err}");
-        let wrote_timeout = bus.with(|s| {
+        let timeout_writes: Vec<u8> = bus.with(|s| {
             s.tx_log
                 .iter()
-                .any(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE && f.data[3] == damiao::RID_TIMEOUT)
+                .filter(|f| f.id == 0x7FF && f.data[2] == damiao::REG_WRITE && f.data[3] == damiao::RID_TIMEOUT)
+                .map(|f| f.data[0])
+                .collect()
         });
-        assert!(!wrote_timeout, "enable must never write TIMEOUT");
+        assert_eq!(timeout_writes, vec![3], "enable writes TIMEOUT once, only to the unset joint");
     }
 
     // 3. Missing TIMEOUT reply -> refused.

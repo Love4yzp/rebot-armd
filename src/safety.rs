@@ -355,6 +355,7 @@ pub enum SafetyError {
         position: Option<f32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rest: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] tolerance: Option<f32>, // rad from `rest`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         message: String,
@@ -1507,7 +1508,7 @@ impl std::fmt::Display for ClearFaultError {
                 write!(f, "Epoch mismatch: expected {expected}, received {received}. Command invalidated by generation change"),
             Self::FeedbackUnavailable => f.write_str("Actuator feedback unavailable: physical angles not received from hardware"),
             Self::TorqueOffWouldDrop { joint_index: Some(i), position: Some(p), rest: Some(r), tolerance: Some(t), .. } =>
-                write!(f, "Torque stays on: J{} is at {p:.3} rad (rest {r:.3} rad, tolerance {t:.3} rad); the arm would drop. Clear the fault and park, or cut power.", i + 1),
+                write!(f, "Torque stays on: J{} is {:.3} rad from the resting pose (limit {t:.3} rad; at {p:.3} rad, rest {r:.3} rad); the arm would drop. Clear the fault and park, or cut power.", i + 1, (p - r).abs()),
             Self::TorqueOffWouldDrop { reason: "no_resting_pose", .. } =>
                 f.write_str("Torque stays on: profile has no calibrated resting_pose configured; the arm would drop. Clear the fault and park, or cut power."),
             Self::TorqueOffWouldDrop { .. } =>
@@ -1533,12 +1534,12 @@ impl From<ClearFaultError> for SafetyError {
             ClearFaultError::EStopActive => SafetyError::EStopActive,
             ClearFaultError::EpochMismatch { expected, received } => SafetyError::EpochMismatch { expected, received },
             ClearFaultError::FeedbackUnavailable => SafetyError::FeedbackUnavailable,
-            ClearFaultError::TorqueOffWouldDrop { joint_index, position, rest, reason, .. } => {
+            ClearFaultError::TorqueOffWouldDrop { joint_index, position, rest, tolerance, reason } => {
                 let message = e.to_string();
                 SafetyError::TorqueOffWouldDrop {
                     joint: joint_index.map(|i| format!("joint_{}", i + 1)),
                     position,
-                    rest,
+                    rest, tolerance,
                     reason: Some(reason.to_string()),
                     message,
                 }

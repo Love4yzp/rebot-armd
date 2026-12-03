@@ -5,13 +5,13 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::macro_action::{fail, ContactGuard, Stop};
 use crate::motion::{self, GoalFrame, GoalSpec, RelFrame, Speed};
 
+use super::tracking::GRASP_TRIGGER_WAIT_MS;
 use super::{Insertion, Orchestrator};
 use crate::grasp::{
     box_centre, box_changed_px, calibrate_depth_why, extract_table_obs, grasp_plane,
     measure_detection_depth_with_cal_why, median, metric_table_contradicts_fk,
     rescale_frame_to_cam, table_violation, DepthCache, DepthMeasurement, Detection, GraspSetup,
-    HeightProbeMode, MaskFocus, PlannedGrasp, Tracker, YawSource, TABLE_CLEARANCE_M,
-    TRIGGER_WAIT_MS,
+    HeightProbeMode, MaskFocus, PlannedGrasp, Tracker, View, YawSource, TABLE_CLEARANCE_M,
 };
 
 impl Orchestrator {
@@ -144,7 +144,7 @@ impl Orchestrator {
             ttl_ms: 2000,
         };
         // a frame of another model set is no depth frame (the next centring frame fails the grasp)
-        if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+        if let Ok(Some(mut frame0)) = self.source.trigger_with_focus(&["yolo", "depth"], GRASP_TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             frame_id = Some(frame0.frame_id);
             rescale_frame_to_cam(&mut frame0, &self.cam);
             if let Some(ref d) = frame0.depth {
@@ -195,7 +195,7 @@ impl Orchestrator {
             box_norm: c.last.box_norm,
             ttl_ms: 2000,
         };
-        if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
+        if let Ok(Some(mut overhead_frame)) = self.source.trigger_with_focus(&["yolo", "depth"], GRASP_TRIGGER_WAIT_MS, Some(&focus)).await.map(|f| f.filter(|f| self.same_models(f))) {
             let is_new_id = after.is_none_or(|a| overhead_frame.frame_id > a);
             let has_upstream_ts = overhead_frame.policy_captured_at.is_some();
             let is_settled = overhead_frame.captured_at >= not_before
@@ -593,7 +593,7 @@ impl Orchestrator {
     /// projection of that point at the centring pose). Returns [`RecentreOutcome`]: zero
     /// horizontal moves preserve the prior [`super::gate::JawGatePass`]; any executed horizontal
     /// move invalidates it and requires either a converged view for re-gating or a hard stop.
-    pub(super) async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>) -> Result<RecentreOutcome, Stop> {
+    async fn recentre(&self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>, tilted: bool) -> Result<RecentreOutcome, Stop> {
         let s = &self.setup;
         let skip = |r: &str| Ok(RecentreOutcome::Unmoved { status: format!("skipped:{r}"), iterations: None });
         if s.recentre_height_m <= 0.0 { return skip("disabled"); }
@@ -609,6 +609,9 @@ impl Orchestrator {
         let goal = Pose::new(pose_tcp.r, [pose_tcp.p[0], pose_tcp.p[1], z]);
         let goal_end = motion::tcp_to_end(&goal, &self.tcp_offset);
         if table_violation(&pose, &goal_end, &self.envelope, s.table_z_m).is_some() { return skip("table_clearance"); }
+        if tilted && self.upright_recentre_hits_limit(goal.p).await? {
+            return skip("ik_limit");
+        }
         let done = self.move_arm_in(GoalFrame::Tcp, "descend", GoalSpec::Absolute { p: goal.p, r: None }, s.descend_speed_mps).await?;
         let now = self.pose().await;
         let now_tcp = self.tcp_pose().await;
@@ -640,14 +643,83 @@ impl Orchestrator {
         }
     }
 
-    /// Straight down to `close_h` above the table: the [`Insertion`] along -z that ends at the
-    /// close height, run by [`insert`](Self::insert). Requires a sealed [`super::gate::JawGatePass`]
-    /// minted by `gate.rs`. With the same-side approach (`grasp_final`) it ends with the short
-    /// segment, never rising towards the target from below.
-    pub(super) async fn descend(&self, _gate: &super::gate::JawGatePass, close_h: f64, approach: crate::backlash::Request) -> Result<(), Stop> {
+    pub(super) async fn recentre_and_report(
+        &self, c: &Centred, plane: f64, close_h: f64, label: &str, after: &mut Option<u64>, tilted: bool,
+    ) -> Result<Option<Box<Centred>>, Stop> {
+        let outcome = self.recentre(c, plane, close_h, label, after, tilted).await?;
+        let (status, iterations) = match &outcome {
+            RecentreOutcome::Unmoved { status, iterations }
+            | RecentreOutcome::MovedFailed { status, iterations, .. } => (status.clone(), *iterations),
+            RecentreOutcome::MovedConverged { centred } => ("done".into(), Some(centred.iterations)),
+        };
+        if self.is_executor() {
+            let status = self.sup.hub().intern_action_diag_str(self.id, &status);
+            self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Recentre { status, iterations });
+        } else {
+            self.update_action_if_legacy(|a| { a.recentre = Some(status); a.recentre_iterations = iterations; }).await;
+        }
+        match outcome {
+            RecentreOutcome::Unmoved { .. } => Ok(None),
+            RecentreOutcome::MovedFailed { stop, .. } => Err(stop),
+            RecentreOutcome::MovedConverged { centred } => Ok(Some(centred)),
+        }
+    }
+
+    /// The request box seen from the start pose `pose0` as a gate view (no contour or OBB), for
+    /// the scan-view fallback of the live jaw gate; None when the box touches the image border.
+    pub(super) fn scan_view(&self, planned: &PlannedGrasp, pose0: &Pose) -> Option<View> {
+        let det = Detection {
+            label: planned.request.label.clone(), score: 1.0, raw_score_valid: true, box_norm: planned.request.box_norm,
+            angle_deg: None, angle_conf: None, grasp_width_px: None, mask_focus: false, disp_fg: None, disp_bg: None,
+            depth_conf: None, length_px: None, jaw_clear: None, depth_angle_deg: None, depth_angle_conf: None,
+            depth_width_px: None, contour_norm: None,
+        };
+        View::from_frames(&det, std::slice::from_ref(&det), *pose0, self.cam.size, "scan")
+    }
+
+    pub(super) fn replace_recentre_view(&self, views: &mut Vec<View>, recentred: Option<&Centred>) -> Result<bool, Stop> {
+        let Some(centred) = recentred.filter(|_| self.lens_known) else { return Ok(false) };
+        let view = View::from_centred_or_clipped(centred, self.cam.size, "recentre")
+            .ok_or_else(|| fail("NO_WIDTH_EVIDENCE", "post-recentre frame is clipped or fails align_guard"))?;
+        views.clear();
+        views.push(view);
+        Ok(true)
+    }
+
+    /// Descend to the gated contact, or straight down for a vertical grasp.
+    pub(super) async fn descend(
+        &self,
+        _gate: &super::gate::JawGatePass,
+        close_h: f64,
+        approach: crate::backlash::Request,
+        contact: Option<Vec3>,
+    ) -> Result<(), Stop> {
         let s = &self.setup;
-        let p = self.tcp_pose().await.p;
-        self.insert(Insertion { goal_tcp: [p[0], p[1], s.table_z_m + close_h], speed_mps: s.descend_speed_mps, approach }).await
+        // Same-side compensation adds a joint-space segment, which would leave the tool line.
+        let approach = contact.is_none().then_some(approach);
+        if approach.is_none() {
+            use crate::rt_core::action_diag::{ActionDiagKind, ApproachKind, DiagStr, ShortLabel};
+            let reason = "straight tilted insertion";
+            self.emit_diag(ActionDiagKind::Approach {
+                kind: ApproachKind::Direct,
+                reason: Some(DiagStr::Inline(ShortLabel::new_truncated(reason))),
+                signs: [0; 6],
+                signs_len: 0,
+                flipped_blob: None,
+            });
+            self.update_action_if_legacy(|a| {
+                a.approach = Some("direct".into());
+                a.approach_reason = Some(reason.into());
+            }).await;
+        }
+        let goal_tcp = match contact {
+            Some(p) => p,
+            None => {
+                let p = self.tcp_pose().await.p;
+                [p[0], p[1], s.table_z_m + close_h]
+            }
+        };
+        self.insert(Insertion { goal_tcp, speed_mps: s.descend_speed_mps, approach }).await
     }
 
     /// One guarded insertion (phase `descend`): a TCP-frame path to `goal_tcp` whose final
@@ -661,7 +733,7 @@ impl Orchestrator {
         let s = &self.setup;
         // the TCP never rises to the object from below; the envelope keeps the table clearance
         let rules = crate::backlash::DescentRules { table: Some((self.envelope.clone(), s.table_z_m + TABLE_CLEARANCE_M)), ..crate::backlash::DescentRules::tcp_at(self.tcp_offset) };
-        let final_approach = crate::macro_action::FinalApproach { use_: "grasp_final", request: ins.approach, rules };
+        let final_approach = ins.approach.map(|request| crate::macro_action::FinalApproach { use_: "grasp_final", request, rules });
         // J2 / J3 bounded by descend_contact_stop_nm (none: peaks only); a contact ends the descent done
         let lim = s.descend_contact_stop_nm.map_or(0.0, |l| l as f32);
         let mut max_residual_nm = [0.0; crate::rt_core::mailbox::MAX_DOF];
@@ -674,7 +746,7 @@ impl Orchestrator {
                 "descend",
                 GoalSpec::Absolute { p: ins.goal_tcp, r: None },
                 ins.speed_mps,
-                Some(final_approach),
+                final_approach,
                 Some(guard),
             )
             .await;
@@ -734,7 +806,7 @@ impl Orchestrator {
     /// then `box`): the detector angle when the centring frames carry one with
     /// `angle_conf >= align_min_angle_conf`, else ±pi/2 from the box aspect. No turn when the
     /// last box is unreliable ([`align_guard`]) or no candidate fits J6's limits.
-    pub(super) async fn align_turn(&self, c: &Centred, plane: f64) -> (Option<f64>, String) {
+    pub(super) async fn align_turn(&self, c: &Centred, plane: f64, tilted: bool) -> (Option<f64>, String) {
         let pose = self.pose().await;
         let (q_roll, lim, sign) = if self.is_executor() {
             match (self.sup.hub().prep_env(), self.sup.hub().latest()) {
@@ -767,8 +839,12 @@ impl Orchestrator {
             let (Some(p0), Some(p1)) = (self.cam.plane_point(&c.pose, px, plane), self.cam.plane_point(&c.pose, [px[0] + 20.0 * a, px[1] + 20.0 * b], plane)) else {
                 return Err("ray");
             };
-            let jaw = kinematics::mat_vec(&pose.r, &[0.0, 1.0, 0.0]);
-            let t0 = roll_across_long_side(jaw, kinematics::sub(&p1, &p0));
+            let long = kinematics::sub(&p1, &p0);
+            let t0 = if tilted {
+                roll_about_tool_across_long_side(&pose.r, long)
+            } else {
+                roll_across_long_side(kinematics::column(&pose.r, 1), long)
+            };
             let pi = std::f64::consts::PI;
             let Some(t) = [t0, t0 + pi, t0 - pi].into_iter().filter(|t| room(*t)).min_by(|x, y| x.abs().total_cmp(&y.abs())) else {
                 return Err("j6_limits");
@@ -882,7 +958,10 @@ fn yaw_angle(src: YawSource, frames: &[Detection], min_conf: f64) -> Option<(f64
 }
 
 /// The J6 yaw estimate chain (`yaw_sources`, `yaw_record`). Record-only sources are evaluated
-/// first (value only, no turn). [`align_guard`] then decides for every source (`skipped:<why>`).
+/// first (value only, no turn). [`align_guard`] then decides for every source (`skipped:<why>`),
+/// except a box cut by the border only at the ends of its long side ([`clipped_at_ends`] for the
+/// first deciding source with a confident angle): the angle sources then decide as below and
+/// `box` passes on `border`.
 /// The deciding sources run in order: `mask` / `depth` without a confident angle pass to the
 /// next source; with one, they decide: `skipped:angle_spread` (frames disagree), `skipped:ray`
 /// / `skipped:j6_limits` (from `angle_turn`), else `kept:angle` / `turned:angle` (`mask`) or
@@ -923,11 +1002,23 @@ pub fn yaw_chain(
         };
         chain.offer(src.name(), r.0, r.1, true);
     }
-    if let Err(reason) = align_guard(last, frames, size) {
-        return finish(chain, out, None, format!("skipped:{reason}"));
-    }
+    // a box cut by the border only at the ends of its long side keeps the mask / depth angle
+    // (the first deciding source with a confident angle); the clipped box itself does not decide
+    let border_ends = match align_guard(last, frames, size) {
+        Ok(()) => false,
+        Err("border")
+            if occlusion_guard(last, frames).is_ok()
+                && s.yaw_sources.iter().find_map(|src| yaw_angle(*src, frames, s.align_min_angle_conf))
+                    .is_some_and(|(alpha, _)| clipped_at_ends(last, alpha, size)) => true,
+        Err(reason) => return finish(chain, out, None, format!("skipped:{reason}")),
+    };
     let mut passed = "no_source";
     for src in &s.yaw_sources {
+        if *src == YawSource::Box && border_ends {
+            chain.offer("box", Some(box_alpha), SourceResult::Reject("border".into()), false);
+            passed = "border";
+            continue;
+        }
         if *src == YawSource::Box {
             if !aspect_ok {
                 chain.offer("box", Some(box_alpha), SourceResult::Reject("aspect".into()), false);
@@ -967,6 +1058,49 @@ pub fn yaw_chain(
     finish(chain, out, None, format!("skipped:{passed}"))
 }
 
+/// Smallest long-to-short extent ratio of the visible part for [`clipped_at_ends`].
+pub const END_CLIP_MIN_ASPECT: f64 = 1.5;
+
+/// True when the border cuts `last` only at the ends of its long side, along the image angle
+/// `alpha_deg` (deg, from +x toward +y): the visible polygon (contour, else box) is at least
+/// [`END_CLIP_MIN_ASPECT`] times longer along the angle than across it; no vertex within
+/// [`super::gate::BORDER_MARGIN_PX`] of the border, and no edge along one border side, lies in the
+/// band across the long axis through the box centre whose half-width is the visible half-width;
+/// and that cross-section's ends are inside the image by the margin.
+pub fn clipped_at_ends(last: &Detection, alpha_deg: f64, size: [f64; 2]) -> bool {
+    let b = last.box_norm;
+    let px: Vec<[f64; 2]> = match last.contour_norm.as_ref() {
+        Some(Ok(c)) if c.len() >= 3 => c.iter().map(|p| [p[0] * size[0], p[1] * size[1]]).collect(),
+        _ => [[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]].iter().map(|p| [p[0] * size[0], p[1] * size[1]]).collect(),
+    };
+    if !alpha_deg.is_finite() || px.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) { return false; }
+    let c = [(b[0] + b[2]) / 2.0 * size[0], (b[1] + b[3]) / 2.0 * size[1]];
+    let (sn, cs) = alpha_deg.to_radians().sin_cos();
+    let st: Vec<[f64; 2]> = px.iter().map(|p| {
+        let d = [p[0] - c[0], p[1] - c[1]];
+        [d[0] * cs + d[1] * sn, -d[0] * sn + d[1] * cs]
+    }).collect();
+    let ext = |i: usize| st.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q[i]), hi.max(q[i])));
+    let ((a_lo, a_hi), (n_lo, n_hi)) = (ext(0), ext(1));
+    let (along, across) = (a_hi - a_lo, n_hi - n_lo);
+    if across.is_nan() || across <= 0.0 || along / across < END_CLIP_MIN_ASPECT { return false; }
+    let half = across / 2.0;
+    let m = super::gate::BORDER_MARGIN_PX;
+    let sides: Vec<u8> = px.iter().map(|p| super::gate::border_sides(*p, size)).collect();
+    for i in 0..st.len() {
+        let j = (i + 1) % st.len();
+        if sides[i] != 0 && st[i][0].abs() <= half { return false; }
+        if sides[i] & sides[j] != 0 {
+            let (lo, hi) = (st[i][0].min(st[j][0]), st[i][0].max(st[j][0]));
+            if lo <= half && hi >= -half { return false; }
+        }
+    }
+    // the cross-section through the centre, across the long axis, must end inside the image
+    let inside = |q: [f64; 2]| q[0] >= m && q[1] >= m && q[0] <= size[0] - m && q[1] <= size[1] - m;
+    let n = [-sn, cs];
+    inside([c[0] + n[0] * n_lo, c[1] + n[1] * n_lo]) && inside([c[0] + n[0] * n_hi, c[1] + n[1] * n_hi])
+}
+
 /// Lateral probe outcome: a height estimate (or why it is unreliable), or why the up probe runs instead.
 #[derive(Debug, PartialEq)]
 pub enum Lateral {
@@ -987,8 +1121,13 @@ pub struct Centred {
 /// image border, `occluded` when its area differs by more than 40 % from the median area of
 /// `frames` (the jaws or a hand cover part of it).
 pub fn align_guard(last: &Detection, frames: &[Detection], size: [f64; 2]) -> Result<(), &'static str> {
+    if touches_border(&last.box_norm, size) { return Err("border"); }
+    occlusion_guard(last, frames)
+}
+
+/// The occlusion part of [`align_guard`]: `last`'s box area within ±40 % of the frames' median.
+pub fn occlusion_guard(last: &Detection, frames: &[Detection]) -> Result<(), &'static str> {
     let b = last.box_norm;
-    if touches_border(&b, size) { return Err("border"); }
     let area = |b: &[f64; 4]| (b[2] - b[0]) * (b[3] - b[1]);
     let mut areas: Vec<f64> = frames.iter().map(|d| area(&d.box_norm)).collect();
     if !areas.is_empty() {
@@ -1209,4 +1348,15 @@ pub fn roll_across_long_side(jaw: Vec3, long: Vec3) -> f64 {
     let pi = std::f64::consts::PI;
     let t = jaw[1].atan2(jaw[0]) - long[1].atan2(long[0]) - pi / 2.0;
     (t + pi / 2.0).rem_euclid(pi) - pi / 2.0
+}
+
+/// Smallest roll (modulo pi) that makes the tilted closing axis perpendicular to
+/// the object's horizontal long axis. During the roll the jaw follows cos(t)y + sin(t)z.
+pub fn roll_about_tool_across_long_side(r: &Mat3, long: Vec3) -> f64 {
+    let long = [long[0], long[1], 0.0];
+    let y_dot = kinematics::dot(&kinematics::column(r, 1), &long);
+    let z_dot = kinematics::dot(&kinematics::column(r, 2), &long);
+    let pi = std::f64::consts::PI;
+    let turn = (-y_dot).atan2(z_dot);
+    (turn + pi / 2.0).rem_euclid(pi) - pi / 2.0
 }

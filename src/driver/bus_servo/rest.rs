@@ -141,6 +141,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rest_evidence = RestEvidence::default();
     }
 
+    pub(super) fn rest_evidence_has_full(&self, axis: usize) -> bool {
+        self.rest_evidence.full.get(axis).is_some_and(Option::is_some)
+    }
+
     pub(super) fn invalidate_rest_axis(&mut self, axis: usize) {
         if self
             .scheduled_rest_envelope

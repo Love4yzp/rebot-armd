@@ -156,9 +156,10 @@ impl SupervisorInner {
                 self.reset_disable_lock_contention();
                 let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
                 match poll_res {
-                    Ok(crate::driver::TorqueProgress::Done(_)) => {
-                        self.disable_accepted();
-                        let _ = self.torque_off_finish_rt();
+                    Ok(crate::driver::TorqueProgress::Done(outcome)) => {
+                        if self.disable_done(outcome, post_now) {
+                            let _ = self.torque_off_finish_rt();
+                        }
                     }
                     Err(
                         crate::driver::ArmDriverError::TorqueOffWouldDrop
@@ -216,7 +217,7 @@ impl SupervisorInner {
                                             });
                                     }
                                 }
-                                Some(BackgroundDisableRetry::Exhausted) => {}
+                                Some(BackgroundDisableRetry::Exhausted | BackgroundDisableRetry::Persistent { .. }) => {}
                             }
                         } else {
                             self.disable_pending = false;
@@ -303,7 +304,7 @@ impl SupervisorInner {
                                         });
                                 }
                             }
-                            Some(BackgroundDisableRetry::Exhausted) => {}
+                            Some(BackgroundDisableRetry::Exhausted | BackgroundDisableRetry::Persistent { .. }) => {}
                             None => {
                                 let kind = self.active_disable_kind.unwrap_or(
                                     crate::driver::DisableKind::DisableRequested {
@@ -338,16 +339,28 @@ impl SupervisorInner {
             }
         };
 
-        let Some(BackgroundDisableRetry::Active {
-            attempts,
-            kind,
-            started_at,
-            next_retry_at,
-            client_park,
-        }) = self.background_disable_retry
-        else {
-            return None;
-        };
+        let (attempts, kind, started_at, next_retry_at, client_park, persistent) =
+            match self.background_disable_retry {
+                Some(BackgroundDisableRetry::Active {
+                    attempts,
+                    kind,
+                    started_at,
+                    next_retry_at,
+                    client_park,
+                }) => (attempts, kind, started_at, next_retry_at, client_park, false),
+                // A persistent protective retry has no window: each attempt starts a fresh one.
+                Some(BackgroundDisableRetry::Persistent { kind, next_retry_at }) => {
+                    // A requested retry restarts its stopped-disable lifetime.
+                    let kind = match kind {
+                        crate::driver::DisableKind::DisableRequested { .. } => {
+                            crate::driver::DisableKind::DisableRequested { started_at: drv_now }
+                        }
+                        kind => kind,
+                    };
+                    (0, kind, drv_now, next_retry_at, None, true)
+                }
+                _ => return None,
+            };
         if let Some(expected_stop_gen) = client_park {
             if self.client_park_stop_invalidated(expected_stop_gen) {
                 self.clear_active_disable_retry_state();
@@ -435,9 +448,10 @@ impl SupervisorInner {
         let partial_remaining = self.is_partial_disable_remaining(dispatched_mask);
 
         match res {
-            Ok(crate::driver::TorqueProgress::Done(_)) => {
-                self.disable_accepted();
-                let _ = self.torque_off_finish_rt();
+            Ok(crate::driver::TorqueProgress::Done(outcome)) => {
+                if self.disable_done(outcome, post_now) {
+                    let _ = self.torque_off_finish_rt();
+                }
                 return None;
             }
             Err(
@@ -478,7 +492,12 @@ impl SupervisorInner {
 
         let next_attempts = attempts.saturating_add(1);
         let window_expired = post_now.saturating_duration_since(started_at) >= window;
-        if window_expired
+        if persistent {
+            self.background_disable_retry = Some(BackgroundDisableRetry::Persistent {
+                kind,
+                next_retry_at: post_now + PROTECTIVE_DISABLE_PERSISTENT_INTERVAL,
+            });
+        } else if window_expired
             && matches!(kind, crate::driver::DisableKind::DisableRequested { .. })
             && self.torque_off_stopped()
             && !frames_dispatched
@@ -899,9 +918,17 @@ impl SupervisorInner {
                             broker_owned,
                         })
                     }
+                    Ok(Drv::Done(outcome))
+                        if !matches!(origin, DisableOrigin::Park { .. })
+                            && !self.disable_done(outcome, post_now) =>
+                    {
+                        if let DisableOrigin::LegacyWs { token, slot, .. } = origin {
+                            self.settle_legacy_ws_disable_failed(token, slot, "FEEDBACK_UNCONFIRMED", None);
+                        }
+                        Some(TransitionPoll { progress: Err("FEEDBACK_UNCONFIRMED"), rx, broker_owned })
+                    }
                     Ok(Drv::Done(_)) => match origin {
                         DisableOrigin::BrokerTransition => {
-                            self.disable_accepted();
                             let progress = self.torque_off_finish_rt().map(|()| Rt::Done);
                             Some(TransitionPoll { progress, rx, broker_owned })
                         }
@@ -910,7 +937,6 @@ impl SupervisorInner {
                             Some(TransitionPoll { progress: Ok(Rt::Done), rx, broker_owned })
                         }
                         DisableOrigin::LegacyWs { token, slot, .. } => {
-                            self.disable_accepted();
                             let progress = match self.torque_off_finish_rt() {
                                 Ok(()) => {
                                     self.settle_legacy_ws_accepted(token, slot);
@@ -924,7 +950,6 @@ impl SupervisorInner {
                             Some(TransitionPoll { progress, rx, broker_owned })
                         }
                         DisableOrigin::Detached { .. } => {
-                            self.disable_accepted();
                             let progress = self.torque_off_finish_rt().map(|()| Rt::Done);
                             Some(TransitionPoll { progress, rx, broker_owned })
                         }

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import { readCockpitHtml } from './source_paths.mjs';
 
 const source = (file) => readFileSync(new URL('../src/api/cockpit/' + file, import.meta.url), 'utf8');
 const messages = {
   en: 'CAN transmission appears stalled. Check motor power and wiring. If it stays stalled with power on, restart the arm service in the reCamera console (rebot-teleop).',
   zh: 'CAN 发送可能已停滞。请检查电机供电和接线。供电正常仍停滞时，请在 reCamera 控制台重启机械臂服务（rebot-teleop）。',
 };
-const html = readFileSync(new URL('../src/api/index.html', import.meta.url), 'utf8');
+const html = readCockpitHtml();
 assert.match(html, /<div class="sc-card safety" id="safety">[\s\S]*?<div class="owner-banner" id="can-stall-msg" role="status" hidden><\/div>[\s\S]*?id="ms-no-reply"/);
 for (const [locale, message] of Object.entries(messages)) {
   const banner = { textContent: '', hidden: true };

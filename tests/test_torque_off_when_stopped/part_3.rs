@@ -1196,8 +1196,11 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
                 if trimmed.is_empty() {
                     continue;
                 }
+                // FeetechEnableVerification: a just-enabled Feetech servo failed goal readback or moved away
+                // uncommanded (2026-12-02 J4 runaway); cutting torque at once is the third explicit exception.
                 if trimmed.contains("DisableProtectiveReason::Thermal")
                     || trimmed.contains("DisableProtectiveReason::ProcessExit")
+                    || trimmed.contains("DisableProtectiveReason::FeetechEnableVerification")
                 {
                     protective_constructions.push((rel.clone(), line_no, trimmed.to_string()));
                 }
@@ -1215,7 +1218,8 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
                         let next = prod.get(pos + 1).map(|(_, l)| l.trim()).unwrap_or("");
                         assert!(
                             next.contains("DisableProtectiveReason::Thermal")
-                                || next.contains("DisableProtectiveReason::ProcessExit"),
+                                || next.contains("DisableProtectiveReason::ProcessExit")
+                                || next.contains("DisableProtectiveReason::FeetechEnableVerification"),
                             "unexpected DisableProtective construction at {rel}:{line_no}: `{trimmed}` / `{next}`"
                         );
                     }
@@ -1229,6 +1233,8 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
                     rel.clone(),
                     if line.contains("DisableProtectiveReason::Thermal") {
                         "Thermal"
+                    } else if line.contains("DisableProtectiveReason::FeetechEnableVerification") {
+                        "FeetechEnableVerification"
                     } else {
                         "ProcessExit"
                     },
@@ -1237,6 +1243,9 @@ fn only_thermal_and_process_exit_construct_disable_protective_and_no_already_off
             .collect();
         actual.sort();
         let mut expected: Vec<(String, &'static str)> = vec![
+            ("src/driver/bus_servo/feetech/rt/goal_protection.rs".to_string(), "FeetechEnableVerification"),  // construction
+            ("src/driver/bus_servo/feetech/rt/goal_protection.rs".to_string(), "FeetechEnableVerification"), // matches! pattern in rt_goal_protection_pending
+            ("src/driver/bus_servo/feetech/rt/shutdown_rest.rs".to_string(), "ProcessExit"),
             ("src/driver/can_servo/engine/recovery.rs".to_string(), "ProcessExit"),
             ("src/rt_core/safe_hold/mod.rs".to_string(), "Thermal"),
             ("src/supervisor/driver_transitions/mod.rs".to_string(), "ProcessExit"),

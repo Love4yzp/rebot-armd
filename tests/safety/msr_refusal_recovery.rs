@@ -491,8 +491,12 @@ async fn msr_executor_end_to_end_timeout_refusal_restore_and_enable_without_rest
     let rig = ExecRig::start(
         b601_config(5_000),
         OperatorAuth::enforced("246810", 1800),
-        |_s, _cfg| {
-            // Default rig sets J1..J6 RID_TIMEOUT=0 and J7 CTRL_MODE=4 at folded rest.
+        |s, _cfg| {
+            // Default rig sets J1..J6 RID_TIMEOUT=0 and J7 CTRL_MODE=4 at folded rest. The motors
+            // do not keep Enable's TIMEOUT restore, so Enable refuses and the banner Restore runs.
+            for m in &mut s.motors[..6] {
+                m.ignore_timeout_writes = true;
+            }
         },
     )
     .await;
@@ -518,6 +522,7 @@ async fn msr_executor_end_to_end_timeout_refusal_restore_and_enable_without_rest
     assert!(obs.fault.is_none());
 
     // 2. Restore via WS /api/v1/calibration/mit_timeout with verified rest, torque off, grant, lease.
+    rig.bus.with(|s| s.motors.iter_mut().for_each(|m| m.ignore_timeout_writes = false));
     rig.bus.clear_log();
     let ep = rig.epoch().await;
     let restore = ws_cmd(
@@ -716,10 +721,12 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
         let cf = ws_cmd(&mut ws, 5, gen, ep, "/api/v1/safety/clear_fault", json!({})).await;
         assert_eq!(cf["type"], json!("command_ack"), "{cf}");
 
-        // Step 3: TIMEOUT registers are now unset. Refuse before any CTRL_MODE write.
+        // Step 3: TIMEOUT registers are now unset and the motors do not keep Enable's restore
+        // write. Refuse before any CTRL_MODE write.
         rig.bus.with(|s| {
             for j in 0..6 {
                 s.motors[j].set_reg_u32(damiao::RID_TIMEOUT, 0);
+                s.motors[j].ignore_timeout_writes = true;
             }
         });
         rig.bus.clear_log();
@@ -738,6 +745,7 @@ async fn msr_executor_combined_2026_11_30_incident_order_and_restore_before_enab
         assert_eq!(rig.sup.observation().await.unwrap().safety_state, SafetyState::Idle);
 
         // Step 4: Restore J1..J6 TIMEOUT=2000.
+        rig.bus.with(|s| s.motors.iter_mut().for_each(|m| m.ignore_timeout_writes = false));
         let ep = rig.epoch().await;
         let restore = ws_cmd(
             &mut ws,
@@ -1362,7 +1370,9 @@ async fn msr_executor_enable_shortened_deadline_and_mit_unqualified_preserved() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn msr_executor_repeated_idle_disable_ws_aliases_emit_no_disable_frames() {
-    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |_, _| {}).await;
+    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |s, _| {
+        for m in &mut s.motors[..6] { m.ignore_timeout_writes = true; }
+    }).await;
     let generation = ws_acquire_lease(&mut ws, "idle_disable").await;
     let epoch = rig.epoch().await;
     let refusal = ws_cmd(&mut ws, 1, generation, epoch, "/api/v1/torque", json!({"enable": true})).await;
@@ -1385,7 +1395,9 @@ async fn msr_executor_repeated_idle_disable_ws_aliases_emit_no_disable_frames() 
 async fn msr_executor_observation_projects_refusal_and_restore_without_scan() {
     use armd::model::{MotorSettingsRestoreGate as Gate, MotorSettingsRowStatus as Row, MotorSettingsState as State};
 
-    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |_, _| {}).await;
+    let (rig, mut ws) = ExecRig::start_duplex(b601_config(5_000), |s, _| {
+        for m in &mut s.motors[..6] { m.ignore_timeout_writes = true; }
+    }).await;
     let gen = ws_acquire_lease(&mut ws, "msr_observation").await;
     let ep = rig.epoch().await;
     let before = rig.sup.observation().await.unwrap().motor_settings.unwrap();
@@ -1437,6 +1449,7 @@ async fn msr_executor_observation_projects_refusal_and_restore_without_scan() {
     assert_eq!(stream_settings["rows"], serde_json::to_value(mismatch.rows).unwrap());
     assert!(stream_settings["watermark"].get("sweep_start_uptime_ms").is_none());
 
+    rig.bus.with(|s| s.motors.iter_mut().for_each(|m| m.ignore_timeout_writes = false));
     let alternate = ws_cmd(&mut ws, 12, gen, ep, mit::TIMEOUT_PATH,
         json!({"joints": [1], "timeout_counts": 1000, "dry_run": false})).await;
     assert_eq!(alternate["type"], "command_ack", "{alternate}");

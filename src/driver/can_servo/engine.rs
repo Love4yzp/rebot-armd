@@ -212,6 +212,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             enable_tx_deadline: None,
             enable_lease_gen: None,
             enable_frames_sent_any: false,
+            enable_timeout_restore_attempted: false,
             last_timeout_unset: None,
             enable_timeout_readbacks: [None; crate::rt_core::mailbox::MAX_DOF],
             tx_probe: None,
@@ -1326,6 +1327,8 @@ pub struct DamiaoArmDriver<C: CanTransport> {
     pub(in crate::driver::can_servo) enable_lease_gen: Option<u64>,
     /// True once at least one `CMD_ENABLE` frame has been transmitted in the current enable attempt.
     pub(in crate::driver::can_servo) enable_frames_sent_any: bool,
+    /// This enable attempt already wrote TIMEOUT to motors that read back unset.
+    pub(in crate::driver::can_servo) enable_timeout_restore_attempted: bool,
     /// Attempt-scoped multi-joint `RID_TIMEOUT` mismatch recorded during enable preflight.
     pub(in crate::driver::can_servo) last_timeout_unset: Option<MotorTimeoutUnsetInfo>,
     pub(in crate::driver::can_servo) enable_timeout_readbacks:

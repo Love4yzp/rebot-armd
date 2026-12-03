@@ -201,7 +201,7 @@ async function openCockpit(browser, port, { width = 1024, lang = 'en', ctx = nul
 const refusal = (joints = ['joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5', 'joint_6']) => ({
   type: 'command_reject', status: 409, code: 'MOTOR_TIMEOUT_UNSET', error: 'MOTOR_TIMEOUT_UNSET', safety_state: 'Idle',
   message: 'joint 2 TIMEOUT readback mismatch: expected 2000 counts, observed 0 counts (joint_2=0, joint_6=0)',
-  recovery_action: 'restore_motor_settings', repair: 'Restore motor settings from the cockpit banner with the arm at rest, or restart the service.',
+  recovery_action: 'restore_motor_settings', repair: 'Enable restores it automatically when the motors are disabled; if it still fails, restore motor settings from the cockpit banner or restart the service.',
   joints, expected: Object.fromEntries(joints.map((j) => [j, 2000])), observed: Object.fromEntries(joints.map((j) => [j, 0])),
 });
 const ident = (j, timeout) => ({ joint: j, motor_id: j, reply_id: 0x10 + j, esc_id: j, mst_id: 0x10 + j, sw_ver: 1, ctrl_mode: 1, pmax: 12.5, vmax: 30, tmax: 10, timeout_raw: timeout });

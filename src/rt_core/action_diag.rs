@@ -224,6 +224,15 @@ pub enum ActionDiagKind {
     FinalOffset {
         offset_px: [f32; 2],
     },
+    /// Grasp tracking accepted a detection of the target under another label (`count` so far).
+    LabelFlip {
+        count: u32,
+        label: ShortLabel<32>,
+    },
+    /// Evidence that decided the grasp's live jaw gate (`full_view`, `cross_section`, `scan_view`).
+    WidthSource {
+        source: ShortLabel<16>,
+    },
     Border {
         kind: BorderKind,
         shift_px: Option<[f32; 2]>,
@@ -260,6 +269,7 @@ pub enum ActionDiagKind {
     CloseHeight {
         close_height_m: f32,
     },
+    ToolTilt { tool_tilt_deg: f32 },
     Align {
         align: ShortLabel<32>,
         turn_rad: Option<f32>,
@@ -393,8 +403,11 @@ pub(crate) struct ActionDiagEntry {
     error_px: Option<f32>,
     final_offset_px: Option<[f32; 2]>,
     acquire_height_m: Option<f32>,
+    label_flip: Option<Box<crate::motion::LabelFlip>>,
+    width_source: Option<Box<str>>,
     align: Option<String>,
     align_turn_rad: Option<f32>,
+    tool_tilt_deg: Option<f32>,
     angle_spread_deg: Option<f32>,
     grasp_width_m: Option<f32>,
     height_source: Option<String>,
@@ -454,8 +467,11 @@ impl ActionDiagEntry {
             error_px: None,
             final_offset_px: None,
             acquire_height_m: None,
+            label_flip: None,
+            width_source: None,
             align: None,
             align_turn_rad: None,
+            tool_tilt_deg: None,
             angle_spread_deg: None,
             grasp_width_m: None,
             height_source: None,
@@ -591,6 +607,12 @@ impl ActionDiagEntry {
             ActionDiagKind::FinalOffset { offset_px } => {
                 self.final_offset_px = Some(offset_px);
             }
+            ActionDiagKind::LabelFlip { count, label } => {
+                self.label_flip = Some(Box::new(crate::motion::LabelFlip { count, label: label.as_str().to_owned() }));
+            }
+            ActionDiagKind::WidthSource { source } => {
+                self.width_source = Some(source.as_str().into());
+            }
             ActionDiagKind::Border { kind, shift_px } => {
                 self.border = Some(kind.as_str().to_owned());
                 self.border_shift_px = shift_px;
@@ -680,6 +702,9 @@ impl ActionDiagEntry {
             }
             ActionDiagKind::CloseHeight { close_height_m } => {
                 self.close_height_m = Some(close_height_m);
+            }
+            ActionDiagKind::ToolTilt { tool_tilt_deg } => {
+                self.tool_tilt_deg = Some(tool_tilt_deg);
             }
             ActionDiagKind::Align { align, turn_rad } => {
                 self.align = Some(align.as_str().to_owned());
@@ -820,8 +845,17 @@ impl ActionDiagEntry {
         if a.acquire_height_m.is_none() {
             a.acquire_height_m = self.acquire_height_m;
         }
+        if self.label_flip.is_some() {
+            a.label_flip.clone_from(&self.label_flip);
+        }
+        if self.width_source.is_some() {
+            a.width_source.clone_from(&self.width_source);
+        }
         if a.align.is_none() {
             a.align = self.align.clone();
+        }
+        if a.tool_tilt_deg.is_none() {
+            a.tool_tilt_deg = self.tool_tilt_deg;
         }
         if a.align_turn_rad.is_none() {
             a.align_turn_rad = self.align_turn_rad;

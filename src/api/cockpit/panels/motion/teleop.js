@@ -43,6 +43,9 @@ function cartSync(pos) {
     C.Tg = null;
     C.q6 = null;
     C.wq = [0, 0];
+    C.sow = null;
+    C.soChunk = 1;
+    C.soEdge = false;
     return;
   }
   C.q = toModel(pos);
@@ -213,6 +216,11 @@ function clampJ5(x) {
   if (pos && pos.length > 4) v = clamp(v, pos[4] - CFG.maxLead, pos[4] + CFG.maxLead);
   return v;
 }
+// SO-ARM (move_relative family) translate stick: seconds of travel per jog chunk, the smallest chunk at 100 % speed,
+// and the refusals that make the next chunk shorter (target past the reach or workspace edge).
+const SO_JOG_CHUNK_S = 0.35;
+const SO_JOG_MIN_STEP_M = 0.015;
+const SO_JOG_EDGE_CODES = new Set(['IK_UNREACHABLE', 'IK_BRANCH_FLIP', 'WORKSPACE_VIOLATION']);
 function cartKick() { C.lastInput = performance.now(); C.tailUntil = C.lastInput + CFG.cart.tailMs; }
 function cartStep(ax, s) {
   if (!armUi.allows('cart_mode')) return; // declared Cartesian family only
@@ -363,23 +371,32 @@ function cartTick() {
     }
     const actionBusy = actionRunning || (C.cartActionId != null && now < C.cartActionUntil);
 
-    if (v.x || v.y || v.z) {
+    const translating = !!(v.x || v.y || v.z);
+    if (!translating) { C.soChunk = 1; C.soEdge = false; }
+    if (translating) {
       C.status = 'ok';
       C.msg = '';
-      if (!C.cartReq && !actionBusy && !S.presetRunning) {
+      C.sow = null; // the chunk moves the wrist joints too: the attitude stick reseeds afterwards
+      if (!C.cartReq && !actionBusy && !S.presetRunning && !C.soEdge) {
         const req = { snap: captureControlSnap(), stopPending: false, stopIntent: null };
         C.cartReq = req;
         C.cartHoldActive = true;
-        const stepM = scale * 0.015;
+        // Chunked jog: SO_JOG_CHUNK_S of travel at the stick speed per action. With `jog` armd ends the action at
+        // the end of the path (no settle), so the next chunk follows as soon as this one leaves `running`.
+        // A chunk refused near the reach / workspace edge halves (C.soChunk) down to the minimum step; a refused
+        // minimum step stops the chunks (C.soEdge) until the stick is released. An armd without `jog` (it settles
+        // after every chunk) keeps the minimum step.
+        const jog = S.caps?.move_relative_jog === true;
+        const vl = CFG.cart.vmax * scale;
+        const stepM = Math.max(SO_JOG_MIN_STEP_M * scale, jog ? vl * SO_JOG_CHUNK_S * (C.soChunk || 1) : 0);
+        const atMinStep = stepM <= SO_JOG_MIN_STEP_M * scale + 1e-9;
         const speed = {
-          linear: clamp(0.05 * scale, 0.01, 0.15),
+          linear: clamp(jog ? vl : 0.05 * scale, 0.01, 0.15),
           angular: clamp(0.5 * scale, 0.05, 1.0),
         };
-        commandRPC('/api/v1/action/move_relative', {
-          frame: 'base',
-          d: [v.x * stepM, v.y * stepM, v.z * stepM],
-          speed,
-        }).then((ack) => {
+        const body = { frame: 'base', d: [v.x * stepM, v.y * stepM, v.z * stepM], speed };
+        if (jog) body.jog = true;
+        commandRPC('/api/v1/action/move_relative', body).then((ack) => {
           syncEpoch(ack?.epoch_id);
           if (req.stopPending) {
             req.stopPending = false; C.stepActionId = null; C.cartHoldActive = false; C.cartActionId = null; C.cartActionUntil = 0;
@@ -391,11 +408,16 @@ function cartTick() {
         }).catch((e) => {
           if (e && e.code === 'MOTION_BUSY') return;
           C.cartHoldActive = false;
+          if (e && SO_JOG_EDGE_CODES.has(e.code)) {
+            if (!atMinStep) { C.soChunk = (C.soChunk || 1) / 2; return; }
+            C.soEdge = true;
+          }
           toastOnce(e);
         }).finally(() => { if (C.cartReq === req) C.cartReq = null; });
       }
     }
 
+    if (!v.p && !v.r) C.sow = null;
     if (v.p || v.r || gripMoving) {
       const wl = CFG.cart.wmax * scale;
       const cmdPos = (Array.isArray(S.obs?.commanded_positions) && S.obs.commanded_positions.length >= S.dof
@@ -403,12 +425,23 @@ function cartTick() {
         ? S.obs.commanded_positions : pos;
       let t = cmdPos.slice(0, S.dof);
       while (t.length < S.dof) t.push(0);
-      if (t.length > 3 && v.p) t[3] = clamp(t[3] + v.p * wl * dt, S.limits[3].min_position, S.limits[3].max_position);
-      if (t.length > 4 && v.r) t[4] = clamp(t[4] + v.r * wl * dt, S.limits[4].min_position, S.limits[4].max_position);
+      // Wrist target held here (J4 pitch, J5 roll): integrating onto the echoed command would lose every step
+      // that is still in flight. Seeded from the command at stream start, kept within maxLead of measured.
+      if ((v.p || v.r) && t.length > 4) {
+        if (!C.sow) C.sow = [t[3], t[4]];
+        const wrist = (k, rate) => {
+          const L = S.limits[3 + k];
+          const x = clamp(C.sow[k] + rate * wl * dt, L.min_position, L.max_position);
+          return pos.length > 3 + k ? clamp(x, pos[3 + k] - CFG.maxLead, pos[3 + k] + CFG.maxLead) : x;
+        };
+        C.sow = [wrist(0, v.p), wrist(1, v.r)];
+        t[3] = C.sow[0]; t[4] = C.sow[1];
+      }
       if (t.length > GRIP) t[GRIP] = gripRad();
       t = clampTarget(t);
       C.sending = true;
-      if (!S.presetRunning && !(v.x || v.y || v.z) && !C.cartReq && !actionBusy) cartSend(t);
+      // A running chunk still refuses servo frames (MOTION_BUSY); after it the wrist streams at once.
+      if (!S.presetRunning && !translating && !C.cartReq && !actionRunning) cartSend(t);
     }
     return;
   }

@@ -243,7 +243,7 @@ async fn damiao_fakebus_executor_keeps_driver_admission_mit_refusal_and_qualific
     for ready in ["rebot-dm", "mock", "sim", "rebot-rs"] {
         assert!(validate_startup_owner(RtOwner::Executor, ready).is_ok(), "{ready}");
     }
-    for other in ["so-arm101", "so-arm100", "fashionstar", "star-arm102"] {
+    for other in ["so-arm100", "fashionstar", "star-arm102"] {
         let err = validate_startup_owner(RtOwner::Executor, other).unwrap_err();
         assert!(err.contains("Nothing was opened or sent to the arm"), "{other}: {err}");
     }

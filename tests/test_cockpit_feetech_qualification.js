@@ -33,13 +33,13 @@ run(`
   ${section('function renderOwnerStatus', '\n}') + '\n}'}
 `);
 
-assert.match(html, /id="feetech-qualification-notice" role="status" data-i18n="feetech.qualification" hidden/);
+assert.match(html, /id="feetech-qualification-notice" role="status" data-i18n="feetech.qualification" hidden>Feetech 检查已启用：启动时核验舵机存储设置，使能时在发送目标前检查关节位置是否在舵机限位范围内。<\/div>/);
 assert.equal(run('renderOwnerStatus(); notice.hidden'), true);
 assert.equal(run('S.obs = { feetech_qualification: true }; renderOwnerStatus(); notice.hidden'), false);
 assert.equal(run('S.obs = {}; S.ownerDiag = { feetech_qualification: true }; renderOwnerStatus(); notice.hidden'), false);
 assert.equal(run('S.ownerDiag = { feetech_qualification: false }; renderOwnerStatus(); notice.hidden'), true);
-assert.equal(run(`t('feetech.qualification')`), 'Qualification build: SO-ARM101 support is being qualified');
-assert.equal(run(`LANG = 'zh'; t('feetech.qualification')`), '资格验证版：SO-ARM101 支持正在验证中');
+assert.equal(run(`t('feetech.qualification')`), 'Feetech checks are active: startup verifies the stored servo settings, and Enable checks joint positions against the servo limits before sending a goal.');
+assert.equal(run(`LANG = 'zh'; t('feetech.qualification')`), 'Feetech 检查已启用：启动时核验舵机存储设置，使能时在发送目标前检查关节位置是否在舵机限位范围内。');
 
 const rows = [
   { joint: 2, present: 800, min: 856, max: 3300, mode: 0 },
@@ -81,4 +81,17 @@ const bound_mismatch = { servo_id: 2, setting: 'minimum angle limit', expected: 
 assert.match(present('en', 'main', { setting_mismatch: bound_mismatch }), /Servo 2 minimum angle limit is 500; it must be at most 400/);
 assert.match(present('zh', 'main', { setting_mismatch: bound_mismatch }), /舵机 2 的最小角度限位读回 500，应不大于 400/);
 assert.equal(run('presentations.length'), 10);
+assert.equal(run(`LANG = 'en'; t('owner.reason.auto_qualified')`), 'auto: the executor was selected for this follower and profile');
+assert.equal(run(`LANG = 'zh'; t('owner.reason.auto_qualified')`), '自动选择：此从手与配置使用实时执行器');
 console.log('PASS cockpit Feetech qualification notice and EN/ZH refusal ledger');
+
+const mismatch = { ...refusal, code: 'FEETECH_GOAL_MISMATCH' };
+const goal_mismatch = { servo_id: 4, expected: 2114, observed: 0, register: 'goal' };
+run(`LANG = 'en'; lgInject('main', ${JSON.stringify({ ...mismatch, goal_mismatch })})`);
+assert.match(run('presentations.at(-1).text'), /Servo 4 goal reads 0 steps, expected 2114/);
+run(`LANG = 'zh'; lgInject('rest', ${JSON.stringify({ ...mismatch, details: { goal_mismatch } })})`);
+assert.match(run('presentations.at(-1).text'), /舵机 4 的目标位置读回为 0 步，预期为 2114 步/);
+assert.match(run('presentations.at(-1).text'), /已请求保护性断扭/);
+
+assert.match(run(`LANG = 'en'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /Protective torque disable requested/);
+assert.match(run(`LANG = 'zh'; t('owner.hold.FEETECH_GOAL_MISMATCH')`), /已请求保护性断扭/);

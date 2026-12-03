@@ -28,6 +28,8 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) servo_ids: Vec<u8>,
     pub(super) config: feetech::FeetechConfig,
     pub(super) cached_states: Vec<JointState>,
+    /// Per-axis plausibility filter for the present-temperature byte.
+    pub(super) temperature_filters: [super::feetech::temperature::TemperatureFilter; crate::rt_core::mailbox::MAX_DOF],
     pub(super) cached_loads: Vec<f32>,
     pub motor_status: Vec<u8>,
     pub(super) last_feedback_instant: Vec<Option<Instant>>,
@@ -66,6 +68,11 @@ pub struct FeetechArmDriver<T: Transport> {
     /// EEPROM limit snapshot consumed by every goal/enable egress.
     pub(super) feetech_limits: [Option<crate::model::FeetechServoLimits>; crate::rt_core::mailbox::MAX_DOF],
     pub(super) feetech_startup_probe_complete: bool,
+    /// Present-position steps from the previous startup survey; a speed-register reading
+    /// counts as motion only when the position also changed since that survey.
+    pub(super) feetech_probe_prev_steps: [Option<i32>; crate::rt_core::mailbox::MAX_DOF],
+    /// A startup survey already ran on this line (a repeated survey waits out reply-width reuse).
+    pub(super) feetech_probe_ran: bool,
     pub(super) feetech_limits_verified_for_goals: bool,
     pub last_enable_confirmed: Vec<Option<Instant>>,
     pub missed_enable_polls: Vec<u8>,
@@ -139,6 +146,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 ..Default::default()
             },
             cached_states: vec![JointState::default(); dof],
+            temperature_filters: Default::default(),
             cached_loads: vec![0.0; dof],
             motor_status: vec![0; dof],
             last_feedback_instant: vec![None; dof],
@@ -168,6 +176,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             feetech_qualification: false,
             feetech_limits: [None; crate::rt_core::mailbox::MAX_DOF],
             feetech_startup_probe_complete: false,
+            feetech_probe_prev_steps: [None; crate::rt_core::mailbox::MAX_DOF],
+            feetech_probe_ran: false,
             feetech_limits_verified_for_goals: false,
             last_enable_confirmed: vec![None; dof],
             missed_enable_polls: vec![0; dof],
@@ -267,6 +277,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let dof = self.servo_ids.len();
         if self.servo_ids != old_ids || self.config.joints != old_joints {
             self.cached_states = vec![JointState::default(); dof];
+            self.temperature_filters = Default::default();
             self.cached_loads = vec![0.0; dof];
             self.motor_status = vec![0; dof];
             self.last_feedback_instant = vec![None; dof];
@@ -784,6 +795,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
 
     fn disable_dispatched_mask(&self) -> u64 {
         self.disable_dispatched_mask
+    }
+
+    fn disable_unconfirmed_is_pending(&self) -> bool {
+        // The RT lane reports Unconfirmed when an axis never gave two Off replies.
+        self.rt.active
     }
 
     fn abort_pending_disable(&mut self) -> bool {

@@ -1674,6 +1674,7 @@ pub struct PreparedCartesianAction {
     pub return_cert: Option<crate::chain::ReturnCertificate>,
     pub tag: Option<String>,
     pub expected_duration_s: f64,
+    pub jog: bool, // `move_relative` `jog: true` (`motion::parse_jog`)
 }
 
 fn segment_peak_tcp_speed_mps_off_lock(
@@ -1939,7 +1940,7 @@ impl PreparedCartesianAction {
                 )
             })
         });
-        slot.static_restricted = self.input.static_restricted;
+        (slot.static_restricted, slot.jog) = (self.input.static_restricted, self.jog);
         Ok(slot.with_action_tag(self.tag.as_deref()))
     }
 }
@@ -2850,16 +2851,11 @@ fn prepare_move_common(
             .map_err(ArmError::from)
             .map_err(no_hint)?
     };
-    let precise = motion::flag(body, "precise", false)
-        .map_err(ArmError::from)
-        .map_err(no_hint)?;
-    let request = backlash::parse_request(body)
-        .map_err(ArmError::from)
-        .map_err(no_hint)?;
-    let path_mode = motion::parse_path_mode(body)
-        .map_err(ArmError::from)
-        .map_err(no_hint)?;
+    let precise = motion::flag(body, "precise", false).map_err(ArmError::from).map_err(no_hint)?;
+    let request = backlash::parse_request(body).map_err(ArmError::from).map_err(no_hint)?;
+    let path_mode = motion::parse_path_mode(body).map_err(ArmError::from).map_err(no_hint)?;
     let same_side = precise || request != backlash::Request::Profile;
+    let jog = motion::parse_jog(body, relative, path_mode, same_side).map_err(ArmError::from).map_err(no_hint)?;
     if path_mode == PathMode::Joint && body.get("speed").is_some_and(|v| !v.is_null()) {
         return Err(no_hint(
             MotionError::InvalidCommand(
@@ -2966,6 +2962,7 @@ fn prepare_move_common(
                 start: snap.commanded_positions.clone(),
                 measured_start: snap.measured_positions.clone(),
                 input,
+                jog: jog && resolved.approach_leg.is_none(),
                 resolved,
                 return_cert,
                 tag,
@@ -3423,10 +3420,12 @@ pub fn install_move_cartesian(
             }
             let epoch = inner.safety.epoch_id();
             let admitted = consume_action_admission(inner, stamp, ctx.stop_generation).map_err(|r| r.into_arm_error_with_epoch(epoch))?;
-            let approach_seg = prep.resolved.approach_leg.map(|l| (l.seg, l.target, l.power_scale));
-            SupervisorInner::install_resolved_path(
+            let (jog, approach_seg) = (prep.jog, prep.resolved.approach_leg.map(|l| (l.seg, l.target, l.power_scale)));
+            let installed = SupervisorInner::install_resolved_path(
                 admitted, &prep.input, prep.resolved.path, approach_seg, prep.resolved.outcome.as_ref(), prep.kind.action_kind_str(), prep.tag,
-            )
+            )?;
+            if jog { motion::set_active_path_jog(&mut inner.active_trajectory, installed.0); }
+            Ok(installed)
         }
         CartesianInstallPayload::Slot { kind, dof, start, measured_start, slot, duration_s, power_scale, approach_then } => {
             install_move_cartesian_slot_rt(inner, stamp, ctx, kind, dof, &start, measured_start.as_ref(), slot, duration_s, power_scale, approach_then)
@@ -4655,17 +4654,7 @@ fn install_begin_macro_committed(
     }
     this.macro_run = Some(run);
     this.set_action_phase(id, "start", 0.0, None, None);
-    if !this.rt_executor_owned {
-        if spec.orientation_levelled {
-            this.update_action(id, |a| a.orientation = Some("levelled".into()));
-        }
-        let task = legacy_task.or_else(|| {
-            (!spec.task.is_empty()).then(|| spec.task.as_str().to_owned())
-        });
-        if let Some(task) = task {
-            this.update_action(id, |a| a.task = Some(task));
-        }
-    }
+    begin_macro::set_request_metadata(this, id, spec, legacy_task);
     id
 }
 

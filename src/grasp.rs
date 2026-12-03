@@ -54,8 +54,9 @@ pub use geometry::{
     TABLE_CLEARANCE_M,
 };
 
+pub(crate) use orchestrator::roll_about_tool_across_long_side;
 pub use orchestrator::{
-    align_guard, border_free_aim, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
+    align_guard, border_free_aim, clipped_at_ends, evaluate_gate, frames_angle, frames_angle_by, frames_width_px,
     jaw_cut, parallax_distance, roll_across_long_side, scale_height, scale_height_bounds,
     top_face_u, touches_border, unverified_no_lens_centre, yaw_chain, Centred, HeightSpan,
     JawGatePass, Lateral, Orchestrator, ScaleHeightOutcome, View, YawOutcome, BORDER_SHIFTS,
@@ -65,16 +66,16 @@ use orchestrator::run;
 
 pub use perception::{
     box_centre, box_changed_px, grasp_mode, iou, parse_contour, parse_detections,
-    parse_gray_frame, parse_gray_frame_with_format, parse_markers, rescale_frame_to_cam,
-    CameraHoldTicket, DepthFrameInfo, Detection, DetectionFrame, DetectionSource,
+    parse_gray_frame, parse_gray_frame_with_format, parse_markers, relabel_matches, rescale_frame_to_cam,
+    CameraHoldTicket, DepthFrameInfo, Detection, DetectionFrame, DetectionSource, FrameRead,
     GrayFormatDescriptor, GrayFrame, GrayFrameError, GrayTriggerResult, HttpDetectionSource,
     MaskFocus, ModeInfo, ProviderModels, ResidentModels, Tracker, VisionMode, GRAY_FRAME_ALIGN,
     GRAY_FRAME_MAGIC, GRAY_MAX_HEADER_BYTES, GRAY_V1_HEIGHT, GRAY_V1_LUMA, GRAY_V1_LUMA_RANGE,
     GRAY_V1_STRIDE, GRAY_V1_WIDTH, GRASP_PIPELINES, MAX_CONTOUR_VERTICES,
 };
-pub(crate) use perception::TRIGGER_WAIT_MS;
 use perception::{f, median, refusal_message};
 
+pub(crate) use planning::tilted_pregrasp;
 pub use planning::{
     dry_run, dry_run_task, expected_duration, legacy_expected_duration, parse_grasp, plan,
     planned_top_down, prepare, prepare_from_snapshot, transition_estimate, top_down_pose, DryRun,

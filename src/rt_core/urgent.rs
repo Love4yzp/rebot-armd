@@ -465,6 +465,11 @@ impl EstopGate {
     pub fn is_lease_fenced(&self, entry_lease_gen: u64) -> bool {
         self.lease.as_ref().is_some_and(|l| l.is_fenced(entry_lease_gen))
     }
+
+    /// Current unfenced lease generation (0: none or fenced), None without a lease gate.
+    pub fn lease_current_gen(&self) -> Option<u64> {
+        self.lease.as_ref().map(LeaseGate::current_lease_gen)
+    }
 }
 
 /// Authorized-stop requests (design section 4): a stop increments the generation directly,

@@ -287,17 +287,22 @@ impl<T: Transport> Line<T> {
             reply_window: expect_reply.then_some(REPLY_WINDOW),
             min_close_reserve: Duration::ZERO,
         };
-        self.submit_tx(req, packet, fence, sources, strict, explicit_write_close).tx
+        self.submit_tx(req, packet, fence, sources, strict, explicit_write_close, false).tx
     }
 
     #[allow(clippy::too_many_arguments)]
     fn submit_tx(
         &mut self, req: TxRequest, packet: &[u8], fence: &TxFence, sources: &FenceSources<'_>,
-        strict_byte_gate: bool, explicit_close: bool,
+        strict_byte_gate: bool, explicit_close: bool, qualification: bool,
     ) -> LineTxOutcome {
         let protective = req.class == TxClass::TorqueOffProtective;
         let now = self.clock_now();
-        let validated = match validate_tx_packet(req.class, packet, req.expect_reply, strict_byte_gate) {
+        let validation = if qualification {
+            super::line_shapes::validate_qualification_read(req, packet)
+        } else {
+            validate_tx_packet(req.class, packet, req.expect_reply, strict_byte_gate)
+        };
+        let validated = match validation {
             Ok(v) => v,
             Err(refusal) => return not_sent(refusal, now, 0),
         };
@@ -499,7 +504,29 @@ impl<T: Transport> Line<T> {
             let stop = self.cutoff(io);
             req.close_deadline = Some(req.close_deadline.map_or(stop, |deadline| deadline.min(stop)));
         }
-        self.submit_tx(req, packet, fence, sources, true, true)
+        self.submit_tx(req, packet, fence, sources, true, true, false)
+    }
+
+    /// Qualification reserves the line until explicit closure, while each pump
+    /// and the TX syscall still obey their own release cutoffs.
+    pub(super) fn tx_qualification_read(
+        &mut self,
+        req: TxRequest,
+        packet: &[u8],
+        fence: &TxFence,
+        sources: &FenceSources<'_>,
+    ) -> LineTxOutcome {
+        let tx = self.submit_tx(req, packet, fence, sources, true, true, true);
+        if matches!(tx.tx, Tx::Proven { .. }) && !tx.overran_closure {
+            if let Some(exchange) = &mut self.exchange {
+                exchange.expires_at = self.wire_end_hi + req.reply_window.expect("qualification window");
+            }
+        }
+        tx
+    }
+
+    pub(super) fn reply_expires_at(&self) -> Option<Instant> {
+        self.exchange.as_ref().map(|exchange| exchange.expires_at)
     }
 
     fn clean_close_failure(&self, now: Instant, close_deadline: Option<Instant>) -> Option<QuarantineReason> {

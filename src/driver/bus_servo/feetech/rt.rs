@@ -21,9 +21,12 @@ use super::rt_dispatch::query_tx_class;
 use super::torque_sequence::TorqueSequence;
 
 mod disable_write;
+mod goal_protection;
+use goal_protection::goal_mismatch;
 mod release_adapter;
 mod qualification_enable;
-use qualification_enable::{EnableSurvey, QUALIFICATION_ENABLE_WINDOW};
+mod shutdown_rest;
+use qualification_enable::{EnableSurvey, GoalReadback, QUALIFICATION_ENABLE_WINDOW};
 
 const MAX_TX: u16 = 3;
 const MAX_RX: u16 = 64;
@@ -34,11 +37,17 @@ pub(super) const SCHEDULED_TORQUE_POLL: Duration = Duration::from_millis(80);
 const TORQUE_FRESH: Duration = Duration::from_millis(100);
 const FIRST_PROOF_WINDOW: Duration = Duration::from_millis(40);
 const TORQUE_WINDOW: Duration = Duration::from_millis(500);
+const ENABLE_DRIFT_WINDOW: Duration = Duration::from_millis(500);
+/// Present-position steps around a repeated hold goal that still count as "at the goal".
+const HOLD_AT_GOAL_DEADBAND_STEPS: i32 = 3;
 
 #[derive(Clone, Copy)]
 enum Phase {
     ScheduledRest,
+    ShutdownRest { last_round: Option<u64>, rounds: u8 },
+    ShutdownVerify,
     Preseed,
+    GoalReadback,
     Actuate,
     Verify,
 }
@@ -63,6 +72,14 @@ impl Transition {
         } else {
             TorqueReg::On
         }
+    }
+
+    fn shutdown_preserves_hold(self) -> bool {
+        matches!(self.phase, Phase::ShutdownRest { .. })
+    }
+
+    fn shutdown_rest(self) -> bool {
+        matches!(self.phase, Phase::ShutdownRest { .. } | Phase::ShutdownVerify)
     }
 
     fn protective(self) -> bool {
@@ -93,7 +110,9 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     enable_survey: Option<EnableSurvey>,
     #[cfg(test)]
     recovery_test_inhibit_mask: u64,
-    finished: Option<Result<TorqueOutcome, crate::model::FeetechLimitRefusal>>,
+    finished: Option<Result<TorqueOutcome, ArmDriverError>>,
+    goal_monitor_until: Option<Instant>,
+    goal_drift: Option<ArmDriverError>,
     pub(super) release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
@@ -101,9 +120,11 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) disable_keys: RequestedDisableKeyState,
     pub(super) output_lease: Option<u64>,
     pub(in crate::driver::bus_servo) target_sent: u64,
-    last_goal_steps: [Option<u16>; MAX_DOF],
+    pub(super) last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
+    /// Start of the scheduled shutdown the decision record describes.
+    pub(super) shutdown_diag_t0: Option<Instant>,
 }
 
 impl FeetechRt {
@@ -125,6 +146,8 @@ impl FeetechRt {
             #[cfg(test)]
             recovery_test_inhibit_mask: 0,
             finished: None,
+            goal_monitor_until: None,
+            goal_drift: None,
             release_stamp: (0, 0),
             enable_authority: (None, None),
             disable_authority: None,
@@ -134,7 +157,13 @@ impl FeetechRt {
             last_goal_steps: [None; MAX_DOF],
             motion_wait_since: None,
             hold_wait_since: None,
+            shutdown_diag_t0: None,
         }
+    }
+
+    pub(super) fn shutdown_preserves_hold(&self) -> bool {
+        self.transition.is_some_and(Transition::shutdown_preserves_hold)
+            && self.schedule.staged_index().is_some_and(|index| index.is_multiple_of(2))
     }
 
     pub(in crate::driver::bus_servo) fn pending(&self) -> bool {
@@ -174,7 +203,7 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub(super) fn rt_expects_on(&self, axis: usize) -> bool {
         self.torque_enable_commanded && self.disable_dispatched_mask & (1 << axis) == 0
-            && self.rt.transition.is_none_or(|job| job.disable.is_none())
+            && self.rt.transition.is_none_or(|job| job.disable.is_none() || job.shutdown_preserves_hold())
     }
 
     pub(in crate::driver::bus_servo) fn axis_mask(&self) -> u64 {
@@ -201,9 +230,16 @@ impl<T: Transport> FeetechArmDriver<T> {
             .tx_rt(class, bytes, &fence, &sources, deadline, reply)
     }
 
+    fn rt_qualification_read_pending(&self) -> bool {
+        self.rt.enable_survey.as_ref().is_some_and(EnableSurvey::has_pending_read)
+    }
+
     fn rt_cancel_read(&mut self) {
-        if self.rt.read_active {
+        let qualification = self.rt.enable_survey.as_mut().is_some_and(EnableSurvey::cancel_read);
+        if qualification || self.rt.read_active {
             self.line.finish_exchange(false);
+        }
+        if self.rt.read_active {
             self.rt.sequence.abort();
             self.rt.read_active = false;
         }
@@ -211,6 +247,10 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     pub(in crate::driver::bus_servo) fn rt_abort_enable(&mut self) {
         if self.rt.transition.is_some_and(|job| job.disable.is_none()) {
+            if self.rt.enable_survey.as_ref().is_some_and(|survey| survey.goal.is_some()) {
+                self.rt_start_goal_protection();
+                return;
+            }
             self.rt_cancel_read();
             self.rt.transition = None;
             self.rt.finished = None;
@@ -243,6 +283,9 @@ impl<T: Transport> FeetechArmDriver<T> {
     }
 
     fn rt_pump(&mut self, after_output: bool) -> Result<bool, ArmDriverError> {
+        if self.rt_qualification_read_pending() {
+            return Ok(false);
+        }
         let mut frames = RxSinkBuf::new(self.clock_now());
         let gate = self.estop_gate.as_ref();
         let stamp = self.rt.release_stamp;
@@ -480,9 +523,13 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt_cancel_read();
         let mask = self.axis_mask();
         if recovery.is_none() && (!self.feetech_qualification || disable.is_some()) {
-            self.rt.sequence.invalidate(mask);
+            // A protective retry keeps Off reads gathered since an earlier protective write of
+            // the same axes: nothing can re-enable them while the cut is pending.
+            let kept = if protective { self.disable_dispatched_mask & mask } else { 0 };
+            self.rt.sequence.invalidate(mask & !kept);
         }
         self.rt.finished = None;
+        self.rt.goal_monitor_until = None;
         self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(EnableSurvey::new);
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
@@ -512,6 +559,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         &mut self,
         deadline: Instant,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if let Some(job) = self.rt.transition.filter(|job| job.shutdown_rest()) {
+            return Ok(TorqueProgress::Pending { wake: job.expires });
+        }
         self.rt_check_scheduled_disable_scope()?;
         let active_requested = self.rt.transition.map(|job| job.requested_ctx);
         let decision = self.rt.disable_keys.evaluate_poll(active_requested)?;
@@ -524,7 +574,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         let polled_requested_ctx = self.rt.transition.and_then(|job| job.requested_ctx);
         if polled_requested_ctx.is_none() {
             if let Some(outcome) = self.rt.finished.take() {
-                return outcome.map(TorqueProgress::Done).map_err(ArmDriverError::FeetechPositionOutsideLimits);
+                if outcome.is_err() && self.rt_goal_protection_pending() {
+                    self.rt_attempt_goal_protection(deadline);
+                }
+                return outcome.map(TorqueProgress::Done);
             }
         }
         let cutoff = self.tx_release_deadline;
@@ -542,9 +595,14 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
             }
         } else if let Some(outcome) = self.rt.finished.take() {
-            return outcome.map(TorqueProgress::Done).map_err(ArmDriverError::FeetechPositionOutsideLimits);
+            if outcome.is_err() && self.rt_goal_protection_pending() {
+                self.rt_attempt_goal_protection(deadline);
+            }
+            return outcome.map(TorqueProgress::Done);
         }
-        if self.rt.transition.is_some_and(Transition::protective) {
+        if self.rt_goal_protection_pending() {
+            self.rt_attempt_goal_protection(deadline);
+        } else if self.rt.transition.is_some_and(Transition::protective) {
             self.rt_protective(deadline)?;
         }
         let Some(job) = self.rt.transition else {
@@ -570,11 +628,31 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         let now = self.clock_now();
         let expired = now >= job.expires
+            || (job.shutdown_rest() && !self.rt_shutdown_fence_is_live(job))
             || (self.rt.schedule.enabled() && !job.protective()
                 && !self.rt_job_fence_is_live(job, now));
+        if expired && job.shutdown_rest() {
+            self.diag_shutdown_end(job, if now >= job.expires { 5 } else { 1 });
+            self.rt_cancel_shutdown_rest();
+            self.rt.finished = Some(Ok(TorqueOutcome::Unconfirmed));
+            return;
+        }
+        if expired {
+            if let Some(survey) = self.rt.enable_survey.as_ref().filter(|survey| survey.goal.is_some()) {
+                let goal = survey.goal.as_ref().expect("preseed rows");
+                let axis = survey.proof_expiry_axis(self.servo_ids.len())
+                    .or_else(|| (0..self.servo_ids.len())
+                        .find(|&axis| !self.rt_torque_verified(axis, TorqueReg::On, now)))
+                    .unwrap_or(0);
+                let (id, expected) = goal.rows[axis];
+                self.rt_fail_goal_readback(goal_mismatch(id, expected, None, "Enable proof expired"));
+                return;
+            }
+        }
         let confirmed = !expired
-            && matches!(job.phase, Phase::Verify)
+            && matches!(job.phase, Phase::Verify | Phase::ShutdownVerify)
             && (!self.rt.schedule.enabled() || job.disable.is_some() || !self.has_hardware_fault())
+            && (self.rt.enable_survey.is_none() || self.is_feedback_valid())
             && (0..self.servo_ids.len())
                 .all(|axis| self.rt_torque_verified(axis, job.target(), now));
         if confirmed || expired {
@@ -585,7 +663,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if now >= job.expires && matches!(job.phase, Phase::Preseed) {
                     self.feetech_limits.fill(None);
                     self.feetech_limits_verified_for_goals = false;
-                    self.rt.finished = Some(Err(survey.expired(job.mask as u8)));
+                    self.rt.finished = Some(Err(ArmDriverError::FeetechPositionOutsideLimits(survey.expired(job.mask as u8))));
                     return;
                 }
             }
@@ -597,7 +675,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             if let Some(ctx) = job.requested_ctx {
                 self.rt.disable_keys.record_terminal(ctx, outcome);
             } else {
-                self.rt.finished = Some(Ok(outcome));
+                self.rt.finished.get_or_insert(Ok(outcome));
             }
             if confirmed {
                 self.torque_enable_commanded = job.disable.is_none();
@@ -605,6 +683,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.disable_dispatched_mask = 0;
                 if job.disable.is_none() {
                     self.feetech_limits_verified_for_goals = survey.is_some();
+                    if survey.as_ref().is_some_and(|survey| survey.goal.is_some()) {
+                        self.rt.goal_monitor_until = Some(now + ENABLE_DRIFT_WINDOW);
+                    }
                     if let Some(recovery) = job.recovery {
                         if self.position_inhibit_mask() == recovery.inhibit_mask {
                             self.rt.authority.clear_inhibits(recovery.inhibit_mask);
@@ -632,6 +713,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         };
         if self.rt.read_active
             || !job.protective()
+            || job.shutdown_rest()
             || job.retry_after.is_some_and(|at| self.clock_now() < at)
         {
             return Ok(());
@@ -846,12 +928,10 @@ impl<T: Transport> FeetechArmDriver<T> {
 
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
         let (positions, pose_deadline) = if self.feetech_qualification {
-            if self.rt.schedule.enabled()
-                && self.rt.schedule.claim(self.clock_now(), super::schedule::Lane::Transition).is_none()
-            {
+            let Some(cutoff) = self.rt_claim_enable_cutoff() else {
                 return Ok(());
-            }
-            let Some(preseed) = self.qualification_preseed(job).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
+            };
+            let Some(preseed) = self.qualification_preseed(job, cutoff).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
                 return Ok(());
             };
             for (axis, &(_, raw)) in preseed.0[..self.servo_ids.len()].iter().enumerate() {
@@ -903,21 +983,19 @@ impl<T: Transport> FeetechArmDriver<T> {
                 self.rt
                     .legacy_goal_proof
                     .fill(LegacyGoalProof::Unverified);
-                // Retain the qualified survey through readback only when the preseed
-                // write was proven. Readback alone cannot redeem a short preseed write.
-                if matches!(tx, Tx::Unproven { .. }) {
-                    self.rt.enable_survey = None;
-                }
                 self.rt.enable_dispatched = true;
                 self.torque_enable_commanded = true;
                 self.disable_dispatched_mask = 0;
-                // Qualification never retries preseed after a possible write.
-                // A later pose refusal is only a zero-write result before this point.
-                if self.feetech_qualification || matches!(tx, Tx::Proven { .. }) {
-                    self.rt.transition = Some(Transition {
-                        phase: Phase::Verify,
-                        ..job
-                    });
+                if let Some(survey) = &mut self.rt.enable_survey {
+                    if matches!(tx, Tx::Unproven { .. }) {
+                        let (id, expected) = positions[0];
+                        self.rt_fail_goal_readback(goal_mismatch(id, expected, None, "preseed write"));
+                    } else {
+                        survey.goal = Some(GoalReadback { rows: positions, goal_axis: 0, pose_axis: 0 });
+                        self.rt.transition = Some(Transition { phase: Phase::GoalReadback, ..job });
+                    }
+                } else if matches!(tx, Tx::Proven { .. }) {
+                    self.rt.transition = Some(Transition { phase: Phase::Verify, ..job });
                 }
                 Ok(())
             }
@@ -977,14 +1055,25 @@ impl<T: Transport> FeetechArmDriver<T> {
         proven: bool,
     ) {
         self.rt.sequence.invalidate(mask);
+        if !proven && matches!(class, TxClass::Hold | TxClass::Motion)
+            && self.rt_enable_monitor_active(at)
+        {
+            if let Some(&(id, expected)) = positions.first() {
+                // A partial write can change the commanded register. The
+                // monitor no longer has a reliable reference for that axis.
+                self.rt_trip_enable_monitor(goal_mismatch(id, expected, None, "commanded goal"));
+            }
+        }
         for &(id, raw) in positions {
             let Some(axis) = self.servo_ids.iter().position(|&servo| servo == id) else { continue };
             if !self.rt.schedule.enabled() && matches!(class, TxClass::Hold | TxClass::Motion) {
                 self.rt.legacy_goal_proof[axis] = LegacyGoalProof::AwaitingReadback { deadline: at + TORQUE_FRESH };
             }
+            // Repeating the same hold goal commands no motion while the servo reads within
+            // its deadband of it (a loaded STS3215 reads +-1 step around its goal).
             let repeated_rest_hold = proven && class == TxClass::Hold
                 && self.rt.last_goal_steps[axis] == Some(raw)
-                && self.cached_raw_steps[axis] == i32::from(raw)
+                && (self.cached_raw_steps[axis] - i32::from(raw)).abs() <= HOLD_AT_GOAL_DEADBAND_STEPS
                 && self.last_feedback_instant[axis].is_some_and(|sample| {
                     at.saturating_duration_since(sample) < STOPPED_DISABLE_FEEDBACK_MAX_AGE
                 });
@@ -1028,7 +1117,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Ok(report);
         }
         if self.rt.schedule.enabled() {
-            return self.rt_scheduled_output(requested, targets, hold);
+            // A partial or unconfirmed torque write can leave an axis off.
+            // Scheduled goals, including Hold, can implicitly turn it back on.
+            return self.rt_scheduled_output(requested & !self.disable_dispatched_mask, targets, hold);
         }
         let mut report = HoldPassReport::empty(self.servo_ids.len());
         let excluded = self
