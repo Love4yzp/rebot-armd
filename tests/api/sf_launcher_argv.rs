@@ -566,6 +566,29 @@ fn launcher_tool_preset_and_bare_ip_argv() {
         "real armd must proceed past --tool/--tool-url parsing to CAN open: {armd_out}"
     );
 
+    // Calibrated override in /userdata/rebot-teleop/tools/electronic-sucker/tool.json takes
+    // precedence over the packaged /usr/share copy so deb upgrades never overwrite calibration.
+    let user_tool_dir = h
+        .dir
+        .path()
+        .join("userdata/rebot-teleop/tools/electronic-sucker");
+    std::fs::create_dir_all(&user_tool_dir).unwrap();
+    let user_pack_path = user_tool_dir.join("tool.json");
+    std::fs::write(
+        &user_pack_path,
+        include_str!("../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
+    )
+    .unwrap();
+    let (_, argv_userdata) = h.capture_argv("restart");
+    let user_pack = user_pack_path.display().to_string();
+    assert!(
+        argv_userdata
+            .windows(2)
+            .any(|w| w == ["--tool", user_pack.as_str()]),
+        "userdata calibrated tool.json must take precedence over packaged copy: {argv_userdata:?}"
+    );
+    std::fs::remove_file(&user_pack_path).unwrap();
+
     // Switching back to "default" ignores a stale tool.url instead of failing armd startup.
     h.write_config(&serde_json::json!({
         "arm": {

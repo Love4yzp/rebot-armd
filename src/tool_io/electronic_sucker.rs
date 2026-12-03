@@ -106,6 +106,15 @@ impl ElectronicSuckerConfig {
 
         let (host, port) = parse_authority(authority, raw)?;
 
+        if path_and_query
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(format!(
+                "invalid Electronic-Sucker URL '{raw}': whitespace or control characters are not allowed in path"
+            ));
+        }
+
         let path_only = match path_and_query.find('?') {
             Some(idx) => &path_and_query[..idx],
             None => path_and_query,
@@ -162,10 +171,15 @@ impl ElectronicSuckerConfig {
 
     /// HTTP `Host` header value.
     pub fn http_host_header(&self) -> String {
-        if self.port == 80 {
-            self.host.clone()
+        let host_fmt = if self.host.contains(':') {
+            format!("[{}]", self.host)
         } else {
-            self.http_addr()
+            self.host.clone()
+        };
+        if self.port == 80 {
+            host_fmt
+        } else {
+            format!("{host_fmt}:{}", self.port)
         }
     }
 
@@ -182,6 +196,11 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16), String> 
     if authority.chars().any(char::is_whitespace) {
         return Err(format!(
             "invalid Electronic-Sucker URL '{raw}': whitespace is not allowed in host"
+        ));
+    }
+    if authority.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid Electronic-Sucker URL '{raw}': control characters are not allowed in host"
         ));
     }
     if authority.contains('@') {
@@ -214,8 +233,17 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16), String> 
         return Ok((host, port));
     }
 
+    if authority.contains('[') || authority.contains(']') {
+        return Err(format!("invalid Electronic-Sucker URL '{raw}': malformed brackets in host"));
+    }
+
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() => {
+            if h.contains(':') {
+                return Err(format!(
+                    "invalid Electronic-Sucker URL '{raw}': bracket IPv6 hosts as [<addr>] and avoid multiple ':'"
+                ));
+            }
             let port = p
                 .parse::<u16>()
                 .map_err(|_| format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"))?;
@@ -1265,6 +1293,11 @@ mod tests {
         let bare_ipv6 = ElectronicSuckerConfig::from_url("[::1]:8080").unwrap();
         assert_eq!(bare_ipv6.host, "::1");
         assert_eq!(bare_ipv6.port, 8080);
+        assert_eq!(bare_ipv6.http_host_header(), "[::1]:8080");
+
+        let bare_ipv6_default = ElectronicSuckerConfig::from_url("[::1]").unwrap();
+        assert_eq!(bare_ipv6_default.port, 80);
+        assert_eq!(bare_ipv6_default.http_host_header(), "[::1]");
 
         let bare_mdns = ElectronicSuckerConfig::from_url("sucker-d6a8.local").unwrap();
         assert!(bare_mdns.is_mdns_host());
@@ -1277,6 +1310,10 @@ mod tests {
             "http://10.8.0.137",
             "wss://10.8.0.137/ws",
             "10.8.0.137 extra",
+            "10.8.0.137/ws extra",
+            "10.8.0.137/ws\r\nX-Injected: 1",
+            "10.8.0.137:80:80",
+            "::1",
             ":80",
             "[]:80",
             "10.8.0.137:0",

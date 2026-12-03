@@ -96,7 +96,7 @@ CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
 # quoted with shlex.quote (the output is eval'ed; a value cannot run commands). python3 >= 3.3.
 config_shell_vars() {
     python3 -c "
-import json, re, shlex, sys
+import json, os, re, shlex, sys
 def put(k, v): print(k + '=' + shlex.quote(str(v)))
 try:
     with open(sys.argv[1]) as f:
@@ -113,7 +113,8 @@ try:
     if tool_path in ('default', 'gripper', 'none'):
         tool_path = ''
     elif tool_path in ('electronic-sucker', 'electronic_sucker'):
-        tool_path = '/usr/share/rebot-teleop/tools/electronic-sucker/tool.json'
+        user_tool = '/userdata/rebot-teleop/tools/electronic-sucker/tool.json'
+        tool_path = user_tool if os.path.isfile(user_tool) else '/usr/share/rebot-teleop/tools/electronic-sucker/tool.json'
     if tool_path: put('TOOL_PATH', tool_path)
     raw_tool_url = tool_cfg.get('url') if 'url' in tool_cfg and tool_cfg.get('url') is not None else arm.get('tool_url')
     tool_url = str(raw_tool_url or '').strip()
