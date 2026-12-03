@@ -1111,6 +1111,7 @@ async function run(name, fn) {
       ['fault_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'FAULT' } }, true],
       ['collision_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'BLOCKED_HOLD' }, collision: { active: true } }, false],
       ['limit_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'joint_limit', joint: 0 } }, false],
+      ['gripper_force_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'gripper_force', joint: 6 } }, false],
     ]) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       P.deferStop = true;
@@ -1136,8 +1137,8 @@ async function run(name, fn) {
       P.ptr('pointerup', 122);
     }
 
-    // (b2) Protection obs while Active before wjTick (overwritten by clean MOTION_TIMEOUT) + protection on MOTION_TIMEOUT obs itself
-    for (const variant of ['between_ticks_active', 'on_timeout_obs']) {
+    // (b2) Protection obs while Active before wjTick (overwritten by clean MOTION_TIMEOUT) + protection on MOTION_TIMEOUT obs itself + real applyObservation wiring
+    for (const variant of ['between_ticks_active', 'gripper_force_active', 'on_timeout_obs', 'prod_apply_obs']) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       C.axes.xy = [1, 0];
       P.ptr('pointerdown', 126, pad);
@@ -1147,6 +1148,26 @@ async function run(name, fn) {
         // Two accepted obs between ticks: same-gen joint_limit followed by clean MOTION_TIMEOUT
         P.acceptObs({ jog_gen: 11, stop_generation: 3, motion_limit: { reason: 'joint_limit', joint: 0 } });
         P.acceptObs({ jog_gen: 12, stop_generation: 3, jog_cause: { gen: 12, code: 'MOTION_TIMEOUT' }, motion_limit: null });
+        P.now += PERIOD; P.ctx.wjTick();
+      } else if (variant === 'gripper_force_active') {
+        P.acceptObs({ jog_gen: 11, stop_generation: 3, motion_limit: { reason: 'gripper_force', joint: 6 } });
+        P.acceptObs({ jog_gen: 11, stop_generation: 3, motion_limit: null });
+        tickWithoutObs(P, 300);
+      } else if (variant === 'prod_apply_obs') {
+        // Execute the real production applyObservation() from shared/ws.js between ticks
+        const applySrc = wsSrc.slice(wsSrc.indexOf('function applyObservation('), wsSrc.indexOf('\n// armd restart detection'));
+        const noop = () => {};
+        Object.assign(P.ctx, {
+          isValidEffectiveOwner: () => false, preemptModalOpen: () => false, leaseOp: null,
+          detHoldOnObs: noop, depthOnObs: noop, gcOnObs: noop, renderOwnerStatus: noop,
+          renderMotionLimit: noop, tkOnObs: noop, renderPower: noop, graspOnObs: noop,
+          msOnObs: noop, epOnObs: noop, teachOnObs: noop, syncEpoch: noop,
+          parseState: (s) => ({ name: s || 'Armed', detail: '' }), isStopped: () => false,
+          resetPoseMode: noop, lgObserve: noop, presetArmdBusy: () => false,
+        });
+        vm.runInContext(applySrc + '\nthis.prodApplyObs = applyObservation;', P.ctx);
+        P.ctx.prodApplyObs(obsWith({ jog_gen: 11, stop_generation: 3, safety_state: 'Armed', motion_limit: { reason: 'joint_limit', joint: 0 } }, P.ctx.S.obs), true);
+        P.ctx.prodApplyObs(obsWith({ jog_gen: 12, stop_generation: 3, safety_state: 'Armed', jog_cause: { gen: 12, code: 'MOTION_TIMEOUT' }, motion_limit: null }, P.ctx.S.obs), true);
         P.now += PERIOD; P.ctx.wjTick();
       } else {
         // Ending MOTION_TIMEOUT observation itself carries joint_limit
@@ -1205,25 +1226,29 @@ async function run(name, fn) {
       P.ptr('pointerup', 127);
     }
     {
-      // Timed-out pre-arm non-WASM Stop coalesces into base+1 ACK on the same {ws, leaseGen, epoch} -> vetoed
-      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
-      P.failNextStop = Object.assign(new Error('timeout'), { code: 'COMMAND_TIMEOUT' });
-      await assert.rejects(() => P.ctx.callApi('/api/v1/motion/stop', {}, { quiet: true }));
-      C.axes.xy = [1, 0];
-      P.ptr('pointerdown', 128, pad);
-      P.run(80);
-      assert.equal(WJ.state, 'Active');
-      assert.equal(WJ.g.stopGen, 3);
-      tickWithoutObs(P, 300); // recovery Stop gets coalesced base+1 ACK = 4
-      assert.equal(WJ.lastEnd.cause, 'no_obs');
-      await P.flush();
-      assert.equal(P.stopGen, 4);
-      const t0 = P.now;
-      P.run(200, () => ({ jog_gen: 12, stop_generation: 4, jog_cause: { gen: 12, code: 'STOPPED' } }));
-      assert.equal(WJ.state, 'Idle', 'unknown-outcome pre-arm Stop must veto auto-restart in same scope');
-      assert.equal(P.jogFrames(t0).length, 0);
-      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
-      P.ptr('pointerup', 128);
+      // Timed-out pre-arm non-WASM Stop (both while owning and during fallback before reclaim) vetoes auto-restart
+      for (const duringFallback of [false, true]) {
+        const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+        if (duringFallback) WJ.owns = false;
+        P.failNextStop = Object.assign(new Error('timeout'), { code: 'COMMAND_TIMEOUT' });
+        await assert.rejects(() => P.ctx.callApi('/api/v1/motion/stop', {}, { quiet: true }));
+        if (duringFallback) WJ.owns = true; // reclaim on same {ws, leaseGen, epoch}
+        C.axes.xy = [1, 0];
+        P.ptr('pointerdown', 128, pad);
+        P.run(80);
+        assert.equal(WJ.state, 'Active');
+        assert.equal(WJ.g.stopGen, 3);
+        tickWithoutObs(P, 300); // recovery Stop gets coalesced base+1 ACK = 4
+        assert.equal(WJ.lastEnd.cause, 'no_obs');
+        await P.flush();
+        assert.equal(P.stopGen, 4);
+        const t0 = P.now;
+        P.run(200, () => ({ jog_gen: 12, stop_generation: 4, jog_cause: { gen: 12, code: 'STOPPED' } }));
+        assert.equal(WJ.state, 'Idle', `fallback=${duringFallback}: unknown-outcome Stop must veto auto-restart in same scope`);
+        assert.equal(P.jogFrames(t0).length, 0);
+        assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
+        P.ptr('pointerup', 128);
+      }
     }
 
     // (d) Deliberate stop (Escape) during hold -> no restart
@@ -1243,13 +1268,26 @@ async function run(name, fn) {
       P.ptr('pointerup', 123);
     }
 
-    // (e) LAG_HOLD or POSITION_LIMIT active before no_obs -> no restart
-    for (const [label, limBit] of [['lag_hold', jogWasmLib.LIMITED.LAG_HOLD], ['position_limit', jogWasmLib.LIMITED.POSITION_LIMIT]]) {
+    // (e) LAG_HOLD or POSITION_LIMIT active (even transiently before a clear step) before no_obs -> no restart
+    for (const [label, limBit, clearNext] of [
+      ['lag_hold', jogWasmLib.LIMITED.LAG_HOLD, false],
+      ['position_limit', jogWasmLib.LIMITED.POSITION_LIMIT, false],
+      ['transient_position_limit', jogWasmLib.LIMITED.POSITION_LIMIT, true],
+      ['transient_lag_hold', jogWasmLib.LIMITED.LAG_HOLD, true],
+    ]) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       const { IO } = jogWasmLib;
       const io = WJ.mod.io();
       const origStep = WJ.mod.step.bind(WJ.mod);
-      WJ.mod.step = () => { const r = origStep(); io[IO.LIMITED] = limBit | 1; io[IO.SCALE] = 0; return r; };
+      let stepN = 0;
+      WJ.mod.step = () => {
+        stepN++;
+        const r = origStep();
+        const setBit = !clearNext || stepN === 1;
+        io[IO.LIMITED] = setBit ? (limBit | 1) : 0;
+        io[IO.SCALE] = setBit ? 0 : 1;
+        return r;
+      };
       C.axes.xy = [1, 0];
       P.ptr('pointerdown', 124, pad);
       P.run(80);
