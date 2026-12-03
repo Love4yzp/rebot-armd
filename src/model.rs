@@ -1656,6 +1656,9 @@ pub struct ArmConfig {
     /// (`min(default, speed_cap) * jog_speed_scale_max`); None defaults to 0.3 on Feetech arms, 1.0 otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jog_speed_scale_max: Option<f64>,
+    /// Optional per-joint servo lag model for the WASM jog speed cap; None uses actuator-family defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jog_lag: Option<Box<crate::jog::JogLagPolicy>>,
     /// Same-side (backlash-free) final approach (`src/backlash.rs`); None = direct motions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backlash_approach: Option<crate::backlash::BacklashApproach>,
@@ -1827,6 +1830,7 @@ impl Default for ArmConfig {
             tx_stall_ticks: None,
             speed_cap: None,
             jog_speed_scale_max: None,
+            jog_lag: None,
             backlash_approach: None,
             collision: None,
             torque_guard: None,
@@ -2348,6 +2352,9 @@ impl ArmConfig {
             if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
                 return Err("jog_speed_scale_max must be finite in (0, 1]".into());
             }
+        }
+        if let Some(lag) = &self.jog_lag {
+            lag.validate(self.arm_dof(), self.servo_max_lead_rad)?;
         }
         if let Some(b) = &self.backlash_approach { b.validate(&self.joint_names, &self.arm_joint_indices())?; }
         if let Some(c) = &self.collision { c.validate()?; }
@@ -3695,6 +3702,7 @@ impl ArmConfig {
             tx_stall_ticks: None,
             speed_cap: None,
             jog_speed_scale_max: None,
+            jog_lag: None,
             // J1 backlash 0.28-0.30 deg (camera, real arm 2026-11-18): every saved-pose move and the
             // final grasp / place descent end from the same side (src/backlash.rs)
             backlash_approach: Some(crate::backlash::BacklashApproach::default()),

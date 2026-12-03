@@ -170,6 +170,24 @@ pub fn self_test(cfg: &ArmConfig, snap: &KinSnapshot, live: &LiveState<'_>) -> R
     {
         return fail("caps", format!("live {caps:?}, snapshot {:?}", back.caps));
     }
+    let want_lag = super::lag::ResolvedJogLag::from_config(cfg, driver_served_period_s)
+        .map_err(|e| SelfTestFailure { check: "jog_lag", detail: e })?;
+    let opt_bits_eq = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.to_bits() == y.to_bits(),
+        _ => false,
+    };
+    let lag_match = back.jog_lag.feedback_age_s.to_bits() == want_lag.feedback_age_s.to_bits()
+        && back.jog_lag.period_s.to_bits() == want_lag.period_s.to_bits()
+        && back.jog_lag.tau_s.len() == want_lag.tau_s.len()
+        && back.jog_lag.dead_band_rad.len() == want_lag.dead_band_rad.len()
+        && back.jog_lag.max_velocity.len() == want_lag.max_velocity.len()
+        && back.jog_lag.tau_s.iter().zip(&want_lag.tau_s).all(|(a, b)| a.to_bits() == b.to_bits())
+        && back.jog_lag.dead_band_rad.iter().zip(&want_lag.dead_band_rad).all(|(a, b)| a.to_bits() == b.to_bits())
+        && back.jog_lag.max_velocity.iter().zip(&want_lag.max_velocity).all(|(a, b)| opt_bits_eq(*a, *b));
+    if !lag_match {
+        return fail("jog_lag", format!("live {want_lag:?}, snapshot {:?}", back.jog_lag));
+    }
     Ok(())
 }
 

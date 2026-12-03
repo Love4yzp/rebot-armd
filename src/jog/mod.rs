@@ -4,10 +4,12 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod content_hash;
+pub mod lag;
 pub mod selftest;
 pub mod snapshot;
 pub mod step;
 
+pub use lag::{JogLagPolicy, ResolvedJogLag};
 pub use selftest::{self_test, LiveState, SelfTestFailure};
 pub use snapshot::{served_period_s, JogModel, KinSnapshot, KIN_ABI};
 pub use step::{JogInput, JogOutput, JogState};

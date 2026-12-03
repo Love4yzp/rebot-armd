@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use super::lag::ResolvedJogLag;
 use crate::chain::{ArmModel, ChainFrames, ChainGeometry, JointMap, KinematicChain, MAX_CHAIN_JOINTS};
 use crate::kinematics::{self as k, Correction, Mat3, Pose};
 use crate::model::{ArmConfig, KeepoutBox, WorkspacePolicy};
 
 /// ABI version of the jog exports (`armd_jog_abi`).
-pub const KIN_ABI: u32 = 1;
+pub const KIN_ABI: u32 = 2;
 /// Version of the [`KinSnapshot`] JSON layout.
-pub const SNAPSHOT_SCHEMA: u32 = 1;
+pub const SNAPSHOT_SCHEMA: u32 = 2;
 /// Joint mapping convention stated in the snapshot.
 pub const JOINT_MAP_CONVENTION: &str = "model = sign * q + offset_rad";
 /// Most joints a jog model carries (= the target frame's `MAX_DOF`).
@@ -121,6 +122,8 @@ pub struct KinSnapshot {
     pub joint_zero_offsets: Vec<f32>,
     pub caps: JogCaps,
     pub tuning: JogTuning,
+    /// Resolved per-arm-joint servo lag model and derived speed caps (1.6.5 A2).
+    pub jog_lag: ResolvedJogLag,
 }
 
 /// Period at which the profile expects servo targets to be served: the Feetech release grid
@@ -161,6 +164,7 @@ impl KinSnapshot {
             return Err("jog caps must be positive and finite".into());
         }
         let servo = cfg.servo_limits();
+        let jog_lag = ResolvedJogLag::from_config(cfg, served_period_s)?;
         Ok(Self {
             schema: SNAPSHOT_SCHEMA,
             kin_abi: KIN_ABI,
@@ -185,6 +189,7 @@ impl KinSnapshot {
             joint_zero_offsets,
             caps,
             tuning: JogTuning { rot_weight: k::PAR.w, sigma0: DEFAULT_SIGMA0 },
+            jog_lag,
         })
     }
 }
@@ -200,6 +205,8 @@ pub struct JogModel {
     pub(crate) lo: [f64; JOG_MAX_DOF],
     pub(crate) hi: [f64; JOG_MAX_DOF],
     pub(crate) vmax: [f64; JOG_MAX_DOF],
+    /// Per-arm-joint lag-model speed cap (rad/s); `f64::INFINITY` when uncapped.
+    pub(crate) v_lag: [f64; JOG_MAX_DOF],
     pub(crate) lead: f64,
     pub(crate) period: f64,
     pub(crate) caps: JogCaps,
@@ -275,7 +282,8 @@ impl JogModel {
         {
             return Err("caps and tuning must be positive and finite".into());
         }
-        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, lead, period, caps: c, tuning: t })
+        let v_lag = s.jog_lag.validate_and_extract(arm_dof, lead)?;
+        Ok(Self { model, dof: s.dof, arm_dof, tcp_offset: s.tcp_offset, r_end_cam: s.r_end_cam, lo, hi, vmax, v_lag, lead, period, caps: c, tuning: t })
     }
 
     /// Parse JSON and rebuild.
@@ -289,6 +297,7 @@ impl JogModel {
     pub fn dof(&self) -> usize { self.dof }
     pub fn arm_dof(&self) -> usize { self.arm_dof }
     pub fn served_period_s(&self) -> f64 { self.period }
+    pub fn lag_max_velocity(&self) -> &[f64; JOG_MAX_DOF] { &self.v_lag }
     pub fn r_end_cam(&self) -> &Mat3 { &self.r_end_cam }
 
     /// World frames of the end link for armd angles `q` (at least `arm_dof` entries).

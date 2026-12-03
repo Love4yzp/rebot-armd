@@ -110,6 +110,19 @@ pub fn kin_content_hash(
     h.write_u64(caps.angular_rps.to_bits());
     h.write_u64(crate::kinematics::PAR.w.to_bits());
     h.write_u64(DEFAULT_SIGMA0.to_bits());
+    let lag = super::lag::resolve_inline(cfg, f64::from_bits(served_period_bits));
+    h.write_u64(lag.feedback_age_s.to_bits());
+    h.write_u64(lag.period_s.to_bits());
+    for j in 0..lag.arm_dof {
+        h.write_u64(lag.tau_s[j].to_bits());
+        h.write_u64(lag.dead_band_rad[j].to_bits());
+        if lag.v_lag[j].is_finite() {
+            h.write_u8(1);
+            h.write_u64(lag.v_lag[j].to_bits());
+        } else {
+            h.write_u8(0);
+        }
+    }
     h.finish().max(1)
 }
 
