@@ -45,7 +45,7 @@ function makePage() {
   const mkWs = () => ({ readyState: 1, bufferedAmount: 0, send(raw) { frames.push({ t: P.now, m: JSON.parse(raw) }); } });
   const win = { addEventListener: on('window') };
   const doc = { hidden: false, addEventListener: on('document'), querySelector: () => null, querySelectorAll: () => [] };
-  const P = { now: 1000, frames, stops, listeners, win, doc, mkWs, releaseAllCalls: 0, invalidateCalls: 0 };
+  const P = { now: 1000, frames, stops, listeners, win, doc, mkWs, releaseAllCalls: 0, invalidateCalls: 0, stopGen: 3, deferStop: false, pendingStops: [] };
   const ctx = {
     console, Date, Math, Float64Array, URLSearchParams, Number, Array, Object, Map, Set, JSON, Promise, Error, String,
     performance: { now: () => P.now },
@@ -53,7 +53,15 @@ function makePage() {
     window: win, document: doc,
     setInterval: () => 0, clearInterval: () => {},
     CLIENT_ID: 'test-client', LANG: 'en', i18nHooks: [], t: (k) => k, toast: () => {}, $: () => null,
-    api: (p) => { stops.push({ t: P.now, path: p }); return Promise.resolve({ stop_generation: 1 }); },
+    api: (p) => {
+      stops.push({ t: P.now, path: p });
+      if (p === '/api/v1/motion/stop') {
+        if (P.deferStop) return new Promise((resolve) => P.pendingStops.push(() => { P.stopGen++; resolve({ stop_generation: P.stopGen }); }));
+        P.stopGen++;
+        return Promise.resolve({ stop_generation: P.stopGen });
+      }
+      return Promise.resolve({ stop_generation: P.stopGen });
+    },
     releaseAll: () => { P.releaseAllCalls++; },
     invalidateControlIntents: () => { P.invalidateCalls++; },
     gcOn: () => false, leaseModalOrPending: () => false, canMove: () => true, viewActive: () => false,
@@ -793,9 +801,10 @@ async function run(name, fn) {
   });
 
   await run('expert_look_joint_rate', async () => {
-    const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+    const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C, S = P.ctx.S;
     const { IO, STEP_MODE } = jogWasmLib;
     const { calls, getQ } = installJointRateMock(P);
+    S.ui = 'expert';
     P.ctx.viewActive = () => false; // Expert base frame
     const padCp = { id: 'pad-cp', closest: (sel) => (sel === '.cbtn' ? null : padCp) };
     const padCxy = { id: 'pad-cxy', closest: (sel) => (sel === '.cbtn' ? null : padCxy) };
@@ -839,8 +848,8 @@ async function run(name, fn) {
     P.ptr('pointerup', 91);
     assert.notEqual(WJ.state, 'Active');
 
-    // (d) Expert view frame look_right also uses MODE_JOINT_RATE J5-only
-    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1 }));
+    // (d) Expert view frame: look-only uses MODE_JOINT_RATE J5-only; mixed translation + look stays Cartesian (FRAME_CAMERA = 2)
+    await P.flush(); P.run(40, (o) => ({ jog_gen: o.jog_gen + 1, stop_generation: P.stopGen }));
     P.ctx.viewActive = () => true;
     const cView0 = calls.length;
     C.axes.p = 0; C.axes.r = 1;
@@ -848,6 +857,14 @@ async function run(name, fn) {
     P.run(80);
     assert.ok(calls.slice(cView0).every((c) => c.mode === STEP_MODE.JOINT_RATE), 'Expert view frame look_right uses MODE_JOINT_RATE');
     near(calls.at(-1).tw, [0, 0, 0, 0, 0.8, 0], 1e-12, 'Expert view look_right = J5 +0.8 rad/s');
+    const cViewMix = calls.length;
+    C.axes.xy = [0, 1];
+    P.ptr('pointerdown', 94, padCxy);
+    P.run(80);
+    const mixViewCalls = calls.slice(cViewMix);
+    assert.ok(mixViewCalls.length >= 3 && mixViewCalls.every((c) => c.mode === STEP_MODE.CARTESIAN && c.frame === 2), 'Expert view mixed translation + look stays Cartesian (FRAME_CAMERA)');
+    assert.ok(mixViewCalls.at(-1).tw[2] > 0 && mixViewCalls.at(-1).tw[4] > 0, 'Expert view mixed twist preserves forward (+z_cam) and look-right (+y_cam)');
+    P.ptr('pointerup', 94);
     P.ptr('pointerup', 93);
     assert.equal(IO.MODE, 34);
   });
@@ -865,7 +882,7 @@ async function run(name, fn) {
         : {};
     };
 
-    // (a) 1 s obs gap right after mousedown -> ends with no_obs, stops, then auto-restarts once obs resumes
+    // (a) 1 s obs gap right after mousedown -> ends with no_obs, stops, then auto-restarts once post-Stop obs resumes
     C.axes.xy = [1, 0];
     P.ptr('pointerdown', 101, pad);
     P.run(60, echoObs);
@@ -883,35 +900,52 @@ async function run(name, fn) {
     await P.flush(); // settle any 500 ms stop resend promise before obs resumes (as real browser ticks do)
     assert.equal(WJ.state, 'Idle', 'stays Idle while observations remain stale');
     assert.equal(P.jogFrames(tAfterStop).length, 0, 'zero frames during obs stall');
-    // Observations resume after 1 s gap with jog_gen advanced by Stop
+    // Observations resume after 1 s gap with jog_gen & stop_generation matching the recovery Stop ACK
     const tResume = P.now;
-    P.run(120, (o) => ({ jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 12 }) }));
+    const sg1 = P.stopGen;
+    P.run(120, (o) => ({ jog_gen: 12, stop_generation: sg1, jog_cause: { gen: 12, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 12 }) }));
     assert.equal(WJ.state, 'Active', 'gesture auto-restarts while finger stays down');
     assert.equal(WJ.g.armed, 12, 'restarted gesture arms on new jog_gen');
-    assert.ok(P.jogFrames(tResume).length >= 4 && P.jogFrames(tResume).every((f) => f.m.jog.armed === 12), 'frames continue on new armed gen');
+    const f1 = P.jogFrames(tResume);
+    assert.ok(f1.length >= 4 && f1.every((f) => f.m.jog.armed === 12 && f.m.jog.stop_generation === sg1), 'frames continue on new armed gen & post-Stop stop_generation');
     assert.ok(WJ.log.some((e) => e.ev === 'restart' && e.cause === 'no_obs' && e.n === 1 && e.jog_gen === 12), 'restart logged with wjNote');
 
-    // (b) Jog MOTION_TIMEOUT while held -> auto-restarts (n=2)
-    P.run(PERIOD, () => ({ jog_gen: 13, jog_cause: { gen: 13, code: 'MOTION_TIMEOUT' } }));
+    // (b) Jog MOTION_TIMEOUT while held: must NOT arm on cached pre-Stop obs after Stop ACK; arms only once post-Stop obs arrives (n=2)
+    P.run(PERIOD, () => ({ jog_gen: 13, stop_generation: sg1, jog_cause: { gen: 13, code: 'MOTION_TIMEOUT' } }));
     assert.notEqual(WJ.state, 'Active', 'MOTION_TIMEOUT ends gesture');
     assert.equal(WJ.lastEnd.cause, 'jog_gen');
-    await P.flush();
+    await P.flush(); // Stop ACK increments P.stopGen to sg1 + 1 BEFORE any new obs arrives
+    const sg2 = P.stopGen;
+    assert.equal(sg2, sg1 + 1);
+    const tPreObs = P.now;
+    tickWithoutObs(60); // cached obs still at sg1 < sg2 -> must NOT restart or emit stale stop_generation frame
+    assert.equal(WJ.state, 'Idle', 'must wait for post-Stop observation matching ack stop_generation');
+    assert.equal(P.jogFrames(tPreObs).length, 0, 'zero frames emitted with pre-Stop stop_generation');
     const tMt = P.now;
-    P.run(100, (o) => ({ jog_gen: 14, jog_cause: { gen: 14, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 14 }) }));
-    assert.equal(WJ.state, 'Active', 'MOTION_TIMEOUT auto-restarts while held');
+    P.run(100, (o) => ({ jog_gen: 14, stop_generation: sg2, jog_cause: { gen: 14, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 14 }) }));
+    assert.equal(WJ.state, 'Active', 'MOTION_TIMEOUT auto-restarts once post-Stop obs arrives');
     assert.equal(WJ.g.armed, 14);
-    assert.ok(P.jogFrames(tMt).length >= 3);
+    const f2 = P.jogFrames(tMt);
+    assert.ok(f2.length >= 3 && f2[0].m.jog.stop_generation === sg2, 'first restarted frame carries post-Stop stop_generation');
     assert.ok(WJ.log.some((e) => e.ev === 'restart' && e.cause === 'MOTION_TIMEOUT' && e.n === 2), 'MOTION_TIMEOUT restart logged');
 
-    // (c) no_echo while held -> auto-restarts (n=3)
+    // (c) no_echo while held: centered stick must NOT consume restart until deflected (n=3)
     const staleEcho = P.jogFrames().at(-1);
-    P.run(600, () => ({ jog_gen: 14, jog_echo: { lease_generation: 1, armed: 14, driven_seq: staleEcho.m.jog.seq, positions: staleEcho.m.positions.slice() } }));
+    P.run(600, () => ({ jog_gen: 14, stop_generation: sg2, jog_echo: { lease_generation: 1, armed: 14, driven_seq: staleEcho.m.jog.seq, positions: staleEcho.m.positions.slice() } }));
     assert.notEqual(WJ.state, 'Active', 'stalled echo ends gesture with no_echo');
     assert.equal(WJ.lastEnd.cause, 'no_echo');
     await P.flush();
+    const sg3 = P.stopGen;
+    C.axes.xy = [0, 0]; // stick centered while obs recovers
+    const tCenter = P.now;
+    P.run(100, () => ({ jog_gen: 15, stop_generation: sg3, jog_cause: { gen: 15, code: 'STOPPED' } }));
+    assert.equal(WJ.state, 'Idle', 'centered stick stays Idle without consuming restart');
+    assert.equal(P.jogFrames(tCenter).length, 0, 'zero frames while centered');
+    assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 2, 'centered stick does not increment restart log');
+    C.axes.xy = [1, 0]; // deflect while still held -> restarts immediately
     const tNe = P.now;
-    P.run(100, (o) => ({ jog_gen: 15, jog_cause: { gen: 15, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 15 }) }));
-    assert.equal(WJ.state, 'Active', 'no_echo auto-restarts while held');
+    P.run(100, (o) => ({ jog_gen: 15, stop_generation: sg3, jog_cause: { gen: 15, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: 15 }) }));
+    assert.equal(WJ.state, 'Active', 'no_echo auto-restarts once stick deflected');
     assert.equal(WJ.g.armed, 15);
     assert.ok(P.jogFrames(tNe).length >= 3);
     assert.ok(WJ.log.some((e) => e.ev === 'restart' && e.cause === 'no_echo' && e.n === 3), 'no_echo restart logged');
@@ -919,7 +953,7 @@ async function run(name, fn) {
     assert.notEqual(WJ.state, 'Active');
 
     // (d) Releasing finger during Stopping cancels pending restart
-    await P.flush(); P.run(40, () => ({ jog_gen: 16, jog_cause: { gen: 16, code: 'STOPPED' } }));
+    await P.flush(); P.run(40, () => ({ jog_gen: 16, stop_generation: P.stopGen, jog_cause: { gen: 16, code: 'STOPPED' } }));
     P.ptr('pointerdown', 102, pad);
     P.run(60, echoObs);
     assert.equal(WJ.state, 'Active');
@@ -928,7 +962,7 @@ async function run(name, fn) {
     P.ptr('pointerup', 102); // release before Stopping/obs recovery
     await P.flush();
     const tRel = P.now;
-    P.run(160, () => ({ jog_gen: 17, jog_cause: { gen: 17, code: 'STOPPED' } }));
+    P.run(160, () => ({ jog_gen: 17, stop_generation: P.stopGen, jog_cause: { gen: 17, code: 'STOPPED' } }));
     assert.equal(WJ.state, 'Idle', 'releasing finger during stall cancels restart');
     assert.equal(P.jogFrames(tRel).length, 0, 'zero frames after release during stall');
 
@@ -944,7 +978,7 @@ async function run(name, fn) {
     assert.equal(WJtap.lastEnd.cause, 'no_echo');
     await Ptap.flush();
     const tTap = Ptap.now;
-    Ptap.run(200, () => ({ jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' } }));
+    Ptap.run(200, () => ({ jog_gen: 12, stop_generation: Ptap.stopGen, jog_cause: { gen: 12, code: 'STOPPED' } }));
     assert.equal(WJtap.state, 'Idle', 'tap ending with no_echo must not restart');
     assert.equal(Ptap.jogFrames(tTap).length, 0, 'no frames after tap no_echo');
     assert.equal(WJtap.log.filter((e) => e.ev === 'restart').length, 0, 'zero restart events for tap');
@@ -974,7 +1008,8 @@ async function run(name, fn) {
       assert.equal(WJ.lastEnd.cause, 'no_obs', `stall ${k}: ended with no_obs`);
       await P.flush();
       gen++;
-      P.run(100, (o) => ({ jog_gen: gen, jog_cause: { gen, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: gen }) }));
+      const sg = P.stopGen;
+      P.run(100, (o) => ({ jog_gen: gen, stop_generation: sg, jog_cause: { gen, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: gen }) }));
       assert.equal(WJ.state, 'Active', `stall ${k}: restarted`);
       assert.equal(WJ.g.armed, gen);
     }
@@ -985,14 +1020,14 @@ async function run(name, fn) {
     await P.flush();
     gen++;
     const t4 = P.now;
-    P.run(300, () => ({ jog_gen: gen, jog_cause: { gen, code: 'STOPPED' } }));
+    P.run(300, () => ({ jog_gen: gen, stop_generation: P.stopGen, jog_cause: { gen, code: 'STOPPED' } }));
     assert.equal(WJ.state, 'Idle', '4th stall must NOT auto-restart');
     assert.equal(WJ.gate, 'Closed', 'gate stays Closed after 4th stall while held');
     assert.equal(P.jogFrames(t4).length, 0, 'zero frames after 4th stall');
     assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 3, 'still 3 restarts');
     // Release and fresh press resets the per-press restart budget
     P.ptr('pointerup', 111);
-    P.run(40, () => ({ jog_gen: gen }));
+    P.run(40, () => ({ jog_gen: gen, stop_generation: P.stopGen }));
     assert.equal(WJ.gate, 'Open');
     P.ptr('pointerdown', 112, pad);
     P.run(60, echoObs);
@@ -1000,7 +1035,8 @@ async function run(name, fn) {
     tickWithoutObs(300);
     await P.flush();
     gen++;
-    P.run(100, (o) => ({ jog_gen: gen, jog_cause: { gen, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: gen }) }));
+    const sgNew = P.stopGen;
+    P.run(100, (o) => ({ jog_gen: gen, stop_generation: sgNew, jog_cause: { gen, code: 'STOPPED' }, ...echoObs({ ...o, jog_gen: gen }) }));
     assert.equal(WJ.state, 'Active', 'fresh press gets a fresh 3-restart budget');
     assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 4);
     P.ptr('pointerup', 112);
@@ -1020,46 +1056,70 @@ async function run(name, fn) {
       P.run(80);
       assert.equal(WJ.state, 'Active');
       P.ctx.canMove = () => false;
-      P.run(PERIOD, () => ({ jog_gen: 12, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'MOTOR_FAULT' } }));
+      P.run(PERIOD, () => ({ jog_gen: 12, stop_generation: P.stopGen, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'MOTOR_FAULT' } }));
       assert.notEqual(WJ.state, 'Active');
       await P.flush();
-      // Even if arm later recovers (canMove = true), held finger must NOT restart
       P.ctx.canMove = () => true;
       const t0 = P.now;
-      P.run(300, () => ({ jog_gen: 13, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null }));
+      P.run(300, () => ({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null }));
       assert.equal(WJ.state, 'Idle', 'fault during hold must not auto-restart');
       assert.equal(P.jogFrames(t0).length, 0);
       assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
       P.ptr('pointerup', 121);
     }
 
-    // (b) Fault / collision / limit arriving during obs gap recovery -> cancels pending restart
+    // (b) Protection observation delivered DURING Stopping (delayed Stop ACK) -> invalidates restart permanently
     for (const [label, obsPatch, dropCanMove] of [
-      ['fault_during_recovery', { jog_gen: 12, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'FAULT' } }, true],
-      ['collision_during_recovery', { jog_gen: 12, jog_cause: { gen: 12, code: 'BLOCKED_HOLD' }, collision: { active: true } }, false],
-      ['limit_during_recovery', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'joint_limit', joint: 0 } }, false],
+      ['fault_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'TORQUE_OFF' }, fault: { code: 'FAULT' } }, true],
+      ['collision_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'BLOCKED_HOLD' }, collision: { active: true } }, false],
+      ['limit_during_stopping', { jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' }, motion_limit: { reason: 'joint_limit', joint: 0 } }, false],
     ]) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      P.deferStop = true;
       C.axes.xy = [1, 0];
       P.ptr('pointerdown', 122, pad);
       P.run(80);
       assert.equal(WJ.state, 'Active', `${label}: armed`);
       tickWithoutObs(P, 300);
+      assert.equal(WJ.state, 'Stopping', `${label}: still Stopping while Stop ACK is delayed`);
       assert.equal(WJ.lastEnd.cause, 'no_obs', `${label}: ended on no_obs`);
-      await P.flush();
       if (dropCanMove) P.ctx.canMove = () => false;
-      const t0 = P.now;
-      P.run(100, () => obsPatch);
-      // Even if condition subsequently clears while finger stays down, restart was cancelled
+      // Protection observation arrives WHILE Stopping
+      P.run(PERIOD, () => ({ ...obsPatch, stop_generation: P.stopGen }));
+      // Now Stop ACK resolves and a clean STOPPED observation arrives
       P.ctx.canMove = () => true;
-      P.run(200, () => ({ jog_gen: 13, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null, collision: null, motion_limit: null }));
-      assert.equal(WJ.state, 'Idle', `${label}: must not auto-restart`);
+      while (P.pendingStops.length) P.pendingStops.shift()();
+      await P.flush();
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 13, stop_generation: P.stopGen, jog_cause: { gen: 13, code: 'STOPPED' }, fault: null, collision: null, motion_limit: null }));
+      assert.equal(WJ.state, 'Idle', `${label}: must not auto-restart after Stopping protection obs`);
       assert.equal(P.jogFrames(t0).length, 0, `${label}: zero frames`);
       assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0, `${label}: no restart logged`);
       P.ptr('pointerup', 122);
     }
 
-    // (c) Deliberate stop (Escape) during hold -> no restart
+    // (c) Intervening Stop (stop_generation jumps 3 -> 4 externally, our Stop ACKs 5) -> no restart
+    {
+      const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
+      C.axes.xy = [1, 0];
+      P.ptr('pointerdown', 125, pad);
+      P.run(80);
+      assert.equal(WJ.state, 'Active');
+      assert.equal(WJ.g.stopGen, 3);
+      P.stopGen = 4; // intervening external Stop on armd before our recovery Stop runs
+      tickWithoutObs(P, 300); // our Stop ACKs with stop_generation = 5 (> 3 + 1)
+      assert.equal(WJ.lastEnd.cause, 'no_obs');
+      await P.flush();
+      assert.equal(P.stopGen, 5);
+      const t0 = P.now;
+      P.run(200, () => ({ jog_gen: 13, stop_generation: 5, jog_cause: { gen: 13, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', 'intervening external Stop must prevent auto-restart');
+      assert.equal(P.jogFrames(t0).length, 0);
+      assert.equal(WJ.log.filter((e) => e.ev === 'restart').length, 0);
+      P.ptr('pointerup', 125);
+    }
+
+    // (d) Deliberate stop (Escape) during hold -> no restart
     {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
       C.axes.xy = [1, 0];
@@ -1070,19 +1130,19 @@ async function run(name, fn) {
       assert.equal(WJ.lastEnd.cause, 'stop');
       await P.flush();
       const t0 = P.now;
-      P.run(200, () => ({ jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' } }));
+      P.run(200, () => ({ jog_gen: 12, stop_generation: P.stopGen, jog_cause: { gen: 12, code: 'STOPPED' } }));
       assert.equal(WJ.state, 'Idle', 'Escape stop must not auto-restart');
       assert.equal(P.jogFrames(t0).length, 0);
       P.ptr('pointerup', 123);
     }
 
-    // (d) LAG_HOLD active before no_obs -> no restart
-    {
+    // (e) LAG_HOLD or POSITION_LIMIT active before no_obs -> no restart
+    for (const [label, limBit] of [['lag_hold', jogWasmLib.LIMITED.LAG_HOLD], ['position_limit', jogWasmLib.LIMITED.POSITION_LIMIT]]) {
       const P = makePage(), WJ = P.ctx.WJ, C = P.ctx.C;
-      const { IO, LIMITED } = jogWasmLib;
+      const { IO } = jogWasmLib;
       const io = WJ.mod.io();
       const origStep = WJ.mod.step.bind(WJ.mod);
-      WJ.mod.step = () => { const r = origStep(); io[IO.LIMITED] = LIMITED.LAG_HOLD | 1; io[IO.SCALE] = 0; return r; };
+      WJ.mod.step = () => { const r = origStep(); io[IO.LIMITED] = limBit | 1; io[IO.SCALE] = 0; return r; };
       C.axes.xy = [1, 0];
       P.ptr('pointerdown', 124, pad);
       P.run(80);
@@ -1091,8 +1151,8 @@ async function run(name, fn) {
       assert.equal(WJ.lastEnd.cause, 'no_obs');
       await P.flush();
       const t0 = P.now;
-      P.run(200, () => ({ jog_gen: 12, jog_cause: { gen: 12, code: 'STOPPED' } }));
-      assert.equal(WJ.state, 'Idle', 'LAG_HOLD before no_obs must not auto-restart');
+      P.run(200, () => ({ jog_gen: 12, stop_generation: P.stopGen, jog_cause: { gen: 12, code: 'STOPPED' } }));
+      assert.equal(WJ.state, 'Idle', `${label} before no_obs must not auto-restart`);
       assert.equal(P.jogFrames(t0).length, 0);
       P.ptr('pointerup', 124);
     }
