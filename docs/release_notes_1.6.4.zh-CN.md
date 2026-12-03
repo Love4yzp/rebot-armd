@@ -90,7 +90,7 @@
 除非某行写明“真机实测”或“SO-ARM101 实测”，均为主机与仿真结果。
 
 - 合并分支 `feat/wasm-jog` 在 `c0e95ee0`（WASM 点动、腕部摇杆、断力矩沿、抓取后端、版本 1.6.4）：完整 `cargo nextest`（`--features testing`）3824/3824；分配与锁套件 260/260；WebSocket 回放 8/8；clippy、riscv64 与 wasm32 检查、点动 WASM 构建、源码大小限制、`source_paths`、CAN 停滞自检与 11 个驾驶舱 node 测试通过。发布 commit `v1.6.4` 上的最终门禁：待填。
-- 发布代码 `8b8f1c23`：完整 `cargo nextest` 3837/3837，分配与锁套件 260/260，WebSocket 回放 8/8，clippy `-D warnings`、riscv64 与 wasm32 检查、点动 WASM 构建、源码行数限制、`source_paths`、CAN 停滞自检与 12 个驾驶舱 node 测试通过。
+- 发布提交 `de0d2b7f`（`8b8f1c23` 的代码合入 `main` 的热点 IP 文档与 CI 测试隔离）：完整 `cargo nextest` 3837/3837，分配与锁套件 260/260，WebSocket 回放 8/8，clippy `-D warnings`、riscv64 与 wasm32 检查、点动 WASM 构建、源码行数限制、`source_paths`、CAN 停滞自检与 12 个驾驶舱 node 测试通过。
 - 发布候选：`1.6.4~rc2.10ad9a93` 门禁：`cargo nextest` 3826/3826，分配与锁套件 260，回放 8，clippy、riscv64、wasm32、点动 WASM、限制、`source_paths`、CAN 停滞与 11 个驾驶舱 node 测试通过。`1.6.4~rc4.9e9fee3c`（deb `2c139da8`）：`cargo nextest` 3836/3836，分配与锁 260，回放 8，工具与驾驶舱测试通过。其间 `test_drv_f1_lifecycle`（`safe_hold_and_handback_emit_and_flush_torque_shadow`）在负载下失败过一次，单独运行 3/3 通过。发布 commit `v1.6.4` 上的门禁：待填。
 - SO-ARM101 mock follower 上的 WASM 点动
 - 抓取后端 `feat/grasp-backends`：第 1 步（`5c1085f9`）完整 `cargo nextest` 3688/3688，最后一轮修复（`e865bc2e`）3697 通过、0 失败；回放 8/8，clippy，riscv64 与 wasm32 检查；新增套件 `tests/test_grasp_backends` 在两种所有者（legacy 与 executor）下运行，含表驱动的 dry-run/实机拒绝一致性测试。SDK `pytest` 1210 通过。

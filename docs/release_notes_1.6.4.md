@@ -4,7 +4,7 @@
 
 `rebot-armd` for the Seeed reCamera (SG2002). Follows 1.6.3.
 
-1.6.4 is the `v1.6.4` tag (release code `8b8f1c23` plus the release-notes commit). The WASM Cartesian jog in the cockpit ships as an opt-in preview: it is enabled with `?cart=wasm`, and the default cockpit jog is unchanged. Unless a line says "measured on the real arm" or "measured on the SO-ARM101", results below are host or simulation results. Hardware checks that are not done are listed under "Not yet verified on hardware".
+1.6.4 is the `v1.6.4` tag (release commit `de0d2b7f` plus this release-notes update). The WASM Cartesian jog in the cockpit ships as an opt-in preview: it is enabled with `?cart=wasm`, and the default cockpit jog is unchanged. Unless a line says "measured on the real arm" or "measured on the SO-ARM101", results below are host or simulation results. Hardware checks that are not done are listed under "Not yet verified on hardware".
 
 Marker used below: **[pending qualification]** means the code is in the release but the hardware check has not been done.
 
@@ -90,7 +90,7 @@ These changes apply to `servo` frames that carry `model_rev` and `jog`. Frames w
 Host and simulation results unless a line says "measured on the real arm" or "measured on the SO-ARM101".
 
 - Combined branch `feat/wasm-jog` at `c0e95ee0` (WASM jog, wrist stick, torque-off edge, grasp backends, version 1.6.4): full `cargo nextest` (`--features testing`) 3824/3824; allocation and lock suites 260/260; WebSocket replay 8/8; clippy, riscv64 and wasm32 checks, jog WASM build, source-size limits, `source_paths`, CAN-stall self-test and 11 cockpit node tests pass. Final gate on the release commit `v1.6.4`: to be filled.
-- Release code `8b8f1c23`: full `cargo nextest` 3837/3837, allocation and lock suites 260/260, WebSocket replay 8/8, clippy `-D warnings`, riscv64 and wasm32 checks, jog WASM build, source limits, `source_paths`, CAN-stall self-test and 12 cockpit node tests pass.
+- Release commit `de0d2b7f` (code of `8b8f1c23` merged with `main`: hotspot IP docs and CI test isolation): full `cargo nextest` 3837/3837, allocation and lock suites 260/260, WebSocket replay 8/8, clippy `-D warnings`, riscv64 and wasm32 checks, jog WASM build, source limits, `source_paths`, CAN-stall self-test and 12 cockpit node tests pass.
 - Release candidates: `1.6.4~rc2.10ad9a93` gates: `cargo nextest` 3826/3826, allocation and lock suites 260, replay 8, clippy, riscv64, wasm32, jog WASM, limits, `source_paths`, CAN-stall and 11 cockpit node tests pass. `1.6.4~rc4.9e9fee3c` (deb `2c139da8`): `cargo nextest` 3836/3836, allocation and lock 260, replay 8, tooling and cockpit tests pass. Between them, one run of `test_drv_f1_lifecycle` (`safe_hold_and_handback_emit_and_flush_torque_shadow`) failed once under load and passed 3/3 alone. Gate on the release commit `v1.6.4`: to be filled.
 - SO-ARM101 WASM jog on the mock follower:
 - Grasp backends `feat/grasp-backends`: full `cargo nextest` 3688/3688 at step 1 (`5c1085f9`) and 3697 passed with 0 failures at the last fix round (`e865bc2e`); replay 8/8, clippy, riscv64 and wasm32 checks; new suite `tests/test_grasp_backends` runs under both owners (legacy and executor) with a table-driven dry-run/live refusal parity test. SDK `pytest` 1210 passed.
