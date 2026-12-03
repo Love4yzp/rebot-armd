@@ -116,11 +116,11 @@ function obsWith(over, prev) {
   };
 }
 
-const CASES = new Set((process.env.CASES || 'fence,lostptr,grip').split(','));
+const CASES = new Set((process.env.CASES || 'fence,lostptr,grip,session').split(','));
 const results = [];
 async function run(name, fn) {
   if (!CASES.has(name)) return;
-  try { await fn(); results.push(`ok   ${name}`); } catch (e) { results.push(`FAIL ${name}: ${e.message.split('\n')[0]}`); }
+  try { await fn(); results.push(`ok   ${name}`); } catch (e) { results.push(`FAIL ${name}: ${e.message.split('\n').slice(0, 4).join(' ')}`); }
 }
 
 (async () => {
@@ -215,6 +215,7 @@ async function run(name, fn) {
     P.key('keydown', 'KeyW'); P.run(200); P.key('keyup', 'KeyW'); P.run(PERIOD); await P.flush(); P.run(600);
     P.key('keydown', 'KeyW'); const t0 = P.now; P.run(200);
     assert.equal(P.jogFrames(t0).length, 0, 'same session without a higher jog_gen stays unarmed');
+    await P.flush();
     assert.equal(P.ctx.wjGuard(P.ctx.S.obs), 'wj.g.gen');
     assert.equal(WJ.endedAt, 11);
   });

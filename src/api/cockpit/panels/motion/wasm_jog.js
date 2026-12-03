@@ -16,7 +16,7 @@ const WJ = {
   lib: null, mod: null, body: null, modelRev: null, period: 0, caps: null, armDof: 0, timer: null, loadAt: -Infinity,
   state: 'Idle',                   // Idle | Active | Stopping
   gate: 'Open', focusAt: -Infinity, inputs: new Map(),
-  g: null, endedAt: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
+  g: null, endedAt: null, endedBoot: null, endedWs: null, lastEnd: null, stop: null, stopResends: 0, lastStopAt: -Infinity,
   fallbackPending: false, needReseed: true, obsSeen: null, obsIntervalMs: 20, lastObsAt: 0,
   stepNote: '', log: [],           // recent gesture events (tests, diagnostics)
   trace: QS.has('wj_trace') ? [] : null, // ?wj_trace: per-frame {t, seq, st, limited, scale} (Playwright A4)
@@ -210,6 +210,16 @@ function wjSendStop(g) {
     .finally(() => { rec.done = true; });
 }
 const wjStopOutstanding = () => !!(WJ.stop && !WJ.stop.done);
+const wjBootId = (o) => (o && typeof o.boot_id === 'string' && /^[0-9a-f]{16}$/.test(o.boot_id) ? o.boot_id : null);
+// `jog_gen` is monotonic only within one armd boot (spec 2.1). The watermark `endedAt` belongs to the session it was
+// recorded in: another boot_id, or a lower jog_gen seen on another socket (only possible after a restart), starts a
+// new session in which the old watermark means nothing.
+function wjNewSession(o) {
+  if (WJ.endedAt == null || !o) return false;
+  const boot = wjBootId(o);
+  if (boot && WJ.endedBoot && boot !== WJ.endedBoot) return true;
+  return S.ws !== WJ.endedWs && Number.isSafeInteger(o.jog_gen) && o.jog_gen < WJ.endedAt;
+}
 
 /* ---------- gesture ---------- */
 function wjEnd(cause, vars = null) {
@@ -218,6 +228,7 @@ function wjEnd(cause, vars = null) {
   if (WJ.state !== 'Active' || !g) { if (cause !== 'release') wjFence(cause); return; }
   wjFence(cause);
   WJ.endedAt = g.armed; WJ.g = null; WJ.stopResends = 0;
+  WJ.endedWs = g.ws; WJ.endedBoot = wjBootId(S.obs) || S.bootId || null;
   // the jaw target of this gesture ends with it (as clearLocalMotionTargets): the next gesture starts from the
   // measured jaw, so a translation-only gesture never carries an old jaw target
   const o = S.obs;
@@ -358,6 +369,11 @@ function wjTick() {
   // Idle
   wjMaybeSwitch();
   if (!WJ.owns) return;
+  if (wjNewSession(o)) {
+    wjNote('new_session', { endedAt: WJ.endedAt, jog_gen: o.jog_gen, boot: wjBootId(o) });
+    WJ.endedAt = null; WJ.endedBoot = null; WJ.endedWs = null; WJ.stopResends = 0;
+    if (WJ.reason === 'wj.e.stop_unconfirmed') wjReason('');
+  }
   if (WJ.endedAt != null && o && o.jog_gen === WJ.endedAt && !wjStopOutstanding() && now - WJ.lastStopAt >= 500 && canSendStop()) {
     if (WJ.stopResends < 3) { WJ.stopResends++; wjSendStop({ ws: S.ws, leaseGen: S.leaseGeneration }); if (WJ.stopResends === 3) wjReason('wj.e.stop_unconfirmed'); }
   }
