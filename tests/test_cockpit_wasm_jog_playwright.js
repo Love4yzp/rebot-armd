@@ -69,7 +69,7 @@ async function startArmd(config) {
 /* ---------- WebSocket proxy with the B1 field emulation ---------- */
 function makeProxy(prof) {
   const px = { stub: null, jogGen: 1, stopGen: 0, cause: { gen: 1, code: 'boot' }, last: null, leaseGen: null, epoch: null,
-    dropStop: false, dropJogFrames: false, modelRev: prof === 'so' ? SO_STUB_REV : null, stripModelRev: prof === 'so',
+    dropStop: false, dropJogFrames: false, modelRev: null, stripModelRev: false, soStub: false,
     frames: [], sentAll: [], obs: [], stops: [], pendingStops: new Set(), rejects: [], client: null };
   px.advance = (code) => { px.jogGen++; px.cause = { gen: px.jogGen, code }; };
   px.timer = setInterval(() => {
@@ -84,7 +84,7 @@ function makeProxy(prof) {
       if (m.jog && px.stub !== false) {
         const bad = m.jog.armed !== px.jogGen ? 'JOG_ENDED' : m.jog.stop_generation !== px.stopGen ? 'STOPPED' : '';
         if (bad) { const rej = { type: 'servo_reject', code: bad, reason: bad.toLowerCase(), message: 'stub ' + bad, jog: { armed: m.jog.armed, seq: m.jog.seq } }; px.rejects.push(rej); px.client.send(JSON.stringify(rej)); return; }
-        px.last = { armed: m.jog.armed, seq: m.jog.seq, at: now, gen: m.generation };
+        px.last = { armed: m.jog.armed, seq: m.jog.seq, at: now, gen: m.generation, positions: m.positions };
         if (px.dropJogFrames) return;
         const fwd = { ...m }; delete fwd.jog; if (px.stripModelRev) delete fwd.model_rev;
         server.send(JSON.stringify(fwd)); return;
@@ -112,7 +112,7 @@ function makeProxy(prof) {
         if (px.epoch != null && o.epoch_id !== px.epoch) px.advance('epoch');
         px.epoch = o.epoch_id;
         o.stop_generation = px.stopGen; o.jog_gen = px.jogGen; o.jog_cause = px.cause;
-        if (px.last) o.jog_echo = { lease_generation: px.last.gen, armed: px.last.armed, driven_seq: px.last.seq, driven_reached: true };
+        if (px.last) o.jog_echo = { lease_generation: px.last.gen, armed: px.last.armed, driven_seq: px.last.seq, positions: px.last.positions };
       }
       if (px.modelRev) o.model_rev = px.modelRev;
       px.obs.push({ t: Date.now(), ts: o.timestamp, tcp: o.tcp, positions: o.positions, commanded: o.commanded_positions, jog_gen: o.jog_gen, velocities: o.velocities });
@@ -168,6 +168,9 @@ async function openCockpit(browser, armd, prof, { query = '?ui=expert&cart=wasm&
       const res = await route.fetch();
       let body = await res.json();
       if (prof === 'so' && res.status() === 503) {
+        px.modelRev = SO_STUB_REV;
+        px.stripModelRev = true;
+        px.soStub = true;
         const cap = { ...body.wasm_jog, available: true, model_rev: SO_STUB_REV, reason: null };
         body = { snapshot: soSnapshot(), model_rev: SO_STUB_REV, build_id: cap.build_id, kin_abi: cap.kin_abi, self_test: { ok: true }, wasm_jog: cap };
       }
@@ -338,7 +341,7 @@ async function caseA5(browser, prof) {
       ['epoch change (E-stop)', async () => { await P.evaluate(() => eStop()); await waitFor(() => P.evaluate(() => S.state === 'EStop'), 3000, 'EStop'); },
         async () => { await P.evaluate(() => clearFault({ directLease: true })); await waitFor(() => P.evaluate(() => S.state !== 'EStop'), 5000, 'cleared'); await P.keyboard.up('KeyW'); await sleep(300); if (await P.evaluate(() => S.state !== 'Armed' || S.leaseGeneration == null)) await enable(P); await P.evaluate(() => setMode('cart')); await P.keyboard.down('KeyW'); }],
       ['model change', async () => { c.px.modelRev = 'changed-model-rev'; },
-        async () => { c.px.modelRev = prof === 'so' ? SO_STUB_REV : null; await sleep(300); }],
+        async () => { c.px.modelRev = c.px.soStub ? SO_STUB_REV : null; await sleep(300); }],
       ['lease takeover', async () => {
         const ws = new WebSocket(`ws://127.0.0.1:${armd.port}/api/v1/ws`);
         await new Promise((r) => { ws.onopen = r; });

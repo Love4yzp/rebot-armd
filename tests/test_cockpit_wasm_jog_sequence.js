@@ -184,7 +184,7 @@ for (let i = 1; i <= JOG_COUNT; i++) {
   // Echo each sent frame so firstEchoAt is recorded and the 64-entry ring stays synced.
   ctx.S.obs = {
     ...ctx.S.obs,
-    jog_echo: { lease_generation: LEASE_GEN, armed: ARMED_GEN, driven_seq: i, driven_reached: true },
+    jog_echo: { lease_generation: LEASE_GEN, armed: ARMED_GEN, driven_seq: i, positions: sentFrames[i].positions },
   };
   ctx.wjOnObs(ctx.S.obs, nowMs);
 }
