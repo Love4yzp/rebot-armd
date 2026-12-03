@@ -1,6 +1,7 @@
 // Cockpit opt-in WASM Cartesian jog (`?cart=wasm`, wasm-jog-spec r10 §3) against real `armd --follower mock`,
 // SO-ARM101 and B601-DM: A4 (speed, cadence, pitch hold, release), A5 (fences), A7 (fallback), T12 (input gate),
-// T16 (no change without the flag), T17 (blur with the Stop dropped).
+// T16 (no change without the flag), T17 (blur with the Stop dropped), T18 (Idle fence on a mode switch, button
+// lostpointercapture).
 //
 // Server fields of phase B1 (observation `stop_generation`, `jog_gen`, `jog_cause`, `jog_echo`; replies tagged
 // `jog {armed, seq}`) and the live SO-ARM101 / B601-DM kinematics models come directly from real `armd`.
@@ -22,7 +23,7 @@ try { ({ chromium } = require('playwright')); } catch (_) { ({ chromium } = requ
 const ROOT = path.resolve(__dirname, '..');
 const ARMD_BIN = process.env.ARMD_BIN || path.join(ROOT, 'target', 'debug', 'armd');
 const SHOT_DIR = process.env.SHOT_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'armd-wasmjog-shots-'));
-const CASES = new Set((process.env.CASES || 'a4,a5,a7,t12,t16,t17,shots').split(','));
+const CASES = new Set((process.env.CASES || 'a4,a5,a7,t12,t16,t17,t18,shots').split(','));
 const FORBIDDEN_PORTS = new Set([18765, 18001, 18990, 8001, 8090, 8765]);
 const PROFILES = { so: path.join(ROOT, 'profiles', 'so_arm101.json'), dm: path.join(ROOT, 'kits', 'recamera-b601dm', 'profile', 'rebot-b601dm.json') };
 const log = (...a) => console.log(`[${new Date().toISOString().slice(11, 23)}]`, ...a);
@@ -457,6 +458,52 @@ async function caseT17(browser, prof) {
   } finally { await c.ctx.close(); await armd.stop(); }
 }
 
+/* ---------- T18: fences in Idle and the button hold end (review 2026-12-03) ---------- */
+async function caseT18(browser, prof) {
+  const armd = await startArmd(PROFILES[prof]);
+  const c = await openCockpit(browser, armd, prof);
+  const P = c.page;
+  try {
+    await prepare(c, prof);
+    const period = await P.evaluate(() => WJ.period);
+    // (1) a key held in joint mode, then the mode switch to Cartesian: no WASM jog frame until a fresh press
+    await waitArmable(P);
+    await P.evaluate(() => setMode('joint')); await sleep(200);
+    await P.keyboard.down('KeyW'); await sleep(300);
+    const tm = pnow();
+    await P.evaluate(() => setMode('cart'));
+    await sleep(800);
+    const held = jogSent(c, tm).filter((f) => f.jog).length;
+    check(held === 0, `T18 ${prof}: key held across the mode switch sends no WASM jog frame (${held}, state ${(await wj(P)).state})`);
+    await P.keyboard.up('KeyW'); await sleep(300);
+    await waitArmable(P);
+    const tf = pnow();
+    await holdUntilActive(P, 'KeyW'); await sleep(200); await P.keyboard.up('KeyW');
+    check(jogSent(c, tf).filter((f) => f.jog).length > 0, `T18 ${prof}: a fresh press after the release moves`);
+    await waitIdle(P);
+    // (2) pointerdown on an expert Cartesian button, then lostpointercapture without pointerup
+    await waitArmable(P);
+    const sel = '.cbtn[data-ax="z"][data-s="1"]';
+    const box = await (await P.waitForSelector(sel, { state: 'visible', timeout: 5000 })).boundingBox();
+    await P.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await P.mouse.down();
+    await waitFor(() => P.evaluate(() => WJ.state === 'Active'), 3000, 'Active on the held button');
+    await sleep(300);
+    const evT = await P.evaluate((s) => { const b = document.querySelector(s); const t = performance.now(); b.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 1, bubbles: true })); return t; }, sel);
+    await sleep(period + 10);
+    const st = await wj(P);
+    const after = (await P.evaluate(() => WJ.trace.slice())).filter((x) => x.t > evT);
+    check(st.state !== 'Active' && st.lastEnd && st.lastEnd.at - evT <= period, `T18 ${prof}: lostpointercapture ends the gesture within one period (state ${st.state}, end ${st.lastEnd && (st.lastEnd.at - evT).toFixed(1)} ms after, cause ${st.lastEnd && st.lastEnd.cause})`);
+    check(after.length === 0, `T18 ${prof}: no frame after lostpointercapture (${after.length}, page clock)`);
+    check(!st.inputs.some((k) => k.startsWith('btn:')), `T18 ${prof}: the button input is released (${st.inputs})`);
+    await sleep(600);
+    const t2 = pnow(); await sleep(400);
+    check(jogSent(c, t2).filter((f) => f.jog).length === 0, `T18 ${prof}: the still-pressed pointer moves nothing`);
+    await P.mouse.up();
+    check(c.errors.length === 0, `T18 ${prof}: no page errors (${c.errors.join(' | ')})`);
+    results.consoleErrors.push(...c.consoleErrors.map((e) => `t18_${prof}: ${e}`));
+  } finally { await c.ctx.close(); await armd.stop(); }
+}
+
 /* ---------- A7: fallback ---------- */
 async function caseA7(browser, prof) {
   const variants = [
@@ -575,7 +622,7 @@ if (require.main === module) (async () => {
   const browser = await chromium.launch(LAUNCH);
   try {
     for (const prof of ['so', 'dm']) {
-      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['t12', caseT12], ['t17', caseT17], ['a7', caseA7], ['t16', caseT16]]) {
+      for (const [name, fn] of [['a4', caseA4], ['a5', caseA5], ['t12', caseT12], ['t17', caseT17], ['t18', caseT18], ['a7', caseA7], ['t16', caseT16]]) {
         if (!CASES.has(name)) continue;
         log(`== ${name} ${prof}`);
         try { await fn(browser, prof); } catch (e) { fails++; log(`FAIL ${name} ${prof}: ${e.stack || e.message}`); }
