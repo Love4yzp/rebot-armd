@@ -375,12 +375,15 @@ impl JogState {
             let toward_meas = lag != 0.0 && lag.signum() != dq[j].signum();
             // Lag-model cap restricts motion extending lag away from q_meas; when reversing back
             // toward q_meas, allow up to `servo_max_velocity` to unwind the opposite-sign lag
-            // without overshooting past `q_meas` by more than one `v_lag * dt` increment.
+            // without overshooting past `q_meas` by more than one `v_lag_eff * dt` increment.
+            // `speed_scale` multiplies `v_lag` alongside the Cartesian caps so 30/60/100 % differ
+            // on lag-limited arms while staying strictly within `servo_max_lead_rad` / `LAG_HOLD`.
             let lag_max = if m.v_lag[j].is_finite() {
+                let v_lag_eff = m.v_lag[j] * s_in;
                 if toward_meas {
-                    lag.abs() + m.v_lag[j] * dt
+                    lag.abs() + v_lag_eff * dt
                 } else {
-                    m.v_lag[j] * dt
+                    v_lag_eff * dt
                 }
             } else {
                 f64::INFINITY

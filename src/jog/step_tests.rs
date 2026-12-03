@@ -403,3 +403,40 @@ fn closed_loop_first_order_lag_stays_smooth_without_hard_hold() {
     assert!(max_lag < hold_rad - LAG_MARGIN_RAD * 0.5, "max_lag {max_lag} too close to {hold_rad}");
     assert!(cv < 0.02, "commanded J1 CV should be near zero under lag cap, got {cv}");
 }
+
+#[test]
+fn speed_scale_scales_lag_cap_without_exceeding_lead() {
+    let m = make_model(&ArmConfig::rebot_dm());
+    let dt = 0.02;
+    let twist = [0.30, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut rates = [0.0f64; 3];
+    for (idx, speed_scale) in [0.3, 0.6, 1.0].into_iter().enumerate() {
+        let mut st = JogState::default();
+        assert!(st.reseed(&m, &B601_INSPECT));
+        let out = st.step(
+            &m,
+            &JogInput {
+                q_meas: B601_INSPECT,
+                echo: B601_INSPECT,
+                twist,
+                frame: FRAME_BASE,
+                dt_s: dt,
+                speed_scale,
+            },
+        );
+        assert_eq!(out.status, status::OK);
+        assert_ne!(out.limited & limited::LAG_CAP, 0, "speed={speed_scale}: {out:?}");
+        assert_eq!(out.limited & limited::LAG_HOLD, 0);
+        let max_rate = (0..3)
+            .map(|j| (out.q_target[j] - B601_INSPECT[j]).abs() / dt)
+            .fold(0.0, f64::max);
+        assert!(
+            (max_rate - m.v_lag[0] * speed_scale).abs() < 1e-9,
+            "speed={speed_scale}: got {max_rate}, want {}",
+            m.v_lag[0] * speed_scale
+        );
+        rates[idx] = max_rate;
+    }
+    assert!(rates[2] > 1.5 * rates[1], "100% ({}) must beat 60% ({})", rates[2], rates[1]);
+    assert!(rates[1] > 1.5 * rates[0], "60% ({}) must beat 30% ({})", rates[1], rates[0]);
+}
