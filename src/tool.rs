@@ -1404,6 +1404,9 @@ fn apply_tool_overlay_with_details(
             ));
         }
         candidate.gripper_policy = None;
+        // Clear Damiao jaw-gripper pos_force drive alongside gripper_policy so J7 resolves to
+        // standard POS_VEL (frozen at current angle) instead of failing startup validation.
+        candidate.damiao_gripper = None;
         // Suction tools keep the baseline `GraspSetup` so depth measurement and suction grasp
         // planning stay operational while jaw-specific digest inputs (`effective_max_grasp_width_m`
         // / `effective_grasp_height_m`) remain `None` to preserve the `v1:` digest contract.

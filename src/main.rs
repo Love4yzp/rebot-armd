@@ -1152,6 +1152,22 @@ mod shutdown_tests {
             resolved.control_ws_url(false),
             "ws://10.8.0.137/ws?role=control"
         );
+
+        // Bare IP / host:port inputs from reCamera console UI also resolve cleanly.
+        let bare = resolve_tool_io_config_with_env(&applied, Some("10.8.0.137"), None)
+            .unwrap()
+            .expect("bare IP must resolve");
+        assert_eq!(bare.host, "10.8.0.137");
+        assert_eq!(bare.port, 80);
+        assert_eq!(bare.control_ws_url(false), "ws://10.8.0.137/ws?role=control");
+
+        let bare_port = resolve_tool_io_config_with_env(&applied, Some("10.8.0.137:8080"), None)
+            .unwrap()
+            .expect("bare IP:port must resolve");
+        assert_eq!(bare_port.host, "10.8.0.137");
+        assert_eq!(bare_port.port, 8080);
+
+        assert!(resolve_tool_io_config_with_env(&applied, Some("http://10.8.0.137"), None).is_err());
     }
 
     include!("shutdown_tests.rs");

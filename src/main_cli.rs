@@ -43,7 +43,7 @@ where
                 --cell <JSON>                Multi-arm cell topology file (rebot-cell/v1; or ARMD_CELL; off by default)\n\
                 --cell-host <ID>             Local host ID inside --cell hosts map (or ARMD_CELL_HOST; default auto-identify)\n\
                 --tool <JSON>                Tool pack manifest (tool.json; or ARMD_TOOL)\n\
-                --tool-url <WS_URL>          External end-effector controller URL (e.g. ws://10.8.0.137/ws; or ARMD_TOOL_URL)\n\
+                --tool-url <IP_OR_WS_URL>    External end-effector controller IP or WS URL (e.g. 10.8.0.137 or ws://10.8.0.137/ws; or ARMD_TOOL_URL)\n\
                 --tool-info <JSON>           Validate tool.json and print single-line summary JSON to stdout\n\
                 --robot <ID>                 Target robot profile for --tool-info (b601dm, so101, so100, b601rs)\n\
                 --port <PORT>                HTTP / WebSocket port (default 8765)\n\

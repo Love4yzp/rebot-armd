@@ -68,22 +68,32 @@ pub struct ElectronicSuckerConfig {
 }
 
 impl ElectronicSuckerConfig {
-    /// Parse a user-provided WebSocket URL such as:
+    /// Parse a user-provided Electronic-Sucker endpoint such as:
+    /// - `10.8.0.137`
+    /// - `10.8.0.137:80`
     /// - `ws://10.8.0.137/ws`
     /// - `ws://10.8.0.137:80/ws?role=control`
     /// - `ws://127.0.0.1:18080/ws`
     ///
+    /// Bare `<host>[:port]` values default to `ws://<host>[:port]/ws`.
     /// Normalizes the path and strips query parameters so the adapter always controls
     /// `?role=control` and `&force=1` explicitly.
     pub fn from_url(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let rest = trimmed
-            .strip_prefix("ws://")
-            .ok_or_else(|| {
-                format!(
-                    "invalid Electronic-Sucker URL '{raw}': expected ws://<host>[:port]/ws"
-                )
-            })?;
+        if trimmed.is_empty() {
+            return Err(format!("invalid Electronic-Sucker URL '{raw}': missing host"));
+        }
+        let rest = if let Some(idx) = trimmed.find("://") {
+            let scheme = &trimmed[..idx];
+            if !scheme.eq_ignore_ascii_case("ws") {
+                return Err(format!(
+                    "invalid Electronic-Sucker URL '{raw}': unsupported scheme '{scheme}://' (expected an IP like 10.8.0.137 or ws://<host>[:port]/ws)"
+                ));
+            }
+            &trimmed[idx + 3..]
+        } else {
+            trimmed
+        };
         if rest.is_empty() {
             return Err(format!("invalid Electronic-Sucker URL '{raw}': missing host"));
         }
@@ -169,6 +179,11 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16), String> 
     if authority.is_empty() {
         return Err(format!("invalid Electronic-Sucker URL '{raw}': empty host"));
     }
+    if authority.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "invalid Electronic-Sucker URL '{raw}': whitespace is not allowed in host"
+        ));
+    }
     if authority.contains('@') {
         return Err(format!(
             "invalid Electronic-Sucker URL '{raw}': userinfo is not supported"
@@ -179,12 +194,20 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16), String> 
             .find(']')
             .ok_or_else(|| format!("invalid Electronic-Sucker URL '{raw}': unclosed IPv6 host"))?;
         let host = after_open[..close].to_string();
+        if host.is_empty() {
+            return Err(format!("invalid Electronic-Sucker URL '{raw}': empty host"));
+        }
         let tail = &after_open[close + 1..];
         let port = if tail.is_empty() {
             80
         } else if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>()
-                .map_err(|_| format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"))?
+            let parsed = p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"))?;
+            if parsed == 0 {
+                return Err(format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"));
+            }
+            parsed
         } else {
             return Err(format!("invalid Electronic-Sucker URL '{raw}': bad authority"));
         };
@@ -196,9 +219,13 @@ fn parse_authority(authority: &str, raw: &str) -> Result<(String, u16), String> 
             let port = p
                 .parse::<u16>()
                 .map_err(|_| format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"))?;
+            if port == 0 {
+                return Err(format!("invalid Electronic-Sucker URL '{raw}': bad port '{p}'"));
+            }
             Ok((h.to_string(), port))
         }
-        _ => Ok((authority.to_string(), 80)),
+        Some((_, _)) => Err(format!("invalid Electronic-Sucker URL '{raw}': empty host")),
+        None => Ok((authority.to_string(), 80)),
     }
 }
 
@@ -1222,6 +1249,44 @@ mod tests {
         let err = format_connect_error(&mdns, "dns failed").to_string();
         assert!(err.contains("musl"));
         assert!(err.contains(".local"));
+
+        // Bare IP / host[:port] inputs (from reCamera console IP field or CLI)
+        let bare = ElectronicSuckerConfig::from_url("10.8.0.137").unwrap();
+        assert_eq!(bare.host, "10.8.0.137");
+        assert_eq!(bare.port, 80);
+        assert_eq!(bare.ws_path, "/ws");
+        assert_eq!(bare.control_ws_url(false), "ws://10.8.0.137/ws?role=control");
+
+        let bare_port = ElectronicSuckerConfig::from_url(" 10.8.0.137:8080 ").unwrap();
+        assert_eq!(bare_port.host, "10.8.0.137");
+        assert_eq!(bare_port.port, 8080);
+        assert_eq!(bare_port.control_ws_url(false), "ws://10.8.0.137:8080/ws?role=control");
+
+        let bare_ipv6 = ElectronicSuckerConfig::from_url("[::1]:8080").unwrap();
+        assert_eq!(bare_ipv6.host, "::1");
+        assert_eq!(bare_ipv6.port, 8080);
+
+        let bare_mdns = ElectronicSuckerConfig::from_url("sucker-d6a8.local").unwrap();
+        assert!(bare_mdns.is_mdns_host());
+        assert_eq!(bare_mdns.control_ws_url(false), "ws://sucker-d6a8.local/ws?role=control");
+
+        for bad in [
+            "",
+            "   ",
+            "ws://",
+            "http://10.8.0.137",
+            "wss://10.8.0.137/ws",
+            "10.8.0.137 extra",
+            ":80",
+            "[]:80",
+            "10.8.0.137:0",
+            "10.8.0.137:abc",
+        ] {
+            assert!(
+                ElectronicSuckerConfig::from_url(bad).is_err(),
+                "expected error for invalid endpoint '{bad}'"
+            );
+        }
     }
 
     #[test]
