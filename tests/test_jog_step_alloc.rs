@@ -128,6 +128,38 @@ fn observation_model_rev_is_alloc_free() {
     assert_eq!(obs.model_rev.as_ref().map(|r| r.as_str().to_string()), Some(want.as_str().to_string()));
 }
 
+#[test]
+fn kin_content_hash_is_alloc_free_on_valid_and_error_paths() {
+    let keepout = armd::keepout::Keepout::default();
+    let zero = [0.0f32; 7];
+    let boot = armd::rt_core::broker::BootId::process().0;
+    let valid_cfg = ArmConfig::rebot_dm();
+    let mut uncapped_cfg = ArmConfig::rebot_dm();
+    uncapped_cfg.jog_lag = Some(Box::new(armd::jog::JogLagPolicy {
+        tau_s: vec![0.0; 6],
+        dead_band_rad: None,
+        feedback_age_s: None,
+    }));
+    let mut overflow_cfg = ArmConfig::rebot_dm();
+    overflow_cfg.jog_lag = Some(Box::new(armd::jog::JogLagPolicy {
+        tau_s: vec![1e308; 6],
+        dead_band_rad: None,
+        feedback_age_s: Some(1e308),
+    }));
+
+    ALLOCS.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    let h_valid = armd::jog::content_hash::kin_content_hash(&valid_cfg, &keepout, &zero, 0.02f64.to_bits(), boot);
+    let h_zero_period = armd::jog::content_hash::kin_content_hash(&valid_cfg, &keepout, &zero, 0.0f64.to_bits(), boot);
+    let h_uncapped = armd::jog::content_hash::kin_content_hash(&uncapped_cfg, &keepout, &zero, 0.02f64.to_bits(), boot);
+    let h_overflow = armd::jog::content_hash::kin_content_hash(&overflow_cfg, &keepout, &zero, 0.02f64.to_bits(), boot);
+    COUNTING.store(false, Ordering::Relaxed);
+
+    assert_eq!(ALLOCS.load(Ordering::Relaxed), 0, "kin_content_hash must not allocate on valid or error paths");
+    assert_ne!(h_valid, h_zero_period);
+    assert_ne!(h_overflow, h_uncapped, "overflow error must hash distinctly from uncapped");
+}
+
 /// Zero-alloc test driver for exercising lead-capped / blocked-hold RT paths.
 struct ZeroAllocDriver {
     q: [f32; 7],

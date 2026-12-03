@@ -116,11 +116,16 @@ pub fn kin_content_hash(
     for j in 0..lag.arm_dof {
         h.write_u64(lag.tau_s[j].to_bits());
         h.write_u64(lag.dead_band_rad[j].to_bits());
-        if lag.v_lag[j].is_finite() {
-            h.write_u8(1);
-            h.write_u64(lag.v_lag[j].to_bits());
-        } else {
-            h.write_u8(0);
+        match lag.caps[j] {
+            super::lag::ResolvedJointCap::Uncapped => h.write_u8(0),
+            super::lag::ResolvedJointCap::Capped(v) => {
+                h.write_u8(1);
+                h.write_u64(v.to_bits());
+            }
+            super::lag::ResolvedJointCap::Error(e) => {
+                h.write_u8(2);
+                h.write_u8(e.tag());
+            }
         }
     }
     h.finish().max(1)

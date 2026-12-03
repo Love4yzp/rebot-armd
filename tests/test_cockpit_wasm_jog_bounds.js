@@ -157,26 +157,47 @@ this.wjEnd = wjEnd;
   h.tick();
   assert.deepEqual(h.stepMeas[0], [0.25, -0.65, 0.400, 0.90, 0.0, 0.10]);
   assert.equal(h.ctx.WJ.g.limitBound, 'lag_cap');
+  assert.equal(h.ctx.WJ.g.wasmBound, 'lag_cap');
+  assert.equal(h.ctx.WJ.g.armdLead, false);
   assert.equal(h.ctx.WJ.trace[0].limit_bound, 'lag_cap');
+  assert.equal(h.ctx.WJ.trace[0].wasm_bound, 'lag_cap');
+  assert.equal(h.ctx.WJ.trace[0].obs_armd_lead, false);
+  assert.equal(h.ctx.WJ.trace[0].obs_echo_seq, null);
 
-  // 2. Hard hold (bit 14) takes precedence over lag_cap and armd_lead.
+  // 2. Hard hold (bit 14) wins wasm_bound; observation armd_lead is attributed to obs_echo_seq (distinct from sent seq).
   h.ctx.S.obs.motion_limit = { reason: 'lead', joint: 0 };
-  h.setLimited(jogWasmLib.LIMITED.LAG_CAP | jogWasmLib.LIMITED.LAG_HOLD | 1);
+  h.ctx.S.obs.jog_echo = { seq: 1, armed: 5, driven_positions: h.ctx.S.obs.positions };
+  h.setLimited(jogWasmLib.LIMITED.LAG_HOLD | 1);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, 'lag_hold');
+  assert.equal(h.ctx.WJ.g.wasmBound, 'lag_hold');
+  assert.equal(h.ctx.WJ.g.armdLead, true);
+  assert.equal(h.ctx.WJ.trace[1].seq, 2);
+  assert.equal(h.ctx.WJ.trace[1].obs_echo_seq, 1, 'armd_lead must attribute to echoed obs seq, not sent seq');
+  assert.equal(h.ctx.WJ.trace[1].obs_armd_lead, true);
   assert.equal(h.ctx.WJ.trace[1].limit_bound, 'lag_hold');
 
-  // 3. armd_lead exposed when observation.motion_limit.reason === 'lead' without client hard hold.
+  // 3. Active WASM LAG_CAP is not shadowed by an earlier observation's armd_lead; when WASM is unconstrained, limitBound reports armd_lead.
   h.setLimited(jogWasmLib.LIMITED.LAG_CAP | 1);
   h.tick();
+  assert.equal(h.ctx.WJ.g.wasmBound, 'lag_cap');
+  assert.equal(h.ctx.WJ.g.limitBound, 'lag_cap');
+  assert.equal(h.ctx.WJ.trace[2].obs_armd_lead, true);
+  assert.equal(h.ctx.WJ.trace[2].obs_echo_seq, 1);
+
+  h.setLimited(0);
+  h.tick();
+  assert.equal(h.ctx.WJ.g.wasmBound, '');
   assert.equal(h.ctx.WJ.g.limitBound, 'armd_lead');
-  assert.equal(h.ctx.WJ.trace[2].limit_bound, 'armd_lead');
+  assert.equal(h.ctx.WJ.trace[3].limit_bound, 'armd_lead');
+  assert.equal(h.ctx.WJ.trace[3].obs_armd_lead, true);
 
   // 4. Velocity cap vs uncapped.
   h.ctx.S.obs.motion_limit = null;
   h.setLimited(jogWasmLib.LIMITED.VELOCITY | 2);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, 'velocity');
+  assert.equal(h.ctx.WJ.g.armdLead, false);
   h.setLimited(0);
   h.tick();
   assert.equal(h.ctx.WJ.g.limitBound, '');

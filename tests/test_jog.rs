@@ -460,13 +460,24 @@ fn parity_vectors() -> Value {
             let mut steps = Vec::new();
             for i in 0..40 {
                 let lin = if fast { 3.0 } else { 0.08 };
-                let twist: [f64; 6] = std::array::from_fn(|a| if a < 3 { lin * lcg(&mut seed) } else { 0.6 * lcg(&mut seed) });
-                let frame = (i % 3) as u8;
+                let mut twist: [f64; 6] = std::array::from_fn(|a| if a < 3 { lin * lcg(&mut seed) } else { 0.6 * lcg(&mut seed) });
+                let mut frame = (i % 3) as u8;
                 let mut meas = q;
                 meas[0] += 0.002 * lcg(&mut seed);
-                // Exercise LAG_CAP (fast twist) and LAG_HOLD (>= 0.9 * L) in the parity vectors.
-                if !fast && (10..18).contains(&i) {
-                    meas[1] = q[1] - 0.185;
+                // Deterministically exercise LAG_CAP, reversal unwind (toward q_meas), and LAG_HOLD
+                // (both moving away at >= 0.9*L and crossing q_meas) in the parity vectors.
+                if !fast && i == 10 {
+                    frame = FRAME_BASE;
+                    twist = [0.0, 0.25, 0.0, 0.0, 0.0, 0.0];
+                } else if !fast && i == 11 {
+                    frame = FRAME_BASE;
+                    twist = [0.0, -0.25, 0.0, 0.0, 0.0, 0.0];
+                    meas[0] = q[0] - 0.15; // opposite-sign lag unwind
+                } else if !fast && (12..16).contains(&i) {
+                    frame = FRAME_BASE;
+                    twist = [0.0, 0.20, 0.0, 0.0, 0.0, 0.0];
+                    meas[0] = q[0] - 0.19; // >= 0.9 * L moving away -> LAG_HOLD
+                    meas[1] = q[1] - 0.19;
                 }
                 let inp = JogInput { q_meas: meas, echo: q, twist, frame, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
@@ -495,11 +506,13 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
     let b = parity_vectors();
     assert_eq!(a, b);
     let mut seen = std::collections::BTreeSet::new();
+    let mut seen_limited = 0u32;
     let mut committed = 0;
     for p in a["profiles"].as_array().unwrap() {
         for s in p["sequences"].as_array().unwrap() {
             for st in s["steps"].as_array().unwrap() {
                 seen.insert(st["status"].as_u64().unwrap());
+                seen_limited |= st["limited"].as_u64().unwrap() as u32;
                 committed += usize::from(st["commit"].as_bool().unwrap());
             }
         }
@@ -507,6 +520,13 @@ fn parity_vectors_are_deterministic_and_exercise_statuses() {
     assert!(committed > 100, "committed {committed}, statuses {seen:?}");
     for want in [status::OK, status::SINGULAR, status::REFUSED, status::BRANCH] {
         assert!(seen.contains(&u64::from(want)), "status {want} missing from the vectors: {seen:?}");
+    }
+    for (name, bit) in [
+        ("VELOCITY", armd::jog::step::limited::VELOCITY),
+        ("LAG_CAP", armd::jog::step::limited::LAG_CAP),
+        ("LAG_HOLD", armd::jog::step::limited::LAG_HOLD),
+    ] {
+        assert_ne!(seen_limited & bit, 0, "limited flag {name} missing from parity vectors ({seen_limited:#b})");
     }
     if let Ok(path) = std::env::var("ARMD_JOG_VECTORS_OUT") {
         std::fs::write(&path, serde_json::to_vec(&a).unwrap()).unwrap();

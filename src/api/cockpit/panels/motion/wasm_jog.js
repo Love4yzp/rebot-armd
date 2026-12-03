@@ -28,15 +28,20 @@ const WJ_CART_KEYS = new Set(['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowD
 const WJ_PADS = ['pad-cxy', 'pad-cz', 'pad-cp', 'pad-sxy', 'pad-sz', 'pad-srot', 'pad-sgrip'];
 const WJ_RING = 64;
 const WJ_LIM = { LINEAR_CAP: 1 << 8, ANGULAR_CAP: 1 << 9, VELOCITY: 1 << 10, LAG_CAP: 1 << 11, ECHO_HOLD: 1 << 12, POSITION_LIMIT: 1 << 13, LAG_HOLD: 1 << 14 };
-function wjLimitBound(lim, obs) {
+function wjWasmBound(lim) {
   if (lim & WJ_LIM.LAG_HOLD) return 'lag_hold';
-  if (obs && obs.motion_limit && obs.motion_limit.reason === 'lead') return 'armd_lead';
   if (lim & WJ_LIM.ECHO_HOLD) return 'echo_hold';
   if (lim & WJ_LIM.POSITION_LIMIT) return 'position_limit';
   if (lim & WJ_LIM.LAG_CAP) return 'lag_cap';
   if (lim & WJ_LIM.VELOCITY) return 'velocity';
   if (lim & WJ_LIM.LINEAR_CAP) return 'linear_cap';
   if (lim & WJ_LIM.ANGULAR_CAP) return 'angular_cap';
+  return '';
+}
+function wjLimitBound(lim, obs) {
+  const wb = wjWasmBound(lim);
+  if (wb) return wb;
+  if (obs && obs.motion_limit && obs.motion_limit.reason === 'lead') return 'armd_lead';
   return '';
 }
 const wjNow = () => performance.now();
@@ -370,7 +375,11 @@ function wjActiveTick(inp, now) {
     if (st >= 4) throw new Error(WJ.lib.STATUS[st] || 'status ' + st);
     out = Array.from(io.subarray(40, 40 + S.dof));
     if (ARM.jaw) out[GRIP] = gripRad();
-    g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56]; g.limitBound = wjLimitBound(g.limited, o);
+    g.tcpNext = Array.from(io.subarray(48, 54)); g.limited = io[55]; g.scale = io[56];
+    g.wasmBound = wjWasmBound(g.limited);
+    g.armdLead = !!(o && o.motion_limit && o.motion_limit.reason === 'lead');
+    g.armdLeadEchoSeq = g.armdLead && o.jog_echo ? o.jog_echo.seq : null;
+    g.limitBound = wjLimitBound(g.limited, o);
   } catch (e) {
     wjNote('trap', { msg: String(e && e.message) });
     return wjFail('wj.r.trap', { msg: String(e && e.message) });
@@ -388,7 +397,7 @@ function wjActiveTick(inp, now) {
   if (!g.firstSentAt) g.firstSentAt = now;
   if (g.firstEchoAt && g.seq > g.echoSeq && !g.staleEchoSince) g.staleEchoSince = now;
   S.lastIntentAt = Date.now();
-  if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, limit_bound: g.limitBound, scale: g.scale, tcp: g.tcp });
+  if (WJ.trace && WJ.trace.length < 5000) WJ.trace.push({ t: now, seq, armed: g.armed, st, limited: g.limited, limit_bound: g.limitBound, wasm_bound: g.wasmBound, obs_armd_lead: g.armdLead, obs_echo_seq: g.armdLeadEchoSeq, scale: g.scale, tcp: g.tcp });
 }
 function wjTick() {
   if (!WJ.owns) { wjMaybeReclaim(); return; }

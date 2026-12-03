@@ -40,7 +40,7 @@ check(new JogWasm({ exports: jog.x }) === jog, 'second wrapper on the same insta
   jog.free();
 }
 const angDiff = (a, b) => { const d = Math.abs(a - b) % (2 * Math.PI); return Math.min(d, 2 * Math.PI - d); };
-let maxQ = 0, maxTcp = 0, maxRpy = 0, steps = 0, statusMismatch = 0;
+let maxQ = 0, maxTcp = 0, maxRpy = 0, maxScale = 0, maxLag = 0, maxResidual = 0, steps = 0, statusMismatch = 0;
 for (const prof of vectors.profiles) {
   const r = jog.init(prof.snapshot);
   check(r.ok, `${prof.name} init: ${JSON.stringify(r)}`);
@@ -62,6 +62,9 @@ for (const prof of vectors.profiles) {
       for (let i = 0; i < prof.arm_dof; i++) maxQ = Math.max(maxQ, Math.abs(out[IO.Q_TARGET + i] - s.q_target[i]));
       for (let i = 0; i < 3; i++) maxTcp = Math.max(maxTcp, Math.abs(out[IO.TCP + i] - s.tcp[i]));
       for (let i = 3; i < 6; i++) maxRpy = Math.max(maxRpy, angDiff(out[IO.TCP + i], s.tcp[i]));
+      maxScale = Math.max(maxScale, Math.abs(out[IO.SCALE] - s.scale));
+      maxLag = Math.max(maxLag, Math.abs(out[IO.LAG] - s.lag));
+      maxResidual = Math.max(maxResidual, Math.abs(out[IO.RESIDUAL] - s.residual));
       check(out[IO.LIMITED] === s.limited, `${prof.name} step ${steps}: limited ${out[IO.LIMITED]} != ${s.limited}`);
       if (s.commit) jog.commit();
     }
@@ -69,11 +72,14 @@ for (const prof of vectors.profiles) {
   check(jog.free() === 0, `${prof.name} free`);
 }
 check(jog.step() === 5, 'stale handle -> INVALID_HANDLE');
-check(maxQ <= 1e-9, `max |dq| ${maxQ}`);
-check(maxTcp <= 1e-9, `max |dtcp| ${maxTcp}`);
-check(maxRpy <= 1e-9, `max |drpy| ${maxRpy}`);
+check(maxQ <= 1e-12, `max |dq| ${maxQ}`);
+check(maxTcp <= 1e-12, `max |dtcp| ${maxTcp}`);
+check(maxRpy <= 1e-12, `max |drpy| ${maxRpy}`);
+check(maxScale <= 1e-12, `max |dscale| ${maxScale}`);
+check(maxLag <= 1e-12, `max |dlag| ${maxLag}`);
+check(maxResidual <= 1e-12, `max |dresidual| ${maxResidual}`);
 const seen = new Set(vectors.profiles.flatMap((p) => p.sequences.flatMap((q) => q.steps.map((s) => s.status))));
 for (const st of [0, 1, 2, 3]) check(seen.has(st), `vectors lack status ${st}`);
 if (servedPath) check(sha(readFileSync(servedPath)) === sha(bytes), 'served bytes sha256 differs from the artifact');
-console.log(JSON.stringify({ wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, statuses: [...seen].sort(), status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, max_rpy_diff_rad: maxRpy, failures: fail }));
+console.log(JSON.stringify({ wasm_bytes: bytes.length, sha256: sha(bytes), profiles: vectors.profiles.length, steps, statuses: [...seen].sort(), status_mismatch: statusMismatch, max_q_diff_rad: maxQ, max_tcp_diff_m: maxTcp, max_rpy_diff_rad: maxRpy, max_scale_diff: maxScale, max_lag_diff_rad: maxLag, max_residual_diff_m: maxResidual, failures: fail }));
 process.exit(fail ? 1 : 0);

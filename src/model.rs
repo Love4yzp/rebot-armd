@@ -2353,9 +2353,7 @@ impl ArmConfig {
                 return Err("jog_speed_scale_max must be finite in (0, 1]".into());
             }
         }
-        if let Some(lag) = &self.jog_lag {
-            lag.validate(self.arm_dof(), self.servo_max_lead_rad)?;
-        }
+        crate::jog::lag::validate_config(self)?;
         if let Some(b) = &self.backlash_approach { b.validate(&self.joint_names, &self.arm_joint_indices())?; }
         if let Some(c) = &self.collision { c.validate()?; }
         if let Some(t) = &self.torque_guard {

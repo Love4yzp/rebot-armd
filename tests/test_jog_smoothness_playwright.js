@@ -248,7 +248,7 @@ function stats(xs) {
   return { mean, std, cv: std / mean };
 }
 
-function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, endCause) {
+function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, endCause, tPressPerf, tReleasePerf) {
   const inGesture = obsSlice.filter((o) => o.t >= tPressWall && o.t <= tReleaseWall);
   if (inGesture.length < 6) {
     return { bins: 0, dom: -1, cv_cmd: 0, mean_cmd: 0, cv_tcp: 0, mean_tcp_mm: 0, stall_frac: 1, max_lag: 0, bit11: 0, bit11_pct: 0, bit10: 0, bit12: 0, bit13: 0, armd_lead: 0, end_cause: endCause || '-' };
@@ -293,8 +293,9 @@ function analyzeWindow(obsSlice, armDof, tPressWall, tReleaseWall, traceSlice, e
   const bit12 = traceSlice.filter((x) => (x.limited & (1 << 12)) !== 0).length;
   const bit13 = traceSlice.filter((x) => (x.limited & (1 << 13)) !== 0).length;
   const bit14 = traceSlice.filter((x) => (x.limited & (1 << 14)) !== 0).length;
-  const trSteadyStart = traceSlice.length ? traceSlice[0].t + STEADY_SKIP_S * 1000 : Infinity;
-  const steadyBit14 = traceSlice.filter((x) => x.t >= trSteadyStart && (x.limited & (1 << 14)) !== 0).length;
+  const trSteadyStart = Number.isFinite(tPressPerf) ? tPressPerf + STEADY_SKIP_S * 1000 : Infinity;
+  const trSteadyEnd = Number.isFinite(tReleasePerf) ? tReleasePerf : Infinity;
+  const steadyBit14 = traceSlice.filter((x) => x.t >= trSteadyStart && x.t <= trSteadyEnd && (x.limited & (1 << 14)) !== 0).length;
   if (process.env.DUMP_BINS === '1') {
     console.log('  BINS cmd(rad/s):', cmdSpeeds.map((x) => x.toFixed(3)).join(' '));
     console.log('  BINS tcp(mm/s): ', tcpSpeeds.map((x) => (x * 1000).toFixed(1)).join(' '));
@@ -350,17 +351,19 @@ async function runSingleHold(c, family, armDof, key, holdMs) {
   const o0 = c.px.obs.length;
   const f0 = c.px.frames.length;
   const tr0 = family === 'wasm' ? await c.page.evaluate(() => WJ.trace.length) : 0;
+  const tPressPerf = await c.page.evaluate(() => performance.now());
   const tPress = Date.now();
   await c.page.keyboard.down(key);
   await sleep(holdMs);
   const tRel = Date.now();
+  const tRelPerf = await c.page.evaluate(() => performance.now());
   await c.page.keyboard.up(key);
   await sleep(950);
   const trace = family === 'wasm' ? await c.page.evaluate((n) => WJ.trace.slice(n), tr0) : [];
   const endCause = family === 'wasm' ? await c.page.evaluate(() => (WJ.lastEnd && WJ.lastEnd.cause) || '-') : 'release';
   const obsSlice = c.px.obs.slice(o0);
   const frameSlice = c.px.frames.slice(f0);
-  const steady = analyzeWindow(obsSlice, armDof, tPress, tRel, trace, endCause);
+  const steady = analyzeWindow(obsSlice, armDof, tPress, tRel, trace, endCause, tPressPerf, tRelPerf);
   const rel = analyzeRelease(obsSlice, frameSlice, armDof, tRel);
   return { steady, rel };
 }
@@ -379,23 +382,25 @@ async function runReversal(c, family, armDof, key1, key2) {
     await waitFor(() => c.page.evaluate(() => WJ.state === 'Idle' && !wjStopOutstanding() && WJ.gate === 'Open' && !wjGuard(S.obs)), 2000, 'WASM rev armable').catch(() => {});
   }
   const trRev0 = family === 'wasm' ? await c.page.evaluate(() => WJ.trace.length) : 0;
+  const tRevPressPerf = await c.page.evaluate(() => performance.now());
   const tRevPress = Date.now();
   await c.page.keyboard.down(key2);
   await sleep(REV_LEG2_MS);
   const tRevRel = Date.now();
+  const tRevRelPerf = await c.page.evaluate(() => performance.now());
   await c.page.keyboard.up(key2);
   await sleep(950);
   const trace = family === 'wasm' ? await c.page.evaluate((n) => WJ.trace.slice(n), trRev0) : [];
   const endCause = family === 'wasm' ? await c.page.evaluate(() => (WJ.lastEnd && WJ.lastEnd.cause) || '-') : 'release';
   const obsSlice = c.px.obs.slice(o0);
   const frameSlice = c.px.frames.slice(f0);
-  const steady = analyzeWindow(obsSlice, armDof, tRevPress, tRevRel, trace, endCause);
+  const steady = analyzeWindow(obsSlice, armDof, tRevPress, tRevRel, trace, endCause, tRevPressPerf, tRevRelPerf);
   const rel = analyzeRelease(obsSlice, frameSlice, armDof, tRevRel);
   return { steady, rel };
 }
 
 function fmtLine(tag, m, rel) {
-  const base = `METRIC ${tag} bins=${m.bins} dom=J${m.dom + 1} cv_cmd=${m.cv_cmd.toFixed(3)} mean_cmd=${m.mean_cmd.toFixed(3)}rad/s cv_tcp=${m.cv_tcp.toFixed(3)} mean_tcp=${m.mean_tcp_mm.toFixed(1)}mm/s stall=${(m.stall_frac * 100).toFixed(1)}% max_lag=${m.max_lag.toFixed(3)}rad bit11=${m.bit11}/${m.frames}(${m.bit11_pct.toFixed(1)}%) bit14=${m.bit14} bit10=${m.bit10} bit12=${m.bit12} bit13=${m.bit13} armd_lead=${m.armd_lead} end=${m.end_cause}`;
+  const base = `METRIC ${tag} bins=${m.bins} dom=J${m.dom + 1} cv_cmd=${m.cv_cmd.toFixed(3)} mean_cmd=${m.mean_cmd.toFixed(3)}rad/s cv_tcp=${m.cv_tcp.toFixed(3)} mean_tcp=${m.mean_tcp_mm.toFixed(1)}mm/s stall=${(m.stall_frac * 100).toFixed(1)}% max_lag=${m.max_lag.toFixed(3)}rad bit11=${m.bit11}/${m.frames}(${m.bit11_pct.toFixed(1)}%) bit14=${m.bit14} steady_bit14=${m.steadyBit14 ?? 0} bit10=${m.bit10} bit12=${m.bit12} bit13=${m.bit13} armd_lead=${m.armd_lead} end=${m.end_cause}`;
   if (!rel) return base;
   return `${base} | REL stop_dist=${rel.stop_dist_mm.toFixed(1)}mm cmd_stop=${rel.cmd_stop_ms.toFixed(0)}ms settle=${rel.settle_ms.toFixed(0)}ms frames_after=${rel.frames_after}`;
 }

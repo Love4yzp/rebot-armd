@@ -220,6 +220,10 @@ fn snapshot_field_mutations_change_the_kin_content_hash() {
             feedback_age_s: Some(0.08),
         }));
     });
+    m.check("damiao per-axis control_mode changes jog_lag default", |x| {
+        let mit = crate::motor_mode::JointControlModeConfig::impedance(crate::motor_mode::ImpedanceLimits::damiao_default());
+        x.cfg.control_mode = Some(vec![None, None, None, Some(mit), None, None, None]);
+    });
 
     let mut correction = Correction::default();
     correction[0].offset_rad = 0.01;

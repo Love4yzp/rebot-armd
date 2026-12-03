@@ -120,6 +120,8 @@ fn jog_lag_profile_override_validation_fails_closed() {
         JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: Some(vec![-0.01; 6]), feedback_age_s: None },
         // Negative feedback_age_s
         JogLagPolicy { tau_s: vec![0.5; 6], dead_band_rad: None, feedback_age_s: Some(-0.01) },
+        // Overflowing denominator (tau + feedback_age overflows to +inf)
+        JogLagPolicy { tau_s: vec![1e308; 6], dead_band_rad: None, feedback_age_s: Some(1e308) },
     ];
     for bad in bad_policies {
         let mut c = ArmConfig::rebot_dm();
@@ -131,10 +133,48 @@ fn jog_lag_profile_override_validation_fails_closed() {
         );
     }
 
-    // Tampered snapshot max_velocity must be rejected on rebuild.
+    // Family default with tiny lead (0.9 * 0.01 - 0.01 <= 0) must fail both ArmConfig::validate and snapshot.
+    let mut small_lead = ArmConfig::rebot_dm();
+    small_lead.servo_max_lead_rad = 0.01;
+    assert!(small_lead.validate().is_err(), "validate must reject family default with non-positive headroom");
+    assert!(KinSnapshot::from_config(&small_lead, Vec::new(), 0.02, Vec::new()).is_err());
+
+    // Tampered snapshot max_velocity (including near-zero negative cap) must be rejected on rebuild.
     let mut snap = KinSnapshot::from_config(&ArmConfig::rebot_dm(), Vec::new(), 0.02, Vec::new()).unwrap();
     snap.jog_lag.max_velocity[0] = Some(1.0);
     assert!(JogModel::from_snapshot(&snap).is_err());
+
+    let mut tiny_snap = KinSnapshot::from_config(&ArmConfig::rebot_dm(), Vec::new(), 0.02, Vec::new()).unwrap();
+    tiny_snap.jog_lag.tau_s[0] = 1e14;
+    tiny_snap.jog_lag.max_velocity[0] = Some(-1e-15);
+    assert!(JogModel::from_snapshot(&tiny_snap).is_err(), "negative near-zero cap must be rejected");
+    tiny_snap.jog_lag.max_velocity[0] = Some(0.0);
+    assert!(JogModel::from_snapshot(&tiny_snap).is_err(), "zero cap must be rejected");
+}
+
+#[test]
+fn damiao_mixed_control_modes_only_apply_pos_vel_default_to_pos_vel_axes() {
+    use crate::motor_mode::{ImpedanceLimits, JointControlModeConfig, PositionVelocityLimits};
+
+    let mut cfg = ArmConfig::rebot_dm();
+    let pv = JointControlModeConfig::position_velocity(PositionVelocityLimits::damiao_default());
+    let mit = JointControlModeConfig::impedance(ImpedanceLimits::damiao_default());
+    cfg.control_mode = Some(vec![
+        Some(pv.clone()),
+        Some(pv.clone()),
+        Some(pv),
+        Some(mit), // J4 is MIT/Impedance -> not Damiao POS_VEL
+        None,      // omitted -> inherits Damiao POS_VEL default
+        None,
+        None,      // gripper
+    ]);
+    let lag = ResolvedJogLag::from_config(&cfg, 0.02).unwrap();
+    assert!((lag.tau_s[0] - DAMIAO_J1_J3_TAU_S).abs() < 1e-12);
+    assert!(lag.max_velocity[0].is_some());
+    assert_eq!(lag.tau_s[3], 0.0, "MIT axis must not receive POS_VEL default tau");
+    assert_eq!(lag.max_velocity[3], None, "MIT axis must be uncapped by default");
+    assert!((lag.tau_s[4] - DAMIAO_J4_J6_TAU_S).abs() < 1e-12);
+    assert!(lag.max_velocity[4].is_some());
 }
 
 #[test]
@@ -234,7 +274,36 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     );
     assert_eq!(out_cross.status, status::OK);
     let past_meas = (meas_close[j] - out_cross.q_target[j]) * dir;
+    assert!(past_meas > 0.0, "expected reversal step to cross q_meas, got past_meas={past_meas}");
     assert!(past_meas <= m.v_lag[j] * dt + 1e-9, "overshot q_meas by {past_meas} > {}", m.v_lag[j] * dt);
+
+    // 3c) Uncapped reversal crossing q_meas must still obey LAG_HOLD on the far side (±0.9 * L).
+    let mut tight_cfg = ArmConfig::rebot_dm();
+    tight_cfg.servo_max_lead_rad = 0.02; // hold_rad = 0.018
+    tight_cfg.jog_lag = Some(Box::new(JogLagPolicy { tau_s: vec![0.0; 6], dead_band_rad: None, feedback_age_s: None }));
+    for lim in &mut tight_cfg.limits {
+        lim.max_velocity = 5.0;
+    }
+    tight_cfg.servo_max_velocity = None;
+    let m_tight = make_model(&tight_cfg);
+    let tight_hold = LAG_HOLD_FRAC * m_tight.lead; // 0.018
+    let mut st_t = JogState::default();
+    assert!(st_t.reseed(&m_tight, &B601_INSPECT));
+    let mut meas_t = B601_INSPECT;
+    meas_t[j] -= dir * 0.001; // q_ref - q_meas = +0.001 * dir
+    // Large opposite twist wants dq >> 0.025 rad in one 40 ms step (crossing q_meas past -0.018).
+    let out_t = st_t.step(
+        &m_tight,
+        &JogInput { q_meas: meas_t, echo: B601_INSPECT, twist: [0.0, -0.30, 0.0, 0.0, 0.0, 0.0], frame: FRAME_BASE, dt_s: 0.04, speed_scale: 1.0 },
+    );
+    assert_eq!(out_t.status, status::OK);
+    assert_ne!(out_t.limited & limited::LAG_HOLD, 0, "crossover past -0.9*L must set LAG_HOLD");
+    let far_lag = (meas_t[j] - out_t.q_target[j]) * dir;
+    assert!(far_lag > 0.0, "target must cross q_meas onto far side, got {far_lag}");
+    assert!(
+        (far_lag - tight_hold).abs() < 1e-9,
+        "crossover must land on far -0.9*L bound ({tight_hold}), got {far_lag}"
+    );
 
     // 4) Once lag drops back below 0.9 * L (e.g. 0.14 rad), recovery is immediate (no hysteresis/LPF lag).
     let mut meas_ok = B601_INSPECT;
@@ -245,6 +314,41 @@ fn unfiltered_hard_hold_engages_at_09_lead_and_allows_immediate_reversal() {
     );
     assert_eq!(out_ok.limited & limited::LAG_HOLD, 0);
     assert!((out_ok.scale - 1.0).abs() < 1e-12, "recovery must be immediate without hysteresis");
+}
+
+#[test]
+fn limited_bits_report_only_winning_tightest_scaling_bound() {
+    // Configure a 6-DOF model where a lateral +Y step needs J1 and J5:
+    // Give J1 a looser LAG_CAP (ratio ~0.8) and J5 a much tighter VELOCITY cap (ratio ~0.2).
+    // Only VELOCITY (and J5) must be flagged — LAG_CAP must NOT shadow the tighter VELOCITY bound.
+    let mut cfg = ArmConfig::rebot_dm();
+    cfg.jog_lag = Some(Box::new(JogLagPolicy {
+        tau_s: vec![0.25, 0.0, 0.0, 0.0, 0.0, 0.0], // J1 v_lag ~ 0.53 rad/s
+        dead_band_rad: None,
+        feedback_age_s: Some(0.05),
+    }));
+    let mut vmax = vec![Some(1.0f32); 7];
+    vmax[4] = Some(0.05); // J5 tight velocity cap
+    cfg.servo_max_velocity = Some(vmax);
+    let m = make_model(&cfg);
+    let mut st = JogState::default();
+    assert!(st.reseed(&m, &B601_INSPECT));
+    let out = st.step(
+        &m,
+        &JogInput {
+            q_meas: B601_INSPECT,
+            echo: B601_INSPECT,
+            twist: [0.0, 0.18, 0.0, 0.0, 0.0, 0.0],
+            frame: FRAME_BASE,
+            dt_s: 0.02,
+            speed_scale: 1.0,
+        },
+    );
+    assert_eq!(out.status, status::OK);
+    assert_ne!(out.limited & limited::VELOCITY, 0, "tighter VELOCITY bound must be flagged: {:#b}", out.limited);
+    assert_eq!(out.limited & limited::LAG_CAP, 0, "looser LAG_CAP must NOT be flagged when VELOCITY wins: {:#b}", out.limited);
+    assert_ne!(out.limited & (1 << 4), 0, "winning joint J5 must be flagged");
+    assert_eq!(out.limited & 1, 0, "looser joint J1 must NOT be flagged");
 }
 
 #[test]

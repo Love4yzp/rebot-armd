@@ -351,12 +351,19 @@ impl JogState {
             }
         }
         let mut scale = 1.0f64;
-        let bound = |s: f64, j: usize, flag: u32, scale: &mut f64, lim: &mut u32| {
-            if s < *scale {
-                *scale = s.max(0.0);
+        let mut scale_lim = 0u32;
+        const BOUND_TIE_EPS: f64 = 1e-12;
+        let apply_bound = |s: f64, j: usize, flag: u32, scale: &mut f64, scale_lim: &mut u32| {
+            let s_clamped = s.max(0.0);
+            if s_clamped >= 1.0 {
+                return;
             }
-            if s < 1.0 {
-                *lim |= flag | (1 << j);
+            if s_clamped + BOUND_TIE_EPS < *scale {
+                *scale = s_clamped;
+                *scale_lim = flag | (1 << j);
+            } else if (s_clamped - *scale).abs() <= BOUND_TIE_EPS {
+                *scale = (*scale).min(s_clamped);
+                *scale_lim |= flag | (1 << j);
             }
         };
         for j in 0..n {
@@ -380,26 +387,32 @@ impl JogState {
             };
             let step_max = vel_max.min(lag_max);
             if dq[j].abs() > step_max {
-                let flag = if lag_max < vel_max {
+                let flag = if (lag_max - vel_max).abs() <= BOUND_TIE_EPS * vel_max.max(1.0) {
+                    limited::LAG_CAP | limited::VELOCITY
+                } else if lag_max < vel_max {
                     limited::LAG_CAP
                 } else {
                     limited::VELOCITY
                 };
-                bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut lim);
+                apply_bound(step_max / dq[j].abs(), j, flag, &mut scale, &mut scale_lim);
             }
         }
-        // 7. directional bounds: unfiltered measured-lag hard hold at 0.9 * L, hold against echo
+        // 7. directional bounds: unfiltered measured-lag hard hold at 0.9 * L (preserving recovery
+        // toward q_meas from outside the envelope while bounding crossover on the far side),
+        // and hold against echo.
         let hold_rad = super::lag::LAG_HOLD_FRAC * m.lead;
         for j in 0..n {
             if dq[j] == 0.0 {
                 continue;
             }
             let lag = q_ref[j] - inp.q_meas[j];
-            if lag == 0.0 || lag.signum() == dq[j].signum() {
-                let room = hold_rad - lag.abs();
-                if room <= 0.0 || room < dq[j].abs() * scale {
-                    bound(room / dq[j].abs(), j, limited::LAG_HOLD, &mut scale, &mut lim);
-                }
+            let room = if lag == 0.0 || lag.signum() == dq[j].signum() {
+                hold_rad - lag.abs()
+            } else {
+                lag.abs() + hold_rad
+            };
+            if room <= 0.0 || room < dq[j].abs() * scale {
+                apply_bound(room / dq[j].abs(), j, limited::LAG_HOLD, &mut scale, &mut scale_lim);
             }
         }
         for j in 0..n {
@@ -410,10 +423,11 @@ impl JogState {
             if gap == 0.0 || gap.signum() == dq[j].signum() {
                 let room = ECHO_HOLD_RAD - gap.abs();
                 if room <= 0.0 || room < dq[j].abs() * scale {
-                    bound(room / dq[j].abs(), j, limited::ECHO_HOLD, &mut scale, &mut lim);
+                    apply_bound(room / dq[j].abs(), j, limited::ECHO_HOLD, &mut scale, &mut scale_lim);
                 }
             }
         }
+        lim |= scale_lim;
         let mut q_c = q_ref;
         for j in 0..n {
             let lo = m.lo[j].min(q_ref[j]);
