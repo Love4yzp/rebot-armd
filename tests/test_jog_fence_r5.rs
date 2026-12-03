@@ -5,7 +5,7 @@
 //! 3. `ws_routing_refusals_tag_without_posting_abort` (P1b)
 //! 4. `jog_frames_ignore_and_preserve_ordinary_sequence_watermark` (P2)
 //! 5. `rt_armed_jog_with_zero_kin_hash_refused_and_fenced` (r5.1 Major 1)
-//! 6. `future_stop_with_missing_or_malformed_model_rev_returns_tagged_stopped_without_abort` (r5.1 Major 2)
+//! 6. `future_stop_precedes_every_servo_ingress_refusal_without_abort` (r5.2 Item 1)
 
 #[path = "common/mod.rs"]
 mod common;
@@ -1065,15 +1065,14 @@ fn rt_armed_jog_with_zero_kin_hash_refused_and_fenced() {
     assert_eq!(gen_plain, gen_c);
 }
 
-/// Test 6 (r5.1 Major 2 — causal future-stop refusal runs before `model_rev` validation):
-/// - Sub-case A: future `stop_generation = sg0 + 1` with NO `model_rev` field -> tagged
-///   `servo_reject { code: "STOPPED", reason: "stopped", jog: { armed, seq: 2 } }`, no abort
-///   posted across >= 2 fresh RT snapshots, and follow-up live jog frame (`seq: 3`) installs.
-/// - Sub-case B: future `stop_generation = sg0 + 1` with malformed `model_rev: "bad-rev"` ->
-///   tagged `servo_reject { code: "STOPPED", reason: "stopped", jog: { armed, seq: 4 } }`, no
-///   abort posted across >= 2 fresh RT snapshots, and follow-up live jog frame (`seq: 5`) installs.
+/// Test 6 (r5.2 Item 1 — Ingress order rule: causal `tag.stop_generation > stamp.stop_gen`
+/// precedes EVERY servo ingress refusal without posting an off-RT abort).
+/// Covers missing/non-numeric `epoch_id`, missing/malformed `model_rev`, bad `kin_hash` syntax,
+/// malformed/empty `positions`, missing/wrong `generation`, `/api/v1/motion/servo` with `jog`,
+/// closed lease generation (`is_servo_closed`), and unavailable-executor routing refusal inside
+/// servo ingress.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn future_stop_with_missing_or_malformed_model_rev_returns_tagged_stopped_without_abort() {
+async fn future_stop_precedes_every_servo_ingress_refusal_without_abort() {
     let mut rig = WsJogRig::default_dm().await;
 
     // Arm a live jog gesture (jog_seq = 1) and wait for echo.
@@ -1090,96 +1089,143 @@ async fn future_stop_with_missing_or_malformed_model_rev_returns_tagged_stopped_
     .await;
     assert_eq!(rig.latest().obs.jog_gen, armed);
 
-    // --- Sub-case A: future stop_generation with NO model_rev field ---
-    let q2 = rig.pose_offset(0.05);
-    let future_no_rev = json!({
-        "type": "servo",
-        "generation": rig.gen,
-        "epoch_id": ep0,
-        "jog": { "armed": armed, "stop_generation": sg0 + 1, "seq": 2 },
-        "positions": q2,
-    });
-    let rej_a = ws_reply(&mut rig.ws, future_no_rev, &["servo_reject"]).await;
-    assert_eq!(
-        (rej_a["code"].as_str(), rej_a["reason"].as_str()),
-        (Some("STOPPED"), Some("stopped")),
-        "future-stop frame without model_rev must return STOPPED/stopped: {rej_a}"
-    );
-    assert_eq!(
-        rej_a["jog"],
-        json!({"armed": armed, "seq": 2}),
-        "future-stop reply must carry jog tag: {rej_a}"
-    );
+    let q_move = rig.pose_offset(0.05);
+    let rev = rig.model_rev.clone();
+    let g = rig.gen;
+    let future_sg = sg0 + 1;
+    let jog = |seq: u32| json!({"armed": armed, "stop_generation": future_sg, "seq": seq});
 
-    let seq_after_a = rig.latest().meta.seq;
-    let post_a = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
-        s.meta.seq >= seq_after_a + 2
-    })
-    .await;
-    assert_eq!(
-        post_a.obs.jog_gen,
-        armed,
-        "future-stop without model_rev must NOT post an off-RT abort (cause={})",
-        post_a.obs.jog_cause.code.as_str()
-    );
+    let cases: Vec<(&str, u32, Value)> = vec![
+        ("missing_epoch_id", 2, json!({
+            "type": "servo", "generation": g, "model_rev": rev, "jog": jog(2), "positions": q_move,
+        })),
+        ("non_numeric_epoch_id", 3, json!({
+            "type": "servo", "generation": g, "epoch_id": "bad", "model_rev": rev, "jog": jog(3), "positions": q_move,
+        })),
+        ("missing_model_rev", 4, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "jog": jog(4), "positions": q_move,
+        })),
+        ("malformed_model_rev", 5, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": "bad-rev", "jog": jog(5), "positions": q_move,
+        })),
+        ("zero_kin_hash", 6, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": "0000000000000000", "jog": jog(6), "positions": q_move,
+        })),
+        ("uppercase_kin_hash", 7, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": "ZZZZZZZZZZZZZZZZ", "jog": jog(7), "positions": q_move,
+        })),
+        ("malformed_positions", 8, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": rev, "jog": jog(8), "positions": "bad",
+        })),
+        ("empty_positions", 9, json!({
+            "type": "servo", "generation": g, "epoch_id": ep0, "model_rev": rev, "jog": jog(9), "positions": [],
+        })),
+        ("missing_generation", 10, json!({
+            "type": "servo", "epoch_id": ep0, "model_rev": rev, "jog": jog(10), "positions": q_move,
+        })),
+        ("wrong_generation", 11, json!({
+            "type": "servo", "generation": g + 99, "epoch_id": ep0, "model_rev": rev, "jog": jog(11), "positions": q_move,
+        })),
+        ("servo_cmd_with_jog", 12, json!({
+            "type": "command", "path": "/api/v1/motion/servo", "request_id": next_req(),
+            "generation": g, "epoch_id": ep0, "body": {"targets": q_move}, "jog": jog(12),
+        })),
+    ];
 
-    // Follow-up live jog frame (seq = 3) must still install on the surviving gesture.
-    let q3 = rig.pose_offset(0.06);
-    let msg3 = rig.build_jog(&q3, armed, 3, sg0, &rig.model_rev, Some(next_seq()));
-    send(&mut rig.ws, msg3).await;
-    let echoed_3 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+    for (label, seq, frame) in cases {
+        let rej = ws_reply(
+            &mut rig.ws,
+            frame,
+            &["servo_reject", "command_reject", "epoch_sync", "lease_lost"],
+        )
+        .await;
+        assert_eq!(
+            (rej["type"].as_str(), rej["code"].as_str(), rej["reason"].as_str()),
+            (Some("servo_reject"), Some("STOPPED"), Some("stopped")),
+            "case `{label}` with future stop_generation must return STOPPED/stopped: {rej}"
+        );
+        assert_eq!(
+            rej["jog"],
+            json!({"armed": armed, "seq": seq}),
+            "case `{label}` must carry jog tag: {rej}"
+        );
+        let seq_after = rig.latest().meta.seq;
+        let post = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+            s.meta.seq >= seq_after + 2
+        })
+        .await;
+        assert_eq!(
+            post.obs.jog_gen, armed,
+            "case `{label}` must NOT post an off-RT abort (cause={})",
+            post.obs.jog_cause.code.as_str()
+        );
+    }
+
+    // Follow-up live jog frame (seq = 13) must still install on the surviving gesture.
+    let q_live = rig.pose_offset(0.06);
+    let msg_live = rig.build_jog(&q_live, armed, 13, sg0, &rig.model_rev, Some(next_seq()));
+    send(&mut rig.ws, msg_live).await;
+    let echoed = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
         s.obs.jog_echo.is_some_and(|e| {
-            e.lease_generation == rig.gen && e.armed == armed && e.driven_seq == 3
+            e.lease_generation == rig.gen && e.armed == armed && e.driven_seq == 13
         })
     })
     .await;
-    assert_eq!(echoed_3.obs.jog_gen, armed);
+    assert_eq!(echoed.obs.jog_gen, armed);
 
-    // --- Sub-case B: future stop_generation with malformed model_rev ---
-    let q4 = rig.pose_offset(0.08);
-    let future_bad_rev = json!({
-        "type": "servo",
-        "generation": rig.gen,
-        "epoch_id": ep0,
-        "model_rev": "bad-rev",
-        "jog": { "armed": armed, "stop_generation": sg0 + 1, "seq": 4 },
-        "positions": q4,
-    });
-    let rej_b = ws_reply(&mut rig.ws, future_bad_rev, &["servo_reject"]).await;
-    assert_eq!(
-        (rej_b["code"].as_str(), rej_b["reason"].as_str()),
-        (Some("STOPPED"), Some("stopped")),
-        "future-stop frame with malformed model_rev must return STOPPED/stopped: {rej_b}"
-    );
-    assert_eq!(
-        rej_b["jog"],
-        json!({"armed": armed, "seq": 4}),
-        "future-stop reply must carry jog tag: {rej_b}"
-    );
-
-    let seq_after_b = rig.latest().meta.seq;
-    let post_b = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
-        s.meta.seq >= seq_after_b + 2
-    })
+    // Closed generation (`is_servo_closed`) + future stop_generation -> tagged STOPPED, no abort.
+    rig.handle.close_servo(rig.gen);
+    assert!(rig.handle.is_servo_closed(rig.gen));
+    let rej_closed = ws_reply(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": g, "epoch_id": ep0,
+            "model_rev": rev, "jog": jog(14), "positions": q_move,
+        }),
+        &["servo_reject", "lease_lost"],
+    )
     .await;
     assert_eq!(
-        post_b.obs.jog_gen,
-        armed,
-        "future-stop with malformed model_rev must NOT post an off-RT abort (cause={})",
-        post_b.obs.jog_cause.code.as_str()
+        (rej_closed["type"].as_str(), rej_closed["code"].as_str(), rej_closed["reason"].as_str()),
+        (Some("servo_reject"), Some("STOPPED"), Some("stopped")),
+        "closed-generation future-stop frame must return STOPPED/stopped: {rej_closed}"
     );
-
-    // Follow-up live jog frame (seq = 5) must still install on the surviving gesture.
-    let q5 = rig.pose_offset(0.09);
-    let msg5 = rig.build_jog(&q5, armed, 5, sg0, &rig.model_rev, Some(next_seq()));
-    send(&mut rig.ws, msg5).await;
-    let echoed_5 = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
-        s.obs.jog_echo.is_some_and(|e| {
-            e.lease_generation == rig.gen && e.armed == armed && e.driven_seq == 5
-        })
+    assert_eq!(rej_closed["jog"], json!({"armed": armed, "seq": 14}), "{rej_closed}");
+    let seq_closed = rig.latest().meta.seq;
+    let post_closed = wait_snap(&rig.sup, Duration::from_secs(2), |s| {
+        s.meta.seq >= seq_closed + 2
     })
     .await;
-    assert_eq!(echoed_5.obs.jog_gen, armed);
+    assert_eq!(post_closed.obs.jog_gen, armed);
 
-    rig.shutdown().await;
+    // Routing refusal inside servo ingress (stopped executor while `owner_mode == OWNER_EXECUTOR`
+    // and last snapshot expired past `valid_until`) + future stop_generation -> tagged STOPPED,
+    // not EXECUTOR_UNAVAILABLE, and JogFence remains unchanged.
+    let valid_until = rig.latest().meta.valid_until;
+    let handle = rig.handle;
+    tokio::task::spawn_blocking(move || handle.stop_and_join())
+        .await
+        .unwrap();
+    if let Some(rem) = valid_until.checked_duration_since(Instant::now()) {
+        tokio::time::sleep(rem + Duration::from_millis(15)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(rig.sup.owner_mode(), armd::supervisor::OWNER_EXECUTOR);
+    let rej_route = ws_reply(
+        &mut rig.ws,
+        json!({
+            "type": "servo", "generation": g, "epoch_id": ep0,
+            "model_rev": rev, "jog": jog(15), "positions": q_move,
+        }),
+        &["servo_reject", "command_reject", "lease_lost"],
+    )
+    .await;
+    assert_eq!(
+        (rej_route["type"].as_str(), rej_route["code"].as_str(), rej_route["reason"].as_str()),
+        (Some("servo_reject"), Some("STOPPED"), Some("stopped")),
+        "stopped-executor routing refusal with future stop_generation must return STOPPED/stopped: {rej_route}"
+    );
+    assert_eq!(rej_route["jog"], json!({"armed": armed, "seq": 15}), "{rej_route}");
+    assert_eq!(rig.sup.hub().jog_fence().current(), armed);
 }

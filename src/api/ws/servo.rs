@@ -483,6 +483,23 @@ async fn handle_executor_ws_servo_inner(
         return None;
     }
 
+    // Ingress order rule: for any frame with a parseable strict `jog` tag, the causal
+    // `tag.stop_generation > stamp.stop_gen -> tagged STOPPED (no abort)` check is the
+    // FIRST decision in servo ingress — ahead of generation, routing/handle, lease/closed-gen,
+    // epoch_id, model_rev, kin_hash, positions, and every other field validation.
+    let strict_jog_result = parse_jog_tag_strict(value);
+    if let Ok(Some(tag)) = strict_jog_result {
+        if tag.stop_generation > stamp.stop_gen {
+            let mut v = crate::supervisor::targets::servo_reject(
+                "STOPPED",
+                "Stopped before motion began",
+                supervisor.estop_epoch(),
+            );
+            v["reason"] = json!("stopped");
+            return Some((Some(v), None));
+        }
+    }
+
     // 1. Explicit `servo` / `cartesian_joint_stream` require an explicit `generation` field
     //    before lease or snapshot checks (exact legacy precedence).
     if frame_kind == FrameKind::Servo && value.get("generation").and_then(Value::as_u64).is_none() {
@@ -619,7 +636,7 @@ async fn handle_executor_ws_servo_inner(
             Some(OffRtAbortClass::IngressRefused),
         ));
     }
-    let strict_jog = match parse_jog_tag_strict(value) {
+    let strict_jog = match strict_jog_result {
         Ok(tag) => tag,
         Err(reason) => {
             return Some((
@@ -627,22 +644,6 @@ async fn handle_executor_ws_servo_inner(
                 Some(OffRtAbortClass::IngressRefused),
             ));
         }
-    };
-    let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
-        authority.stop_generation = tag.stop_generation;
-        if tag.stop_generation > stamp.stop_gen {
-            let mut v = crate::supervisor::targets::servo_reject(
-                "STOPPED",
-                "Stopped before motion began",
-                epoch,
-            );
-            v["reason"] = json!("stopped");
-            // Causal future-stop refusal: tagging only, never posts an off-RT abort.
-            return Some((Some(v), None));
-        }
-        (tag.armed, tag.seq)
-    } else {
-        (0, 0)
     };
     if strict_jog.is_some() && value.get("model_rev").is_none() {
         return Some((
@@ -658,6 +659,12 @@ async fn handle_executor_ws_servo_inner(
                 Some(OffRtAbortClass::IngressRefused),
             ));
         }
+    };
+    let (jog_armed, jog_seq) = if let Some(tag) = strict_jog {
+        authority.stop_generation = tag.stop_generation;
+        (tag.armed, tag.seq)
+    } else {
+        (0, 0)
     };
     if is_streaming {
         let seq_opt = if strict_jog.is_none() {
