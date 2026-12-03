@@ -365,6 +365,10 @@ fn parity_vectors() -> Value {
                 let frame = (i % 3) as u8;
                 let mut meas = q;
                 meas[0] += 0.002 * lcg(&mut seed);
+                // Exercise smoothed lag taper (LPF + asymmetric rise/fall) in the parity vectors too.
+                if !fast && (10..18).contains(&i) {
+                    meas[1] = q[1] - 0.16;
+                }
                 let inp = JogInput { q_meas: meas, echo: q, twist, frame, dt_s: 0.02 + 0.01 * lcg(&mut seed).abs(), speed_scale: 0.5 + 0.5 * lcg(&mut seed).abs() };
                 let out = st.step(&m, &inp);
                 let commit = out.status == status::OK || out.status == status::SINGULAR;
